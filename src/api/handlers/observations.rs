@@ -471,29 +471,29 @@ pub async fn get_ip_history(
     )
     .map_err(super::internal_error)?;
 
-    // Inventory lookup for customer/service context
-    let inventory = state.inventory.read().await;
-    let mut customer_json = None;
-    let mut service_json = None;
-    'customer_search: for customer in &inventory.customers {
-        for service in &customer.services {
-            if service.assets.iter().any(|asset| {
-                asset.ip.parse::<IpAddr>().ok().map(|ip| ip.to_canonical()) == Some(address)
-            }) {
-                customer_json = Some(serde_json::json!({
-                    "customer_id": customer.customer_id,
-                    "name": customer.name,
-                    "policy_profile": format!("{:?}", customer.policy_profile).to_lowercase(),
-                }));
-                service_json = Some(serde_json::json!({
-                    "service_id": service.service_id,
-                    "name": service.name,
-                }));
-                break 'customer_search;
-            }
+    // Inventory lookup for customer/service context.
+    let (customer_json, service_json) = {
+        let inventory = state.inventory.read().await;
+        match inventory.lookup_ip(&ip) {
+            Some(context) => (
+                Some(serde_json::json!({
+                    "customer_id": context.customer_id,
+                    "name": context.customer_name,
+                    "policy_profile": format!("{:?}", context.policy_profile).to_lowercase(),
+                })),
+                context
+                    .service_id
+                    .zip(context.service_name)
+                    .map(|(service_id, name)| {
+                        serde_json::json!({
+                            "service_id": service_id,
+                            "name": name,
+                        })
+                    }),
+            ),
+            None => (None, None),
         }
-    }
-    drop(inventory);
+    };
 
     let events_json: Vec<serde_json::Value> = events
         .iter()
@@ -676,43 +676,55 @@ pub async fn generate_incident_report(
         })
         .collect();
 
-    // A CIDR's recorded owner is authoritative; its first address is not a
-    // service lookup key. Host reports retain their exact-asset context.
+    // A rule's saved customer is authoritative, and a saved service ID stays
+    // even when inventory no longer lists it. The service name appears only
+    // when inventory lists that ID under the saved customer; an address lookup
+    // never supplies a service for a rule that recorded none.
     let inventory = state.inventory.read().await;
-    let mut customer_name: Option<String> = None;
-    let mut customer_id: Option<String> = None;
-    let mut service_name: Option<String> = None;
-    let mut service_id: Option<String> = None;
-    if is_cidr {
-        if let Some((saved_customer, saved_service)) = saved_owner {
-            customer_id = saved_customer;
-            service_id = saved_service;
-            if let Some(customer) = inventory
+    let context = (!is_cidr).then(|| inventory.lookup_ip(&ip)).flatten();
+    let (customer_id, customer_name, service_id, service_name) = match saved_owner {
+        Some((Some(saved_customer), saved_service)) => {
+            let customer = inventory
                 .customers
                 .iter()
-                .find(|c| Some(c.customer_id.as_str()) == customer_id.as_deref())
-            {
-                customer_name = Some(customer.name.clone());
-                service_name = customer
+                .find(|c| c.customer_id == saved_customer);
+            let service_name = saved_service.as_deref().and_then(|sid| {
+                customer?
                     .services
                     .iter()
-                    .find(|service| Some(service.service_id.as_str()) == service_id.as_deref())
-                    .map(|service| service.name.clone());
-            }
+                    .find(|service| service.service_id == sid)
+                    .map(|service| service.name.clone())
+            });
+            (
+                Some(saved_customer),
+                customer.map(|c| c.name.clone()),
+                saved_service,
+                service_name,
+            )
         }
-    } else {
-        'customer_search: for customer in &inventory.customers {
-            for service in &customer.services {
-                if service.assets.iter().any(|asset| asset.ip == ip) {
-                    customer_name = Some(customer.name.clone());
-                    customer_id = Some(customer.customer_id.clone());
-                    service_name = Some(service.name.clone());
-                    service_id = Some(service.service_id.clone());
-                    break 'customer_search;
-                }
-            }
+        Some((None, saved_service)) => {
+            let (service_id, service_name) = if saved_service.is_some() {
+                (saved_service, None)
+            } else {
+                (
+                    context.as_ref().and_then(|c| c.service_id.clone()),
+                    context.as_ref().and_then(|c| c.service_name.clone()),
+                )
+            };
+            (
+                context.as_ref().map(|c| c.customer_id.clone()),
+                context.as_ref().map(|c| c.customer_name.clone()),
+                service_id,
+                service_name,
+            )
         }
-    }
+        None => (
+            context.as_ref().map(|c| c.customer_id.clone()),
+            context.as_ref().map(|c| c.customer_name.clone()),
+            context.as_ref().and_then(|c| c.service_id.clone()),
+            context.as_ref().and_then(|c| c.service_name.clone()),
+        ),
+    };
     drop(inventory);
 
     // Compute derived fields

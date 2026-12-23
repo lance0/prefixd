@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react"
+import { act, screen } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import { EventDetailPanel } from "@/components/dashboard/event-detail-panel"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
@@ -51,9 +51,9 @@ describe("amplification match display", () => {
       bps: 1_000_000_000, pps: 100_000, top_dst_ports_json: "[]", top_src_ports_json: "[123,389]", confidence: 0.9,
     }
 
-    const { rerender } = render(<EventDetailPanel event={event} onClose={vi.fn()} />)
-    expect(screen.getByText("Top source ports").nextSibling).toHaveTextContent("123, 389")
-    rerender(<EventDetailPanel event={{ ...event, top_src_ports_json: null }} onClose={vi.fn()} />)
-    expect(screen.queryByText("Top source ports")).not.toBeInTheDocument()
+    const { rerender } = renderApp(<EventDetailPanel Title="h2" event={event} onClose={vi.fn()} />)
+    expect(screen.getByText("From ports").nextSibling).toHaveTextContent("123, 389")
+    rerender(<EventDetailPanel Title="h2" event={{ ...event, top_src_ports_json: null }} onClose={vi.fn()} />)
+    expect(screen.queryByText("From ports")).not.toBeInTheDocument()
   })
 })

@@ -1,221 +1,94 @@
 "use client"
 
-import { useState, useCallback } from "react"
-import { useSearchParams, useRouter } from "next/navigation"
-import Link from "next/link"
+import { useMemo } from "react"
+import { useRouter } from "next/navigation"
+import { GroupPanel, groupState } from "@/components/dashboard/correlation/group-details"
+import { WithDetails } from "@/components/dashboard/details"
+import { Filters, List, Name, SelectFilter, SinceFilter, sinceTime, type Column, type Option } from "@/components/dashboard/list"
+import { PageHeader } from "@/components/dashboard/page-header"
+import { Confidence } from "@/components/dashboard/report-parts"
+import { Address, StatusDot } from "@/components/dashboard/rule-parts"
 import { Button } from "@/components/ui/button"
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
-import { useSignalGroupsPaginated } from "@/hooks/use-api"
-import { Loader2 } from "lucide-react"
-import { SignalGroupStatusBadge } from "./signals-tab"
-import { MISSING, formatRelative } from "@/lib/format"
-import { useTimeFormat } from "@/components/time-zone-provider"
-import { formatConfidence, isConfidence } from "@/lib/confidence"
+import { OPEN_GROUPS, useSignalGroups } from "@/hooks/use-api"
+import { useEverySecond } from "@/hooks/use-controller-now"
+import { useList, type ListSource } from "@/hooks/use-list"
+import { useNames } from "@/hooks/use-overview"
+import { useUrlFilters } from "@/hooks/use-url-filters"
+import { apiErrorMessage, getSignalGroups, type SignalGroup } from "@/lib/api"
+import { VECTOR_OPTIONS, vectorName, type Names } from "@/lib/rule-row"
+import { timeLeftWords } from "@/lib/rule-words"
 
-const STATUS_OPTIONS = [
-  { value: "all", label: "All statuses" },
-  { value: "open", label: "Open" },
-  { value: "resolved", label: "Resolved" },
-  { value: "expired", label: "Expired" },
-]
+const FILTERS = ["status", "vector", "since"] as const
+const DEFAULTS = { status: "open" }
 
-const VECTOR_OPTIONS = [
-  { value: "all", label: "All vectors" },
-  { value: "udp_flood", label: "UDP flood" },
-  { value: "udp_amplification", label: "UDP amplification" },
-  { value: "syn_flood", label: "SYN flood" },
-  { value: "ack_flood", label: "ACK flood" },
-  { value: "icmp_flood", label: "ICMP flood" },
-  { value: "unknown", label: "Unknown" },
-]
+const STATUS_OPTIONS: Option[] = [{ value: "all", label: "Any status" }, { value: "open", label: "Open" }, { value: "resolved", label: "Resolved" }, { value: "expired", label: "Expired" }]
 
-export function GroupsTab() {
-  const { formatTime } = useTimeFormat()
-  const searchParams = useSearchParams()
-  const router = useRouter()
+const idOf = (group: SignalGroup) => group.group_id
+const timeOf = (group: SignalGroup) => group.created_at
 
-  // Read filters from URL params with sensible defaults
-  const [status, setStatus] = useState(searchParams.get("status") || "open")
-  const [vector, setVector] = useState(searchParams.get("vector") || "all")
+// Links from before can have "all" for the attack too.
+const sourceOf = ({ status, vector, since }: Record<(typeof FILTERS)[number], string>): ListSource<SignalGroup> => ({
+  name: "signal-groups", idOf,
+  read: async (limit) => {
+    const { groups, has_more } = await getSignalGroups({ status: status === "all" ? undefined : status, vector: vector === "all" ? undefined : vector || undefined, start: sinceTime(since), limit })
 
-  // Sync URL params when filters change
-  const updateUrlParams = useCallback(
-    (newStatus: string, newVector: string) => {
-      const params = new URLSearchParams()
+    return { rows: groups, has_more }
+  },
+})
 
-      if (newStatus !== "open") params.set("status", newStatus)
+function State({ group }: { group: SignalGroup }) {
+  const { label, tone } = groupState(group)
 
-      if (newVector !== "all") params.set("vector", newVector)
-      const query = params.toString()
-      router.replace(`/correlation/groups${query ? `?${query}` : ""}`, { scroll: false })
-    },
-    [router],
-  )
-
-  const handleStatusChange = (val: string) => {
-    setStatus(val)
-    updateUrlParams(val, vector)
-  }
-
-  const handleVectorChange = (val: string) => {
-    setVector(val)
-    updateUrlParams(status, val)
-  }
-
-  const clearFilters = () => {
-    setStatus("open")
-    setVector("all")
-    updateUrlParams("open", "all")
-  }
-
-  const hasActiveFilters = status !== "open" || vector !== "all"
-
-  const filterParams = {
-    status: status === "all" ? undefined : status,
-    vector: vector === "all" ? undefined : vector,
-    limit: 25,
-  }
-
-  const { data, error, isLoading, size, setSize, mutate } = useSignalGroupsPaginated(filterParams)
-
-  const groups = data ? data.flatMap((page) => page.groups) : []
-  const hasMore = data ? data.at(-1)?.has_more ?? false : false
-  // A background poll also validates; only a requested page that has not arrived is loading more.
-  const isLoadingMore = !error && size > (data?.length ?? 0)
-
-  return (
-    <section aria-label="Signal groups" className="overflow-hidden rounded-md border bg-card">
-      <div className="flex flex-wrap items-center gap-2 border-b p-3">
-        <NativeSelect
-          className="w-full sm:w-40"
-          aria-label="Status"
-          value={status}
-          onChange={(event) => handleStatusChange(event.target.value)}
-        >
-          {STATUS_OPTIONS.map((opt) => (
-            <NativeSelectOption key={opt.value} value={opt.value}>
-              {opt.label}
-            </NativeSelectOption>
-          ))}
-        </NativeSelect>
-
-        <NativeSelect
-          className="w-full sm:w-52"
-          aria-label="Vector"
-          value={vector}
-          onChange={(event) => handleVectorChange(event.target.value)}
-        >
-          {VECTOR_OPTIONS.map((opt) => (
-            <NativeSelectOption key={opt.value} value={opt.value}>
-              {opt.label}
-            </NativeSelectOption>
-          ))}
-        </NativeSelect>
-
-        {hasActiveFilters && (
-          <Button variant="ghost" size="sm" onClick={clearFilters} className="text-muted-foreground">
-            Clear filters
-          </Button>
-        )}
-      </div>
-
-      {isLoading && !error ? (
-        <LoadingRows label="Loading signal groups" rows={5} />
-      ) : error ? (
-        <ErrorState
-          title="Unable to load signal groups"
-          detail="Signal groups could not be refreshed. Correlation continues on the controller; retry to reload this list."
-          onRetry={() => { void mutate() }}
-        />
-      ) : groups.length === 0 ? (
-        <EmptyState
-          title={hasActiveFilters ? "No matching signal groups" : "No signal groups yet"}
-          description={hasActiveFilters ? "Nothing matches this status and vector. Clear the filters to see every group." : "Signal groups will appear here when events are correlated."}
-          action={hasActiveFilters ? <Button variant="outline" size="sm" onClick={clearFilters}>Clear filters</Button> : undefined}
-        />
-      ) : (
-        <>
-          <Table>
-            <TableHeader>
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Status</TableHead>
-                <TableHead>Victim IP</TableHead>
-                <TableHead>Vector</TableHead>
-                <TableHead className="text-right">Confidence</TableHead>
-                <TableHead className="text-right">Sources</TableHead>
-                <TableHead className="text-right">Created</TableHead>
-                <TableHead className="text-right">Window</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {groups.map((group) => (
-                <TableRow key={group.group_id}>
-                  <TableCell>
-                    <SignalGroupStatusBadge status={group.status} corroborated={group.corroboration_met} />
-                  </TableCell>
-                  <TableCell>
-                    <Link href={`/correlation/groups/${group.group_id}`} className="rounded-sm font-mono hover:underline">
-                      {group.victim_ip}
-                    </Link>
-                  </TableCell>
-                  <TableCell className="text-muted-foreground">{group.vector.replaceAll("_", " ")}</TableCell>
-                  <TableCell numeric>
-                    <ConfidenceDisplay confidence={group.derived_confidence} />
-                  </TableCell>
-                  <TableCell numeric>{group.source_count}</TableCell>
-                  <TableCell numeric className="text-muted-foreground">
-                    <time dateTime={group.created_at} title={formatTime(group.created_at)}>{formatRelative(group.created_at)}</time>
-                  </TableCell>
-                  <TableCell numeric className="text-muted-foreground">
-                    {group.status === "open"
-                      ? <>
-                          <time dateTime={group.window_expires_at} className="text-foreground">{formatRelative(group.window_expires_at)}</time>
-                          <span className="block whitespace-nowrap text-xs">{formatTime(group.window_expires_at)}</span>
-                        </>
-                      : MISSING}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-
-          {hasMore && (
-            <div className="border-t p-3">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setSize(size + 1)}
-                disabled={isLoadingMore}
-                className="w-full"
-              >
-                {isLoadingMore ? (
-                  <>
-                    <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                    Loading…
-                  </>
-                ) : (
-                  "Load more"
-                )}
-              </Button>
-            </div>
-          )}
-        </>
-      )}
-    </section>
-  )
+  return <span className="flex items-center gap-2 whitespace-nowrap"><StatusDot tone={tone} />{label}</span>
 }
 
-/** Below 50% reads as a warning; 80% and above is emphasised. Confidence is evidence, not status. */
-function ConfidenceDisplay({ confidence }: { confidence: number }) {
-  let colorClass = "text-muted-foreground"
+/** How long an open group still takes reports. */
+function Wait({ group }: { group: SignalGroup }) {
+  const left = useEverySecond((now) => (Date.parse(group.window_expires_at) > now ? timeLeftWords(group.window_expires_at, now) : "Time is up"))
 
-  if (isConfidence(confidence)) {
-    if (confidence >= 0.8) colorClass = "font-medium text-foreground"
-    else if (confidence >= 0.5) colorClass = "text-foreground"
-    else colorClass = "text-warning"
-  }
+  return group.status === "open" ? <span className="whitespace-nowrap tabular-nums">{left}</span> : <span className="text-muted-foreground">Closed</span>
+}
 
-  return <span className={colorClass}>{formatConfidence(confidence)}</span>
+const columnsOf = (names: Names): Column<SignalGroup>[] => [
+  { label: "Status", className: "w-40", cell: (group) => <State group={group} /> },
+  {
+    label: "Address", isMain: true, cell: (group) => <Address>{group.victim_ip}</Address>, says: (group) => vectorName(group.vector),
+    after: (group) => <span className="truncate text-muted-foreground @max-2xl:hidden">{names.byAddress.get(group.victim_ip)?.service}</span>,
+    below: (group) => <><State group={group} /><span className="truncate">{vectorName(group.vector)}</span></>,
+  },
+  { label: "Attack", className: "w-40 max-w-40", cell: (group) => <Name>{vectorName(group.vector)}</Name> },
+  { label: "Detectors", className: "w-28 text-right tabular-nums @max-4xl:hidden", cell: (group) => group.source_count },
+  { label: "Confidence", className: "w-28 text-right tabular-nums", cell: (group) => <Confidence value={group.derived_confidence} /> },
+  { label: "Waits for reports", className: "w-40 text-right @max-3xl:hidden", cell: (group) => <Wait group={group} /> },
+]
+
+/** What the detectors reported together, attack by attack. */
+export function GroupsTab() {
+  const { values, isFiltered, change, clear, selected, select } = useUrlFilters(FILTERS, DEFAULTS)
+  const router = useRouter()
+  const names = useNames()
+  const { data: open, error: openError } = useSignalGroups(OPEN_GROUPS)
+  const columns = useMemo(() => columnsOf(names), [names])
+  const list = useList(sourceOf(values), values)
+
+  return (
+    <WithDetails
+      id={selected}
+      onSelect={select}
+      onOpenPage={() => router.push(`/correlation/groups/${selected}`)}
+      panel={selected === null ? null : (props) => <GroupPanel key={selected} id={selected} group={list.rows?.find((group) => group.group_id === selected)} {...props} />}
+    >
+      <PageHeader title="Attacks" note={<>Reports of one attack from all detectors together.{openError ? " How many are open now is not known." : open ? ` ${open.has_more ? "More than " : ""}${open.count} ${open.count === 1 ? "is" : "are"} open now.` : ""}</>} />
+      <Filters onClear={isFiltered ? clear : null}>
+        <SelectFilter label="Status" value={values.status} options={STATUS_OPTIONS} onChange={(status) => change({ status })} />
+        <SelectFilter label="Attack" value={values.vector === "all" ? "" : values.vector} options={VECTOR_OPTIONS} onChange={(vector) => change({ vector })} />
+        <SinceFilter value={values.since} onChange={(since) => change({ since })} />
+      </Filters>
+      <List
+        name={values.status === "open" ? "open attacks" : "attacks"} list={list} columns={columns} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={isFiltered ? clear : null}
+        empty={{ title: "No attack is open now", detail: "An attack is open while more reports of it can arrive.", action: <Button variant="outline" size="sm" onClick={() => change({ status: "all" })}>Show all attacks</Button> }}
+        failure={(error) => apiErrorMessage(error, "Detectors can still send reports.")}
+      />
+    </WithDetails>
+  )
 }

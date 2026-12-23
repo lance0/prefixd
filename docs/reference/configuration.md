@@ -1152,7 +1152,7 @@ correlation:
 | `fields.bps` / `fields.pps` | no | JSONPath | Numbers |
 | `fields.confidence` | no | JSONPath | Number; scaled via `confidence_scale`, clamped to `[0,1]` |
 | `fields.source_id` | no | JSONPath | String/number; becomes `event_id` with optional prefix |
-| `fields.top_dst_ports` | no | JSONPath | On bans, select one array of integer destination ports (0–65535). Missing, `null` or `[]` means no ports reported. A bad entry or multiple matches reject the event. Ignored on unban. |
+| `fields.top_dst_ports` | no | JSONPath | On bans, select one array of integer destination ports (0–65535). Missing, `null` or `[]` means no ports reported. `0` means fragments or unknown and never becomes a rule port. A bad entry or multiple matches reject the event. Ignored on unban. |
 | `fields.top_src_ports` | no | JSONPath | Same format and ban-only checks as `top_dst_ports`. Report at most 64 UDP source ports in detector rank order. Policy keeps ports in the [reflector-port library](#amplification) |
 | `fields.action` | no | JSONPath | `ban` (default) or `unban` |
 | `vector_map` | no | map | Raw detector string → prefixd vector name (`udp_flood`, `udp_amplification`, `syn_flood`, `ack_flood`, `icmp_flood`, `unknown`) |
@@ -2199,6 +2199,21 @@ previous running playbooks.
 A `police` action divides `rate_bps` across [destination chunks](api.md#destination-ports-and-splitting).
 A `rules` step sets `rate_bps` per rule instead.
 
+A `udp_flood` rule with destination ports matches only the first fragment of a
+fragmented UDP datagram: later fragments carry no UDP header, and
+[RFC 8955 section 4.2.2.4](https://www.rfc-editor.org/rfc/rfc8955.html#section-4.2.2.4)
+never matches a port component against them. prefixd does not add a second
+rule for fragments. Where a detector reports port `0` for fragments or unknown
+ports, policy removes it before service allowed-port filtering, the eight-port
+limit and rule splitting, so `[0]` behaves like no reported destination ports.
+Playbook selection sees the same no-ports sample: `[0]` skips playbooks with
+`require_top_ports: true` and can select a later, broader playbook, including a
+blackhole; `allowed_ports` filters reported ports and does not limit that
+portless sample. Set `require_top_ports: true` where a portless report must not
+select the playbook, and preview `[0]` for each source and size limit. The
+[API reference](api.md#destination-ports-and-splitting) describes the stored
+`port_zero_reported` flag.
+
 ### Prefix playbooks
 
 A `scope: prefix` playbook handles detector events whose `victim_ip` is a CIDR.
@@ -2664,9 +2679,15 @@ read only at startup; the response's `restart_required` lists the ones that
 differ from the running settings. Reload still refuses inline `alerting` that
 the next startup would refuse.
 
-- Startup adds `safelist.prefixes` entries but never deletes them, so removing
-  one from the file does not remove it on restart; use
-  `DELETE /v1/safelist/{prefix}`.
+- Each process adds `safelist.prefixes` the first time it holds the controller
+  fence, before accepting bans or reconciling. A standby waits until takeover.
+  It skips prefixes deleted since it started, even if they remain in the
+  file. Reconnecting does not repeat the import. For permanent removal,
+  delete the stored entry with `DELETE /v1/safelist/{prefix}` and remove it
+  from every controller's file before restarting. With blackholes enabled,
+  startup requires at least one configured or stored entry.
+  If an import fails, check the log's `cause` and PostgreSQL `sqlstate`
+  (when available).
 - Before changing `pop`, the BGP speaker target or `mode`, follow the
   [upgrade guide](../how-to/upgrading.md#speaker-ownership-upgrade).
 - `restart_required` compares file contents only; it does not detect changed

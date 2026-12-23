@@ -1,0 +1,129 @@
+# When does a leased rule disappear during an outage?
+
+Run `just check-leases` from the repository root. CI and `just check-formal`
+include it. `just check-leases-deep` explores a longer clock without the
+controls. Both use the [pinned TLC launcher](../tlc.sh) and the same
+[requirements](../rule-ownership/README.md) as the ownership check. Set
+`TMPDIR` for state files or `SHOW_TRACES=1` to print expected failures.
+
+## Which deadline counts?
+
+One rustbgpd injection lease covers the owner's leased FlowSpec and blackhole
+routes. Let `L` be its duration and `M = max(L, reconciliation interval + L/3)`.
+A keeper sends a renewal only if the **end** of the RPC budget, `now + L/3`,
+fits within its local `renew_until + M`. With acceptance inside that budget,
+the lease expires by `renew_until + M + L`. Allow RIB queue lag for removal.
+See [ADR 003](../../docs/adr/003-fail-open-ttl.md) and the
+[speaker reference](../../docs/reference/speaker-backends.md#injection-lease).
+
+`Gone` checks the speaker against the latest deadline the owner's leased rows
+had in storage, including the deadline before a deferral or withdrawal. The
+model tracks that maximum at database visibility, independently of the
+keeper's notifications. A short rule can last as long as a longer sibling.
+`Published` checks each bound against deadlines evidenced by the initial
+rows, successful snapshots and acknowledged writes. In the only case that
+raises a deadline there is one reader. An empty runtime read uses the read
+time instead; the withdrawal case reaches empty only after the speaker delete.
+
+### Why the hold deadline is too early
+
+The [ADR 036 limits](../../docs/adr/036-unban-hold.md#5-bounds) must both
+produce counterexamples to expiry by `hold + M + L`:
+
+- `StandbyLimit`: a standby adopts the original deadline. The active process
+  commits a shorter hold. Database access fails before the standby learns of
+  it. Only the standby sends renewals in this case.
+- `LateLimit`: the active process assumes a timed-out COMMIT succeeded and
+  lowers its bound. A new read still sees the old row and publishes it. The
+  COMMIT then lands and the database becomes unavailable.
+
+In either case a successful inventory publication that sees the deferral
+restores the shorter bound (`Fresh`). If it arrives by the hold deadline,
+`Restored` also checks speaker expiry by the stricter limit. A later read
+cannot take back time already granted. `NoRecovery` must fail in both cases,
+including after the old read in the late-COMMIT case.
+
+## Steps and code
+
+The [model](Leases.tla) starts with one installed rule and a live lease.
+The [settings](Leases.cfg) select the outage case by default. The
+[runner](check.sh) checks separate families of interleavings.
+
+| Actions | Counterpart |
+| --- | --- |
+| `Read`, `Publish`, `ReadFails` | [Reconciler](../../src/scheduler/reconcile.rs) `observe_leased_intent`, [repository](../../src/db/repository.rs) `active_mitigation_inventory`, [keeper](../../src/domain/lease.rs) `intent_generation`, `observe_intent_expiry_if` and `publish_read`. One outstanding snapshot per process. A local lowering invalidates a pending read. |
+| `Extend`, `ExtensionLands`, `Acknowledge`, `LoseReply`, `Rollback` | `extend_mitigation_for_event`, `observe_leased_write`. The transaction may become visible before or after a lost reply. A successful write protects its deadline through the next publication. |
+| `Defer`, `DeferralLands`, `Lower`, `Rollback` | `begin_unban_plan`, [commit_unban_plan](../../src/api/handlers.rs), `observe_deferred_expiry`. A timeout after dispatch lowers the local bound even if the transaction later aborts. |
+| `Withdraw`, `Delete`, `Finish` | `begin_withdrawal`, `complete_withdrawal`, `finish_withdrawal`. A pending request alone does not remove a route. |
+| `Outage`, `Reconnect` | Loss and return of database access around inventory reads. An outstanding snapshot or COMMIT can still finish. |
+| `LoseFence`, `Takeover` | [Fence](../../src/fence.rs) `maintain`, `try_acquire`. Both processes can renew, including the previous holder ([ADR 042](../../docs/adr/042-controller-fence.md)). |
+| `Crash`, `Adopt`, `SeedRead`, `Start` | Process loss, `recover`, [startup](../../src/main.rs) `check_lease_startup_snapshot`, `start_lease_renewals_from_rows` and `seed_from_active_rows`. An RPC can outlive the process. |
+| `Try`, `Deliver`, `Drop`, `Tick` | `run_lease_renewals`, `renew_once`, `stopped_at_bound`, unfenced `renew_lease` and speaker time. A request can land now or one tick later, or fail. |
+| `SpeakerRestart`, `Repair` | Incarnation change observed by `probe_restart`, then successful `sync_announcements_with` or `sync_blackholes_with` and `observe_add_at`. |
+
+## Controls and witnesses
+
+Each switch changes one decision. TLC must exit with an invariant failure
+and name the requested invariant. The runner also requires a successor for
+each action across passing runs.
+
+| Change | Required failure |
+| --- | --- |
+| Remove the cutoff during database loss (before 0.28.0) | `OutageBound` |
+| Reset the bound to startup time on every restart | `LoopBound` after at least two starts |
+| Give an overdue startup row the runtime margin | `StartupStop` |
+| Ignore the RPC budget when testing the cutoff | `Gone` |
+| Raise on an unknown extension or refresh on a failed read | `Published` for each |
+| Forget a write across a stale read or ignore a longer sibling when lowering | `Continuous` for each |
+| Publish a locally invalidated snapshot | `Local` |
+| Keep the old maximum on a fresh standby read | `Fresh`, `Restored` |
+| Accept another incarnation or renew an expired generation | `CurrentPair`, `NoRevival` |
+
+Without mutations, TLC must also find a renewal, a read overlapping a write,
+a takeover with renewal, renewal by a former holder, survival through a short
+outage, lapse after hitting the cutoff in a long outage, repeated starts and
+repair after speaker restart. The `No…` witness invariants deny those histories.
+
+## Bounds and measurements
+
+One tick is `L/3`, `L = 3`, hold deadline 2. Normal and deep runs use original
+deadlines 9 and 13, intervals 2 and 4, margins 3 and 5, and horizons 23 and 29.
+An extension adds 7 to the original deadline. A sibling lasts 2 ticks longer
+than the original. New extensions, withdrawals, speaker restarts and fence loss
+start through tick 1 or 4; reads and outages through tick 3 or 6. Completion
+can come later. Restart loops can continue while the lease lives.
+
+2026-12-23, OpenJDK 21, TLC 1.7.4, four workers for passing runs, one for
+expected failures. Distinct states per passing run; totals sum separate graphs.
+
+| Case | Normal | Deep |
+| --- | ---: | ---: |
+| Healthy extension | 1,307 | 1,832 |
+| Shared lease and hold | 641 | 851 |
+| Outage and recovery | 2,240 | 3,428 |
+| Extension and lost reply | 13,482 | 18,726 |
+| Withdrawal | 9,460 | 16,286 |
+| Speaker restart | 1,477 | 2,148 |
+| Controller restart loop | 2,746 | 3,948 |
+| Late commit | 18,270 | 26,274 |
+| Standby | 10,248 | 14,760 |
+| Two controllers and handoff | 932,858 | 1,470,847 |
+| Total | 992,729 | 1,559,100 |
+| Recipe wall time | 56 s | 40 s |
+
+The normal recipe includes 12 guard switches, both documented limits and the
+witnesses. Both recipes reached all 28 actions.
+
+`Continuous` assumes a running controller with a timely attempt each tick,
+a reachable speaker, and a write and its notification within the same tick.
+It checks uninterrupted presence through live intent in the healthy and shared
+cases. No continuity claim covers a crash, unknown commit or speaker restart.
+
+These are bounded safety checks, not a proof of Rust, PostgreSQL or rustbgpd.
+Each case has at most one changing row and one transaction. The handoff case
+uses two independent keepers; the shared case uses two deadlines on one lease.
+The model does not combine every fault, model SQL locks, delayed adds or deletes,
+lease-duration changes, empty startup inventories, clock skew, confirmation
+probes, or RPC acceptance beyond the assumed budget. It does not establish
+scheduler fairness, router enforcement or cleanup of unleased routes. The
+[ownership model](../rule-ownership/README.md) covers late route operations.

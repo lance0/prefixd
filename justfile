@@ -17,11 +17,18 @@ check-rule-ownership:
 check-open-attacks:
     bash formal/open-attacks/check.sh
 
-# The same model with larger bounds. Takes about 20 minutes and 1 GB in TMPDIR.
+# The same model with larger bounds. Takes about 30 minutes and 2 GB in TMPDIR.
 check-open-attacks-deep:
     bash formal/open-attacks/check.sh deep
 
-check-formal: check-rule-ownership check-open-attacks
+# Check owner-wide lease deadlines, including the ADR 036 limits.
+check-leases:
+    bash formal/leases/check.sh
+
+check-leases-deep:
+    bash formal/leases/check.sh deep
+
+check-formal: check-rule-ownership check-open-attacks check-leases
 
 # Run substantive code pre-PR checks sequentially; Docker is required.
 gate:

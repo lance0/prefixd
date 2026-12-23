@@ -1,9 +1,11 @@
 import { screen } from "@testing-library/react"
-import { describe, expect, it } from "vitest"
+import { beforeEach, describe, expect, it } from "vitest"
 import IpHistoryPage from "@/app/(dashboard)/ip-history/page"
-import { json, renderApp, useFakeController } from "./support/fake-controller"
+import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
+
+beforeEach(() => signIn(controller, "credentials", operatorResponse("viewer")))
 
 function serveHistory(body: { code?: string; error: string }, status: number) {
   controller.route("GET", "/v1/ip/not-an-ip/history", () => json(body, status))
@@ -12,10 +14,10 @@ function serveHistory(body: { code?: string; error: string }, status: number) {
 describe("IP history error messages", () => {
   it("asks for a valid IP address only for a coded 400 validation failure", async () => {
     serveHistory({ code: "validation_failed", error: "invalid request" }, 400)
-    renderApp(<IpHistoryPage />, { url: "/ip-history?ip=not-an-ip", withoutAuth: true })
+    renderApp(<IpHistoryPage />, { url: "/ip-history?ip=not-an-ip" })
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Enter a valid IP address and try again.")
-    expect(screen.getByRole("alert")).not.toHaveTextContent("Retry, or check that the controller API is reachable.")
+    expect(await screen.findByRole("alert")).toHaveTextContent("Enter one valid IP address, without a prefix length.")
+    expect(screen.getByRole("alert")).not.toHaveTextContent("Its rules stay as they are.")
   })
 
   it.each([
@@ -24,10 +26,10 @@ describe("IP history error messages", () => {
     ["fallback status", 422, { code: "validation_failed", error: "invalid request" }],
   ] as const)("keeps the generic message for a %s response", async (_label, status, body) => {
     serveHistory(body, status)
-    renderApp(<IpHistoryPage />, { url: "/ip-history?ip=not-an-ip", withoutAuth: true })
+    renderApp(<IpHistoryPage />, { url: "/ip-history?ip=not-an-ip" })
 
     const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("Retry, or check that the controller API is reachable.")
-    expect(alert).not.toHaveTextContent("Enter a valid IP address and try again.")
+    expect(alert).toHaveTextContent("Its rules stay as they are.")
+    expect(alert).not.toHaveTextContent("Enter one valid IP address, without a prefix length.")
   })
 })

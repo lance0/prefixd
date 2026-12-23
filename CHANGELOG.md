@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Destination port 0 means fragments or unknown](docs/how-to/upgrading.md#destination-port-0).**
+  Detector reports no longer create a rule for port 0. A report with only port
+  0 now skips playbooks with `require_top_ports: true` and can match a later,
+  broader playbook, including a blackhole. Before upgrading, preview a report
+  without ports for every source and size limit: it shows the new result.
+  Existing rules stay unchanged, and manual port 0
+  rules remain allowed.
 - **[Check scripts for protection loss refusals](docs/how-to/upgrading.md#review-protection-loss).**
   Broad safelist additions and large inventory losses now need confirmation.
   Handle HTTP 409 or `prefixdctl` exit 12. A refusal leaves all sections running
@@ -679,6 +686,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     log and the address history are in **History**, alerting is **Settings →
     Alerts**, and the running settings, the speaker and its peers are in
     **Settings → System**.
+- **Reports, Changes, One address and Attacks have the new look.** Each is one
+  list, newest first, with one row of filters and the details beside it, as in
+  Rules. On a phone the table becomes rows of two lines.
+  - The filters are in the address of the page, so a reload, Back and a shared
+    link keep them. One click clears them. Old links keep working.
+  - **Load more** replaces page numbers, up to the newest 1,000 rows, and the
+    list says when there are older ones. Every refresh reads all shown rows
+    again, so a late row or a changed result appears: every 5 seconds for up to
+    100 rows and every 15 for more, and always every 15 in **Changes**. Loading,
+    nothing there, nothing for these filters, a failed read and old data each
+    look different.
+  - **Reports** names every outcome. For an outgoing attack it shows the rate
+    that the address sends, and the details show both directions.
+  - **Changes** lets the controller filter, so a search covers the whole audit
+    log and not only the loaded page. The columns can no longer be sorted.
+  - **One address** shows reports and rules in one list, up to 1,000 of each,
+    and says when there can be older ones. A link to a rule or report of another
+    address says so instead of showing it here.
+  - The CSV files have new columns after the old ones: `action`, `direction`,
+    `outgoing_bps` and `outgoing_pps` for reports, `victim_ip` and `reason` for
+    changes.
 - **Clearer forms to add a rule.** **Add rule**, the custom rule and the
   blackhole say in plain words what will be added, for how long, and what
   happens to the traffic. **Mitigate now** is now **Add rule**.
@@ -907,6 +935,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Detector reports with destination port 0 no longer make a port 0 rule.**
+  Flow records use 0 for fragments or unknown ports, which a FlowSpec port
+  component never matches. Policy removes 0 before allowed-port filtering,
+  the eight-port limit and rule splitting, so a report of only 0 behaves like
+  no ports. The event keeps the reported list, and `port_coverage` records
+  `port_zero_reported` when a destination-port outcome is stored and cannot
+  cover non-first fragments. Manual rules on port 0 are unchanged. See
+  [upgrade notes](docs/how-to/upgrading.md#destination-port-0).
+- IP history and incident reports name the customer of an address from its
+  configured prefix as well as from listed service assets. A report by
+  mitigation ID follows the saved customer and keeps a saved service ID; the
+  service name appears only when the inventory lists that ID under that saved
+  customer.
+- A standby no longer adds its configured safelist to the active controller's
+  database at startup. It imports once before accepting bans or reconciling
+  on takeover, skipping entries deleted since the standby started. A later
+  reconnect does not restore deleted entries.
 - FastNetMon Community retries bans and unbans through controller restarts
   and gateway failures. An unban cancels matching waiting bans, except
   that outgoing unbans preserve incoming bans.
@@ -924,6 +969,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Aborted rustbgpd reads report a changed speaker view** instead of blaming
   local intent. `prefixd_rustbgpd_read_aborts_total` separates aborts that
   a restart recovered from those that ended in a failed read.
+- **Overview and Live tell outgoing attacks apart.** They no longer say that an
+  attack is reported on an address that sends it, and they say when the rule for
+  a new attack is not known yet.
+  When a detector ends an outgoing attack, an incoming one on the same address
+  stays open, as its rule does.
 - **The dashboard shows a rule change at once.** After a withdrawal or a message
   from the live feed, it could show a list that it had asked for just before.
 - **Two rules that match the same traffic no longer make a ban partially
@@ -1261,6 +1311,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **[Run a standby and restore a backup](docs/how-to/failover-and-backup.md).**
+  The guide includes a local drill for controller loss, PostgreSQL outages,
+  replica promotion and recovery with live speaker rules.
 - **Compare controller stop behavior by rule kind and lease.**
   [Controller stop and failure behavior](docs/reference/speaker-backends.md#controller-stop-and-failure-behavior)
   covers FlowSpec and blackhole rules on rustbgpd and GoBGP across a controller

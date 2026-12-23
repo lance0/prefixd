@@ -12,11 +12,9 @@ import { openAddRule } from "@/lib/add-rule"
 import { formatConfidence } from "@/lib/confidence"
 import { ALL_PAGES, LIVE, pagesFor, WALL } from "@/lib/navigation"
 import { ruleWords } from "@/lib/rule-words"
+import { isSearchable, SEARCH_MAX_BYTES } from "@/lib/search-text"
 
 const RESULTS = 5
-
-/** The controller refuses a longer search. */
-const MAX_BYTES = 256
 
 /** Waits for a pause in typing before it asks the controller. */
 const PAUSE_MS = 200
@@ -31,10 +29,6 @@ interface Result {
 interface ResultGroup {
   value: string
   items: Result[]
-}
-
-function searchable(text: string): boolean {
-  return text !== "" && !text.includes("\0") && new TextEncoder().encode(text).length <= MAX_BYTES
 }
 
 function isAddress(text: string): boolean {
@@ -73,7 +67,7 @@ function SearchBody({ close }: { close: () => void }) {
   const [typed, setTyped] = useState("")
   const text = typed.trim()
   const asked = usePaused(text)
-  const valid = searchable(asked)
+  const valid = asked !== "" && isSearchable(asked)
   const rules = useMitigations(valid ? { q: asked, limit: RESULTS } : null)
   const reports = useEvents(valid ? { q: asked, limit: RESULTS } : null)
   // Until the answer for this text is here, rows of the last text must not look like it.
@@ -157,9 +151,9 @@ function SearchBody({ close }: { close: () => void }) {
   ].filter((group) => group.items.length > 0)
 
   const failed = answered ? [...(rules.error ? ["Rules"] : []), ...(reports.error ? ["Reports"] : [])] : []
-  const waiting = text !== "" && searchable(text) && (!answered || rules.isLoading || reports.isLoading)
+  const waiting = text !== "" && isSearchable(text) && (!answered || rules.isLoading || reports.isLoading)
 
-  const status = text !== "" && !searchable(text) ? "This text is too long to search for."
+  const status = text !== "" && !isSearchable(text) ? "This text is too long to search for."
     : failed.length > 0 ? `${failed.join(" and ")} could not be searched. There may be matches.`
       : waiting ? "Searching…"
         : text !== "" && groups.length === 0 ? "Nothing found." : ""
@@ -180,7 +174,7 @@ function SearchBody({ close }: { close: () => void }) {
       <Autocomplete.Input
         aria-label="Search"
         placeholder="Address, rule, report or page"
-        maxLength={MAX_BYTES}
+        maxLength={SEARCH_MAX_BYTES}
         className="h-12 w-full shrink-0 border-b bg-transparent pr-14 pl-4 text-base outline-hidden placeholder:text-muted-foreground"
       />
       <Autocomplete.Status className="px-4 text-muted-foreground not-empty:pt-4">{status}</Autocomplete.Status>

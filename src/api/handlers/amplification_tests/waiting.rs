@@ -356,6 +356,56 @@ async fn a_renewal_reports_the_ports_it_omits() {
     }
 }
 
+/// A renewal of a destination-port rule reports Port 0 once, in the warning,
+/// the stored reason and the recorded coverage.
+#[tokio::test]
+async fn a_renewal_reports_port_zero_once() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (f, _) = waiting(BOOKS, |_| {});
+    let ported = |id: &str, bps: i64| {
+        let mut input = sized_event(id, "a", Some(bps));
+        input.victim_ip = "203.0.113.30".into();
+        input.top_dst_ports = Some(vec![0, 53]);
+        input
+    };
+    let earned = ban(&f, ported("s1", 5)).await.unwrap();
+    assert_eq!(earned.status, "accepted", "{earned:?}");
+    let renewed = ban(&f, ported("l1", 5000)).await.unwrap();
+    assert_eq!(renewed.status, "extended", "{renewed:?}");
+    assert_eq!(renewed.mitigation_ids, earned.mitigation_ids);
+    let warning = renewed.warning.unwrap();
+    assert_eq!(
+        warning
+            .matches("Port 0 was reported (fragments or unknown ports)")
+            .count(),
+        1,
+        "{warning}"
+    );
+    assert!(
+        warning.contains("destination ports: extended [53]"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("do not cover non-first fragments"),
+        "{warning}"
+    );
+    let outcome = stored(&f, "a", "l1").await.outcome;
+    let reason = outcome.outcome_reason.unwrap();
+    assert_eq!(
+        reason
+            .matches("Port 0 was reported (fragments or unknown ports)")
+            .count(),
+        1,
+        "{reason}"
+    );
+    assert!(reason.contains(&warning), "{reason}");
+    let coverage = outcome.port_coverage.unwrap();
+    assert!(coverage.port_zero_reported);
+    assert!(
+        coverage.omitted.is_empty() && coverage.refused.is_empty() && coverage.unknown.is_empty()
+    );
+}
+
 /// Each row differs from a renewable one in one respect.
 #[tokio::test]
 async fn only_a_live_rule_this_source_earned_is_renewed() {

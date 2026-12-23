@@ -13,6 +13,7 @@ import { useWebSocket } from "@/hooks/use-websocket"
 import { getAllMitigations, getEvents, type Event, type Mitigation, type SignalGroup } from "@/lib/api"
 import { attackKey } from "@/lib/attack-rates"
 import { mergeRefusals, RECENT_REPORT_MS, REFUSED_OR_OVER, refusedAttacks, reportsCover, waitingAttack, type WaitingAttack } from "@/lib/attacks"
+import { controllerNow } from "@/lib/controller-clock"
 import { resolveCorroborationRequirement } from "@/lib/corroboration"
 import { STALE_AFTER_MS } from "@/lib/freshness"
 import { rowsAreStale, ruleState, type RuleState, type RuleStateContext } from "@/lib/rule-state"
@@ -23,6 +24,8 @@ const NO_EVENTS: Event[] = []
 
 interface LiveRules {
   mitigations: Mitigation[]
+  /** Controller time when they were asked for: a rule that was made after it can be missing. */
+  askedAt: number
   /** Monotonic browser clock. */
   receivedAt: number
 }
@@ -45,6 +48,7 @@ let loaded = new Map<string, { text: string; mitigation: Mitigation }>()
 
 /** A rule that did not change keeps its object, so nothing about it is computed or drawn again. */
 async function fetchLiveRules(): Promise<LiveRules> {
+  const startedAt = performance.now()
   const rows = await getAllMitigations({ status: ["active", "escalated", "withdrawing"] })
   const next: typeof loaded = new Map()
 
@@ -55,8 +59,10 @@ async function fetchLiveRules(): Promise<LiveRules> {
   }
 
   loaded = next
+  const receivedAt = performance.now()
 
-  return { mitigations: Array.from(next.values(), (row) => row.mitigation), receivedAt: performance.now() }
+  // Worked out afterwards, because the first answer sets the clock.
+  return { mitigations: Array.from(next.values(), (row) => row.mitigation), askedAt: controllerNow() - (receivedAt - startedAt), receivedAt }
 }
 
 const lastStates = new WeakMap<Mitigation, RuleState>()
@@ -81,6 +87,8 @@ export interface NowView {
   /** `failed` before the first answer, `stale` after 15 seconds without one. */
   status: "loading" | "failed" | "stale" | "current"
   rules: LiveRule[]
+  /** Controller time when the rules were asked for, or null before the first answer. */
+  rulesAskedAt: number | null
   /** Attacks that have no rule because the controller waits for more detectors. */
   waiting: { group: SignalGroup; attack: WaitingAttack }[]
   /**
@@ -158,6 +166,7 @@ export function useNow(): NowView {
   return {
     status: !list.data ? (list.error ? "failed" : "loading") : rowsAreStale(freshness) ? "stale" : "current",
     rules: rows.map((mitigation) => ({ mitigation, state: steadyState(mitigation, context) })),
+    rulesAskedAt: list.data?.askedAt ?? null,
     // Without the rules nobody knows that an attack has none.
     waiting: list.data ? waiting : [],
     refused: list.data ? refused : [],
