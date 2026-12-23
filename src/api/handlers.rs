@@ -2073,20 +2073,23 @@ async fn complete_unban_targets(
             "{completed} of {total} deletes completed; the rest are pending: unban deadline elapsed"
         ))
     };
+    let start_by = deadline - UNBAN_END_RESERVE;
     for (completed, request) in requests.into_iter().enumerate() {
         turn.ensure()?;
-        // Reserve the end window inside the request deadline before starting a target.
-        if Instant::now() + UNBAN_END_RESERVE > deadline {
+        // Queueing for this turn must leave the end reserve intact. A ready
+        // lock can win timeout_at even when the waiter wakes past the cutoff.
+        let Ok(guard) = timeout_at(start_by, state.mitigation_lock.clone().lock_owned()).await
+        else {
+            failure = Some(deadline_failure(completed));
+            break;
+        };
+        turn.ensure()?;
+        if Instant::now() > start_by {
             failure = Some(deadline_failure(completed));
             break;
         }
         let mitigation_id = request.mitigation_id;
         let attempt = async {
-            let guard = state.mitigation_lock.clone().lock_owned().await;
-            turn.ensure()?;
-            if Instant::now() >= deadline {
-                return Err(PrefixdError::DatabaseBudgetExceeded);
-            }
             let repo = withdrawal_repo(state)?;
             let turn = turn.clone();
             // The HTTP waiter can time out, but must not cancel a delete or

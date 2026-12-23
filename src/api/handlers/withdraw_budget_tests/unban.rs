@@ -431,6 +431,47 @@ async fn saved_withdrawal(f: &Fixture, id: Uuid) -> crate::domain::WithdrawalReq
 }
 
 #[tokio::test]
+async fn queued_target_cannot_spend_the_end_reserve() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let f = detector(&pool).await;
+    let ids = ban(&f, "start", VICTIM, &[123]).await;
+    let request = saved_withdrawal(&f, ids[0]).await;
+    let event_id = stored_unban_event(&f, "end").await;
+    let turn = f.state.fence.begin_turn().unwrap();
+    let guard = f.state.mitigation_lock.lock().await;
+    tokio::time::pause();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(13);
+    let mut call = std::pin::pin!(complete_unban_targets(
+        &f.state,
+        event_id,
+        UnbanTargets {
+            ids,
+            requests: vec![request.clone()],
+            deferred: false,
+        },
+        None,
+        &turn,
+        deadline,
+    ));
+    assert!(futures_util::poll!(&mut call).is_pending());
+    // A ban returns the lock inside the two seconds reserved for the outcome.
+    tokio::time::advance(Duration::from_millis(11_100)).await;
+    drop(guard);
+    tokio::time::resume();
+    let (_, failure) = call.await.unwrap();
+    assert_eq!(f.speaker.all_deletes(), 0);
+    assert!(matches!(
+        failure,
+        Some(PrefixdError::WithdrawalIncomplete(_))
+    ));
+    assert_eq!(unban_outcome(&pool, "end").await.as_deref(), Some("failed"));
+    let pending = f.repo.pending_withdrawals(None).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].operation_id, request.operation_id);
+}
+
+#[tokio::test]
 async fn last_delete_finishing_after_deadline_is_success_with_outcome() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (_container, pool) = postgres().await;
