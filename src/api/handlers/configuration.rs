@@ -82,14 +82,21 @@ fn config_write_refused(section: &'static str, error: ConfigWriteError) -> Respo
     }
 }
 
+#[derive(Default, Deserialize, ToSchema)]
+pub struct ReloadRequest {
+    /// Digest from the last protection_loss_unconfirmed response.
+    confirm_protection_loss: Option<String>,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct ReloadResponse {
+    protection: crate::config::protection::Impact,
     /// Reloaded configuration sections
     reloaded: Vec<String>,
     /// `prefixd.yaml` keys that differ from the running config but take effect only after a restart
     restart_required: Vec<String>,
     /// Playbooks that enforced before this reload and now only observe. The file
-    /// is the operator's own edit, so a reload reports and never refuses.
+    /// is the operator's own edit, so a mode change alone does not block reload.
     observe_switches: Vec<SwitchReport>,
     /// The file switched more than one playbook or also changed others, so
     /// `observe_switches` may lack a playbook or something that takes over.
@@ -98,36 +105,132 @@ pub struct ReloadResponse {
     timestamp: String,
 }
 
+pub(super) fn protection_refused(
+    review: &crate::ProtectionReview,
+    message: &'static str,
+) -> Response {
+    let code = ApiErrorCode::ProtectionLossUnconfirmed;
+    (
+        code.status(),
+        Json(ErrorResponse::new(code, message).with_details(serde_json::json!(review))),
+    )
+        .into_response()
+}
+
+async fn audit_reload(
+    state: &AppState,
+    operator: &str,
+    confirmed: bool,
+    result: &Result<crate::ReloadReport, ReloadError>,
+) {
+    use crate::config::protection::Impact;
+    use crate::observability::{ActorType, AuditEntry};
+    let counts = |impact: &Impact| serde_json::json!({"ipv4":impact.ipv4, "ipv6":impact.ipv6});
+    let (outcome, proposed, applied) = match result {
+        Ok(report) => (
+            "applied",
+            Some(counts(&report.protection)),
+            counts(&report.protection),
+        ),
+        Err(ReloadError::Unconfirmed(review)) => (
+            "refused",
+            Some(counts(&review.impact)),
+            counts(&Impact::default()),
+        ),
+        Err(_) => ("failed", None, counts(&Impact::default())),
+    };
+    let confirmed = confirmed && result.is_ok();
+    let details = serde_json::json!({ "outcome":outcome, "confirmed":confirmed, "proposed":proposed, "applied":applied });
+    tracing::info!(%operator, %details, "configuration reload protection changes");
+    let entry = AuditEntry::new(
+        ActorType::Operator,
+        Some(operator.into()),
+        "config.reload",
+        Some("config"),
+        None,
+        details,
+    );
+    // Bound PostgreSQL lock waits too: a cancelled query must not leave
+    // the pool waiting for a locked audit table. COMMIT can still be ambiguous.
+    let start = tokio::time::Instant::now();
+    let deadline = start + std::time::Duration::from_secs(1);
+    let budget = crate::db::DbBudget::new(Some(start..deadline), std::time::Duration::ZERO);
+    let write = async {
+        let repo = state.repo.clone().for_lifecycle(budget)?;
+        repo.insert_audit(&entry).await?;
+        if let Ok(report) = result {
+            audit_mode_changes(repo.as_ref(), operator, &report.mode_changes).await;
+        }
+        Ok::<_, PrefixdError>(())
+    };
+    match tokio::time::timeout_at(deadline, write).await {
+        Err(_) | Ok(Err(PrefixdError::DatabaseBudgetExceeded)) => {
+            tracing::warn!("configuration reload audit timed out");
+        }
+        Ok(Err(error)) => tracing::warn!(%error, "failed to audit configuration reload"),
+        Ok(Ok(())) => {}
+    }
+}
+
 /// Reload inventory, playbooks, correlation and alerting from disk, all or nothing (admin only)
 #[utoipa::path(
     post,
     path = "/v1/config/reload",
     tag = "config",
+    request_body = Option<ReloadRequest>,
     responses(
         (status = 200, description = "Reloaded sections and restart-required keys", body = ReloadResponse),
+        (status = 400, description = "Invalid confirmation request", body = ErrorResponse),
+        (status = 409, description = "Protection loss requires review. Nothing reloaded. See ProtectionReview in details", body = ErrorResponse),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Admin role required"),
         (status = 422, description = "A required file is missing or a configuration file is unreadable or invalid; running configuration unchanged", body = ErrorResponse),
         (status = 500, description = "Reload failed; running configuration unchanged", body = ErrorResponse),
-        (status = 503, description = "The controller is in standby or lost the fence before publishing; running configuration unchanged", body = ErrorResponse)
+        (status = 503, description = "Standby, fence lost or coverage unknown; running configuration unchanged", body = ErrorResponse)
     )
 )]
 pub async fn reload_config(
     State(state): State<Arc<AppState>>,
     Extension(turn): Extension<Turn>,
     principal: AuthPrincipal,
+    body: axum::body::Bytes,
 ) -> Result<Response, StatusCode> {
     use crate::domain::OperatorRole;
     let operator = require_role(&principal, OperatorRole::Admin)?;
 
-    match state.reload_config_in(&turn).await {
+    let request = if body.is_empty() {
+        ReloadRequest::default()
+    } else {
+        // Serde also accepts positional arrays for structs. Only objects
+        // may carry approval; keep legacy null and unrelated fields inert.
+        match serde_json::from_slice::<Option<ReloadRequest>>(&body) {
+            Ok(None) => ReloadRequest::default(),
+            Ok(Some(request)) if body.trim_ascii_start().starts_with(b"{") => request,
+            _ => {
+                return Ok(validation_failed(vec![
+                    "expected null or a JSON object with optional confirm_protection_loss".into(),
+                ]));
+            }
+        }
+    };
+    let confirmation = request.confirm_protection_loss.as_deref();
+    let result = state.reload_config_in(&turn, confirmation).await;
+    if !matches!(
+        result,
+        Err(ReloadError::Internal(
+            PrefixdError::Standby | PrefixdError::FenceLost
+        ))
+    ) {
+        audit_reload(&state, &operator.username, confirmation.is_some(), &result).await;
+    }
+    match result {
         Ok(report) => {
             crate::observability::CONFIG_RELOADS
                 .with_label_values(&["success"])
                 .inc();
-            audit_mode_changes(&state, &operator.username, &report.mode_changes).await;
             let live = read_live_rules(&state, &report.observe_switches).await;
             Ok(Json(ReloadResponse {
+                protection: report.protection,
                 reloaded: report.reloaded,
                 restart_required: report.restart_required,
                 observe_switches: report_switches(report.observe_switches, &[], live.as_deref()),
@@ -137,12 +240,33 @@ pub async fn reload_config(
             .into_response())
         }
         Err(e) => {
-            tracing::error!(target: "prefixd::api::handlers", error = %e, "reload_config failed");
+            let outcome = if let ReloadError::Unconfirmed(review) = &e {
+                tracing::warn!(
+                    reason = review.reason,
+                    stale = review.stale,
+                    "configuration reload requires protection review"
+                );
+                "refused"
+            } else {
+                tracing::error!(target: "prefixd::api::handlers", error = %e, "reload_config failed");
+                "error"
+            };
             crate::observability::CONFIG_RELOADS
-                .with_label_values(&["error"])
+                .with_label_values(&[outcome])
                 .inc();
             let (status, code) = match e {
-                ReloadError::Internal(e @ (PrefixdError::Standby | PrefixdError::FenceLost)) => {
+                ReloadError::Unconfirmed(review) => {
+                    return Ok(protection_refused(
+                        &review,
+                        "nothing reloaded; review the loss and retry with details.digest as confirm_protection_loss, or restore inventory.yaml and reload to apply the other edits",
+                    ));
+                }
+                ReloadError::Internal(
+                    e @ (PrefixdError::Standby
+                    | PrefixdError::FenceLost
+                    | PrefixdError::StorageUnavailable
+                    | PrefixdError::InvalidStoredSafelist),
+                ) => {
                     return Ok(AppError(e).into_response());
                 }
                 ReloadError::Invalid { .. } => (
@@ -534,7 +658,7 @@ pub async fn update_playbooks(
     if let Err(e) = state.repo.insert_audit(&audit).await {
         tracing::warn!(target: "prefixd::api::handlers", error = %e, "failed to insert audit entry for playbook update");
     }
-    audit_mode_changes(&state, &operator.username, &mode_changes).await;
+    audit_mode_changes(state.repo.as_ref(), &operator.username, &mode_changes).await;
 
     tracing::info!(target: "prefixd::api::handlers",
         operator = %operator.username,
@@ -1283,7 +1407,12 @@ mod tests {
             std::fs::write(dir.path().join("prefixd.yaml"), settings).unwrap();
             example.save(dir.path().join("playbooks.yaml")).unwrap();
             let guard = state.alerting_loaded_at.write().await;
-            let request = reload_config(State(state.clone()), turn(), admin());
+            let request = reload_config(
+                State(state.clone()),
+                turn(),
+                admin(),
+                axum::body::Bytes::new(),
+            );
             answers.push(lose_fence_while_waiting(&state, regain, guard, request).await);
             assert!(state.playbooks.read().await.playbooks.is_empty(), "{code}");
 
@@ -1293,7 +1422,12 @@ mod tests {
             }
 
             // Control: the same files publish within one tenure.
-            let request = reload_config(State(state.clone()), turn(), admin());
+            let request = reload_config(
+                State(state.clone()),
+                turn(),
+                admin(),
+                axum::body::Bytes::new(),
+            );
             assert_eq!(finish(request).await.0, StatusCode::OK);
             assert!(!state.playbooks.read().await.playbooks.is_empty());
         }

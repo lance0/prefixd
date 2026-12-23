@@ -11,10 +11,10 @@ use super::handlers::{
     EventResponse, EventsListResponse, FastNetMonAttackDetails, FastNetMonPayload, HealthResponse,
     IpHistoryResponse, LoginRequest, LoginResponse, MitigationResponse, MitigationsListResponse,
     OperationsHealth, OperatorInfo, OperatorListResponse, PeerSessionEntry, PeerSessionsResponse,
-    PendingWithdrawalAnswer, PublicHealthResponse, ReloadResponse, SignalGroupDetailResponse,
-    SignalGroupsListResponse, TimeseriesResponse, UpdateAlertingRequest, UpdateCorrelationRequest,
-    UpdatePlaybooksRequest, WebhookEventResult, WebhookResponse, WithdrawalBacklogHealth,
-    WithdrawalError, WithdrawalPendingResponse,
+    PendingWithdrawalAnswer, PublicHealthResponse, ReloadRequest, ReloadResponse,
+    SignalGroupDetailResponse, SignalGroupsListResponse, TimeseriesResponse, UpdateAlertingRequest,
+    UpdateCorrelationRequest, UpdatePlaybooksRequest, WebhookEventResult, WebhookResponse,
+    WithdrawalBacklogHealth, WithdrawalError, WithdrawalPendingResponse,
 };
 use crate::correlation::config::{CorrelationConfig, SourceConfig};
 use crate::correlation::engine::{
@@ -216,6 +216,11 @@ use crate::error::ApiErrorCode;
             crate::bgp::GuardedStamp,
             ErrorResponse,
             ApiErrorCode,
+            ReloadRequest,
+            crate::ProtectionReview,
+            crate::config::protection::Impact,
+            crate::config::protection::Delta,
+            crate::config::protection::Sample,
             ReloadResponse,
             ConfigPlaybooksResponse,
             ConfigAlertingResponse,

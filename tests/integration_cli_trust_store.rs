@@ -101,7 +101,17 @@ async fn http_and_database_commands_work_without_ca_certificates() {
         "--reason",
         "test",
     ];
-    let ran = prefixdctl(&empty, database, &add).await;
+    let review = prefixdctl(&empty, database, &add).await;
+    assert_eq!(review.code, Some(12), "{}", review.stderr);
+    let digest = review
+        .stderr
+        .trim_end()
+        .rsplit_once("--confirm-protection-loss '")
+        .and_then(|(_, value)| value.strip_suffix('\''))
+        .unwrap();
+    let mut confirmed = add.to_vec();
+    confirmed.extend(["--confirm-protection-loss", digest]);
+    let ran = prefixdctl(&empty, database, &confirmed).await;
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);
     let ran = prefixdctl(&empty, database, &["--api", &api, "safelist", "list"]).await;
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);

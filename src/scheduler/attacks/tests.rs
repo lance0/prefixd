@@ -1214,6 +1214,14 @@ async fn a_changed_setting_ends_its_attacks_first(db: Db) {
     w.event(ban_for("c2", "203.0.113.11")).await;
     write(&["alertmanager"]);
     let reload = async || w.call("POST", "/v1/config/reload", json!({})).await;
+    // A reload that waits for a confirmation ends nothing.
+    let inventory = dir.path().join("inventory.yaml");
+    let customers = std::fs::read(&inventory).unwrap();
+    std::fs::write(&inventory, "customers: []").unwrap();
+    let (status, answer) = reload().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(w.ended_by("c2").await, None);
+    std::fs::write(&inventory, customers).unwrap();
     let (status, answer) = reload().await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     write(&[FNM, "alertmanager"]);

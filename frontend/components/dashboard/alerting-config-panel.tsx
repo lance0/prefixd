@@ -674,6 +674,7 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
     <fieldset disabled={busy} className="min-w-0 space-y-3 disabled:pointer-events-none">
       {review.notice ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
       {review.dialog}
+      {doc.protectionDialog}
       {/* Action bar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">

@@ -749,6 +749,17 @@ async fn a_bulk_withdrawal_stops_at_the_end_of_its_turn() {
     }
 }
 
+/// Exempt the customer's whole network: refused once, then confirmed as reviewed.
+async fn exempt_network(f: &Fixture) -> Value {
+    let mut request = json!({"prefix": NETWORK, "reason": "resolver"});
+    let (status, body) = post(f, "/v1/safelist", &request).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    request["confirm_protection_loss"] = body["details"]["digest"].clone();
+    let (status, body) = post(f, "/v1/safelist", &request).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body
+}
+
 /// Safelisting records what it covers before deleting, then finishes each
 /// saved request in its own turn. The entry is stored, so the answer stays 201
 /// and names what was completed before the turn ended.
@@ -790,9 +801,7 @@ async fn a_safelist_addition_stops_withdrawing_at_the_end_of_its_turn() {
                 *speaker.flicker_before_reply.lock().unwrap() = Some(fence);
             }));
         }
-        let body = json!({"prefix": NETWORK, "reason": "resolver"});
-        let (status, body) = post(&f, "/v1/safelist", &body).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let body = exempt_network(&f).await;
         let mut active = 0;
         for row in &covered {
             active += usize::from(stored(&f, row.mitigation_id).await.is_active());
@@ -832,9 +841,7 @@ async fn a_safelist_withdrawal_is_not_counted_after_its_turn() {
         if lost {
             *f.repo.after_withdrawal_finish.lock().unwrap() = Some(Box::new(lose(&f, true)));
         }
-        let body = json!({"prefix": NETWORK, "reason": "resolver"});
-        let (status, body) = post(&f, "/v1/safelist", &body).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let body = exempt_network(&f).await;
         assert_eq!(
             body["withdrawn_mitigation_ids"],
             json!([row.mitigation_id.to_string()])

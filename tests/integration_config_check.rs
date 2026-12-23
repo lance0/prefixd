@@ -103,6 +103,33 @@ fn check(directory: &Path) -> Output {
 }
 
 #[test]
+fn protection_warnings_are_offline_and_do_not_block_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    write_directory(dir.path(), SHIPPED);
+    for (inventory, expected) in [
+        ("customers: []", "inventory is empty"),
+        (
+            "customers: [{customer_id: test, name: Test, prefixes: [10.0.1.0/24]}]",
+            "safelist covers all addresses of 1 customer",
+        ),
+        (
+            "customers: [{customer_id: test, name: Test, prefixes: [203.0.113.0/24]}]",
+            "",
+        ),
+    ] {
+        std::fs::write(dir.path().join("inventory.yaml"), inventory).unwrap();
+        let output = check(dir.path());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{stderr}");
+        let warning = stderr.lines().find(|line| {
+            line.contains("inventory is empty") || line.contains("safelist covers all")
+        });
+        assert_eq!(warning.is_some(), !expected.is_empty(), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    }
+}
+
+#[test]
 fn flowspec_ttl_check_uses_admission_limits() {
     let dir = tempfile::tempdir().unwrap();
     let books = "playbooks:

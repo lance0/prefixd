@@ -335,6 +335,14 @@ status prints `Observing, installs no new rules:` with their names. JSON lists t
 in `observing_playbooks`.
 `Playbook TTL warning:` identifies each playbook whose FlowSpec first step is
 outside the running limits (`playbook_ttl_warnings` in JSON when nonempty).
+`Protection warning:` identifies each current inventory and safelist warning,
+such as an empty inventory or customers whose addresses in one family are all
+safelisted. JSON keeps the list under `protection_warnings`, always present:
+`[]` when there are no warnings and `null` when coverage could not be read.
+Human output prints `Protection warning: unknown` for `null` and for a
+controller that omits the field. Warning text uses the same terminal-safe
+escaping as peer names. These warnings do not change `status`, readiness or
+exit codes.
 
 In dry-run mode, a simulated mitigation is local intent and is not announced.
 The FlowSpec and blackhole export summaries exclude dry-run rows, and
@@ -1302,6 +1310,41 @@ entry may still be saved; check `prefixdctl safelist list`. A transport failure
 while reading the success body, such as a cut-off response, exits 3 with the
 same hint.
 
+A non-host addition is refused with `409 protection_loss_unconfirmed` and exit
+code 12 unless it carries the digest of the reviewed change when it covers a
+default route, contains a whole customer prefix or all assets of a customer
+with no prefix in that family, would remove at least 10% of eligible addresses
+or customers in either family, or would remove a customer's last eligible
+address. A single host needs no confirmation. Host bits do not narrow a
+network: `203.0.113.10/2` covers `192.0.0.0/2`.
+
+```bash
+prefixdctl safelist add 198.51.100.0/24 --reason "provider block" \
+  --confirm-protection-loss <digest>
+```
+
+Nothing is saved on the refusal. The command names the rule that refused the
+change, the IPv4 and IPv6 changes, the affected customers (capped at ten names
+and identifiers, escaped for the terminal, with an omitted count) and the exact
+shell-safe command that confirms the same request. `Reason:` describes the
+controller's `details.reason`: `whole_prefix` for a default route, a whole
+customer prefix or all assets of an asset-only customer, `customer_loss` when
+a customer loses its last eligible address, and `coverage_loss` when the
+removal reaches 10% of eligible addresses or customers in either family.
+An earlier approval that no longer matches the request or baseline is refused
+even if the change falls below the thresholds (`change_no_longer_risky`).
+The JSON body carries that state in
+`details.stale`, independent of `details.reason`. The retry command repeats the
+endpoint, format, prefix and reason, but never a token, session cookie or URL
+userinfo; run it with the same credentials still available in the environment.
+If an argument contains terminal controls or invisible formatting characters,
+the CLI withholds the retry command. Review the arguments and use `-f json`
+to read the digest without copying unsafe text into a terminal.
+With `-f json`, the controller's refusal body stays on stdout and the same error
+goes to stderr. A later change to the running
+inventory, the safelist, the prefix or the reason changes the digest; preview
+again and confirm the new digest. Editing a configuration file does not. Older controllers do not ask.
+
 ### Remove from Safelist
 
 ```bash
@@ -1332,6 +1375,38 @@ When the reload switched a playbook to
 `Now observing:` line names what may answer its reports instead and how many of
 its live rules stay in place. If more than one playbook moved, or others
 changed in the same edit, a line says that the list may be incomplete.
+
+`Protection IPv4:` and `Protection IPv6:` lines report the addresses and
+customers added to and removed from protected eligibility by the reload;
+`Affected customers:` lists at most ten names and identifiers, escaped for the
+terminal, and `Affected customers omitted:` gives the rest. JSON carries the
+same values under `protection`. Older controllers omit both.
+
+A reload that would remove protection from a large share of addresses or
+customers, or empty the inventory, is refused with `409
+protection_loss_unconfirmed` and exit code 12 until confirmed with the digest
+from the refusal:
+
+```bash
+prefixdctl reload --confirm-protection-loss <digest>
+```
+
+The whole reload is refused: inventory, playbooks, correlation and alerting
+files stay as they were running, including unrelated edits, while the files on
+disk keep the operator's edits. The error names the reason, the changes, the
+affected customers and the exact shell-safe retry command with the endpoint and
+format, without repeating credentials or URL userinfo. `Reason:` describes the
+controller's `details.reason`: `empty_inventory` for an inventory that would
+have no eligible addresses, `coverage_loss` for a removal reaching 10% of
+eligible addresses or customers in either family. A stale approval keeps the
+actual trigger in `details.reason` and sets `details.stale`. Even if the
+proposal falls below the thresholds (`change_no_longer_risky`), the old
+digest cannot authorize it. To keep the old inventory, restore `inventory.yaml`
+and reload to apply the other edits. `-f json` keeps the controller's refusal
+body on stdout. A reload initiated by a scheduled script therefore exits 12
+instead of 0 or 1, and must confirm the printed digest or investigate the
+change. A file edit or another operator's change invalidates the digest;
+preview again.
 
 When a file is unreadable or invalid, nothing is published and the command exits nonzero:
 
@@ -1558,6 +1633,7 @@ prefixdctl -f json mitigations list
 | 9 | `safelist add` saved the entry, but the response carried `withdrawal_error`; stderr has the warning and stdout has any withdrawn mitigation IDs |
 | 10 | `doctor`: at least one check failed |
 | 11 | `doctor`: no check failed, but at least one was unobserved |
+| 12 | `reload` or `safelist add` was refused with `409 protection_loss_unconfirmed`; nothing changed, and stderr names the impact and the exact confirming command |
 
 [Doctor](#doctor) uses the report verdict even on HTTP 200. Otherwise the
 codes come from the command's own failure, the HTTP response status, or the
@@ -1582,6 +1658,11 @@ distinguishes the pending answer from an unknown `503` and from other failures.
 `withdrawal_error` says covered mitigations were not all withdrawn. Stderr
 carries the warning, stdout lists withdrawn mitigation IDs, and `-f json`
 prints the response body.
+
+`safelist add` and `reload` exit 12 only for a `409` whose body carries the
+documented `protection_loss_unconfirmed` code with a complete digest, reason and
+impact. A different conflict keeps exit 1, and a malformed refusal keeps the
+ordinary failure code without printing a confirming command.
 
 `prefixdctl rollback` uses only exit codes 0, 1 and 2. It exits 0 only for a
 successful safe preview, `rollback applied`, `already applied; 0 changes`, or
