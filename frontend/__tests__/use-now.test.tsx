@@ -155,6 +155,35 @@ describe("what is going on now", () => {
     expect(result.current).toMatchObject({ attacks: "loading", refused: [{ victim_ip: "198.51.100.40", outcome: undefined }] })
   })
 
+  it("takes the newer of two answers about the same report", async () => {
+    events = [report("198.51.100.40", "failed"), report("198.51.100.41", "failed")].map((event) => ({ ...event, ingested_at: at(-60) }))
+    let refusals: Event[] | null = events
+    controller.route("GET", "/v1/events", ({ query }) => {
+      if (query.has("outcome") && !refusals) return failure(503)
+      const start = query.get("start")
+      const found = refusals && query.has("outcome") ? refusals : events.filter(({ ingested_at }) => !start || ingested_at >= start)
+
+      return json({ events: found, count: found.length, next_cursor: null, has_more: false })
+    })
+    const { result, handles } = show()
+    const refused = () => result.current.refused.map(({ victim_ip }) => victim_ip).toSorted()
+    const refresh = () => act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
+    await waitFor(() => expect(refused()).toEqual(["198.51.100.40", "198.51.100.41"]))
+
+    // The refusals cannot be read, and the reports say what came of the first one since.
+    refusals = null
+    events = [{ ...events[0], outcome: "safelisted" }, events[1]]
+    await refresh()
+    await waitFor(() => expect(refused()).toEqual(["198.51.100.41"]))
+
+    // The second one is too old to be read again with the reports, but it is no refusal any more.
+    events = [{ ...report("203.0.113.9", "mitigated"), ingested_at: at(-1) }, ...events]
+    await refresh()
+    refusals = [{ ...report("198.51.100.42", "failed"), ingested_at: at(-30) }]
+    await refresh()
+    await waitFor(() => expect(refused()).toEqual(["198.51.100.42"]))
+  })
+
   it("finds the later outcome of an attack behind hundreds of other reports", async () => {
     const others = Array.from({ length: 400 }, (_, index) => ({ ...report("203.0.113.9", "mitigated"), event_id: `other-${index}`, ingested_at: at(-2) }))
     events = [...others, { ...report("198.51.100.40", "safelisted"), event_id: "later", ingested_at: at(-3) }, report("198.51.100.40", "failed")]

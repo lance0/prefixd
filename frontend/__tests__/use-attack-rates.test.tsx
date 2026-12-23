@@ -51,6 +51,14 @@ describe("loading the reports", () => {
     expect(result.current.status).toBe("stale")
   })
 
+  it("keeps enough for a chart that ends at the last tick", async () => {
+    // Nine seconds after a tick; the report at 3725 seconds is before the hour of this answer, but not before that of the tick.
+    vi.useFakeTimers({ shouldAdvanceTime: true, now: Date.parse("2026-12-22T12:00:09Z") })
+    controller.route("GET", "/v1/events", () => answer([report("a", 30), report("b", 3725), report("c", 3790)], "more"))
+    const { result } = show()
+    await waitFor(() => expect(result.current).toMatchObject({ status: "current", shortened: false }))
+  })
+
   it("gives up after three pages and says how far back the reports go", async () => {
     let page = 0
     controller.route("GET", "/v1/events", () => answer([report(`event-${page}`, 60 + page++ * 300)], `page-${page}`))
