@@ -74,6 +74,11 @@ With `PREFIXD_TEST_ROUTER=1` it also peers the stack with a directly connected
 FRR router, with and without `docker-compose.router.yml`, inside a privileged
 Docker-in-Docker container.
 
+`python3 scripts/chaos-test.py` stops and restarts PostgreSQL, the selected
+speaker, the controller and nginx in the Compose project selected by the
+checkout and `PREFIXD_API`, and checks that rules survive and reconcile back.
+It interrupts the stack and is not for production.
+
 Controller RPC acceptance, peer receipt and vendor-router enforcement remain
 different evidence. Follow the [upgrade guide](upgrading.md) before changing
 backend or rolling back an existing database.
