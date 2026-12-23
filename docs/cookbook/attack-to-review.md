@@ -10,7 +10,7 @@ reads the result, extends the rule while the attack lasts, withdraws it when it
 ends and checks the record afterwards.
 
 **Proven by:** the [dated attack walkthrough receipt](../reference/qualification/attack-to-review-2026-12-23.md)
-ran every command on an image built from the current main tree and the
+ran every command on an image built from main on that date and the
 `rustbgpd` Compose profile, with the [FRR lab overlay](../how-to/frr-lab.md) as
 the receiving peer. It covers controller and speaker state, export to a peer
 and withdrawal recovery.
@@ -136,7 +136,10 @@ peer, `prefixdctl status` is `degraded` with
 
 ## 4. Extend the rule while the attack lasts
 
-Request 600 seconds of remaining lifetime and record why:
+The sample rule ends 120 seconds after the report. A new report of the same
+attack renews it; without one, extend it before it expires. An expired rule
+cannot be extended, so in a rehearsal send the report again if the two minutes
+have passed. Request 600 seconds of remaining lifetime and record why:
 
 ```bash
 docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd \
@@ -327,10 +330,9 @@ speaker, then follow
 If the speaker was restarted, its session and the exported rule also return
 within one reconciliation pass.
 
-Do not delete the rule on the speaker by hand, create another rule for the same
-match or recreate a mitigated rule from a pending withdrawal. Those actions
-bypass the recorded operation and leave the controller and speaker disagreeing
-about ownership.
+As with a pending withdrawal, do not delete or add rules on the speaker by hand.
+That bypasses the recorded operation, and the controller and speaker then
+disagree about who owns a rule.
 
 ## Stop
 
