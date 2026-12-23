@@ -17,7 +17,7 @@ function reloadedFor(): string | null {
   }
 }
 
-/** Loads the page again after an upgrade of prefixd, once for each version. */
+/** Loads the page again after an upgrade of prefixd, once for each change. A way back to an earlier version is a change too. */
 export function useReloadOnUpgrade() {
   const version = useHealth().data?.version
   const first = useRef<string>(undefined)

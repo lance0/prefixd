@@ -67,9 +67,24 @@ function SignedOut() {
   const readAt = useRulesReadAt()
 
   useEffect(() => {
-    const timer = setInterval(() => { void refresh() }, ASK_AGAIN_MS)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let isOver = false
 
-    return () => clearInterval(timer)
+    // One after the other: a new question makes the answer to the last one void.
+    const wait = () => {
+      timer = setTimeout(async () => {
+        await refresh()
+
+        if (!isOver) wait()
+      }, ASK_AGAIN_MS)
+    }
+
+    wait()
+
+    return () => {
+      isOver = true
+      clearTimeout(timer)
+    }
   }, [refresh])
 
   function remember() {

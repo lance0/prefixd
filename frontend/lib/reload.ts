@@ -12,6 +12,8 @@ export async function reloadWhenUp(signal: AbortSignal, before?: () => void): Pr
     const answer = await fetch(window.location.href, { cache: "no-store", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) })
 
     if (!answer.ok) return false
+    // The answer begins before the page is complete.
+    await answer.arrayBuffer()
   } catch {
     return false
   }

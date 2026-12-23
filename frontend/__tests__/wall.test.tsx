@@ -279,6 +279,20 @@ describe("weeks alone", { timeout: 30_000 }, () => {
     await settled()
   })
 
+  it("waits for a slow answer about the session instead of asking again", async () => {
+    signIn(controller, "credentials", null)
+    open(WALL.href, null)
+    await screen.findByRole("heading", { name: "Signed out" })
+    const answered = deferred<Response>()
+    controller.route("GET", "/v1/auth/me", () => answered.promise)
+    const asked = controller.calls("GET", "/v1/auth/me").length
+    await pass(65_000)
+    expect(controller.calls("GET", "/v1/auth/me")).toHaveLength(asked + 1)
+    answered.resolve(json(operatorResponse("viewer")))
+    await pass(2_000)
+    await settled()
+  })
+
   it("comes back to the wall after the sign-in, once", async () => {
     signIn(controller, "credentials", null)
     const first = open(`${WALL.href}&theme=light`, null)
@@ -346,6 +360,15 @@ describe("weeks alone", { timeout: 30_000 }, () => {
     version("next")
     await pass(70_000)
     expect(reload).toHaveBeenCalledOnce()
+  })
+
+  it("does not load a page that the server could not send completely", async () => {
+    const reload = vi.spyOn(page, "reload").mockImplementation(() => {})
+    controller.route("GET", "/", () => new Response(new ReadableStream({ start: (body) => body.error(new TypeError("cut off")) })))
+    renderApp(<Stopped />, { withoutAuth: true })
+    await pass(61_000)
+    expect(controller.calls("GET", "/")).toHaveLength(1)
+    expect(reload).not.toHaveBeenCalled()
   })
 
   it("does not load another page again after someone left the wall", async () => {
