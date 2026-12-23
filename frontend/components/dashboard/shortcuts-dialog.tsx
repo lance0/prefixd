@@ -2,6 +2,7 @@
 
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Kbd } from "@/components/ui/kbd"
+import { useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { usePermissions } from "@/hooks/use-permissions"
 import { ALL_PAGES, pagesFor } from "@/lib/navigation"
 
@@ -34,28 +35,30 @@ interface ShortcutsDialogProps {
 /** Every shortcut that the signed-in role can use. */
 export function ShortcutsDialog({ open, onOpenChange }: ShortcutsDialogProps) {
   const permissions = usePermissions()
-  const pages = pagesFor(ALL_PAGES, permissions).flatMap(({ key, label }) => (key ? [{ keys: `g ${key}`, does: label }] : []))
+  const [singleKeys] = useSingleKeyShortcuts()
+  const pages = singleKeys ? pagesFor(ALL_PAGES, permissions).flatMap(({ key, label }) => (key ? [{ keys: `g ${key}`, does: label }] : [])) : []
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent aria-describedby={undefined}>
         <DialogHeader><DialogTitle>Keyboard shortcuts</DialogTitle></DialogHeader>
-        <ShortcutList title="Press one key, then the other" shortcuts={pages} />
+        {!singleKeys ? <p className="text-sm text-muted-foreground text-pretty">Single-key shortcuts are off. Turn them on in Preferences.</p> : null}
+        {singleKeys ? <ShortcutList title="Press one key, then the other" shortcuts={pages} /> : null}
         <ShortcutList
           title="On Overview and Live"
           shortcuts={[
-            { keys: "j k", does: "Next and previous attack or rule" },
+            ...(singleKeys ? [{ keys: "j k", does: "Next and previous attack or rule" }] : []),
             { keys: "Enter", does: "Open its page" },
-            ...(permissions.canWithdraw ? [{ keys: "w", does: "Withdraw the rule" }] : []),
+            ...(singleKeys && permissions.canWithdraw ? [{ keys: "w", does: "Withdraw the rule" }] : []),
           ]}
         />
         <ShortcutList
           title="Everywhere"
           shortcuts={[
-            ...(permissions.canWithdraw ? [{ keys: "n", does: "Add rule" }] : []),
-            { keys: "/", does: "Search" },
+            ...(singleKeys && permissions.canWithdraw ? [{ keys: "n", does: "Add rule" }] : []),
+            ...(singleKeys ? [{ keys: "/", does: "Search" }] : []),
             { keys: "⌘K", does: "Search, also Ctrl K" },
-            { keys: "?", does: "Keyboard shortcuts" },
+            ...(singleKeys ? [{ keys: "?", does: "Keyboard shortcuts" }] : []),
             { keys: "Esc", does: "Close" },
           ]}
         />

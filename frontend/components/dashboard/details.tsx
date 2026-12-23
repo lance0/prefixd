@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { Skeleton } from "@/components/ui/skeleton"
 import { toast } from "@/components/ui/toast"
+import { useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { useMedia } from "@/hooks/use-media"
 import { apiErrorMessage } from "@/lib/api"
 import { copyText } from "@/lib/clipboard"
@@ -63,6 +64,7 @@ interface WithDetailsProps extends Omit<HTMLAttributes<HTMLDivElement>, "id" | "
  */
 export function WithDetails({ id, onSelect, panel: ownPanel, onOpenPage, onOtherKey, isWide: isAlwaysWide = false, className, children, ...props }: WithDetailsProps) {
   const isShown = use(PageIsShown)
+  const [singleKeys] = useSingleKeyShortcuts()
   const panel = isShown ? ownPanel : null
   const isWide = useMedia("(min-width: 1280px)")
   const isPhone = useMedia("(max-width: 639px)")
@@ -86,7 +88,7 @@ export function WithDetails({ id, onSelect, panel: ownPanel, onOpenPage, onOther
 
     if (!(target instanceof HTMLElement) || target.closest("input, textarea, select, [contenteditable]") || document.querySelector(OTHER_LAYER)) return
 
-    if (key === "j" || key === "k") {
+    if (singleKeys && (key === "j" || key === "k")) {
       const ids = [...new Set(items("[data-item]").map(({ dataset }) => dataset.item ?? ""))]
       const place = id === null ? -1 : ids.indexOf(id)
       const next = ids[key === "j" ? Math.min(ids.length - 1, place + 1) : Math.max(0, place - 1)]
@@ -105,7 +107,7 @@ export function WithDetails({ id, onSelect, panel: ownPanel, onOpenPage, onOther
     } else if (key === "Enter" && onOpenPage && (target.dataset.item === id || !target.closest("a, button, [role=button], [role=link]"))) {
       event.preventDefault()
       onOpenPage()
-    } else if (onOtherKey?.(key)) {
+    } else if (singleKeys && onOtherKey?.(key)) {
       event.preventDefault()
     }
   })

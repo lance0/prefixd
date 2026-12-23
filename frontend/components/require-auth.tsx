@@ -31,10 +31,11 @@ export function RequireAuth({ children }: RequireAuthProps) {
     return (
       <div className="min-h-dvh flex items-center justify-center bg-background p-4">
         {waiting ? (
-          <Loader2 className="h-8 w-8 animate-spin text-muted-foreground motion-reduce:animate-none" />
+          <Loader2 className="h-8 w-8 animate-spin text-muted-foreground motion-reduce:animate-none" aria-hidden="true" />
         ) : null}
         <AuthRetryingNotice
           retrying={retrying}
+          waiting={waiting}
           onRetry={() => { void retryNow() }}
           className="w-full max-w-md rounded-md border"
         />
