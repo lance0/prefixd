@@ -1,6 +1,7 @@
 {
   "acknowledgment_rejected": 409,
   "ambiguous_authorization": 401,
+  "attack_age_exceeded": 422,
   "authentication_required": 401,
   "automation_changed": 503,
   "automation_paused": 409,

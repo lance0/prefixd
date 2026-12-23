@@ -121,6 +121,7 @@ pub enum ApiErrorCode {
     InvalidAction,
     TtlRequired,
     TtlOutOfBounds,
+    AttackAgeExceeded,
     LifetimeCapExceeded,
     PrefixLengthViolation,
     Safelisted,
@@ -238,6 +239,7 @@ impl ApiErrorCode {
         Self::InvalidAction,
         Self::TtlRequired,
         Self::TtlOutOfBounds,
+        Self::AttackAgeExceeded,
         Self::LifetimeCapExceeded,
         Self::PrefixLengthViolation,
         Self::Safelisted,
@@ -359,6 +361,7 @@ impl ApiErrorCode {
             | Self::InvalidAction
             | Self::TtlRequired
             | Self::TtlOutOfBounds
+            | Self::AttackAgeExceeded
             | Self::LifetimeCapExceeded
             | Self::PrefixLengthViolation
             | Self::Safelisted
@@ -854,6 +857,14 @@ pub enum GuardrailError {
     #[error("TTL {ttl}s out of bounds (min={min}, max={max})")]
     TtlOutOfBounds { ttl: u32, min: u32, max: u32 },
 
+    #[error(
+        "the full {action} TTL would exceed the maximum attack age of {max_seconds}s from first receipt"
+    )]
+    AttackAgeExceeded {
+        action: &'static str,
+        max_seconds: u32,
+    },
+
     #[error("total FlowSpec lifetime exceeds {max_seconds}s from original creation")]
     LifetimeCapExceeded { max_seconds: u32 },
 
@@ -1009,7 +1020,8 @@ impl PrefixdError {
                 | DestinationPortsRequired
                 | BlackholeDisabled
                 | InvalidBlackhole { .. } => true,
-                PrefixLengthViolation { .. }
+                AttackAgeExceeded { .. }
+                | PrefixLengthViolation { .. }
                 | Safelisted { .. }
                 | NotOwned { .. }
                 | SrcPrefixNotAllowed
@@ -1148,6 +1160,7 @@ fn guardrail_code(error: &GuardrailError) -> ApiErrorCode {
         GuardrailError::InvalidAction(_) => ApiErrorCode::InvalidAction,
         GuardrailError::TtlRequired => ApiErrorCode::TtlRequired,
         GuardrailError::TtlOutOfBounds { .. } => ApiErrorCode::TtlOutOfBounds,
+        GuardrailError::AttackAgeExceeded { .. } => ApiErrorCode::AttackAgeExceeded,
         GuardrailError::LifetimeCapExceeded { .. } => ApiErrorCode::LifetimeCapExceeded,
         GuardrailError::PrefixLengthViolation { .. } => ApiErrorCode::PrefixLengthViolation,
         GuardrailError::Safelisted { .. } => ApiErrorCode::Safelisted,
@@ -1241,6 +1254,13 @@ mod tests {
                 true,
             ),
             (LifetimeCapExceeded { max_seconds: 1 }, true),
+            (
+                AttackAgeExceeded {
+                    action: "police",
+                    max_seconds: 3600,
+                },
+                false,
+            ),
             (TooManyPorts { count: 2, max: 1 }, true),
             (TooManySourcePorts { count: 2, max: 1 }, true),
             (
@@ -1512,6 +1532,9 @@ mod tests {
                 ApiErrorCode::TtlRequired => ("ttl_required", StatusCode::UNPROCESSABLE_ENTITY),
                 ApiErrorCode::TtlOutOfBounds => {
                     ("ttl_out_of_bounds", StatusCode::UNPROCESSABLE_ENTITY)
+                }
+                ApiErrorCode::AttackAgeExceeded => {
+                    ("attack_age_exceeded", StatusCode::UNPROCESSABLE_ENTITY)
                 }
                 ApiErrorCode::LifetimeCapExceeded => {
                     ("lifetime_cap_exceeded", StatusCode::UNPROCESSABLE_ENTITY)
