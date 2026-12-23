@@ -42,7 +42,7 @@ export function useCustomers(customers: ConfigCustomer[]): CustomerFacts {
   const { rules, status } = useNowView()
   const names = useNames()
   const day = useDayOfReports()
-  const today = day.error ? undefined : day.data
+  const today = day.isOld ? undefined : day.data
   const ownership = useMemo(() => ownershipOf(customers), [customers])
 
   const live = useMemo(() => {
@@ -75,6 +75,6 @@ export function useCustomers(customers: ConfigCustomer[]): CustomerFacts {
     unowned: today?.events.filter(({ outcome }) => outcome === "not_owned").length ?? 0,
     span: today && oldest ? formatControllerUptime((today.start + DAY - Date.parse(oldest.ingested_at)) / 1000) : "24 hours",
     isCut: today?.has_more ?? false, isLoading: day.isLoading || status === "loading",
-    retry: day.error ? () => { void day.mutate() } : null,
+    retry: day.isOld ? () => { void day.mutate() } : null,
   }
 }

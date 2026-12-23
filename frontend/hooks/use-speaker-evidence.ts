@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useControllerPop, useSpeakerRoutes } from "@/hooks/use-api"
 import { apiErrorCode } from "@/lib/api"
 import type {
@@ -74,6 +74,7 @@ export interface SpeakerEvidence {
    * Whether this read was sent after the client first saw the rule at all. Under
    * one mitigation ID the controller changes only the end and the status, never
    * the match or the action, so an extension does not make this read too old.
+   * For a rule that is not among `rows`, the times of the controller decide.
    */
   coversRule: (mitigation: Mitigation) => boolean
   /** Controller time of the last complete read, kept after a failed one; unset before the first. */
@@ -95,6 +96,7 @@ export function useSpeakerEvidence(rows: Mitigation[] | undefined): SpeakerEvide
   const controllerPop = useControllerPop()
   const [seenAt, setSeenAt] = useState<ReadonlyMap<string, number>>(() => new Map())
   const versions = rows?.map(rowVersion).join("\n") ?? ""
+  const listed = useMemo(() => new Set(rows?.map(({ mitigation_id: id }) => id)), [rows])
   const { mutate } = query
 
   useEffect(() => {
@@ -119,7 +121,7 @@ export function useSpeakerEvidence(rows: Mitigation[] | undefined): SpeakerEvide
   return {
     speaker: speakerInventoryFromQuery(query, (mitigation) => sentAfter(rowVersion(mitigation))),
     controllerPop,
-    coversRule: (mitigation) => sentAfter(mitigation.mitigation_id),
+    coversRule: ({ mitigation_id: id, created_at: createdAt }) => (listed.has(id) ? sentAfter(id) : query.data !== undefined && Date.parse(query.data.read_at) > Date.parse(createdAt)),
     lastReadAt: query.data?.read_at,
   }
 }

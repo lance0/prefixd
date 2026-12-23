@@ -34,10 +34,11 @@ pub(crate) use rustbgpd::{MINIMUM_DAEMON_VERSION, parse_version};
 
 pub async fn speaker_factory(
     config: &crate::config::BgpConfig,
+    lease_seconds: Option<u32>,
 ) -> anyhow::Result<std::sync::Arc<dyn FlowSpecAnnouncer>> {
     use crate::config::BgpMode;
     check_speaker_config(config)?;
-    tracing::info!(mode = ?config.mode, "selecting BGP speaker");
+    tracing::info!(mode = ?config.mode, lease_seconds, "selecting BGP speaker");
     Ok(match config.mode {
         BgpMode::Mock => std::sync::Arc::new(MockAnnouncer::new()),
         BgpMode::Sidecar | BgpMode::Gobgp => {
@@ -49,7 +50,13 @@ pub async fn speaker_factory(
         BgpMode::Rustbgpd => {
             #[cfg(feature = "bgp-rustbgpd")]
             {
-                std::sync::Arc::new(RustBgpdAnnouncer::connect(&rustbgpd_settings(config)?).await?)
+                std::sync::Arc::new(
+                    RustBgpdAnnouncer::connect_for_lease(
+                        &rustbgpd_settings(config)?,
+                        lease_seconds,
+                    )
+                    .await?,
+                )
             }
             #[cfg(not(feature = "bgp-rustbgpd"))]
             {
@@ -106,7 +113,7 @@ mod tests {
             crate::config::parse_yaml("mode: mock\nlocal_asn: 65010\nrouter_id: 192.0.2.1")
                 .unwrap();
         assert!(
-            speaker_factory(&config)
+            speaker_factory(&config, None)
                 .await
                 .unwrap()
                 .reader()
@@ -117,9 +124,13 @@ mod tests {
                 .is_empty()
         );
         config.mode = crate::config::BgpMode::Gobgp;
-        assert!(speaker_factory(&config).await.is_err());
+        assert!(speaker_factory(&config, None).await.is_err());
         config.mode = crate::config::BgpMode::Rustbgpd;
-        let error = speaker_factory(&config).await.err().unwrap().to_string();
+        let error = speaker_factory(&config, None)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
         #[cfg(feature = "bgp-rustbgpd")]
         assert!(error.contains("bgp.rustbgpd is required"));
         #[cfg(not(feature = "bgp-rustbgpd"))]
