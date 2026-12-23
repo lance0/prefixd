@@ -169,6 +169,12 @@
   }
 }
 
+/* A dialog field that hides the utility outline still marks keyboard focus. */
+:where([role="dialog"], [role="alertdialog"]) :where(input, textarea, select).outline-hidden:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
 /* The wall fits any screen: a rem is a sixtieth of the width of a 16:9 one, 32 px
    at 1920x1080, and a part of a tall one that gives letters of the same size. */
 html:has([data-wall]) {

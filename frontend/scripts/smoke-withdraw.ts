@@ -2,10 +2,12 @@
  * Run from frontend with Bun: bun scripts/smoke-withdraw.ts
  * Required environment: PREFIXD_SMOKE_URL (literal loopback HTTP origin),
  * PREFIXD_SMOKE_USERNAME, PREFIXD_SMOKE_PASSWORD, PREFIXD_SMOKE_MITIGATION_ID,
- * PREFIXD_SMOKE_OUTPUT_DIR (new directory), PREFIXD_SMOKE_UI_SOURCE (UI revision
- * and whether candidate-local or published). Uses installed system Chrome.
- * The caller owns the isolated stack, account, active fixture, and cleanup.
- * This withdraws that fixture once; it never creates or retries a mitigation.
+ * PREFIXD_SMOKE_KEYBOARD_MITIGATION_ID, PREFIXD_SMOKE_OUTPUT_DIR (new directory),
+ * PREFIXD_SMOKE_UI_SOURCE (UI revision and whether candidate-local or published).
+ * Uses installed system Chrome. The caller owns the isolated stack, account,
+ * active fixtures, and cleanup. This withdraws the first fixture once and
+ * exercises search, extend and withdrawal of the second by keyboard alone; it
+ * never creates or retries a mitigation.
  */
 import assert from "node:assert/strict"
 import { execFileSync } from "node:child_process"
@@ -39,6 +41,9 @@ interface SmokeReceipt {
   withdraw_http_status?: number
   pending_dialog_verified?: boolean
   operation_id?: string
+  keyboard_rule_opened?: boolean
+  keyboard_extend_audit_id?: string
+  keyboard_withdraw_audit_id?: string
   status?: "passed" | "failed"
   failed_stage?: string
   error_name?: string
@@ -70,6 +75,9 @@ async function run() {
   const password = required("PASSWORD")
   const mitigationId = required("MITIGATION_ID").toLowerCase()
   assert(uuid.test(mitigationId), "mitigation ID must be a UUID")
+  const keyboardMitigationId = required("KEYBOARD_MITIGATION_ID").toLowerCase()
+  assert(uuid.test(keyboardMitigationId), "keyboard mitigation ID must be a UUID")
+  assert.notEqual(keyboardMitigationId, mitigationId, "fixtures must differ")
   const requestedDir = resolve(required("OUTPUT_DIR"))
   const uiSource = required("UI_SOURCE")
   await mkdir(requestedDir, { mode: 0o700 }) // Fail if receipts already exist.
@@ -92,6 +100,7 @@ async function run() {
   context.setDefaultTimeout(timeout)
   context.setDefaultNavigationTimeout(timeout)
   page = await context.newPage()
+  const ui: Page = page
   const request = context.request
 
   async function read<T>(path: string): Promise<T> {
@@ -240,6 +249,145 @@ async function run() {
   assert.equal(rendered.operation_id, entry.details.operation_id)
   await page.screenshot({ path: resolve(outputDir, "audit.png"), fullPage: true })
   receipt.operation_id = entry.details.operation_id
+
+  async function focused() {
+    return ui.evaluate(() => {
+      const element = document.activeElement
+
+      if (!(element instanceof HTMLElement)) return null
+
+      const box = element.getBoundingClientRect()
+      const style = getComputedStyle(element)
+      const label = (element.getAttribute("aria-label") ?? element.textContent ?? "").replaceAll(/\s+/g, " ").trim().slice(0, 120)
+      const visible = element.checkVisibility({ visibilityProperty: true }) && box.width > 0 && box.height > 0
+        && box.bottom > 0 && box.right > 0 && box.top < window.innerHeight && box.left < window.innerWidth
+      const outlined = element.matches(":focus-visible")
+        && ((style.outlineStyle !== "none" && Number.parseFloat(style.outlineWidth) > 0) || style.boxShadow !== "none")
+      const x = Math.min(window.innerWidth - 1, Math.max(0, box.left + box.width / 2))
+      const y = Math.min(window.innerHeight - 1, Math.max(0, box.top + box.height / 2))
+      const hit = document.elementFromPoint(x, y)
+      const uncovered = hit === null || hit === element || element.contains(hit) || hit.contains(element)
+      const inDialog = element.closest('[role="dialog"], [role="alertdialog"]') !== null
+
+      return { tag: element.tagName, id: element.id, label, visible, outlined, uncovered, inDialog }
+    })
+  }
+
+  async function assertFocus(reason: string) {
+    const focus = await focused()
+    assert(focus, `${reason}: focus is on the document, not a control`)
+    assert(focus.visible, `${reason}: ${focus.tag} "${focus.label}" is not visible in the window`)
+    assert(focus.uncovered, `${reason}: ${focus.tag} "${focus.label}" is covered`)
+    assert(focus.outlined, `${reason}: no visible focus indicator on ${focus.tag} "${focus.label}"`)
+
+    return focus
+  }
+
+  async function tabUntil(reason: string, matches: (focus: NonNullable<Awaited<ReturnType<typeof focused>>>) => boolean, key: "Tab" | "Shift+Tab" = "Tab") {
+    for (let step = 0; step < 120; step += 1) {
+      await ui.keyboard.press(key)
+      const focus = await assertFocus(`${reason} (after ${step + 1} ${key})`)
+      if (matches(focus)) return focus
+    }
+
+    throw new Error(`${reason}: target control was not reached by ${key}`)
+  }
+
+  stage = "keyboard search and open rule"
+  const keyboardMitigation = await read<Mitigation>(`/mitigations/${keyboardMitigationId}`)
+  assert.equal(keyboardMitigation.mitigation_id, keyboardMitigationId)
+  assert.equal(keyboardMitigation.status, "active")
+  await ui.keyboard.press("Control+k")
+  const searchDialog = ui.getByRole("dialog", { name: "Search", exact: true })
+  await searchDialog.waitFor()
+  const searchFocus = await assertFocus("search opened")
+  assert.equal(searchFocus.tag, "INPUT")
+  assert.equal(searchFocus.inDialog, true)
+  await ui.keyboard.type(keyboardMitigation.mitigation_id.slice(0, 13))
+  const ruleOption = searchDialog.getByRole("option").filter({ hasText: keyboardMitigation.victim_ip })
+  await ruleOption.first().waitFor()
+  const highlightedRule = searchDialog.locator('[role="option"][data-highlighted]').filter({ hasText: keyboardMitigation.victim_ip })
+
+  for (let step = 0; step < 12 && await highlightedRule.count() === 0; step += 1) await ui.keyboard.press("ArrowDown")
+  assert(await highlightedRule.count() > 0, "the rule was not highlighted in search")
+  await ui.keyboard.press("Enter")
+  await ui.waitForURL((url) => url.origin === origin && url.pathname === `/mitigations/${keyboardMitigationId}`)
+  await ui.locator("main h1").filter({ hasText: keyboardMitigation.victim_ip }).waitFor()
+  await ui.waitForFunction(() => document.activeElement !== null && document.activeElement !== document.body)
+  const openedFocus = await assertFocus("after opening the rule from search")
+  assert(openedFocus.label.includes("Search"), "focus did not return to the search button")
+  receipt.keyboard_rule_opened = true
+
+  stage = "keyboard extend rule"
+  const extendReason = `browser-keyboard-extend-${randomUUID()}`
+  const beforeExtend = await read<Mitigation>(`/mitigations/${keyboardMitigationId}`)
+  assert.equal(beforeExtend.status, "active")
+  await tabUntil("extend trigger", (focus) => focus.tag === "BUTTON" && focus.label.includes("Extend lifetime"))
+  await ui.keyboard.press("Enter")
+  const extendDialog = ui.getByRole("dialog", { name: "Extend lifetime", exact: true })
+  await extendDialog.waitFor()
+  await ui.waitForFunction(() => document.activeElement !== null && document.activeElement.closest('[role="dialog"]') !== null)
+  await assertFocus("extend dialog opened")
+  const ttlFocus = await tabUntil("extend lifetime field", (focus) => focus.tag === "INPUT" && focus.id === "extension-ttl")
+  assert.equal(ttlFocus.inDialog, true)
+  await ui.keyboard.press("Control+a")
+  await ui.keyboard.type("1200")
+  const reasonFocus = await tabUntil("extension reason field", (focus) => focus.tag === "TEXTAREA" && focus.id === "extension-reason")
+  assert.equal(reasonFocus.inDialog, true)
+  await ui.keyboard.type(extendReason)
+  await tabUntil("extend submit", (focus) => focus.tag === "BUTTON" && focus.label === "Extend")
+  const extendResponsePromise = ui.waitForResponse((response) => response.url() === `${api}/mitigations/${keyboardMitigationId}/extend` && response.request().method() === "POST")
+  await ui.keyboard.press("Enter")
+  const extendResponse = await extendResponsePromise
+  assert.equal(extendResponse.status(), 200, "extension did not complete")
+  const extendResult = await extendResponse.json() as { extended: boolean; previous_expires_at: string; mitigation: Mitigation }
+  assert.equal(extendResult.extended, true)
+  await extendDialog.waitFor({ state: "hidden" })
+  await ui.waitForFunction(() => document.activeElement?.textContent?.includes("Extend lifetime") === true)
+  const afterExtendFocus = await assertFocus("after extend dialog closed")
+  assert(afterExtendFocus.label.includes("Extend lifetime"), "focus did not return to the Extend lifetime button")
+  const extended = await read<Mitigation>(`/mitigations/${keyboardMitigationId}`)
+  assert.equal(extended.status, "active")
+  assert(Date.parse(extended.expires_at) > Date.parse(beforeExtend.expires_at), "extension did not move the end later")
+  assert.equal(Date.parse(extended.expires_at), Date.parse(extendResult.mitigation.expires_at))
+  const afterExtendAudit = await read<AuditResponse>("/audit?limit=200")
+  const extendEntries = afterExtendAudit.entries.filter((item) => item.action === "extend" && item.target_type === "mitigation" && item.target_id === keyboardMitigationId)
+  assert.equal(extendEntries.length, 1, "expected one persisted extension audit row")
+  assert.equal(extendEntries[0].actor_type, "operator")
+  assert.equal(extendEntries[0].actor_id, username)
+  assert.equal(extendEntries[0].details.reason, extendReason)
+  assert.equal(extendEntries[0].details.ttl_seconds, 1200)
+  receipt.keyboard_extend_audit_id = extendEntries[0].audit_id
+
+  stage = "keyboard withdraw rule"
+  const withdrawByKeyboardReason = `browser-keyboard-withdraw-${randomUUID()}`
+  const withdrawFocus = await tabUntil("withdraw trigger", (focus) => focus.tag === "BUTTON" && focus.label.startsWith("Withdraw"), "Shift+Tab")
+  assert.equal(withdrawFocus.inDialog, false)
+  await ui.keyboard.press("Enter")
+  const withdrawDialog = ui.getByRole("alertdialog", { name: `Withdraw the rule for ${keyboardMitigation.victim_ip}?`, exact: true })
+  await withdrawDialog.waitFor()
+  await ui.waitForFunction(() => document.activeElement !== null && document.activeElement.closest('[role="alertdialog"]') !== null)
+  const withdrawInitial = await assertFocus("withdraw dialog opened")
+  assert.equal(withdrawInitial.tag, "INPUT")
+  await ui.keyboard.type(withdrawByKeyboardReason)
+  await tabUntil("withdraw confirm", (focus) => focus.tag === "BUTTON" && focus.label === "Withdraw rule")
+  const withdrawResponsePromise = ui.waitForResponse((response) => response.url() === `${api}/mitigations/${keyboardMitigationId}/withdraw` && response.request().method() === "POST")
+  await ui.keyboard.press("Enter")
+  const withdrawResponse = await withdrawResponsePromise
+  assert.equal(withdrawResponse.status(), 200, "keyboard withdrawal did not complete")
+  await withdrawDialog.waitFor({ state: "hidden" })
+  await ui.getByRole("main").getByText(/^This rule has ended/).waitFor()
+  await ui.waitForFunction(() => document.activeElement !== null && document.activeElement !== document.body)
+  const afterWithdrawFocus = await assertFocus("after withdraw dialog closed")
+  assert(afterWithdrawFocus.label.includes(keyboardMitigation.victim_ip), "focus did not return to the rule heading")
+  const withdrawnByKeyboard = await read<Mitigation>(`/mitigations/${keyboardMitigationId}`)
+  assert.equal(withdrawnByKeyboard.status, "withdrawn")
+  const afterWithdrawAudit = await read<AuditResponse>("/audit?limit=200")
+  const withdrawEntries = afterWithdrawAudit.entries.filter((item) => item.action === "withdraw" && item.target_type === "mitigation" && item.target_id === keyboardMitigationId)
+  assert.equal(withdrawEntries.length, 1, "expected one persisted keyboard withdrawal audit row")
+  assert.equal(withdrawEntries[0].actor_id, username)
+  assert.equal(withdrawEntries[0].details.reason, `${username}: ${withdrawByKeyboardReason}`)
+  receipt.keyboard_withdraw_audit_id = withdrawEntries[0].audit_id
 }
 
 let deadline: ReturnType<typeof setTimeout> | undefined

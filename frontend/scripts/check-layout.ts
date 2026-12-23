@@ -14,11 +14,15 @@
 import assert from "node:assert/strict"
 import { readdirSync } from "node:fs"
 import { resolve } from "node:path"
-import { chromium, type APIRequestContext, type Page } from "playwright"
+import { chromium, type APIRequestContext, type BrowserContext, type Page } from "playwright"
 import type { MitigationsResponse, SignalGroupsResponse } from "../lib/api"
 
 const WIDTHS = [320, 390, 768, 1024, 1180, 1440, 1920]
 const timeout = 15_000
+const AXE = resolve(import.meta.dirname, "../node_modules/axe-core/axe.min.js")
+const A11Y_PAGES = ["/login", "/", "/?view=live", "/mitigations", "/mitigations/[id]", "/events", "/scrubbers", "/audit-log"]
+const A11Y_WIDTHS = [1440, 390]
+const THEMES = ["light", "dark"] as const
 
 function required(name: string): string {
   const value = process.env[`PREFIXD_LAYOUT_${name}`]
@@ -127,34 +131,91 @@ async function measurePopups(page: Page): Promise<string[]> {
 async function open(page: Page, path: string) {
   await page.goto(`${origin}${path}`)
   await page.locator("h1").first().waitFor({ timeout }).catch(() => {})
-  // Live pages poll forever, so there is no idle network to wait for.
-  await page.waitForTimeout(1_000)
+
+  if (path === "/login") await page.locator("main form").waitFor({ timeout }).catch(() => {})
+
+  // Live pages poll forever, so there is no idle network to wait for. Wait for the loaded state instead.
+  await page.waitForFunction(
+    () => !document.querySelector('[data-slot="skeleton"], [role="status"][aria-label^="Loading"]'),
+    null,
+    { timeout },
+  ).catch(() => {})
+}
+
+interface AxeViolation {
+  id: string
+  impact: string | null
+  help: string
+  description: string
+  nodes: { target: unknown; html: string; failureSummary?: string }[]
+}
+
+declare global {
+  interface Window {
+    axe?: { run: (context: Document, options: object) => Promise<{ violations: AxeViolation[] }> }
+  }
+}
+
+async function axeViolations(page: Page): Promise<AxeViolation[]> {
+  await page.addScriptTag({ path: AXE })
+
+  return page.evaluate(async () => {
+    const runner = window.axe
+    if (!runner) throw new Error("axe was not loaded")
+    const { violations } = await runner.run(document, { resultTypes: ["violations"] })
+
+    return violations.flatMap(({ id, impact, help, description, nodes }) => impact !== "serious" && impact !== "critical" ? [] : [{
+      id, impact, help, description,
+      nodes: nodes.map(({ target, html, failureSummary }) => ({
+        target: Array.isArray(target) ? target.map((part) => Array.isArray(part) ? part.join(" ") : String(part)).join(" ") : String(target),
+        html,
+        failureSummary: failureSummary ?? "",
+      })),
+    }])
+  })
+}
+
+async function axeDefects(page: Page): Promise<string[]> {
+  const defects: string[] = []
+
+  for (const violation of await axeViolations(page)) {
+    for (const node of violation.nodes) {
+      const wrong = (node.failureSummary ?? "").replaceAll(/\s+/g, " ").trim() || violation.help
+      defects.push(`axe rule ${violation.id} (${violation.impact}): ${node.target} — ${wrong} [${node.html.slice(0, 120)}]`)
+    }
+  }
+
+  return defects
 }
 
 const browser = await chromium.launch({ channel: "chrome", headless: true, timeout })
 let failures = 0
 let popups = 0
 
-function report(path: string, width: number, defects: string[]) {
+function report(path: string, width: number, defects: string[], suffix = "") {
   if (defects.length === 0) return
   failures += 1
-  console.log(`${path} at ${width} px`)
+  console.log(`${path} at ${width} px${suffix}`)
 
   for (const defect of defects.slice(0, 8)) console.log(`  ${defect}`)
 
   if (defects.length > 8) console.log(`  and ${defects.length - 8} more`)
 }
 
-try {
-  const anonymous = await browser.newContext({ reducedMotion: "reduce" })
-  const signedIn = await browser.newContext({ reducedMotion: "reduce" })
-
-  const login = await signedIn.request.post(`${api}/auth/login`, {
+async function signIn(context: BrowserContext) {
+  const response = await context.request.post(`${origin}/api/prefixd/v1/auth/login`, {
     headers: { Origin: origin },
     data: { username: required("USERNAME"), password: required("PASSWORD") },
   })
 
-  assert(login.ok(), `sign-in failed with ${login.status()}`)
+  assert(response.ok(), `sign-in failed with ${response.status()}`)
+}
+
+async function runLayout() {
+  const anonymous = await browser.newContext({ reducedMotion: "reduce" })
+  const signedIn = await browser.newContext({ reducedMotion: "reduce" })
+  await signIn(signedIn)
+
   const wanted = process.argv.slice(2)
   const paths = await Promise.all((wanted.length > 0 ? wanted : appRoutes()).map((route) => withId(signedIn.request, route)))
 
@@ -171,6 +232,163 @@ try {
   }
 
   console.log(`${paths.length} pages at ${WIDTHS.length} widths and ${popups} menus and dialogs, ${failures} with defects`)
+  await anonymous.close()
+  await signedIn.close()
+}
+
+interface ActiveInfo {
+  inRegion: boolean
+  desc: string
+  label: string
+  visible: boolean
+  outlined: boolean
+  uncovered: boolean
+}
+
+async function activeInfo(page: Page): Promise<ActiveInfo | null> {
+  return page.evaluate(() => {
+    const element = document.activeElement
+
+    if (!(element instanceof HTMLElement)) return null
+
+    const root = document.querySelector('[role="region"][aria-label="Active rules"]')
+    const inRegion = root !== null && root.contains(element)
+    const rect = element.getBoundingClientRect()
+    const label = (element.getAttribute("aria-label") ?? element.textContent ?? "").replaceAll(/\s+/g, " ").trim().slice(0, 80)
+    const desc = [element.tagName, element.getAttribute("aria-label") ?? "", (element.textContent ?? "").replaceAll(/\s+/g, " ").trim(), element.getAttribute("href") ?? "", element.getAttribute("type") ?? ""].join("|")
+    const visible = inRegion && element.checkVisibility({ visibilityProperty: true }) && element.closest(".sr-only") === null && element.closest("[inert]") === null && rect.width > 0 && rect.height > 0
+    const style = getComputedStyle(element)
+    const outlined = element.matches(":focus-visible") && ((style.outlineStyle !== "none" && Number.parseFloat(style.outlineWidth) > 0) || style.boxShadow !== "none")
+    const x = Math.min(window.innerWidth - 1, Math.max(0, rect.left + rect.width / 2))
+    const y = Math.min(window.innerHeight - 1, Math.max(0, rect.top + rect.height / 2))
+    const hit = document.elementFromPoint(x, y)
+    const uncovered = hit === null || hit === element || element.contains(hit) || hit.contains(element)
+
+    return { inRegion, desc, label, visible, outlined, uncovered }
+  })
+}
+
+async function tabWalk(page: Page, key: "Tab" | "Shift+Tab", expected: string[], defects: string[], direction: string) {
+  const seen: string[] = []
+  let started = false
+  let left = false
+
+  for (let step = 0; step < 250; step += 1) {
+    await page.keyboard.press(key)
+    const active = await activeInfo(page)
+
+    if (!active) {
+      defects.push(`${direction}: focus disappeared after step ${step + 1}`)
+      break
+    }
+
+    if (active.inRegion) {
+      started = true
+      const quiet: string[] = []
+
+      if (!active.visible) quiet.push("invisible")
+      if (!active.outlined) quiet.push("no focus indicator")
+      if (!active.uncovered) quiet.push("covered")
+      if (quiet.length > 0) defects.push(`${direction}: focus stop ${active.label || active.desc} is ${quiet.join(", ")}`)
+      seen.push(active.desc)
+    } else if (started) {
+      left = true
+      break
+    }
+  }
+
+  if (!started) defects.push(`${direction}: never reached the Rules list`)
+  else if (!left) defects.push(`${direction}: focus stayed trapped in the Rules list`)
+  else if (JSON.stringify(seen) !== JSON.stringify(expected)) defects.push(`${direction}: order ${JSON.stringify(seen.slice(0, 12))} != ${JSON.stringify(expected.slice(0, 12))}`)
+}
+
+async function checkTabOrder(page: Page, width: number) {
+  await page.setViewportSize({ width, height: 900 })
+  await open(page, "/mitigations")
+  const region = page.locator('[role="region"][aria-label="Active rules"]')
+  await region.locator("table").waitFor({ timeout })
+  const order = await region.evaluate((root) => {
+    const selector = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])'
+    const visible = (element: Element): element is HTMLElement => {
+      const box = element.getBoundingClientRect()
+
+      return element instanceof HTMLElement && element.checkVisibility({ visibilityProperty: true }) && element.closest(".sr-only") === null && element.closest("[inert]") === null && box.width > 0 && box.height > 0
+    }
+    const describe = (element: HTMLElement) => [element.tagName, element.getAttribute("aria-label") ?? "", (element.textContent ?? "").replaceAll(/\s+/g, " ").trim(), element.getAttribute("href") ?? "", element.getAttribute("type") ?? ""].join("|")
+    const items = [...root.querySelectorAll(selector)].flatMap((element, index) => {
+      if (!visible(element)) return []
+      const box = element.getBoundingClientRect()
+      const row = element.closest("tr")
+      const top = row ? row.getBoundingClientRect().top : box.top
+
+      return [{ index, desc: describe(element), top, left: box.left }]
+    })
+    const dom = items.map(({ desc }) => desc)
+    const visual = [...items].sort((a, b) => Math.abs(a.top - b.top) < 2 ? a.left - b.left : a.top - b.top).map(({ desc }) => desc)
+
+    return { dom, visual }
+  })
+  const defects: string[] = []
+
+  if (order.dom.length === 0) defects.push("the Rules list has no focusable elements")
+  if (JSON.stringify(order.dom) !== JSON.stringify(order.visual)) defects.push(`reading order differs from DOM order: visual ${JSON.stringify(order.visual.slice(0, 8))} vs DOM ${JSON.stringify(order.dom.slice(0, 8))}`)
+
+  await tabWalk(page, "Tab", order.dom, defects, "Tab")
+  await tabWalk(page, "Shift+Tab", [...order.dom].reverse(), defects, "Shift+Tab")
+  report("/mitigations (tab order)", width, defects)
+}
+
+async function runAccessibility() {
+  const signedIn = await browser.newContext({ reducedMotion: "reduce" })
+  await signIn(signedIn)
+  const anonymous = await browser.newContext({ reducedMotion: "reduce" })
+  const rulePath = await withId(signedIn.request, "/mitigations/[id]")
+  const ruleId = rulePath.split("/").pop()
+  assert(ruleId, "the rule path has no id")
+  const ruleResponse = await signedIn.request.get(`${api}/mitigations/${ruleId}`)
+  assert(ruleResponse.ok(), `reading the rule for the accessibility checks failed with ${ruleResponse.status()}`)
+  const rule = await ruleResponse.json() as { victim_ip: string }
+
+  for (const theme of THEMES) {
+    for (const [name, base, anonymousPages] of [["signed in", signedIn, false], ["anonymous", anonymous, true]] as const) {
+      const context = await browser.newContext({
+        reducedMotion: "reduce",
+        storageState: name === "signed in" ? await base.storageState() : undefined,
+      })
+      await context.addInitScript((wanted) => { window.localStorage.setItem("theme", wanted) }, theme)
+
+      for (const width of A11Y_WIDTHS) {
+        for (const pagePath of A11Y_PAGES) {
+          if ((pagePath === "/login") !== anonymousPages) continue
+          const page = await context.newPage()
+          await page.setViewportSize({ width, height: 900 })
+          const path = pagePath === "/mitigations/[id]" ? `/mitigations/${ruleId}` : pagePath
+          await open(page, path)
+          if (pagePath === "/mitigations/[id]") await page.locator("main h1").filter({ hasText: rule.victim_ip }).waitFor({ timeout })
+          await page.waitForFunction((wanted) => document.documentElement.classList.contains(wanted), theme)
+          report(path, width, await axeDefects(page), ` (${theme}, reduced motion)`)
+          await page.close()
+        }
+      }
+
+      await context.close()
+    }
+  }
+
+  const tabContext = await browser.newContext({ reducedMotion: "reduce", storageState: await signedIn.storageState() })
+  const tabPage = await tabContext.newPage()
+
+  for (const width of A11Y_WIDTHS) await checkTabOrder(tabPage, width)
+
+  await tabContext.close()
+  await signedIn.close()
+  await anonymous.close()
+  console.log(`accessibility: ${A11Y_PAGES.length} pages in light and dark at ${A11Y_WIDTHS.length} widths, tab order at ${A11Y_WIDTHS.length} widths, ${failures} failures`)
+}
+
+try {
+  if (process.argv.includes("--accessibility")) await runAccessibility()
+  else await runLayout()
 } finally {
   await browser.close()
 }

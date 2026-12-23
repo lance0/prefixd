@@ -102,11 +102,21 @@ export function Shell({ children }: { children: ReactNode }) {
   const { canWithdraw } = usePermissions()
   const [collapsed, toggle] = useCollapsed()
   const bar = useBarHeight()
+  const searchButtons = useRef<(HTMLButtonElement | null)[]>([])
   const showShortcuts = () => setShortcutsOpen(true)
+  const openSearch = () => {
+    // A shortcut has no trigger; page content can unmount after the search opens a result,
+    // so the persistent search button becomes the opener whose place focus returns to.
+    const active = document.activeElement
+    if (active === document.body || (active instanceof Element && active.closest("main") !== null)) {
+      searchButtons.current.find((button) => button?.checkVisibility())?.focus()
+    }
+    setSearchOpen(true)
+  }
 
   useKeyboardShortcuts({
     canAddRule: canWithdraw,
-    onSearch: () => setSearchOpen(true),
+    onSearch: openSearch,
     onToggleHelp: showShortcuts,
   })
 
@@ -122,10 +132,10 @@ export function Shell({ children }: { children: ReactNode }) {
               {pathname === OVERVIEW.href ? <><ViewSwitch /><WallButton /></> : <span className="truncate font-medium">{section.label}</span>}
               <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
                 <LivePanel />
-                <Button variant="outline" onClick={() => setSearchOpen(true)} aria-keyshortcuts="/ Meta+K Control+K" className="w-44 justify-start px-2.5 font-normal text-muted-foreground max-lg:hidden">
+                <Button ref={(element) => { searchButtons.current[0] = element }} variant="outline" onClick={openSearch} aria-keyshortcuts="/ Meta+K Control+K" className="w-44 justify-start px-2.5 font-normal text-muted-foreground max-lg:hidden">
                   <SearchIcon />Search<Kbd aria-hidden="true" className="ml-auto">/</Kbd>
                 </Button>
-                <Button variant="ghost" size="icon" aria-label="Search" onClick={() => setSearchOpen(true)} className="text-muted-foreground lg:hidden"><SearchIcon /></Button>
+                <Button ref={(element) => { searchButtons.current[1] = element }} variant="ghost" size="icon" aria-label="Search" onClick={openSearch} className="text-muted-foreground lg:hidden"><SearchIcon /></Button>
                 {canWithdraw ? <Button data-add-rule onClick={() => openAddRule()} className="max-sm:size-10 max-sm:p-0"><Plus /><span className="max-sm:sr-only">Add rule</span></Button> : null}
               </div>
             </div>
