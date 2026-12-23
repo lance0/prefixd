@@ -21,7 +21,7 @@ use prefixd::bgp::{
 use prefixd::config::OperationMode;
 use prefixd::domain::{FlowSpecRule, SpeakerTarget, VerifiedSpeakerBinding};
 use prefixd::error::{PrefixdError, Result};
-use prefixd::fence::{ControllerFence, FencedAnnouncer, fence_lock_key, maintain, try_acquire};
+use prefixd::fence::{ControllerFence, FencedAnnouncer, fence_lock_key, start_controller};
 use prefixd::scheduler::ReconciliationLoop;
 
 /// Fake speaker that counts every mutation RPC it receives.
@@ -134,21 +134,32 @@ async fn binding(ctx: &TestContext) -> VerifiedSpeakerBinding {
 /// Start a controller the way `main` does. `fenced = false` is the negative
 /// control: no lock acquisition, so the instance always runs active.
 async fn start(ctx: &TestContext, fenced: bool, poll: Duration, check: Duration) -> Instance {
+    configured(ctx, fenced, poll, check, &[]).await
+}
+
+async fn configured(
+    ctx: &TestContext,
+    fenced: bool,
+    poll: Duration,
+    check: Duration,
+    prefixes: &[String],
+) -> Instance {
     let binding = binding(ctx).await;
     let speaker = Arc::new(CountingSpeaker::default());
     let options =
         PgConnectOptions::from_str(&ctx.state.settings.storage.connection_string).unwrap();
     let key = fence_lock_key(&binding.owner());
     let (fence, task) = if fenced {
-        let held = try_acquire(&options, key).await.unwrap();
-        let fence = Arc::new(ControllerFence::new(held.is_some()));
-        let task = tokio::spawn(maintain(fence.clone(), options, key, held, poll, check));
+        let (fence, task) = start_controller(options, key, prefixes, poll, check)
+            .await
+            .unwrap();
         (fence, Some(task))
     } else {
         (Arc::new(ControllerFence::new(true)), None)
     };
     let mut settings = ctx.state.settings.clone();
     settings.mode = OperationMode::Enforced;
+    settings.safelist.prefixes = prefixes.to_vec();
     let state = AppState::new(
         settings,
         test_inventory(),
@@ -278,12 +289,165 @@ async fn standby_takes_over_within_the_poll_interval_when_the_active_instance_di
     assert_eq!(standby.readiness().await.0, StatusCode::OK);
 }
 
+const EXEMPT: &str = "203.0.113.10/32";
+
+#[tokio::test]
+async fn takeover_respects_removals_since_standby_start_only() {
+    let ctx = TestContext::new().await;
+    let poll = Duration::from_millis(200);
+    let other = "192.0.2.1/32";
+    let list = [EXEMPT.into(), other.into()];
+    let mut active = configured(&ctx, true, poll, SLOW, &list).await;
+    let epoch = active.fence.epoch().unwrap();
+    assert!(
+        ctx.repo
+            .remove_safelist_fenced(other, "operator", (&active.fence, epoch))
+            .await
+            .unwrap()
+    );
+    let standby = configured(&ctx, true, poll, SLOW, &list).await;
+    assert!(!standby.fence.is_active());
+    assert!(
+        ctx.repo
+            .remove_safelist_fenced(EXEMPT, "operator", (&active.fence, epoch))
+            .await
+            .unwrap()
+    );
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    active.task.take().unwrap().abort();
+    standby.wait_until(true, Duration::from_secs(8)).await;
+    assert!(ctx.repo.is_safelisted("192.0.2.1").await.unwrap());
+    assert_eq!(standby.ingest().await, StatusCode::ACCEPTED);
+    assert!(standby.mutations() > 0);
+    assert!(!ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
+}
+
+#[tokio::test]
+async fn configured_safelist_precedes_promotion_even_after_failed_import() {
+    let ctx = TestContext::new().await;
+    let mut active = start(&ctx, true, SLOW, SLOW).await;
+    let owner = binding(&ctx).await.owner();
+    let standby = configured(
+        &ctx,
+        true,
+        Duration::from_millis(500),
+        SLOW,
+        &[EXEMPT.into(), EXEMPT.into()],
+    )
+    .await;
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    assert!(active.fence.is_active());
+
+    // Hold the import at the table lock, then kill its session. Only a
+    // fresh lock holder retrying the import can reach the second wait.
+    let mut blocker = ctx.pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE safelist IN SHARE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    active.task.take().unwrap().abort();
+    let waiting = async |previous: Option<i32>| {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if let Some(waiter) = sqlx::query_scalar::<_, i32>(
+                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                     AND $1 = ANY(pg_blocking_pids(pid)) AND pid IS DISTINCT FROM $2",
+                )
+                .bind(pid)
+                .bind(previous)
+                .fetch_optional(&ctx.pool)
+                .await
+                .unwrap()
+                {
+                    return waiter;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("import did not wait on the safelist")
+    };
+    let first = waiting(None).await;
+    assert_eq!(fence_holder(&ctx, &owner).await, Some(first));
+    assert_eq!(standby.readiness().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1)")
+            .bind(first)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap()
+    );
+    let second = waiting(Some(first)).await;
+    assert_eq!(fence_holder(&ctx, &owner).await, Some(second));
+    assert_eq!(standby.ingest().await, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(standby.reconciler.reconcile().await.is_err());
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    blocker.commit().await.unwrap();
+
+    standby.wait_until(true, Duration::from_secs(5)).await;
+    assert!(ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
+    assert_eq!(standby.ingest().await, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(standby.mutations(), 0);
+}
+
+#[tokio::test]
+async fn failed_initial_import_never_serves_a_partial_safelist() {
+    let ctx = TestContext::new().await;
+    let key = fence_lock_key(&binding(&ctx).await.owner());
+    let options =
+        PgConnectOptions::from_str(&ctx.state.settings.storage.connection_string).unwrap();
+    sqlx::query(
+        r#"ALTER TABLE safelist ADD CONSTRAINT "postgres://user:seed-password@db.example/db"
+           CHECK (prefix <> '203.0.113.10/32')"#,
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let logs = common::log_capture::CapturedLogs::default();
+    let guard = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    assert!(
+        start_controller(
+            options,
+            key,
+            &["192.0.2.1/32".into(), EXEMPT.into()],
+            SLOW,
+            SLOW
+        )
+        .await
+        .is_err()
+    );
+    drop(guard);
+    let text = logs.text();
+    assert!(text.contains("sqlstate=\"23514\""), "{text}");
+    assert!(text.contains("check constraint violation"), "{text}");
+    assert!(!text.contains("seed-password") && !text.contains("postgres://"));
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn dropping_the_fence_connection_forces_standby_then_reacquires() {
     let ctx = TestContext::new().await;
     let check = Duration::from_millis(200);
     let poll = Duration::from_secs(3);
-    let instance = start(&ctx, true, poll, check).await;
+    let instance = configured(&ctx, true, poll, check, &[EXEMPT.into()]).await;
+    assert_eq!(instance.ingest().await, StatusCode::UNPROCESSABLE_ENTITY);
+    let epoch = instance.fence.epoch().unwrap();
+    assert!(
+        ctx.repo
+            .remove_safelist_fenced(EXEMPT, "operator", (&instance.fence, epoch))
+            .await
+            .unwrap()
+    );
     let owner = binding(&ctx).await.owner();
     let pid = fence_holder(&ctx, &owner).await.expect("lock held");
 
@@ -338,6 +502,7 @@ async fn dropping_the_fence_connection_forces_standby_then_reacquires() {
         .await;
     let new_pid = fence_holder(&ctx, &owner).await.expect("lock reacquired");
     assert_ne!(new_pid, pid);
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
     assert_eq!(instance.ingest().await, StatusCode::ACCEPTED);
     assert!(instance.mutations() > before);
 }
@@ -469,6 +634,7 @@ async fn readiness_reports_standby_before_draining_before_ready() {
 #[tokio::test]
 async fn shutdown_signal_drains_readiness_while_the_fence_is_held() {
     let ctx = TestContext::new().await;
+    let mut initial = start(&ctx, true, SLOW, SLOW).await;
     let owner = binding(&ctx).await.owner();
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -478,6 +644,9 @@ async fn shutdown_signal_drains_readiness_while_the_fence_is_held() {
     let mut settings = ctx.state.settings.clone();
     settings.http.listen = format!("127.0.0.1:{port}");
     settings.shutdown.drain_timeout_seconds = 5;
+    settings.blackhole.enabled = true;
+    settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
+    settings.safelist.prefixes = vec![EXEMPT.into()];
     let directory = tempfile::tempdir().unwrap();
     for (name, yaml) in [
         ("prefixd.yaml", serde_saphyr::to_string(&settings).unwrap()),
@@ -509,11 +678,21 @@ async fn shutdown_signal_drains_readiness_while_the_fence_is_held() {
         Some((code, body["status"].as_str()?.to_owned()))
     };
     let deadline = Instant::now() + Duration::from_secs(20);
+    while readiness().await != Some((503, "standby".into())) {
+        assert!(
+            Instant::now() < deadline,
+            "controller did not start in standby"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    initial.task.take().unwrap().abort();
     while readiness().await != Some((200, "ready".into())) {
         assert!(Instant::now() < deadline, "controller never became ready");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
+    assert!(ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
     let pid = child.id().unwrap().to_string();
     assert!(
         std::process::Command::new("kill")
