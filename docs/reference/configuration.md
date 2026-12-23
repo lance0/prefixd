@@ -2243,7 +2243,8 @@ that reports only once, [cover its ban window](../how-to/detectors/fastnetmon.md
 Reload and playbook saves also check the limits the next start will use in
 `prefixd.yaml` (`timers`, `guardrails` and `blackhole`), and refuse a playbook
 the next start would refuse. Failures say whether the running limits or
-`after the next restart (prefixd.yaml)` failed. A FlowSpec TTL conflict only
+`after the next restart (prefixd.yaml)` failed; an issue the running limits
+already report is not repeated for the next start. A FlowSpec TTL conflict only
 warns there, as it does at startup. When `prefixd.yaml` cannot be read or
 parsed, the save still succeeds and returns a warning; reload already requires
 `prefixd.yaml`.

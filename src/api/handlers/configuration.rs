@@ -101,7 +101,9 @@ pub struct ReloadResponse {
     /// The file switched more than one playbook or also changed others, so
     /// `observe_switches` may lack a playbook or something that takes over.
     observe_switches_incomplete: bool,
-    /// Limit issues the next start would only warn about.
+    /// Limit issues for the running limits and issues the next start would
+    /// only warn about, each reported once; a next-start issue whose text the
+    /// running limits already report is not repeated.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
     /// Reload timestamp
@@ -421,8 +423,11 @@ pub struct ConfigPlaybooksResponse {
     /// their reports instead. Omitted from a `GET`, and when there is none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     observe_switches: Vec<SwitchReport>,
-    /// Limit issues that only warn, such as the next-start limits not being
-    /// readable. Omitted from a `GET`, and when there is none.
+    /// Limit issues for the running limits and issues the next start would
+    /// only warn about, each reported once; a next-start issue whose text the
+    /// running limits already report is not repeated. Also holds a
+    /// `prefixd.yaml` that could not be read for the next-start check.
+    /// Omitted from a `GET`, and when there is none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
@@ -497,17 +502,21 @@ pub(super) fn check_playbooks(
         return (long_names, Vec::new());
     }
     let mut errors = books.validate();
-    let running = state.running_limits(books);
-    errors.extend(running.running_errors());
-    let mut warnings: Vec<String> = running.running_warnings().collect();
-    match state.next_start_limits() {
-        Ok(settings) => {
-            let next = books.check_limits(&settings, state.announcer.capabilities());
-            errors.extend(next.next_start_errors());
-            warnings.extend(next.next_start_warnings());
+    let mut warnings = Vec::new();
+    let next = match state.next_start_limits() {
+        Ok(settings) => Some(settings),
+        Err(warning) => {
+            warnings.push(warning);
+            None
         }
-        Err(warning) => warnings.push(warning),
-    }
+    };
+    let checks = books.check_limits_for(
+        &state.settings,
+        next.as_ref(),
+        state.announcer.capabilities(),
+    );
+    errors.extend(checks.errors);
+    warnings.extend(checks.warnings);
     (errors, warnings)
 }
 

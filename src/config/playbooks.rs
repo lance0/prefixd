@@ -426,7 +426,7 @@ pub struct PlaybookLimits {
 
 impl PlaybookLimits {
     /// Refusals for a check against the running limits.
-    pub fn running_errors(&self) -> impl Iterator<Item = String> + '_ {
+    fn running_errors(&self) -> impl Iterator<Item = String> + '_ {
         self.refused
             .iter()
             .chain(&self.ttl)
@@ -435,29 +435,34 @@ impl PlaybookLimits {
     }
 
     /// Warnings for a check against the running limits.
-    pub fn running_warnings(&self) -> impl Iterator<Item = String> + '_ {
+    fn running_warnings(&self) -> impl Iterator<Item = String> + '_ {
         self.warnings
             .iter()
             .map(String::as_str)
             .map(running_limit_message)
     }
 
-    /// Refusals for what the next start would refuse.
-    pub fn next_start_errors(&self) -> impl Iterator<Item = String> + '_ {
-        self.refused
-            .iter()
-            .map(String::as_str)
-            .map(next_start_limit_message)
+    /// Whether this set already reports the same issue text. The text holds
+    /// the limit, so equal text means equal limit.
+    fn reports(&self, issue: &str) -> bool {
+        self.refused.iter().any(|seen| seen == issue)
+            || self.ttl.iter().any(|seen| seen == issue)
+            || self.warnings.iter().any(|seen| seen == issue)
     }
+}
 
-    /// Warnings for what the next start would only warn about.
-    pub fn next_start_warnings(&self) -> impl Iterator<Item = String> + '_ {
-        self.ttl
-            .iter()
-            .chain(&self.warnings)
-            .map(String::as_str)
-            .map(next_start_limit_message)
-    }
+/// Errors and warnings for a save, check, preview or reload: the running
+/// limits and, when available, the limits in `prefixd.yaml` for the next start.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PlaybookChecks {
+    /// Running refusals and next-start refusals not already reported for the
+    /// running limits.
+    pub errors: Vec<String>,
+    /// Running warnings and next-start warnings not already reported for the
+    /// running limits.
+    pub warnings: Vec<String>,
+    /// The next-start warnings in `warnings`, for logging after a reload.
+    pub next_start_warnings: Vec<String>,
 }
 
 fn running_limit_message(error: &str) -> String {
@@ -547,6 +552,42 @@ impl Playbooks {
             ttl,
             warnings,
         }
+    }
+
+    /// Checks against the running limits and, when given, the limits in
+    /// `prefixd.yaml` for the next start, labelled for callers. A next-start
+    /// issue whose text the running limits already report is not repeated:
+    /// the text holds the limit, so equal text means equal limit.
+    pub fn check_limits_for(
+        &self,
+        running: &crate::config::Settings,
+        next: Option<&crate::config::Settings>,
+        speaker: crate::bgp::SpeakerCapabilities,
+    ) -> PlaybookChecks {
+        let running = self.check_limits(running, speaker);
+        let mut checks = PlaybookChecks {
+            errors: running.running_errors().collect(),
+            warnings: running.running_warnings().collect(),
+            next_start_warnings: Vec::new(),
+        };
+        let Some(next) = next else {
+            return checks;
+        };
+        let next = self.check_limits(next, speaker);
+        checks.errors.extend(
+            next.refused
+                .iter()
+                .filter(|issue| !running.reports(issue))
+                .map(|issue| next_start_limit_message(issue)),
+        );
+        for issue in next.ttl.iter().chain(&next.warnings) {
+            if !running.reports(issue) {
+                let warning = next_start_limit_message(issue);
+                checks.next_start_warnings.push(warning.clone());
+                checks.warnings.push(warning);
+            }
+        }
+        checks
     }
 
     /// Checks the step admission selects; later steps never run. Each narrowed

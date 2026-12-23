@@ -618,11 +618,6 @@ impl AppState {
         matches!(self.settings.mode, crate::config::OperationMode::DryRun)
     }
 
-    /// All playbook checks against the running settings and speaker.
-    pub(crate) fn running_limits(&self, books: &Playbooks) -> crate::config::PlaybookLimits {
-        books.check_limits(&self.settings, self.announcer.capabilities())
-    }
-
     /// The limits the next start will use, read from `prefixd.yaml`. A read or
     /// parse failure is a warning, never a refusal, and never quotes the file,
     /// which holds secrets.
@@ -718,9 +713,6 @@ impl AppState {
         );
         let playbooks =
             Playbooks::from_yaml(&playbooks_content).map_err(|e| invalid(playbooks_file, e))?;
-        let running_limits = self.running_limits(&playbooks);
-        let mut playbook_errors: Vec<String> = running_limits.running_errors().collect();
-        let mut playbook_warnings: Vec<String> = running_limits.running_warnings().collect();
         // Match the startup warning for each ignored key.
         let warn_unknown = |name: &str, keys: Vec<String>| {
             for key in keys {
@@ -739,13 +731,16 @@ impl AppState {
         }
         // Timer, guardrail and blackhole edits take effect only on restart.
         // The candidate must also fit what the next start refuses, while a
-        // FlowSpec TTL conflict only warns there, as it does at startup.
-        let next_limits = playbooks.check_limits(&settings, self.announcer.capabilities());
-        playbook_errors.extend(next_limits.next_start_errors());
-        let next_warnings: Vec<String> = next_limits.next_start_warnings().collect();
-        playbook_warnings.extend(next_warnings.iter().cloned());
-        if !playbook_errors.is_empty() {
-            return Err(invalid(playbooks_file, playbook_errors.join("; ")));
+        // FlowSpec TTL conflict only warns there, as it does at startup. An
+        // issue the running limits already report is not repeated.
+        let checks = playbooks.check_limits_for(
+            &self.settings,
+            Some(&settings),
+            self.announcer.capabilities(),
+        );
+        let next_warnings = checks.next_start_warnings;
+        if !checks.errors.is_empty() {
+            return Err(invalid(playbooks_file, checks.errors.join("; ")));
         }
         warn_unknown(main_file, keys);
         let correlation_file = correlation_content
@@ -959,7 +954,7 @@ impl AppState {
             mode_changes,
             observe_switches,
             observe_switches_incomplete,
-            warnings: playbook_warnings,
+            warnings: checks.warnings,
         }))
     }
 
@@ -1021,7 +1016,8 @@ pub struct ReloadReport {
     pub observe_switches: Vec<crate::config::ObserveSwitch>,
     /// A `PUT` would refuse the same edit, so the list may lack something.
     pub observe_switches_incomplete: bool,
-    /// Limit issues the next start would only warn about, and running ones.
+    /// Limit issues for the running limits and issues the next start would
+    /// only warn about, each reported once.
     pub warnings: Vec<String>,
 }
 
