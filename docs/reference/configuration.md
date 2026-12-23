@@ -2534,6 +2534,10 @@ services:
       PAGERDUTY_ROUTING_KEY: ${PAGERDUTY_ROUTING_KEY}
 ```
 
+Put the value in single quotes in `.env`, as in `WEBHOOK_SECRET='ab$cd'`.
+Without them, Compose replaces `$cd` with the value of a variable named `cd`,
+usually nothing, and the alert goes out with a wrong secret.
+
 prefixd reads the variable each time it sends an alert and never writes its
 value to `alerting.yaml`. Adding or changing a variable needs a controller
 restart, not a reload, because the process environment is fixed at start.
