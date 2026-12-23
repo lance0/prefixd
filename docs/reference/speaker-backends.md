@@ -869,6 +869,12 @@ local route with no live owner. What happens next depends on the route kind:
   prefix. The match is searched among the newest 100 rows for that victim. Any
   other blackhole route is reported as unknown and left in place.
 
+A timed-out rustbgpd delete can also arrive after its retry succeeds and a
+new FlowSpec rule or blackhole reuses the same key and injection owner.
+Ordinary deletes carry no admission revision, so the delayed request can remove
+the replacement, even after a repair. The active rule stays in the database
+and the next successful repair puts it back.
+
 After repair, prefixd checks up to 100 candidate hashes in one history read
 and defers the rest to later passes. It compares the newest eight completed
 speaker withdrawals per hash and warns about incomplete history only for

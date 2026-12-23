@@ -4,6 +4,7 @@ import { useRef, useState, type MouseEvent, type ReactElement } from "react"
 import Link from "next/link"
 import { usePathname, useSearchParams } from "next/navigation"
 import { Crosshair, History, LayoutDashboard, Menu, NotebookText, PanelLeft, Settings, Shield } from "lucide-react"
+import { Bat } from "@/components/bat"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
@@ -85,8 +86,8 @@ function MainMenu({ collapsed, onShortcuts, onLeave }: MenuProps) {
 
   return (
     <>
-      <Link href={OVERVIEW.href} onClick={onLeave} title={collapsed ? location : undefined} className="m-2 mb-0 flex h-12 items-center gap-2.5 rounded-lg px-1.5">
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground"><Shield aria-hidden="true" className="size-4" /></span>
+      <Link href={OVERVIEW.href} onClick={onLeave} title={collapsed ? location : undefined} className="m-2 mb-0 flex h-12 items-center gap-2.5 rounded-lg px-1">
+        <Bat />
         <span className={cn("grid min-w-0 leading-tight", collapsed && "sr-only")}>
           <span className="font-semibold">prefixd</span>
           <span className="truncate text-xs text-muted-foreground">{location}</span>
