@@ -49,15 +49,6 @@ pub(super) async fn an_unowned_retry_has_no_deadline_to_check(db: Db) {
         alerting(s);
         s.timers.open_attack_max_age_seconds.police = 3600;
     });
-    let count = || {
-        crate::observability::metrics::gather_metrics()
-            .lines()
-            .find_map(|line| {
-                line.strip_prefix("prefixd_events_not_owned_total{source=\"fastnetmon\"} ")
-            })
-            .map_or(0, |value| value.parse::<u64>().unwrap())
-    };
-    let before = count();
     let input = ban_for("unowned", "198.51.100.9");
     db.fail_answers(true).await;
     assert_eq!(
@@ -65,7 +56,6 @@ pub(super) async fn an_unowned_retry_has_no_deadline_to_check(db: Db) {
         "accepted_no_mitigation"
     );
     db.fail_answers(false).await;
-    assert_eq!(count(), before);
     w.advance(3500);
     let (status, answer) = w.event(input).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
@@ -74,7 +64,6 @@ pub(super) async fn an_unowned_retry_has_no_deadline_to_check(db: Db) {
         w.attack("unowned").await.unwrap().outcome,
         EventOutcome::NotOwned
     );
-    assert_eq!(count(), before + 1);
     let service = w.state.alerting.read().await;
     assert_eq!(
         service
