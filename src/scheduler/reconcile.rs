@@ -2388,7 +2388,6 @@ mod tests {
         error::{PrefixdError, Result},
         test_support::{CapturedLogs, capture},
     };
-    use jiff_sqlx::ToSqlx;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     // Reconciliation resets process-global Prometheus gauges.
@@ -10563,7 +10562,7 @@ mod tests {
             "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT)\n{}",
             crate::db::repository::DUE_MITIGATIONS_SQL
         )))
-        .bind(now.to_sqlx())
+        .bind(jiff_sqlx::Timestamp::from(now))
         .bind("test-pop")
         .fetch_all(&pool)
         .await
