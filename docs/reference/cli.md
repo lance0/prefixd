@@ -1315,6 +1315,9 @@ prefixdctl safelist list
 
 ### Add to Safelist
 
+Requires an Admin token or session; an Operator or Viewer token gets `403`
+(exit code 4).
+
 ```bash
 prefixdctl safelist add 10.0.0.1/32 --reason "router loopback"
 
@@ -1392,8 +1395,10 @@ prefixdctl safelist remove 10.0.0.1/32
 ### Reload Configuration
 
 Hot-reload inventory, playbooks, correlation and alerting without restarting.
-The reload is all or nothing. `Restart required:` lists changed `prefixd.yaml`
-keys that apply only after a restart, and appears only when there are any:
+The reload is all or nothing. It requires an Admin token or session; an
+Operator or Viewer token gets `403` (exit code 4). `Restart required:` lists
+changed `prefixd.yaml` keys that apply only after a restart, and appears only
+when there are any:
 
 ```bash
 prefixdctl reload

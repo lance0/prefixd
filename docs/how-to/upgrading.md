@@ -44,11 +44,14 @@ Upgrade the controller before relying on confirmation in the dashboard or
 entries too. Startup warns but still loads a valid empty inventory.
 
 Alert on exit 12 from `prefixdctl reload` or `prefixdctl safelist add`, or
-HTTP `409 protection_loss_unconfirmed`. Check the [affected addresses and
-customers](../reference/configuration.md#protection-loss) before using the
-printed retry command. Do not feed the digest back automatically. If a
-reload was unintended, repair the files **before restarting**. The running
-configuration stayed unchanged, but a restart reads the edited files.
+HTTP `409 protection_loss_unconfirmed`. Both commands require an Admin token
+or session; the `.prefixd/cli.token` that `scripts/compose-bootstrap.sh` writes
+is an Operator token and gets `403` (exit code 4), not exit 12. Check the
+[affected addresses and customers](../reference/configuration.md#protection-loss)
+before using the printed retry command. Do not feed the digest back
+automatically. If a reload was unintended, repair the files **before
+restarting**. The running configuration stayed unchanged, but a restart reads
+the edited files.
 
 Check every POP sharing the database before adding a safelist entry. The
 entry applies to all of them, but the estimate uses only the local inventory.
@@ -309,6 +312,49 @@ to a fresh database.** The old binary refuses schema 34. A restore can
 reactivate rules withdrawn after the dump and lose newer pauses and token
 revocations. [Isolate detectors and reconcile against the speaker before
 reconnecting](#schema-029-is-one-way).
+
+To restore that backup with Compose, stop every controller and restore the
+dump into a fresh database on the running server. Include any override files
+the deployment uses before `docker-compose.restore.yml` in `COMPOSE_FILE`
+(omit `docker-compose.override.yml` when the deployment has none). For GoBGP,
+use `prefixd-gobgp` instead of `prefixd-rustbgpd` in the override and
+commands.
+
+```bash
+dc exec -T postgres createdb -U prefixd prefixd_restored &&
+dc exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U prefixd -d prefixd_restored \
+  < "$backup/final.sql" &&
+dc exec -T postgres psql -X -U prefixd -d prefixd_restored \
+  -c 'SELECT max(version) AS schema FROM schema_migrations'
+```
+
+Expect schema **28**; drop `prefixd_restored` and restore again if it differs.
+Put back the configuration saved before the upgrade, including the named
+volume. The older controller refuses alert events it does not know, such as
+`event.not_owned`. Write the older images and the restored connection string into
+`docker-compose.restore.yml`, then start the older controller and dashboard
+without touching the migrated database or the speaker:
+
+```yaml
+services:
+  prefixd-rustbgpd:
+    image: ghcr.io/lance0/prefixd:0.30.0
+    environment:
+      DATABASE_URL: postgres://prefixd:${POSTGRES_PASSWORD}@postgres:5432/prefixd_restored
+  dashboard:
+    image: ghcr.io/lance0/prefixd-dashboard:0.30.0
+```
+
+```bash
+export COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.restore.yml
+dc up -d --no-deps --no-build --wait --wait-timeout 90 prefixd-rustbgpd &&
+dc up -d --no-deps --no-build dashboard
+```
+
+Verify readiness, schema 28, tokens, login, alert configuration, dashboard and
+the active rule IDs, deadlines and speaker routes against the saved database
+before reconnecting detectors. Before the next upgrade attempt, decide which
+database to keep and remove `docker-compose.restore.yml` from `COMPOSE_FILE`.
 
 ### Update the clients
 
@@ -767,6 +813,11 @@ with mode `0600`, preserve an existing file's mode, keep a new file at `0600`,
 and replace a `.bak` copy through a private temporary file without changing
 the old backup in place. A save makes the controller's user the file owner
 and its primary group the group owner unless the directory is setgid.
+
+On Compose, `/etc/prefixd` is the `prefixd-config` named volume and
+`prefixd.yaml` is the bind-mounted `configs/prefixd.yaml`; run the inspection
+inside the controller (`dc exec prefixd-rustbgpd stat ...`) and set the
+volume directory's group and setgid bit from a container that mounts it.
 
 Inspect existing files and backups on every controller, then preserve
 operator group access by setting the config directory's group and setgid bit:
