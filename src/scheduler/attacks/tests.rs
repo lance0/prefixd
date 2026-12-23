@@ -1190,10 +1190,23 @@ async fn a_changed_setting_ends_its_attacks_first(db: Db) {
             "max_age_seconds": {"police": 21600, "discard": 3600}})
     );
 
-    // Off and on again: ended, whatever happens next.
+    // Only a changed `reports_end` waits for a running ban.
     let set =
         |on: bool| move |config: &mut Value| config["sources"][FNM]["reports_end"] = json!(on);
-    assert_eq!(save(&set(false)).await.0, StatusCode::OK);
+    let running = w.state.mitigation_lock.lock().await;
+    let window = |config: &mut Value| config["window_seconds"] = json!(601);
+    let unrelated = tokio::time::timeout(std::time::Duration::from_secs(30), save(&window)).await;
+    assert_eq!(unrelated.expect("waited for the ban").0, StatusCode::OK);
+    let off = set(false);
+    let mut changing = Box::pin(save(&off));
+    // The save is at the lock once it has let the configuration go again.
+    for _ in 0..1000 {
+        assert!(futures_util::poll!(changing.as_mut()).is_pending());
+        tokio::task::yield_now().await;
+    }
+    drop(running);
+    // Off and on again: ended, whatever happens next.
+    assert_eq!(changing.await.0, StatusCode::OK);
     assert_eq!(save(&set(true)).await.0, StatusCode::OK);
     assert_eq!(w.ended_by("c1").await.as_deref(), Some("setting"));
 

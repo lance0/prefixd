@@ -879,11 +879,21 @@ pub async fn update_correlation_config(
     } = body;
 
     // Hold the write guard across save and publish, as reload does, so a
-    // concurrent reload cannot publish the file this edit replaced. The
-    // lifecycle lock comes first, also as in reload: no ban may open an attack
-    // between the ends below and the new configuration.
-    let _mitigation_guard = state.mitigation_lock.lock().await;
-    let mut correlation_guard = state.correlation_config.write().await;
+    // concurrent reload cannot publish the file this edit replaced. Only a
+    // changed `reports_end` also needs the lifecycle lock, taken first as in
+    // reload: no ban may open an attack between the ends below and the new
+    // configuration. Any other save must not wait for a running ban.
+    let mut lifecycle_guard = None;
+    let mut correlation_guard = loop {
+        let guard = state.correlation_config.write().await;
+        if lifecycle_guard.is_some()
+            || !crate::scheduler::reports_end_changes(&state.settings, &guard, &new_config)
+        {
+            break guard;
+        }
+        drop(guard);
+        lifecycle_guard = Some(state.mitigation_lock.lock().await);
+    };
     let correlation_path = state.correlation_path();
     if let Err(error) = state.check_config_revision(
         "correlation",
@@ -934,7 +944,7 @@ pub async fn update_correlation_config(
     let loaded_at = chrono::Utc::now();
     *state.correlation_loaded_at.write().await = loaded_at;
     drop(correlation_guard);
-    drop(_mitigation_guard);
+    drop(lifecycle_guard);
 
     // Audit log
     let audit = AuditEntry::new(

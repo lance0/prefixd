@@ -10,6 +10,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use super::operations::publish;
 use crate::alerting::UnprotectedWindow;
+use crate::config::Settings;
 use crate::correlation::CorrelationConfig;
 use crate::domain::{AttackCoverage, AttackEnd, AttackPolicy, AttackRow};
 use crate::error::{PrefixdError, Result};
@@ -58,6 +59,15 @@ pub async fn open_attacks(state: &AppState, turn: &Turn) -> Result<Vec<AttackRow
     Ok(rows)
 }
 
+/// Whether a source reports the end of its attacks under one of the two only.
+pub(crate) fn reports_end_changes(
+    settings: &Settings,
+    old: &CorrelationConfig,
+    new: &CorrelationConfig,
+) -> bool {
+    AttackPolicy::new(settings, old).sources != AttackPolicy::new(settings, new).sources
+}
+
 /// Before `reports_end` changes from `old` to `new`, end the attacks of every
 /// source that does not have it in both. The caller holds the lifecycle lock and
 /// refuses the change on an error, or a later change could revive an attack.
@@ -67,11 +77,11 @@ pub(crate) async fn end_attacks_of_changed_sources(
     old: &CorrelationConfig,
     new: &CorrelationConfig,
 ) -> Result<()> {
-    let policy = AttackPolicy::new(&state.settings, old);
-    let sources = AttackPolicy::new(&state.settings, new).sources;
-    if policy.sources == sources {
+    if !reports_end_changes(&state.settings, old, new) {
         return Ok(());
     }
+    let policy = AttackPolicy::new(&state.settings, old);
+    let sources = AttackPolicy::new(&state.settings, new).sources;
     let now = state.clock.now();
     let ends: Vec<_> = read(state)
         .await?

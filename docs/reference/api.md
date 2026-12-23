@@ -5747,8 +5747,8 @@ Validation rules (rejected with 400 on failure):
 - Webhook adapter `name` must match `^[a-z0-9][a-z0-9-]{0,63}$` and be unique
 
 A changed `reports_end` first ends the [open attacks](#open-attacks) of that
-source. If that cannot be stored, the request fails and nothing is saved. The
-save waits for running bans and withdrawals to finish.
+source. If that cannot be stored, the request fails and nothing is saved. Only
+such a save waits for running bans and withdrawals to finish.
 
 **Response:** Same shape as `GET /v1/config/correlation`, with `loaded_at` set to the update timestamp and `revision` set to the new file's revision.
 
