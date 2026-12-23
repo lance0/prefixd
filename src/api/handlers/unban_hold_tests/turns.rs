@@ -949,8 +949,8 @@ async fn a_prefix_ownership_refusal_is_not_counted_by_an_ended_turn() {
             f.state.clone(),
             f.state.repo.as_ref(),
             &grant,
-            input,
-            super::super::BanMapping::Direct,
+            AttackEvent::from_input(input),
+            &super::super::BanMapping::Direct,
             &mut trace,
             &turn,
         ));

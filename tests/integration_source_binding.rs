@@ -3433,6 +3433,14 @@ async fn pending_ban_route_recovers(route: &str) {
     let aggregate = matches!(route, "alertmanager" | "webhook");
     for _ in 0..2 {
         let (status, body) = send(&f.app, path, auth, &payload).await;
+        let item = if aggregate {
+            &body["results"][1]
+        } else if route == "batch" {
+            &body["results"][0]
+        } else {
+            &body
+        };
+        assert_eq!(item["code"], "ban_admission_changed", "{route}: {body}");
         if route == "batch" {
             assert_eq!(status, StatusCode::MULTI_STATUS, "{body}");
             assert_eq!(body["results"][0]["status"], "rejected", "{body}");
@@ -3503,23 +3511,23 @@ async fn pending_ban_route_recovers(route: &str) {
     assert_eq!(speaker.deletes.load(SeqCst), 2);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pending_ban_alertmanager_mixed_notification_recovers() {
     pending_ban_route_recovers("alertmanager").await;
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pending_ban_webhook_mixed_notification_recovers() {
     pending_ban_route_recovers("webhook").await;
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pending_ban_fastnetmon_recovers() {
     pending_ban_route_recovers("fastnetmon").await;
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pending_ban_direct_recovers() {
     pending_ban_route_recovers("direct").await;
 }
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pending_ban_batch_recovers() {
     pending_ban_route_recovers("batch").await;
 }

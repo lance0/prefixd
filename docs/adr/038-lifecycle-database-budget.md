@@ -261,6 +261,14 @@ Stop on the first unconfirmed operation. The HTTP waiter can leave without
 canceling a running delete or completion commit. Reconciliation retries
 pending operations with its own budget.
 
+A detector ban can now acquire the mutex between withdrawal turns. If any
+selected owner is pending, release the mutex before storage or correlation
+and repeat the read-only checks, including deduplication and pause state.
+Charge prior reads, backoff and requeueing to the same admission budget.
+Otherwise admitting a free sibling would make the event ID terminal and
+prevent recovery of the missing rule. Once writes start, the existing
+partial admission and retry rules apply.
+
 ## Consequences
 
 A blocked query can now fail before the pool or server would have given up.

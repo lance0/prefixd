@@ -83,6 +83,62 @@ async fn unban(f: &Fixture) -> crate::error::Result<EventResponse> {
         .map_err(|AppError(e)| e)
 }
 
+async fn queued_reban(ports: &[u16], correlated: bool) {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let f = detector(&pool).await;
+    let old = ban(&f, "start", VICTIM, &[123, 389]).await;
+    if correlated {
+        let mut config = f.state.correlation_config.write().await;
+        config.enabled = true;
+        config.min_sources = 1;
+        config.confidence_threshold = 0.1;
+    }
+    hold_withdrawal_commits(&pool).await;
+    let barrier = advisory_barrier(&pool).await;
+    let mut end = std::pin::pin!(unban(&f));
+    tokio::select! {
+        done = &mut end => panic!("missing unban plan: {done:?}"),
+        _ = lock_waiter(&pool, "COMMIT") => {}
+    }
+    // Enter the FIFO before the first withdrawal can reacquire the mutex.
+    let mut next = std::pin::pin!(ban(&f, "restart", VICTIM, ports));
+    assert!(futures_util::poll!(&mut next).is_pending());
+    barrier.rollback().await.unwrap();
+    let (ended, fresh) = timeout(Duration::from_secs(5), async {
+        tokio::join!(&mut end, &mut next)
+    })
+    .await
+    .unwrap();
+    assert_eq!(ended.unwrap().status, "withdrawn");
+    assert_eq!(f.speaker.all_deletes(), 2);
+    assert_eq!(f.speaker.all_adds(), 4);
+    for id in fresh {
+        assert!(!old.contains(&id));
+        let row = f.repo.get_mitigation(id).await.unwrap().unwrap();
+        assert!(row.is_active());
+        assert!(speaker_has_rule(&f, &crate::domain::mitigation_rule(&row).unwrap()).await);
+    }
+    let membership: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM signal_group_events JOIN events USING (event_id)
+         WHERE external_event_id = 'restart'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(membership, i64::from(correlated));
+}
+
+#[tokio::test]
+async fn queued_reban_restores_both_routes() {
+    queued_reban(&[123, 389], false).await;
+}
+
+#[tokio::test]
+async fn queued_reban_waits_for_one_pending_sibling_before_correlation() {
+    queued_reban(&[123, 1900], true).await;
+}
+
 async fn reconcile(f: &Fixture) {
     crate::scheduler::ReconciliationLoop::new(
         f.repo.clone(),

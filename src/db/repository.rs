@@ -1330,7 +1330,7 @@ impl Repository {
     fn statement_budget(deadline: Instant) -> Result<i32> {
         let remaining = deadline
             .saturating_duration_since(Instant::now())
-            .saturating_sub(Duration::from_millis(500));
+            .saturating_sub(super::DbBudget::STATEMENT_MARGIN);
         let milliseconds = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
         (milliseconds > 0)
             .then_some(milliseconds)

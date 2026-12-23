@@ -495,6 +495,23 @@ renew the rule again.
 
 ### Interrupted ban retries
 
+When any selected rule has a pending withdrawal, prefixd waits before
+storing a new ban, counting a correlation signal or admitting a sibling.
+It releases the rule lock between checks. The checks and waits share the
+four seconds available for admission, including half a second for
+PostgreSQL cleanup. A ban that still has a pending owner
+returns `503 ban_admission_changed`. Retry with the same event ID. Manual
+creation still returns `409 conflict_pending_withdrawal`.
+
+- The bundled FastNetMon script retries this code within its retry limit.
+- Alertmanager receives `503` for the notification and retries it. A generic
+  webhook sender also receives `503` and must retry the payload. Both
+  responses identify the failed item. Use stable IDs for all siblings.
+- Native FastNetMon receives `503`. Arrange redelivery with the same
+  `attack_uuid` if the sender does not retry.
+- `/v1/events/batch` returns `207`. Retry the rejected items with this code,
+  not the accepted ones.
+
 Ban deduplication is per source and external `event_id`. An `outgoing_only`
 resend on the original POP returns the original `202` without another alert.
 Otherwise a final outcome or
@@ -1103,7 +1120,7 @@ add reports `"announcement_outcome": "unconfirmed"` as above.
 |--------|--------|
 | 400 | Invalid request body, or a VPN default scope refuses a blackhole |
 | 401 | Authentication required |
-| 409 | Duplicate event, or in enforced mode the rule is owned by a dry-run mitigation (when every rule is refused before admission, the event is not stored); for a blackhole, a pending withdrawal or an untracked local route at the prefix; for a FlowSpec rule, another injection owner, or none, holding its match at the speaker |
+| 409 | Duplicate event, or in enforced mode the rule is owned by a dry-run mitigation (when every rule is refused before admission, the event is not stored); for a blackhole, an untracked local route at the prefix; for a FlowSpec rule, another injection owner, or none, holding its match at the speaker |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, blackhole source allowlist, VPN scope capability and victim checks, etc.) |
 | 429 | Rate limited |
 | 500 | An unexpected server error, such as a stored row that cannot be decoded |
@@ -6728,7 +6745,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `standby` | 503 | This controller does not hold the POP fence; another controller may be active |
 | `fence_lost` | 503 | Request's fence tenure ended during work |
 | `shutting_down` | 503 | Controller is shutting down |
-| `ban_admission_changed` | 503 | Mitigation changed during detector admission; resend event |
+| `ban_admission_changed` | 503 | Pending withdrawal or mitigation changed during detector admission; resend event |
 | `automation_changed` | 503 | Automation pause/resume raced a ban; resend event |
 | `automation_state_unavailable` | 503 | Automation state could not be read or confirmed |
 | `withdrawal_incomplete` | 503 | Detector unban completion unconfirmed. Resend with the original stable event ID; without one, check current intent before retrying |

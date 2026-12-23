@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Retry detector bans blocked by withdrawal](docs/how-to/upgrading.md#retry-detector-bans-blocked-by-withdrawal).**
+  A pending rule now holds back the entire ban before admission. Retry
+  `503 ban_admission_changed` with the same event ID, or the rejected item
+  with that code in a batch `207`. Manual creation still returns `409`.
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
   It adds nullable columns and an index to `events` and the table `attack_ends`,
   and blocks `events` while the index is built. Upgrade all controllers that

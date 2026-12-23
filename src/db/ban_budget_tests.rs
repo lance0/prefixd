@@ -1272,10 +1272,10 @@ fn partial_warnings(logs: &crate::test_support::CapturedLogs) -> Vec<String> {
         .collect()
 }
 
-/// A lost fence and a pending withdrawal leave rules out just like a database
-/// failure: the ban is accepted and a resend of its ID is a duplicate.
+/// A pending sibling blocks the whole ban before storage. A fence lost
+/// after admitting two rules still leaves a terminal partial admission.
 #[tokio::test]
-async fn partial_ban_reports_a_lost_fence_and_a_pending_withdrawal() {
+async fn pending_sibling_prevents_partial_ban_but_late_fence_loss_does_not() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let ban = fixture(ban_settings()).await;
     sqlx::raw_sql(
@@ -1328,7 +1328,25 @@ async fn partial_ban_reports_a_lost_fence_and_a_pending_withdrawal() {
             )
             .unwrap();
             repo.begin_withdrawal(&request, None).await.unwrap();
-            post(&ban.app, path, sent).await
+            let (status, answer) = post(&ban.app, path, sent).await;
+            let code = if batch {
+                assert_eq!(status, StatusCode::MULTI_STATUS, "{answer}");
+                &answer["results"][0]["code"]
+            } else {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+                &answer["code"]
+            };
+            assert_eq!(code, "ban_admission_changed", "{answer}");
+            assert!(event_row(&ban.pool, case).await.is_none());
+            assert!(partial_warnings(&logs).is_empty());
+            repo.finish_withdrawal(&request, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let (status, answer) = post(&ban.app, "/v1/events", body).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            assert_eq!(answer["mitigation_ids"].as_array().unwrap().len(), 3);
+            continue;
         };
         assert_eq!(status, StatusCode::ACCEPTED, "{case}: {answer}");
         let result = if batch {
@@ -1341,23 +1359,14 @@ async fn partial_ban_reports_a_lost_fence_and_a_pending_withdrawal() {
         assert_eq!(result["warning"], RESEND_NOTICE, "{case}: {answer}");
         let warnings = partial_warnings(&logs);
         assert_eq!(warnings.len(), 1, "{case}: {}", logs.text());
-        let cause = if case.starts_with("fence") {
-            "controller lost the fence"
-        } else {
-            "mitigation changed during detector admission"
-        };
-        for part in [RESEND_NOTICE, cause] {
+        for part in [RESEND_NOTICE, "controller lost the fence"] {
             assert!(warnings[0].contains(part), "{case}: {part}: {warnings:?}");
         }
         settled(&ban).await;
         // Without its fence the controller cannot write the outcome row.
         let (_, _, reason, ids) = event_row(&ban.pool, case).await.unwrap();
         assert_eq!(ids.len(), 2, "{case}");
-        assert_eq!(
-            reason.is_some_and(|reason| reason.contains(RESEND_NOTICE)),
-            case.starts_with("pending"),
-            "{case}"
-        );
+        assert!(reason.is_none(), "{case}");
         let (status, answer) = post(&ban.app, "/v1/events", body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{case}: {answer}");
     }
