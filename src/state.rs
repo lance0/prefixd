@@ -748,7 +748,7 @@ impl AppState {
             Some(&settings),
             self.announcer.capabilities(),
         );
-        let next_warnings = checks.next_start_warnings;
+        let mut next_warnings = checks.next_start_warnings;
         if !checks.errors.is_empty() {
             return Err(invalid(playbooks_file, checks.errors.join("; ")));
         }
@@ -820,6 +820,16 @@ impl AppState {
             .as_ref()
             .map(|(correlation, _, _)| correlation)
             .unwrap_or(&settings.correlation);
+        let ages = playbooks.check_attack_ages(
+            candidate,
+            (&playbooks_guard, &correlation_guard),
+            &self.settings,
+            Some(&settings),
+        );
+        if !ages.errors.is_empty() {
+            return Err(invalid(playbooks_file, ages.errors.join("; ")));
+        }
+        next_warnings.extend(ages.next_start_warnings);
         let mut errors = candidate.validate(&self.settings.ingest_authorization());
         for error in candidate.ingest_errors(&settings.ingest_authorization()) {
             if !errors.contains(&error) {
@@ -882,7 +892,7 @@ impl AppState {
         // A refused reload ends no attack, so this follows the review.
         let turned_on = TurnedOn {
             loaded_at: *self.correlation_loaded_at.read().await,
-            off_at: Timestamp::now(),
+            off_at: self.clock.now(),
             sources: crate::scheduler::sources_turned_on(
                 self,
                 &correlation_guard.value,

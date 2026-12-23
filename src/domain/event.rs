@@ -329,10 +329,10 @@ pub struct AttackEvent {
     /// Immutable owner of a current ban; historical admission ownership is unknown.
     #[serde(skip)]
     pub ban_admission_pop: Option<String>,
-    /// Set on a new ban that opens an attack (ADR 045). Written with the event
-    /// and never read back here; `AttackRow` is the stored state.
+    /// The original opt-in, read back under the ban admission lock (ADR 045).
+    /// Event history queries do not select it.
     #[serde(skip)]
-    #[sqlx(skip)]
+    #[sqlx(default)]
     pub attack_mode: Option<crate::config::OperationMode>,
 }
 

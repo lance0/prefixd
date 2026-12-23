@@ -1297,3 +1297,81 @@ fn check_warns_what_may_take_over_from_an_observing_playbook() {
     );
     assert!(!run(&narrow.replace("observe", "enforce")).contains("observes"));
 }
+
+#[test]
+fn check_and_startup_apply_open_attack_age_only_to_reachable_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = variant(&[(
+        "timers: {}",
+        "timers: {max_ttl_seconds: 10000, open_attack_max_age_seconds: {police: 7200, discard: 3600}}",
+    )]);
+    let books = "playbooks:
+  - name: udp
+    match: {vector: udp_flood}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 7201}]
+  - name: syn
+    match: {vector: syn_flood}
+    steps: [{action: discard, ttl_seconds: 3601}]
+";
+    for enabled in [true, false] {
+        for check in [true, false] {
+            let yaml = if check {
+                config.clone()
+            } else {
+                config.replace("postgres://prefixd@127.0.0.1:1/prefixd", "")
+            };
+            write_directory(dir.path(), &yaml);
+            for (on, playbooks, refuse) in [
+                (true, books.to_owned(), true),
+                (false, books.to_owned(), false),
+                (
+                    true,
+                    books.replace("7201", "7200").replace("3601", "3600"),
+                    false,
+                ),
+                (
+                    true,
+                    books.replace("match:", "mode: observe\n    match:"),
+                    false,
+                ),
+                (
+                    true,
+                    books.replace("vector:", "source: other, vector:"),
+                    false,
+                ),
+            ] {
+                std::fs::write(
+                    dir.path().join("correlation.yaml"),
+                    format!("enabled: {enabled}\nsources: {{fastnetmon: {{reports_end: {on}}}}}"),
+                )
+                .unwrap();
+                std::fs::write(dir.path().join("playbooks.yaml"), playbooks).unwrap();
+                let output = run(dir.path(), check);
+                let text = String::from_utf8_lossy(&output.stderr);
+                if refuse {
+                    assert!(!output.status.success());
+                    for (name, ttl, action, limit) in [
+                        ("udp", 7201, "police", 7200),
+                        ("syn", 3601, "discard", 3600),
+                    ] {
+                        assert!(
+                            text.lines().any(|line| line.contains(name)
+                                && line.contains(&format!("step[0]: ttl_seconds {ttl}"))
+                                && line.contains(&format!(
+                                    "timers.open_attack_max_age_seconds.{action} {limit}"
+                                ))),
+                            "{text}"
+                        );
+                    }
+                } else if check {
+                    assert!(output.status.success(), "{text}");
+                } else {
+                    assert!(
+                        text.contains("set DATABASE_URL or storage.connection_string"),
+                        "{text}"
+                    );
+                }
+            }
+        }
+    }
+}

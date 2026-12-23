@@ -900,6 +900,11 @@ impl AppConfig {
                     .check_limits(settings, configured_capabilities(settings))
                     .refused
                     .into_iter()
+                    .chain(
+                        playbooks
+                            .attack_limits(&settings.correlation, settings)
+                            .refused,
+                    )
                     .map(|error| format!("{}: {error}", path.display())),
             );
         }

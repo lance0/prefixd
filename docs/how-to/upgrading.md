@@ -58,6 +58,31 @@ disk. Restart to apply changed limits. Startup still serves other playbooks:
 `prefixdctl status` and the log warn about conflicts, and admission still
 refuses an affected rule. Observing steps warn without blocking a save.
 
+### Check playbook TTLs for open attacks
+
+Before starting the new binary, run `prefixd --check --config /etc/prefixd`.
+With `reports_end: true`, a source must not be able to select an enforced
+first step longer than `timers.open_attack_max_age_seconds` for its action.
+Unlike a general FlowSpec TTL warning, this blocks startup, even in dry-run
+and with correlation disabled. For example:
+
+```text
+playbook "udp" (enforce) step[0]: ttl_seconds 3601 exceeds timers.open_attack_max_age_seconds.discard 3600 for a source with reports_end; lower ttl_seconds to at most 3600
+```
+
+Check each action in a step with multiple rules. A playbook without a source
+constraint counts unless an earlier enforced match handles every matching
+report from each opted-in source. The check does not depend on today's
+inventory. Observing playbooks, later steps, blackholes and sources with
+`reports_end` off have no new limit.
+
+Equality fits the first request but leaves no time to retry an interrupted
+ban. Even an ordinary restart can interrupt admission: the controller stores
+a ban received during shutdown and returns `503`. A later retry must fit the
+full TTL from the retry time, so leave at least the detector's resend interval
+between the TTL and the maximum age. To raise an age instead, review how long
+the attack can stay open and restart to apply the timer before saving a longer TTL.
+
 ### FlowSpec TTL bounds
 
 In `prefixd.yaml`, move `guardrails.min_ttl_seconds` and
@@ -421,6 +446,14 @@ within 24 hours now suppresses the new ban. Accept `attack_already_ended` as
 a successful [event response](../reference/api.md#ingest-attack-event) and
 stored outcome, including in exports. Do not retry it. This applies regardless
 of `reports_end` and does not change rules already installed.
+
+For sources with `reports_end: true`, handle `422 attack_age_exceeded` as a
+final refusal, including per-item errors in batches and signal adapters.
+At the retry check, the full step TTL must fit the maximum age measured
+from first receipt for every eligible rule. Extensions use the installed
+action's age. Processing after the check can shorten the TTL. Do not send a new
+ID to bypass the limit. Check clock synchronization across controllers before
+takeover. See [Interrupted ban retries](../reference/api.md#interrupted-ban-retries).
 
 ### Check detector sources and sizes
 

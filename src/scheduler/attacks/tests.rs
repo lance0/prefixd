@@ -18,7 +18,9 @@ use std::sync::atomic::Ordering::SeqCst;
 use tower::ServiceExt as _;
 use uuid::Uuid;
 
+mod age;
 mod unban;
+use age::*;
 use unban::*;
 
 const VICTIM: &str = "203.0.113.10";
@@ -133,10 +135,31 @@ impl World {
         Self::in_dir(db, clock, ".".into(), tweak)
     }
 
+    /// The default clock and fixtures, with another set of playbooks.
+    fn with_playbooks(db: &Db, playbooks: &str, tweak: impl FnOnce(&mut Settings)) -> Self {
+        Self::in_dir_playbooks(
+            db,
+            Arc::new(ManualClock::new(now())),
+            ".".into(),
+            playbooks,
+            tweak,
+        )
+    }
+
     fn in_dir(
         db: &Db,
         clock: Arc<ManualClock>,
         dir: std::path::PathBuf,
+        tweak: impl FnOnce(&mut Settings),
+    ) -> Self {
+        Self::in_dir_playbooks(db, clock, dir, PLAYBOOKS, tweak)
+    }
+
+    fn in_dir_playbooks(
+        db: &Db,
+        clock: Arc<ManualClock>,
+        dir: std::path::PathBuf,
+        playbooks: &str,
         tweak: impl FnOnce(&mut Settings),
     ) -> Self {
         let mut settings = settings();
@@ -147,7 +170,7 @@ impl World {
         let state = AppState::new(
             settings,
             Inventory::new(inventory.customers),
-            Playbooks::from_yaml(PLAYBOOKS).unwrap(),
+            Playbooks::from_yaml(playbooks).unwrap(),
             db.repo(),
             speaker.clone(),
             dir,
@@ -907,6 +930,8 @@ async fn each_end_survives_its_undo(db: Db) {
         ),
         (|s| s.correlation = correlation(&[]), "setting"),
     ] {
+        // Give each limit=1 query a unique newest receipt.
+        w.advance(1);
         w.event(ban_for(end, "203.0.113.91")).await;
         let other = World::at(&db, w.clock.clone(), tweak);
         assert!(other.listed("?limit=1").await[0].1.contains(end));
@@ -917,6 +942,7 @@ async fn each_end_survives_its_undo(db: Db) {
     }
 
     // The maximum age counts from the receipt. A pass stores it for display.
+    w.advance(1);
     w.event(ban_for("age", "203.0.113.92")).await;
     let opened = w.attack("age").await.unwrap().ingested_at;
     w.clock.set(opened + SignedDuration::from_secs(21_599));
@@ -1537,6 +1563,8 @@ async fn a_change_ends_no_attack_of_a_source_that_another_turned_on() {
             write_sources(&dir, &[FNM, "alertmanager"]);
             assert_eq!(reload().await.0, StatusCode::OK);
             assert_eq!(w.ended_by(&before).await.as_deref(), Some("setting"));
+            // The new receipt follows both changes' off_at cutoffs.
+            w.clock.advance(SignedDuration::from_micros(1));
             w.event(ban(&new)).await;
             pause.release.notify_one();
         };
@@ -1770,6 +1798,16 @@ on_both!(
     an_unban_ends_only_attacks_of_the_last_day,
     a_new_rule_does_not_inherit_the_attacks_of_the_old_one,
     every_route_names_the_kept_rules,
+    a_waiting_retry_skips_an_earned_rule_that_no_longer_fits,
+    an_unowned_retry_has_no_deadline_to_check,
+    a_new_tracked_report_caps_its_deadline_at_the_action_age,
+    a_recoverable_retry_is_accepted_at_the_limit_and_refused_one_microsecond_after,
+    every_ingest_route_refuses_an_aged_recoverable_ban,
+    the_shorter_discard_age_stops_a_retry_before_either_rule,
+    a_retry_checks_both_rules_once_before_the_first_write,
+    a_retry_extends_police_even_when_discard_would_be_too_old,
+    a_retry_checks_the_discard_owner_before_adding_a_police_sibling,
+    off_untracked_and_duplicate_reports_ignore_the_action_age,
 );
 
 #[tokio::test]
