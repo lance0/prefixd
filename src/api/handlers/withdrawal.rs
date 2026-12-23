@@ -452,7 +452,7 @@ pub(super) async fn withdraw_one(
     turn.ensure().map_err(failed)?;
     let _guard = state.mitigation_lock.lock().await;
     turn.ensure().map_err(failed)?;
-    let repo = withdrawal_repo(state).map_err(failed)?;
+    let repo = withdrawal_repo(state, None).map_err(failed)?;
     let found = repo.get_mitigation(id).await;
     turn.ensure().map_err(failed)?;
     let row = found.map_err(failed)?.ok_or_else(|| {

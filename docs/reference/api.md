@@ -963,11 +963,20 @@ keeps no state.
 - **Partial failure.** The unban event, POP, accepted targets and their immutable
   withdrawal intents commit together before any delete. A storage read or write
   failure returns `503` and leaves no partial unban. Definitive refusals, such
-  as another live owner, stay outside the accepted set. The first delete that fails,
-  whether the speaker refused it, it timed out or its outcome is otherwise
-  unknown, stops the unban, so a failing or wedged speaker holds the
-  lifecycle lock for one bounded attempt. The answer is then `503`, and every
-  unfinished intent stays pending for reconciliation and the resend. If every
+  as another live owner, stay outside the accepted set.
+- **Time limits.** Each unban has 13 seconds from the start of planning,
+  not per rule or per HTTP batch. That allows five seconds to queue, select
+  and save the plan (including FastNetMon hostgroup lookup) and one full
+  withdrawal attempt, with two seconds to spare under the bundled sender's
+  15-second timeout. Each saved operation takes the
+  lifecycle lock separately. It gets five seconds of database reads and write
+  preparation combined, including one second reserved for finishing, and one
+  three-second speaker attempt. A completion COMMIT already in flight keeps the
+  lock until it returns, even if the HTTP waiter has timed out.
+  The first failed or unconfirmed withdrawal or exhaustion of the shared
+  window stops dispatch with `503 withdrawal_incomplete`. Reconciliation
+  finishes outstanding operations. Batch and webhook responses keep their
+  per-item results. If every
   delete completed but an intent could not be recorded (`409`, for example
   because another live mitigation owns the same rule), the answer is that
   `409`, although the others were withdrawn; the conflict needs an operator,
@@ -976,7 +985,10 @@ keeps no state.
   this POP reuses that unban's stored targets and never selects again: a
   resend after a committed `503` or a dropped request completes the original
   persisted intents, preserving their operation, actor, rule and speaker target, and a replayed unban cannot withdraw a mitigation
-  a later ban created. A resend that names another victim gets `409`. The
+  a later ban created. A ban admitted before selection can be selected.
+  While a withdrawal is pending, admission cannot reuse that rule. If
+  reconciliation finishes first and a ban reuses the route, the old unban
+  skips the settled operation. A resend that names another victim gets `409`. The
   same `event_id` on another POP is that POP's own unban. If storage rolled
   back before commit, the resend selects against current state. An active
   historical target without a saved withdrawal intent returns `409` for
@@ -6719,7 +6731,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `ban_admission_changed` | 503 | Mitigation changed during detector admission; resend event |
 | `automation_changed` | 503 | Automation pause/resume raced a ban; resend event |
 | `automation_state_unavailable` | 503 | Automation state could not be read or confirmed |
-| `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; resend is safe |
+| `withdrawal_incomplete` | 503 | Detector unban completion unconfirmed. Resend with the original stable event ID; without one, check current intent before retrying |
 | `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
 | `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
 | `conflict` | 409 | Fallback for a status-only 409; no route emits it today. Also the code of an internal operations-incident race that no route returns |

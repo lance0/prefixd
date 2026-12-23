@@ -1014,6 +1014,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Detector unbans release the rule lock between saved withdrawals and before
+  refusal audits. Each withdrawal limits database reads and write preparation
+  to five seconds total. The [13-second unban deadline](docs/reference/api.md)
+  covers all targets together. Unconfirmed withdrawals return
+  `503 withdrawal_incomplete` and reconciliation retries pending operations.
+  A completion COMMIT in progress can still hold the lock past the response.
 - A locked table can no longer stall a full reconciliation pass indefinitely
   during inventory reads, signal expiry or cache cleanup. Each read or write
   preparation has five seconds. A failed read never counts as an empty inventory.

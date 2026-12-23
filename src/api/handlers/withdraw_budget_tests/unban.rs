@@ -1,0 +1,327 @@
+use super::*;
+use crate::api::auth::SourceGrant;
+use crate::observability::metrics::METRICS_TEST_LOCK;
+use serde_json::json;
+use std::sync::atomic::Ordering::SeqCst;
+use tokio::time::timeout;
+
+const SOURCE: &str = "detector";
+const VICTIM: &str = "203.0.113.50";
+
+async fn detector(pool: &PgPool) -> Fixture {
+    let mut settings: Settings =
+        crate::config::parse_yaml(include_str!("../../../../configs/prefixd.yaml")).unwrap();
+    settings.bgp.mode = BgpMode::Mock;
+    settings.bgp.rustbgpd = None;
+    settings.mode = OperationMode::Enforced;
+    settings.correlation.enabled = false;
+    settings.timers.unban_hold_seconds = 0;
+    settings.guardrails.max_ports = 1;
+    settings.safelist.prefixes.clear();
+    let inventory: Inventory =
+        crate::config::parse_yaml(include_str!("../../../../configs/inventory.yaml")).unwrap();
+    let playbooks = Playbooks::from_yaml(
+        "playbooks:
+          - name: drop
+            match: {vector: udp_amplification}
+            steps:
+              - ttl_seconds: 300
+                rules:
+                  - match: {src_ports: from_event}
+                    action: discard",
+    )
+    .unwrap();
+    let repo = Arc::new(Repository::new(pool.clone()));
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = AppState::new(
+        settings,
+        Inventory::new(inventory.customers),
+        playbooks,
+        repo.clone(),
+        speaker.clone(),
+        ".".into(),
+    )
+    .unwrap();
+    state
+        .correlation_config
+        .write()
+        .await
+        .sources
+        .entry(SOURCE.into())
+        .or_default()
+        .reports_end = Some(true);
+    Fixture {
+        state,
+        repo,
+        pool: pool.clone(),
+        speaker,
+    }
+}
+
+async fn ban(f: &Fixture, id: &str, victim: &str, ports: &[u16]) -> Vec<Uuid> {
+    let input = serde_json::from_value(json!({
+        "event_id":id, "timestamp":Utc::now(), "source":SOURCE, "victim_ip":victim,
+        "vector":"udp_amplification", "top_src_ports":ports, "pps":80000, "confidence":0.95
+    }))
+    .unwrap();
+    let (_, Json(answer)) = handle_ban(f.state.clone(), &SourceGrant::for_test(SOURCE), input)
+        .await
+        .unwrap_or_else(|AppError(e)| panic!("{e}"));
+    assert_eq!(answer.mitigation_ids.len(), ports.len(), "{answer:?}");
+    answer.mitigation_ids
+}
+
+async fn unban(f: &Fixture) -> crate::error::Result<EventResponse> {
+    let input = serde_json::from_value(json!({
+        "event_id":"end", "timestamp":Utc::now(), "source":SOURCE, "victim_ip":VICTIM,
+        "vector":"unknown", "action":"unban"
+    }))
+    .unwrap();
+    handle_unban(f.state.clone(), &SourceGrant::for_test(SOURCE), input)
+        .await
+        .map(|(_, Json(body))| body)
+        .map_err(|AppError(e)| e)
+}
+
+async fn reconcile(f: &Fixture) {
+    crate::scheduler::ReconciliationLoop::new(
+        f.repo.clone(),
+        f.speaker.clone(),
+        30,
+        false,
+        crate::fence::fixture::fence(),
+    )
+    .with_app_state(f.state.clone())
+    .reconcile()
+    .await
+    .unwrap();
+}
+
+async fn progress(f: &Fixture) {
+    timeout(Duration::from_secs(1), async {
+        ban(f, "other", "203.0.113.51", &[123]).await;
+        let manual = serde_json::from_value(json!({
+            "reason":"operator", "victim_ip":"203.0.113.52", "action":"discard",
+            "protocol":"udp", "dst_ports":[53], "ttl_seconds":300
+        }))
+        .unwrap();
+        let response = create_mitigation(State(f.state.clone()), operator(), Json(manual))
+            .await
+            .unwrap()
+            .into_response();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        reconcile(f).await;
+    })
+    .await
+    .expect("other mutations progress before releasing the unban");
+}
+
+async fn attack_end(pool: &PgPool) -> chrono::DateTime<Utc> {
+    let ends: Vec<chrono::DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT ended_at FROM attack_ends JOIN events USING (event_id)
+         WHERE external_event_id = 'start' AND ended_by = 'unban'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(ends.len(), 1);
+    ends[0]
+}
+
+async fn blocked_read(table: &'static str, query: &str) {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let f = detector(&pool).await;
+    let ids = ban(&f, "start", VICTIM, &[123, 389]).await;
+    hold_withdrawal_commits(&pool).await;
+    let barrier = advisory_barrier(&pool).await;
+    let mut call = std::pin::pin!(unban(&f));
+    let blocker = if table == "inventory" {
+        gate_inventory(&pool, &mut call, barrier).await
+    } else {
+        tokio::select! {
+            done = &mut call => panic!("no plan COMMIT: {done:?}"),
+            _ = lock_waiter(&pool, "COMMIT") => {}
+        }
+        let lock = queue_exclusive(&pool, barrier, table).await;
+        tokio::select! {
+            done = &mut call => panic!("no {query}: {done:?}"),
+            _ = lock_waiter(&pool, query) => {}
+        }
+        lock
+    };
+    // The four seconds for reads must end the turn, not just the HTTP wait.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(4100)).await;
+    tokio::time::resume();
+    let answer = timeout(Duration::from_secs(1), &mut call).await.unwrap();
+    assert!(
+        matches!(answer, Err(PrefixdError::WithdrawalIncomplete(_))),
+        "{answer:?}"
+    );
+    assert!(f.state.mitigation_lock.try_lock().is_ok());
+    assert_eq!(f.speaker.all_deletes(), 0);
+    blocker.rollback().await.unwrap();
+    wait_no_lock_waiters(&pool).await;
+    let end = attack_end(&pool).await;
+    let pending = f.repo.pending_withdrawals(None).await.unwrap();
+    assert_eq!(pending.len(), ids.len());
+    reconcile(&f).await;
+    for before in pending {
+        let id = before.mitigation_id;
+        assert!(ids.contains(&id));
+        let after = stored_request(&pool, id).await.unwrap();
+        assert!(after.completed_at.is_some());
+        assert_eq!(after.operation_id, before.operation_id);
+        assert_eq!(after.target_id, before.target_id);
+        assert_eq!(after.rule_json, before.rule_json);
+        assert_eq!(after.actor, before.actor);
+        assert_eq!(after.reason, before.reason);
+        assert_eq!(audit_withdrawals(&pool, id).await, 1);
+    }
+    assert_eq!(unban(&f).await.unwrap().status, "withdrawn");
+    assert_eq!(attack_end(&pool).await, end);
+    assert_eq!(f.speaker.all_deletes(), 2);
+}
+
+#[tokio::test]
+async fn pending_read() {
+    blocked_read(
+        "withdrawal_requests",
+        "%FROM withdrawal_requests WHERE operation_id%",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mitigation_read() {
+    blocked_read("mitigations", "%FROM mitigations WHERE mitigation_id%").await;
+}
+
+#[tokio::test]
+async fn ownership_read() {
+    blocked_read("inventory", "").await;
+}
+
+#[tokio::test]
+async fn between_turns_reconciliation_can_finish_and_a_new_owner_can_take_the_route() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let f = detector(&pool).await;
+    let old = ban(&f, "start", VICTIM, &[123, 389]).await;
+    let mut call = std::pin::pin!(unban(&f));
+    f.speaker.block_deletes.store(true, SeqCst);
+    tokio::select! {
+        done = &mut call => panic!("no first delete: {done:?}"),
+        entered = timeout(Duration::from_secs(2), f.speaker.delete_entered.notified()) => entered.unwrap(),
+    }
+    assert!(f.state.mitigation_lock.try_lock().is_err());
+    f.speaker.release_delete.notify_one();
+    // Leave the HTTP waiter unpolled after dispatching just the first turn.
+    let guard = timeout(Duration::from_secs(1), f.state.mitigation_lock.lock())
+        .await
+        .unwrap();
+    let pending = f.repo.pending_withdrawals(None).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let rule = pending[0].flowspec_rule().unwrap();
+    drop(guard);
+    progress(&f).await;
+    assert!(!speaker_has_rule(&f, &rule).await);
+    let fresh = ban(&f, "new", VICTIM, &[123, 389]).await;
+    assert!(fresh.iter().all(|id| !old.contains(id)));
+    assert_eq!(
+        timeout(Duration::from_secs(1), &mut call)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "withdrawn"
+    );
+    assert!(speaker_has_rule(&f, &rule).await);
+    assert_eq!(f.speaker.all_deletes(), 2);
+    for id in old {
+        assert!(
+            !f.repo
+                .get_mitigation(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_active()
+        );
+        assert_eq!(audit_withdrawals(&pool, id).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn one_deadline_also_bounds_the_queue_for_the_next_turn() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let f = detector(&pool).await;
+    ban(&f, "start", VICTIM, &[123, 389]).await;
+    let mut call = std::pin::pin!(unban(&f));
+    f.speaker.block_deletes.store(true, SeqCst);
+    tokio::select! {
+        done = &mut call => panic!("no first delete: {done:?}"),
+        entered = timeout(Duration::from_secs(2), f.speaker.delete_entered.notified()) => entered.unwrap(),
+    }
+    f.speaker.release_delete.notify_one();
+    let guard = timeout(Duration::from_secs(1), f.state.mitigation_lock.lock())
+        .await
+        .unwrap();
+    let end = attack_end(&pool).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(11)).await;
+    assert!(futures_util::poll!(&mut call).is_pending());
+    let result = timeout(Duration::from_millis(2100), &mut call)
+        .await
+        .unwrap();
+    tokio::time::resume();
+    assert!(matches!(result, Err(PrefixdError::WithdrawalIncomplete(_))));
+    assert_eq!(f.speaker.all_deletes(), 1);
+    drop(guard);
+    assert_eq!(f.repo.pending_withdrawals(None).await.unwrap().len(), 1);
+    reconcile(&f).await;
+    assert_eq!(f.speaker.all_deletes(), 2);
+    assert_eq!(attack_end(&pool).await, end);
+}
+
+#[tokio::test]
+async fn refusal_audit_is_bounded_and_does_not_block_other_writers() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let f = detector(&pool).await;
+    let id = ban(&f, "start", VICTIM, &[123]).await[0];
+    let mut twin = f.repo.get_mitigation(id).await.unwrap().unwrap();
+    twin.mitigation_id = Uuid::new_v4();
+    twin.scope_hash = "legacy-scope".into();
+    f.repo.insert_mitigation(&twin).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE FUNCTION block_refusal() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN PERFORM pg_advisory_xact_lock(42, 9); RETURN NEW; END $$;
+        CREATE TRIGGER block_refusal BEFORE INSERT ON audit_log
+        FOR EACH ROW WHEN (NEW.action = 'reject') EXECUTE FUNCTION block_refusal();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let barrier = advisory_barrier(&pool).await;
+    let mut call = std::pin::pin!(unban(&f));
+    tokio::select! {
+        done = &mut call => panic!("no refusal audit: {done:?}"),
+        _ = lock_waiter(&pool, "%INSERT INTO audit_log%") => {}
+    }
+    assert!(f.state.mitigation_lock.try_lock().is_ok());
+    // Remove the seeded ambiguity before asking for a clean reconciliation pass.
+    sqlx::query("DELETE FROM mitigations WHERE mitigation_id = $1")
+        .bind(twin.mitigation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    progress(&f).await;
+    let result = advance_blocked(&mut call, 2100).await;
+    assert!(
+        matches!(result, Poll::Ready(Err(PrefixdError::Conflict { .. }))),
+        "{result:?}"
+    );
+    barrier.rollback().await.unwrap();
+}

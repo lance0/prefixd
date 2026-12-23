@@ -5,7 +5,7 @@
 Accepted 2026-12-20. Implemented for detector bans and correlation, manual
 FlowSpec, VPN destination, source-only and blackhole creation, operator
 withdrawals, lifetime extensions, scheduler mutations, safelist additions and
-the scrubber. Detector unbans remain design only.
+the scrubber. The 2026-12-23 amendment covers detector unbans.
 
 ## Context
 
@@ -242,6 +242,24 @@ both timers as storage outages. The post-checkout refusal in
 `credential_read` is a credential-store error, not `PoolTimedOut`. This
 changes neither the deadlines nor the commit boundary. In particular, a
 session write deadline includes commit and does not establish rollback.
+
+### 2026-12-23 amendment: detector unbans
+
+Give planning five seconds including queueing, lookup and the existing
+uncertain commit boundary. Release the mutex after publishing the lease bound
+and queueing observation. The plan transaction records the attack end.
+
+For each saved operation, reacquire the mutex and reread pending intent and
+owners before deleting. Keep the mutex through completion. Otherwise a retry
+could finish and a new ban could claim the route between validation and the
+old delete. Skip operations that another turn finished. Write the event
+outcome and refusal audit outside the mutex.
+
+Give the sender 13 seconds per unban: planning plus one five-second database
+budget and one three-second delete. Additional targets share the remainder.
+Stop on the first unconfirmed operation. The HTTP waiter can leave without
+canceling a running delete or completion commit. Reconciliation retries
+pending operations with its own budget.
 
 ## Consequences
 

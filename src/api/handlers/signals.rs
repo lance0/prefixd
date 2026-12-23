@@ -612,7 +612,15 @@ async fn process_alertmanager_alert(
             let unban = async {
                 let turn = state.fence.begin_turn().map_err(AppError)?;
                 let episode = UnbanSelection::Episode;
-                handle_unban_with_selection(state.clone(), grant, input, episode, turn).await
+                handle_unban_with_selection(
+                    state.clone(),
+                    grant,
+                    input,
+                    episode,
+                    turn,
+                    tokio::time::Instant::now(),
+                )
+                .await
             };
             match unban.await {
                 // `withdrawn`, `unban_deferred` or `no_active_mitigation`, as the unban answered.
@@ -1200,13 +1208,16 @@ async fn ingest_fastnetmon_hostgroup(
             // holds the lock until its event is stored, so this waits for it
             // instead of missing it. The shared unban path takes the lock
             // again; a ban seen here is already committed.
-            let ban = {
+            let start = tokio::time::Instant::now();
+            let ban = tokio::time::timeout_at(start + super::UNBAN_STORAGE_TIMEOUT, async {
                 let _lifecycle = state.mitigation_lock.lock().await;
                 state
                     .repo
                     .find_ban_event_by_external_id(grant.source(), &external_id)
                     .await
-            };
+            })
+            .await
+            .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded));
             turn.ensure().map_err(AppError)?;
             let ban = ban.map_err(|error| {
                 tracing::warn!(%error, source = %grant.source(), "hostgroup unban ban lookup failed");
@@ -1227,7 +1238,8 @@ async fn ingest_fastnetmon_hostgroup(
                 ));
             };
             input.victim_ip = ban.victim_ip;
-            handle_unban_with_selection(state, grant, input, UnbanSelection::Episode, turn).await
+            handle_unban_with_selection(state, grant, input, UnbanSelection::Episode, turn, start)
+                .await
         }
         _ => Err(invalid(
             "a total-hostgroup alert's action must be \"ban\" or \"unban\"",

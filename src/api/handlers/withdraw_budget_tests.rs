@@ -1,4 +1,4 @@
-//! Operator withdrawal database budget: one allowance per lifecycle acquisition,
+//! Withdrawal database budget: one allowance per lifecycle acquisition,
 //! one fence turn per bulk request, and no speaker delete after exhaustion.
 use super::*;
 use crate::api::auth::{AuthPrincipal, Credential, Principal};
@@ -14,6 +14,8 @@ use crate::domain::{
 use sqlx::postgres::PgPool;
 use std::task::Poll;
 use std::time::Duration;
+
+mod unban;
 
 const REASON: &str = "operator review";
 
@@ -1170,7 +1172,7 @@ async fn cancelled_commit_logs_unknown_outcome_not_preparation_timeout() {
     hold_withdrawal_commits(&pool).await;
     let (m, _) = seed(&f, 1).await;
     let barrier = advisory_barrier(&pool).await;
-    let repo = withdrawal_repo(&f.state).unwrap();
+    let repo = withdrawal_repo(&f.state, None).unwrap();
     let request =
         WithdrawalRequest::new(&m, false, "operator", "alice", REASON.into(), true).unwrap();
     let (logs, _guard) = capture_withdrawals();

@@ -1355,11 +1355,14 @@ async fn publish_mitigation_created(
     }
 }
 
-fn withdrawal_repo(state: &AppState) -> crate::error::Result<Arc<dyn crate::db::RepositoryTrait>> {
+fn withdrawal_repo(
+    state: &AppState,
+    deadline: Option<tokio::time::Instant>,
+) -> crate::error::Result<Arc<dyn crate::db::RepositoryTrait>> {
     // An unsaved request needs an operator retry. Once saved, reconciliation
     // can finish it, so reserve just the last second for completion.
     state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
-        None,
+        deadline.map(|end| tokio::time::Instant::now()..end),
         std::time::Duration::from_secs(1),
     ))
 }
@@ -1440,7 +1443,15 @@ pub(crate) async fn handle_unban(
     input: AttackEventInput,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     let turn = state.fence.begin_turn().map_err(AppError)?;
-    handle_unban_with_selection(state, grant, input, UnbanSelection::Victim, turn).await
+    handle_unban_with_selection(
+        state,
+        grant,
+        input,
+        UnbanSelection::Victim,
+        turn,
+        tokio::time::Instant::now(),
+    )
+    .await
 }
 
 pub(crate) enum UnbanSelection {
@@ -1457,12 +1468,17 @@ pub(crate) async fn handle_unban_with_selection(
     mut input: AttackEventInput,
     selection: UnbanSelection,
     turn: Turn,
+    start: tokio::time::Instant,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // Every unban path (single, batch, signal adapters) routes through here.
+    let deadline = start + UNBAN_REQUEST_TIMEOUT;
+    let lookup = start + UNBAN_STORAGE_TIMEOUT;
     let input = input.validated().map_err(AppError)?;
     reject_corroborating_source(
-        &*state.correlation_config.read().await,
+        &*tokio::time::timeout_at(lookup, state.correlation_config.read())
+            .await
+            .map_err(|_| AppError(PrefixdError::UnbanStorageUnavailable))?,
         &input.source,
         &input.action,
     )?;
@@ -1471,17 +1487,19 @@ pub(crate) async fn handle_unban_with_selection(
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
 
     let (vector, episode) = (input.vector, matches!(selection, UnbanSelection::Episode));
-    let mitigation_guard = state.mitigation_lock.clone().lock_owned().await;
-    let binding = state.verified_speaker_binding().map_err(AppError)?;
     // A controller that lost the fence decides nothing, not even a refusal.
     let failed = |error| {
         let error = turn.ensure().err().unwrap_or(error);
         unban_storage_error(grant, error)
     };
-    // One deadline for every read. Only reads run under it, so cancelling the
-    // plan leaves nothing half done; no speaker change ever does.
-    let deadline = tokio::time::Instant::now() + UNBAN_STORAGE_TIMEOUT;
-    let plan = bounded_unban_reads(&state, deadline, |repo| {
+    // Queueing and selection spend the same five seconds as saving the plan.
+    let mitigation_guard =
+        tokio::time::timeout_at(lookup, state.mitigation_lock.clone().lock_owned())
+            .await
+            .map_err(|_| failed(PrefixdError::DatabaseBudgetExceeded))?;
+    turn.ensure().map_err(AppError)?;
+    let binding = state.verified_speaker_binding().map_err(AppError)?;
+    let plan = bounded_unban_reads(&state, lookup, |repo| {
         let state = &state;
         async move {
             plan_unban(
@@ -1509,15 +1527,15 @@ pub(crate) async fn handle_unban_with_selection(
         outgoing,
     } = match plan {
         UnbanDecision::Replay(replay) => {
-            return answer_unban_replay(&state, replay, &turn).await;
+            drop(mitigation_guard);
+            return answer_unban_replay(&state, replay, &turn, deadline).await;
         }
         UnbanDecision::Plan(plan) => *plan,
     };
     // Everything above only reads and stays cancellable. From here the commit
     // and the renewal bound it lowers belong to a task that also owns the
     // lifecycle guard: a client that disconnects cannot release the lock or
-    // skip the bound after PostgreSQL commits. The guard comes back for the
-    // deletes below, or drops with the task's result if nobody is waiting.
+    // skip the bound after PostgreSQL commits. Each delete takes its own turn.
     let commit = {
         let (event, targets, turn) = (event.clone(), targets.clone(), turn.clone());
         let ends = crate::domain::ObservedUnban {
@@ -1531,7 +1549,7 @@ pub(crate) async fn handle_unban_with_selection(
         };
         move |state: Arc<AppState>| async move {
             let outcome = commit_unban_plan(
-                &state, &event, &prepared, &deferrals, &targets, owners, &ends, &turn,
+                &state, &event, &prepared, &deferrals, &targets, owners, &ends, &turn, lookup,
             )
             .await?;
             // Here, so a client that disconnects cannot lose the mark. A replay
@@ -1539,19 +1557,21 @@ pub(crate) async fn handle_unban_with_selection(
             if matches!(outcome, crate::domain::UnbanPlanOutcome::Committed(_)) {
                 state.observer.queue_unban(turn, || ends);
             }
-            Ok((outcome, mitigation_guard))
+            drop(mitigation_guard);
+            Ok(outcome)
         }
     };
-    let (outcome, _mitigation_guard) =
-        crate::api::detached(&state, commit).await.map_err(failed)?;
+    let outcome = crate::api::detached(&state, commit).await.map_err(failed)?;
     let commit = match outcome {
         crate::domain::UnbanPlanOutcome::Committed(commit) => commit,
         // Another controller recorded the same event after this plan's lookup.
         // Drop the plan and answer from the stored decision.
         crate::domain::UnbanPlanOutcome::AlreadyRecorded(original) => {
-            let deadline = tokio::time::Instant::now() + UNBAN_STORAGE_TIMEOUT;
+            let guard = tokio::time::timeout_at(lookup, state.mitigation_lock.lock())
+                .await
+                .map_err(|_| failed(PrefixdError::DatabaseBudgetExceeded))?;
             let replay =
-                bounded_unban_reads(&state, deadline, |repo| {
+                bounded_unban_reads(&state, lookup, |repo| {
                     let (state, event) = (&state, &event);
                     async move {
                         read_unban_replay(state, repo.as_ref(), &event.victim_ip, original).await
@@ -1559,23 +1579,29 @@ pub(crate) async fn handle_unban_with_selection(
                 })
                 .await
                 .map_err(failed)?;
-            return answer_unban_replay(&state, replay, &turn).await;
+            drop(guard);
+            return answer_unban_replay(&state, replay, &turn, deadline).await;
         }
     };
     let any_deferred = !commit.deferred_ids.is_empty();
     let (ids, failure) = complete_unban_targets(
         &state,
         event.event_id,
-        &targets,
-        &commit.requests,
+        UnbanTargets {
+            ids: targets,
+            requests: commit.requests,
+            deferred: any_deferred,
+        },
         refusal,
-        any_deferred,
         &turn,
+        deadline,
     )
     .await
     .map_err(AppError)?;
     if let Some(error) = failure {
-        audit_refusal(&state, grant, &event, &error, None, true, &turn).await;
+        if let Some(entry) = build_refusal_audit(grant, &event, &error, None, true) {
+            write_refusal_audits(&state, event.event_id, &[entry], &turn, deadline).await;
+        }
         // The audit write can wait too.
         turn.ensure().map_err(AppError)?;
         return Err(AppError(error));
@@ -1721,9 +1747,10 @@ async fn read_unban_replay(
 }
 
 async fn answer_unban_replay(
-    state: &AppState,
+    state: &Arc<AppState>,
     replay: UnbanReplayPlan,
     turn: &Turn,
+    deadline: tokio::time::Instant,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     let UnbanReplayPlan {
         original,
@@ -1733,11 +1760,14 @@ async fn answer_unban_replay(
     let (ids, failure) = complete_unban_targets(
         state,
         original.event_id,
-        &original.target_ids,
-        &requests,
+        UnbanTargets {
+            ids: original.target_ids,
+            requests,
+            deferred: any_deferred,
+        },
         None,
-        any_deferred,
         turn,
+        deadline,
     )
     .await
     .map_err(AppError)?;
@@ -1894,9 +1924,12 @@ async fn plan_unban(
     })))
 }
 
-/// Bounds an unban's reads and, separately, its transaction with the COMMIT, so
-/// a stalled database cannot hold the lifecycle mutex or the request.
+/// One budget for planning, including the original uncertain-COMMIT boundary.
 const UNBAN_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Lookup plus one full withdrawal (5 s database + 3 s speaker). The plan
+/// transaction and all additional targets share it. The bundled sender waits 15 s.
+const UNBAN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(13);
 
 /// Commit one unban plan, then publish the lease bound its deferrals lower.
 /// The caller runs this detached and holds the lifecycle mutex throughout.
@@ -1920,13 +1953,14 @@ async fn commit_unban_plan(
     mut owners: Vec<Mitigation>,
     ends: &crate::domain::ObservedUnban,
     turn: &Turn,
+    deadline: tokio::time::Instant,
 ) -> crate::error::Result<crate::domain::UnbanPlanOutcome> {
     use crate::domain::UnbanPlanOutcome;
     let pop = state.settings.pop.as_str();
     let (fence, epoch) = turn.held();
     let guard = crate::domain::UnbanCommitGuard::new(fence, epoch);
-    let result = tokio::time::timeout(
-        UNBAN_STORAGE_TIMEOUT,
+    let result = tokio::time::timeout_at(
+        deadline,
         state.repo.begin_unban_plan(
             event,
             pop,
@@ -1985,54 +2019,96 @@ async fn commit_unban_plan(
     Ok(outcome)
 }
 
+struct UnbanTargets {
+    ids: Vec<Uuid>,
+    requests: Vec<crate::domain::WithdrawalRequest>,
+    deferred: bool,
+}
+
 /// All intents and the replay record are committed. Stop after one failed
 /// bounded delete; reconciliation and resends use the same persisted requests.
 ///
 /// `Standby` when `turn` has ended: what is left, and the event's write-once
 /// outcome, belong to the controller that holds the fence now.
 async fn complete_unban_targets(
-    state: &AppState,
+    state: &Arc<AppState>,
     event_id: Uuid,
-    stored: &[Uuid],
-    requests: &[crate::domain::WithdrawalRequest],
+    targets: UnbanTargets,
     refusal: Option<PrefixdError>,
-    deferred: bool,
     turn: &Turn,
+    deadline: tokio::time::Instant,
 ) -> crate::error::Result<(Vec<Uuid>, Option<PrefixdError>)> {
-    let ids = stored.to_vec();
+    use tokio::time::{Instant, timeout_at};
+
+    let UnbanTargets {
+        ids,
+        requests,
+        deferred,
+    } = targets;
+    let total = requests.len();
     let mut failure = None;
-    for (completed, request) in requests.iter().enumerate() {
+    for (completed, request) in requests.into_iter().enumerate() {
         turn.ensure()?;
-        match complete_withdrawal(state, state.repo.as_ref(), request, turn).await {
-            Ok(mitigation) => {
+        let mitigation_id = request.mitigation_id;
+        let attempt = async {
+            let guard = state.mitigation_lock.clone().lock_owned().await;
+            turn.ensure()?;
+            if Instant::now() >= deadline {
+                return Err(PrefixdError::DatabaseBudgetExceeded);
+            }
+            let repo = withdrawal_repo(state, Some(deadline))?;
+            let turn = turn.clone();
+            // The HTTP waiter can time out, but must not cancel a delete or
+            // COMMIT. Only this operation owns the guard, never the next one.
+            crate::api::detached(state, move |state| async move {
+                let _guard = guard;
+                complete_withdrawal(&state, repo.as_ref(), &request, &turn).await
+            })
+            .await
+        };
+        match timeout_at(deadline, attempt).await {
+            Err(_) => {
+                tracing::warn!(%event_id, %mitigation_id, "detector unban deadline elapsed");
+                break;
+            }
+            Ok(Err(PrefixdError::Conflict { message, .. }))
+                if message == crate::domain::WITHDRAWAL_NO_LONGER_PENDING =>
+            {
+                // Reconciliation or a resend finished this operation between turns.
+            }
+            Ok(Ok(mitigation)) => {
                 tracing::info!(mitigation_id = %mitigation.mitigation_id,
                     victim_ip = %mitigation.victim_ip, "withdrew mitigation via detector unban");
             }
-            Err(error) => {
-                tracing::warn!(mitigation_id = %request.mitigation_id, %error,
+            Ok(Err(error)) => {
+                tracing::warn!(%mitigation_id, %error,
                     "detector unban delete failed; it and the rest stay pending");
                 failure = Some(PrefixdError::WithdrawalIncomplete(format!(
-                    "{completed} of {} deletes completed; the rest are pending: {}",
-                    requests.len(),
+                    "{completed} of {total} deletes completed; the rest are pending: {}",
                     error.public_message()
                 )));
                 break;
             }
         }
     }
+    turn.ensure()?;
+    if Instant::now() >= deadline {
+        return Err(PrefixdError::WithdrawalIncomplete(
+            "unban deadline elapsed; reconciliation will finish pending withdrawals".into(),
+        ));
+    }
     let failure = failure.or(refusal);
     let record = match &failure {
-        Some(error) => EventOutcomeRecord::from_error(error, ids.clone()),
-        None if deferred => EventOutcomeRecord::new(EventOutcome::UnbanDeferred, None, ids.clone()),
+        Some(error) => EventOutcomeRecord::from_error(error, ids),
+        None if deferred => EventOutcomeRecord::new(EventOutcome::UnbanDeferred, None, ids),
         None if ids.is_empty() => {
-            EventOutcomeRecord::new(EventOutcome::NoActiveMitigation, None, Vec::new())
+            EventOutcomeRecord::new(EventOutcome::NoActiveMitigation, None, ids)
         }
-        None => EventOutcomeRecord::new(EventOutcome::Withdrawn, None, ids.clone()),
+        None => EventOutcomeRecord::new(EventOutcome::Withdrawn, None, ids),
     };
     // Write-once: a resend fills an outcome the first attempt never wrote.
-    // An unban has no shared budget; this limit also covers the write's COMMIT.
-    if tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+    if timeout_at(
+        deadline.min(Instant::now() + UNBAN_STORAGE_TIMEOUT),
         record_event_outcome(state.repo.as_ref(), event_id, &record, turn),
     )
     .await
@@ -2041,10 +2117,8 @@ async fn complete_unban_targets(
         tracing::error!(%event_id, outcome = record.outcome.as_str(),
             "event outcome recording deadline elapsed; admission evidence is retained");
     }
-    // Whatever that write did, a controller that lost the fence meanwhile
-    // neither answers nor audits a refusal.
     turn.ensure()?;
-    Ok((ids, failure))
+    Ok((record.outcome_mitigation_ids, failure))
 }
 
 /// A `mode: corroborating` source must never create a mitigation by itself (ADR 021).
@@ -2286,7 +2360,14 @@ async fn handle_ban_with_adapter(
         }
         trace.refusal_audits.push(entry);
     }
-    write_refusal_audits(&state, event.event_id, &trace.refusal_audits, &turn).await;
+    write_refusal_audits(
+        &state,
+        event.event_id,
+        &trace.refusal_audits,
+        &turn,
+        tokio::time::Instant::now() + REFUSAL_AUDIT_TIMEOUT,
+    )
+    .await;
     // A committed mitigation, also one already retired, and a committed paused
     // event keep their answer whatever happens to the fence. A refusal, or a
     // decision to do nothing, read in a turn that ended is not this controller's
@@ -2446,29 +2527,6 @@ fn ban_failure_rank(error: &PrefixdError) -> u8 {
     }
 }
 
-/// Audit an unban's guardrail or conflict refusal; other errors are not
-/// refusals. A controller whose turn ended refuses nothing.
-async fn audit_refusal(
-    state: &AppState,
-    grant: &crate::api::auth::SourceGrant,
-    event: &AttackEvent,
-    error: &PrefixdError,
-    label: Option<&str>,
-    stored: bool,
-    turn: &Turn,
-) {
-    if turn.ensure().is_err() {
-        return;
-    }
-    let Some(entry) = build_refusal_audit(grant, event, error, label, stored) else {
-        return;
-    };
-    if let Err(audit_error) = state.repo.insert_audit(&entry).await {
-        tracing::error!(event_id = %event.event_id, error = %audit_error,
-            "failed to audit refused event");
-    }
-}
-
 /// The audit entry for a guardrail or conflict refusal of a detector event;
 /// other errors are not refusals. `label` is a detector prefix refusal's
 /// guardrail reason.
@@ -2507,12 +2565,13 @@ async fn write_refusal_audits(
     event_id: Uuid,
     entries: &[crate::observability::AuditEntry],
     turn: &Turn,
+    deadline: tokio::time::Instant,
 ) {
     if entries.is_empty() || turn.ensure().is_err() {
         return;
     }
     let started = tokio::time::Instant::now();
-    let deadline = started + REFUSAL_AUDIT_TIMEOUT;
+    let deadline = deadline.min(started + REFUSAL_AUDIT_TIMEOUT);
     let mut written = 0;
     let write = async {
         let repo = state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
