@@ -263,9 +263,10 @@ they connect to:
   groups and cipher suites as prefixd's HTTPS listener, X25519MLKEM768
   first. rustbgpd v0.88.0 offers X25519MLKEM768 and P-384 for gRPC TLS.
   A direct connection negotiates X25519MLKEM768. A classical-only
-  TLS-terminating proxy must support P-384, which it requests with a
-  HelloRetryRequest. A server or proxy that offers only TLS 1.2, or
-  only X25519 and P-256, fails the handshake, and the controller does not
+  TLS-terminating proxy must support P-384. The client sends key shares for
+  both groups, so neither needs an extra round trip. A server or proxy that
+  offers only TLS 1.2, or only X25519 and P-256, fails the handshake, and the
+  controller does not
   start. The reason: this connection carries every route change, and both ends
   are software the operator deploys, so nothing needs the older protocol or the
   weaker groups. The client verifies the server against `ca_cert_path` alone
@@ -1995,7 +1996,7 @@ playbooks:
       min_bps: 40000000000
     steps:
       - action: blackhole       # needs blackhole.enabled
-        ttl_seconds: 1900
+        ttl_seconds: 1900       # requires blackhole.max_ttl_seconds >= 1900
 
   - name: cust_example_udp
     match:
@@ -2143,8 +2144,21 @@ The earlier playbook covers the later one when both have the same `vector` and
 exact values, and floors at least as high. Playbooks that only overlap are
 accepted without a warning.
 
-Startup, reload, `prefixd --check`, `PUT /v1/config/playbooks` and the save to
-disk run the same validation and refuse the same files.
+Startup, reload, `prefixd --check` and `PUT /v1/config/playbooks` all refuse
+an unreachable playbook.
+
+For FlowSpec, the TTL of a playbook's first step must fit the inclusive
+`timers.min_ttl_seconds` and `timers.max_ttl_seconds` bounds. The matching
+`guardrails` key overrides each bound independently. If set,
+`guardrails.max_lifetime_seconds` also caps the initial TTL. All rules of a
+`rules` step share its TTL. Later steps [never run](#step-selection), so
+their FlowSpec TTLs are not held to these limits. Blackholes have a separate
+`blackhole.max_ttl_seconds` cap.
+
+`--check`, reload and save refuse a conflicting enforced step, even in
+dry-run mode. An observing playbook only warns. Startup warns about these
+FlowSpec conflicts instead of disabling other playbooks. For a detector
+that reports only once, [cover its ban window](../how-to/detectors/fastnetmon.md#cover-the-community-ban-window).
 
 Startup, reload, `--check` and `PUT` also warn about a `discard` or `blackhole`
 playbook that sets no constraint besides `vector` and `scope`, because it
