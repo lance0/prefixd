@@ -1340,8 +1340,9 @@ If an argument contains terminal controls or invisible formatting characters,
 the CLI withholds the retry command. Review the arguments and use `-f json`
 to read the digest without copying unsafe text into a terminal.
 With `-f json`, the controller's refusal body stays on stdout and the same error
-goes to stderr. A later change to the inventory, safelist or files changes the
-digest; preview again and confirm the new digest. Older controllers do not ask.
+goes to stderr. A later change to the running
+inventory, the safelist, the prefix or the reason changes the digest; preview
+again and confirm the new digest. Editing a configuration file does not. Older controllers do not ask.
 
 ### Remove from Safelist
 
