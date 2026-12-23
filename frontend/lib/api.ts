@@ -2402,7 +2402,8 @@ export interface AuditEntry {
 export type AuditDetails = {
   victim_ip?: string
   reason?: string
-  operation_id?: string
+  operation_id?: string | null
+  requested_at?: string
   /** Expiry before an extend, withdraw or expire. */
   previous_expires_at?: string
   /** Expiry after a create or extend. */

@@ -450,14 +450,14 @@ describe("controller strip", () => {
     lease("expired", 0)
     await show()
     expect(screen.getByRole("status")).toHaveTextContent("Standby.")
-    fireEvent.click(screen.getByRole("button", { name: "5 more warnings" }))
+    expect(screen.getByRole("status")).toHaveTextContent("Authentication disabled. Anyone who can reach this page has full access.")
+    fireEvent.click(screen.getByRole("button", { name: "4 more warnings" }))
     const texts = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem").map((item) => item.textContent)
     expect(texts).toEqual([
       "Controller operation mode is unknown. Refresh health before acting.",
       "Injection lease expired. Leased rules may no longer be active.",
       "Operations incident state is unavailable.",
       "Whether automation is paused is unknown. Detectors may be adding nothing.",
-      "Authentication disabled. Anyone who can reach this page has full access.",
     ])
   })
 

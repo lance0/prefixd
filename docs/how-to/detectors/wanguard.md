@@ -3,21 +3,32 @@
 This recipe connects a Wanguard 9 **Webhook** Response action to prefixd's
 [generic webhook adapter](generic-webhook.md) for one incoming victim host, ban only, starting in
 dry-run. It covers no prefixes or subnets, no outgoing anomalies, no end-of-attack
-messages and no unbans. The published sample has no port array or decoder field, so
-the adapter maps vector `unknown` and the shipped `unknown_conservative` playbook applies.
+messages and no unbans. The published JSON object sample has no port array or decoder
+field, so that body maps vector `unknown` and the shipped `unknown_conservative` playbook
+applies; the optional `Message as body` decoder mapping is under
+[Vector normalization](#vector-normalization).
 
-Wanguard does not retry a missed webhook. After a controller restart, compare
-active anomalies with prefixd rules. The FastNetMon script's retry window
-does not cover Wanguard.
+Wanguard does not retry a missed webhook: it times out after 30 seconds and logs an
+HTTP status of 400 or higher as an ERROR event. Compare active anomalies with
+prefixd rules after a missed delivery. Inspect `failed` and `results[].code`
+even on HTTP 200. Only retryable items such as `storage_unavailable` or
+`ban_admission_changed` make a batch HTTP 503. Item-level client errors and `internal_error`
+are final. `attack_already_ended` succeeds without creating a rule.
+If you relay deliveries, retry transport failures, `408`, `429` (wait
+`retry_after_seconds`) and `502`/`503`/`504` without results, not other `4xx`
+responses. Follow [webhook retry rules](generic-webhook.md#delivery-and-retries)
+with the same anomaly ID. Use a fresh ID for each attack.
 
-**Evidence limit:** I tested the adapter against the vendor's published JSON object
-sample, not a running Wanguard system; Wanguard-side configuration and delivery were not
-exercised. The vendor sample uses `192.0.2.10`; the fixture and examples use the sample
-inventory address `203.0.113.10` (both are documentation addresses).
+**Fixture-qualified:** tested with the page's configuration against the vendor's
+published JSON object sample and locally expanded `Message as body` template,
+not a running Wanguard system; Wanguard-side configuration and delivery were
+not exercised. The vendor sample uses `192.0.2.10`; the fixture and examples
+use the sample inventory address `203.0.113.10` (both are documentation
+addresses).
 
 ## What Wanguard sends
 
-Read from the vendor's latest documentation on 2026-12-22:
+Read from the vendor's latest documentation on 2026-12-22 and re-checked 2026-12-23:
 
 - [Response actions and Webhook](https://docs.andrisoft.com/wanguard/latest/Configuration__Network__Policy__Response.html#webhook):
   the **Webhook** action under Configuration » Network & Policy » Response. Its **JSON object**
@@ -34,11 +45,16 @@ Read from the vendor's latest documentation on 2026-12-22:
   `{anomaly_bps}`/`{anomaly_pps}`, latest `{latest_anomaly_bps}`/`{latest_anomaly_pps}`,
   `{duration}` and `{severity}`. `{severity}` is the ratio of peak abnormal traffic to the
   threshold, **not** confidence.
+- [Custom Decoders](https://docs.andrisoft.com/wanguard/latest/Configuration__General_Settings__Custom_Decoders.html#built-in-decoders):
+  the built-in decoder names such as `TCP+SYN`, `UDP`, `ICMP` and `TCP+ACK` used in
+  [Vector normalization](#vector-normalization).
 - The sample's `time` is Unix seconds; prefixd expects RFC 3339 `timestamp`, so it is unmapped and receipt time is used.
 
 ## 1. Start in dry-run
 
-Set `mode: dry-run` in the controller's `prefixd.yaml` and restart it; reloading `correlation.yaml` does not change the mode. Confirm:
+Set `mode: dry-run` in the controller's `prefixd.yaml` and restart it; reloading
+`correlation.yaml` does not change the mode. Export `PREFIXD_API` (here
+`https://prefixd.example.com`) and an Operator or Admin `PREFIXD_TOKEN`. Confirm:
 
 ```bash
 prefixdctl status | grep '^Mode:'
@@ -56,7 +72,7 @@ host anomaly thresholds. Leave **When an anomaly expires…** empty.
 | Setting | Value |
 |---|---|
 | URL / Method | `POST https://prefixd.example.com/v1/signals/webhook/wanguard` |
-| Body | `JSON object` for the sample; see [long attacks](#long-attacks-and-confidence) for `Message as body` |
+| Body | `JSON object` for the sample; see [controls and long attacks](#6-controls-and-long-attacks) for `Message as body` |
 | Message / Headers | Leave empty (message is sent but not mapped) |
 | Secret | Same value as `PREFIXD_WEBHOOK_WANGUARD_SECRET` in prefixd's environment |
 | Verify TLS Certificate | Keep enabled |
@@ -77,13 +93,16 @@ means ban, not "do nothing": an end-of-attack message that reached this endpoint
 treated as another ban (or fail mapping). Never add this Webhook action to **When an
 anomaly expires…**.
 
-A generic webhook `unban` would withdraw this source's live rules at the POP for the victim
-(and vector if mapped; `unknown` selects any vector), not just the episode or port that
-sent it. Wanguard's documentation does not document a distinct end-of-attack body, and a
-delayed clear could withdraw a newer ban. Rules end by TTL when updates stop; use the
+The vendor has a separate **When an anomaly expires…** panel, but publishes no distinct
+end-of-attack payload or state field for it. A generic webhook `unban` would withdraw
+this source's live rules at the POP for the victim by vector, not episode or port.
+`unknown` selects all vectors and either UDP vector selects both UDP types. A delayed clear
+could withdraw a newer ban. Rules end by TTL when updates stop; use the
 [dry-run rollout](../../cookbook/dry-run-rollout.md) or a manual prefixd withdrawal to
 remove a rehearsal rule early. For the same reason, leave
-[`reports_end`](../../reference/configuration.md#open-attacks) out for this source.
+[`reports_end`](../../reference/configuration.md#open-attacks) out for this source:
+when updates stop without an end, the last rule expires at its playbook TTL and prefixd
+shows no open attack.
 
 ## 3. Add the prefixd adapter
 
@@ -92,8 +111,8 @@ same value in Wanguard's **Secret** field. The variable name must start with
 `PREFIXD_WEBHOOK_`.
 
 ```bash
-openssl rand -hex 32
-# Set PREFIXD_WEBHOOK_WANGUARD_SECRET to that value in the controller environment.
+PREFIXD_WEBHOOK_WANGUARD_SECRET="$(openssl rand -hex 32)" &&
+  export PREFIXD_WEBHOOK_WANGUARD_SECRET
 ```
 
 Merge `sources.wanguard` and `webhook_adapters` into the live `correlation.yaml`; the block
@@ -126,11 +145,18 @@ webhook_adapters:
     root_path: '$[?@.direction == "incoming"]'
     fields:
       victim_ip: "$.prefix"
+      vector: "$.decoder"
       bps: "$.anomaly_bps"
       pps: "$.anomaly_pps"
       source_id: "$.anomaly_id"
       confidence: "$.confidence"
     default_vector: unknown
+    vector_map:
+      "TCP+SYN": syn_flood
+      "FLOW+SYN": syn_flood
+      "TCP+ACK": ack_flood
+      "UDP": udp_flood
+      "ICMP": icmp_flood
     source_id_prefix: "wanguard-"
 ```
 <!-- /wanguard-adapter-config -->
@@ -144,9 +170,27 @@ in `prefix` selects the anomaly but fails victim mapping: HTTP 200, `processed: 
 `fields.source_id` becomes the event ID with the `wanguard-` prefix, so a repeated anomaly
 ID is a duplicate. `fields.confidence` reads optional `anomaly.confidence`; the published
 JSON object has none, so missing confidence counts as 0.0. `severity` is traffic divided by
-threshold and is not mapped. The shipped `unknown_conservative` playbook has no correlation
-override, so `confidence_threshold: 0.0` lets this dry-run sample reach a rule; change it
-before leaving dry-run.
+threshold and is not mapped. `fields.vector` reads optional `decoder`: the published JSON
+object sample has none, so it uses `default_vector: unknown`; the `Message as body`
+template sends it. The shipped `unknown_conservative` playbook has no correlation override,
+so `confidence_threshold: 0.0` lets this dry-run sample reach a rule; change it before
+leaving dry-run.
+
+### Vector normalization
+
+Wanguard's built-in decoder names are documented in [Custom Decoders](https://docs.andrisoft.com/wanguard/latest/Configuration__General_Settings__Custom_Decoders.html#built-in-decoders).
+This recipe normalizes them as follows; `Message as body` supplies `{decoder}` and the
+published JSON object sample supplies no decoder, so it stays `unknown`.
+
+| Wanguard `{decoder}` | prefixd vector | Reason |
+|---|---|---|
+| `TCP+SYN`, `FLOW+SYN` | `syn_flood` | SYN is set and ACK is unset |
+| `TCP+ACK` | `ack_flood` | SYN is unset and ACK is set |
+| `UDP` | `udp_flood` | UDP rate anomaly; Wanguard sends no destination ports |
+| `ICMP` | `icmp_flood` | ICMP/ICMPv6 rate anomaly |
+| `IP`, `IPV4`, `IPV6`, `TCP`, `OTHER`, `FRAGMENT`, `FLOWS`, flag variants such as `TCP+SYNACK`, and port-specific decoders such as `DNS`, `NTP`, `MEMCACHED`, `SNMP`, `SSDP` and `CLDAP` | `unknown` | aggregate, incomplete or port-only evidence; no ports are sent |
+| unmapped [prefixd vector name](generic-webhook.md#vector-normalization), e.g. `icmp_flood` | unchanged | `vector_map` is not an allowlist |
+| missing or unrecognized decoder | `unknown` | `default_vector` |
 
 ## 4. Preview one sample
 
@@ -232,18 +276,29 @@ periodic refreshes and nonzero confidence, use **Message as body** with Content-
 ```json
 {
   "anomaly": {
-    "anomaly_id": "{anomaly_id}:{duration}", "prefix": "{prefix}", "direction": "{direction}", "anomaly_bps": {latest_anomaly_bps}, "anomaly_pps": {latest_anomaly_pps}, "confidence": 0.8
+    "anomaly_id": "{anomaly_id}:{duration}", "prefix": "{prefix}", "direction": "{direction}", "decoder": "{decoder}", "anomaly_bps": {latest_anomaly_bps}, "anomaly_pps": {latest_anomaly_pps}, "confidence": 0.8
   }
 }
 ```
 
-This locally rendered body keeps the selected `anomaly` paths; `{direction}` must stay a token, not a literal, or outgoing refreshes match `root_path` and become bans. Set `confidence` to the value you want (not `{severity}`) and raise `confidence_threshold` above 0.0 before enforcement. A new `{duration}` gives a new event ID and extends the rule until updates stop and the TTL ends. Check Wanguard's execution log that `duration` advances; a repeated duration is a duplicate and does not extend the TTL. Wanguard does not escape tokens in `Message as body`, so keep numeric tokens and the host-only precondition, no free-text tokens. Set TTL longer than periodic cadence plus delivery margin (5 seconds Packet Sensor, 5–60 Flow Sensor, 30-second timeout); the dry-run sample uses the shipped 60-second policy.
+Keep the host-only precondition and `{direction}` token. A literal `incoming`
+would turn outgoing refreshes into bans. Wanguard does not escape tokens in
+`Message as body`. Avoid free text such as `{anomaly}` or `{message}`. If a
+decoder name can contain quotes, backslashes or control characters, remove
+`"decoder": "{decoder}",` from the template and omit `fields.vector`. Removing
+the mapping alone cannot fix invalid JSON.
+
+Set `confidence` yourself (not `{severity}`) and raise `confidence_threshold`
+above 0.0 before enforcement. Check that `{duration}` advances in the execution
+log. A new ID extends the rule; a duplicate does not. Set TTL above the update
+interval (5 seconds Packet Sensor, 5–60 Flow Sensor) plus delivery margin
+(30-second timeout). The dry-run sample uses the shipped 60-second policy.
 
 ## Before leaving dry-run
 
 - Confirm the Wanguard action is only in **When an anomaly is detected…**, with the incoming host precondition and no expiry-panel webhook.
 - Raise `confidence_threshold` from 0.0 and send a real `anomaly.confidence` or add corroboration.
-- Review the matched playbook, host-wide police rate, TTL and policy omissions in the preview and dashboard; the adapter reports no ports or protocol decoders, so it cannot narrow by port.
+- Review the matched playbook, host-wide police rate, TTL and policy omissions in the preview and dashboard; the adapter maps a decoder to a vector but reports no destination ports, so it cannot narrow by port.
 - Clear rehearsal mitigations and follow the [dry-run rollout](../../cookbook/dry-run-rollout.md) before switching to enforced mode; Wanguard-side delivery remains untested here.
 
 Schema: [generic webhook adapters](../../reference/configuration.md#generic-webhook-adapters) · [Generic Webhook Adapter](generic-webhook.md).

@@ -9,6 +9,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Save } from "lucide-react"
 import { ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { useNotificationPreferences } from "@/hooks/use-api"
+import { useTimeZone } from "@/components/time-zone-provider"
 import { serverErrors, updateNotificationPreferences } from "@/lib/api"
 import { toast } from "@/components/ui/toast"
 
@@ -32,6 +33,7 @@ const HOURS = Array.from({ length: 24 }, (_, i) => i)
 
 export function NotificationPreferencesPanel() {
   const id = useId()
+  const { timeZone } = useTimeZone()
   const { data, error, isLoading, mutate } = useNotificationPreferences()
   const [mutedEvents, setMutedEvents] = useState<string[]>([])
   const [quietStart, setQuietStart] = useState<number | null>(null)
@@ -127,16 +129,16 @@ export function NotificationPreferencesPanel() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Quiet hours (UTC)</CardTitle>
+          <CardTitle className="wrap-anywhere">Quiet hours ({timeZone})</CardTitle>
           <p className="text-xs text-muted-foreground">
             During quiet hours, only critical news shows: a rule added,
             and an incident opened or changed. What is switched off never shows.
-            These hours stay in UTC regardless of your display timezone.
+            Quiet hours follow the display timezone, including daylight saving changes.
           </p>
         </CardHeader>
         <CardContent>
-          <div className="flex items-center gap-3">
-            <Label htmlFor={`${id}-quiet-start`} className="sr-only">Quiet hours start (UTC)</Label>
+          <div className="flex flex-wrap items-center gap-2">
+            <Label htmlFor={`${id}-quiet-start`} className="sr-only">Quiet hours start ({timeZone})</Label>
             <NativeSelect
               id={`${id}-quiet-start`}
               size="sm"
@@ -165,7 +167,7 @@ export function NotificationPreferencesPanel() {
             {quietStart !== null && (
               <>
                 <span className="text-xs text-muted-foreground">to</span>
-                <Label htmlFor={`${id}-quiet-end`} className="sr-only">Quiet hours end (UTC)</Label>
+                <Label htmlFor={`${id}-quiet-end`} className="sr-only">Quiet hours end ({timeZone})</Label>
                 <NativeSelect
                   id={`${id}-quiet-end`}
                   size="sm"
@@ -180,7 +182,6 @@ export function NotificationPreferencesPanel() {
                     <NativeSelectOption key={h} value={String(h)}>{String(h).padStart(2, "0")}:00</NativeSelectOption>
                   ))}
                 </NativeSelect>
-                <span className="text-xs text-muted-foreground">UTC</span>
               </>
             )}
           </div>

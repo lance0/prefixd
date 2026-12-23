@@ -60,3 +60,7 @@ The WebSocket feed continues to send all events to all connected clients. Filter
 - **Frontend** adds a preferences panel and modifies `WebSocketProvider` to consult preferences before toasting.
 - **No impact** on backend webhook delivery — notification preferences control UI toasts only.
 - **Known limitation:** Per-destination routing has no explicit "disable this destination without deleting it" state. Empty `events` means "inherit global." To silence a destination, operators must either remove it or set its `events` to an empty-looking but non-empty list (not currently supported). This is an acceptable trade-off for backward compatibility.
+
+## Amendment: quiet hours follow the display time zone (2026-12-23)
+
+Section 4 no longer holds. The dashboard lets each browser choose a display time zone, so quiet hours in UTC contradicted the times next to them. The stored hours stay plain integers from 0 to 23 without a zone, and each browser reads them in its display time zone, including daylight saving changes. The browser already has the time zone data, so neither the schema nor the controller changes. An operator who keeps the display on UTC sees no difference.

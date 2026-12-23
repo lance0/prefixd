@@ -6,12 +6,14 @@ import { Autocomplete } from "@base-ui/react/autocomplete"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Address } from "@/components/dashboard/rule-parts"
 import { useEvents, useMitigations } from "@/hooks/use-api"
+import { useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { usePermissions } from "@/hooks/use-permissions"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { openAddRule } from "@/lib/add-rule"
 import { formatConfidence } from "@/lib/confidence"
 import { ALL_PAGES, LIVE, pagesFor, WALL } from "@/lib/navigation"
 import { outcomeOf } from "@/lib/report"
+import { ruleAddress } from "@/lib/rule-row"
 import { ruleWords } from "@/lib/rule-words"
 import { isSearchable, SEARCH_MAX_BYTES } from "@/lib/search-text"
 
@@ -65,6 +67,7 @@ const plain = (value: string) => value.replaceAll("_", " ")
 function SearchBody({ close }: { close: () => void }) {
   const router = useRouter()
   const permissions = usePermissions()
+  const [singleKeys] = useSingleKeyShortcuts()
   const [typed, setTyped] = useState("")
   const text = typed.trim()
   const asked = usePaused(text)
@@ -92,7 +95,7 @@ function SearchBody({ close }: { close: () => void }) {
 
   const actions = [
     ...(permissions.canWithdraw ? [{
-      id: "add-rule", label: "Add rule", also: "mitigate now create", content: <Line main="Add rule" end="n" />,
+      id: "add-rule", label: "Add rule", also: "mitigate now create", content: <Line main="Add rule" end={singleKeys ? "n" : null} />,
       open: () => {
         close()
         openAddRule()
@@ -117,11 +120,51 @@ function SearchBody({ close }: { close: () => void }) {
     },
   ].filter((action) => found(`${action.label} ${action.also}`))
 
-  // What the controller finds comes last: it arrives late and must not move the marked line.
+  const allFor = (name: "rules" | "reports", data: { has_more?: boolean } | undefined, failed: boolean): Result[] => {
+    if (failed || !data || data.has_more === false) return []
+    const label = `All ${name} for ${asked}`
+
+    return [{
+      id: `all-${name}`, label, content: <Line main={label} />,
+      open: () => goTo(name === "rules" ? `/mitigations?status=all&q=${encodeURIComponent(asked)}` : `/events?q=${encodeURIComponent(asked)}`),
+    }]
+  }
+
+  const ruleItems: Result[] = [
+    ...(answered ? rules.data?.mitigations ?? [] : []).map((rule) => {
+      const target = ruleAddress(rule)
+
+      return {
+        id: rule.mitigation_id,
+        label: `${target} ${rule.status}`,
+        content: <Line main={<Address>{target}</Address>} detail={`${ruleWords(rule)}${rule.customer_id ? `, ${rule.customer_id}` : ""}`} end={rules.isOld ? "out of date" : rule.status} />,
+        open: () => goTo(`/mitigations/${rule.mitigation_id}`),
+      }
+    }),
+    ...(answered ? allFor("rules", rules.data, rules.error !== undefined) : []),
+  ]
+  const reportItems: Result[] = [
+    ...(answered ? reports.data?.events ?? [] : []).map((report) => ({
+      id: report.event_id,
+      label: report.victim_ip,
+      content: <Line main={<Address>{report.victim_ip}</Address>} detail={`${plain(report.vector)}, ${report.source}, ${outcomeOf(report).label.toLowerCase()}`} end={<>Confidence <span>{formatConfidence(report.confidence)}</span></>} />,
+      open: () => goTo(`/events?id=${encodeURIComponent(report.event_id)}`),
+    })),
+    ...(answered ? allFor("reports", reports.data, reports.error !== undefined) : []),
+  ]
+
+  // Append late results below the marked line, whichever request finishes first.
+  const [reportsFirstFor, setReportsFirstFor] = useState<string | null>(null)
+  const reportsFirst = reportItems.length > 0 && (!ruleItems.length || reportsFirstFor === asked)
+
+  if (reportsFirstFor !== (reportsFirst ? asked : null)) setReportsFirstFor(reportsFirst ? asked : null)
+
+  const ruleGroup = { value: "Rules", items: ruleItems }
+  const reportGroup = { value: "Reports", items: reportItems }
   const groups: ResultGroup[] = [
     {
       value: "Pages",
-      items: pages.map(({ href, label, key }) => ({ id: href, label, content: <Line main={label} end={key ? `g ${key}` : null} />, open: () => goTo(href) })),
+      items: pages.map(({ href, label, key }) => ({ id: href, label, content: <Line main={label} end={singleKeys && key ? `g ${key}` : null} />, open: () => goTo(href) })),
     },
     { value: "Actions", items: actions },
     {
@@ -131,24 +174,8 @@ function SearchBody({ close }: { close: () => void }) {
         open: () => goTo(`/ip-history?ip=${encodeURIComponent(text)}`),
       }] : [],
     },
-    {
-      value: "Rules",
-      items: (answered ? rules.data?.mitigations ?? [] : []).map((rule) => ({
-        id: rule.mitigation_id,
-        label: `${rule.victim_ip} ${rule.status}`,
-        content: <Line main={<Address>{rule.victim_ip}</Address>} detail={`${ruleWords(rule)}${rule.customer_id ? `, ${rule.customer_id}` : ""}`} end={rules.isOld ? "out of date" : rule.status} />,
-        open: () => goTo(`/mitigations/${rule.mitigation_id}`),
-      })),
-    },
-    {
-      value: "Reports",
-      items: (answered ? reports.data?.events ?? [] : []).map((report) => ({
-        id: report.event_id,
-        label: report.victim_ip,
-        content: <Line main={<Address>{report.victim_ip}</Address>} detail={`${plain(report.vector)}, ${report.source}, ${outcomeOf(report).label.toLowerCase()}`} end={<>Confidence <span>{formatConfidence(report.confidence)}</span></>} />,
-        open: () => goTo(`/events?id=${encodeURIComponent(report.event_id)}`),
-      })),
-    },
+    reportsFirst ? reportGroup : ruleGroup,
+    reportsFirst ? ruleGroup : reportGroup,
   ].filter((group) => group.items.length > 0)
 
   const failed = answered ? [...(rules.error ? ["Rules"] : []), ...(reports.error ? ["Reports"] : [])] : []

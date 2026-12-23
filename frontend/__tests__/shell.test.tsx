@@ -6,6 +6,7 @@ import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { AlertDialog, AlertDialogContent, AlertDialogTitle } from "@/components/ui/alert-dialog"
 import { TimeZoneProvider } from "@/components/time-zone-provider"
 import { WebSocketProvider } from "@/components/websocket-provider"
+import { SINGLE_KEY_SHORTCUTS_KEY } from "@/hooks/use-keyboard-shortcuts"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import type { OperatorRole } from "@/lib/auth"
 import type { Mitigation } from "@/lib/api"
@@ -57,6 +58,13 @@ async function open(url: string, role: OperatorRole = "admin", page = <h1 tabInd
 
 const menu = () => within(screen.getByRole("navigation", { name: "Main" }))
 const names = (navigation: string) => within(screen.getByRole("navigation", { name: navigation })).getAllByRole("link").map((link) => link.textContent)
+
+async function openPreferences() {
+  fireEvent.click(await screen.findByRole("button", { name: "Operator menu for alice" }))
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Preferences" }))
+
+  return screen.findByRole("dialog", { name: "Preferences" })
+}
 
 describe("menu", () => {
   it("has a way past itself, a name, a place and the page", async () => {
@@ -300,6 +308,61 @@ describe("Add rule from any page", () => {
     expect(fireEvent.keyDown(window, { key: "n" })).toBe(true)
     await settle()
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+  })
+})
+
+describe("single-key shortcuts", () => {
+  it("remembers when they are turned off, then ignores single keys and hides their hints", async () => {
+    const first = await open("/events")
+    const prefs = await openPreferences()
+    const toggle = within(prefs).getByRole("checkbox", { name: "Single-key shortcuts" })
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    expect(toggle).not.toBeChecked()
+    expect(localStorage.getItem(SINGLE_KEY_SHORTCUTS_KEY)).toBe("off")
+    fireEvent.keyDown(prefs, { key: "Escape" })
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Preferences" })).not.toBeInTheDocument())
+
+    const search = screen.getAllByRole("button", { name: "Search" }).find((button) => button.hasAttribute("aria-keyshortcuts"))!
+    expect(search).toHaveAttribute("aria-keyshortcuts", "Meta+K Control+K")
+    expect(search).not.toHaveTextContent("/")
+
+    expect(fireEvent.keyDown(window, { key: "n" })).toBe(true)
+    expect(fireEvent.keyDown(window, { key: "/" })).toBe(true)
+    expect(fireEvent.keyDown(window, { key: "?" })).toBe(true)
+    fireEvent.keyDown(window, { key: "g" })
+    fireEvent.keyDown(window, { key: "m" })
+    await settle()
+    expect(first.router.push).not.toHaveBeenCalled()
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true })
+    let dialog = await screen.findByRole("dialog", { name: "Search" })
+    await within(dialog).findByRole("option", { name: /Rules/ })
+    expect(within(dialog).queryByText("g m")).not.toBeInTheDocument()
+    expect(within(dialog).queryByText("n")).not.toBeInTheDocument()
+    fireEvent.keyDown(dialog, { key: "Escape" })
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+
+    fireEvent.keyDown(window, { key: "k", metaKey: true })
+    dialog = await screen.findByRole("dialog", { name: "Search" })
+    fireEvent.keyDown(dialog, { key: "Escape" })
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+
+    fireEvent.click(screen.getByRole("button", { name: "Operator menu for alice" }))
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Keyboard shortcuts" }))
+    dialog = await screen.findByRole("dialog", { name: "Keyboard shortcuts" })
+    expect(within(dialog).getByText(/Single-key shortcuts are off/)).toBeInTheDocument()
+    expect(within(dialog).getByText("Enter")).toBeInTheDocument()
+    expect(within(dialog).getByText("Esc")).toBeInTheDocument()
+    expect(within(dialog).getByText("⌘K")).toBeInTheDocument()
+    expect(within(dialog).queryByText("Scrubbers")).not.toBeInTheDocument()
+    expect(within(dialog).queryByText("Add rule")).not.toBeInTheDocument()
+    expect(within(dialog).queryByText("Withdraw the rule")).not.toBeInTheDocument()
+
+    first.unmount()
+    await open("/events")
+    expect(within(await openPreferences()).getByRole("checkbox", { name: "Single-key shortcuts" })).not.toBeChecked()
   })
 })
 

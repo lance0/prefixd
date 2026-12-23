@@ -4,6 +4,8 @@ import React, { createContext, useContext, useState, useEffect, useRef, useCallb
 import { useSWRConfig, type Arguments } from "swr"
 import { useSWR } from "@/hooks/use-swr"
 import { toast } from "@/components/ui/toast"
+import { useTimeZone } from "@/components/time-zone-provider"
+import { displayHour } from "@/lib/format"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
 import { getNotificationPreferences, invalidateMitigationRequestCache, type NotificationPreferences } from "@/lib/api"
 import { useHealth } from "@/hooks/use-api"
@@ -46,38 +48,36 @@ function swrResource(key: Arguments): string | null {
   return first && !(first instanceof Object) ? String(first) : null
 }
 
-function shouldShowAlertEvent(alertEvent: string, prefs: NotificationPreferences | undefined): boolean {
+function shouldShowAlertEvent(alertEvent: string, prefs: NotificationPreferences | undefined, timeZone: string): boolean {
   if (!prefs) return true
 
   if (prefs.muted_events.includes(alertEvent)) return false
 
-  if (prefs.quiet_hours_start !== null && prefs.quiet_hours_end !== null) {
-    const now = new Date().getUTCHours()
-    const start = prefs.quiet_hours_start
-    const end = prefs.quiet_hours_end
-    const inQuiet = start <= end ? (now >= start && now < end) : (now >= start || now < end)
+  const { quiet_hours_start: start, quiet_hours_end: end } = prefs
+  if (start === null || end === null || CRITICAL_EVENTS.has(alertEvent)) return true
 
-    if (inQuiet && !CRITICAL_EVENTS.has(alertEvent)) return false
-  }
+  const hour = displayHour(new Date(), timeZone)
+  const inQuiet = start <= end ? hour >= start && hour < end : hour >= start || hour < end
 
-  return true
+  return !inQuiet
 }
 
-export function shouldShowToast(wsType: string, prefs: NotificationPreferences | undefined): boolean {
+export function shouldShowToast(wsType: string, prefs: NotificationPreferences | undefined, timeZone = "UTC"): boolean {
   const alertEvent = WS_TO_ALERT_EVENT.get(wsType)
 
   if (!alertEvent) return true
 
-  return shouldShowAlertEvent(alertEvent, prefs)
+  return shouldShowAlertEvent(alertEvent, prefs, timeZone)
 }
 
 export function shouldShowOperationsToast(
   status: "open" | "resolved",
-  prefs: NotificationPreferences | undefined
+  prefs: NotificationPreferences | undefined,
+  timeZone = "UTC"
 ): boolean {
   return shouldShowAlertEvent(
     status === "resolved" ? "operations.recovered" : "operations.degraded",
-    prefs
+    prefs, timeZone
   )
 }
 
@@ -162,9 +162,10 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
     { refreshInterval: 0, revalidateOnFocus: false }
   )
 
-  const notifPrefsRef = useRef(notifPrefs)
+  const { timeZone } = useTimeZone()
+  const notifications = useRef({ prefs: notifPrefs, timeZone })
   const operationsCausesRef = useRef(new Map<string, string[]>())
-  useEffect(() => { notifPrefsRef.current = notifPrefs }, [notifPrefs])
+  useEffect(() => { notifications.current = { prefs: notifPrefs, timeZone } }, [notifPrefs, timeZone])
 
   const openSocket = useCallback(() => {
     if (stoppedRef.current) return
@@ -257,8 +258,8 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
           const message = JSON.parse(event.data as string) as WsMessage
           setLastMessage(message)
 
-          const prefs = notifPrefsRef.current
-          const showToast = !quiet && shouldShowToast(message.type, prefs)
+          const { prefs, timeZone } = notifications.current
+          const showToast = !quiet && shouldShowToast(message.type, prefs, timeZone)
 
           // Handle resync_required by invalidating SWR caches
           if (message.type === "resync_required") {
@@ -301,7 +302,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
             if (incident.status === "resolved") operationsCausesRef.current.delete(incident.incident_id)
             else operationsCausesRef.current.set(incident.incident_id, incident.causes)
 
-            if (raise && !quiet && shouldShowOperationsToast(incident.status, prefs)) {
+            if (raise && !quiet && shouldShowOperationsToast(incident.status, prefs, timeZone)) {
               if (incident.status === "resolved") {
                 toast.success("Incident resolved", { subject: "operations", description: `Location ${incident.pop}` })
               } else {

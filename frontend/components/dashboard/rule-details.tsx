@@ -24,6 +24,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { useMitigation } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
+import { useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { steadyState } from "@/hooks/use-now"
 import { usePermissions } from "@/hooks/use-permissions"
 import { getIncidentReport, invalidateMitigationRequestCache, type Mitigation } from "@/lib/api"
@@ -142,7 +143,8 @@ function AttackReports({ attack, level }: { attack: Attack; level?: "h2" }) {
 export function RuleActions({ row, onChanged, hasKeys = false }: { row: RuleRow; onChanged: () => Promise<void>; hasKeys?: boolean }) {
   const { mitigation } = row
   const withdraw = useWithdraw()
-  const { canWithdraw } = usePermissions()
+  const { canWithdraw, role } = usePermissions()
+  const [singleKeys] = useSingleKeyShortcuts()
   const now = useEverySecond((time) => Math.floor(time / 15_000) * 15_000)
   const [report, setReport] = useState<{ markdown: string | null; loading: boolean } | null>(null)
 
@@ -154,9 +156,10 @@ export function RuleActions({ row, onChanged, hasKeys = false }: { row: RuleRow;
 
   return (
     <>
+      {role === "viewer" ? <p className="text-pretty text-muted-foreground">Only an operator or admin can change this rule.</p> : null}
       {canWithdraw && canEnd(row) ? (
         <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={(event) => withdraw(mitigation, event.currentTarget)}>
-          Withdraw{hasKeys ? <Kbd aria-hidden="true" className="max-lg:hidden">W</Kbd> : null}
+          Withdraw{hasKeys && singleKeys ? <Kbd aria-hidden="true" className="max-lg:hidden">W</Kbd> : null}
         </Button>
       ) : null}
       <ExtendLifetimeDialog mitigation={mitigation} now={now} onUpdated={onChanged} />
@@ -245,6 +248,7 @@ export function RulePanel({ row: listed, attack, Title, onClose }: PanelProps & 
   const [isOpen, setOpen] = useState(false)
   const now = useEverySecond((time) => Math.floor(time / 15_000) * 15_000)
   const { mitigation } = row
+  const history = mitigationTargetHref(mitigation)
 
   return (
     <PanelFrame
@@ -264,7 +268,7 @@ export function RulePanel({ row: listed, attack, Title, onClose }: PanelProps & 
         </Button>
         {isOpen ? <div className="pt-4"><RuleRecord mitigation={mitigation} now={now} isOld={isOld} isPage={false} /></div> : null}
       </div>
-      <MoreLink icon={History} href={mitigationTargetHref(mitigation)}>History of this address</MoreLink>
+      {history ? <MoreLink icon={History} href={history}>History of this address</MoreLink> : null}
     </PanelFrame>
   )
 }
