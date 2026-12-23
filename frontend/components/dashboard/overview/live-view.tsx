@@ -4,7 +4,7 @@ import { memo, useMemo, type ReactNode } from "react"
 import Link from "next/link"
 import { ShieldCheck, ShieldOff } from "lucide-react"
 import { Legend } from "@/components/dashboard/overview/legend"
-import { BigRate, canDraw, endedNote, figuresOf, NothingDrawn, RatesChart, Ready, useCoverage, type Figures, type Selection } from "@/components/dashboard/overview/parts"
+import { BigRate, canDraw, endedNote, figuresOf, NothingDrawn, RatesChart, useCoverage, type Figures, type Selection } from "@/components/dashboard/overview/parts"
 import { Address, Ago, RouterNote, RuleEnd, Spark, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -15,6 +15,7 @@ import { formatBps } from "@/lib/format"
 import { clockTicks, seriesOf } from "@/lib/rates-chart"
 import { actionWords, matchWords, noRuleWords, RULE_UNKNOWN, vectorName, type RuleRow, type Tone } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
+import { Setup } from "./setup"
 
 function Figure({ label, children, aside }: { label: string; children: ReactNode; aside?: ReactNode }) {
   return (
@@ -241,7 +242,7 @@ export const LiveView = memo(function LiveView({ data, selection }: { data: Over
       <Hero data={data} selection={selection} />
       <Attacks data={data} selection={selection} />
       <Timeline data={data} selection={selection} />
-      {isQuiet ? <Ready health={data.health} /> : null}
+      {isQuiet ? <Setup data={data} /> : null}
     </div>
   )
 })
