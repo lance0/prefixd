@@ -79,8 +79,11 @@ initial delay. Rate-limit responses wait at least one second even with
 `flock` and `sha256sum` and [prepare the runtime directory and log](detectors/fastnetmon.md#installation)
 for the service account before relying on
 [long retries](detectors/fastnetmon.md#delivery-during-a-restart).
-Monitor `short delivery` and budget errors. Overflow still gets up to three
-attempts. `logger` is optional for delivery. Wanguard does not
+The script now waits for earlier unbans at the same address, even across
+directions. Monitor `short delivery`, `cannot reserve delivery order` and
+budget errors. A call can run out of time in line without sending. Compare
+the detector's ban list with active rules after a delivery failure.
+`logger` is optional for delivery. Wanguard does not
 retry: check active anomalies after the restart.
 
 ## Safelist on takeover
@@ -247,6 +250,13 @@ the remaining lease. `remaining_seconds` is an estimate, not a guarantee;
 0.30.0 can overestimate after adoption. Confirm a recent successful renewal,
 not just a live session. The default 60-second lease renews about every 20
 seconds, so only about 40 seconds may remain when you begin.
+
+[Migration lock waits](#database-schema-version-and-downgrade) alone can
+outlast that lease. On the upgrade from 0.30.0, migrations 030, 032 and 033
+need `ACCESS EXCLUSIVE` on `events`, `mitigations` and `signal_groups`,
+respectively. With one contested lock per migration and success late on each
+fifth attempt, waits and backoff together can approach 52.5 seconds, before
+DDL execution or the separate wait for the migration advisory lock.
 
 If time is short or unknown, postpone and resume inputs on the old stack.
 If the lease lapses, rustbgpd removes
@@ -730,7 +740,7 @@ them at runtime has no effect. No Compose changes are required.
 Upgrade the controller before using the new [audit filters](../reference/api.md#list-audit-entries)
 with `prefixdctl audit list`. Older controllers ignore unknown filters and
 can return more entries than requested.
-Allow two additional database connections per controller for audit searches.
+Include searches and observations in the [PostgreSQL connection budget](../reference/configuration.md#postgresql-connection-budget).
 Handle `503` by retrying later with a narrower time range.
 
 [Reinstall the bundled script](detectors/fastnetmon.md#installation) on each
@@ -1149,9 +1159,8 @@ The table stays empty until a playbook observes. Then prefixd
 [keeps up to 200,000 rows and 30 days](../reference/configuration.md#observe-a-playbook-before-enforcing-it)
 for each POP, which takes up to about 400 MB.
 
-Each controller can now open **two more PostgreSQL connections** than
-`storage.max_connections` plus its fence connection. They are named
-`prefixd-observe`. Check the limit of the server or pooler before the upgrade.
+Check the server or pooler limit against the [combined connection budget](../reference/configuration.md#postgresql-connection-budget)
+before upgrading. Observations and audit searches use separate pools.
 
 ### Playbooks that only observe
 
@@ -3750,10 +3759,13 @@ For any other release that adds a migration:
   backup, below, not starting the previous binary against the migrated
   database.
 
-A migration waits at most 2 seconds per attempt for its table locks, so queries
-queued behind its `ACCESS EXCLUSIVE` request wait a bounded time. After 5
-attempts with backoff, about 20 seconds, it rolls back and the start fails with
-the migration's version and name. A long transaction holding a lock on a table
+The controller allows 300 seconds to acquire the migration advisory lock.
+Each migration then has a 2-second timeout **per lock acquisition**, not per
+file. A lock timeout rolls back that attempt. With one blocked lock per
+attempt, five attempts can spend 10 seconds waiting plus just under 7.5
+seconds in backoff. Multiple locks and execution time can add more. A fifth
+timeout stops startup with the migration's version and name. A long
+transaction holding a lock on a table
 that the migration's file under `migrations/` alters is the usual cause. This
 query lists the sessions holding table locks, oldest transaction first, and
 works after the start has failed:

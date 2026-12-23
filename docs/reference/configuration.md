@@ -471,17 +471,23 @@ storage:
   connection_string: "postgres://prefixd:password@postgres:5432/prefixd"
 ```
 
-`DATABASE_URL` overrides this value. With `DATABASE_URL` set, you can omit
-`storage` entirely; startup fails if neither supplies a connection string. The
-controller also opens one dedicated
-fence connection from it, which holds a session advisory lock, so it must be a
-direct or session-mode connection; PgBouncer transaction pooling breaks the
-lock. See [controller fence connection](../how-to/deployment.md#controller-fence-connection).
+`DATABASE_URL` overrides `storage.connection_string`. With `DATABASE_URL` set,
+`storage` is optional. Startup requires one of the two. Pool sizes are fixed.
 
-Allow up to two additional PostgreSQL connections for [audit searches](api.md#list-audit-entries).
-The controller opens them on demand, separately from event intake and
-observing playbooks. Authentication, unfiltered pages and exact target
-trails without other filters or action discovery use the normal pool.
+#### PostgreSQL connection budget
+
+Allow **15 connections per active controller**: 10 in the main pool, 2 for
+[audit searches](api.md#list-audit-entries) (`prefixd-audit`), 2 for
+observations and attack rates (`prefixd-observe`), and 1 dedicated
+[fence session](../how-to/deployment.md#controller-fence-connection).
+The two smaller pools open on demand. Authentication and unfiltered audit
+pages use the main pool.
+
+Reserve the same capacity for each standby. Its pools can use 14 connections
+between fence attempts. Each attempt opens a separate session and closes it
+if another controller holds the lock. Promotion keeps that session. Connect
+directly or through a session-mode pooler; transaction pooling breaks the lock.
+Leave room for other clients and maintenance.
 
 ### Guardrails
 
@@ -1884,7 +1890,7 @@ checked:
 
 Recording never changes, delays or refuses a real rule. A ban or unban only adds
 a job to a queue in memory. One worker handles the queue on two PostgreSQL
-connections of its own, which `storage.max_connections` does not include. It
+connections outside the main pool (see the [connection budget](#postgresql-connection-budget)). It
 compares each playbook with the live rules, quotas and safelist of that moment,
 which `checked_at` names, not with those of the decision. The list reads the
 records on the same two connections; its login check uses the normal pool, like

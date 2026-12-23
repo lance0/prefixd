@@ -420,16 +420,17 @@ The script separates controllers by a hash of the URL. It stores transient
 tickets and locks, not credentials or request bodies, in the [private runtime
 directory](#installation). An exported `XDG_RUNTIME_DIR` overrides `/run`;
 it must belong to the service user and have mode 0700. Dead tickets are
-reclaimed on the next call. Missing `flock` or `sha256sum`, unsafe storage
-or a lock error logs `short delivery` and limits delivery to three attempts.
+reclaimed on the next call, not replayed. Missing `flock` or `sha256sum` or
+unsafe storage triggers `short delivery`: at most three attempts without
+ordering guarantees. A busy registry instead stops the call after three
+seconds with `cannot reserve delivery order` rather than bypass the queue.
 Missing `logger` affects only syslog reporting, not delivery.
 
 Each endpoint allows long waits for `EVENT_MAX_BANS` bans (64 by default)
-and 16 unbans. Additional calls log `long retry pool full` and still send
-up to three times, without a waiting ticket. An overflow unban still
-cancels older registered bans. If short retries fail, check `user.err` and
-compare the ban list with active rules. Short delivery does not guarantee
-ordering or the restart window.
+and 16 unbans. Additional calls log `long retry pool full`, wait at most
+one request timeout for earlier reports and get at most three attempts.
+If the wait expires, the script reports a delivery error without sending.
+Check `user.err` and compare the ban list with active rules.
 Raising the limit costs processes and detector threads. The shipped nginx
 does not rate-limit `/v1/events`; the shipped controller allows a burst of
 500 events, but rule quotas still apply and `422` is final.
@@ -437,11 +438,11 @@ does not rate-limit `/v1/events`; the shipped controller allows a burst of
 For one address, registration before reading the attack dump determines
 order. Incoming and undirected unbans cancel all older waiting bans.
 An outgoing unban cancels only waiting outgoing bans. This is narrower
-than withdrawal of already stored rules without a direction. A new ban
-cancels only waiting unbans of the same direction: an outgoing report
-might create no rule at all. A busy send lock waits one request timeout plus three
-seconds within the remaining budget. After that the script warns and sends
-without serialization, keeping the long retry budget.
+than withdrawal of already stored rules without a direction. A ban never
+cancels an unban: even a ban in the same direction might create no rule.
+Each call waits for all earlier calls that still need to send, including
+their retries. The wait and any send lock contention count against the
+retry budget. Other addresses need not wait through those retries.
 A request already sent cannot be recalled: even after curl
 times out the controller can still commit it. Check active rules if requests
 overlap or time out. Stopping FastNetMon through systemd also stops waiting
