@@ -13,7 +13,6 @@ import type { AttackRatesView } from "@/hooks/use-attack-rates"
 import { usePermissions } from "@/hooks/use-permissions"
 import { openAddRule } from "@/lib/add-rule"
 import type { HealthResponse } from "@/lib/api"
-import { RECENT_REPORT_MS, reportsCover } from "@/lib/attacks"
 import { formatBps } from "@/lib/format"
 import type { Tone } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
@@ -23,11 +22,9 @@ import { cn } from "@/lib/utils"
 /** Whether there is a time to draw, and a rate in it. */
 export const canDraw = ({ span, attacks }: AttackRatesView) => span[0] < span[1] && attacks.some(({ peak }) => peak !== null)
 
-/** How many attacks are open. "3+" when the loaded reports do not reach back over the time in which an attack counts as open. */
-export function openWords({ page, span, attacks }: AttackRatesView): string {
-  const count = attacks.filter((attack) => attack.open).length
-
-  return page && reportsCover(page, span[1] - RECENT_REPORT_MS) ? String(count) : `${count}+`
+/** How many attacks there are, as the title says it. "3+" when there can be more. */
+export function openWords({ counts, countsKnown }: Pick<OverviewData, "counts" | "countsKnown">): string {
+  return `${counts.on || counts.from}${countsKnown ? "" : "+"}`
 }
 
 /** The highest sum of the hour. A rate of 0 was reported; no rate at all is not known to be 0. */
@@ -83,7 +80,7 @@ export function figuresOf(data: OverviewData): Figures {
 
   return {
     traffic: hasReports ? total : noReports,
-    attacks: hasReports ? openWords(rates) : noReports,
+    attacks: hasReports ? openWords(data) : noReports,
     rules: status === "current" || status === "stale" ? rules.length : status === "loading" ? undefined : null,
     highest: hasReports ? highestWords(data) ?? (attacks.length > 0 ? null : "None") : noReports,
   }

@@ -26,12 +26,6 @@ export interface OperatorResponse {
   display_name?: string
 }
 
-export interface AuthState {
-  operator: Operator | null
-  isLoading: boolean
-  isAuthenticated: boolean
-}
-
 const UNREACHABLE = "Can't reach the controller. Check your connection and try again."
 const INVALID_CREDENTIALS = "Invalid username or password"
 

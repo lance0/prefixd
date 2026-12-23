@@ -11,7 +11,6 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useAttackRates } from "@/hooks/use-attack-rates"
 import type { OverviewData } from "@/hooks/use-overview"
-import { isOutgoing } from "@/lib/attacks"
 import { MINUTE, rateNow, slotColor, type Attack } from "@/lib/attack-rates"
 import { seriesOf } from "@/lib/rates-chart"
 import { matchWords, vectorName, type RuleRow } from "@/lib/rule-row"
@@ -31,14 +30,9 @@ function Stat({ label, value, note, aside }: { label: string; value: ReactNode; 
 }
 
 function Stats({ data }: { data: OverviewData }) {
-  const { attacks, rates, rules, ended, endedIs, ruleOf, due, health, status, total } = data
+  const { attacks, rates, rules, ended, endedIs, counts: { on, covered, late, without, from }, countsKnown, health, status, total } = data
   const open = attacks.filter((attack) => attack.open)
   const silent = open.filter(({ isUnrated }) => isUnrated).length
-  // An address that sends an attack gets no rule.
-  const incoming = open.filter(({ last }) => !isOutgoing(last))
-  const covered = incoming.filter((attack) => ruleOf(attack)).length
-  const late = incoming.filter(({ key }) => due.has(key)).length
-  const without = incoming.length - covered - late
   const troubled = rules.filter(({ tone }) => tone === "bad" || tone === "warn").length
   const routers = routersOf(health)
   const unknown = (isLoading: boolean) => (isLoading ? <Skeleton className="h-7 w-20" /> : <span className="text-muted-foreground">Unknown</span>)
@@ -46,17 +40,16 @@ function Stats({ data }: { data: OverviewData }) {
   const hasRules = status === "current" || status === "stale"
   const isOld = rates.status === "stale"
   const highest = highestWords(data)
-  const openCount = openWords(rates)
+  const openCount = openWords(data)
 
-  const covering = open.length === 0
-    ? "None reported now"
-    : incoming.length === 0 ? "Outgoing only"
-      : covered === incoming.length ? "All have a rule" : without === 0 ? `${covered} with a rule, ${late} not known yet` : `${covered} with a rule, ${without} without`
+  const covering = on === 0
+    ? from === 0 ? "None reported now" : "Outgoing only"
+    : covered === on ? "All have a rule" : [`${covered} with a rule`, without > 0 && `${without} without`, late > 0 && `${late} not known yet`].filter(Boolean).join(", ")
 
   return (
     <dl className="grid grid-cols-2 gap-3 md:gap-4 @2xl:grid-cols-4">
       <Stat label="Reported traffic" value={hasReports && total !== null ? <BigRate bps={total} /> : unknown(rates.status === "loading")} note={!hasReports ? null : isOld ? "Out of date" : silent > 0 ? `${silent} ${silent === 1 ? "attack has" : "attacks have"} no rate` : highest ? `Highest ${highest}` : attacks.length > 0 ? "No rate this hour" : "Nothing this hour"} />
-      <Stat label="Attacks" value={hasReports ? openCount : unknown(rates.status === "loading")} note={!hasReports || !hasRules ? null : isOld || status === "stale" ? "Out of date" : openCount.endsWith("+") ? "Older reports are not loaded" : covering} />
+      <Stat label="Attacks" value={hasReports ? openCount : unknown(rates.status === "loading")} note={!hasReports || !hasRules ? null : isOld || status === "stale" ? "Out of date" : !countsKnown ? "There may be more" : covering} />
       <Stat label="Active rules" aside={<RouterNote />} value={hasRules ? rules.length : unknown(status === "loading")} note={!hasRules ? null : status === "stale" ? "Out of date" : troubled > 0 ? `${troubled} not confirmed or in trouble` : endedWords(ended.length, endedIs)} />
       <Stat label="Routers connected" value={health ? (routers ? <>{routers.up}<span className="text-base font-normal tracking-normal text-muted-foreground"> of {routers.watched}</span></> : <span className="text-muted-foreground">Not observed</span>) : unknown(status === "loading")} note={health ? (health.automation?.state === "active" ? "Automation is on" : health.automation?.state === "paused" ? "Automation is paused" : "Automation state is unknown") : null} />
     </dl>
