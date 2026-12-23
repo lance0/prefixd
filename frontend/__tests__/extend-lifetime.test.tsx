@@ -21,7 +21,7 @@ const mitigation: Mitigation = {
 function setup(role: "viewer" | "operator" = "operator", fields: Partial<Mitigation> = {}, mode = "enforced", minimum = 30) {
   signIn(controller, "credentials", operatorResponse(role))
   controller.route("GET", "/v1/config/settings", () => json({ settings: {
-    pop: "test-pop", mode, guardrails: { min_ttl_seconds: minimum, max_ttl_seconds: 1800 },
+    pop: "test-pop", mode, timers: { min_ttl_seconds: minimum, max_ttl_seconds: 1800 },
   }, loaded_at: new Date(now).toISOString() }))
   const onUpdated = vi.fn(async () => {})
   const view = renderApp(<Dialog><ExtendLifetimeDialog mitigation={{ ...mitigation, ...fields }} now={now} onUpdated={onUpdated} /></Dialog>)
@@ -39,7 +39,7 @@ describe("operator lifetime extension", () => {
     signIn(controller, "credentials", operatorResponse("operator"))
     controller.route("GET", "/v1/config/settings", () => json({ settings: {
       pop: "test-pop", mode: "enforced",
-      guardrails: { min_ttl_seconds: 30, max_ttl_seconds: 1800 },
+      timers: { min_ttl_seconds: 30, max_ttl_seconds: 1800 },
       bgp: { vpn_scopes: { TRANSIT: {
         family: "ipv4", rd: "64500:40", route_targets: ["64500:777"],
         allow_source_only: true, min_source_prefix_length: 24,
@@ -260,6 +260,34 @@ describe("operator lifetime extension", () => {
     fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
     fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
     expect(await screen.findByRole("alert")).toHaveTextContent(text)
+  })
+
+  it("uses timer bounds and ignores guardrail bounds", async () => {
+    signIn(controller, "credentials", operatorResponse("operator"))
+    controller.route("GET", "/v1/config/settings", () => json({ settings: {
+      pop: "test-pop", mode: "enforced",
+      timers: { min_ttl_seconds: 120, max_ttl_seconds: 600 },
+      guardrails: { min_ttl_seconds: 30, max_ttl_seconds: 1800 },
+    }, loaded_at: new Date(now).toISOString() }))
+    renderApp(<ExtendLifetimeDialog mitigation={mitigation} now={now} onUpdated={vi.fn(async () => {})} />)
+    await open()
+    const ttl = screen.getByLabelText("Remaining lifetime (seconds)")
+    expect(ttl).toHaveAttribute("min", "120")
+    expect(ttl).toHaveAttribute("max", "600")
+    fireEvent.change(ttl, { target: { value: "60" } })
+    fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "check" } })
+    expect(screen.getByRole("button", { name: "Confirm lifetime check" })).toBeDisabled()
+  })
+
+  it("hides extension when timer bounds are missing", async () => {
+    signIn(controller, "credentials", operatorResponse("operator"))
+    controller.route("GET", "/v1/config/settings", () => json({ settings: {
+      pop: "test-pop", mode: "enforced",
+      guardrails: { min_ttl_seconds: 30, max_ttl_seconds: 1800 },
+    }, loaded_at: new Date(now).toISOString() }))
+    renderApp(<ExtendLifetimeDialog mitigation={mitigation} now={now} onUpdated={vi.fn(async () => {})} />)
+    await waitFor(() => expect(controller.calls("GET", "/v1/config/settings")).toHaveLength(1))
+    expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
   })
 
   it("offers positive remaining lifetime when the general policy minimum is zero", async () => {

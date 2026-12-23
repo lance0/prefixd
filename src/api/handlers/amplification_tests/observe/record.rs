@@ -302,7 +302,7 @@ async fn the_same_event_gets_the_same_refusal_in_observe_and_in_enforce() {
             "TTL",
             "ttl_out_of_bounds",
             "{action: police, rate_bps: 1000000, ttl_seconds: 1200}",
-            |s| s.guardrails.max_ttl_seconds = Some(600),
+            |s| s.timers.max_ttl_seconds = 600,
         ),
         case(
             "lifetime",
@@ -694,6 +694,47 @@ fn with_ttl(text: &str, old: u32, new: u32) -> String {
         &format!("ttl_seconds: {old}"),
         &format!("ttl_seconds: {new}"),
     )
+}
+
+#[tokio::test]
+async fn repeat_ban_checks_timer_bounds_in_enforce_and_observe() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let seed = loaded(&books(&[REAL]));
+    let id = ban(&seed, sized_event("first", "a", Some(5)))
+        .await
+        .unwrap()
+        .mitigation_ids[0];
+    let original = get(&seed, id).await;
+    // Restart with the same rule and a narrower timer range. Startup warns
+    // about a conflicting playbook but still loads it.
+    for ttl in [60, 1200, 900] {
+        let f = fixture_on(
+            seed.repo.clone(),
+            seed.speaker.clone(),
+            OperationMode::Enforced,
+            |s, playbooks| {
+                s.timers.min_ttl_seconds = 90;
+                s.timers.max_ttl_seconds = 900;
+                *playbooks = Playbooks::from_yaml(&books(&[
+                    &with_ttl(LOOSE, 100, ttl),
+                    &with_ttl(REAL, 120, ttl),
+                ]))
+                .unwrap();
+            },
+        );
+        let result = ban(&f, sized_event(&format!("repeat-{ttl}"), "a", Some(5))).await;
+        let row = seen(&f).await.pop().unwrap();
+        if ttl == 900 {
+            assert_eq!(result.unwrap().status, "extended");
+            assert_eq!(row.effect, Some(ObservedEffect::Extend));
+            assert!(get(&f, id).await.expires_at > original.expires_at);
+        } else {
+            let code = crate::error::ApiErrorCode::TtlOutOfBounds;
+            assert_eq!(result.unwrap_err().code(), code);
+            assert_eq!(row.code, Some(code));
+            assert_eq!(get(&f, id).await, original);
+        }
+    }
 }
 
 /// The real extension takes two seconds. The trial's own one, from when the ban

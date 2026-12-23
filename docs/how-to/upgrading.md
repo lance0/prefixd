@@ -581,6 +581,30 @@ withdrawn rules or lose pending deletions.
 
 ## After 0.30.0
 
+### FlowSpec TTL bounds
+
+In `prefixd.yaml`, move `guardrails.min_ttl_seconds` and
+`guardrails.max_ttl_seconds` to `timers`. Replace the matching timer value
+with the old override, which took precedence. Leave the other timer alone
+if only one bound was overridden. Delete both old keys, even if the values
+already match. For example, if the timer maximum was 1800 and the override
+was 900, set `max_ttl_seconds: 900` under `timers`.
+
+Startup, `prefixd --check` and reload refuse either old key rather than
+silently changing the limits. A refused reload leaves the running configuration
+unchanged. The HTTP 422 response points to the controller log, which names
+each old key and its replacement without printing values.
+Run `prefixd --check --config /etc/prefixd` before restarting.
+Upgrade the dashboard with the controller and read the bounds from `timers`
+in `GET /v1/config/settings`. The separate `blackhole.max_ttl_seconds` and
+`guardrails.max_lifetime_seconds` limits have not moved.
+
+For new installations, use `configs/prefixd.yaml` instead of the removed
+`prefixd.yaml.example`. **Set `mode: dry-run` before starting a trial.**
+The Compose file's main configuration uses enforced mode, leases FlowSpec
+rules and sets `http.secure_cookies: false` for plain HTTP. Remove that
+cookie setting when serving the dashboard over HTTPS.
+
 ### Customer policy profiles
 
 Remove `policy_profile` from each customer in `inventory.yaml`. The setting

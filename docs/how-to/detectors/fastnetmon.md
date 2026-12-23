@@ -679,9 +679,8 @@ unban is lost, legitimate traffic can instead be limited or dropped for
 the full TTL.
 
 Raise `timers.max_ttl_seconds` from 1800 to at least 2100 in `prefixd.yaml`.
-If set, `guardrails.max_ttl_seconds` overrides that limit and
-`guardrails.max_lifetime_seconds` limits the total time from creation.
-Both must allow 2100. Restart with the new settings before saving longer
+If set, `guardrails.max_lifetime_seconds` limits the total time from creation
+and must also allow 2100. Restart with the new settings before saving longer
 steps. Run `prefixd --check --config /etc/prefixd` on the complete files.
 
 Longer rules occupy quota longer. Size `quotas.max_active_per_customer`

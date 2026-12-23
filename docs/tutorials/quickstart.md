@@ -10,9 +10,9 @@ and pin its image digests before starting. See
 for the architectures each release publishes. Run commands from the repository
 root. To follow a released version, check out its tag after cloning
 (`git fetch --tags && git checkout <tag>`); the stack then uses that tag's
-configuration and image pins. A dated cold start on a clean machine reached a
-rule accepted by the speaker in 116 to 125 seconds; see
-[cold start](../reference/qualification/cold-start-2026-12-23.md).
+configuration and image pins. On a clean machine, these steps took about two
+minutes from the clone to a rule at the speaker
+([dated run](../reference/qualification/cold-start-2026-12-23.md)).
 
 ## Start and log in
 
@@ -31,12 +31,11 @@ Start the stack:
 ```bash
 docker compose --profile rustbgpd up -d --pull always --no-build
 docker compose --profile rustbgpd ps
-for i in $(seq 60); do curl -fsS http://localhost/v1/health && break; sleep 2; done
 scripts/compose-bootstrap.sh rustbgpd
 ```
 
-The wait prints nothing while nginx answers `502` for the controller still
-starting, then the health response.
+The script waits until the controller has started, which can take a few
+seconds.
 
 Then open the dashboard at <http://localhost> in a browser, for example with
 `xdg-open http://localhost` on Linux or `open http://localhost` on macOS.
@@ -350,7 +349,6 @@ For a **fresh** deployment:
 ```bash
 scripts/compose-bootstrap.sh env gobgp
 docker compose --profile gobgp up -d --pull always --no-build
-for i in $(seq 60); do curl -fsS http://localhost/v1/health && break; sleep 2; done
 scripts/compose-bootstrap.sh gobgp
 docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-gobgp prefixdctl status < .prefixd/cli.token
 ```

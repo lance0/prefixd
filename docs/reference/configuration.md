@@ -501,10 +501,6 @@ guardrails:
   # Max ports in each port list of a rule (FRR accepts at most 5)
   max_ports: 5
   
-  # TTL bounds (optional overrides; if omitted, uses timers.min/max_ttl_seconds)
-  min_ttl_seconds: 30
-  max_ttl_seconds: 1800
-
   # Optional total FlowSpec lifetime from original creation; unset means no total cap
   # max_lifetime_seconds: 7200
   
@@ -740,7 +736,7 @@ timers:
   # Default TTL for mitigations
   default_ttl_seconds: 120
   
-  # TTL bounds
+  # Inclusive FlowSpec TTL bounds for creation and extension
   min_ttl_seconds: 30
   max_ttl_seconds: 1800
   
@@ -759,9 +755,9 @@ takes: about 30 seconds with the defaults.
 after the latest ban. An unban inside the hold does not withdraw the rule; the
 controller lowers the mitigation's expiry to the hold deadline and the existing
 TTL expiry withdraws it with the detector's identity. The value is at or below
-the effective FlowSpec TTL cap, `guardrails.max_ttl_seconds` or
-`timers.max_ttl_seconds`. The hold is off by default: enable it only after a
-lab test shows that FlowSpec hides the attack from the detector's sampling.
+the FlowSpec TTL cap, `timers.max_ttl_seconds`. The hold is off by default.
+Enable it only after a lab test shows that FlowSpec hides the attack from
+the detector's sampling.
 
 With a standby controller and leased rules, a database outage can delay a
 deferred withdrawal. If the database goes down after an unban is deferred and
@@ -1588,13 +1584,13 @@ meets it. The Community notify script takes the same default from
 ### Removed keys
 
 Settings fail to load while any of these keys is present, at startup, on reload
-and in `prefixd --check`. The error names each key found, not its value, with
-one message per removal release, for example ``remove `escalation`,
-`observability.audit_log_path`: configuration keys removed in 0.20.0 are no
-longer accepted``. Delete them:
+and in `prefixd --check`. The error names the keys, not their values. For
+moved settings it names the replacement key. Move the values before deleting
+the old keys:
 
 | Key | Removed in | Notes |
 | --- | --- | --- |
+| `guardrails.min_ttl_seconds`, `guardrails.max_ttl_seconds` | After 0.30.0 | [Move each override to `timers`](../how-to/upgrading.md#flowspec-ttl-bounds) |
 | `timers.quiet_period_after_withdraw_seconds` | 0.30.0 | Parsed but never read; remove it from `prefixd.yaml` |
 | `http.auth.bearer_token_env` | 0.28.0 | The shared bearer token was removed; use [API tokens](api.md#api-tokens) |
 | `escalation` | 0.20.0 | Playbooks select their first step |
@@ -2156,8 +2152,7 @@ Startup, reload, `prefixd --check` and `PUT /v1/config/playbooks` all refuse
 an unreachable playbook.
 
 For FlowSpec, the TTL of a playbook's first step must fit the inclusive
-`timers.min_ttl_seconds` and `timers.max_ttl_seconds` bounds. The matching
-`guardrails` key overrides each bound independently. If set,
+`timers.min_ttl_seconds` and `timers.max_ttl_seconds` bounds. If set,
 `guardrails.max_lifetime_seconds` also caps the initial TTL. All rules of a
 `rules` step share its TTL. Later steps [never run](#step-selection), so
 their FlowSpec TTLs are not held to these limits. Blackholes have a separate

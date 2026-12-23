@@ -99,14 +99,13 @@ post-rule list, dashboard and withdrawal steps took 0.48 s.
    The bootstrap only checked that the container was running, then ran
    `prefixdctl operators list` directly against PostgreSQL before the
    controller's startup migrations had created the schema. A wait of about a
-   second and a rerun succeeded. Main had the same commands and bootstrap. Fixed
-   on this branch: the quickstart's rustbgpd and GoBGP start blocks wait on
-   `curl -fsS http://localhost/v1/health`, and `scripts/compose-bootstrap.sh`
-   waits for the controller's `/v1/health` liveness before it reads the
-   database.
+   second and a rerun succeeded. Main had the same commands and bootstrap.
+   `scripts/compose-bootstrap.sh` now waits for the controller's `/v1/health`
+   before it reads the database, and the quickstart no longer asks for a health
+   check of its own.
 2. **GoBGP had no start health check.** Its quickstart block went from `up`
    straight to `compose-bootstrap.sh gobgp`, so the same race failed in 0.99 s.
-   Fixed by the same wait loop and bootstrap wait.
+   The wait in the script fixes this too.
 3. **Controller recreate paused about 30 seconds with no explanation.** Every
    controller recreate (eight across the runs) took 30.46 to 35.55 s before
    returning. The shipped config has
@@ -174,7 +173,8 @@ by `prefixdctl speaker list-routes` in all three profiles and additionally with
 On a fresh disposable host with the branch's `scripts/compose-bootstrap.sh` and
 quickstart, `up` took 45.94 s; running the bootstrap immediately after `up`
 (exercising its wait, before the printed health loop) succeeded in 0.75 s with
-no retry, and the health loop then returned the health JSON. Status, dashboard
+no retry, and the health loop then returned the health JSON. That loop was
+removed from the quickstart afterward, because the script waits itself. Status, dashboard
 HTTP and login, enforced event, speaker rule and withdrawal all passed. A
 controller recreate followed immediately by the bootstrap waited 1.0 s in the
 bootstrap and succeeded. `python3 scripts/test-compose-bootstrap.py` passed 41
