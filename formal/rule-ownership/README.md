@@ -64,6 +64,12 @@ These are experiments, not a claim that ordinary routes use the
   outstanding add, current versus stale suffices. The model assumes fresh
   authorization after sampling a token and no token reuse. It does not check
   the token allocator, cache, or interference between keys.
+  Two more starting states represent cutover after the speaker blocks legacy
+  writers. `Adopt` stamps a live exact match in one commit. A withdrawal can
+  instead delete that exact legacy row without first adding it. A same-owner
+  payload conflict stays untouched until `Leave` models outside resolution.
+  The model assumes the activation latch and abstracts adoption at commit;
+  it does not simulate the old writer or lease handoff.
 
 ## Steps and their counterparts
 
@@ -96,6 +102,7 @@ These are experiments, not a claim that ordinary routes use the
 | `no repair` | `Converges`: disable recovery specifically after a delayed delete undid a repair. |
 | `skip absent` | `NoReturn`: a delete that finds nothing leaves an outstanding add valid. |
 | `skip revision` | `KeepsReplacement`: a delayed delete rotates the epoch but removes the next admission. |
+| `ignore payload` | `ExactAdoption`: stamp a same-owner legacy rule with different attributes. |
 
 The first three controls correspond to `9582c2a4`, the next two to `98d7da63`
 and `9381b351`. The controls for stale turns leave both late-call exceptions

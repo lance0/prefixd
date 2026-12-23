@@ -8,6 +8,8 @@ VARIABLE s
 Mine == {1, 2}
 Foreign == 3
 Stale == 4
+Legacy == 5
+WrongPayload == 6
 BH == Kind = "blackhole"
 Active == s.phase = "live"
 Pending == s.phase = "withdrawing"
@@ -18,12 +20,19 @@ Adding == s.job \in {"create", "repair"}
 Intent(g, why) == [rule |-> <<Kind, g>>, actor |-> IF why = "ttl" THEN "scheduler" ELSE "operator",
                    reason |-> why, operation |-> g]
 
-Init == s = [holder |-> 1, saved |-> NoTurn, job |-> "idle", quiet |-> FALSE,
+Empty == [holder |-> 1, saved |-> NoTurn, job |-> "idle", quiet |-> FALSE,
              gen |-> 0, phase |-> "closed", ttl |-> 0, request |-> Intent(0,"none"),
              cause |-> "none", rib |-> 0, walk |-> "none", add |-> 0, del |-> 0,
              late |-> 0, removed |-> "none", expiredSend |-> FALSE,
              foreignDelete |-> FALSE, blind |-> FALSE, duplicate |-> FALSE,
-             refused |-> 0, installed |-> FALSE, repaired |-> FALSE]
+             refused |-> 0, installed |-> FALSE, repaired |-> FALSE, badAdoption |-> FALSE]
+
+\* Cutover starts just after activation blocks legacy writers. A matching
+\* retained rule can be adopted in place; a conflict needs outside resolution.
+Init == s = Empty \/ (Guard = "epoch" /\
+          \E row \in {Legacy, WrongPayload} :
+              s = [Empty EXCEPT !.gen = 1, !.phase = "live", !.ttl = 1,
+                   !.rib = row, !.installed = row = Legacy])
 
 \* One interrupted turn can be kept across a takeover. Its owner cannot start
 \* another local operation until it has unwound. A restart forgets local work,
@@ -80,7 +89,11 @@ Expire ==
 
 \* A complete inventory is required to select a repair. A failed family
 \* cannot drive a mutation. A pending withdrawal has its own authority.
-Missing == Active /\ s.ttl > 0 /\ s.rib # Foreign /\ s.rib # s.gen
+Missing == Active /\ s.ttl > 0 /\ s.rib \notin {Foreign, Legacy, WrongPayload, s.gen}
+Adopt ==
+    /\ Idle /\ Active /\ s.ttl > 0
+    /\ s.rib = Legacy \/ (s.rib = WrongPayload /\ Fault = "ignore payload")
+    /\ s' = [s EXCEPT !.rib = s.gen, !.badAdoption = s.rib = WrongPayload]
 Repair ==
     /\ Idle /\ Missing
     /\ ~(Fault = "no repair" /\ s.removed = "after repair")
@@ -136,23 +149,24 @@ Rotate ==
     THEN Stale ELSE s.add
 SelectDelete ==
     /\ Idle /\ Pending /\ (Guard # "barrier" \/ s.add = 0)
-    /\ ~s.quiet \/ s.rib # Foreign
+    /\ ~s.quiet \/ s.rib \notin {Foreign, WrongPayload}
     /\ s' = [s EXCEPT !.job = "delete"]
 DelayDelete ==
     /\ ~s.quiet /\ s.job = "delete" /\ s.del = 0
     /\ s' = [s EXCEPT !.del = s.gen, !.job = "idle"]
 LandDelete ==
     /\ s.del # 0
-    /\ LET hit == s.rib \in Mine /\ (Guard = "owner" \/ Fault = "skip revision" \/ s.rib = s.del)
+    /\ LET hit == s.rib = Legacy \/
+                  (s.rib \in Mine /\ (Guard = "owner" \/ Fault = "skip revision" \/ s.rib = s.del))
        IN s' = [s EXCEPT !.del = 0, !.rib = IF hit THEN 0 ELSE @,
                 !.add = IF hit \/ s.rib = 0 THEN Rotate ELSE @,
                 !.late = IF hit THEN 0 ELSE @,
-                !.removed = IF hit /\ s.rib > s.del THEN
+                !.removed = IF hit /\ s.rib \in Mine /\ s.rib > s.del THEN
                               IF s.repaired THEN "after repair" ELSE "in flight"
                             ELSE @]
 Delete ==
     /\ s.job = "delete"
-    /\ LET allowed == s.rib \in {0, s.gen} \/ (Guard = "owner" /\ s.rib \in Mine)
+    /\ LET allowed == s.rib \in {0, s.gen, Legacy} \/ (Guard = "owner" /\ s.rib \in Mine)
                       \/ Fault = "ignore owner"
        IN s' = [s EXCEPT !.job = IF allowed THEN "ack" ELSE "idle",
                 !.add = IF allowed THEN Rotate ELSE @,
@@ -186,7 +200,7 @@ OtherWriter ==
     /\ ~s.quiet /\ s.rib = 0
     /\ s' = [s EXCEPT !.rib = Foreign]
 Leave ==
-    /\ s.rib = Foreign
+    /\ s.rib \in {Foreign, WrongPayload}
     /\ s' = [s EXCEPT !.rib = 0]
 SpeakerLoss ==
     /\ ~s.quiet /\ s.rib \in Mine
@@ -195,7 +209,7 @@ StopInputs == ~s.quiet /\ s' = [s EXCEPT !.quiet = TRUE]
 
 Input == Lose \/ Restart \/ Create \/ Extend \/ Tick \/ Withdraw \/ BadRead
          \/ DelayAdd \/ DelayDelete \/ LostReply \/ OtherWriter \/ SpeakerLoss
-Work == Acquire \/ Resume \/ Expire \/ Repair \/ Refuse \/ CancelExpired \/ Add
+Work == Acquire \/ Resume \/ Expire \/ Repair \/ Adopt \/ Refuse \/ CancelExpired \/ Add
         \/ LandAdd \/ WindowEnds \/ SelectDelete \/ LandDelete \/ Delete \/ Finish
         \/ StartWalk \/ Inventory \/ Orphan \/ Leave
 Next == Input \/ Work \/ StopInputs
@@ -210,6 +224,7 @@ AfterRepair == s.removed # "after repair"
 NoReturn == (s.rib \in Mine /\ (Closed \/ s.rib < s.gen)) => LateAdd
 KeepsReplacement == s.removed = "none" \/ LateDelete
 KeepsForeign == ~s.foreignDelete
+ExactAdoption == ~s.badAdoption
 KeepsRequest == Pending => s.request = Intent(s.gen, s.cause)
 FreshAdd == ~s.expiredSend
 CompleteRead == ~s.blind

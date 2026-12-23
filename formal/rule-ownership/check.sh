@@ -66,6 +66,7 @@ for kind in flowspec blackhole; do
     run "$kind" 1 owner none AfterRepair
     run "$kind" 1 epoch 'skip absent' NoReturn
     run "$kind" 1 epoch 'skip revision' KeepsReplacement
+    run "$kind" 1 epoch 'ignore payload' ExactAdoption
 done
 run flowspec 1 owner none StrictConvergence
 run flowspec 1 window none NoReturn
