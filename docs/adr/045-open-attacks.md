@@ -4,6 +4,63 @@
 
 Accepted 2026-12-22. Slice 1 is built. Slice 2 is not.
 
+## Amendment 2026-12-23: renewing a shared rule
+
+For slice 2, this replaces the TTL check in §4, the choice of renewal
+step and the turn guarantee in §5, the last-writer and replay rules in
+§6, and the display and warning rules in §7.
+
+**Without `reports_end` on any source, nothing changes**, including
+`prefixd --check` and replies to repeated unbans. Check a playbook TTL
+against the maximum attack age only if a source with `reports_end: true`
+can reach that enforced step.
+
+**Shared rules.** Of the attacks that still qualify to renew the rule, use
+the one with the latest stop. Break ties by shortest TTL, then lowest event
+UUID. The rule's maximum lifetime still caps the result. An unban must
+spare a rule another open or unknown attack lists, even if the sender of
+the unban has `reports_end` off. For a rule outside the usual selection,
+keep it unless the last report that wrote it has a stored end. Turning
+off a source alone is not proof.
+
+**Resends.** Old unbans and those decided with all sources off keep the
+replay behavior of [ADR 036](036-unban-hold.md). For other unbans, repeat
+the saved decision even after a settings change. Retry only a pending
+delete from that decision.
+
+**Warnings.** Show each rule's deadline, automatic stop and reason renewal
+is blocked, without a renewal history. Send `attack.ending` 15 minutes
+before the stop or blackhole expiry, or at once if less time remains.
+For an unknown attack with a live rule, send it on the next pass. Never
+also send `attack.unprotected` for that attack in the same state. If the
+last rule expires while the attack remains open, report the loss then.
+
+**Takeover.** The old controller can use its previous playbook until it
+notices the lost database session, normally within about four seconds
+([ADR 042](042-controller-fence.md)). Several one-second checks can fit
+in that interval, each renewing up to 100 rules. Each decision grants at
+most one TTL from that check. The database still checks pause, stored
+ends, safelist, rule status and deadline. A commit already sent can land
+later. Keep the same settings and playbooks on both controllers.
+
+### For implementers
+
+`begin_unban_plan` stores `unban_kept_ids`: NULL selects ADR 036 in
+`read_unban_replay`; any array, even empty, selects §6. Never consult
+today's settings on replay. `withdrawal_requests` has one row per rule,
+so immediate targets need no extra ID. Save operation UUIDs alongside
+`unban_deferred_ids` in the same order. A second unban can inherit the
+first hold without its own audit entry. After a new ban clears that hold,
+the same rule can have a different pending operation.
+
+For renewal, take `Turn`, `mitigation_lock`, the POP's `automation_controls`
+row `FOR SHARE`, then rule rows `FOR UPDATE` in ID order. Dashboard saves
+need not take the mutex. After waits, hold the configuration read guards
+in reload order (playbooks, correlation, inventory) through the decision.
+Release them before waiting for commit. Check the original epoch with
+`Turn::ensure` before sending commit, as in ADR 042. The lost-turn test
+starts at detected loss, not at disconnection.
+
 ## Context
 
 A ban creates a rule with a TTL. The rule lives until an unban, a person or the TTL
