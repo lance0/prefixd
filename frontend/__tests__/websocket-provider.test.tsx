@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { act, cleanup, fireEvent, renderHook, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react"
 import type { ReactNode } from "react"
 import useSWR, { SWRConfig, type Key } from "swr"
 import { WebSocketProvider, useWebSocketContext } from "@/components/websocket-provider"
@@ -8,7 +8,7 @@ import { LivePanel } from "@/components/dashboard/live-panel"
 import { RequireAuth } from "@/components/require-auth"
 import { useEvents, useHealth, useMitigations, useSignalGroups, useStats } from "@/hooks/use-api"
 import type { WsMessage } from "@/hooks/use-websocket-types"
-import { getMitigations, type NotificationPreferences } from "@/lib/api"
+import { getAllMitigations, getMitigations, type NotificationPreferences } from "@/lib/api"
 import { appWrapper, deferred, json, renderApp, settle, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -75,16 +75,24 @@ const probedKeys = cacheKeys.filter((key) => key !== "notification-preferences")
 
 let preferences: NotificationPreferences
 const fetches = new Map<string, number>()
-/** What the read of the live rules answers. */
+/** What the read of the live rules answers; a test can replace it to fail, cut or date the answer. */
 let liveRules: object
+let liveRulesReader: (() => object | Promise<object>) | null = null
 
 function CacheProbe({ swrKey }: { swrKey: Key }) {
   const name = JSON.stringify(swrKey)
 
-  useSWR(swrKey, () => {
+  useSWR(swrKey, async () => {
     fetches.set(name, (fetches.get(name) ?? 0) + 1)
+    const startedAt = performance.now()
 
-    return swrKey === "live-rules" ? liveRules : name
+    if (swrKey === "live-rules") {
+      const answer = await (liveRulesReader ?? (() => liveRules))()
+
+      return "requestedAt" in answer ? answer : { ...answer, requestedAt: startedAt }
+    }
+
+    return name
   })
 
   return null
@@ -97,14 +105,15 @@ function invalidatedKeys(preferenceReads: number) {
     : (fetches.get(JSON.stringify(key)) ?? 0) > 0)
 }
 
-async function mountProvider(rules: object = { mitigations: [] }) {
+async function mountProvider(rules: object = { mitigations: [] }, options: { quiet?: boolean } = {}) {
   liveRules = rules
+  liveRulesReader = null
   const app = appWrapper({ withoutAuth: true })
 
   const hook = renderHook(() => useWebSocketContext(), {
     wrapper: ({ children }: { children: ReactNode }) => (
       <app.wrapper>
-        <WebSocketProvider>
+        <WebSocketProvider quiet={options.quiet}>
           {probedKeys.map((key) => <CacheProbe key={JSON.stringify(key)} swrKey={key} />)}
           {children}
         </WebSocketProvider>
@@ -123,20 +132,46 @@ async function mountProvider(rules: object = { mitigations: [] }) {
   expect([...fetches.values()].every((count) => count === 1)).toBe(true)
   fetches.clear()
 
-  return { ...hook, socket, preferenceReads: controller.calls("GET", "/v1/preferences").length }
+  return { ...hook, socket, preferenceReads: controller.calls("GET", "/v1/preferences").length, mutate: app.handles.mutate() }
 }
 
 /** Sockets still connecting or open. */
 const openSockets = () => FakeWebSocket.instances.filter((socket) => socket.readyState <= FakeWebSocket.OPEN)
 
 function toasts() {
-  return [...document.querySelectorAll("[data-slot='toast']")]
+  return [...document.querySelectorAll<HTMLElement>("[data-slot='toast']")]
+}
+
+const rule = (id: string) => ({ ...mitigation, mitigation_id: id })
+
+/** Closes the feed, runs the test's gap changes, advances to the reconnect and opens it. */
+async function reconnectWith(socket: FakeWebSocket, update: () => void = () => {}) {
+  act(() => socket.close())
+  update()
+  await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+  const next = FakeWebSocket.instances.at(-1)
+
+  if (!next) throw new Error("no reconnect socket")
+  act(() => next.open())
+  await settle()
+
+  return next
+}
+
+/** The page's own complete read of active rules, as the Overview asks for it. */
+async function readActiveRules() {
+  const startedAt = performance.now()
+  const rows = await getAllMitigations({ status: ["active", "escalated", "withdrawing"] })
+
+  return { mitigations: rows, askedAt: 0, receivedAt: performance.now(), requestedAt: startedAt }
 }
 
 describe("WebSocketProvider server frames", () => {
   beforeEach(() => {
     FakeWebSocket.instances = []
     fetches.clear()
+    liveRules = { mitigations: [] }
+    liveRulesReader = null
     preferences = { muted_events: [], quiet_hours_start: null, quiet_hours_end: null }
     controller.route("GET", "/v1/preferences", () => json(preferences))
     controller.route("GET", "/v1/health", () => json({ status: "ok", auth_mode: "credentials" }))
@@ -600,6 +635,256 @@ describe("WebSocketProvider server frames", () => {
     await settle()
 
     expect(invalidatedKeys(preferenceReads).length).toBeGreaterThan(0)
+    expect(toasts()).toEqual([])
+  })
+})
+
+describe("WebSocketProvider reconnect summary", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = []
+    fetches.clear()
+    liveRules = { mitigations: [] }
+    liveRulesReader = null
+    preferences = { muted_events: [], quiet_hours_start: null, quiet_hours_end: null }
+    controller.route("GET", "/v1/preferences", () => json(preferences))
+    controller.route("GET", "/v1/health", () => json({ status: "ok", auth_mode: "credentials" }))
+    vi.stubGlobal("WebSocket", FakeWebSocket)
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it("sums up added and ended rules once after a reconnect, with a link to Rules", async () => {
+    const { socket } = await mountProvider({ mitigations: [rule("a"), rule("b")] })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+
+    await reconnectWith(socket, () => { liveRules = { mitigations: [rule("b"), rule("c"), rule("d"), rule("e")] } })
+
+    const shown = toasts()
+    expect(shown).toHaveLength(1)
+    expect(shown[0]).toHaveTextContent("While the connection was lost: 3 rules added, 1 ended.")
+    expect(within(shown[0]).getByRole("link", { name: "Rules" })).toHaveAttribute("href", "/mitigations")
+    expect(screen.getAllByText("While the connection was lost: 3 rules added, 1 ended.")).toHaveLength(1)
+    expect(screen.queryAllByRole("alert")).toHaveLength(0)
+    // One read for the reconnect, not one more from the summary.
+    expect(fetches.get('"live-rules"')).toBe(1)
+  })
+
+  it("takes the before snapshot at the drop, not at the reconnect", async () => {
+    const { socket, mutate } = await mountProvider({ mitigations: [rule("a")] })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+
+    act(() => socket.close())
+    // Polling goes on during the gap and updates the cache before the reconnect.
+    liveRules = { mitigations: [rule("a"), rule("b")] }
+    await act(async () => { await mutate("live-rules") })
+    await settle()
+    expect(toasts()).toEqual([])
+    liveRules = { mitigations: [rule("a"), rule("b"), rule("c")] }
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    act(() => FakeWebSocket.instances.at(-1)?.open())
+    await settle()
+
+    expect(toasts()[0]).toHaveTextContent("While the connection was lost: 2 rules added.")
+  })
+
+  it("does not count a failed answer as an empty rule list", async () => {
+    const { socket } = await mountProvider({ mitigations: [rule("a"), rule("b")] })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+
+    await reconnectWith(socket, () => { liveRulesReader = () => { throw new Error("controller unavailable") } })
+
+    expect(toasts()).toHaveLength(1)
+    expect(toasts()[0]).toHaveTextContent("Rules may have changed while the connection was lost.")
+    expect(toasts()[0]).not.toHaveTextContent("ended")
+  })
+
+  it("follows every page of the answer after a reconnect", async () => {
+    const { socket } = await mountProvider({ mitigations: [rule("a")] })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    controller.route("GET", "/v1/mitigations", ({ query }) => query.get("cursor") === "next"
+      ? json({ mitigations: [rule("b"), rule("c")], count: 2, next_cursor: null, has_more: false })
+      : json({ mitigations: [rule("a"), rule("b")], count: 2, next_cursor: "next", has_more: true }))
+    liveRulesReader = readActiveRules
+
+    await reconnectWith(socket)
+    expect(toasts()[0]).toHaveTextContent("While the connection was lost: 2 rules added.")
+    expect(controller.calls("GET", "/v1/mitigations")).toHaveLength(2)
+  })
+
+  it("gives no numbers for a cut rule list", async () => {
+    const { socket } = await mountProvider({ mitigations: [rule("a")] })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [rule("a"), rule("b")], count: 2, next_cursor: null, has_more: true }))
+    liveRulesReader = readActiveRules
+
+    await reconnectWith(socket)
+    expect(toasts()[0]).toHaveTextContent("Rules may have changed while the connection was lost.")
+    expect(toasts()[0]).not.toHaveTextContent("added")
+  })
+
+  it("ignores an answer that was requested before the reconnect", async () => {
+    const { socket } = await mountProvider({ mitigations: [rule("a")] })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    const staleAt = performance.now() - 60_000
+
+    await reconnectWith(socket, () => {
+      liveRulesReader = () => ({ mitigations: [rule("b")], askedAt: 0, receivedAt: staleAt, requestedAt: staleAt })
+    })
+
+    expect(toasts()[0]).toHaveTextContent("Rules may have changed while the connection was lost.")
+    expect(toasts()[0]).not.toHaveTextContent("added")
+  })
+
+  it("shows nothing on the first connection after loading", async () => {
+    liveRules = { mitigations: [rule("a")] }
+    const app = appWrapper({ withoutAuth: true })
+    const hook = renderHook(() => useWebSocketContext(), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <app.wrapper>
+          <WebSocketProvider>
+            {probedKeys.map((key) => <CacheProbe key={JSON.stringify(key)} swrKey={key} />)}
+            {children}
+          </WebSocketProvider>
+        </app.wrapper>
+      ),
+    })
+    await waitFor(() => expect(fetches.size).toBe(probedKeys.length))
+    await waitFor(() => expect(controller.calls("GET", "/v1/preferences")).toHaveLength(1))
+    await settle()
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    const first = FakeWebSocket.instances[0]
+    act(() => first.onerror?.())
+    liveRules = { mitigations: [] }
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    act(() => FakeWebSocket.instances.at(-1)?.open())
+    await settle()
+
+    expect(hook.result.current.connectionState).toBe("connected")
+    expect(toasts()).toEqual([])
+  })
+
+  it("shows nothing for a short flap without rule changes", async () => {
+    const { socket } = await mountProvider({ mitigations: [rule("a")] })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+
+    await reconnectWith(socket)
+    expect(toasts()).toEqual([])
+  })
+
+  it("coalesces several gaps in a row into one message", async () => {
+    const { socket } = await mountProvider({ mitigations: [rule("a")] })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    const held = deferred<object>()
+    let reads = 0
+    liveRulesReader = async () => {
+      reads++
+
+      return reads === 1 ? held.promise : { mitigations: [rule("a"), rule("b"), rule("c")] }
+    }
+
+    act(() => socket.close())
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    const second = FakeWebSocket.instances.at(-1)!
+    act(() => second.open())
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    // The feed drops again before its first answer arrives.
+    act(() => second.close())
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+    held.resolve({ mitigations: [rule("a"), rule("b")] })
+    await settle()
+    expect(toasts()).toEqual([])
+    const third = FakeWebSocket.instances.at(-1)!
+    act(() => third.open())
+    await settle()
+
+    expect(toasts()).toHaveLength(1)
+    expect(toasts()[0]).toHaveTextContent("While the connection was lost: 2 rules added.")
+  })
+
+  it("treats resync_required as a gap and compares against the cache before its refresh", async () => {
+    preferences = { ...preferences, muted_events: ["config.reloaded"] }
+    const { socket } = await mountProvider({ mitigations: [rule("a")] })
+    liveRules = { mitigations: [rule("b")] }
+    act(() => socket.receive({ type: "resync_required" }))
+    await settle()
+
+    expect(toasts()).toHaveLength(1)
+    expect(toasts()[0]).toHaveTextContent("While the connection was lost: 1 rule added, 1 ended.")
+  })
+
+  it.each([
+    [["mitigation.created"], "While the connection was lost: 1 rule ended."],
+    [["mitigation.withdrawn", "mitigation.expired"], "While the connection was lost: 1 rule added."],
+    [["mitigation.created", "mitigation.withdrawn", "mitigation.expired"], null],
+  ] as const)("applies muted rule types to each part of the summary: %j", async (muted, expected) => {
+    preferences = { ...preferences, muted_events: [...muted] }
+    const { socket } = await mountProvider({ mitigations: [rule("a")] })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+
+    await reconnectWith(socket, () => { liveRules = { mitigations: [rule("b")] } })
+    if (!expected) {
+      expect(toasts()).toEqual([])
+
+      return
+    }
+    expect(toasts()).toHaveLength(1)
+    expect(toasts()[0]).toHaveTextContent(expected)
+  })
+
+  it("lets critical added rules through quiet hours and keeps ended rules silent there", async () => {
+    preferences = { ...preferences, quiet_hours_start: 22, quiet_hours_end: 2 }
+    const { socket } = await mountProvider({ mitigations: [rule("a"), rule("b")] })
+    vi.useFakeTimers({ now: Date.parse("2026-01-02T23:30:00Z") })
+    vi.spyOn(Math, "random").mockReturnValue(0)
+
+    await reconnectWith(socket, () => { liveRules = { mitigations: [rule("b"), rule("c"), rule("d")] } })
+    expect(toasts()[0]).toHaveTextContent("While the connection was lost: 2 rules added.")
+    expect(toasts()[0]).not.toHaveTextContent("ended")
+  })
+
+  it("stays silent during quiet hours when only ended rules changed", async () => {
+    preferences = { ...preferences, quiet_hours_start: 22, quiet_hours_end: 2 }
+    const { socket } = await mountProvider({ mitigations: [rule("a")] })
+    vi.useFakeTimers({ now: Date.parse("2026-01-02T23:30:00Z") })
+    vi.spyOn(Math, "random").mockReturnValue(0)
+
+    await reconnectWith(socket, () => { liveRules = { mitigations: [] } })
+    expect(toasts()).toEqual([])
+  })
+
+  it("stays silent where a page shows the rules", async () => {
+    const { socket } = await mountProvider({ mitigations: [rule("a")] })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+    const page = document.createElement("div")
+    document.body.append(page)
+    page.dataset.showsRules = ""
+    await reconnectWith(socket, () => { liveRules = { mitigations: [rule("b")] } })
+    page.remove()
+    expect(toasts()).toEqual([])
+  })
+
+  it("stays silent on the wall", async () => {
+    const { socket } = await mountProvider({ mitigations: [rule("a")] }, { quiet: true })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+
+    await reconnectWith(socket, () => { liveRules = { mitigations: [rule("b")] } })
     expect(toasts()).toEqual([])
   })
 })
