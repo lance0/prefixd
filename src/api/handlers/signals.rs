@@ -1463,8 +1463,12 @@ async fn ingest_webhook_inner(
             .detector_prefix_sources
             .contains(&adapter.name);
     let signed = matches!(adapter.auth, crate::correlation::WebhookAuth::Hmac { .. });
-    let unidentified =
-        |input: &AttackEventInput| input.event_id.as_deref().is_none_or(str::is_empty);
+    let unidentified = |input: &AttackEventInput| {
+        input
+            .event_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+    };
     if allowlisted
         && let Some(index) = mapped.iter().position(|event| {
             event

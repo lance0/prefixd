@@ -1169,6 +1169,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An empty detector event ID no longer makes later attacks look like
+  duplicates.** An event ID that is empty or only whitespace is stored as no ID
+  on every ingest route, so each delivery counts as new and gets its own rule.
+  The answer shows a null `external_event_id`, as for a missing ID. Other IDs
+  keep their exact text.
 - **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
   lock the rules in the same order.
 - **Dashboard live views keep updating during a burst of rule messages.**

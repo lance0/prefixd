@@ -546,3 +546,208 @@ async fn an_operator_can_withdraw_a_rule_from_a_blank_source() {
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["status"], "withdrawn", "{answer}");
 }
+
+fn event_with_id(id: Option<&str>, n: u8) -> Value {
+    let mut body = event("", n);
+    match id {
+        Some(id) => body["event_id"] = json!(id),
+        None => {
+            body.as_object_mut().unwrap().remove("event_id");
+        }
+    }
+    body
+}
+
+#[tokio::test]
+async fn empty_event_id_is_stored_as_no_id_on_every_route_postgres() {
+    let f = Fixture::new().await;
+    let mut n = 20u8;
+    let mut victims = Vec::new();
+    for id in ["", "   "] {
+        // /v1/events
+        let first = n + 1;
+        let second = n + 2;
+        n += 2;
+        let mut answers = Vec::new();
+        for k in [first, second] {
+            let (status, answer) = f.post(EVENTS, &event(id, k)).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "events {id:?} {k}: {answer}");
+            assert!(
+                answer["mitigation_id"].is_string(),
+                "events {id:?} {k}: {answer}"
+            );
+            answers.push((k, answer));
+        }
+        for (k, answer) in answers {
+            assert!(
+                answer["external_event_id"].is_null(),
+                "events {id:?} {k}: {answer}"
+            );
+            victims.push(k);
+        }
+
+        // Batch
+        let first = n + 1;
+        let second = n + 2;
+        n += 2;
+        let batch = json!({"events": [event(id, first), event(id, second)]});
+        let (status, answer) = f.post(BATCH, &batch).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "batch {id:?}: {answer}");
+        assert_eq!(answer["accepted"], 2, "batch {id:?}: {answer}");
+        for result in answer["results"].as_array().unwrap() {
+            assert!(
+                result["mitigation_id"].is_string(),
+                "batch {id:?}: {answer}"
+            );
+        }
+        victims.extend([first, second]);
+
+        // Webhook adapter
+        let first = n + 1;
+        let second = n + 2;
+        n += 2;
+        let webhook = json!({"events": [mapped(id, first), mapped(id, second)]});
+        let (status, answer) = f.post(WEBHOOK, &webhook).await;
+        assert_eq!(status, StatusCode::OK, "webhook {id:?}: {answer}");
+        assert_eq!(answer["processed"], 2, "webhook {id:?}: {answer}");
+        for result in answer["results"].as_array().unwrap() {
+            assert!(
+                result["mitigation_id"].is_string(),
+                "webhook {id:?}: {answer}"
+            );
+        }
+        victims.extend([first, second]);
+
+        // FastNetMon adapter
+        let first = n + 1;
+        let second = n + 2;
+        n += 2;
+        let mut answers = Vec::new();
+        for k in [first, second] {
+            let (status, answer) = f.post(FASTNETMON, &notify(id, k)).await;
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "fastnetmon {id:?} {k}: {answer}"
+            );
+            assert!(
+                answer["mitigation_id"].is_string(),
+                "fastnetmon {id:?} {k}: {answer}"
+            );
+            answers.push((k, answer));
+        }
+        for (k, answer) in answers {
+            assert!(
+                answer["external_event_id"].is_null(),
+                "fastnetmon {id:?} {k}: {answer}"
+            );
+            victims.push(k);
+        }
+    }
+
+    let victim_ips: Vec<String> = victims.iter().map(|n| victim(*n)).collect();
+    let (stored, unnamed): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE external_event_id IS NULL)
+         FROM events WHERE victim_ip = ANY($1)",
+    )
+    .bind(&victim_ips)
+    .fetch_one(&f.ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, victim_ips.len() as i64);
+    assert_eq!(unnamed, stored);
+    let rules: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM mitigations
+         WHERE victim_ip = ANY($1) AND status IN ('active', 'escalated')",
+    )
+    .bind(&victim_ips)
+    .fetch_one(&f.ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(rules, victim_ips.len() as i64);
+}
+
+#[tokio::test]
+async fn empty_event_id_stored_row_does_not_block_postgres() {
+    let f = Fixture::new().await;
+    sqlx::query(
+        "INSERT INTO events (event_id, external_event_id, source, event_timestamp,
+             ingested_at, victim_ip, vector, top_dst_ports_json, action)
+         VALUES (gen_random_uuid(), '', 'sample', now(), now(), '203.0.113.40',
+             'udp_flood', '[]', 'ban')",
+    )
+    .execute(&f.ctx.pool)
+    .await
+    .unwrap();
+    let (status, answer) = f.post(EVENTS, &event("", 41)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert!(answer["mitigation_id"].is_string(), "{answer}");
+    assert!(answer["external_event_id"].is_null(), "{answer}");
+}
+
+#[tokio::test]
+async fn empty_event_id_on_tracked_source_opens_no_attack_postgres() {
+    let reported_end = Fixture::new().await;
+    reported_end
+        .ctx
+        .state
+        .correlation_config
+        .write()
+        .await
+        .sources
+        .insert(
+            "sample".into(),
+            prefixd::correlation::SourceConfig {
+                reports_end: Some(true),
+                ..Default::default()
+            },
+        );
+    for (k, id) in [(50, Some("")), (51, Some("   ")), (52, None)] {
+        let (status, answer) = reported_end.post(EVENTS, &event_with_id(id, k)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{id:?}: {answer}");
+        assert!(answer["mitigation_id"].is_string(), "{id:?}: {answer}");
+    }
+    let opened: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events
+         WHERE victim_ip = ANY($1) AND attack_mode IS NOT NULL",
+    )
+    .bind(vec![victim(50), victim(51), victim(52)])
+    .fetch_one(&reported_end.ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(opened, 0);
+}
+
+#[tokio::test]
+async fn empty_event_id_unban_acts_like_missing_id_postgres() {
+    let f = Fixture::new().await;
+    for (n, unban_id) in [(60u8, Some("")), (61u8, None)] {
+        let (status, ban) = f.post(EVENTS, &event_with_id(None, n)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{ban}");
+        let mitigation = ban["mitigation_id"].clone();
+        assert!(mitigation.is_string(), "{ban}");
+
+        let mut unban = event_with_id(unban_id, n);
+        unban["action"] = json!("unban");
+        let (status, answer) = f.post(EVENTS, &unban).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{unban_id:?}: {answer}");
+        assert_eq!(answer["status"], "withdrawn", "{unban_id:?}: {answer}");
+        assert_eq!(
+            answer["mitigation_id"], mitigation,
+            "{unban_id:?}: {answer}"
+        );
+        assert!(
+            answer["external_event_id"].is_null(),
+            "{unban_id:?}: {answer}"
+        );
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events
+             WHERE action = 'unban' AND victim_ip = $1 AND external_event_id IS NULL",
+        )
+        .bind(victim(n))
+        .fetch_one(&f.ctx.pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, 1, "{unban_id:?}");
+    }
+}

@@ -2338,6 +2338,14 @@ async fn an_allowlisted_adapter_refuses_bans_without_an_event_id() {
             "object",
             json!({"id": {"x": 1}, "ip": "203.0.113.75", "vector": "udp_flood", "score": 0.9}),
         ),
+        (
+            "empty",
+            json!({"id": "", "ip": "203.0.113.75", "vector": "udp_flood", "score": 0.9}),
+        ),
+        (
+            "blank",
+            json!({"id": "   ", "ip": "203.0.113.75", "vector": "udp_flood", "score": 0.9}),
+        ),
     ] {
         for replay in 0..2 {
             let (status, response) = post(body.clone()).await;
