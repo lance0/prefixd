@@ -198,10 +198,10 @@ Not modeled:
   once, or later as a whole while it keeps its locks;
 - time between the last check of a renewal and its COMMIT, and differences between
   the clocks of the controller and the database;
-- a lease bound that a deferral lowers and a read that is older than that
-  ([ADR 036](../../docs/adr/036-unban-hold.md#5-bounds)); the speaker, a late add or
-  delete, and the lease itself. `Expire` ends at the
-  saved withdrawal; the [first model](../rule-ownership/README.md) covers the rest;
+- the lease itself, and a bound that a deferral lowers: see the
+  [lease model](../leases/README.md); the speaker, and a late add or delete. `Expire`
+  ends at the saved withdrawal; the [first model](../rule-ownership/README.md) covers
+  the rest;
 - fence loss, except for one stale renewal; other POPs, except for their safelist
   entries; and the change between dry-run and enforced, which startup treats like
   an edited setting;
@@ -223,8 +223,8 @@ for a long TTL, a shorter one writes last, and an unban then ends the rule early
 
 ### Measured runs
 
-2026-12-23, OpenJDK 21, four TLC workers, on a busy shared host. The runner took 190
-seconds with one control at a time (`JOBS=1`). All 27 actions were reached, and each
+2026-12-23, OpenJDK 21, four TLC workers, on a busy shared host. The runner took 104
+seconds, and 190 with one control at a time (`JOBS=1`). All 27 actions were reached, and each
 of the 43 guards has a control that fails or, for `old holder`, a run without it that
 holds. 71 expected failures were caught, witnesses and limits included. "Changes" is
 `Budget`. "Some" and "all" are the layouts above, "one" is a shared source with
