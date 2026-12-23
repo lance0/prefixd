@@ -54,8 +54,8 @@ pub(in super::super) struct Args {
     accept_removals: Option<String>,
     /// Reload the controller and verify the running inventory
     #[arg(long, requires = "output")]
-    reload: bool,
-    /// Timer mode: hold edits and losses, reload additions
+    pub(in super::super) reload: bool,
+    /// Timer mode: hold edits and losses; add --reload for an Admin reload
     #[arg(long, requires = "output")]
     additions_only: bool,
 }
@@ -108,8 +108,9 @@ pub(super) async fn run(client: &Client, args: Args, format: OutputFormat) -> Re
     let data = tokio::time::timeout(Duration::from_secs(300), pages::read(&url, &token))
         .await
         .map_err(|_| "NetBox scans exceeded five minutes; retry on a quiet instance")??;
-    let generated = map::customers(data, &args.source)
-        .map_err(|e| human_text(&e).replace(&token, "[redacted]"))?;
+    let (generated, inherited) =
+        map::customers(data, &args.source).map_err(|e| e.replace(&token, "[redacted]"))?;
+    inherited.report();
     apply(client, &args, &url, generated, &token).await
 }
 

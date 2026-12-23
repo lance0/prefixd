@@ -391,7 +391,10 @@ async fn rejects_unstable_or_wrong_versions() {
         current.status = json!({"netbox-version": version});
         let server = serve_fixture(current).await;
         let error = trusted(&server, LIMITS).await.unwrap_err();
-        assert!(error.contains("netbox-version"), "{version}: {error}");
+        assert!(
+            error.contains("4.7") && error.contains("port_mappings"),
+            "{version}: {error}"
+        );
         assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
     for body in ["{", "[]", "{}"] {
@@ -410,6 +413,27 @@ async fn rejects_unstable_or_wrong_versions() {
         );
         assert_eq!(server.requests.lock().unwrap().len(), 1);
     }
+}
+
+#[tokio::test]
+async fn shows_older_patch_even_when_api_header_also_differs() {
+    let server = start_server(|_, _| {
+        let mut response = Response::json(json!({"netbox-version":"4.6.2"}));
+        response.api_version = Some("4.6".into());
+        response
+    })
+    .await;
+    let error = trusted(&server, LIMITS).await.unwrap_err();
+    assert_eq!(
+        error,
+        "NetBox 4.6.2 found; this import needs 4.7 for port_mappings"
+    );
+    let mut data = fixture();
+    data.status = json!({"netbox-version":TOKEN});
+    let error = trusted(&serve_fixture(data).await, LIMITS)
+        .await
+        .unwrap_err();
+    assert!(!error.contains(TOKEN));
 }
 
 #[tokio::test]

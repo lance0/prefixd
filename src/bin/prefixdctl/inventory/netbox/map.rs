@@ -1,7 +1,7 @@
 use super::{Customer, IpAddr, IpNet, Snapshot, Value};
 use prefixd::config::{AllowedPorts, Asset, Service};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 #[cfg(test)]
 #[path = "map/tests.rs"]
@@ -67,9 +67,9 @@ impl<'a> Row<'a> {
         let tenant = self.relation("tenant")?;
         let status = Status::deserialize(&self.raw["status"])
             .map_err(|_| format!("{}: restore status.value", self.label))?;
-        if self.selected && (!global || tenant.is_none() || status.value != "active") {
+        if self.selected && (!global || status.value != "active") {
             return Err(format!(
-                "{}: clear the VRF, set active and assign a tagged tenant or remove the tag",
+                "{}: clear the VRF and set active or remove the tag",
                 self.label
             ));
         }
@@ -91,9 +91,54 @@ struct Block {
     id: u64,
 }
 
-pub(super) fn customers(data: Snapshot, source: &str) -> Result<Vec<Customer>, String> {
+// Finish independent records, but don't validate dependent rows against a partial index.
+fn each<T>(
+    rows: impl IntoIterator<Item = T>,
+    mut visit: impl FnMut(T) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut count = 0;
+    let mut messages = String::new();
+    for row in rows {
+        if let Err(error) = visit(row) {
+            count += 1;
+            if count <= 20 {
+                messages.push('\n');
+                messages.push_str(&super::human_text(&error));
+            }
+        }
+    }
+    if count == 0 {
+        Ok(())
+    } else {
+        Err(format!("NetBox mapping refusals: {count}{messages}"))
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+pub(super) struct Inherited {
+    addresses: usize,
+    prefixes: usize,
+    ranges: usize,
+}
+
+impl Inherited {
+    pub(super) fn report(&self) {
+        if *self != Self::default() {
+            eprintln!(
+                "No tenant below tagged prefixes: addresses={}, prefixes={}, ranges={}; treated as the parent's",
+                self.addresses, self.prefixes, self.ranges
+            );
+        }
+    }
+}
+
+pub(super) fn customers(
+    data: Snapshot,
+    source: &str,
+) -> Result<(Vec<Customer>, Inherited), String> {
+    let mut inherited = Inherited::default();
     let mut customers = BTreeMap::new();
-    for raw in &data.tenants {
+    each(&data.tenants, |raw| {
         let t = Row::new(raw, "tenant", "name")?;
         if t.selected {
             customers.insert(
@@ -106,10 +151,11 @@ pub(super) fn customers(data: Snapshot, source: &str) -> Result<Vec<Customer>, S
                 },
             );
         }
-    }
+        Ok(())
+    })?;
     let mut blocks = Vec::new();
     let mut children = Vec::new();
-    for raw in &data.prefixes {
+    each(&data.prefixes, |raw| {
         let row = Row::new(raw, "prefix", "prefix")?;
         let (global, tenant) = row.ownership()?;
         let net = row.network(row.name)?;
@@ -121,7 +167,9 @@ pub(super) fn customers(data: Snapshot, source: &str) -> Result<Vec<Customer>, S
             ));
         }
         if row.selected {
-            let tenant = tenant.unwrap();
+            let tenant = tenant.ok_or_else(|| {
+                format!("{}: assign a tagged tenant or remove the tag", row.label)
+            })?;
             let c = customers.get_mut(&tenant).ok_or_else(|| {
                 format!(
                     "{}: tag tenant ID {tenant} and grant view access",
@@ -137,9 +185,10 @@ pub(super) fn customers(data: Snapshot, source: &str) -> Result<Vec<Customer>, S
         } else if global {
             children.push((row.label, net, tenant));
         }
-    }
+        Ok(())
+    })?;
     blocks.sort_by_key(|b| b.net.network());
-    for pair in blocks.windows(2) {
+    each(blocks.windows(2), |pair| {
         let (a, b) = (&pair[0], &pair[1]);
         if a.net.broadcast() >= b.net.network() {
             return Err(format!(
@@ -147,7 +196,8 @@ pub(super) fn customers(data: Snapshot, source: &str) -> Result<Vec<Customer>, S
                 a.net, a.id, b.net, b.id
             ));
         }
-    }
+        Ok(())
+    })?;
     // Disjoint blocks have increasing ends, so each lookup skips all earlier blocks.
     let overlaps = |start: IpAddr, end: IpAddr| {
         blocks[blocks.partition_point(|b| b.net.broadcast() < start)..]
@@ -155,7 +205,7 @@ pub(super) fn customers(data: Snapshot, source: &str) -> Result<Vec<Customer>, S
             .take_while(move |b| b.net.network() <= end)
     };
     let check = |label: &str, tenant: Option<u64>, b: &Block| {
-        if tenant != Some(b.tenant) {
+        if tenant.is_some_and(|t| t != b.tenant) {
             return Err(format!(
                 "{label}: assign tenant ID {} or untag prefix {} (ID {})",
                 b.tenant, b.net, b.id
@@ -163,15 +213,17 @@ pub(super) fn customers(data: Snapshot, source: &str) -> Result<Vec<Customer>, S
         }
         Ok(())
     };
-    for (label, net, tenant) in children {
+    each(children, |(label, net, tenant)| {
         if let Some(b) = overlaps(net.network(), net.network())
             .next()
             .filter(|b| b.net.contains(&net))
         {
             check(&label, tenant, b)?;
+            inherited.prefixes += usize::from(tenant.is_none());
         }
-    }
-    for raw in &data.ranges {
+        Ok(())
+    })?;
+    each(&data.ranges, |raw| {
         let row = Row::new(raw, "range", "start_address")?;
         let (global, tenant) = row.ownership()?;
         let start = row.network(row.name)?.addr();
@@ -185,36 +237,42 @@ pub(super) fn customers(data: Snapshot, source: &str) -> Result<Vec<Customer>, S
             ));
         }
         if global {
+            let mut covered = false;
             for b in overlaps(start, end) {
                 check(&row.label, tenant, b)?;
+                covered = true;
             }
+            inherited.ranges += usize::from(covered && tenant.is_none());
         }
-    }
-    let mut addresses = HashMap::new();
-    for raw in &data.addresses {
+        Ok(())
+    })?;
+    let mut addresses = BTreeMap::new();
+    each(&data.addresses, |raw| {
         let row = Row::new(raw, "address", "address")?;
         let (global, tenant) = row.ownership()?;
         let ip = row.network(row.name)?.addr();
         if global && let Some(b) = overlaps(ip, ip).next() {
             check(&row.label, tenant, b)?;
+            inherited.addresses += usize::from(tenant.is_none());
+            if row.selected {
+                addresses.insert(row.id, (ip, b.tenant, row.label));
+            }
         } else if row.selected {
             return Err(format!(
                 "{}: select a covering prefix for this tenant",
                 row.label
             ));
         }
-        if row.selected {
-            addresses.insert(row.id, (ip, tenant.unwrap(), row.label));
-        }
-    }
+        Ok(())
+    })?;
     let mut used = HashSet::new();
-    for raw in &data.services {
+    each(&data.services, |raw| {
         let row = Row::new(raw, "service", "name")?;
         let l = &row.label;
         let binding = Binding::deserialize(raw)
             .map_err(|_| format!("{l}: restore ipaddresses and port_mappings"))?;
         if !row.selected {
-            continue;
+            return Ok(());
         }
         let mut ports = AllowedPorts::default();
         for mapping in binding.port_mappings {
@@ -261,14 +319,18 @@ pub(super) fn customers(data: Snapshot, source: &str) -> Result<Vec<Customer>, S
             assets,
             allowed_ports: ports,
         });
-    }
-    if let Some((_, _, label)) = addresses.into_values().next() {
-        return Err(format!(
+        Ok(())
+    })?;
+    each(addresses.into_values(), |(_, _, label)| {
+        Err(format!(
             "{label}: bind to a tagged service or remove the tag"
-        ));
-    }
-    Ok(customers
-        .into_values()
-        .filter(|c| !c.prefixes.is_empty())
-        .collect())
+        ))
+    })?;
+    Ok((
+        customers
+            .into_values()
+            .filter(|c| !c.prefixes.is_empty())
+            .collect(),
+        inherited,
+    ))
 }

@@ -130,7 +130,13 @@ impl Reader<'_> {
         }
         let header = response.headers().get("API-Version");
         let api_ok = header.and_then(|v| v.to_str().ok()) == Some(API_VERSION);
-        check(api_ok, endpoint, "API-Version")?;
+        if endpoint != STATUS_PATH {
+            check(
+                api_ok,
+                endpoint,
+                "API-Version must be 4.7 for port_mappings",
+            )?;
+        }
         let mut body = Vec::new();
         while let Some(chunk) = response
             .chunk()
@@ -144,7 +150,31 @@ impl Reader<'_> {
             body.extend_from_slice(&chunk);
         }
         self.budget.bytes += body.len();
-        serde_json::from_slice(&body).map_err(|_| bad(endpoint, "malformed JSON response"))
+        let value: Value =
+            serde_json::from_slice(&body).map_err(|_| bad(endpoint, "malformed JSON response"))?;
+        if endpoint == STATUS_PATH {
+            let version = value["netbox-version"].as_str().unwrap_or_default();
+            if !stable_version(version) {
+                let mut parts = version.split('.');
+                if (0..3).all(|_| parts.next().is_some_and(|s| s.parse::<u16>().is_ok()))
+                    && parts.next().is_none()
+                {
+                    return Err(format!(
+                        "NetBox {version} found; this import needs 4.7 for port_mappings"
+                    ));
+                }
+                return Err(bad(
+                    endpoint,
+                    "expected a stable 4.7 netbox-version for port_mappings",
+                ));
+            }
+            check(
+                api_ok,
+                endpoint,
+                "API-Version must be 4.7 for port_mappings",
+            )?;
+        }
+        Ok(value)
     }
 
     async fn collection(&mut self, path: &str) -> Result<Vec<Value>, String> {
@@ -231,11 +261,7 @@ async fn scan(
         budget: Budget::default(),
     };
     let status = reader.json(STATUS_PATH).await?;
-    let raw = status["netbox-version"].as_str();
-    let version = raw
-        .filter(|v| stable_version(v))
-        .ok_or_else(|| bad(STATUS_PATH, "netbox-version"))?
-        .to_owned();
+    let version = status["netbox-version"].as_str().unwrap().to_owned();
     let mut snapshot = Snapshot::default();
     macro_rules! read {
         ($path:expr, $field:ident) => {{

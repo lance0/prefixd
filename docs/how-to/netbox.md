@@ -1,21 +1,24 @@
 # Import inventory from NetBox
 
-`prefixdctl` reads NetBox 4.7 over HTTPS. The controller reads only
-`inventory.yaml`. Run the import where a single writer can replace the file.
+Only NetBox 4.7 is supported because the import reads service `port_mappings`.
+Use HTTPS and a single writer for `inventory.yaml`.
 
 ## Mark the records
 
 Create the tag slug `prefixd-protect`. Apply the tag directly to each tenant
 and each active global prefix to protect. Pick disjoint networks. A selected
 parent includes **every address** below it. Untagging a child does not carve
-out an exception. Select individual children instead. Check untagged children,
-addresses and ranges under each selection for the same tenant.
+out an exception. Select individual children instead. Each tagged prefix needs
+a tenant. Child prefixes, addresses (including tagged addresses) and ranges
+with a null tenant inherit the parent tenant inside the selection. Check the
+reported counts. A different tenant stops the import.
 
 For service-level attribution, tag the service and each explicitly bound IP
 address. Each address must be active, global, inside a selected prefix and
 bound to one tagged service. Keep each service within one tenant. Set TCP or
 UDP port mappings (1–65535). A missing protocol list allows every reported
-port for that protocol. See [allowed ports](../reference/configuration.md#allowed-ports).
+port for that protocol. A new binding that restricts previously eligible
+ports counts as a loss. See [allowed ports](../reference/configuration.md#allowed-ports).
 
 ## Prepare access
 
@@ -35,49 +38,60 @@ Customer and service IDs use the source label and NetBox numeric IDs, not
 names. Treat a restored installation, reused IDs or a different source as a
 new baseline. Keep the token separate from the controller credentials.
 
-## Preview and publish
-
-From the configuration directory:
+## Preview from the configuration directory
 
 ```sh
 prefixdctl inventory import netbox
 ```
 
-Check every addition against the actual routing and tenant boundaries. Keep
-manual customers in a separate `manual.yaml` and pass `--base manual.yaml` on
-**every** invocation. Reserve `nb-lab-` for generated IDs. Resolve overlapping
-prefixes, duplicate IDs and asset collisions before publication.
+Check every addition against routing and tenant boundaries. Fix the reported
+records in NetBox (up to 20 per collection, with a total) before publication.
 
-For a new installation without an inventory file, review the preview first:
+### Moving from a hand-written file
 
-```sh
-prefixdctl inventory import netbox --output --init
-```
+The first preview lists hand-written customers as losses. Copy only customers
+staying outside NetBox, including services and assets, into `manual.yaml` under
+`customers:`. Pass `--base manual.yaml` on **every** run and preview again.
+Reserve `nb-lab-` for generated IDs. Do not keep a second copy of a moved
+prefix. Save the original separately: publication drops YAML comments.
 
-For an existing file, omit `--init`. `--output` alone writes offline. For a
-running controller, configure [CLI authentication](../reference/cli.md) with
-reload rights and use `--output --reload` instead. Reload also reads playbooks,
-correlation and alerting. Exclude other edits and restarts during the import.
+Moving a customer to NetBox creates a new ID even for unchanged prefixes.
+Review the old ID's removal (exit 13). Reload does not withdraw or relabel
+existing rules. IP history shows current inventory alongside saved mitigations
+with the old ID. Per-customer FlowSpec quotas count the IDs separately.
+A detector prefix extension can fail when ownership changes. Check active
+rules before the move.
+
+### Publish
+
+Only after previewing a missing file, run `prefixdctl inventory import netbox --output --init`.
+
+For an existing file, `--output` writes offline. `--output --reload` also
+reloads playbooks, correlation and alerting. Exclude edits and restarts.
 
 Use a writable directory for the importer and mount that directory read-only
 in the controller. A [single-file bind](../tutorials/quickstart.md#host-managed-inventory)
-can retain the old inode. Run as the controller's file user: new files and
-backups are private. Retain and rotate the backups named on stderr. Distribute
-approved files separately to standby hosts.
+can retain the old inode. Each replacement saves one `inventory.yaml.bak`.
+Both files keep the previous owner, group and mode. `--init` uses 0644.
+Distribute approved files separately to standby hosts.
 
 ## Timer
 
-Run from the same directory with the same environment, including the controller
-credentials. Log stdout and stderr, prevent overlapping runs and alert on every
-nonzero exit. Never schedule initialization, removal approval or confirmation.
+Log both streams, exclude overlapping runs and alert on nonzero exits.
+Never schedule initialization, approval or confirmation.
+
+Use an **Admin** credential via `PREFIXD_TOKEN_FILE` for the combined
+`/v1/config/inventory` checks and reload. The Operator token in
+`.prefixd/cli.token` can read inventory but gets 403 on reload.
 
 ```sh
-prefixdctl inventory import netbox --output --additions-only
+prefixdctl inventory import netbox --output --additions-only --reload
 ```
 
-The timer compares running inventory with disk, publishes additions, requests
-an unconfirmed reload and checks the result. An unchanged file needs no reload.
-If the file disappears, restore a known backup. Never initialize from a timer.
+Without an Admin credential, publish additions to disk only:
+`prefixdctl inventory import netbox --output --additions-only`.
+Schedule a separate Admin review and `prefixdctl reload`. A restart also
+loads the file. Both timers hold edits and removals.
 
 ## Resolve a hold
 

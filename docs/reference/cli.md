@@ -367,7 +367,7 @@ under `router_sessions`, while `bgp_sessions` stays the raw FSM state map.
 
 ```bash
 prefixdctl inventory import netbox [FILE] [--source LABEL] [--base FILE]
-prefixdctl inventory import netbox [FILE] --output [--init | --additions-only | --reload]
+prefixdctl inventory import netbox [FILE] --output [--init | --additions-only [--reload] | --reload]
 ```
 
 Compare with `FILE` (default `inventory.yaml`) without writing. Use table
@@ -381,7 +381,9 @@ reads in five minutes. Each request has 30 seconds and 16 MiB; each scan has
 `--base` merges a separate manual inventory. `--output` replaces the whole file
 after validation. `--init` permits creation only. `--reload` checks the running
 baseline, requests reload after replacement and verifies the result.
-`--additions-only` includes reload and holds edits as well as losses.
+`--additions-only` holds edits as well as losses. Without `--reload`, publication
+needs no controller credential. For verification and reload use an Admin
+credential, not the bootstrap Operator token.
 For reviewed losses, add `--accept-removals DIGEST` to `--output`, optionally
 with `--reload`, never with `--init` or `--additions-only`. This does not
 confirm controller protection loss. See [setup and recovery](../how-to/netbox.md).

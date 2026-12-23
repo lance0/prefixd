@@ -1947,7 +1947,7 @@ async fn main() -> ExitCode {
             "warning: {REMOVED_TOKEN_ENV} is set but no longer read; set PREFIXD_TOKEN to an API token"
         );
     }
-    // Database commands and the public version check need no API credential.
+    // Local commands and the public version check need no API credential.
     // Don't consume a `tokens verify` secret on stdin or require a token file.
     let no_token = matches!(
         cli.command,
@@ -1958,6 +1958,11 @@ async fn main() -> ExitCode {
             | Commands::Rollback { .. }
             | Commands::Update(UpdateCommands::Check)
     );
+    let no_token = no_token
+        || matches!(
+            &cli.command,
+            Commands::Inventory(inventory::Command::Import(inventory::Import::Netbox(args))) if !args.reload
+        );
     let token = match &cli.token_file {
         Some(_) if no_token => None,
         Some(path) => match read_token_file(path) {

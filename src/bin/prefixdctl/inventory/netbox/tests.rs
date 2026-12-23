@@ -42,11 +42,81 @@ const SECRET: &str = "nbt_key.secret";
 const P: &str = "192.0.2.0/24";
 
 #[tokio::test]
+async fn offline_timer_preserves_only_last_backup_and_never_contacts_controller() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = args(dir.path());
+    a.init = true;
+    let cl = offline();
+    apply(&cl, &a, URL, vec![], SECRET).await.unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            a.file.metadata().unwrap().permissions().mode() & 0o7777,
+            0o644
+        );
+        fs::set_permissions(&a.file, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    a.init = false;
+    a.additions_only = true;
+    let backup = dir.path().join("inventory.yaml.bak");
+    let mut c = customer(1, &[P]);
+    for net in ["198.51.100.0/24", "2001:db8::/48"] {
+        let previous = fs::read_to_string(&a.file).unwrap();
+        c.prefixes.push(net.into());
+        apply(&cl, &a, URL, vec![c.clone()], SECRET).await.unwrap();
+        assert_eq!(fs::read_to_string(&backup).unwrap(), previous);
+        assert!(fs::read_to_string(&a.file).unwrap().contains(net));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        #[cfg(unix)]
+        for file in [&a.file, &backup] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                file.metadata().unwrap().permissions().mode() & 0o7777,
+                0o640
+            );
+        }
+    }
+    assert_eq!(
+        apply(&cl, &a, URL, vec![], SECRET)
+            .await
+            .unwrap_err()
+            .code(),
+        13
+    );
+}
+
+#[tokio::test]
+async fn forbidden_baseline_names_admin_credential_before_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = args(dir.path());
+    a.reload = true;
+    let old = "customers: []\n";
+    fs::write(&a.file, old).unwrap();
+    let app = Router::new().route(
+        "/v1/config/inventory",
+        get(|| async { StatusCode::FORBIDDEN }),
+    );
+    let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cl = Client::new(format!("http://{}", sock.local_addr().unwrap()), None).unwrap();
+    let server = tokio::spawn(async move { axum::serve(sock, app).await.unwrap() });
+    let err = apply(&cl, &a, URL, vec![customer(1, &[P])], SECRET)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), 4);
+    assert!(err.message.contains("Admin") && err.message.contains(".prefixd/cli.token"));
+    assert_eq!(fs::read_to_string(&a.file).unwrap(), old);
+    assert!(!dir.path().join("inventory.yaml.bak").exists());
+    server.abort();
+}
+
+#[tokio::test]
 async fn timer_checks_running_inventory_before_and_after_reload() {
     for stale_before in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let mut a = args(dir.path());
         a.additions_only = true;
+        a.reload = true;
         let old = "customers: []\n";
         fs::write(&a.file, old).unwrap();
         let posts = Arc::new(AtomicUsize::new(0));
@@ -303,6 +373,64 @@ async fn manual_base_cannot_disappear_or_collide() {
     assert_eq!(fs::read_to_string(&a.file).unwrap(), yaml(&manual));
 }
 
+#[tokio::test]
+async fn new_restricted_binding_overrides_unrestricted_prefix_only_inside_old_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = args(dir.path());
+    a.additions_only = true;
+    let old = customer(1, &[P, "2001:db8::/48"]);
+    let text = yaml(&old);
+    fs::write(&a.file, &text).unwrap();
+    let mut next = old.clone();
+    next.services.push(
+        serde_json::from_value(json!({
+            "service_id":"nb-lab-s1","name":"DNS","assets":[{"ip":"192.0.2.53"}],
+            "allowed_ports":{"tcp":[53]}
+        }))
+        .unwrap(),
+    );
+    let cl = offline();
+    let error = apply(&cl, &a, URL, vec![next.clone()], SECRET)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), 13);
+    assert_eq!(fs::read_to_string(&a.file).unwrap(), text);
+    let changes = |c: &Customer| {
+        diff::compare(
+            std::slice::from_ref(&old),
+            std::slice::from_ref(c),
+            "nb-lab-",
+        )
+    };
+    assert!(
+        changes(&next)
+            .lines
+            .iter()
+            .any(|line| line.contains("192.0.2.53: unrestricted prefix")
+                && line.contains("TCP [53]"))
+    );
+    next.services[0].assets[0].ip = "2001:db8::53".into();
+    next.services[0].allowed_ports.tcp.clear();
+    assert!(!changes(&next).loss);
+    next.services[0].allowed_ports.udp.push(53);
+    assert!(changes(&next).loss);
+    next.prefixes.push("198.51.100.0/24".into());
+    next.services[0].assets[0].ip = "198.51.100.53".into();
+    apply(&cl, &a, URL, vec![next.clone()], SECRET)
+        .await
+        .unwrap();
+    next.services[0]
+        .assets
+        .push(serde_json::from_value(json!({"ip":"192.0.2.53"})).unwrap());
+    assert_eq!(
+        apply(&cl, &a, URL, vec![next], SECRET)
+            .await
+            .unwrap_err()
+            .code(),
+        13
+    );
+}
+
 #[test]
 fn service_asset_and_port_losses_are_independent() {
     let mut c = customer(1, &[P]);
@@ -339,13 +467,20 @@ async fn timer_reloads_only_additions_and_restores_on_protection_refusal() {
     for status in [
         StatusCode::OK,
         StatusCode::CONFLICT,
+        StatusCode::FORBIDDEN,
         StatusCode::BAD_GATEWAY,
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mut a = args(dir.path());
         a.additions_only = true;
+        a.reload = true;
         let old = "customers: []\n";
         fs::write(&a.file, old).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&a.file, fs::Permissions::from_mode(0o664)).unwrap();
+        }
         let p = a.file.clone();
         let posts = Arc::new(AtomicUsize::new(0));
         let calls = posts.clone();
@@ -378,7 +513,25 @@ async fn timer_reloads_only_additions_and_restores_on_protection_refusal() {
         let server = tokio::spawn(async move { axum::serve(sock, app).await.unwrap() });
         let out = apply(&cl, &a, URL, vec![customer(1, &[P])], SECRET).await;
         let disk = fs::read_to_string(&a.file).unwrap();
+        let backup = dir.path().join("inventory.yaml.bak");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), old);
+        #[cfg(unix)]
+        for file in [&a.file, &backup] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                file.metadata().unwrap().permissions().mode() & 0o7777,
+                0o664
+            );
+        }
         match status {
+            StatusCode::FORBIDDEN => {
+                let err = out.unwrap_err();
+                assert_eq!(err.code(), 4);
+                assert!(
+                    err.message.contains("Admin") && err.message.contains(".prefixd/cli.token")
+                );
+                assert_eq!(disk, old);
+            }
             StatusCode::OK => {
                 out.unwrap();
                 assert!(disk.contains(P));

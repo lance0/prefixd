@@ -78,6 +78,10 @@ fn networks(c: Option<&Customer>) -> Vec<IpNet> {
     )
 }
 
+fn restricts_all(ports: &[u16]) -> bool {
+    !ports.is_empty() && ports.len() - usize::from(ports.contains(&0)) < 65535
+}
+
 pub(super) fn compare(before: &[Customer], after: &[Customer], reserved: &str) -> Changes {
     let mut changes = Changes::default();
     let mut pairs = BTreeMap::new();
@@ -105,7 +109,7 @@ pub(super) fn compare(before: &[Customer], after: &[Customer], reserved: &str) -
                 (_, None) => true,
                 (Field::Ports(a), Some(Field::Ports(b))) if !b.is_empty() => {
                     if a.is_empty() {
-                        b.len() - usize::from(b.contains(&0)) < 65535
+                        restricts_all(b)
                     } else {
                         a.iter().any(|p| b.binary_search(p).is_err())
                     }
@@ -128,6 +132,39 @@ pub(super) fn compare(before: &[Customer], after: &[Customer], reserved: &str) -
                 .lines
                 .push(format!("{action} {id:?} {}{}{to}", key.label(), was.show()));
         }
+        // A first binding overrides unrestricted prefix lookup. A moved asset
+        // already requires review because the old service lost the binding.
+        let previous = networks(old);
+        if let (Some(old), Some(new)) = (old, new)
+            && !previous.is_empty()
+            && next.keys().any(|key| matches!(key, Key::Asset(..)))
+        {
+            let bound: std::collections::HashSet<_> = old
+                .services
+                .iter()
+                .flat_map(|s| s.assets.iter().map(|a| a.ip.as_str()))
+                .collect();
+            for s in &new.services {
+                let ports = &s.allowed_ports;
+                if !restricts_all(&ports.tcp) && !restricts_all(&ports.udp) {
+                    continue;
+                }
+                for asset in &s.assets {
+                    if bound.contains(asset.ip.as_str()) {
+                        continue;
+                    }
+                    let ip = asset.ip.parse::<std::net::IpAddr>().unwrap();
+                    let index = previous.partition_point(|p| p.broadcast() < ip);
+                    if previous.get(index).is_some_and(|p| p.contains(&ip)) {
+                        changes.loss = true;
+                        changes.lines.push(format!(
+                            "port loss {id:?} asset {ip}: unrestricted prefix -> service {:?} TCP{} UDP{}",
+                            s.service_id, Field::Ports(&ports.tcp).show(), Field::Ports(&ports.udp).show()
+                        ));
+                    }
+                }
+            }
+        }
         for (key, value) in next {
             changes
                 .lines
@@ -135,7 +172,7 @@ pub(super) fn compare(before: &[Customer], after: &[Customer], reserved: &str) -
         }
         let owned = networks(new);
         let mut gaps = Vec::new();
-        for net in networks(old) {
+        for net in previous {
             super::super::subtract(net, &owned, &mut gaps);
         }
         for gap in gaps {
