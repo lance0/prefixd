@@ -2,7 +2,7 @@
 //! the HTTP routes, with a manual clock.
 use super::*;
 use crate::alerting::{Alert, AlertEventType};
-use crate::bgp::MockAnnouncer;
+use crate::bgp::FaultyBlackholes;
 use crate::clock::{Clock as _, ManualClock};
 use crate::config::{BgpMode, Inventory, OperationMode, Playbooks, Settings};
 use crate::db::turn_tests::{lock_waiter, while_waiting};
@@ -17,6 +17,9 @@ use sqlx::PgPool;
 use std::sync::atomic::Ordering::SeqCst;
 use tower::ServiceExt as _;
 use uuid::Uuid;
+
+mod unban;
+use unban::*;
 
 const VICTIM: &str = "203.0.113.10";
 const FNM: &str = "fastnetmon";
@@ -91,7 +94,7 @@ impl Db {
 struct World {
     state: Arc<AppState>,
     clock: Arc<ManualClock>,
-    speaker: Arc<MockAnnouncer>,
+    speaker: Arc<FaultyBlackholes>,
 }
 
 /// In microseconds, as PostgreSQL stores it.
@@ -140,7 +143,7 @@ impl World {
         tweak(&mut settings);
         let inventory: Inventory =
             crate::config::parse_yaml(include_str!("../../../configs/inventory.yaml")).unwrap();
-        let speaker = Arc::new(MockAnnouncer::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
         let state = AppState::new(
             settings,
             Inventory::new(inventory.customers),
@@ -190,6 +193,10 @@ impl World {
 
     /// The one-second expiry check.
     async fn sweep(&self) {
+        self.try_sweep().await.unwrap();
+    }
+
+    async fn try_sweep(&self) -> anyhow::Result<()> {
         crate::scheduler::ReconciliationLoop::new(
             self.state.repo.clone(),
             self.state.announcer.clone(),
@@ -200,7 +207,6 @@ impl World {
         .with_app_state(self.state.clone())
         .expire_mitigations()
         .await
-        .unwrap();
     }
 
     fn turn(&self) -> Turn {
@@ -550,8 +556,8 @@ async fn day(db: &Db, clock: Timestamp, on: bool) -> (Vec<String>, Vec<Value>) {
         };
         short.push(format!("{name}: {} {detail}", status.as_u16()));
         let mut entry = json!({"step": name, "status": status.as_u16(), "answer": answer,
-            "rules": w.rules().await, "announced": w.speaker.announced_count().await,
-            "calls": w.speaker.mutation_calls()});
+            "rules": w.rules().await, "announced": w.speaker.inner.announced_count().await,
+            "calls": w.speaker.inner.mutation_calls()});
         normalize(&mut entry, &mut seen);
         log.push(entry);
     }
@@ -1719,6 +1725,12 @@ macro_rules! on_both {
             println!("the replay lock stays held");
             reset(&pool).await;
             an_unresolved_unban_refuses_admission(&pool).await;
+            println!("a locked rule");
+            reset(&pool).await;
+            an_unban_that_cannot_lock_its_rule_stores_nothing(&pool).await;
+            println!("attacks that change during a lock wait");
+            reset(&pool).await;
+            the_decision_sees_what_a_lock_wait_left(&pool).await;
             println!("a backlog");
             reset(&pool).await;
             a_backlog_shrinks_and_hides_no_current_attack(&pool).await;
@@ -1745,6 +1757,19 @@ on_both!(
     a_reload_that_stores_ends_delays_no_ban,
     a_page_shows_what_its_filter_saw,
     a_pass_counts_and_alerts_although_no_end_can_be_stored,
+    an_unban_with_every_source_off_is_as_it_was,
+    an_unban_ends_a_rule_only_with_its_last_attack,
+    a_mixed_decision_is_repeated_as_it_was_stored,
+    the_stored_marker_selects_the_replay,
+    a_failed_delete_is_retried_and_nothing_else,
+    a_pending_withdrawal_is_not_kept,
+    an_unban_never_keeps_a_rule_for_its_own_ban,
+    an_unban_decides_on_the_rule_of_its_own_id,
+    the_end_of_an_attack_retries_a_pending_withdrawal,
+    an_empty_id_ends_no_ban,
+    an_unban_ends_only_attacks_of_the_last_day,
+    a_new_rule_does_not_inherit_the_attacks_of_the_old_one,
+    every_route_names_the_kept_rules,
 );
 
 #[tokio::test]
@@ -1863,7 +1888,7 @@ async fn no_decision_waits_for_an_event_or_the_pass(pool: &PgPool) {
             let (status, answer) = w.call("POST", path, body).await;
             assert_eq!(status.is_success(), !repeat, "{context}: {answer}");
             let mut entry = json!({"status": status.as_u16(), "answer": answer,
-                "rules": w.rules().await, "calls": w.speaker.mutation_calls()});
+                "rules": w.rules().await, "calls": w.speaker.inner.mutation_calls()});
             normalize(&mut entry, &mut seen);
             log.push(entry);
         }
@@ -2039,6 +2064,53 @@ async fn a_commit_in_flight_still_orders_a_ban_and_its_end(pool: &PgPool) {
     }
 }
 
+/// Another writer keeps the lock of the rule. Everything the unban does before its
+/// COMMIT shares five seconds from its arrival, then it answers 503 and has stored
+/// nothing. This one arrived three seconds ago.
+async fn an_unban_that_cannot_lock_its_rule_stores_nothing(pool: &PgPool) {
+    use crate::api::handlers::{AppError, UnbanSelection, handle_unban_with_selection};
+    let db = Db::Postgres(pool.clone());
+    let w = World::new(&db, |_| {});
+    w.event(ban("held")).await;
+    let before = w.rules().await;
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM mitigations FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let start = tokio::time::Instant::now() - std::time::Duration::from_secs(3);
+    let answer = handle_unban_with_selection(
+        w.state.clone(),
+        &crate::api::auth::SourceGrant::for_test(FNM),
+        serde_json::from_value(report("held-end", "unban")).unwrap(),
+        UnbanSelection::Victim,
+        w.turn(),
+        start,
+    )
+    .await;
+    let elapsed = start.elapsed();
+    let Err(AppError(error)) = answer else {
+        panic!("the rule stayed locked");
+    };
+    assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    // A deadline that starts again ends 7.5 seconds after the arrival.
+    assert!(elapsed < std::time::Duration::from_secs(6), "{elapsed:?}");
+    holder.rollback().await.unwrap();
+    let stored: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM events WHERE action = 'unban'),
+                (SELECT count(*) FROM attack_ends), (SELECT count(*) FROM withdrawal_requests)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (0, 0, 0));
+    assert_eq!(w.rules().await, before);
+    // The resend decides afresh.
+    let (_, answer) = w.event(report("held-end", "unban")).await;
+    assert_eq!(answer["status"], "withdrawn", "{answer}");
+    assert_eq!(w.ended_by("held").await.as_deref(), Some("unban"));
+}
+
 /// Two writers are in COMMIT: the second did not wait for the first.
 async fn second_commit(pool: &PgPool) {
     loop {
@@ -2209,6 +2281,38 @@ async fn a_flood_on_one_address_needs_no_new_statistics(pool: &PgPool) {
             start.elapsed()
         );
         std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        // An unban has five seconds. All those attacks are open again and list its rule.
+        w.alert("own", "firing", VICTIM).await;
+        Db::sql(
+            pool,
+            "TRUNCATE attack_ends;
+             UPDATE events SET outcome_mitigation_ids = ARRAY(SELECT mitigation_id FROM mitigations)
+             WHERE attack_mode IS NOT NULL",
+        )
+        .await;
+        let start = Instant::now();
+        let answer = w.alert("own", "resolved", VICTIM).await;
+        assert_eq!(
+            answer["status"],
+            "rule_kept",
+            "{id:?}: {:?}",
+            start.elapsed()
+        );
+        let line = format!(
+            "an unban of a rule that 20000 attacks list {:?}\n",
+            start.elapsed()
+        );
+        std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        // One without the ID of a ban ends them all and decides on their rule.
+        let ended = stored_ends(pool).await;
+        let start = Instant::now();
+        let mut unban = ban_for("all", "203.0.113.99");
+        unban["action"] = json!("unban");
+        let (_, answer) = w.event(unban).await;
+        let ended = stored_ends(pool).await - ended;
+        let line = format!("an unban that ends {ended} attacks {:?}\n", start.elapsed());
+        std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        assert!(ended >= 20_000 && answer["status"].is_string(), "{answer}");
         Db::sql(
             pool,
             "ALTER TABLE events RESET (autovacuum_enabled);

@@ -805,6 +805,79 @@ async fn migration_035_leaves_stored_events_without_an_attack() {
     assert_eq!(open.unwrap(), []);
 }
 
+/// The unbans of a filled 036 database keep their rows and their replay, and
+/// carry no marker of the new way of deciding.
+#[tokio::test]
+async fn migration_037_leaves_stored_unbans_as_they_were() {
+    use prefixd::db::{RepositoryTrait, UnbanReplay};
+
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 36).await;
+    sqlx::raw_sql(
+        "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, outcome, ban_admission_pop, attack_mode)
+         SELECT gen_random_uuid(), 'ban-' || n, 'fastnetmon', now(), now(), '203.0.113.10',
+                'udp_flood', 'ban', 'mitigated', 'iad1', 'enforced'
+         FROM generate_series(1, 1000) AS n;
+         INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, unban_pop, unban_target_ids,
+                             unban_deferred_ids, outcome)
+         VALUES
+            ('00000000-0000-4000-8000-000000000001', 'before-028', 'fastnetmon', now(), now(),
+             '203.0.113.10', 'udp_flood', 'unban', 'iad1',
+             ARRAY['00000000-0000-4000-8000-000000000011'::uuid], NULL, 'withdrawn'),
+            ('00000000-0000-4000-8000-000000000002', 'deferred', 'fastnetmon', now(), now(),
+             '203.0.113.10', 'udp_flood', 'unban', 'iad1',
+             ARRAY['00000000-0000-4000-8000-000000000011',
+                   '00000000-0000-4000-8000-000000000012']::uuid[],
+             ARRAY['00000000-0000-4000-8000-000000000012'::uuid], 'unban_deferred');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rows = "SELECT md5(string_agg((to_jsonb(e) - 'unban_kept_ids'
+                       - 'unban_deferred_operation_ids')::text, '' ORDER BY event_id))
+                FROM events AS e";
+    let before: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
+
+    let migrated = prefixd::db::init_postgres_pool(&fixture.url).await.unwrap();
+    assert_eq!(recorded(&pool).await[36].1, "unban_decisions");
+    let (_, _, sql) = MIGRATIONS[36];
+    sqlx::raw_sql(sql).execute(&pool).await.expect("replay 037");
+    let after: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
+    assert_eq!(after, before);
+    let marked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events
+         WHERE num_nonnulls(unban_kept_ids, unban_deferred_operation_ids) > 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marked, 0);
+
+    let repo = prefixd::db::Repository::new(migrated);
+    let id = |n: u128| uuid::Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 + n);
+    for (event, external, targets, deferred) in [
+        (1, "before-028", vec![id(0x11)], vec![]),
+        (2, "deferred", vec![id(0x11), id(0x12)], vec![id(0x12)]),
+    ] {
+        let replay = repo.find_unban_replay("iad1", "fastnetmon", external).await;
+        assert_eq!(
+            replay.unwrap(),
+            Some(UnbanReplay {
+                event_id: id(event),
+                external_event_id: Some(external.into()),
+                victim_ip: "203.0.113.10".into(),
+                target_ids: targets,
+                deferred_ids: deferred,
+                kept_ids: None,
+                deferred_operation_ids: vec![],
+            })
+        );
+    }
+}
+
 async fn initialize_at_021(pool: &PgPool) {
     initialize_at(pool, 21).await;
     assert_eq!(token_schema(pool).await, (false, false));
@@ -1425,7 +1498,12 @@ async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
         (
             before.1,
             after.1,
-            &["unban_deferred_ids", "port_coverage", "attack_"][..],
+            &[
+                "unban_deferred_",
+                "unban_kept_ids",
+                "port_coverage",
+                "attack_",
+            ][..],
         ),
     ] {
         for (old, new) in old

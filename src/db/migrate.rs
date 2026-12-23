@@ -202,6 +202,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         "observed_direction",
         include_str!("../../migrations/036_observed_direction.sql"),
     ),
+    (
+        37,
+        "unban_decisions",
+        include_str!("../../migrations/037_unban_decisions.sql"),
+    ),
 ];
 
 /// The highest version this binary knows. A database recording a higher
@@ -290,7 +295,10 @@ async fn release_lock(mut connection: sqlx::pool::PoolConnection<sqlx::Postgres>
         Ok(true) => {}
         Ok(false) => tracing::error!("the database migration lock was not held at release"),
         Err(error) => {
-            tracing::error!(error = %error, "failed to release the database migration lock");
+            tracing::error!(
+                error = %crate::error::database_error_text(&error),
+                "failed to release the database migration lock"
+            );
         }
     }
 }

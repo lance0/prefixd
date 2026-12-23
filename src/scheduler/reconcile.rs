@@ -7679,6 +7679,16 @@ mod tests {
                     .await
                     .unwrap(),
             );
+            let ban = crate::domain::AttackEvent::from_input(
+                serde_json::from_value(serde_json::json!({
+                    "event_id": "b1", "timestamp": start, "source": "detector",
+                    "victim_ip": row.victim_ip, "vector": "udp_flood", "action": "ban",
+                }))
+                .unwrap(),
+            );
+            repo.insert_event(&ban).await.unwrap();
+            row.triggering_event_id = ban.event_id;
+            row.last_event_id = ban.event_id;
             repo.insert_mitigation(&row).await.unwrap();
             let (shutdown, rx) = broadcast::channel(1);
             let task = tokio::spawn(async move { reconciler.run(rx).await });
@@ -7701,31 +7711,9 @@ mod tests {
                 }))
                 .unwrap(),
             );
-            let deferral = crate::domain::prepare_detector_deferral(
-                std::slice::from_ref(&row),
-                &row,
-                &unban.source,
-                "detector",
-                &unban.source,
-                "Detector unban: detector".into(),
-                unban.event_id,
-                hold,
-                None,
-                start,
-            )
-            .unwrap();
-            repo.begin_unban_plan(
-                &unban,
-                &row.pop,
-                &[],
-                &[deferral],
-                &[row.mitigation_id],
-                start,
-                None,
-                None,
-            )
-            .await
-            .unwrap();
+            let clock = crate::clock::ManualClock::new(start);
+            let terms = crate::domain::UnbanTerms::fixture(&unban, &row.pop, &clock);
+            repo.begin_unban_plan(&unban, &terms, None).await.unwrap();
             let deferred = repo
                 .get_mitigation(row.mitigation_id)
                 .await

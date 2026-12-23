@@ -3,7 +3,7 @@
 
 use argon2::{Argon2, PasswordHasher};
 use clap::{Parser, Subcommand};
-use prefixd::error::ApiErrorCode;
+use prefixd::error::{ApiErrorCode, database_error_text};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
@@ -3823,7 +3823,7 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
 
     let pool = sqlx::PgPool::connect(&database_url)
         .await
-        .map_err(|e| format!("failed to connect to database: {}", e))?;
+        .map_err(|e| format!("failed to connect to database: {}", database_error_text(&e)))?;
 
     match cmd {
         OperatorCommands::Create {
@@ -3923,7 +3923,7 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
             )
             .fetch_all(&pool)
             .await
-            .map_err(|e| format!("database error: {}", e))?;
+            .map_err(|e| format!("database error: {}", database_error_text(&e)))?;
 
             match format {
                 OutputFormat::Json => {
@@ -3972,7 +3972,7 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), CliE
         std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL environment variable not set")?;
     let pool = sqlx::PgPool::connect(&database_url)
         .await
-        .map_err(|e| format!("failed to connect to database: {}", e))?;
+        .map_err(|e| format!("failed to connect to database: {}", database_error_text(&e)))?;
     let repo = prefixd::db::Repository::new(pool);
     let now = jiff::Timestamp::now();
     let when = |at: Option<jiff::Timestamp>, none: &str| {
@@ -4036,7 +4036,7 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), CliE
             let tokens = repo
                 .list_api_tokens(created_by.as_deref())
                 .await
-                .map_err(|e| format!("database error: {}", e))?;
+                .map_err(|e| e.to_string())?;
             match format {
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&tokens).unwrap());
@@ -4103,7 +4103,7 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), CliE
             let token = repo
                 .get_api_token_by_hash(&hash)
                 .await
-                .map_err(|e| format!("database error: {}", e))?
+                .map_err(|e| e.to_string())?
                 .ok_or("unknown token: this database has no token with that secret")?;
             let status = if token.revoked_at.is_some() {
                 "revoked"
@@ -4143,7 +4143,7 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
 
     let pool = sqlx::PgPool::connect(&database_url)
         .await
-        .map_err(|e| format!("failed to connect to database: {}", e))?;
+        .map_err(|e| format!("failed to connect to database: {}", database_error_text(&e)))?;
 
     #[derive(sqlx::FromRow, Serialize)]
     struct MigrationRow {
@@ -4158,7 +4158,7 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
     )
     .fetch_one(&pool)
     .await
-    .map_err(|e| format!("database error: {}", e))?;
+    .map_err(|e| format!("database error: {}", database_error_text(&e)))?;
 
     if !has_table {
         println!("No schema_migrations table found. Run prefixd to initialize.");
@@ -4169,7 +4169,7 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
         sqlx::query_as("SELECT version, name, applied_at FROM schema_migrations ORDER BY version")
             .fetch_all(&pool)
             .await
-            .map_err(|e| format!("database error: {}", e))?;
+            .map_err(|e| format!("database error: {}", database_error_text(&e)))?;
 
     match format {
         OutputFormat::Json => {

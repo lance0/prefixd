@@ -191,7 +191,7 @@ Some guards protect less than their names suggest:
 | Step | What it represents |
 |---|---|
 | `BanCheck`, `BanStore`, `BanLink`, `BanAnswer` | [`admit_ban`](../../src/api/handlers.rs) reads the pause and the safelist, stores the event, commits each rule with its ID in `outcome_mitigation_ids`, and records the answer. A missing and a `failed` answer are one state. `BanCheck` also starts the retry of a ban without a rule. `refused` is any other final answer, also one that renewed an earlier rule |
-| `UnbanRead`, `UnbanAgain`, `UnbanCommit` | `plan_unban` and [`begin_unban_plan`](../../src/db/repository.rs) with the order of section 6: read, lock the ID and the rules, read again, then start over or decide |
+| `UnbanRead`, `UnbanAgain`, `UnbanCommit` | [`begin_unban_plan`](../../src/db/repository.rs) with the order of section 6: read, lock the ID and the rules, read again, then start over or decide |
 | `Replay` | `read_unban_replay` with the three sets of the ADR |
 | `PersonWithdraws`, `SafelistRead`, `SafelistAdd`, `SafelistRemove`, `Pause`, `Resume` | Requests of a person. A withdrawal decides once which attacks it ends. A safelist entry starts with what its statement can see and commits later. The entry and a pause do not wait for this controller's lifecycle lock |
 | `SettingOff`, `SettingOn`, `PolicyChange` | A saved setting, without the lifecycle lock, and a change of inventory or playbook, with it. A source that is off has no open attack, so only turning it on adds ends |

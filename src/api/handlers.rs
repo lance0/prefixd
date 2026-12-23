@@ -232,6 +232,11 @@ pub struct EventResponse {
     /// Every mitigation this request created, extended or withdrew, in admission
     /// order; the first equals `mitigation_id` (ADR 028).
     pub mitigation_ids: Vec<Uuid>,
+    /// Mitigations an unban left as they were: another open attack still needs
+    /// them, or the report that changed them last has no stored end. Omitted when
+    /// there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept_mitigation_ids: Vec<Uuid>,
     /// Outcome of each rule policy produced for a ban, in admission order.
     /// Omitted when no rule was evaluated.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -258,6 +263,7 @@ impl EventResponse {
             reason: None,
             mitigation_id,
             mitigation_ids: mitigation_id.into_iter().collect(),
+            kept_mitigation_ids: Vec::new(),
             rules: Vec::new(),
             warning: None,
         }
@@ -724,7 +730,7 @@ impl ErrorResponse {
     pub(crate) fn from_error(error: &PrefixdError) -> Self {
         let mut body = Self::new(error.code(), error.public_message());
         if let PrefixdError::DuplicateEvent { outcome, .. } = error {
-            body = body.with_event_outcome(outcome.clone());
+            body = body.with_event_outcome((**outcome).clone());
         }
         if let PrefixdError::RateLimited {
             retry_after_seconds,
@@ -1480,7 +1486,7 @@ pub(crate) async fn handle_unban_with_selection(
     let victim = crate::domain::canonical_destination(&input.victim_ip)
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
 
-    let (vector, episode) = (input.vector, matches!(selection, UnbanSelection::Episode));
+    let episode = matches!(selection, UnbanSelection::Episode);
     // A controller that lost the fence decides nothing, not even a refusal.
     let failed = |error| {
         let error = turn.ensure().err().unwrap_or(error);
@@ -1492,46 +1498,51 @@ pub(crate) async fn handle_unban_with_selection(
             .await
             .map_err(|_| failed(PrefixdError::DatabaseBudgetExceeded))?;
     turn.ensure().map_err(AppError)?;
-    let binding = state.verified_speaker_binding().map_err(AppError)?;
-    let plan = bounded_unban_reads(&state, lookup, |repo| {
-        let state = &state;
+    state.verified_speaker_binding().map_err(AppError)?;
+    let replay = bounded_unban_reads(&state, lookup, |repo| {
+        let (state, victim, id) = (&state, &victim, input.event_id.as_deref());
         async move {
-            plan_unban(
-                state,
-                repo.as_ref(),
-                grant,
-                &victim,
-                input,
-                selection,
-                binding,
-            )
-            .await
+            if let Some(id) = id.filter(|id| !id.is_empty())
+                && let Some(original) = repo
+                    .find_unban_replay(&state.settings.pop, grant.source(), id)
+                    .await?
+            {
+                return read_unban_replay(state, repo.as_ref(), victim, original)
+                    .await
+                    .map(Some);
+            }
+            if episode {
+                let id = id.ok_or_else(|| {
+                    PrefixdError::InvalidRequest("an episode unban requires an event ID".into())
+                })?;
+                // This waits for the COMMIT of the ban that the unban ends.
+                repo.find_ban_event_by_external_id(grant.source(), id)
+                    .await?;
+            }
+            Ok(None)
         }
     })
     .await
     .map_err(failed)?;
-    let UnbanPlan {
-        event,
-        prepared,
-        deferrals,
-        targets,
-        owners,
-        refusal,
-        now,
-        outgoing,
-    } = match plan {
-        UnbanDecision::Replay(replay) => {
-            drop(mitigation_guard);
-            return answer_unban_replay(&state, replay, &turn, deadline).await;
-        }
-        UnbanDecision::Plan(plan) => *plan,
-    };
-    // Everything above only reads and stays cancellable. From here the commit
-    // and the renewal bound it lowers belong to a task that also owns the
-    // lifecycle guard: a client that disconnects cannot release the lock or
+    if let Some(replay) = replay {
+        drop(mitigation_guard);
+        return answer_unban_replay(&state, replay, &turn, deadline).await;
+    }
+    // Every live rule the source created for the victim: one ban can create
+    // several (ADR 028), and a re-ban extends rather than adds. A real vector
+    // narrows the unban to that attack, so a resolved alert for one vector
+    // leaves the source's other mitigations for the victim. `unknown` keeps the
+    // whole victim, as the FastNetMon unbans, which carry no reliable attack
+    // details, need.
+    let vector = input.vector;
+    let outgoing = !episode && input.direction == Some(crate::domain::Direction::Outgoing);
+    let event = AttackEvent::from_input(input);
+    // Everything above only reads and stays cancellable. From here the decision,
+    // its commit and the renewal bound it lowers belong to a task that also owns
+    // the lifecycle guard: a client that disconnects cannot release the lock or
     // skip the bound after PostgreSQL commits. Each delete takes its own turn.
     let commit = {
-        let (event, targets, turn) = (event.clone(), targets.clone(), turn.clone());
+        let (event, turn, grant) = (event.clone(), turn.clone(), grant.clone());
         let ends = crate::domain::ObservedUnban {
             pop: state.settings.pop.clone(),
             source: event.source.clone(),
@@ -1539,17 +1550,24 @@ pub(crate) async fn handle_unban_with_selection(
             vector,
             episode: event.external_event_id.clone().filter(|_| episode),
             outgoing,
-            at: now,
+            at: state.clock.now(),
         };
         move |state: Arc<AppState>| async move {
-            let outcome = commit_unban_plan(
-                &state, &event, &prepared, &deferrals, &targets, owners, &ends, &turn, lookup,
-            )
-            .await?;
+            let terms = crate::domain::UnbanTerms {
+                ends,
+                actor_type: grant.actor_type().as_str(),
+                actor: grant.actor_id(),
+                speaker_delete_required: !state.is_dry_run(),
+                binding: state.verified_speaker_binding()?,
+                attacks: Some((&state.settings, &state.correlation_config)),
+                clock: &*state.clock,
+                deadline: lookup,
+            };
+            let outcome = commit_unban_plan(&state, &event, &terms, &turn).await?;
             // Here, so a client that disconnects cannot lose the mark. A replay
             // is not `Committed`, and an unknown COMMIT returned above.
             if matches!(outcome, crate::domain::UnbanPlanOutcome::Committed(_)) {
-                state.observer.queue_unban(turn, || ends);
+                state.observer.queue_unban(turn, || terms.ends);
             }
             drop(mitigation_guard);
             Ok(outcome)
@@ -1558,8 +1576,8 @@ pub(crate) async fn handle_unban_with_selection(
     let outcome = crate::api::detached(&state, commit).await.map_err(failed)?;
     let commit = match outcome {
         crate::domain::UnbanPlanOutcome::Committed(commit) => commit,
-        // Another controller recorded the same event after this plan's lookup.
-        // Drop the plan and answer from the stored decision.
+        // Another controller recorded the same event after the lookup above.
+        // Answer from the stored decision.
         crate::domain::UnbanPlanOutcome::AlreadyRecorded(original) => {
             let replay_deadline =
                 (tokio::time::Instant::now() + UNBAN_STORAGE_TIMEOUT).min(deadline);
@@ -1579,16 +1597,17 @@ pub(crate) async fn handle_unban_with_selection(
             return answer_unban_replay(&state, replay, &turn, deadline).await;
         }
     };
-    let any_deferred = !commit.deferred_ids.is_empty();
-    let (ids, failure) = complete_unban_targets(
+    let sets = UnbanSets {
+        deferred: !commit.deferred_ids.is_empty(),
+        ids: commit.targets,
+        kept: commit.kept_ids,
+    };
+    let failure = complete_unban_targets(
         &state,
         event.event_id,
-        UnbanTargets {
-            ids: targets,
-            requests: commit.requests,
-            deferred: any_deferred,
-        },
-        refusal,
+        &sets,
+        commit.requests,
+        commit.refusal,
         &turn,
         deadline,
     )
@@ -1609,31 +1628,47 @@ pub(crate) async fn handle_unban_with_selection(
         turn.ensure().map_err(AppError)?;
         return Err(AppError(error));
     }
-    Ok(unban_answer(
-        event.event_id,
-        event.external_event_id,
-        ids,
-        any_deferred,
-    ))
+    Ok(sets.answer(event.event_id, event.external_event_id))
 }
 
-fn unban_answer(
-    event_id: Uuid,
-    external_event_id: Option<String>,
+/// What one unban did with the rules it found.
+struct UnbanSets {
+    /// Every rule it withdrew or deferred, in selection order.
     ids: Vec<Uuid>,
-    any_deferred: bool,
-) -> (StatusCode, Json<EventResponse>) {
-    let status = if any_deferred {
-        "unban_deferred"
-    } else if ids.is_empty() {
-        "no_active_mitigation"
-    } else {
-        "withdrawn"
-    };
-    let mut response =
-        EventResponse::new(event_id, external_event_id, status, ids.first().copied());
-    response.mitigation_ids = ids;
-    (StatusCode::ACCEPTED, Json(response))
+    /// Whether one of them is deferred.
+    deferred: bool,
+    /// The rules it left as they were.
+    kept: Vec<Uuid>,
+}
+
+impl UnbanSets {
+    fn outcome(&self) -> EventOutcome {
+        if self.deferred {
+            EventOutcome::UnbanDeferred
+        } else if !self.ids.is_empty() {
+            EventOutcome::Withdrawn
+        } else if !self.kept.is_empty() {
+            EventOutcome::RuleKept
+        } else {
+            EventOutcome::NoActiveMitigation
+        }
+    }
+
+    fn answer(
+        self,
+        event_id: Uuid,
+        external_event_id: Option<String>,
+    ) -> (StatusCode, Json<EventResponse>) {
+        let mut response = EventResponse::new(
+            event_id,
+            external_event_id,
+            self.outcome().as_str(),
+            self.ids.first().copied(),
+        );
+        response.mitigation_ids = self.ids;
+        response.kept_mitigation_ids = self.kept;
+        (StatusCode::ACCEPTED, Json(response))
+    }
 }
 
 /// A failed read is not an empty one: the sender retries the 503. Refusals and
@@ -1667,11 +1702,6 @@ where
         })
 }
 
-enum UnbanDecision {
-    Replay(UnbanReplayPlan),
-    Plan(Box<UnbanPlan>),
-}
-
 /// A stored unban and the withdrawals it still has to finish.
 struct UnbanReplayPlan {
     original: crate::db::UnbanReplay,
@@ -1679,22 +1709,8 @@ struct UnbanReplayPlan {
     any_deferred: bool,
 }
 
-/// A new unban's complete decision, read but not yet written.
-struct UnbanPlan {
-    outgoing: bool,
-    event: AttackEvent,
-    prepared: Vec<crate::domain::PreparedDetectorWithdrawal>,
-    deferrals: Vec<crate::domain::PreparedDetectorDeferral>,
-    /// Every target in selection order, whatever its disposition.
-    targets: Vec<Uuid>,
-    /// The POP's active rows the targets were checked against.
-    owners: Vec<Mitigation>,
-    refusal: Option<PrefixdError>,
-    now: jiff::Timestamp,
-}
-
 /// What a resend or replay of a stored unban still has to do. It reads only the
-/// stored target sets, never timestamps or the event outcome (ADR 036 §4).
+/// stored sets, never timestamps, the event outcome or the settings of today.
 async fn read_unban_replay(
     state: &AppState,
     repo: &dyn crate::db::RepositoryTrait,
@@ -1713,6 +1729,24 @@ async fn read_unban_replay(
         ));
     }
     let pending = repo.pending_withdrawals(Some(pop)).await?;
+    if original.kept_ids.is_some() {
+        // Decided once and for all (ADR 045 §6): neither the rules of today nor
+        // another withdrawal of one of them changes the answer. A target that was
+        // withdrawn at once has one request ever. One that was deferred can be
+        // reclaimed and withdrawn again, so only its own operation is retried.
+        let at_once =
+            |id: &Uuid| original.target_ids.contains(id) && !original.deferred_ids.contains(id);
+        let requests = pending.into_iter().filter(|request| {
+            at_once(&request.mitigation_id)
+                || (original.deferred_operation_ids).contains(&request.operation_id)
+        });
+        return Ok(UnbanReplayPlan {
+            requests: requests.collect(),
+            any_deferred: !original.deferred_ids.is_empty(),
+            original,
+        });
+    }
+    // Decided before that, or with `reports_end` off everywhere (ADR 036 §4).
     let mut requests = Vec::new();
     let mut any_deferred = false;
     for id in &original.target_ids {
@@ -1760,14 +1794,16 @@ async fn answer_unban_replay(
         requests,
         any_deferred,
     } = replay;
-    let (ids, failure) = complete_unban_targets(
+    let sets = UnbanSets {
+        ids: original.target_ids,
+        deferred: any_deferred,
+        kept: original.kept_ids.unwrap_or_default(),
+    };
+    let failure = complete_unban_targets(
         state,
         original.event_id,
-        UnbanTargets {
-            ids: original.target_ids,
-            requests,
-            deferred: any_deferred,
-        },
+        &sets,
+        requests,
         None,
         turn,
         deadline,
@@ -1777,154 +1813,7 @@ async fn answer_unban_replay(
     if let Some(error) = failure {
         return Err(AppError(error));
     }
-    Ok(unban_answer(
-        original.event_id,
-        original.external_event_id,
-        ids,
-        any_deferred,
-    ))
-}
-
-/// Decide one unban without writing. The caller holds the lifecycle mutex and
-/// bounds every read here with one deadline.
-async fn plan_unban(
-    state: &AppState,
-    repo: &dyn crate::db::RepositoryTrait,
-    grant: &crate::api::auth::SourceGrant,
-    victim: &str,
-    input: AttackEventInput,
-    selection: UnbanSelection,
-    binding: Option<&crate::domain::VerifiedSpeakerBinding>,
-) -> crate::error::Result<UnbanDecision> {
-    let pop = state.settings.pop.as_str();
-    if let Some(external_id) = input.event_id.as_deref().filter(|id| !id.is_empty())
-        && let Some(original) = repo
-            .find_unban_replay(pop, grant.source(), external_id)
-            .await?
-    {
-        return Ok(UnbanDecision::Replay(
-            read_unban_replay(state, repo, victim, original).await?,
-        ));
-    }
-
-    let episode = match selection {
-        UnbanSelection::Victim => None,
-        UnbanSelection::Episode => {
-            let external_id = input.event_id.as_deref().ok_or_else(|| {
-                PrefixdError::InvalidRequest("an episode unban requires an event ID".into())
-            })?;
-            repo.find_ban_event_by_external_id(grant.source(), external_id)
-                .await?
-                .map(|event| event.event_id)
-        }
-    };
-
-    // Every live rule the source created for the victim: one ban can create
-    // several (ADR 028), and a re-ban extends rather than adds. A real vector
-    // narrows the unban to that attack, so a resolved alert for one vector
-    // leaves the source's other mitigations for the victim. `unknown` keeps the
-    // whole victim, as the FastNetMon unbans, which carry no reliable attack
-    // details, need.
-    let vector = input.vector;
-    let outgoing = matches!(selection, UnbanSelection::Victim)
-        && input.direction == Some(crate::domain::Direction::Outgoing);
-    let filter = if outgoing {
-        crate::db::LiveRules::OutgoingUnban
-    } else {
-        crate::db::LiveRules::All
-    };
-    let mitigations: Vec<_> = repo
-        .list_live_by_victim_and_source(victim, pop, grant.source(), filter)
-        .await?
-        .into_iter()
-        .filter(|mitigation| match selection {
-            UnbanSelection::Victim => true,
-            UnbanSelection::Episode => episode == Some(mitigation.last_event_id),
-        })
-        .filter(|mitigation| vector.unban_selects(mitigation.vector))
-        .collect();
-    // One snapshot for every target's ownership check and for the lease bound.
-    // The lifecycle mutex covers local writers, and the commit repeats the
-    // ownership check after locking the rows.
-    let owners = if mitigations.is_empty() {
-        Vec::new()
-    } else {
-        repo.active_mitigations_for_pop(pop).await?
-    };
-    let event = AttackEvent::from_input(input);
-    let now = state.clock.now();
-    let reason = || format!("Detector unban: {}", grant.source());
-    let mut prepared = Vec::with_capacity(mitigations.len());
-    let mut deferrals = Vec::new();
-    let mut targets = Vec::with_capacity(mitigations.len());
-    let mut refusal = None;
-    for mitigation in &mitigations {
-        let deferred_live = mitigation.deferred_by.is_some() && mitigation.expires_at > now;
-        let hold_open = mitigation.deferred_by.is_none()
-            && mitigation.unban_hold_until.is_some_and(|hold| now < hold);
-        let decided = if deferred_live || hold_open {
-            crate::domain::prepare_detector_deferral(
-                &owners,
-                mitigation,
-                grant.source(),
-                grant.actor_type().as_str(),
-                grant.actor_id(),
-                reason(),
-                event.event_id,
-                mitigation.unban_hold_until.unwrap_or(mitigation.expires_at),
-                binding,
-                now,
-            )
-            .map(|mut deferral| {
-                // A second unban inside the hold keeps the first deferral
-                // and records only its own replay decision.
-                deferral.already_deferred = mitigation.deferred_by.is_some();
-                deferrals.push(deferral);
-            })
-        } else if mitigation.deferred_by.is_some() {
-            // The lowered deadline passed before reconciliation expired the
-            // row: complete the deferral's withdrawal with its stored identity.
-            crate::domain::prepare_stored_deferral_withdrawal(
-                &owners,
-                mitigation,
-                !state.is_dry_run(),
-                binding,
-                now,
-            )
-            .map(|request| prepared.push(request))
-        } else {
-            crate::domain::prepare_detector_withdrawal_at(
-                &owners,
-                mitigation,
-                grant.source(),
-                grant.actor_type().as_str(),
-                grant.actor_id(),
-                reason(),
-                !state.is_dry_run(),
-                binding,
-                now,
-            )
-            .map(|request| prepared.push(request))
-        };
-        match decided {
-            Ok(()) => targets.push(mitigation.mitigation_id),
-            // One refused target does not stop the others.
-            Err(error) if error.status_code().is_client_error() => {
-                refusal.get_or_insert(error);
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(UnbanDecision::Plan(Box::new(UnbanPlan {
-        outgoing,
-        event,
-        prepared,
-        deferrals,
-        targets,
-        owners,
-        refusal,
-        now,
-    })))
+    Ok(sets.answer(original.event_id, original.external_event_id))
 }
 
 /// One budget for planning, including the original uncertain-COMMIT boundary.
@@ -1949,46 +1838,27 @@ fn unban_end_deadline(deadline: tokio::time::Instant) -> tokio::time::Instant {
     }
 }
 
-/// Commit one unban plan, then publish the lease bound its deferrals lower.
+/// Decide and commit one unban, then publish the lease bound its deferrals lower.
 /// The caller runs this detached and holds the lifecycle mutex throughout.
 ///
-/// `owners` is the POP's active intent read under that mutex. A failure before
-/// COMMIT was sent stored nothing, so the bound stays. After that an error or
-/// timeout can hide a COMMIT that PostgreSQL applied, or still applies after
-/// the mutex is released, where the row locks order it against later writers.
-/// The keeper then assumes every deferral landed, until the next successful
-/// inventory read replaces the bound.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The decided plan, its ownership snapshot and the turn it was read in"
-)]
+/// A failure before COMMIT was sent stored nothing, so the bound stays. After
+/// that an error or timeout can hide a COMMIT that PostgreSQL applied, or still
+/// applies after the mutex is released, where the row locks order it against
+/// later writers. The keeper then assumes every deferral landed, until the next
+/// successful inventory read replaces the bound.
 async fn commit_unban_plan(
     state: &AppState,
     event: &AttackEvent,
-    prepared: &[crate::domain::PreparedDetectorWithdrawal],
-    deferrals: &[crate::domain::PreparedDetectorDeferral],
-    targets: &[Uuid],
-    mut owners: Vec<Mitigation>,
-    ends: &crate::domain::ObservedUnban,
+    terms: &crate::domain::UnbanTerms<'_>,
     turn: &Turn,
-    deadline: tokio::time::Instant,
 ) -> crate::error::Result<crate::domain::UnbanPlanOutcome> {
     use crate::domain::UnbanPlanOutcome;
-    let pop = state.settings.pop.as_str();
+    let pop = terms.ends.pop.as_str();
     let (fence, epoch) = turn.held();
     let guard = crate::domain::UnbanCommitGuard::new(fence, epoch);
     let result = tokio::time::timeout_at(
-        deadline,
-        state.repo.begin_unban_plan(
-            event,
-            pop,
-            prepared,
-            deferrals,
-            targets,
-            ends.at,
-            Some(&guard),
-            Some(ends),
-        ),
+        terms.deadline,
+        state.repo.begin_unban_plan(event, terms, Some(&guard)),
     )
     .await
     .unwrap_or_else(|_| {
@@ -1996,29 +1866,15 @@ async fn commit_unban_plan(
             "detector unban commit timed out".into(),
         ))
     });
-    if let Some(lease) = state.lease.as_deref() {
-        let landed = |id: Uuid| match &result {
-            Ok(UnbanPlanOutcome::Committed(commit)) => {
-                commit.updated.iter().any(|row| row.mitigation_id == id)
-            }
-            Ok(UnbanPlanOutcome::AlreadyRecorded(_)) => false,
-            Err(_) => guard.commit_sent(),
+    if let Some(lease) = state.lease.as_deref()
+        && let Some(active) = guard.sent()
+    {
+        let lowered = |rule: &Mitigation| {
+            (rule.deferred_by.as_ref()).is_some_and(|by| by.event_id == event.event_id)
+                && crate::domain::leased_by(rule, lease.owner())
         };
-        let mut lowered = false;
-        for deferral in deferrals.iter().filter(|deferral| {
-            !deferral.already_deferred
-                && crate::domain::leased_by(&deferral.expected, lease.owner())
-                && landed(deferral.mitigation_id)
-        }) {
-            for row in &mut owners {
-                if row.mitigation_id == deferral.mitigation_id {
-                    row.expires_at = row.expires_at.min(deferral.hold_until);
-                    lowered = true;
-                }
-            }
-        }
-        if lowered {
-            lease.observe_deferred_expiry(crate::domain::leased_expiry(&owners, lease.owner()));
+        if active.iter().any(lowered) {
+            lease.observe_deferred_expiry(crate::domain::leased_expiry(active, lease.owner()));
         }
     }
     let outcome = result?;
@@ -2037,12 +1893,6 @@ async fn commit_unban_plan(
     Ok(outcome)
 }
 
-struct UnbanTargets {
-    ids: Vec<Uuid>,
-    requests: Vec<crate::domain::WithdrawalRequest>,
-    deferred: bool,
-}
-
 /// All intents and the replay record are committed. Stop after one failed
 /// bounded delete; reconciliation and resends use the same persisted requests.
 ///
@@ -2051,18 +1901,14 @@ struct UnbanTargets {
 async fn complete_unban_targets(
     state: &Arc<AppState>,
     event_id: Uuid,
-    targets: UnbanTargets,
+    sets: &UnbanSets,
+    requests: Vec<crate::domain::WithdrawalRequest>,
     refusal: Option<PrefixdError>,
     turn: &Turn,
     deadline: tokio::time::Instant,
-) -> crate::error::Result<(Vec<Uuid>, Option<PrefixdError>)> {
+) -> crate::error::Result<Option<PrefixdError>> {
     use tokio::time::{Instant, timeout_at};
 
-    let UnbanTargets {
-        ids,
-        requests,
-        deferred,
-    } = targets;
     let total = requests.len();
     let mut failure = None;
     let deadline_failure = |completed: usize| {
@@ -2126,13 +1972,10 @@ async fn complete_unban_targets(
     }
     turn.ensure()?;
     let failure = failure.or(refusal);
+    let ids = sets.ids.clone();
     let record = match &failure {
         Some(error) => EventOutcomeRecord::from_error(error, ids),
-        None if deferred => EventOutcomeRecord::new(EventOutcome::UnbanDeferred, None, ids),
-        None if ids.is_empty() => {
-            EventOutcomeRecord::new(EventOutcome::NoActiveMitigation, None, ids)
-        }
-        None => EventOutcomeRecord::new(EventOutcome::Withdrawn, None, ids),
+        None => EventOutcomeRecord::new(sets.outcome(), None, ids),
     };
     // Write-once: a resend fills an outcome the first attempt never wrote.
     let end_deadline = unban_end_deadline(deadline);
@@ -2147,7 +1990,7 @@ async fn complete_unban_targets(
             "event outcome recording deadline elapsed; admission evidence is retained");
     }
     turn.ensure()?;
-    Ok((record.outcome_mitigation_ids, failure))
+    Ok(failure)
 }
 
 /// A `mode: corroborating` source must never create a mitigation by itself (ADR 021).
@@ -2794,7 +2637,7 @@ async fn admit_ban(
             return Err(AppError(PrefixdError::DuplicateEvent {
                 detector_source: input.source.clone(),
                 external_id: event.external_event_id.clone().unwrap_or_default(),
-                outcome: event.outcome,
+                outcome: Box::new(event.outcome),
             }));
         }
         if event.ban_admission_pop.is_none() {
@@ -3980,6 +3823,7 @@ async fn admit_ban(
             reason: None,
             mitigation_id: mitigation_ids.first().copied(),
             mitigation_ids,
+            kept_mitigation_ids: Vec::new(),
             rules,
             warning,
         }),
@@ -4550,7 +4394,7 @@ fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Resul
         ("q" = Option<String>, Query, description = "Literal case-insensitive substring of IP or event UUID; maximum 256 UTF-8 bytes, no NUL. Empty matches every row."),
         ("source" = Option<String>, Query, description = "Exact case-sensitive source, 1-256 UTF-8 bytes without NUL; omit for every source. All and all are literal identifiers."),
         ("vector" = Option<String>, Query, description = "Exact case-sensitive vector, 1-256 UTF-8 bytes without NUL; omit for every vector."),
-        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, attack_already_ended, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
+        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, attack_already_ended, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, rule_kept, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
         ("attack" = Option<String>, Query, description = "Only open attacks at this controller's POP whose rules are in one of these comma-separated states: all, some, none, unknown; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100, max 1000)"),
         ("cursor" = Option<String>, Query, description = "Opaque e1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
@@ -5630,6 +5474,9 @@ pub struct BatchEventResult {
     /// Every mitigation the event created, extended or withdrew; see `EventResponse`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     mitigation_ids: Vec<Uuid>,
+    /// Mitigations an unban left as they were; see `EventResponse`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    kept_mitigation_ids: Vec<Uuid>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rules: Vec<EventRuleOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5654,6 +5501,7 @@ impl BatchEventResult {
             status: "rejected".into(),
             mitigation_id: None,
             mitigation_ids: Vec::new(),
+            kept_mitigation_ids: Vec::new(),
             rules: Vec::new(),
             code: Some(code),
             error: Some(error),
@@ -5792,6 +5640,7 @@ pub async fn ingest_events_batch(
                     status: resp.status,
                     mitigation_id: resp.mitigation_id,
                     mitigation_ids: resp.mitigation_ids,
+                    kept_mitigation_ids: resp.kept_mitigation_ids,
                     rules: resp.rules,
                     code: None,
                     error: None,
@@ -5855,10 +5704,12 @@ pub async fn require_active_controller(
 
 // Error handling
 
-/// Logs a database driver failure once, where its public text replaces it in
-/// an answer. The display text stays in the log for diagnosis. A budget timeout
-/// was already logged with its operation, phase and cause. Only a lifecycle
-/// phase logs it; a caller outside a phase must log it itself.
+/// Logs a database failure once, where its public text replaces it in an
+/// answer. The display text stays in the log for diagnosis; value-bearing
+/// driver messages are reduced to SQLSTATE and table, column and constraint
+/// names. A budget timeout was already logged with its operation, phase and
+/// cause. Only a lifecycle phase logs it; a caller outside a phase must log it
+/// itself.
 pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
     match error {
         PrefixdError::Database(_) | PrefixdError::SafelistCommitUnknown(_) => {
@@ -9162,7 +9013,7 @@ playbooks:
 
         fn duplicate(error: PrefixdError) -> EventOutcomeRecord {
             match error {
-                PrefixdError::DuplicateEvent { outcome, .. } => outcome,
+                PrefixdError::DuplicateEvent { outcome, .. } => *outcome,
                 other => panic!("expected completed duplicate, got {other}"),
             }
         }

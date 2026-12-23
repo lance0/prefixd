@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Review log rules for database errors.** Value-bearing database errors now
+  log their SQLSTATE with table, column and constraint names instead of the
+  driver message; connection, missing object, syntax, timeout, permission,
+  P0001 and wrong-password or unknown-database errors keep their text.
 - **[Compare times as times, not as text](docs/how-to/upgrading.md#time-text-and-input).**
   Some JSON fields now leave out trailing zeros of a fraction, for example
   `10:00:00.12Z` instead of `10:00:00.120Z`. Times after 9999-12-30 22:00 UTC
@@ -18,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   including daylight saving changes. Select UTC to keep the old schedule.
 - **[Use a fresh detector ID for each attack](docs/how-to/upgrading.md#late-detector-reports).**
   Accept `attack_already_ended` as a successful response and event outcome.
+- **[Accept `rule_kept` from an unban](docs/how-to/upgrading.md#stored-unban-decisions-and-migration-037).**
+  With `reports_end` on for any source, which new installs set, an unban leaves a
+  rule that another open attack still needs. Treat `rule_kept` as done, in answers
+  and as an event outcome.
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
   It adds nullable columns and an index to `events` and the table `attack_ends`,
   and blocks `events` while the index is built. Upgrade all controllers that
@@ -90,7 +98,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
   the next plain `docker compose up -d` replaces the speaker. The minimum stays
   0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **Migrations 029–036 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–037 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -733,6 +741,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **An unban leaves a rule that another open attack still needs.** With
+  [`reports_end`](docs/reference/configuration.md#open-attacks) on for any source,
+  the first of two attacks on one rule no longer ends the rule for both, and the
+  last one withdraws it whichever came first. The answer names the kept rules in
+  `kept_mitigation_ids`; `GET /v1/events`, `prefixdctl events list` and the
+  dashboard show them. A resend that is still admitted repeats the stored decision.
+- **An unban decides on its rules after it has locked them.** A rule that was
+  linked or changed while it waited is decided as it is then, where the answer was
+  `409` or the rule was left behind.
 - **prefixd uses jiff instead of the unmaintained chrono for times.** The stored
   instants, expiry and leases do not change, and there is no migration. See the
   [upgrade guide](docs/how-to/upgrading.md#time-text-and-input) for the time text
@@ -1152,6 +1169,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
+  lock the rules in the same order.
 - **Dashboard live views keep updating during a burst of rule messages.**
   Rule, scrubber and operations messages now share one refresh at a time per
   feed instead of starting a read for every message, and the last change is

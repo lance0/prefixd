@@ -2984,7 +2984,7 @@ mod tests {
                 AuditEntry::mitigation_created(&m, &actor),
             ));
         }
-        let unban = crate::domain::prepare_detector_withdrawal_at(
+        let unban = crate::domain::prepare_detector_withdrawal(
             std::slice::from_ref(&m),
             &m,
             "edge",
@@ -2995,8 +2995,7 @@ mod tests {
             None,
             m.created_at,
         )
-        .unwrap()
-        .request;
+        .unwrap();
         let mut held = m.clone();
         held.deferred_by = Some(crate::domain::DeferredUnban {
             operation_id: uuid::Uuid::new_v4(),

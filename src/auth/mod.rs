@@ -232,8 +232,8 @@ pub async fn refresh_session(
         Ok(Some(left)) => left,
         Ok(None) => return response,
         Err(error) => {
-            // A driver message can include the session ID, which is a credential.
             tracing::warn!(
+                error = %error,
                 sqlstate = error.sqlstate().as_deref(),
                 "session refresh failed"
             );
