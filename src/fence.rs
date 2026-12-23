@@ -22,8 +22,11 @@ use crate::bgp::{
     DaemonHealthObserver, ExportObserver, FlowSpecAnnouncer, FlowSpecMatchSupport, FlowSpecReader,
     FlowSpecWriter, InjectionLeases, LeaseGeneration, LeaseObservation, PeerObserver,
 };
+use crate::config::Inventory;
+use crate::db::RepositoryTrait;
 use crate::domain::{FlowSpecNlri, FlowSpecRule};
 use crate::error::{PrefixdError, Result};
+use crate::state::warn_protection;
 
 /// A standby controller retries the lock this often.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
@@ -322,6 +325,9 @@ fn safelist_error(error: sqlx::Error) -> PrefixdError {
 struct PendingSafelist {
     prefixes: Vec<String>,
     removals: Vec<i64>,
+    repo: Arc<dyn RepositoryTrait>,
+    inventory: Arc<Inventory>,
+    startup: Option<Vec<ipnet::IpNet>>,
 }
 
 /// Import on the advisory-lock session itself. A separate pool connection
@@ -376,6 +382,8 @@ pub async fn start_controller(
     options: PgConnectOptions,
     key: i64,
     prefixes: &[String],
+    repo: Arc<dyn RepositoryTrait>,
+    inventory: Arc<Inventory>,
     poll: Duration,
     check: Duration,
 ) -> Result<(Arc<ControllerFence>, tokio::task::JoinHandle<()>)> {
@@ -398,17 +406,27 @@ pub async fn start_controller(
         .await
         .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
         .map_err(safelist_error)?;
-    let (held, pending) = if acquired {
+    let held = if acquired {
         import_safelist(&mut connection, prefixes, None).await?;
-        (Some(connection), None)
+        Some(connection)
     } else {
         let _ = connection.close().await;
-        let pending = (!prefixes.is_empty()).then(|| PendingSafelist {
-            prefixes: prefixes.to_vec(),
-            removals,
-        });
-        (None, pending)
+        None
     };
+    let startup = warn_protection(
+        repo.clone(),
+        inventory.clone(),
+        None,
+        crate::bgp::GUARDED_RPC_DEADLINE,
+    )
+    .await;
+    let pending = (!acquired && !prefixes.is_empty()).then(|| PendingSafelist {
+        prefixes: prefixes.to_vec(),
+        removals,
+        repo,
+        inventory,
+        startup,
+    });
     let fence = Arc::new(ControllerFence::new(held.is_some()));
     let task = tokio::spawn(maintain(
         fence.clone(),
@@ -448,7 +466,7 @@ async fn maintain(
                 tokio::time::sleep(poll).await;
                 held = match tokio::time::timeout(poll, try_acquire(&options, key)).await {
                     Ok(Ok(Some(mut connection))) => {
-                        if let Some(list) = &pending {
+                        if let Some(list) = pending.take() {
                             if let Err(error) = import_safelist(
                                 &mut connection,
                                 &list.prefixes,
@@ -457,9 +475,17 @@ async fn maintain(
                             .await
                             {
                                 tracing::warn!(%error, "remaining in standby after safelist failure");
+                                pending = Some(list);
                                 continue;
                             }
-                            pending = None;
+                            warn_protection(
+                                list.repo,
+                                list.inventory,
+                                list.startup,
+                                // Bounded reads reserve 500 ms for connection release.
+                                Duration::from_millis(750),
+                            )
+                            .await;
                         }
                         Some(connection)
                     }
