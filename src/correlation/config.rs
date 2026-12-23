@@ -116,6 +116,10 @@ impl MatchDimension {
     }
 }
 
+/// The shipped sources that report ends. `prefixd --check` names each one that
+/// has no `reports_end` key.
+pub const REPORTS_END_SOURCES: [&str; 2] = ["fastnetmon", "alertmanager"];
+
 /// Configuration for a single detection/signal source.
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SourceConfig {
@@ -145,6 +149,12 @@ pub struct SourceConfig {
     /// Ignored for primary sources.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub match_dimensions: Vec<MatchDimension>,
+
+    /// Whether this source reports the end of each attack, with an unban or a
+    /// resolve. `true` keeps its attacks open until then (ADR 045); missing is
+    /// off. It works with correlation off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reports_end: Option<bool>,
 }
 
 impl Default for SourceConfig {
@@ -155,6 +165,7 @@ impl Default for SourceConfig {
             confidence_mapping: HashMap::new(),
             mode: SourceMode::Primary,
             match_dimensions: Vec::new(),
+            reports_end: None,
         }
     }
 }
@@ -238,6 +249,27 @@ impl CorrelationConfig {
             .get(source)
             .map(|s| s.match_dimensions.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Whether attacks of this source stay open until their end (ADR 045).
+    pub fn reports_end(&self, source: &str) -> bool {
+        (self.sources.get(source)).is_some_and(|config| config.reports_end == Some(true))
+    }
+
+    /// The effective `reports_end` of each source this configuration names, and
+    /// of the two built-in adapters that can use it.
+    pub fn reports_end_by_source(&self) -> std::collections::BTreeMap<String, bool> {
+        let adapters = self.webhook_adapters.iter().map(|adapter| &adapter.name);
+        self.sources
+            .keys()
+            .chain(adapters)
+            .cloned()
+            .chain(REPORTS_END_SOURCES.map(String::from))
+            .map(|name| {
+                let on = self.reports_end(&name);
+                (name, on)
+            })
+            .collect()
     }
 
     /// Resolve effective min_sources, using a per-playbook override if provided.
@@ -482,6 +514,33 @@ impl CorrelationConfig {
             }
         }
 
+        // Sorted, so that the same file always gives the same text.
+        let mut names: Vec<_> = self
+            .sources
+            .keys()
+            .filter(|n| self.reports_end(n))
+            .collect();
+        names.sort();
+        for name in names {
+            let mut refuse = |reason: &str| {
+                errors.push(format!("source '{name}': reports_end is refused: {reason}"));
+            };
+            if self.source_mode(name) == SourceMode::Corroborating {
+                refuse("a corroborating source reports no attacks");
+            }
+            if name == "fastnetmon-hostgroup" {
+                refuse("prefixd cannot match the end of a hostgroup attack to its ban yet");
+            }
+            if let Some(adapter) = self.webhook_adapters.iter().find(|a| a.name == *name) {
+                if adapter.fields.source_id.is_none() {
+                    refuse("its webhook adapter must map fields.source_id");
+                }
+                if adapter.fields.action.is_none() {
+                    refuse("its webhook adapter must map fields.action, so an unban can arrive");
+                }
+            }
+        }
+
         let mut seen_names = std::collections::HashSet::new();
         for (index, adapter) in self.webhook_adapters.iter().enumerate() {
             if adapter
@@ -562,16 +621,18 @@ impl CorrelationConfig {
             .sources
             .iter()
             .map(|(name, source)| {
-                (
-                    name.clone(),
-                    serde_json::json!({
-                        "weight": source.weight,
-                        "type": source.r#type,
-                        "confidence_mapping": source.confidence_mapping,
-                        "mode": source.mode,
-                        "match_dimensions": source.match_dimensions,
-                    }),
-                )
+                let mut view = serde_json::json!({
+                    "weight": source.weight,
+                    "type": source.r#type,
+                    "confidence_mapping": source.confidence_mapping,
+                    "mode": source.mode,
+                    "match_dimensions": source.match_dimensions,
+                });
+                // The editor sends this view back, so a missing key stays missing.
+                if let Some(reports_end) = source.reports_end {
+                    view["reports_end"] = reports_end.into();
+                }
+                (name.clone(), view)
             })
             .collect();
 
@@ -650,6 +711,42 @@ mod tests {
         assert_eq!(config.confidence_threshold, 0.5);
         assert!(config.sources.is_empty());
         assert_eq!(config.default_weight, 1.0);
+    }
+
+    #[test]
+    fn reports_end_is_off_unless_set_and_refused_where_an_end_cannot_arrive() {
+        let errors = |yaml: &str| {
+            let config: CorrelationConfig = crate::config::parse_yaml(yaml).unwrap();
+            let errors = config.validate_fields();
+            errors.iter().filter(|e| e.contains("reports_end")).count()
+        };
+        let config: CorrelationConfig =
+            crate::config::parse_yaml("sources: {fastnetmon: {weight: 1.0}}").unwrap();
+        assert!(!config.reports_end("fastnetmon"));
+        assert!(!config.reports_end("absent"));
+        for (refused, yaml) in [
+            (0, "sources: {any: {reports_end: true}}"),
+            (0, "sources: {fastnetmon-hostgroup: {reports_end: false}}"),
+            (1, "sources: {fastnetmon-hostgroup: {reports_end: true}}"),
+            (
+                1,
+                "sources: {cpu: {reports_end: true, mode: corroborating, match_dimensions: [pop]}}",
+            ),
+            (
+                0,
+                "{sources: {hook: {reports_end: true}}, webhook_adapters: [{name: hook, auth: {type: none}, fields: {victim_ip: $.ip, source_id: $.id, action: $.a}}]}",
+            ),
+            (
+                1,
+                "{sources: {hook: {reports_end: true}}, webhook_adapters: [{name: hook, auth: {type: none}, fields: {victim_ip: $.ip, action: $.a}}]}",
+            ),
+            (
+                1,
+                "{sources: {hook: {reports_end: true}}, webhook_adapters: [{name: hook, auth: {type: none}, fields: {victim_ip: $.ip, source_id: $.id}}]}",
+            ),
+        ] {
+            assert_eq!(errors(yaml), refused, "{yaml}");
+        }
     }
 
     #[test]
@@ -1489,6 +1586,7 @@ match_dimensions: [customer_id, pop]
                 confidence_mapping: HashMap::new(),
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![],
+                reports_end: None,
             },
         );
         let errors = config.validate_fields();
@@ -1511,6 +1609,7 @@ match_dimensions: [customer_id, pop]
                 confidence_mapping: HashMap::new(),
                 mode: SourceMode::Primary,
                 match_dimensions: vec![MatchDimension::Pop],
+                reports_end: None,
             },
         );
         let errors = config.validate_fields();
@@ -1533,6 +1632,7 @@ match_dimensions: [customer_id, pop]
                 confidence_mapping: HashMap::new(),
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop, MatchDimension::CustomerId],
+                reports_end: None,
             },
         );
         let errors = config.validate_fields();
@@ -1557,6 +1657,7 @@ match_dimensions: [customer_id, pop]
                 confidence_mapping: HashMap::new(),
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop],
+                reports_end: None,
             },
         );
         let redacted = config.redacted();

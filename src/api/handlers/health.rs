@@ -72,6 +72,9 @@ pub struct HealthResponse {
     router_sessions: RouterSessionsHealth,
     /// Playbooks that only observe and install no rules (ADR 044).
     observing_playbooks: Vec<String>,
+    /// Which detector sources keep their attacks open until the detector ends
+    /// them (ADR 045), and for how long at most.
+    open_attacks: OpenAttackSettings,
     /// Playbooks whose FlowSpec first step is outside the running TTL limits.
     playbook_ttl_warnings: Vec<String>,
     /// Current inventory and safelist warnings; null if coverage could not be read.
@@ -82,6 +85,16 @@ pub struct HealthResponse {
     operations: OperationsHealth,
     /// Every cause currently making `status` degraded; empty otherwise.
     reasons: Vec<HealthReason>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct OpenAttackSettings {
+    /// The effective `reports_end` of each configured source, webhook adapter
+    /// and of `fastnetmon` and `alertmanager`.
+    sources: std::collections::BTreeMap<String, bool>,
+    /// Maximum ages for these sources, by the action of the rule. An attack
+    /// closes at the longer one.
+    max_age_seconds: crate::config::OpenAttackMaxAge,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -856,6 +869,13 @@ pub async fn health_detail(
         "degraded"
     };
 
+    // Before the playbooks guard: reload takes these two in this order.
+    let correlation = state.correlation_config.read().await;
+    let open_attacks = OpenAttackSettings {
+        sources: correlation.reports_end_by_source(),
+        max_age_seconds: state.settings.timers.open_attack_max_age_seconds,
+    };
+    drop(correlation);
     let playbooks = state.playbooks.read().await;
     Ok(Json(HealthResponse {
         status: status.into(),
@@ -893,6 +913,7 @@ pub async fn health_detail(
         withdrawal_backlog,
         automation,
         router_sessions: peers.router_sessions,
+        open_attacks,
         protection_warnings,
         playbook_ttl_warnings: playbooks
             .ttl_issues(&state.settings)

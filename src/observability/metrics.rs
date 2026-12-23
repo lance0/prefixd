@@ -1023,6 +1023,23 @@ pub(crate) fn gather_controller_metrics(
             .set(f64::from(sample.paused));
         families.extend(gauge.collect());
     }
+    // Absent until read and after a failed read: 0 always means "none open".
+    if let Some(counts) = snapshot.attacks {
+        let gauge = prometheus::GaugeVec::new(
+            prometheus::Opts::new(
+                "prefixd_open_attacks",
+                "Open attacks at this POP by the state of their rules, from the last read",
+            ),
+            &["pop", "coverage"],
+        )
+        .expect("valid open attacks gauge");
+        for (coverage, count) in counts {
+            gauge
+                .with_label_values(&[state.settings.pop.as_str(), coverage.as_str()])
+                .set(count as f64);
+        }
+        families.extend(gauge.collect());
+    }
     encode_metrics(&families)
 }
 

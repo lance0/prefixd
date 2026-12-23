@@ -200,6 +200,7 @@ pub(in crate::api::handlers) fn without_payload(event: &AttackEvent) -> AttackEv
         raw_details: None,
         outcome: Default::default(),
         ban_admission_pop: None,
+        attack_mode: None,
     }
 }
 

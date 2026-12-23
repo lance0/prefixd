@@ -861,6 +861,20 @@ export interface Event {
   port_coverage?: { omitted: number[]; refused: number[]; unknown: number[]; port_zero_reported?: boolean } | null
   /** What the detector sent beside the fields above. `_prefixd` is the controller's own. */
   raw_details?: JsonValue
+  /** The attack that this ban opened. Null for none, absent from older controllers. */
+  attack?: Attack | null
+}
+
+export interface Attack {
+  state: "open" | "ended" | "unknown"
+  /** Absent once ended. */
+  coverage?: "all" | "some" | "none" | "unknown"
+  rules_refused: number
+  rules_live: number
+  rule_expires_at?: string
+  closes_at: string
+  ended_at?: string
+  ended_by?: string
 }
 
 export interface EventDirection {
@@ -2190,6 +2204,8 @@ export interface EventQuery {
   vector?: string
   /** Comma-separated outcomes. */
   outcome?: string
+  /** Only open attacks, by comma-separated coverage. */
+  attack?: string
   limit?: number
   cursor?: string
   start?: string
@@ -2207,7 +2223,7 @@ export async function getEvents(params?: EventQuery): Promise<EventsResponse> {
 
   if (params?.end) searchParams.set("end", params.end)
 
-  for (const name of ["q", "source", "vector", "outcome"] as const) {
+  for (const name of ["q", "source", "vector", "outcome", "attack"] as const) {
     if (params?.[name] !== undefined) searchParams.set(name, params[name])
   }
 
@@ -3258,6 +3274,8 @@ export interface SourceConfig {
   confidence_mapping: Record<string, number>
   mode?: SourceMode
   match_dimensions?: MatchDimension[]
+  /** The source reports the end of each attack. Missing or null means off. */
+  reports_end?: boolean | null
 }
 
 export interface WebhookFieldMap {

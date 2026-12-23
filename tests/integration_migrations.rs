@@ -768,6 +768,41 @@ async fn migration_033_preserves_history_but_requires_fresh_corroboration() {
     }
 }
 
+/// The bans of a filled 034 database become no attacks, also with the setting on.
+#[tokio::test]
+async fn migration_035_leaves_stored_events_without_an_attack() {
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 34).await;
+    sqlx::query(
+        "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, ban_admission_pop)
+         SELECT gen_random_uuid(), n::text, 'fastnetmon', now(), now(), '203.0.113.10',
+                'udp_flood', 'ban', 'iad1' FROM generate_series(1, 1000) AS n",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rows = "SELECT md5(string_agg(to_jsonb(e)::text, '' ORDER BY event_id))
+                FROM (SELECT event_id, external_event_id, source, ingested_at, victim_ip, vector,
+                             action, outcome, ban_admission_pop FROM events) AS e";
+    let before: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
+
+    let ctx = common::TestContext::connect(fixture.url).await;
+    assert_eq!(recorded(&pool).await.last().unwrap().1, "open_attacks");
+    let (_, _, sql) = MIGRATIONS[34];
+    sqlx::raw_sql(sql).execute(&pool).await.expect("replay 035");
+    let after: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
+    assert_eq!(after, before);
+    let opened = "SELECT count(*) FROM events WHERE num_nonnulls(attack_mode,
+                  attack_rules_refused) > 0";
+    let opened: i64 = sqlx::query_scalar(opened).fetch_one(&pool).await.unwrap();
+    assert_eq!(opened, 0);
+    let all = prefixd::domain::AttackScope::OpenAfter(chrono::DateTime::UNIX_EPOCH);
+    let open = ctx.repo.attacks("iad1", all, chrono::Utc::now()).await;
+    assert_eq!(open.unwrap(), []);
+}
+
 async fn initialize_at_021(pool: &PgPool) {
     initialize_at(pool, 21).await;
     assert_eq!(token_schema(pool).await, (false, false));
@@ -1388,7 +1423,7 @@ async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
         (
             before.1,
             after.1,
-            &["unban_deferred_ids", "port_coverage"][..],
+            &["unban_deferred_ids", "port_coverage", "attack_"][..],
         ),
     ] {
         for (old, new) in old

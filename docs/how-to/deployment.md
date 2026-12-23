@@ -497,7 +497,7 @@ receivers:
   - name: prefixd
     webhook_configs:
       - url: "http://prefixd.internal/v1/signals/alertmanager"
-        send_resolved: true   # Enables auto-withdraw on resolve
+        send_resolved: true   # Withdraws on resolve; reports_end needs it too
         http_config:
           authorization:
             type: Bearer
@@ -562,9 +562,14 @@ window_seconds: 300
 sources:
   fastnetmon:
     weight: 1.0
+    reports_end: true
   alertmanager:
     weight: 0.8
+    reports_end: true
 ```
+
+[`reports_end`](../reference/configuration.md#open-attacks) shows an attack as
+open until its detector ends it, and alerts when it has no rule.
 
 An event that leaves its group below the effective thresholds is still recorded, with status `awaiting_corroboration` and a `reason` naming the failed comparisons; a later event that meets them has its own outcome. See [ADR 018](../adr/018-multi-signal-correlation-engine.md) and [ADR 019](../adr/019-signal-adapter-architecture.md) for design rationale.
 
@@ -1382,6 +1387,7 @@ scrape_configs:
 | `prefixd_mitigations_active` | Active mitigations |
 | `prefixd_events_ingested_total` | Events received |
 | `prefixd_events_not_owned_total{source}` | Stored bans outside customer inventory |
+| `prefixd_open_attacks{pop,coverage}` | Open attacks by the state of their rules |
 | `prefixd_announcements_total` | FlowSpec announcements |
 | `prefixd_bgp_session_up` | BGP session status |
 | `prefixd_guardrail_rejections_total` | Rejected events |

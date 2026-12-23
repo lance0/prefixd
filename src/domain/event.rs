@@ -326,6 +326,11 @@ pub struct AttackEvent {
     /// Immutable owner of a current ban; historical admission ownership is unknown.
     #[serde(skip)]
     pub ban_admission_pop: Option<String>,
+    /// Set on a new ban that opens an attack (ADR 045). Written with the event
+    /// and never read back here; `AttackRow` is the stored state.
+    #[serde(skip)]
+    #[sqlx(skip)]
+    pub attack_mode: Option<crate::config::OperationMode>,
 }
 
 /// What ingestion did with a stored event.
@@ -497,6 +502,10 @@ pub struct EventOutcomeRecord {
     #[sqlx(json(nullable))]
     #[serde(default)]
     pub port_coverage: Option<Box<PortCoverage>>,
+    /// Rules this answer refused, stored only for an attack (ADR 045).
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub rules_refused: u16,
 }
 
 impl EventOutcomeRecord {
@@ -506,6 +515,7 @@ impl EventOutcomeRecord {
             outcome_reason: reason,
             outcome_mitigation_ids: mitigation_ids,
             port_coverage: None,
+            rules_refused: 0,
         }
     }
 
@@ -583,6 +593,7 @@ impl AttackEvent {
             raw_details: raw,
             outcome: EventOutcomeRecord::default(),
             ban_admission_pop: None,
+            attack_mode: None,
         }
     }
 

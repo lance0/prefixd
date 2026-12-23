@@ -225,7 +225,8 @@ refuses to run until it does. It can't be combined with
 connecting to PostgreSQL or the speaker. It loads every file startup loads and
 runs the configuration checks startup makes before opening the database,
 prints each error to stderr with its file on its own line, and exits 1 on any
-error; a clean run prints a one-line summary and exits 0. Checks that need a
+error; a clean run prints a one-line summary and exits 0. It also prints whether
+each source keeps [attacks open](configuration.md#open-attacks). Checks that need a
 live speaker or database are skipped and named in the output. Unknown keys are
 reported for each load, as startup warns about them. It can't be combined with
 `--adopt-legacy-speaker` or `--retire-dry-run-intent`; like any usage error,
