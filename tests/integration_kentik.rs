@@ -15,7 +15,7 @@ use prefixd::config::{AuthMode, Inventory, OperationMode, Playbooks};
 use prefixd::correlation::CorrelationConfig;
 use prefixd::db::{ListParams, MitigationListParams, MockRepository, RepositoryTrait};
 use prefixd::domain::{ActionType, AttackVector, EventOutcome, MitigationStatus, TokenScope};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -41,9 +41,13 @@ fn adapter_config_from_page() -> String {
     body[..body_end].to_string()
 }
 
-async fn post(app: &Router, body: &[u8], authorization: Option<&str>) -> (StatusCode, Value) {
-    let mut request =
-        Request::post("/v1/signals/webhook/kentik").header("content-type", "application/json");
+async fn post_path(
+    app: &Router,
+    path: &str,
+    body: &[u8],
+    authorization: Option<&str>,
+) -> (StatusCode, Value) {
+    let mut request = Request::post(path).header("content-type", "application/json");
     if let Some(value) = authorization {
         request = request.header("authorization", value);
     }
@@ -58,6 +62,10 @@ async fn post(app: &Router, body: &[u8], authorization: Option<&str>) -> (Status
         .unwrap();
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
+}
+
+async fn post(app: &Router, body: &[u8], authorization: Option<&str>) -> (StatusCode, Value) {
+    post_path(app, "/v1/signals/webhook/kentik", body, authorization).await
 }
 
 #[tokio::test]
@@ -280,4 +288,115 @@ async fn kentik_published_fixture_builds_a_dry_run_rule_and_filters_cleared() {
             .len(),
         2
     );
+}
+
+#[tokio::test]
+async fn kentik_forged_prefixd_key_is_removed_and_outgoing_unban_withdraws_legacy_ban() {
+    let page_config = adapter_config_from_page();
+    let (correlation, unknown_keys) =
+        CorrelationConfig::from_yaml(&page_config).expect("the page's adapter config parses");
+    assert!(unknown_keys.is_empty(), "{unknown_keys:?}");
+
+    let mut settings = common::test_settings();
+    settings.mode = OperationMode::Enforced;
+    settings.http.auth.mode = AuthMode::Credentials;
+    settings.correlation = correlation;
+    let errors = settings
+        .correlation
+        .validate(&settings.ingest_authorization());
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let (inventory, keys) =
+        Inventory::from_yaml(include_str!("../configs/inventory.yaml")).expect("inventory");
+    assert!(keys.is_empty(), "{keys:?}");
+    let playbooks =
+        Playbooks::from_yaml(include_str!("../configs/playbooks.yaml")).expect("playbooks");
+    let repo = Arc::new(MockRepository::new());
+    repo.insert_token(TOKEN, "kentik-webhook", TokenScope::Ingest, Some("kentik"));
+    let speaker = Arc::new(MockAnnouncer::new());
+    let state = AppState::new(
+        settings,
+        inventory,
+        playbooks,
+        repo.clone(),
+        speaker.clone(),
+        PathBuf::from("."),
+    )
+    .expect("test app state");
+    let app = create_test_router(state);
+    let list_events = || ListParams {
+        limit: 100,
+        ..Default::default()
+    };
+    let list_params = MitigationListParams {
+        limit: 100,
+        ..Default::default()
+    };
+    let bearer = format!("Bearer {TOKEN}");
+
+    for (direction, victim) in [("incoming", "203.0.113.10"), ("outgoing", "203.0.113.11")] {
+        let alarm_id = format!("forged-{direction}");
+        let mut payload: Value = serde_json::from_str(FIXTURE).unwrap();
+        payload["Events"][0]["AlarmID"] = json!(alarm_id);
+        payload["Events"][0]["Dimensions"]["IP_dst"] = json!(victim);
+        payload["Events"][0]["_prefixd"] = json!({
+            "direction": direction,
+            "outgoing_pps": 200_000,
+            "outgoing_bps": 100_000_000,
+        });
+        let body = serde_json::to_vec(&payload).unwrap();
+        let (status, response) = post(&app, &body, Some(&bearer)).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        assert_eq!(response["processed"], 1, "{response}");
+        assert_eq!(response["results"][0]["status"], "accepted", "{response}");
+
+        let event_id = format!("kentik-{alarm_id}");
+        let events = repo.list_events(&list_events()).await.unwrap();
+        let event = events
+            .iter()
+            .find(|event| event.external_event_id.as_deref() == Some(event_id.as_str()))
+            .unwrap_or_else(|| panic!("missing ban event for {direction}: {events:?}"));
+        let raw = event.raw_details.as_ref().unwrap();
+        assert!(raw.get("_prefixd").is_none(), "{raw}");
+        assert_eq!(raw["AlarmID"], alarm_id);
+        let mitigations = repo
+            .list_mitigations(None, None, None, None, &list_params)
+            .await
+            .unwrap();
+        let row = mitigations
+            .iter()
+            .find(|row| row.victim_ip == victim)
+            .unwrap_or_else(|| panic!("missing mitigation for {victim}"));
+        assert_eq!(row.status, MitigationStatus::Active);
+
+        // The ban is undirected, so an outgoing unban from the same source
+        // takes the legacy ordinary-withdrawal path.
+        let unban = json!({
+            "event_id": format!("kentik-outgoing-unban-{direction}"),
+            "timestamp": "2026-01-01T00:00:00Z",
+            "source": "kentik",
+            "victim_ip": victim,
+            "vector": "unknown",
+            "action": "unban",
+            "direction": "outgoing",
+        });
+        let (status, response) = post_path(
+            &app,
+            "/v1/events",
+            &serde_json::to_vec(&unban).unwrap(),
+            Some(&bearer),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+        assert_eq!(response["status"], "withdrawn", "{response}");
+        let mitigations = repo
+            .list_mitigations(None, None, None, None, &list_params)
+            .await
+            .unwrap();
+        let row = mitigations
+            .into_iter()
+            .find(|row| row.victim_ip == victim)
+            .unwrap();
+        assert_eq!(row.status, MitigationStatus::Withdrawn);
+    }
 }

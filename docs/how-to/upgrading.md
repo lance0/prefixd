@@ -1,5 +1,25 @@
 # Upgrade Guide
 
+## FastNetMon outgoing reports
+
+Upgrade every controller before replacing `scripts/prefixd-fastnetmon.sh`.
+An older controller ignores the new direction and outgoing measurements
+and can limit the sender. An old script still gets the old behavior from a
+new controller. Keep outgoing detection off until both are updated.
+
+Check playbook thresholds before switching scripts. FastNetMon Community
+bans now include `bps`, so `min_bps` can start matching. On outgoing bans
+`pps` is the incoming packet rate rather than the script's third argument
+(the outgoing rate), so `min_pps` can stop matching.
+
+Add `event.outgoing_only` to explicit destination `events` lists or the
+global list they inherit. With neither filter, delivery includes the new
+warning automatically. Before downgrading, remove this event from both
+filters and stored notification mutes. Do not resend an `outgoing_only`
+report to an older controller: it treats the report as an ordinary ban.
+[Check the host when a warning arrives](detectors/fastnetmon.md#outgoing-reports);
+PagerDuty and Opsgenie incidents need manual closure.
+
 ## Docker Compose Upgrade
 
 **From 0.30.0, replace the controller and dashboard separately.** A plain

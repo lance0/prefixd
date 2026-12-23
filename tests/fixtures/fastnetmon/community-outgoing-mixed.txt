@@ -1,0 +1,47 @@
+IP: 203.0.113.10
+Attack type: syn_flood
+Initial attack power: 200000 packets per second
+Peak attack power: 200000 packets per second
+Attack direction: outgoing
+Attack protocol: tcp
+Total incoming traffic: 460 mbps
+Total outgoing traffic: 461 mbps
+Total incoming pps: 200000 packets per second
+Total outgoing pps: 200000 packets per second
+Total incoming flows: 200000 flows per second
+Total outgoing flows: 200000 flows per second
+Incoming ip fragmented traffic: 0 mbps
+Outgoing ip fragmented traffic: 0 mbps
+Incoming ip fragmented pps: 0 packets per second
+Outgoing ip fragmented pps: 0 packets per second
+Incoming dropped traffic: 0 mbps
+Outgoing dropped traffic: 0 mbps
+Incoming dropped pps: 0 packets per second
+Outgoing dropped pps: 0 packets per second
+Incoming tcp traffic: 460 mbps
+Outgoing tcp traffic: 461 mbps
+Incoming tcp pps: 200000 packets per second
+Outgoing tcp pps: 200000 packets per second
+Incoming syn tcp traffic: 460 mbps
+Outgoing syn tcp traffic: 461 mbps
+Incoming syn tcp pps: 200000 packets per second
+Outgoing syn tcp pps: 200000 packets per second
+Incoming udp traffic: 0 mbps
+Outgoing udp traffic: 0 mbps
+Incoming udp pps: 0 packets per second
+Outgoing udp pps: 0 packets per second
+Incoming icmp traffic: 0 mbps
+Outgoing icmp traffic: 0 mbps
+Incoming icmp pps: 0 packets per second
+Outgoing icmp pps: 0 packets per second
+
+
+
+Attack traffic dump
+
+2026-10-19 14:02:00.000000 198.51.100.1:443 > 203.0.113.10:40000 protocol: tcp flags: syn frag: 0  packets: 1 size: 60 bytes ttl: 54 sample ratio: 1024
+2026-10-19 14:02:01.007919 203.0.113.10:40000 > 198.51.100.1:443 protocol: tcp flags: syn,ack frag: 0  packets: 1 size: 60 bytes ttl: 54 sample ratio: 1024
+
+
+Flow dump
+

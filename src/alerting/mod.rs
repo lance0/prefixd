@@ -6,7 +6,7 @@ mod slack;
 mod teams;
 mod telegram;
 
-use crate::domain::{Mitigation, WithdrawalRequest};
+use crate::domain::{AttackEvent, Mitigation, WithdrawalRequest};
 use crate::observability::{ActorType, CreationActor};
 use anyhow::Result;
 use futures_util::future::join_all;
@@ -79,6 +79,9 @@ pub enum AlertEventType {
     MitigationWithdrawn,
     #[serde(rename = "mitigation.expired")]
     MitigationExpired,
+    /// A ban skipped because the detector reported it as outgoing only.
+    #[serde(rename = "event.outgoing_only")]
+    OutgoingOnly,
     // Never emitted: prefixd sends no configuration-reload or guardrail alert.
     // Kept so stored destination filters and notification mutes that list them
     // still parse; the editor and preferences no longer offer them.
@@ -108,6 +111,7 @@ impl AlertEventType {
         Self::MitigationCreated,
         Self::MitigationWithdrawn,
         Self::MitigationExpired,
+        Self::OutgoingOnly,
         Self::ConfigReloaded,
         Self::GuardrailRejected,
     ];
@@ -117,6 +121,7 @@ impl AlertEventType {
         "mitigation.created",
         "mitigation.withdrawn",
         "mitigation.expired",
+        "event.outgoing_only",
         "config.reloaded",
         "guardrail.rejected",
     ];
@@ -128,6 +133,7 @@ impl std::fmt::Display for AlertEventType {
             Self::MitigationCreated => write!(f, "mitigation.created"),
             Self::MitigationWithdrawn => write!(f, "mitigation.withdrawn"),
             Self::MitigationExpired => write!(f, "mitigation.expired"),
+            Self::OutgoingOnly => write!(f, "event.outgoing_only"),
             Self::ConfigReloaded => write!(f, "config.reloaded"),
             Self::GuardrailRejected => write!(f, "guardrail.rejected"),
             Self::Test => write!(f, "test"),
@@ -307,6 +313,28 @@ impl Alert {
             self.message = format!("{} — dry run, not announced", self.message);
         }
         self
+    }
+
+    /// A ban skipped as outgoing only, with the stored reason that names both
+    /// incoming and outgoing rates. Some detectors, such as FastNetMon
+    /// Community, report the host once and stay silent until its ban ends, so
+    /// the alert asks for a person to look at the host; PagerDuty and Opsgenie
+    /// key the incident by the event ID and leave it open for a person to
+    /// close.
+    pub fn outgoing_only(event: &AttackEvent, reason: &str) -> Self {
+        let reason = reason.trim_end_matches('.');
+        Self {
+            event_type: AlertEventType::OutgoingOnly,
+            severity: AlertSeverity::Warning,
+            title: "Outgoing-only Report".into(),
+            message: format!(
+                "Outgoing-only report from {} for {}: {reason}. Some detectors, such as FastNetMon Community, report this host once and stay silent until its ban ends, so a later incoming attack may go unreported.",
+                event.source, event.victim_ip
+            ),
+            victim_ip: Some(event.victim_ip.clone()),
+            incident_id: Some(event.event_id.to_string()),
+            ..Self::empty()
+        }
     }
 
     pub fn test_alert() -> Self {
@@ -2160,6 +2188,10 @@ mod tests {
             AlertEventType::MitigationExpired.to_string(),
             "mitigation.expired"
         );
+        assert_eq!(
+            AlertEventType::OutgoingOnly.to_string(),
+            "event.outgoing_only"
+        );
         assert_eq!(AlertEventType::Test.to_string(), "test");
     }
 
@@ -2416,6 +2448,7 @@ mod tests {
         let dest = test_dest();
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
         assert!(!svc.should_send(&dest, &AlertEventType::MitigationExpired));
+        assert!(!svc.should_send(&dest, &AlertEventType::OutgoingOnly));
     }
 
     #[test]
@@ -2451,6 +2484,133 @@ mod tests {
         let dest = test_dest(); // events: vec![] -> inherits global
         assert!(svc.should_send(&dest, &AlertEventType::MitigationCreated));
         assert!(!svc.should_send(&dest, &AlertEventType::MitigationExpired));
+    }
+
+    fn outgoing_event() -> AttackEvent {
+        let input: crate::domain::AttackEventInput = serde_json::from_value(serde_json::json!({
+            "timestamp": "2026-12-22T12:00:00Z",
+            "source": "fastnetmon",
+            "victim_ip": "203.0.113.10",
+            "vector": "udp_flood"
+        }))
+        .unwrap();
+        let mut event = AttackEvent::from_input(input);
+        event.event_id = uuid::Uuid::parse_str("6f1c2a7e-0d4b-4d8e-9a51-3c2b7f0e8d11").unwrap();
+        event
+    }
+
+    #[test]
+    fn outgoing_only_is_filterable_and_needs_opt_in_on_explicit_lists() {
+        let dest = test_dest();
+        let svc = AlertingService::default();
+        assert!(svc.should_send(&dest, &AlertEventType::OutgoingOnly));
+        let global_filtered = AlertingService::new(AlertingConfig {
+            destinations: vec![],
+            events: vec![AlertEventType::MitigationCreated],
+        });
+        assert!(!global_filtered.should_send(&dest, &AlertEventType::OutgoingOnly));
+        let explicit = DestinationConfig::Slack {
+            webhook_url: "https://hooks.slack.com/test".into(),
+            webhook_url_env: None,
+            channel: None,
+            events: vec![AlertEventType::MitigationCreated],
+            operations: false,
+        };
+        assert!(!global_filtered.should_send(&explicit, &AlertEventType::OutgoingOnly));
+        assert_eq!(
+            serde_json::from_value::<AlertEventType>(serde_json::json!("event.outgoing_only"))
+                .unwrap(),
+            AlertEventType::OutgoingOnly
+        );
+        assert!(AlertEventType::ALL_STRINGS.contains(&"event.outgoing_only"));
+        let (config, _) = AlertingConfig::from_yaml(
+            "destinations:\n  - type: generic\n    url: https://hooks.example.com/x\n    events: [event.outgoing_only]\n",
+        ).unwrap();
+        assert!(
+            global_filtered.should_send(&config.destinations[0], &AlertEventType::OutgoingOnly)
+        );
+    }
+
+    #[test]
+    fn outgoing_only_message_names_source_address_rates_and_silence() {
+        let event = outgoing_event();
+        let alert = Alert::outgoing_only(
+            &event,
+            "incoming 300 pps / 240000 bps, outgoing 200000 pps / 160000000 bps",
+        );
+        assert_eq!(alert.event_type, AlertEventType::OutgoingOnly);
+        assert_eq!(alert.severity.label(), "warning");
+        assert_eq!(alert.victim_ip.as_deref(), Some("203.0.113.10"));
+        let event_id = event.event_id.to_string();
+        assert_eq!(alert.incident_id.as_deref(), Some(event_id.as_str()));
+        assert!(alert.mitigation_id.is_none());
+        assert!(!alert.resolves());
+        for needle in [
+            "fastnetmon",
+            "203.0.113.10",
+            "incoming 300 pps / 240000 bps",
+            "outgoing 200000 pps / 160000000 bps",
+            "Some detectors, such as FastNetMon Community, report this host once",
+        ] {
+            assert!(
+                alert.message.contains(needle),
+                "{needle}: {}",
+                alert.message
+            );
+        }
+        let generic = serde_json::to_value(&alert).unwrap();
+        assert_eq!(generic["event_type"], "event.outgoing_only");
+        assert_eq!(generic["severity"], "warning");
+        assert_eq!(generic["victim_ip"], "203.0.113.10");
+        assert_eq!(generic["incident_id"], event_id.as_str());
+        for payload in [
+            slack::build_payload(&alert, None).to_string(),
+            discord::build_payload(&alert).to_string(),
+            teams::build_payload(&alert).to_string(),
+            telegram::build_message(&alert),
+            pagerduty::build_payload(&alert, "key").to_string(),
+            opsgenie::build_payload(&alert).to_string(),
+            generic.to_string(),
+        ] {
+            for needle in [
+                "fastnetmon",
+                "203.0.113.10",
+                "Some detectors, such as FastNetMon Community, report this host once",
+            ] {
+                assert!(payload.contains(needle), "{needle}: {payload}");
+            }
+            assert!(payload.contains("200000 pps"), "{payload}");
+        }
+    }
+
+    #[test]
+    fn outgoing_only_pagerduty_and_opsgenie_key_by_event_id_and_left_open() {
+        let event = outgoing_event();
+        let alert = Alert::outgoing_only(&event, "incoming 0 pps, outgoing 1 pps");
+        let key = event.event_id.to_string();
+        let pd = pagerduty::build_requests(&alert, "routing");
+        assert_eq!(pd.len(), 1);
+        assert_eq!(pd[0]["event_action"], "trigger");
+        assert_eq!(pd[0]["dedup_key"], key.as_str());
+        assert_eq!(pd[0]["payload"]["severity"], "warning");
+        let ops = opsgenie::build_requests(&alert, "us");
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].action, opsgenie::Action::Create);
+        assert_eq!(ops[0].payload["alias"], key.as_str());
+        assert_eq!(ops[0].payload["priority"], "P3");
+        // A different report gets its own key, so an old open incident cannot
+        // swallow it.
+        let mut next = outgoing_event();
+        next.event_id = uuid::Uuid::new_v4();
+        let next = Alert::outgoing_only(&next, "incoming 0 pps, outgoing 1 pps");
+        assert_ne!(
+            pagerduty::build_payload(&next, "routing")["dedup_key"],
+            pd[0]["dedup_key"]
+        );
+        assert_ne!(
+            opsgenie::build_payload(&next)["alias"],
+            ops[0].payload["alias"]
+        );
     }
 
     /// Building the client fails when no CA certificate loads. That must fail

@@ -98,6 +98,9 @@ fn sample_mitigation(
 fn ban_event(source: &str, victim: &str) -> AttackEvent {
     AttackEvent::from_input(AttackEventInput {
         event_id: Some(format!("policy-decision-{}", Uuid::new_v4())),
+        direction: None,
+        outgoing_pps: None,
+        outgoing_bps: None,
         timestamp: Utc::now(),
         source: source.into(),
         victim_ip: victim.into(),
@@ -167,7 +170,12 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
         &stored,
     );
     let live = repo
-        .list_live_by_victim_and_source(victim, &mitigation.pop, "fastnetmon", false)
+        .list_live_by_victim_and_source(
+            victim,
+            &mitigation.pop,
+            "fastnetmon",
+            crate::db::LiveRules::All,
+        )
         .await
         .unwrap();
     assert_eq!(live.len(), 1);
