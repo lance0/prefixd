@@ -2921,6 +2921,9 @@ warnings; no configuration or database migration is required.
 
 ## Controller fence and rolling deploys
 
+For a permanent standby, database promotion and recovery from a dump, follow
+[Failover, backup and restore](failover-and-backup.md).
+
 Each controller derives a stable owner, `prefixd.<pop>.<hash>`, from its POP and
 registered speaker target, and holds a PostgreSQL session advisory lock keyed on
 it ([ADR 042](../adr/042-controller-fence.md)). The lock lives on one
@@ -2979,10 +2982,10 @@ connecting to the speaker.
 - **Connection.** The connection must be direct or through a session-mode
   pooler. See [deployment](deployment.md#controller-fence-connection).
 
-The fence does not replace the one-controller rule. It sees only controllers
+The fence does not replace the single-writer rule. It sees only controllers
 that share one database, it is keyed on the POP and target so changing either
 changes the lock, and it does not stop other tools writing to the speaker. Keep
-one controller per POP and speaker target, and follow the
+one active controller per POP and speaker target, and follow the
 [drained target transfer](#drained-target-transfer) before changing the POP or
 target.
 
@@ -2999,7 +3002,7 @@ enforced mode makes them eligible for retry. Requests originally made in dry-run
 remain local simulations. Existing queue rows conservatively require a real
 deletion.
 
-Run one controller per POP/speaker target. The in-process lifecycle mutex
+Run one active controller per POP/speaker target. The in-process lifecycle mutex
 releases between scheduler rules so operator requests can proceed between
 repairs. Across processes, the
 [controller fence](#controller-fence-and-rolling-deploys) keeps a second
