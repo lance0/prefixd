@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Check FlowSpec playbook TTLs](docs/how-to/upgrading.md#check-flowspec-playbook-ttls).**
+  Run the new `prefixd --check` before upgrading. An enforced step outside
+  admission limits now blocks reload and save. Startup warns instead.
 - **[Upgrade controllers before the FastNetMon script](docs/how-to/upgrading.md#fastnetmon-outgoing-reports).**
   Check `min_bps` and `min_pps` against the new Community rates.
   Add `event.outgoing_only` to explicit alert filters. Before downgrading,
@@ -882,6 +885,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report FlowSpec playbook TTL conflicts in `prefixdctl status` and
+  authenticated health detail. The FastNetMon guide now pairs the police
+  step with a timer limit that permits it.
 - **[Outgoing reports](docs/reference/api.md#outgoing-reports) no longer limit
   the sender** when incoming traffic is below a tenth of outgoing traffic in
   both packets and bits. Check the warning: FastNetMon Community may not

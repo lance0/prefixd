@@ -1,5 +1,19 @@
 # Upgrade Guide
 
+## Check FlowSpec playbook TTLs
+
+Before upgrading, run the new binary's `prefixd --check --config /etc/prefixd`
+against the files for each POP. A FlowSpec TTL outside the admission limits
+now names the playbook, step, value and setting. Shorten or lengthen the step
+to fit, or review capacity before raising the limit. For FastNetMon Community,
+[check the ban window and quotas](detectors/fastnetmon.md#cover-the-community-ban-window).
+
+An enforced conflict blocks reload and dashboard saves. Reload checks the
+candidate playbooks against both the running limits and `prefixd.yaml` on
+disk. Restart to apply changed limits. Startup still serves other playbooks:
+`prefixdctl status` and the log warn about conflicts, and admission still
+refuses an affected rule. Observing steps warn without blocking a save.
+
 ## FastNetMon outgoing reports
 
 Upgrade every controller before replacing `scripts/prefixd-fastnetmon.sh`.

@@ -102,6 +102,59 @@ fn check(directory: &Path) -> Output {
         .unwrap()
 }
 
+#[test]
+fn flowspec_ttl_check_uses_admission_limits_for_every_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let books = "playbooks:
+  - name: reflectors
+    mode: enforce
+    match: {vector: udp_amplification}
+    steps:
+      - {action: police, rate_bps: 5000000, ttl_seconds: 60}
+      - ttl_seconds: 120
+        rules:
+          - match: {src_ports: from_event}
+            action: discard
+";
+    for (config, key, limit) in [
+        (
+            SHIPPED.replace("max_ttl_seconds: 1800", "max_ttl_seconds: 110"),
+            "timers.max_ttl_seconds",
+            110,
+        ),
+        (
+            SHIPPED.replace("guardrails:", "guardrails:\n  min_ttl_seconds: 90"),
+            "guardrails.min_ttl_seconds",
+            90,
+        ),
+        (
+            SHIPPED.replace("guardrails:", "guardrails:\n  max_lifetime_seconds: 100"),
+            "guardrails.max_lifetime_seconds",
+            100,
+        ),
+    ] {
+        write_directory(dir.path(), &config);
+        for observe in [false, true] {
+            std::fs::write(
+                dir.path().join("playbooks.yaml"),
+                books.replace("enforce", if observe { "observe" } else { "enforce" }),
+            )
+            .unwrap();
+            let output = check(dir.path());
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.success(), observe, "{stderr}");
+            let value = if limit == 90 { "60" } else { "120" };
+            assert!(
+                stderr.lines().any(|line| line.contains("reflectors")
+                    && line.contains(value)
+                    && line.contains(key)
+                    && line.contains(&limit.to_string())),
+                "{stderr}"
+            );
+        }
+    }
+}
+
 /// The controller no longer reads the shared-token variable. When it is still
 /// set, `--check` and startup warn by name, neither refuses, and neither prints
 /// the value.

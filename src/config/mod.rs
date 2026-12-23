@@ -722,6 +722,14 @@ impl AppConfig {
         ));
         if let Some(playbooks) = &loaded.playbooks {
             let path = config_dir.join("playbooks.yaml");
+            for (observing, issue) in playbooks.ttl_issues(settings) {
+                let messages = if observing {
+                    &mut check.warnings
+                } else {
+                    &mut check.errors
+                };
+                messages.push(format!("{}: {issue}", path.display()));
+            }
             check.warnings.extend(
                 playbooks
                     .prefix_scope_warnings(&settings.guardrails)

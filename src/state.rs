@@ -659,7 +659,8 @@ impl AppState {
         );
         let playbooks =
             Playbooks::from_yaml(&playbooks_content).map_err(|e| invalid(playbooks_file, e))?;
-        let errors = playbooks.check_settings(&self.settings, self.announcer.capabilities());
+        let mut errors = playbooks.check_settings(&self.settings, self.announcer.capabilities());
+        errors.extend(playbooks.ttl_errors(&self.settings));
         if !errors.is_empty() {
             return Err(invalid(playbooks_file, errors.join("; ")));
         }
@@ -678,6 +679,18 @@ impl AppState {
             settings.validate_for_load(alerting_file.is_none(), correlation_file.is_none());
         if !errors.is_empty() {
             return Err(invalid(main_file, errors.join("; ")));
+        }
+        // Timer and guardrail edits take effect only on restart. The candidate
+        // must also fit the file that will be used then.
+        let errors: Vec<_> = playbooks.ttl_errors(&settings).collect();
+        if !errors.is_empty() {
+            return Err(invalid(
+                playbooks_file,
+                format!(
+                    "with limits from {main_file} on disk: {}",
+                    errors.join("; ")
+                ),
+            ));
         }
         warn_unknown(main_file, keys);
         let correlation_file = correlation_file

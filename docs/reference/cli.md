@@ -332,6 +332,8 @@ lines are human-only. A successful health read still exits 0 when status is
 When playbooks only [observe](configuration.md#observe-a-playbook-before-enforcing-it),
 status prints `Observing, installs no new rules:` with their names. JSON lists them
 in `observing_playbooks`.
+`Playbook TTL warning:` identifies each loaded FlowSpec step outside the
+running limits (`playbook_ttl_warnings` in JSON when nonempty).
 
 In dry-run mode, a simulated mitigation is local intent and is not announced.
 The FlowSpec and blackhole export summaries exclude dry-run rows, and
