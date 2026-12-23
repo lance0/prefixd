@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Replace the FastNetMon notify script](docs/how-to/upgrading.md#fastnetmon-restart-retries).**
+  Remove `EVENT_POST_ATTEMPTS` to use the full ten-minute retry window.
 - **[Check FlowSpec playbook TTLs](docs/how-to/upgrading.md#check-flowspec-playbook-ttls).**
   Run the new `prefixd --check` before upgrading. An enforced playbook whose
   first step is outside admission limits now blocks reload and save. Startup
@@ -896,6 +898,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- FastNetMon Community retries bans and unbans through controller restarts
+  and gateway failures. An unban cancels matching waiting bans, except
+  that outgoing unbans preserve incoming bans.
+  Large packet dumps no longer exceed the command-line limit. Source
+  port counts use the full dump even when the recorded text is truncated.
 - Report FlowSpec playbook TTL conflicts in `prefixdctl status` and
   authenticated health detail. The FastNetMon guide now pairs the police
   step with a timer limit that permits it.
