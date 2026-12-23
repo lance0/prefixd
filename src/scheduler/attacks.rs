@@ -1,8 +1,8 @@
-//! The open-attack pass (ADR 045): every five seconds it stores the ends that no
-//! decision stored, counts the open attacks and sends `attack.unprotected`. It
-//! changes no rule and calls no speaker.
+//! The open-attack pass (ADR 045): every five seconds it counts the open
+//! attacks, sends `attack.unprotected` and stores the ends that no decision
+//! stored. It changes no rule and calls no speaker.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,21 +10,26 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use super::operations::publish;
 use crate::alerting::UnprotectedWindow;
-use crate::config::Settings;
 use crate::correlation::CorrelationConfig;
-use crate::domain::{AttackCoverage, AttackEnd, AttackPolicy, AttackRow};
+use crate::domain::{
+    AttackCoverage, AttackEnd, AttackEnding, AttackPolicy, AttackRow, AttackScope,
+};
 use crate::error::{PrefixdError, Result};
 use crate::{fence::Turn, state::AppState};
 
 const PERIOD: Duration = Duration::from_secs(5);
-/// Bounds the read, and so how long it can hold up a ban or an unban.
-const READ_TIMEOUT: Duration = Duration::from_millis(800);
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a setting change waits for its ends, COMMIT included.
+const STORE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Bounds the read under the lifecycle lock, and so how long it can hold up a
+/// ban or an unban.
+const LOCKED_READ_TIMEOUT: Duration = Duration::from_millis(800);
 
-async fn read(state: &AppState) -> Result<Vec<AttackRow>> {
-    let deadline = Instant::now() + READ_TIMEOUT;
+async fn read(state: &AppState, scope: AttackScope<'_>, limit: Duration) -> Result<Vec<AttackRow>> {
+    let deadline = Instant::now() + limit;
     let read = async {
         let repo = state.repo.clone().for_bounded_reads(deadline)?;
-        repo.attacks(&state.settings.pop, None, state.clock.now())
+        repo.attacks(&state.settings.pop, scope, state.clock.now())
             .await
     };
     tokio::time::timeout_at(deadline, read)
@@ -32,18 +37,50 @@ async fn read(state: &AppState) -> Result<Vec<AttackRow>> {
         .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded))
 }
 
-/// This POP's open attacks. Attacks whose mode, setting or maximum age ended
-/// them are left out, and their end is stored. A failed write changes nothing:
-/// the next pass repeats it.
-pub async fn open_attacks(state: &AppState, turn: &Turn) -> Result<Vec<AttackRow>> {
-    let (policy, mut rows) = {
+/// The attacks that `events` opened, or with `None` every open one within its
+/// maximum age, and then the policy that judges them. In this order a ban of a
+/// source that was just turned on is never judged by the policy before it.
+pub(crate) async fn read_attacks(
+    state: &AppState,
+    events: Option<&[uuid::Uuid]>,
+) -> Result<(Vec<AttackRow>, AttackPolicy)> {
+    let scope = events.map_or_else(|| within_max_age(state), AttackScope::Events);
+    let rows = read(state, scope, READ_TIMEOUT).await?;
+    Ok((rows, policy(state).await))
+}
+
+fn within_max_age(state: &AppState) -> AttackScope<'static> {
+    AttackScope::OpenAfter(state.clock.now() - AttackPolicy::max_age(&state.settings))
+}
+
+async fn policy(state: &AppState) -> AttackPolicy {
+    AttackPolicy::new(&state.settings, &*state.correlation_config.read().await)
+}
+
+/// This POP's open attacks, and the ends that its mode and settings reached and
+/// no transaction has stored.
+async fn open_attacks(state: &AppState) -> Result<(Vec<AttackRow>, Vec<AttackEnding>)> {
+    let (mut rows, policy) = loop {
+        let sources = policy(state).await.sources;
+        let (rows, policy) = read_attacks(state, None).await?;
+        // A source turned on during the read had its earlier attacks ended first.
+        // These rows may still show them open.
+        if policy.sources == sources {
+            break (rows, policy);
+        }
+    };
+    let unanswered: Vec<_> = (rows.iter())
+        .filter(|row| !row.answered())
+        .map(|row| row.event_id)
+        .collect();
+    if !unanswered.is_empty() {
         // A ban holds this lock until its answer is written, so an attack
         // without one here has no ban that still runs.
         let _lifecycle = state.mitigation_lock.lock().await;
-        let correlation = state.correlation_config.read().await;
-        let policy = AttackPolicy::new(&state.settings, &correlation);
-        (policy, read(state).await?)
-    };
+        let again = read(state, AttackScope::Events(&unanswered), LOCKED_READ_TIMEOUT).await?;
+        rows.retain(AttackRow::answered);
+        rows.extend(again.into_iter().filter(|row| row.ended_at.is_none()));
+    }
     let now = state.clock.now();
     let mut ends = Vec::new();
     rows.retain(|row| match policy.due_end(row, now) {
@@ -53,53 +90,56 @@ pub async fn open_attacks(state: &AppState, turn: &Turn) -> Result<Vec<AttackRow
         }
         None => true,
     });
-    if let Err(error) = state.repo.end_attacks(&ends, Some(turn.held())).await {
-        tracing::warn!(%error, attacks = ends.len(), "the end of open attacks was not stored; the next pass repeats it");
-    }
-    Ok(rows)
+    Ok((rows, ends))
 }
 
-/// Whether a source reports the end of its attacks under one of the two only.
-pub(crate) fn reports_end_changes(
-    settings: &Settings,
+/// The sources that report the end of their attacks under `new` but not `old`.
+pub(crate) fn sources_turned_on(
+    state: &AppState,
     old: &CorrelationConfig,
     new: &CorrelationConfig,
-) -> bool {
-    AttackPolicy::new(settings, old).sources != AttackPolicy::new(settings, new).sources
+) -> HashSet<String> {
+    let old = AttackPolicy::new(&state.settings, old).sources;
+    let mut new = AttackPolicy::new(&state.settings, new).sources;
+    new.retain(|source| !old.contains(source));
+    new
 }
 
-/// Before `reports_end` changes from `old` to `new`, end the attacks of every
-/// source that does not have it in both. The caller holds the lifecycle lock and
-/// refuses the change on an error, or a later change could revive an attack.
-pub(crate) async fn end_attacks_of_changed_sources(
+/// Before these sources are turned on, end what is still open from the last time
+/// they were on. The caller refuses the change on an error, or it would revive
+/// these attacks. The sources are off, so the ends are right even if the change
+/// does not follow. A reload holds the configuration, so this must not read it.
+pub(crate) async fn end_attacks_of_sources(
     state: &AppState,
     turn: &Turn,
-    old: &CorrelationConfig,
-    new: &CorrelationConfig,
+    sources: &HashSet<String>,
 ) -> Result<()> {
-    if !reports_end_changes(&state.settings, old, new) {
+    if sources.is_empty() {
         return Ok(());
     }
-    let policy = AttackPolicy::new(&state.settings, old);
-    let sources = AttackPolicy::new(&state.settings, new).sources;
+    let rows = read(state, within_max_age(state), READ_TIMEOUT).await?;
     let now = state.clock.now();
-    let ends: Vec<_> = read(state)
-        .await?
+    let ends: Vec<_> = rows
         .into_iter()
-        .filter(|row| !(policy.sources.contains(&row.source) && sources.contains(&row.source)))
+        .filter(|row| sources.contains(&row.source))
         .map(|row| (row.event_id, AttackEnd::Setting, now))
         .collect();
-    state.repo.end_attacks(&ends, Some(turn.held())).await
+    // An unknown COMMIT refuses the change too: the next try finds the ends.
+    let store = state.repo.end_attacks(&ends, Some(turn.held()));
+    tokio::time::timeout(STORE_TIMEOUT, store)
+        .await
+        .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded))
 }
 
-async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) {
-    let rows = match open_attacks(state, turn).await {
-        Ok(rows) => rows,
+/// Count and alert. Returns the ends to store.
+async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) -> Vec<AttackEnding> {
+    let (rows, ends) = match open_attacks(state).await {
+        Ok(read) => read,
         Err(error) => {
             tracing::warn!(%error, "open attacks could not be read");
             // Neither zero nor the previous count, and no alert.
             publish(state, turn, |snapshot, _| snapshot.attacks = None);
-            return;
+            return Vec::new();
         }
     };
     let mut counts = AttackCoverage::ALL.map(|coverage| (coverage, 0));
@@ -143,6 +183,23 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) {
             state.clock.now(),
         );
     }
+    ends
+}
+
+/// Every read applies these ends already, so a failed or unknown write loses
+/// nothing: the next one repeats it.
+async fn store_ends(state: &AppState, turn: &Turn, ends: Vec<AttackEnding>) {
+    let stored = async {
+        state.repo.end_attacks(&ends, Some(turn.held())).await?;
+        let max_age = AttackPolicy::max_age(&state.settings);
+        let now = state.clock.now();
+        (state.repo)
+            .end_aged_attacks(&state.settings.pop, max_age, now, Some(turn.held()))
+            .await
+    };
+    if let Err(error) = stored.await {
+        tracing::warn!(%error, "ends of open attacks were not stored; a later pass repeats it");
+    }
 }
 
 /// Runs only while this controller holds the fence. The alert state lives for
@@ -150,6 +207,9 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) {
 pub async fn run_open_attacks(state: Arc<AppState>) {
     let mut shutdown = state.subscribe_shutdown();
     let mut fence = state.fence.subscribe();
+    // No pass waits for this write. While its COMMIT is stuck, no other starts,
+    // so it holds one connection at most.
+    let mut storing: Option<tokio::task::JoinHandle<()>> = None;
     while !state.is_shutting_down() {
         tokio::select! {
             biased;
@@ -171,7 +231,13 @@ pub async fn run_open_attacks(state: Arc<AppState>) {
                 _ = &mut lost => break,
                 _ = async {
                     ticks.tick().await;
-                    pass(&state, &turn, &mut window).await;
+                    let ends = pass(&state, &turn, &mut window).await;
+                    if storing.as_ref().is_none_or(|write| write.is_finished()) {
+                        let (state, turn) = (state.clone(), turn.clone());
+                        storing = Some(tokio::spawn(async move {
+                            store_ends(&state, &turn, ends).await;
+                        }));
+                    }
                 } => {}
             }
         }

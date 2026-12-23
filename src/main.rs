@@ -354,14 +354,6 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(prefixd::scheduler::run_withdrawal_observer(state.clone()));
     tokio::spawn(prefixd::api::handlers::run_observer(state.clone()));
     tokio::spawn(prefixd::scheduler::run_incident_evaluator(state.clone()));
-    // ADR 045: end the attacks of another mode or of a source turned off while
-    // stopped before the first request. On a failure the API still shows them as
-    // ended, and each pass repeats the write.
-    if let Ok(turn) = state.fence.begin_turn()
-        && let Err(error) = prefixd::scheduler::open_attacks(&state, &turn).await
-    {
-        tracing::warn!(%error, "open attacks could not be read at startup");
-    }
     tokio::spawn(prefixd::scheduler::run_open_attacks(state.clone()));
 
     // Start reconciliation loop

@@ -969,7 +969,7 @@ pub struct UpdateCorrelationRequest {
         (status = 403, description = "Insufficient permissions"),
         (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
         (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse),
-        (status = 503, description = "The controller is in standby or lost the fence before saving, or `reports_end` changed for a source and the end of its open attacks could not be stored; the configuration was not changed", body = ErrorResponse)
+        (status = 503, description = "The controller is in standby or lost the fence before saving, or `reports_end` was turned on for a source and the end of its earlier attacks could not be stored; the configuration was not changed", body = ErrorResponse)
     )
 )]
 pub async fn update_correlation_config(
@@ -1003,51 +1003,41 @@ pub async fn update_correlation_config(
     } = body;
 
     // Hold the write guard across save and publish, as reload does, so a
-    // concurrent reload cannot publish the file this edit replaced. Only a
-    // changed `reports_end` also needs the lifecycle lock, taken first as in
-    // reload: no ban may open an attack between the ends below and the new
-    // configuration. Any other save must not wait for a running ban.
-    let mut lifecycle_guard = None;
+    // concurrent reload cannot publish the file this edit replaced.
+    let correlation_path = state.correlation_path();
+    let mut ended = false;
     let mut correlation_guard = loop {
         let guard = state.correlation_config.write().await;
-        if lifecycle_guard.is_some()
-            || !crate::scheduler::reports_end_changes(&state.settings, &guard, &new_config)
+        if let Err(error) =
+            state.check_config_revision("correlation", &revision, &guard, &correlation_path)
         {
+            return Ok(config_revision_refused("correlation", error));
+        }
+
+        // Validate config
+        let errors = new_config.validate(&state.settings.ingest_authorization());
+        if !errors.is_empty() {
+            return Ok(validation_failed(errors));
+        }
+
+        if let Err(error) = turn.ensure_request() {
+            return Ok(AppError(error).into_response());
+        }
+        let turned_on = crate::scheduler::sources_turned_on(&state, &guard.value, &new_config);
+        if ended || turned_on.is_empty() {
             break guard;
         }
+        // Not under the guard: every ban reads this configuration. The checks
+        // above then run again.
         drop(guard);
-        lifecycle_guard = Some(state.mitigation_lock.lock().await);
+        if let Err(error) =
+            crate::scheduler::end_attacks_of_sources(&state, &turn, &turned_on).await
+        {
+            tracing::warn!(target: "prefixd::api::handlers", %error, "the earlier attacks of a source to be turned on were not ended");
+            return Ok(AppError(error).into_response());
+        }
+        ended = true;
     };
-    let correlation_path = state.correlation_path();
-    if let Err(error) = state.check_config_revision(
-        "correlation",
-        &revision,
-        &correlation_guard,
-        &correlation_path,
-    ) {
-        return Ok(config_revision_refused("correlation", error));
-    }
-
-    // Validate config
-    let errors = new_config.validate(&state.settings.ingest_authorization());
-    if !errors.is_empty() {
-        return Ok(validation_failed(errors));
-    }
-
-    if let Err(error) = turn.ensure_request() {
-        return Ok(AppError(error).into_response());
-    }
-    if let Err(error) = crate::scheduler::end_attacks_of_changed_sources(
-        &state,
-        &turn,
-        &correlation_guard.value,
-        &new_config,
-    )
-    .await
-    {
-        tracing::warn!(target: "prefixd::api::handlers", %error, "open attacks of the changed sources were not ended");
-        return Ok(AppError(error).into_response());
-    }
 
     // Atomic save to correlation.yaml
     let bytes = match new_config.save_with_bytes(&correlation_path) {
@@ -1068,7 +1058,6 @@ pub async fn update_correlation_config(
     let loaded_at = chrono::Utc::now();
     *state.correlation_loaded_at.write().await = loaded_at;
     drop(correlation_guard);
-    drop(lifecycle_guard);
 
     // Audit log
     let audit = AuditEntry::new(

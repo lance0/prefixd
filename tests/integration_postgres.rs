@@ -3838,7 +3838,8 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
          VALUES ('retention-pop', true, 3, now(), 'noc', 'bad detector');
          INSERT INTO automation_paused_events (pop, revision, event_id)
          VALUES ('retention-pop', 1, '00000000-0000-4000-8000-0000000000e1'),
-                ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e2');",
+                ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e2');
+         INSERT INTO attack_ends SELECT event_id, now(), 'unban' FROM events;",
     )
     .execute(&context.pool)
     .await
@@ -3913,6 +3914,16 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
             "recent-ingestion"
         ]
     );
+    // The end of a deleted attack goes with its event.
+    let ends: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT external_event_id FROM attack_ends LEFT JOIN events USING (event_id)
+         ORDER BY external_event_id",
+    )
+    .fetch_all(&context.pool)
+    .await
+    .unwrap();
+    let events: Vec<_> = events.into_iter().map(Some).collect();
+    assert_eq!(ends, events);
     let paused: Vec<i64> = sqlx::query_scalar("SELECT revision FROM automation_paused_events")
         .fetch_all(&context.pool)
         .await

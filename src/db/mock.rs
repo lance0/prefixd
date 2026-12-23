@@ -148,6 +148,9 @@ pub struct MockRepository {
     pub lose_unban_ack: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub after_event_insert: Mutex<Option<std::sync::Arc<MockPause>>>,
+    /// Between the read of attacks and its answer.
+    #[cfg(test)]
+    pub after_attack_read: Mutex<Option<std::sync::Arc<MockPause>>>,
     #[cfg(test)]
     pub before_event_outcome: Mutex<Option<std::sync::Arc<MockPause>>>,
     #[cfg(test)]
@@ -377,27 +380,27 @@ fn record_ban_mitigation(events: &mut [AttackEvent], event_id: Uuid, mitigation_
 }
 
 impl MockRepository {
-    /// Open the attack of a stored ban, already ended when its end came first.
-    fn open_attack(&self, event: &AttackEvent) {
-        let Some(mode) = event.attack_mode else {
-            return;
-        };
-        let pop = event.ban_admission_pop.as_deref().unwrap_or_default();
-        let ended = (event.external_event_id.as_deref())
-            .and_then(|id| self.stored_unban(pop, &event.source, id))
-            .and_then(|unban| {
-                let events = self.events.lock().unwrap();
-                let unban = events.iter().find(|e| e.event_id == unban.event_id)?;
-                Some((unban.ingested_at, crate::domain::AttackEnd::Unban))
-            });
-        self.attacks.lock().unwrap().insert(
-            event.event_id,
-            StoredAttack {
-                mode,
-                refused: 0,
-                ended,
-            },
-        );
+    /// The stored end of an attack, or its stored unban with the same ID, which
+    /// can come before the ban.
+    fn attack_end(
+        attack: &StoredAttack,
+        ban: &AttackEvent,
+        events: &[AttackEvent],
+        unbans: &HashMap<Uuid, StoredUnban>,
+    ) -> Option<(DateTime<Utc>, crate::domain::AttackEnd)> {
+        attack.ended.or_else(|| {
+            events
+                .iter()
+                .filter(|unban| {
+                    unban.source == ban.source
+                        && unban.external_event_id == ban.external_event_id
+                        && (unbans.get(&unban.event_id)).is_some_and(|stored| {
+                            Some(&stored.pop) == ban.ban_admission_pop.as_ref()
+                        })
+                })
+                .map(|unban| (unban.ingested_at, crate::domain::AttackEnd::Unban))
+                .min_by_key(|(at, _)| *at)
+        })
     }
 
     /// End every open attack that `ends` selects.
@@ -616,6 +619,8 @@ impl MockRepository {
             before_observation: Default::default(),
             #[cfg(test)]
             after_event_insert: Default::default(),
+            #[cfg(test)]
+            after_attack_read: Default::default(),
             #[cfg(test)]
             before_event_outcome: Default::default(),
             #[cfg(test)]
@@ -1399,7 +1404,14 @@ impl RepositoryTrait for MockRepository {
             fence.ensure_epoch(epoch)?;
         }
         self.events.lock().unwrap().push(event.clone());
-        self.open_attack(event);
+        if let Some(mode) = event.attack_mode {
+            let attack = StoredAttack {
+                mode,
+                refused: 0,
+                ended: None,
+            };
+            self.attacks.lock().unwrap().insert(event.event_id, attack);
+        }
         #[cfg(test)]
         pause_once(&self.after_event_insert).await;
         Ok(())
@@ -1764,7 +1776,7 @@ impl RepositoryTrait for MockRepository {
     async fn attacks(
         &self,
         pop: &str,
-        events: Option<&[Uuid]>,
+        scope: crate::domain::AttackScope<'_>,
         now: DateTime<Utc>,
     ) -> Result<Vec<crate::domain::AttackRow>> {
         if self
@@ -1773,43 +1785,54 @@ impl RepositoryTrait for MockRepository {
         {
             return Err(PrefixdError::Internal("seeded attack read failure".into()));
         }
-        let mitigations = self.mitigations.lock().unwrap();
-        let withdrawals = self.withdrawals.lock().unwrap();
-        let stored = self.events.lock().unwrap();
-        let attacks = self.attacks.lock().unwrap();
-        let mut rows: Vec<_> = stored
-            .iter()
-            .filter(|event| event.ban_admission_pop.as_deref() == Some(pop))
-            .filter_map(|event| Some((event, attacks.get(&event.event_id)?)))
-            .filter(|(event, attack)| match events {
-                None => attack.ended.is_none(),
-                Some(ids) => ids.contains(&event.event_id),
-            })
-            .map(|(event, attack)| {
-                let linked = &event.outcome.outcome_mitigation_ids;
-                let live: Vec<_> = (mitigations.iter())
-                    .filter(|m| linked.contains(&m.mitigation_id))
-                    .filter(|m| is_live(m, &withdrawals, now))
-                    .map(|m| m.expires_at)
-                    .collect();
-                crate::domain::AttackRow {
-                    event_id: event.event_id,
-                    source: event.source.clone(),
-                    victim_ip: event.victim_ip.clone(),
-                    vector: event.vector.clone(),
-                    ingested_at: event.ingested_at,
-                    outcome: event.outcome.outcome,
-                    outcome_reason: event.outcome.outcome_reason.clone(),
-                    attack_mode: attack.mode.as_str().into(),
-                    rules_refused: attack.refused,
-                    ended_at: attack.ended.map(|(at, _)| at),
-                    ended_by: attack.ended.map(|(_, by)| by.as_str().into()),
-                    rules_linked: linked.len() as i64,
-                    rules_live: live.len() as i64,
-                    live_until: live.into_iter().min(),
-                }
-            })
-            .collect();
+        let mut rows: Vec<_> = {
+            let mitigations = self.mitigations.lock().unwrap();
+            let withdrawals = self.withdrawals.lock().unwrap();
+            let stored = self.events.lock().unwrap();
+            let attacks = self.attacks.lock().unwrap();
+            let unbans = self.unban_replays.lock().unwrap();
+            stored
+                .iter()
+                .filter(|event| event.ban_admission_pop.as_deref() == Some(pop))
+                .filter_map(|event| {
+                    let attack = attacks.get(&event.event_id)?;
+                    let ended = Self::attack_end(attack, event, &stored, &unbans);
+                    Some((event, attack, ended))
+                })
+                .filter(|(event, _, ended)| match scope {
+                    crate::domain::AttackScope::OpenAfter(time) => {
+                        ended.is_none() && event.ingested_at > time
+                    }
+                    crate::domain::AttackScope::Events(ids) => ids.contains(&event.event_id),
+                })
+                .map(|(event, attack, ended)| {
+                    let linked = &event.outcome.outcome_mitigation_ids;
+                    let live: Vec<_> = (mitigations.iter())
+                        .filter(|m| linked.contains(&m.mitigation_id))
+                        .filter(|m| is_live(m, &withdrawals, now))
+                        .map(|m| m.expires_at)
+                        .collect();
+                    crate::domain::AttackRow {
+                        event_id: event.event_id,
+                        source: event.source.clone(),
+                        victim_ip: event.victim_ip.clone(),
+                        vector: event.vector.clone(),
+                        ingested_at: event.ingested_at,
+                        outcome: event.outcome.outcome,
+                        outcome_reason: event.outcome.outcome_reason.clone(),
+                        attack_mode: attack.mode.as_str().into(),
+                        rules_refused: attack.refused,
+                        ended_at: ended.map(|(at, _)| at),
+                        ended_by: ended.map(|(_, by)| by.as_str().into()),
+                        rules_linked: linked.len() as i64,
+                        rules_live: live.len() as i64,
+                        live_until: live.into_iter().min(),
+                    }
+                })
+                .collect()
+        };
+        #[cfg(test)]
+        pause_once(&self.after_attack_read).await;
         rows.sort_by_key(|row| (row.ingested_at, row.event_id));
         Ok(rows)
     }
@@ -1837,6 +1860,33 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
+    async fn end_aged_attacks(
+        &self,
+        pop: &str,
+        max_age: chrono::TimeDelta,
+        now: DateTime<Utc>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        let old = self
+            .attacks(
+                pop,
+                crate::domain::AttackScope::OpenAfter(DateTime::UNIX_EPOCH),
+                now,
+            )
+            .await?;
+        let ends: Vec<_> = (old.iter())
+            .map(|row| {
+                (
+                    row.event_id,
+                    crate::domain::AttackEnd::MaxAge,
+                    row.ingested_at + max_age,
+                )
+            })
+            .filter(|(_, _, limit)| *limit <= now)
+            .collect();
+        self.end_attacks(&ends, fence).await
+    }
+
     async fn lost_rules(
         &self,
         pop: &str,
@@ -1850,6 +1900,7 @@ impl RepositoryTrait for MockRepository {
         let withdrawals = self.withdrawals.lock().unwrap();
         let events = self.events.lock().unwrap();
         let attacks = self.attacks.lock().unwrap();
+        let unbans = self.unban_replays.lock().unwrap();
         let mut lost = Vec::new();
         for event in events.iter().filter(|event| {
             event.ban_admission_pop.as_deref() == Some(pop)
@@ -1860,8 +1911,10 @@ impl RepositoryTrait for MockRepository {
                         | crate::domain::EventOutcome::Extended
                         | crate::domain::EventOutcome::DryRun
                 )
-                && (attacks.get(&event.event_id))
-                    .is_some_and(|attack| attack.mode == mode && attack.ended.is_none())
+                && (attacks.get(&event.event_id)).is_some_and(|attack| {
+                    attack.mode == mode
+                        && Self::attack_end(attack, event, &events, &unbans).is_none()
+                })
         }) {
             for rule in mitigations.iter().filter(|m| {
                 (event.outcome.outcome_mitigation_ids).contains(&m.mitigation_id)

@@ -795,10 +795,11 @@ async fn migration_035_leaves_stored_events_without_an_attack() {
     let after: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
     assert_eq!(after, before);
     let opened = "SELECT count(*) FROM events WHERE num_nonnulls(attack_mode,
-                  attack_rules_refused, attack_ended_at, attack_ended_by) > 0";
+                  attack_rules_refused) > 0";
     let opened: i64 = sqlx::query_scalar(opened).fetch_one(&pool).await.unwrap();
     assert_eq!(opened, 0);
-    let open = ctx.repo.attacks("iad1", None, chrono::Utc::now()).await;
+    let all = prefixd::domain::AttackScope::OpenAfter(chrono::DateTime::UNIX_EPOCH);
+    let open = ctx.repo.attacks("iad1", all, chrono::Utc::now()).await;
     assert_eq!(open.unwrap(), []);
 }
 

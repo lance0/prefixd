@@ -305,7 +305,8 @@ async fn open_attack(ctx: &TestContext, victim: &str) {
 
 async fn ended_by(ctx: &TestContext, victim: &str) -> Option<String> {
     sqlx::query_scalar(
-        "SELECT attack_ended_by FROM events WHERE victim_ip = $1 AND attack_mode IS NOT NULL",
+        "SELECT ended_by FROM events LEFT JOIN attack_ends USING (event_id)
+         WHERE victim_ip = $1 AND attack_mode IS NOT NULL",
     )
     .bind(victim)
     .fetch_one(&ctx.pool)
@@ -313,25 +314,24 @@ async fn ended_by(ctx: &TestContext, victim: &str) -> Option<String> {
     .unwrap()
 }
 
-/// A failed end undoes only itself: the entry is stored and the controller starts.
+/// The import waits for no event: the controller starts although one is held.
 #[tokio::test]
-async fn the_first_import_ends_attacks_and_a_failed_end_never_stops_it() {
-    for (locked, end) in [(false, Some("safelist")), (true, None)] {
-        let ctx = TestContext::new().await;
-        open_attack(&ctx, "203.0.113.10").await;
-        let mut blocker = ctx.pool.begin().await.unwrap();
-        if locked {
-            sqlx::query("SELECT 1 FROM events FOR UPDATE")
-                .execute(&mut *blocker)
-                .await
-                .unwrap();
-        }
-        let active = configured(&ctx, true, SLOW, SLOW, &[EXEMPT.into()]).await;
-        assert!(active.fence.is_active());
-        assert!(ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
-        blocker.rollback().await.unwrap();
-        assert_eq!(ended_by(&ctx, "203.0.113.10").await.as_deref(), end);
-    }
+async fn the_first_import_ends_attacks_and_waits_for_no_event() {
+    let ctx = TestContext::new().await;
+    open_attack(&ctx, "203.0.113.10").await;
+    open_attack(&ctx, "203.0.113.11").await;
+    let mut holder = ctx.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM events FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let active = configured(&ctx, true, SLOW, SLOW, &[EXEMPT.into()]).await;
+    assert!(active.fence.is_active());
+    assert!(ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
+    let end = ended_by(&ctx, "203.0.113.10").await;
+    assert_eq!(end.as_deref(), Some("safelist"));
+    assert_eq!(ended_by(&ctx, "203.0.113.11").await, None);
+    holder.rollback().await.unwrap();
 }
 
 #[tokio::test]

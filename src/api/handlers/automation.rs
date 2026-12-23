@@ -437,8 +437,7 @@ pub async fn review_automation(
 ) -> Result<Response, StatusCode> {
     require_role(&principal, OperatorRole::Viewer)?;
     let deadline = tokio::time::Instant::now() + READ_TIMEOUT;
-    let max_age =
-        AttackPolicy::new(&state.settings, &*state.correlation_config.read().await).max_age;
+    let max_age = AttackPolicy::max_age(&state.settings);
     let reads = async {
         let repo = state.repo.clone().for_bounded_reads(deadline)?;
         let pop = &state.settings.pop;

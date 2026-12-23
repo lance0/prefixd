@@ -841,14 +841,10 @@ impl AppState {
                 return Err(ReloadError::Unconfirmed(review));
             }
         }
-        // A refused reload changes nothing, so this follows the review.
-        crate::scheduler::end_attacks_of_changed_sources(
-            self,
-            turn,
-            &correlation_guard.value,
-            &correlation,
-        )
-        .await?;
+        // ADR 045. A refused reload changes nothing, so this follows the review.
+        let turned_on =
+            crate::scheduler::sources_turned_on(self, &correlation_guard.value, &correlation);
+        crate::scheduler::end_attacks_of_sources(self, turn, &turned_on).await?;
 
         // Take the remaining guards, then publish without any further await.
         let mut inventory_loaded_at = self.inventory_loaded_at.write().await;

@@ -4476,17 +4476,14 @@ pub async fn list_events(
         end,
     };
 
-    let ids = match &coverages {
+    // A filtered page shows the attacks as the filter saw them.
+    let mut attacks = match &coverages {
         None => None,
-        Some(wanted) => Some(
-            attack_views(&state, None)
-                .await
-                .map_err(internal_error)?
-                .into_iter()
-                .filter(|(_, view)| view.coverage.is_some_and(|c| wanted.contains(&c)))
-                .map(|(id, _)| id)
-                .collect(),
-        ),
+        Some(wanted) => {
+            let mut open = attack_views(&state, None).await.map_err(internal_error)?;
+            open.retain(|_, view| view.coverage.is_some_and(|c| wanted.contains(&c)));
+            Some(open)
+        }
     };
     let mut events = state
         .repo
@@ -4496,7 +4493,7 @@ pub async fn list_events(
             source: filters.source,
             vector: filters.vector,
             outcomes,
-            ids,
+            ids: attacks.as_ref().map(|open| open.keys().copied().collect()),
         })
         .await
         .map_err(internal_error)?;
@@ -4512,14 +4509,19 @@ pub async fn list_events(
     } else {
         None
     };
-    let bans: Vec<Uuid> = events
-        .iter()
-        .filter(|event| event.action == "ban")
-        .map(|event| event.event_id)
-        .collect();
-    let mut attacks = attack_views(&state, Some(&bans))
-        .await
-        .map_err(internal_error)?;
+    if attacks.is_none() {
+        let bans: Vec<Uuid> = events
+            .iter()
+            .filter(|event| event.action == "ban")
+            .map(|event| event.event_id)
+            .collect();
+        attacks = Some(
+            attack_views(&state, Some(&bans))
+                .await
+                .map_err(internal_error)?,
+        );
+    }
+    let mut attacks = attacks.unwrap_or_default();
     let events: Vec<_> = events
         .into_iter()
         .map(|event| ListedEvent {
@@ -4545,10 +4547,8 @@ async fn attack_views(
     if events.is_some_and(<[_]>::is_empty) {
         return Ok(Default::default());
     }
+    let (rows, policy) = crate::scheduler::read_attacks(state, events).await?;
     let now = state.clock.now();
-    let rows = state.repo.attacks(&state.settings.pop, events, now).await?;
-    let policy =
-        crate::domain::AttackPolicy::new(&state.settings, &*state.correlation_config.read().await);
     let unanswered = state
         .observations
         .current(state.fence.epoch().ok())

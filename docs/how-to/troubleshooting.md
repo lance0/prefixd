@@ -686,6 +686,11 @@ DELETE FROM automation_paused_events AS paused
 WHERE NOT EXISTS (
     SELECT 1 FROM events AS event WHERE event.event_id = paused.event_id
   );
+
+DELETE FROM attack_ends AS ended
+WHERE NOT EXISTS (
+    SELECT 1 FROM events AS event WHERE event.event_id = ended.event_id
+  );
 COMMIT;
 ```
 

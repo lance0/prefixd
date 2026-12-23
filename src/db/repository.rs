@@ -16,17 +16,67 @@ use crate::correlation::engine::{
     CorroboratingSignal, EventDimensions, SignalGroup, SignalGroupEvent, SignalGroupFilter,
 };
 use crate::domain::{
-    AccessWriter, ActingSession, ActionType, ApiToken, AttackEvent, AutomationControl,
-    AutomationGate, ClaimedOidcLogin, Mitigation, MitigationRow, MitigationStatus, NewOidcGrant,
-    NewOidcLogin, OidcGrant, OidcLoginSecrets, OperationsIncident, OperationsIncidentTransition,
-    Operator, OperatorRole, PausedEvent, Sha256Hash, SsoAccount, WithdrawalBatchOutcome,
-    WithdrawalConflict, WithdrawalRequest,
+    AccessWriter, ActingSession, ActionType, ApiToken, AttackEvent, AttackScope, AutomationControl,
+    AutomationGate, ClaimedOidcLogin, MAX_ATTACK_AGE, Mitigation, MitigationRow, MitigationStatus,
+    NewOidcGrant, NewOidcLogin, OidcGrant, OidcLoginSecrets, OperationsIncident,
+    OperationsIncidentTransition, Operator, OperatorRole, PausedEvent, Sha256Hash, SsoAccount,
+    WithdrawalBatchOutcome, WithdrawalConflict, WithdrawalRequest,
 };
 use crate::error::{ConflictCause, GuardrailError, PrefixdError, Result, UnauthorizedCause};
 use crate::observability::{ActorType, AuditEntry, CreationActor, metrics::ROW_PARSE_ERRORS};
 
 /// One pass can commit this many expired groups and this many cache rows.
 pub(crate) const EXPIRY_BATCH: i64 = 10_000;
+
+/// One pass stores this many ends of attacks that reached their maximum age.
+pub(crate) const ATTACK_END_BATCH: i64 = 10_000;
+
+/// A rule `m` that is active, before its deadline at the bound time and without
+/// a pending withdrawal, whether or not the expiry check has run (ADR 045).
+macro_rules! live_rule_sql {
+    ($now:literal) => {
+        concat!(
+            "(m.status IN ('active', 'escalated') AND m.expires_at > ",
+            $now,
+            " AND NOT EXISTS (SELECT 1 FROM withdrawal_requests pending
+                 WHERE pending.mitigation_id = m.mitigation_id AND pending.completed_at IS NULL))"
+        )
+    };
+}
+
+/// An attack `e` received after the bound time, which is a day ago at most, and
+/// without a row in `attack_ends` (ADR 045). It locks nothing.
+macro_rules! unended_sql {
+    ($after:literal) => {
+        concat!(
+            "e.attack_mode IS NOT NULL AND e.ingested_at > ",
+            $after,
+            " AND NOT EXISTS (SELECT 1 FROM attack_ends a WHERE a.event_id = e.event_id)"
+        )
+    };
+}
+
+/// A stored unban `u` with the ID of ban `e`. It ends the attack also when it was
+/// stored first, or in a transaction that did not see the ban (ADR 045).
+macro_rules! own_unban_sql {
+    () => {
+        "u.source = e.source AND u.external_event_id = e.external_event_id
+         AND u.action = 'unban' AND u.unban_pop = e.ban_admission_pop
+         AND u.unban_target_ids IS NOT NULL"
+    };
+}
+
+/// `unended_sql`, and without a stored unban of the same ID.
+macro_rules! open_attack_sql {
+    ($after:literal) => {
+        concat!(
+            unended_sql!($after),
+            " AND NOT EXISTS (SELECT 1 FROM events u WHERE ",
+            own_unban_sql!(),
+            ")"
+        )
+    };
+}
 
 pub(super) fn check_active_quota(quota_type: &str, current: u32, max: u32) -> Result<()> {
     check_room(quota_type, current, 1, max)
@@ -964,14 +1014,8 @@ impl Repository {
                 event_id, external_event_id, source, event_timestamp, ingested_at,
                 victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
                 action, raw_details, unban_pop, unban_target_ids, unban_deferred_ids, ban_admission_pop,
-                schema_version, outcome, outcome_reason, attack_mode, attack_ended_at, attack_ended_by
-            ) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 2, $20, $21,
-                     $22, ended.at, CASE WHEN ended.at IS NOT NULL THEN 'unban' END
-              -- An end stored before its ban: the attack opens already ended.
-              -- The caller holds `lock_unban_replay` for a ban that opens one.
-              FROM (SELECT min(ingested_at) AS at FROM events
-                    WHERE $22::text IS NOT NULL AND source = $3 AND external_event_id = $2
-                      AND action = 'unban' AND unban_pop = $19 AND unban_target_ids IS NOT NULL) AS ended
+                schema_version, outcome, outcome_reason, attack_mode
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 2, $20, $21, $22)
             "#,
         )
         .bind(event.event_id)
@@ -999,30 +1043,6 @@ impl Repository {
         .execute(connection)
         .await?;
         Ok(())
-    }
-
-    /// End open attacks inside the transaction of the decision that ends them
-    /// (ADR 045). The decision matters more: this runs after its writes, waits
-    /// for a locked event at most half a second, and undoes only itself when it
-    /// fails. The attack then stays open until its next end or maximum age.
-    async fn end_attacks_with(
-        tx: &mut PgConnection,
-        end: crate::domain::AttackEnd,
-        update: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
-    ) {
-        use sqlx::Connection;
-        let result: std::result::Result<_, sqlx::Error> = async {
-            let mut savepoint = tx.begin().await?;
-            sqlx::raw_sql("SET LOCAL lock_timeout = '500ms'")
-                .execute(&mut *savepoint)
-                .await?;
-            update.execute(&mut *savepoint).await?;
-            savepoint.commit().await
-        }
-        .await;
-        if let Err(error) = result {
-            tracing::warn!(%error, end = end.as_str(), "the end of open attacks was not stored");
-        }
     }
 
     async fn insert_withdrawal_on(
@@ -1767,23 +1787,73 @@ impl Repository {
         Ok(())
     }
 
-    /// The safelist has no POP, so an entry ends attacks at every POP.
-    /// Ends nothing for a prefix that is not stored.
-    pub(crate) async fn end_safelisted_attacks_on(tx: &mut PgConnection, prefixes: &[String]) {
-        Self::end_attacks_with(
-            tx,
-            crate::domain::AttackEnd::Safelist,
-            sqlx::query(
-                "UPDATE events SET attack_ended_at = $2, attack_ended_by = 'safelist'
-                 WHERE attack_mode IS NOT NULL AND attack_ended_at IS NULL
-                   AND EXISTS (SELECT 1 FROM safelist
-                               WHERE prefix = ANY($1)
-                                 AND prefixd_victim_inet(victim_ip) && prefix::inet)",
-            )
-            .bind(prefixes)
-            .bind(Utc::now()),
-        )
-        .await;
+    /// End the open attacks (ADR 045) that these safelist entries cover, in the
+    /// transaction that stores the entries. The safelist has no POP, so an entry
+    /// ends attacks at every POP. A prefix that is not stored ends nothing.
+    pub(crate) async fn end_safelisted_attacks_on(
+        tx: &mut PgConnection,
+        prefixes: &[String],
+    ) -> sqlx::Result<()> {
+        let now = Utc::now();
+        sqlx::query(concat!(
+            "INSERT INTO attack_ends (event_id, ended_at, ended_by)
+             SELECT e.event_id, $2, 'safelist' FROM events e
+             WHERE ",
+            unended_sql!("$3"),
+            " AND EXISTS (SELECT 1 FROM safelist
+                          WHERE prefix = ANY($1)
+                            AND prefixd_victim_inet(e.victim_ip) && prefix::inet)"
+        ))
+        .bind(prefixes)
+        .bind(now)
+        .bind(now - MAX_ATTACK_AGE)
+        .execute(tx)
+        .await?;
+        Ok(())
+    }
+
+    /// End the open attacks (ADR 045) that a detector's new unban selects, in the
+    /// transaction that stores the unban. An exact episode is found by its ID, any
+    /// other by its address, each in an index of its own, so neither reads the
+    /// source's other attacks.
+    async fn end_unbanned_attacks_on(
+        tx: &mut PgConnection,
+        unban: &crate::domain::ObservedUnban,
+    ) -> sqlx::Result<()> {
+        let query = match &unban.episode {
+            Some(id) => sqlx::query(concat!(
+                "INSERT INTO attack_ends (event_id, ended_at, ended_by)
+                 SELECT e.event_id, $3, 'unban' FROM events e
+                 WHERE ",
+                unended_sql!("$4"),
+                " AND e.ban_admission_pop = $1 AND e.source = $2 AND e.external_event_id = $5"
+            ))
+            .bind(&unban.pop)
+            .bind(&unban.source)
+            .bind(unban.at)
+            .bind(unban.at - MAX_ATTACK_AGE)
+            .bind(id),
+            None => sqlx::query(concat!(
+                "INSERT INTO attack_ends (event_id, ended_at, ended_by)
+                 SELECT e.event_id, $3, 'unban' FROM events e
+                 WHERE ",
+                unended_sql!("$4"),
+                " AND e.ban_admission_pop = $1 AND e.source = $2
+                  AND prefixd_victim_inet(e.victim_ip) = prefixd_victim_inet($5)
+                  AND e.vector = ANY($6)
+                  AND (NOT $7 OR (e.raw_details #>> '{_prefixd,direction}')
+                       IS DISTINCT FROM 'incoming')"
+            ))
+            .bind(&unban.pop)
+            .bind(&unban.source)
+            .bind(unban.at)
+            .bind(unban.at - MAX_ATTACK_AGE)
+            .bind(&unban.victim_ip)
+            .bind(unban.vectors())
+            .bind(unban.outgoing),
+        };
+        query.execute(tx).await?;
+        Ok(())
     }
 }
 
@@ -1793,19 +1863,6 @@ impl Repository {
 /// rows reference their persisted event; manual CIDRs do not. `NULLIF` keeps
 /// the cast safe whatever order the planner evaluates the predicates in.
 const ACTIVE_DETECTOR_PREFIX_BY_CUSTOMER: &str = "SELECT COUNT(*) FROM mitigations m WHERE m.action_type != 'blackhole' AND m.customer_id = $1 AND m.status IN ('active', 'escalated') AND masklen(NULLIF(m.match_json::jsonb->>'dst_prefix', '')::inet) < CASE WHEN family(NULLIF(m.match_json::jsonb->>'dst_prefix', '')::inet) = 6 THEN 128 ELSE 32 END AND EXISTS (SELECT 1 FROM events e WHERE e.event_id = m.triggering_event_id)";
-
-/// A rule `m` that is active, before its deadline at the bound time and without
-/// a pending withdrawal, whether or not the expiry check has run (ADR 045).
-macro_rules! live_rule_sql {
-    ($now:literal) => {
-        concat!(
-            "(m.status IN ('active', 'escalated') AND m.expires_at > ",
-            $now,
-            " AND NOT EXISTS (SELECT 1 FROM withdrawal_requests pending
-                 WHERE pending.mitigation_id = m.mitigation_id AND pending.completed_at IS NULL))"
-        )
-    };
-}
 
 const ACTIVE_MITIGATIONS: &str = "SELECT * FROM mitigations WHERE ($1::text IS NULL OR pop = $1) AND status IN ('active', 'escalated')";
 const PENDING_WITHDRAWALS: &str = "SELECT * FROM withdrawal_requests WHERE completed_at IS NULL AND ($1::text IS NULL OR pop = $1) ORDER BY requested_at, operation_id";
@@ -2148,16 +2205,6 @@ impl RepositoryTrait for Repository {
                 "event insert timed out",
                 async |db| {
                     let mut tx = db.write_transaction(5000, 5000).await?;
-                    // ADR 045: the end of this attack can still be committing
-                    // after its request timed out. With the lock of that unban,
-                    // the insert sees the end, or the unban sees this ban. It is
-                    // the first lock here, as in every transaction that takes it.
-                    if event.attack_mode.is_some()
-                        && let Some(pop) = event.ban_admission_pop.as_deref()
-                    {
-                        let id = event.external_event_id.as_deref();
-                        Self::lock_unban_replay(&mut tx, pop, &event.source, id).await?;
-                    }
                     Self::insert_event_on(&mut tx, event, None).await?;
                     Ok(tx)
                 },
@@ -2418,27 +2465,7 @@ impl RepositoryTrait for Repository {
         }
         Self::insert_event_on(&mut tx, event, Some((pop, target_ids, &deferred_ids))).await?;
         if let Some(unban) = ends {
-            Self::end_attacks_with(
-                &mut tx,
-                crate::domain::AttackEnd::Unban,
-                sqlx::query(
-                    "UPDATE events SET attack_ended_at = $4, attack_ended_by = 'unban'
-                     WHERE attack_mode IS NOT NULL AND attack_ended_at IS NULL
-                       AND ban_admission_pop = $1 AND source = $2
-                       AND CASE WHEN $6::text IS NOT NULL THEN external_event_id = $6
-                           ELSE victim_ip = $3 AND vector = ANY($5)
-                             AND (NOT $7 OR (raw_details #>> '{_prefixd,direction}')
-                                  IS DISTINCT FROM 'incoming') END",
-                )
-                .bind(&unban.pop)
-                .bind(&unban.source)
-                .bind(&unban.victim_ip)
-                .bind(unban.at)
-                .bind(unban.vectors())
-                .bind(&unban.episode)
-                .bind(unban.outgoing),
-            )
-            .await;
+            Self::end_unbanned_attacks_on(&mut tx, unban).await?;
         }
         // A controller that lost the fence since preparation must not persist
         // intent, an audit entry or a replay record.
@@ -2814,27 +2841,28 @@ impl RepositoryTrait for Repository {
     async fn attacks(
         &self,
         pop: &str,
-        events: Option<&[Uuid]>,
+        scope: AttackScope<'_>,
         now: DateTime<Utc>,
     ) -> Result<Vec<crate::domain::AttackRow>> {
-        // Two texts, so that the open ones always use their partial index.
         macro_rules! attacks {
-            ($filter:literal) => {
+            ($end:literal, $join:expr, $filter:expr) => {
                 concat!(
                     "SELECT e.event_id, e.source, e.victim_ip, e.vector, e.ingested_at, e.outcome,
                             e.outcome_reason, e.attack_mode,
-                            COALESCE(e.attack_rules_refused, 0) AS rules_refused,
-                            e.attack_ended_at AS ended_at, e.attack_ended_by AS ended_by,
-                            cardinality(e.outcome_mitigation_ids)::bigint AS rules_linked,
+                            COALESCE(e.attack_rules_refused, 0) AS rules_refused, ",
+                    $end,
+                    ",      cardinality(e.outcome_mitigation_ids)::bigint AS rules_linked,
                             live.rules AS rules_live, live.until AS live_until
-                     FROM events e CROSS JOIN LATERAL (
+                     FROM events e ",
+                    $join,
+                    " CROSS JOIN LATERAL (
                          SELECT count(*) AS rules, min(m.expires_at) AS until
                          FROM mitigations m
                          WHERE m.mitigation_id = ANY(e.outcome_mitigation_ids)
                            AND ",
                     live_rule_sql!("$2"),
                     ") live
-                     WHERE e.attack_mode IS NOT NULL AND e.ban_admission_pop = $1 AND ",
+                     WHERE e.ban_admission_pop = $1 AND ",
                     $filter,
                     " ORDER BY e.ingested_at, e.event_id"
                 )
@@ -2842,14 +2870,31 @@ impl RepositoryTrait for Repository {
         }
         self.read_phase("attacks", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            let query = match events {
-                None => sqlx::query_as(attacks!("e.attack_ended_at IS NULL"))
-                    .bind(pop)
-                    .bind(now),
-                Some(ids) => sqlx::query_as(attacks!("e.event_id = ANY($3)"))
-                    .bind(pop)
-                    .bind(now)
-                    .bind(ids),
+            let query = match scope {
+                AttackScope::OpenAfter(time) => sqlx::query_as(attacks!(
+                    "NULL::timestamptz AS ended_at, NULL AS ended_by",
+                    "",
+                    open_attack_sql!("$3")
+                ))
+                .bind(pop)
+                .bind(now)
+                .bind(time),
+                AttackScope::Events(ids) => sqlx::query_as(attacks!(
+                    "ended.at AS ended_at, ended.cause AS ended_by",
+                    concat!(
+                        "LEFT JOIN LATERAL (SELECT at, cause FROM (
+                             SELECT a.ended_at AS at, a.ended_by AS cause FROM attack_ends a
+                             WHERE a.event_id = e.event_id
+                             UNION ALL
+                             SELECT u.ingested_at, 'unban' FROM events u WHERE ",
+                        own_unban_sql!(),
+                        ") ends ORDER BY at, cause LIMIT 1) ended ON true"
+                    ),
+                    "e.attack_mode IS NOT NULL AND e.event_id = ANY($3)"
+                ))
+                .bind(pop)
+                .bind(now)
+                .bind(ids),
             };
             Ok(query.fetch_all(&mut *connection).await?)
         })
@@ -2868,10 +2913,8 @@ impl RepositoryTrait for Repository {
         // fails at once.
         self.incident_write(fence, None, async |tx| {
             sqlx::query(
-                "UPDATE events e SET attack_ended_at = due.at, attack_ended_by = due.by
-                 FROM unnest($1::uuid[], $2::text[], $3::timestamptz[]) AS due(id, by, at)
-                 WHERE e.event_id = due.id AND e.attack_mode IS NOT NULL
-                   AND e.attack_ended_at IS NULL",
+                "INSERT INTO attack_ends (event_id, ended_by, ended_at)
+                 SELECT * FROM unnest($1::uuid[], $2::text[], $3::timestamptz[])",
             )
             .bind(ends.iter().map(|(id, _, _)| *id).collect::<Vec<_>>())
             .bind(
@@ -2880,6 +2923,33 @@ impl RepositoryTrait for Repository {
                     .collect::<Vec<_>>(),
             )
             .bind(ends.iter().map(|(_, _, at)| *at).collect::<Vec<_>>())
+            .execute(tx)
+            .await?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn end_aged_attacks(
+        &self,
+        pop: &str,
+        max_age: chrono::TimeDelta,
+        now: DateTime<Utc>,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        self.incident_write(fence, None, async |tx| {
+            sqlx::query(concat!(
+                "INSERT INTO attack_ends (event_id, ended_at, ended_by)
+                 SELECT e.event_id, e.ingested_at + $2::interval, 'max_age' FROM events e
+                 WHERE ",
+                open_attack_sql!("$4"),
+                " AND e.ban_admission_pop = $1 AND e.ingested_at <= $3 LIMIT $5"
+            ))
+            .bind(pop)
+            .bind(max_age)
+            .bind(now - max_age)
+            .bind(now - MAX_ATTACK_AGE)
+            .bind(ATTACK_END_BATCH)
             .execute(tx)
             .await?;
             Ok(())
@@ -2919,8 +2989,9 @@ impl RepositoryTrait for Repository {
                  -- A rule past its deadline counts as ended, swept or not.
                  CROSS JOIN LATERAL (SELECT LEAST(m.expires_at,
                      COALESCE(w.requested_at, m.withdrawn_at, m.expires_at)) AS at) ended
-                 WHERE e.attack_mode = $2 AND e.attack_ended_at IS NULL
-                   AND e.ban_admission_pop = $1 AND e.ingested_at > $3
+                 WHERE ",
+                open_attack_sql!("$3"),
+                " AND e.attack_mode = $2 AND e.ban_admission_pop = $1
                    AND e.outcome IN ('mitigated', 'extended', 'dry_run')
                    AND ended.at >= $4 AND NOT ",
                 live_rule_sql!("$5"),
@@ -3378,25 +3449,25 @@ impl RepositoryTrait for Repository {
                     .await?;
                     let start = Self::begin_withdrawal_on(&mut tx, request).await?;
                     if start.inserted && request.actor_type == ActorType::Operator.as_str() {
-                        Self::end_attacks_with(
-                            &mut tx,
-                            crate::domain::AttackEnd::Withdrawal,
-                            sqlx::query(concat!(
-                                "UPDATE events e SET attack_ended_at = $3, attack_ended_by = 'withdrawal'
-                                 WHERE e.attack_mode IS NOT NULL AND e.attack_ended_at IS NULL
-                                   AND e.ban_admission_pop = $1
-                                   AND $2 = ANY(e.outcome_mitigation_ids)
-                                   AND NOT EXISTS (SELECT 1 FROM mitigations m
-                                       WHERE m.mitigation_id = ANY(e.outcome_mitigation_ids)
-                                         AND m.mitigation_id <> $2 AND ",
-                                live_rule_sql!("$3"),
-                                ")"
-                            ))
-                            .bind(&request.pop)
-                            .bind(request.mitigation_id)
-                            .bind(request.requested_at),
-                        )
-                        .await;
+                        sqlx::query(concat!(
+                            "INSERT INTO attack_ends (event_id, ended_at, ended_by)
+                             SELECT e.event_id, $3, 'withdrawal' FROM events e
+                             WHERE ",
+                            unended_sql!("$4"),
+                            " AND e.ban_admission_pop = $1
+                               AND $2 = ANY(e.outcome_mitigation_ids)
+                               AND NOT EXISTS (SELECT 1 FROM mitigations m
+                                   WHERE m.mitigation_id = ANY(e.outcome_mitigation_ids)
+                                     AND m.mitigation_id <> $2 AND ",
+                            live_rule_sql!("$3"),
+                            ")"
+                        ))
+                        .bind(&request.pop)
+                        .bind(request.mitigation_id)
+                        .bind(request.requested_at)
+                        .bind(request.requested_at - MAX_ATTACK_AGE)
+                        .execute(&mut *tx)
+                        .await?;
                     }
                     Ok::<_, PrefixdError>((tx, start))
                 },
@@ -4640,7 +4711,7 @@ impl RepositoryTrait for Repository {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         Self::insert_safelist_on(&mut tx, prefix, added_by, reason).await?;
-        Self::end_safelisted_attacks_on(&mut tx, &[prefix.to_owned()]).await;
+        Self::end_safelisted_attacks_on(&mut tx, &[prefix.to_owned()]).await?;
         Ok(tx.commit().await?)
     }
 
@@ -4661,7 +4732,7 @@ impl RepositoryTrait for Repository {
                     Self::insert_safelist_on(&mut tx, prefix, added_by, reason).await?;
                     let audit = AuditEntry::safelist_added(prefix, added_by, reason);
                     Self::insert_audit_on(&mut tx, &audit).await?;
-                    Self::end_safelisted_attacks_on(&mut tx, &[prefix.to_owned()]).await;
+                    Self::end_safelisted_attacks_on(&mut tx, &[prefix.to_owned()]).await?;
                     Ok::<_, PrefixdError>(tx)
                 },
             )

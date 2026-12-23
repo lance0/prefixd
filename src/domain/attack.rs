@@ -14,6 +14,10 @@ use crate::config::OperationMode;
 use crate::correlation::CorrelationConfig;
 use crate::domain::{EventOutcome, Mitigation};
 
+/// No attack stays open longer: the limit of `timers.open_attack_max_age_seconds`.
+/// So no search for open attacks reads older events.
+pub const MAX_ATTACK_AGE: TimeDelta = TimeDelta::hours(24);
+
 /// What ended an attack, stored once with the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -85,6 +89,15 @@ impl std::str::FromStr for AttackCoverage {
             .find(|coverage| coverage.as_str() == value)
             .ok_or(())
     }
+}
+
+/// Which attacks a read returns.
+#[derive(Debug, Clone, Copy)]
+pub enum AttackScope<'a> {
+    /// Those without a stored end that were received after this time.
+    OpenAfter(DateTime<Utc>),
+    /// Those that these events opened, ended or not.
+    Events(&'a [Uuid]),
 }
 
 /// One stored attack and its rules, from one read.
@@ -169,10 +182,9 @@ pub struct AttackPolicy {
 
 impl AttackPolicy {
     pub fn new(settings: &crate::config::Settings, correlation: &CorrelationConfig) -> Self {
-        let age = &settings.timers.open_attack_max_age_seconds;
         Self {
             mode: settings.mode,
-            max_age: TimeDelta::seconds(age.police.max(age.discard).into()),
+            max_age: Self::max_age(settings),
             sources: correlation
                 .sources
                 .keys()
@@ -182,17 +194,25 @@ impl AttackPolicy {
         }
     }
 
-    /// The end that `row` reached but may not have stored yet.
+    /// The longer of the two ages.
+    pub fn max_age(settings: &crate::config::Settings) -> TimeDelta {
+        let age = &settings.timers.open_attack_max_age_seconds;
+        TimeDelta::seconds(age.police.max(age.discard).into())
+    }
+
+    /// The end that `row` reached but may not have stored yet. An attack whose
+    /// source is off is ended even if nothing ever stores it.
     pub fn due_end(&self, row: &AttackRow, now: DateTime<Utc>) -> Option<AttackEnding> {
         let limit = row.ingested_at + self.max_age;
         let (end, at) = if row.ended_at.is_some() {
             return None;
+        } else if limit <= now {
+            // First: this end keeps its time however late it is read.
+            (AttackEnd::MaxAge, limit)
         } else if row.attack_mode != self.mode.as_str() {
             (AttackEnd::Mode, now)
         } else if !self.sources.contains(&row.source) {
             (AttackEnd::Setting, now)
-        } else if limit <= now {
-            (AttackEnd::MaxAge, limit)
         } else {
             return None;
         };
