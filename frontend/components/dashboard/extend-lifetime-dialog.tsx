@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useId, useState } from "react"
 import { useSWRConfig } from "swr"
 import { Clock3, Loader2 } from "lucide-react"
 import { toast } from "@/components/ui/toast"
@@ -31,6 +31,7 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
   const [reason, setReason] = useState("")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const reasonId = useId()
   const settings = config?.settings
 
   const object = (value: JsonValue | undefined): { [key: string]: JsonValue } =>
@@ -49,12 +50,31 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
     ? Math.min(nonnegativeInteger(timers.max_ttl_seconds), scopePolicy?.max_source_only_ttl_seconds ?? 0)
     : nonnegativeInteger(timers.max_ttl_seconds)
 
-  const eligible = permissions.isOperator && settings?.mode === "enforced" && settings?.pop === mitigation.pop
-    && (mitigation.customer_id !== null || sourceOnly) && (!sourceOnly || scopePolicy !== undefined)
-    && mitigation.origin_mode === "enforced" && (mitigation.action_type === "discard" || mitigation.action_type === "police")
-    && (mitigation.status === "active" || mitigation.status === "escalated")
-    && !mitigation.withdrawn_at && Date.parse(mitigation.expires_at) > now
-    && Number.isInteger(minimum) && minimum > 0 && Number.isInteger(maximum) && maximum >= minimum
+  const expires = Date.parse(mitigation.expires_at)
+  const ended = mitigation.status === "withdrawn" || mitigation.status === "expired" || Boolean(mitigation.withdrawn_at)
+
+  // A past deadline alone does not confirm that the rule has ended.
+  function unavailable(): string | null {
+    if (ended) return "This rule has already ended."
+    if (!permissions.isOperator) return "Only an operator or admin can extend a rule."
+    if (!settings) return "Waiting for controller settings."
+    if (!(expires > now)) return Number.isNaN(expires) ? "This rule's end time cannot be read." : "This rule's end time has passed."
+    if (settings.mode === "dry-run") return "This controller is in dry run, so rules cannot be extended."
+    if (settings.pop !== mitigation.pop) return `This rule belongs to another POP (${mitigation.pop}).`
+    if (mitigation.origin_mode === "dry-run") return "This rule was created in dry run."
+    if (settings.mode !== "enforced" || mitigation.origin_mode !== "enforced") return "Enforced mode could not be confirmed."
+    if (mitigation.status !== "active" && mitigation.status !== "escalated") return "This rule is not active, so it cannot be extended."
+    if (mitigation.action_type === "mark") return "A mark action cannot be extended."
+    if (mitigation.action_type !== "discard" && mitigation.action_type !== "police") return "Only drop and rate limit rules can be extended."
+    if (!sourceOnly && mitigation.customer_id === null) return "This rule has no customer and cannot be extended."
+    if (sourceOnly && !scopePolicy) return "This rule's VPN scope has no source-only policy."
+    if (!Number.isInteger(minimum) || !Number.isInteger(maximum) || maximum < minimum) return "No valid lifetime range is available."
+
+    return null
+  }
+
+  const problem = unavailable()
+  const eligible = problem === null
 
   const reasonBytes = new TextEncoder().encode(reason).length
 
@@ -62,7 +82,7 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
     && reason.trim().length > 0 && reasonBytes <= 1024
 
   const proposed = now + ttl * 1000
-  const unchanged = proposed <= Date.parse(mitigation.expires_at)
+  const unchanged = proposed <= expires
 
   async function refresh() {
     await Promise.allSettled([
@@ -99,20 +119,27 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
     }
   }
 
-  if (!eligible && !open) return null
+  if (!open && (!permissions.isOperator || !settings || ended)) return null
 
   return <Dialog open={open} onOpenChange={(value, details) => {
     if (busy) return details.cancel()
 
     if (value) {
-      setTtlInput(String(Math.min(maximum, Math.max(minimum, Math.ceil((Date.parse(mitigation.expires_at) - Date.now()) / 1000) + 300))))
+      setTtlInput(String(Math.min(maximum, Math.max(minimum, Math.ceil((expires - Date.now()) / 1000) + 300))))
       setReason("")
       setError(null)
     }
 
     setOpen(value)
   }}>
-    {eligible && <DialogTrigger render={<Button variant="outline" size="sm"><Clock3 className="size-4" aria-hidden="true" />Extend lifetime</Button>} />}
+    {eligible ? (
+      <DialogTrigger render={<Button variant="outline" size="sm"><Clock3 className="size-4" aria-hidden="true" />Extend lifetime</Button>} />
+    ) : !open ? (
+      <div className="flex min-w-0 flex-wrap items-center gap-2">
+        <Button variant="outline" size="sm" disabled focusableWhenDisabled aria-describedby={reasonId} className="aria-disabled:opacity-60"><Clock3 aria-hidden="true" />Extend lifetime</Button>
+        <p id={reasonId} className="max-w-xs text-xs text-pretty wrap-anywhere text-muted-foreground">{problem}</p>
+      </div>
+    ) : null}
     <DialogContent showCloseButton={!busy}>
       <DialogHeader>
         <DialogTitle>Extend lifetime</DialogTitle>
@@ -131,7 +158,7 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
           <div><dt className="text-muted-foreground">{unchanged ? "Would end (unchanged)" : "Would end"}</dt><dd>{formatTime(unchanged ? mitigation.expires_at : proposed, now)}</dd></div>
         </dl>
         <p className="text-xs text-muted-foreground">The time is never made shorter. The clock of the database decides. If the rule already lasts that long, nothing is saved or recorded.</p>
-        {!eligible && <p role="status" className="text-sm text-warning">This rule can no longer be extended. Look at its state and its changes first.</p>}
+        {problem && <p role="status" className="text-sm wrap-anywhere text-warning">{problem}</p>}
         <div className="space-y-2">
           <Label htmlFor="extension-reason">Reason for extending</Label>
           <Textarea id="extension-reason" required value={reason} disabled={busy} onChange={(event) => setReason(event.target.value)} placeholder="Why does this rule need more time?" aria-describedby="extension-reason-help" />
