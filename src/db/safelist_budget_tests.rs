@@ -386,11 +386,12 @@ async fn safelist_upsert_read_and_recording_phases_time_out() {
         tokio::time::advance(Duration::from_millis(5_500)).await;
         let polled = futures_util::poll!(&mut call);
         tokio::time::resume();
-        let (status, _) = match polled {
+        let (status, body) = match polled {
             std::task::Poll::Ready(value) => value,
             std::task::Poll::Pending => panic!("upsert outlived the budget"),
         };
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "internal_error", "{body}");
         assert_single_timeout_error(&logs, "insert_safelist", "prepare", "client_deadline");
         assert!(state.mitigation_lock.try_lock().is_ok());
         blocker.rollback().await.unwrap();
@@ -904,10 +905,17 @@ async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
                 .await
                 .unwrap()
         );
-        let (status, _) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        let (status, body) = tokio::time::timeout(Duration::from_secs(5), &mut call)
             .await
             .expect("terminated COMMIT returns");
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["code"], "mutation_outcome_unknown", "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("database could not complete")),
+            "{body}"
+        );
         wait_backend_gone(&pool, pid).await;
         let text = logs.text();
         let unknown: Vec<_> = text
@@ -981,6 +989,84 @@ async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
         assert_eq!(speaker.deletes.load(SeqCst), 0);
         original_pool_settings(&single).await;
     }
+}
+
+#[tokio::test]
+async fn safelist_delete_lost_commit_reply_answers_unknown_outcome() {
+    // Changes synchronous_standby_names for the whole server; keep its own server.
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres_own().await;
+    let single = lifecycle_pool(&pool, SAFELIST_APP).await;
+    let speaker = Arc::new(FaultyBlackholes::default());
+    let state = state(&single, speaker);
+    let app = router(&state);
+    Repository::new(pool.clone())
+        .insert_safelist("203.0.113.0/24", "seed", Some("seed"))
+        .await
+        .unwrap();
+    configure_synchronous_standby(
+        &pool,
+        "ALTER SYSTEM SET synchronous_standby_names = 'prefixd_missing_standby'",
+        "prefixd_missing_standby",
+    )
+    .await;
+    let (logs, _capture) = capture_timeouts();
+    let mut call = std::pin::pin!(delete_safelist(&app, "203.0.113.0/24"));
+    let pid = tokio::select! {
+        result = &mut call => panic!("delete COMMIT never waited: {result:?}"),
+        pid = wait_sync_rep(&pool, SAFELIST_APP) => pid,
+    };
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let early = futures_util::poll!(&mut call);
+    tokio::time::resume();
+    assert!(early.is_pending(), "COMMIT was canceled: {early:?}");
+    assert!(
+        sqlx::query_scalar::<_, bool>("SELECT pg_terminate_backend($1)")
+            .bind(pid)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    );
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        .await
+        .expect("terminated COMMIT returns");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "mutation_outcome_unknown", "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("database could not complete")),
+        "{body}"
+    );
+    wait_backend_gone(&pool, pid).await;
+    let text = logs.text();
+    let unknown: Vec<_> = text
+        .lines()
+        .filter(|line| line.contains("database commit outcome unknown"))
+        .collect();
+    assert_eq!(unknown.len(), 1, "{text}");
+    assert!(
+        unknown[0].contains("operation=\"remove_safelist\""),
+        "{text}"
+    );
+    assert!(unknown[0].contains("prefix=203.0.113.0/24"), "{text}");
+    let errors = error_lines(&logs);
+    assert_eq!(errors.len(), 2, "{text}");
+    assert!(
+        errors.iter().any(
+            |line| line.contains("database request failed") && line.contains("remove_safelist")
+        ),
+        "{text}"
+    );
+    assert!(
+        !Repository::new(pool.clone())
+            .is_safelisted("203.0.113.0")
+            .await
+            .unwrap()
+    );
+    configure_synchronous_standby(&pool, "ALTER SYSTEM RESET synchronous_standby_names", "").await;
+    original_pool_settings(&single).await;
 }
 
 #[tokio::test]
@@ -1718,6 +1804,7 @@ async fn safelist_audit_failure_rolls_back_add_and_delete() {
 
     let (status, body) = add_safelist(&app, "203.0.113.40/32").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "internal_error", "{body}");
     assert!(
         !body.to_string().contains("injected safelist audit failure"),
         "{body}"
@@ -1725,6 +1812,7 @@ async fn safelist_audit_failure_rolls_back_add_and_delete() {
     assert!(!observer.is_safelisted("203.0.113.40").await.unwrap());
     let (status, body) = delete_safelist(&app, "203.0.113.41/32").await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "internal_error", "{body}");
     assert!(
         !body.to_string().contains("injected safelist audit failure"),
         "{body}"

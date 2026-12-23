@@ -97,4 +97,18 @@ describe("safelist additions", () => {
     expect(status).not.toHaveTextContent("withdrawn:")
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })
+
+  it("says the add result is not known, reads the list again and shows the entry is there", async () => {
+    let reads = 0
+    const added = { prefix: "203.0.113.40/32", reason: "test", added_by: "admin", added_at: "2026-12-23T10:00:00Z", expires_at: null }
+    controller.route("GET", "/v1/safelist", () => json(reads++ === 0 ? [] : [added]))
+    controller.route("POST", "/v1/safelist", () => json({ code: "mutation_outcome_unknown", error: "lost" }, 500))
+    renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
+    await addSafelist("203.0.113.40/32")
+    const alert = await screen.findByRole("alert")
+    await waitFor(() => expect(alert).toHaveTextContent("The list was read again: 203.0.113.40/32 is in the list."))
+    expect(alert).toHaveTextContent("Whether 203.0.113.40/32 was added is not known.")
+    expect(screen.queryByRole("dialog", { name: "Protect an address" })).not.toBeInTheDocument()
+    expect(controller.calls("GET", "/v1/safelist").length).toBeGreaterThanOrEqual(2)
+  })
 })

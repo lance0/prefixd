@@ -178,11 +178,15 @@ describe("removing an entry", () => {
     expect(screen.queryByText(/is no longer an entry/)).not.toBeInTheDocument()
   })
 
-  it("does not say that it is still there when the answer got lost", async () => {
+  it("says the removal is not known, reads the list again and shows the entry is gone", async () => {
     await open()
-    controller.route("DELETE", "/v1/safelist/192.0.2.1%2F32", () => new Response("gateway timeout", { status: 504 }))
+    controller.route("GET", "/v1/safelist", () => json(safelist.filter((item) => item.prefix !== "192.0.2.1/32")))
+    controller.route("DELETE", "/v1/safelist/192.0.2.1%2F32", () => json({ code: "mutation_outcome_unknown", error: "lost" }, 500))
     const dialog = await removal("192.0.2.1/32")
     await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Stop protecting" })) })
-    expect(await screen.findByRole("alert")).toHaveTextContent("Whether 192.0.2.1/32 was removed is not known.")
+    const alert = await screen.findByRole("alert")
+    await waitFor(() => expect(alert).toHaveTextContent("The list was read again: 192.0.2.1/32 is not in the list."))
+    expect(alert).toHaveTextContent("Whether 192.0.2.1/32 was removed is not known.")
+    expect(controller.calls("GET", "/v1/safelist").length).toBeGreaterThanOrEqual(2)
   })
 })

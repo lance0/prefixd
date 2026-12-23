@@ -1801,12 +1801,16 @@ impl Client {
         response_json(resp).await
     }
 
-    async fn delete(&self, path: &str) -> Result<(), CliError> {
-        let resp = self
-            .request(reqwest::Method::DELETE, path)
+    async fn delete_response(&self, path: &str) -> Result<reqwest::Response, CliError> {
+        self.request(reqwest::Method::DELETE, path)
             .send()
             .await
-            .map_err(|e| self.request_failed(e))?;
+            .map_err(|e| self.request_failed(e))
+    }
+
+    #[cfg(test)]
+    async fn delete(&self, path: &str) -> Result<(), CliError> {
+        let resp = self.delete_response(path).await?;
 
         if !resp.status().is_success() {
             return Err(response_error(resp, self.credential()).await);
@@ -3121,25 +3125,12 @@ async fn cmd_safelist(
             }
             let resp = client.post_response("/v1/safelist", &body).await?;
             if !resp.status().is_success() {
-                return Err(protection_loss_or_http_error(
-                    resp,
-                    client,
-                    format,
-                    |digest| {
-                        safelist_add_retry_command(
-                            client,
-                            format,
-                            &prefix,
-                            reason.as_deref(),
-                            digest,
-                        )
-                    },
-                    None,
-                )
+                return Err(safelist_add_http_error(resp, client, format, |digest| {
+                    safelist_add_retry_command(client, format, &prefix, reason.as_deref(), digest)
+                })
                 .await);
             }
-            const MAY_BE_SAVED: &str =
-                "The safelist entry may be saved; check `prefixdctl safelist list`.";
+            const MAY_BE_SAVED: &str = "The safelist entry may be saved; check `prefixdctl safelist list` and `prefixdctl mitigations list --status active --all`.";
             // A body cut off after the 2xx keeps exit 3, but the entry may be saved.
             let bytes = response_body(resp).await.map_err(|error| {
                 CliError::new(error.category, format!("{error}. {MAY_BE_SAVED}"))
@@ -3185,7 +3176,13 @@ async fn cmd_safelist(
 
         SafelistCommands::Remove { prefix } => {
             let path = format!("/v1/safelist/{}", urlencoding::encode(&prefix));
-            client.delete(&path).await?;
+            let resp = client.delete_response(&path).await?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+                return Err(safelist_unknown_outcome(status, &body, client.credential())
+                    .unwrap_or_else(|| http_error_from_body(client, status, &body)));
+            }
             println!("Removed {} from safelist", human_text(&prefix));
         }
     }
@@ -3552,6 +3549,46 @@ async fn protection_loss_or_http_error(
     let status = resp.status();
     let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
     protection_loss_refusal(status, &body, format, retry, alternative)
+        .unwrap_or_else(|| http_error_from_body(client, status, &body))
+}
+
+/// A lost safelist COMMIT reply names the entry and covered rules to inspect
+/// before retrying. Other errors keep the ordinary refusal mapping.
+fn safelist_unknown_outcome(
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+    credential: Option<&str>,
+) -> Option<CliError> {
+    let failure = HttpFailure::new(status, body);
+    if failure.code != Some(ApiErrorCode::MutationOutcomeUnknown) {
+        return None;
+    }
+    let detail = body["error"]
+        .as_str()
+        .map(human_text)
+        .map(|detail| format!(" {detail}"))
+        .unwrap_or_default();
+    Some(format_http_error(
+        failure,
+        Some(format!(
+            "safelist change outcome unknown:{detail} Check the entries and covered rules first with `prefixdctl safelist list` and `prefixdctl mitigations list --status active --all`, then retry."
+        )),
+        credential,
+    ))
+}
+
+/// Admin safelist add error mapping: preserve the protection-loss refusal and
+/// give lost commitment its own recovery commands.
+async fn safelist_add_http_error(
+    resp: reqwest::Response,
+    client: &Client,
+    format: OutputFormat,
+    retry: impl FnOnce(&str) -> String,
+) -> CliError {
+    let status = resp.status();
+    let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+    safelist_unknown_outcome(status, &body, client.credential())
+        .or_else(|| protection_loss_refusal(status, &body, format, retry, None))
         .unwrap_or_else(|| http_error_from_body(client, status, &body))
 }
 
@@ -6519,6 +6556,79 @@ mod tests {
             "missing dscp",
         ]);
         assert!(missing.request(false).is_err());
+    }
+
+    #[tokio::test]
+    async fn safelist_add_cli_names_entries_and_covered_rules_for_unknown_outcome() {
+        let (base, requests, server) = one_response_server(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "code": "mutation_outcome_unknown",
+                "error": "The database could not complete the request; check the current state before retrying."
+            }),
+        )
+        .await;
+        let client = Client::new(base, None).unwrap();
+        let result = cmd_safelist(
+            &client,
+            SafelistCommands::Add {
+                prefix: "203.0.113.0/24".into(),
+                reason: Some("test".into()),
+                operator: None,
+                confirm_protection_loss: None,
+            },
+            OutputFormat::Table,
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+        let message = cli_error(result, 1);
+        assert!(
+            message.contains("safelist change outcome unknown"),
+            "{message}"
+        );
+        assert!(message.contains("entries and covered rules"), "{message}");
+        assert!(message.contains("`prefixdctl safelist list`"), "{message}");
+        assert!(
+            message.contains("`prefixdctl mitigations list --status active --all`"),
+            "{message}"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn safelist_remove_cli_names_entries_and_covered_rules_for_unknown_outcome() {
+        let (base, requests, server) = one_response_server(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({
+                "code": "mutation_outcome_unknown",
+                "error": "The database could not complete the request; check the current state before retrying."
+            }),
+        )
+        .await;
+        let client = Client::new(base, None).unwrap();
+        let result = cmd_safelist(
+            &client,
+            SafelistCommands::Remove {
+                prefix: "203.0.113.0/24".into(),
+            },
+            OutputFormat::Table,
+        )
+        .await;
+        server.abort();
+        let _ = server.await;
+        let message = cli_error(result, 1);
+        assert!(
+            message.contains("safelist change outcome unknown"),
+            "{message}"
+        );
+        assert!(message.contains("entries and covered rules"), "{message}");
+        assert!(message.contains("`prefixdctl safelist list`"), "{message}");
+        assert!(
+            message.contains("`prefixdctl mitigations list --status active --all`"),
+            "{message}"
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -3712,10 +3712,13 @@ and still finish if another controller deletes the entry. There is no
 database-wide lock across POPs; holding one across speaker calls or a batch of
 withdrawals would couple independent controllers.
 
-Multiple reasons are joined with `; `. A `500` before the safelist commit is
-known does not prove the entry was not saved; a lost `COMMIT` reply leaves the
-outcome unknown, with no sweep attempted. Check `GET /v1/safelist` and active
-mitigations before retrying.
+Multiple reasons are joined with `; `. A lost `COMMIT` reply answers `500`
+`mutation_outcome_unknown`, with no sweep attempted by that request. The stored
+entry is used by reconciliation, which withdraws covered enforced-origin
+blackhole and non-host FlowSpec rules on its next pass; covered dry-run rules
+stay until they expire. Check `GET /v1/safelist` and active mitigations before
+retrying. A `500` failure before `COMMIT` answers `internal_error` and saves
+nothing; other refusals keep their own status.
 
 ```json
 {
@@ -3754,10 +3757,10 @@ written.
 **Response (503 Service Unavailable)** — the controller is standby or lost its
 fence; the entry stays.
 
-A `500` before the delete commit is known does not prove the entry is still
-there; a lost `COMMIT` reply leaves the outcome unknown. Check
+A lost `COMMIT` reply answers `500 mutation_outcome_unknown`. Check
 `GET /v1/safelist` before retrying. A retry after a delete that landed answers
-`404`.
+`404`. A `500` failure before `COMMIT` answers `internal_error` and leaves the
+entry in place; other refusals keep their own status.
 
 ---
 
