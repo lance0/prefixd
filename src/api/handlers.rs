@@ -7541,11 +7541,8 @@ mod tests {
             let (_, health) = get(&app, "/v1/health/detail").await;
             let after = state.fence.active_reads.load(Ordering::Relaxed);
             assert_eq!(health["status"], "healthy", "{health}");
-            assert_eq!(
-                after - before,
-                1,
-                "health detail read the fence more than once"
-            );
+            // Status and reasons use the one sample taken with the detector watches.
+            assert_eq!(after - before, 0, "health detail read the fence again");
         }
 
         #[tokio::test(start_paused = true)]
