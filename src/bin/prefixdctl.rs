@@ -864,6 +864,16 @@ struct MitigationResponse {
     /// a newer controller's variant never fails a list or get.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     policy_decision: Option<serde_json::Value>,
+    /// Detail-only per-peer export evidence, kept verbatim for JSON output so
+    /// values and fields from a newer controller survive. Absent from older
+    /// controllers, list responses, dry-run rows and terminal rows; null is
+    /// kept distinct from absent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_present_option"
+    )]
+    export_evidence: Option<Option<serde_json::Value>>,
 }
 
 /// Keep a present JSON `null` distinct from an absent field.
@@ -1025,6 +1035,36 @@ impl MitigationResponse {
         lines.into_iter().map(|line| human_text(&line)).collect()
     }
 
+    /// Human detail lines for the API's export evidence. A failed or
+    /// unreadable snapshot never fails the command; the JSON output keeps it
+    /// verbatim. Every line is escaped for terminal output.
+    fn export_evidence_lines(&self) -> Vec<String> {
+        let Some(evidence) = &self.export_evidence else {
+            if matches!(self.status.as_str(), "active" | "escalated")
+                && self.origin_mode.as_deref() != Some("dry-run")
+            {
+                return vec![human_text(
+                    "Export:         unavailable (this controller did not report export evidence)",
+                )];
+            }
+            return Vec::new();
+        };
+        let Some(value) = evidence else {
+            return vec![human_text(
+                "Export:         unavailable (the controller sent no export evidence)",
+            )];
+        };
+        let Ok(parsed) = serde_json::from_value::<ExportEvidenceView>(value.clone()) else {
+            return vec![human_text(
+                "Export:         unrecognized export evidence (this CLI cannot read the controller's shape; JSON output keeps it as sent)",
+            )];
+        };
+        export_evidence_text(parsed)
+            .into_iter()
+            .map(|line| human_text(&line))
+            .collect()
+    }
+
     /// One-line match, for example `udp src 123,389` or `udp non-first fragments`.
     fn match_summary(&self) -> String {
         if self.blackhole.is_some() || self.action_type == "blackhole" {
@@ -1047,6 +1087,269 @@ impl MitigationResponse {
                 vpn_scope_summary(Some(&scope.identity), &scope.route_targets)
             ),
             None => summary,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportEvidenceView {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    historical: bool,
+    #[serde(default)]
+    observed_at: Option<String>,
+    #[serde(default)]
+    peers: Vec<PeerExportView>,
+    #[serde(default)]
+    not_established_peers: Option<Vec<NotEstablishedPeerView>>,
+    #[serde(default)]
+    warning: Option<ExportWarningView>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PeerExportView {
+    #[serde(default)]
+    peer_address: String,
+    #[serde(default)]
+    disposition: String,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    explain_code: String,
+    #[serde(default)]
+    detail: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct NotEstablishedPeerView {
+    #[serde(default)]
+    peer_address: String,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportWarningView {
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    message: String,
+}
+
+fn export_evidence_text(evidence: ExportEvidenceView) -> Vec<String> {
+    let status = evidence.status.as_str();
+    let known_status = matches!(
+        status,
+        "observed" | "no_local_route" | "error" | "unsupported" | "not_observed"
+    );
+    let read_at = evidence.observed_at.as_deref().map_or_else(
+        || "read time not reported".to_string(),
+        |time| format!("read at {time}"),
+    );
+    let established = evidence.peers.len();
+    let committed = evidence
+        .peers
+        .iter()
+        .filter(|peer| peer.disposition == "committed")
+        .count();
+    let mut lines = Vec::new();
+
+    if evidence.historical {
+        lines.push(format!(
+            "Export:         historical export evidence {read_at}; current export is unknown until a fresh complete read"
+        ));
+        if status == "error" {
+            lines.push(format!(
+                "  The last export read failed{}; export is unknown, not empty",
+                export_error_suffix(evidence.error.as_deref())
+            ));
+            if !evidence.peers.is_empty() {
+                lines.push(last_complete_read_line(&evidence));
+            }
+        } else if status == "observed" {
+            lines.push(format!(
+                "  At that read, the rule was in the outgoing table (Adj-RIB-Out) of {committed} of {established} Established peers"
+            ));
+        } else if status == "no_local_route" {
+            lines.push("  At that read, the speaker held no local route for this rule".into());
+        } else if !known_status {
+            lines.push(format!(
+                "  Unrecognized export evidence status \"{status}\""
+            ));
+        }
+        append_export_warning(&mut lines, &evidence, status);
+        append_export_peers(&mut lines, &evidence, "At that read, peer");
+        append_not_established(&mut lines, &evidence);
+        return lines;
+    }
+
+    match status {
+        "observed" => {
+            lines.push(format!(
+                "Export:         the rule is in the outgoing table (Adj-RIB-Out) of {committed} of {established} Established peers, {read_at}"
+            ));
+            append_export_warning(&mut lines, &evidence, status);
+            append_export_peers(&mut lines, &evidence, "Peer");
+            append_not_established(&mut lines, &evidence);
+        }
+        "no_local_route" => {
+            lines.push(format!(
+                "Export:         the speaker holds no local route for this rule, {read_at}; reconciliation re-adds it"
+            ));
+            append_export_warning(&mut lines, &evidence, status);
+            append_export_peers(&mut lines, &evidence, "Peer");
+            append_not_established(&mut lines, &evidence);
+        }
+        "error" => {
+            let failed_at = if evidence.peers.is_empty() {
+                evidence
+                    .observed_at
+                    .as_deref()
+                    .map_or_else(String::new, |time| format!("; read attempted at {time}"))
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "Export:         export is unknown; the last export read failed{}; this is not an empty peer list{failed_at}",
+                export_error_suffix(evidence.error.as_deref())
+            ));
+            if !evidence.peers.is_empty() {
+                lines.push(last_complete_read_line(&evidence));
+            }
+            append_export_warning(&mut lines, &evidence, status);
+            append_export_peers(&mut lines, &evidence, "At the last complete read, peer");
+            append_not_established(&mut lines, &evidence);
+        }
+        "unsupported" => lines.push(
+            "Export:         this speaker does not report per-peer export (rustbgpd does; GoBGP does not)"
+                .into(),
+        ),
+        "not_observed" => lines.push(
+            "Export:         no reconciliation pass has read export evidence yet; the next pass reads per-peer export"
+                .into(),
+        ),
+        "" => lines.push(
+            "Export:         unrecognized export evidence (no status from the controller)".into(),
+        ),
+        other => lines.push(format!(
+            "Export:         unrecognized export evidence status \"{other}\""
+        )),
+    }
+    lines
+}
+
+fn export_error_suffix(error: Option<&str>) -> String {
+    error
+        .filter(|text| !text.is_empty())
+        .map_or_else(String::new, |text| format!(": {text}"))
+}
+
+fn last_complete_read_line(evidence: &ExportEvidenceView) -> String {
+    let time = evidence
+        .observed_at
+        .as_deref()
+        .unwrap_or("time not reported");
+    let established = evidence.peers.len();
+    let committed = evidence
+        .peers
+        .iter()
+        .filter(|peer| peer.disposition == "committed")
+        .count();
+    format!(
+        "  At the last complete read, {time}, the rule was in the outgoing table (Adj-RIB-Out) of {committed} of {established} Established peers"
+    )
+}
+
+fn append_export_warning(lines: &mut Vec<String>, evidence: &ExportEvidenceView, status: &str) {
+    let Some(warning) = &evidence.warning else {
+        return;
+    };
+    let prefix = if evidence.historical {
+        "  At the retained observation, no Established peer had the rule in its outgoing table (Adj-RIB-Out)"
+    } else if status == "error" {
+        "  At the last complete read, no Established peer had the rule in its outgoing table (Adj-RIB-Out)"
+    } else {
+        "  No Established peer has the rule in its outgoing table (Adj-RIB-Out)"
+    };
+    let suffix = match (warning.message.is_empty(), warning.reason.is_empty()) {
+        (false, false) => format!("{} ({})", warning.message, warning.reason),
+        (false, true) => warning.message.clone(),
+        (true, false) => format!("({})", warning.reason),
+        (true, true) => String::new(),
+    };
+    if suffix.is_empty() {
+        lines.push(prefix.into());
+    } else {
+        lines.push(format!("{prefix}: {suffix}"));
+    }
+}
+
+fn append_export_peers(lines: &mut Vec<String>, evidence: &ExportEvidenceView, label: &str) {
+    for peer in &evidence.peers {
+        if peer.disposition == "committed" {
+            continue;
+        }
+        let address = if peer.peer_address.is_empty() {
+            "(address not reported)"
+        } else {
+            peer.peer_address.as_str()
+        };
+        let disposition = if peer.disposition.is_empty() {
+            "unrecognized disposition"
+        } else {
+            peer.disposition.as_str()
+        };
+        let mut line = format!("  {label} {address}: {disposition}");
+        if !peer.reason.is_empty() {
+            line.push_str(&format!(", reason {}", peer.reason));
+        }
+        if !peer.explain_code.is_empty() {
+            line.push_str(&format!(", explain code {}", peer.explain_code));
+        }
+        if !peer.detail.is_empty() {
+            line.push_str(&format!(": {}", peer.detail));
+        }
+        lines.push(line);
+    }
+}
+
+fn append_not_established(lines: &mut Vec<String>, evidence: &ExportEvidenceView) {
+    let membership_observed =
+        evidence.historical || matches!(evidence.status.as_str(), "observed" | "no_local_route");
+    match &evidence.not_established_peers {
+        None => {
+            if membership_observed {
+                lines.push(
+                    "  Configured peers without an Established session were not observed".into(),
+                );
+            }
+        }
+        Some(peers) => {
+            if !membership_observed {
+                return;
+            }
+            for peer in peers {
+                let address = if peer.peer_address.is_empty() {
+                    "(address not reported)"
+                } else {
+                    peer.peer_address.as_str()
+                };
+                let state = peer
+                    .state
+                    .as_deref()
+                    .unwrap_or("session state not observed");
+                let lead = if evidence.historical {
+                    "  At that read, peer"
+                } else {
+                    "  Peer"
+                };
+                lines.push(format!(
+                    "{lead} {address}: not Established ({state}); sent nothing"
+                ));
+            }
         }
     }
 }
@@ -2509,6 +2812,9 @@ async fn cmd_mitigations(
                     match live_intent_note(&m.status, m.origin_mode.as_deref()) {
                         Some(note) => println!("Status:         {} ({note})", m.status),
                         None => println!("Status:         {}", m.status),
+                    }
+                    for line in m.export_evidence_lines() {
+                        println!("{line}");
                     }
                     println!("Victim IP:      {}", m.destination_label());
                     println!("Vector:         {}", m.vector);
@@ -4157,6 +4463,365 @@ mod tests {
                 .unwrap()["192.0.2.1"],
             "operator_disabled"
         );
+    }
+
+    fn mitigation_with_export(export: Option<serde_json::Value>) -> MitigationResponse {
+        let mut row = serde_json::json!({
+            "mitigation_id": "7f72a903-63d1-4a4a-a5db-0517e0a7df1d",
+            "status": "active", "customer_id": null, "victim_ip": "203.0.113.10",
+            "dst_prefix": "203.0.113.10/32", "vector": "udp_flood",
+            "action_type": "discard", "rate_bps": null, "origin_mode": "enforced",
+            "created_at": "2026-01-18T10:30:00Z", "expires_at": "2026-01-18T11:30:00Z",
+            "scope_hash": "scope"
+        });
+        if let Some(evidence) = export {
+            row["export_evidence"] = evidence;
+        }
+        serde_json::from_value(row).unwrap()
+    }
+
+    fn export_text(export: Option<serde_json::Value>) -> String {
+        mitigation_with_export(export)
+            .export_evidence_lines()
+            .join("\n")
+    }
+
+    fn observed_evidence() -> serde_json::Value {
+        serde_json::json!({
+            "status": "observed", "historical": false,
+            "observed_at": "2026-10-20T12:00:00Z",
+            "peers": [
+                {"peer_address": "192.0.2.10", "disposition": "committed", "reason": "",
+                 "explain_code": "", "detail": "", "advertised_path_id": 0},
+                {"peer_address": "192.0.2.11", "disposition": "withheld",
+                 "reason": "export_policy", "explain_code": "policy_denied",
+                 "detail": "export policy denied this route", "advertised_path_id": 0},
+                {"peer_address": "2001:db8::12", "disposition": "pending",
+                 "reason": "not_yet_committed", "explain_code": "",
+                 "detail": "", "advertised_path_id": 0}
+            ],
+            "not_established_peers": [{"peer_address": "192.0.2.13", "state": "active"}],
+            "counts": {"committed": 1, "withheld": 1, "pending": 1},
+            "warning": null, "error": null
+        })
+    }
+
+    #[test]
+    fn export_evidence_words_observed_peers_and_distinct_states() {
+        let observed = export_text(Some(observed_evidence()));
+        assert!(
+            observed.contains(
+                "Export:         the rule is in the outgoing table (Adj-RIB-Out) of 1 of 3 Established peers, read at 2026-10-20T12:00:00Z"
+            ),
+            "{observed}"
+        );
+        assert!(
+            observed.contains(
+                "  Peer 192.0.2.11: withheld, reason export_policy, explain code policy_denied: export policy denied this route"
+            ),
+            "{observed}"
+        );
+        assert!(
+            observed.contains("  Peer 2001:db8::12: pending, reason not_yet_committed"),
+            "{observed}"
+        );
+        assert!(
+            observed.contains("  Peer 192.0.2.13: not Established (active); sent nothing"),
+            "{observed}"
+        );
+        assert!(!observed.contains("192.0.2.10"), "{observed}");
+        assert!(!observed.to_lowercase().contains("install"), "{observed}");
+        assert!(!observed.to_lowercase().contains("enforc"), "{observed}");
+
+        let warning = export_text(Some(serde_json::json!({
+            "status": "observed", "historical": false,
+            "observed_at": "2026-10-20T12:00:00Z",
+            "peers": [{"peer_address": "192.0.2.11", "disposition": "withheld",
+                       "reason": "export_policy", "explain_code": "", "detail": ""}],
+            "not_established_peers": [], "counts": {"committed": 0, "withheld": 1, "pending": 0},
+            "warning": {"reason": "export_policy", "message": "Export policy denies it."},
+            "error": null
+        })));
+        assert!(
+            warning.contains(
+                "  No Established peer has the rule in its outgoing table (Adj-RIB-Out): Export policy denies it. (export_policy)"
+            ),
+            "{warning}"
+        );
+
+        let no_local_route = export_text(Some(serde_json::json!({
+            "status": "no_local_route", "historical": false,
+            "observed_at": "2026-10-20T12:00:00Z", "peers": [],
+            "not_established_peers": [], "counts": {"committed": 0, "withheld": 0, "pending": 0},
+            "warning": null, "error": null
+        })));
+        assert!(
+            no_local_route.contains(
+                "Export:         the speaker holds no local route for this rule, read at 2026-10-20T12:00:00Z; reconciliation re-adds it"
+            ),
+            "{no_local_route}"
+        );
+
+        let error = export_text(Some(serde_json::json!({
+            "status": "error", "historical": false, "observed_at": "2026-10-20T12:00:00Z",
+            "peers": [], "not_established_peers": null,
+            "counts": {"committed": 0, "withheld": 0, "pending": 0},
+            "warning": null, "error": "RPC failed: Unavailable"
+        })));
+        assert!(
+            error.contains(
+                "Export:         export is unknown; the last export read failed: RPC failed: Unavailable; this is not an empty peer list; read attempted at 2026-10-20T12:00:00Z"
+            ),
+            "{error}"
+        );
+
+        let not_observed = export_text(Some(serde_json::json!({
+            "status": "not_observed", "historical": false, "observed_at": null,
+            "peers": [], "not_established_peers": null,
+            "counts": {"committed": 0, "withheld": 0, "pending": 0},
+            "warning": null, "error": null
+        })));
+        assert!(
+            not_observed.contains(
+                "Export:         no reconciliation pass has read export evidence yet; the next pass reads per-peer export"
+            ),
+            "{not_observed}"
+        );
+
+        let historical = export_text(Some(serde_json::json!({
+            "status": "observed", "historical": true,
+            "observed_at": "2026-10-20T12:00:00Z",
+            "peers": observed_evidence()["peers"].clone(),
+            "not_established_peers": [{"peer_address": "192.0.2.13", "state": "active"}],
+            "counts": {"committed": 1, "withheld": 1, "pending": 1},
+            "warning": null, "error": null
+        })));
+        assert!(
+            historical.contains(
+                "Export:         historical export evidence read at 2026-10-20T12:00:00Z; current export is unknown until a fresh complete read"
+            ),
+            "{historical}"
+        );
+        assert!(
+            historical.contains(
+                "  At that read, the rule was in the outgoing table (Adj-RIB-Out) of 1 of 3 Established peers"
+            ),
+            "{historical}"
+        );
+        assert!(
+            historical.contains("  At that read, peer 192.0.2.11: withheld, reason export_policy"),
+            "{historical}"
+        );
+        assert!(
+            historical.contains(
+                "  At that read, peer 192.0.2.13: not Established (active); sent nothing"
+            ),
+            "{historical}"
+        );
+        assert!(!historical.contains("At that read, Peer"), "{historical}");
+
+        let unsupported = export_text(Some(serde_json::json!({
+            "status": "unsupported", "historical": false, "observed_at": null,
+            "peers": [], "not_established_peers": null,
+            "counts": {"committed": 0, "withheld": 0, "pending": 0},
+            "warning": null, "error": null
+        })));
+        assert!(
+            unsupported.contains(
+                "Export:         this speaker does not report per-peer export (rustbgpd does; GoBGP does not)"
+            ),
+            "{unsupported}"
+        );
+
+        for text in [&not_observed, &historical, &unsupported] {
+            assert!(!text.to_lowercase().contains("not exported"), "{text}");
+            assert!(!text.contains("No Established peer has"), "{text}");
+        }
+        assert_ne!(not_observed, historical);
+        assert_ne!(not_observed, unsupported);
+        assert_ne!(historical, unsupported);
+    }
+
+    #[test]
+    fn export_evidence_failed_refresh_counts_rows_and_omits_newer_sessions() {
+        let peers = serde_json::json!([
+            {"peer_address": "192.0.2.10", "disposition": "committed", "reason": "",
+             "explain_code": "", "detail": "", "advertised_path_id": 0},
+            {"peer_address": "192.0.2.14", "disposition": "committed", "reason": "",
+             "explain_code": "", "detail": "", "advertised_path_id": 0},
+            {"peer_address": "192.0.2.12", "disposition": "withheld",
+             "reason": "export_policy", "explain_code": "policy_denied",
+             "detail": "export policy denied this route", "advertised_path_id": 0}
+        ]);
+        let evidence = serde_json::json!({
+            "status": "error", "historical": false,
+            "observed_at": "2026-10-20T12:00:00Z",
+            "peers": peers,
+            "not_established_peers": [{"peer_address": "192.0.2.13", "state": "active"}],
+            "counts": {"committed": 0, "withheld": 0, "pending": 0},
+            "warning": null, "error": "speaker unavailable"
+        });
+        let failed = export_text(Some(evidence.clone()));
+        assert!(
+            failed.contains(
+                "Export:         export is unknown; the last export read failed: speaker unavailable; this is not an empty peer list\n"
+            ),
+            "{failed}"
+        );
+        assert!(
+            failed.contains(
+                "  At the last complete read, 2026-10-20T12:00:00Z, the rule was in the outgoing table (Adj-RIB-Out) of 2 of 3 Established peers\n"
+            ),
+            "{failed}"
+        );
+        assert!(
+            failed.contains(
+                "  At the last complete read, peer 192.0.2.12: withheld, reason export_policy"
+            ),
+            "{failed}"
+        );
+        assert!(!failed.contains("read at 2026-10-20T12:00:00Z"), "{failed}");
+        assert!(!failed.contains("sent nothing"), "{failed}");
+        assert!(!failed.contains("192.0.2.13"), "{failed}");
+
+        let historical = export_text(Some(serde_json::json!({
+            "status": "error", "historical": true,
+            "observed_at": "2026-10-19T11:00:00Z",
+            "peers": evidence["peers"].clone(),
+            "not_established_peers": null,
+            "counts": {"committed": 0, "withheld": 0, "pending": 0},
+            "warning": null, "error": "speaker unavailable"
+        })));
+        assert!(
+            historical.contains(
+                "  The last export read failed: speaker unavailable; export is unknown, not empty\n"
+            ),
+            "{historical}"
+        );
+        assert!(
+            historical.contains(
+                "  At the last complete read, 2026-10-19T11:00:00Z, the rule was in the outgoing table (Adj-RIB-Out) of 2 of 3 Established peers\n"
+            ),
+            "{historical}"
+        );
+        assert!(
+            historical.contains("  At that read, peer 192.0.2.12: withheld, reason export_policy"),
+            "{historical}"
+        );
+    }
+
+    #[test]
+    fn export_evidence_keeps_unknown_values_and_escapes_terminal_text() {
+        let unknown = export_text(Some(serde_json::json!({
+            "status": "future_status", "historical": false, "observed_at": null,
+            "peers": [], "not_established_peers": null,
+            "counts": {"committed": 0, "withheld": 0, "pending": 0},
+            "warning": null, "error": null
+        })));
+        assert!(
+            unknown
+                .contains("Export:         unrecognized export evidence status \"future_status\""),
+            "{unknown}"
+        );
+        assert!(
+            !unknown.to_lowercase().contains("not exported"),
+            "{unknown}"
+        );
+
+        let unknown_disposition = export_text(Some(serde_json::json!({
+            "status": "observed", "historical": false,
+            "observed_at": "2026-10-20T12:00:00Z",
+            "peers": [{"peer_address": "192.0.2.9", "disposition": "future_disposition",
+                       "reason": "future_reason", "explain_code": "", "detail": ""}],
+            "not_established_peers": [], "counts": {"committed": 0, "withheld": 0, "pending": 0},
+            "warning": null, "error": null
+        })));
+        assert!(
+            unknown_disposition
+                .contains("  Peer 192.0.2.9: future_disposition, reason future_reason"),
+            "{unknown_disposition}"
+        );
+
+        let escaped = mitigation_with_export(Some(serde_json::json!({
+            "status": "observed", "historical": false,
+            "observed_at": "2026-10-20T12:00:00Z",
+            "peers": [{
+                "peer_address": "192.0.2.1\u{202e}",
+                "disposition": "withheld",
+                "reason": "bad\u{1b}[31m",
+                "explain_code": "code\u{202e}",
+                "detail": "line\nnext"
+            }],
+            "not_established_peers": [{"peer_address": "192.0.2.2\u{1b}", "state": "idle\nnow"}],
+            "counts": {"committed": 0, "withheld": 1, "pending": 0},
+            "warning": {"reason": "w\u{1b}", "message": "m\u{202e}"},
+            "error": null
+        })))
+        .export_evidence_lines();
+        let joined = escaped.join("\n");
+        assert!(joined.contains("192.0.2.1\\u{202e}"), "{joined}");
+        assert!(joined.contains("bad\\u{1b}[31m"), "{joined}");
+        assert!(joined.contains("line\\nnext"), "{joined}");
+        assert!(joined.contains("192.0.2.2\\u{1b}"), "{joined}");
+        assert!(joined.contains("idle\\nnow"), "{joined}");
+        assert!(!joined.contains('\u{1b}'), "{joined}");
+        assert!(!joined.contains('\u{202e}'), "{joined}");
+        assert!(escaped.iter().all(|line| !line.contains('\n')), "{joined}");
+
+        let unreadable = export_text(Some(serde_json::json!({"status": 5})));
+        assert!(
+            unreadable.contains("Export:         unrecognized export evidence"),
+            "{unreadable}"
+        );
+    }
+
+    #[test]
+    fn export_evidence_json_keeps_absent_null_and_unknown_values() {
+        let absent = mitigation_with_export(None);
+        assert!(
+            serde_json::to_value(&absent)
+                .unwrap()
+                .get("export_evidence")
+                .is_none()
+        );
+        let text = absent.export_evidence_lines().join("\n");
+        assert!(
+            text.contains(
+                "Export:         unavailable (this controller did not report export evidence)"
+            ),
+            "{text}"
+        );
+
+        let null = mitigation_with_export(Some(serde_json::Value::Null));
+        let encoded = serde_json::to_value(&null).unwrap();
+        assert!(encoded.get("export_evidence").is_some());
+        assert!(encoded["export_evidence"].is_null());
+        assert_eq!(
+            null.export_evidence_lines().join("\n"),
+            "Export:         unavailable (the controller sent no export evidence)"
+        );
+
+        let evidence = serde_json::json!({
+            "status": "future_status", "historical": false, "observed_at": null,
+            "peers": [{"peer_address": "192.0.2.9", "disposition": "future_disposition",
+                       "reason": "future_reason", "extra": {"future": true}}],
+            "counts": {"committed": 0, "withheld": 0, "pending": 0, "future": 7},
+            "warning": null, "error": null, "future_field": [1, {"x": 2}]
+        });
+        let present = mitigation_with_export(Some(evidence.clone()));
+        let encoded = serde_json::to_value(&present).unwrap();
+        assert_eq!(encoded["export_evidence"], evidence);
+
+        let dry_run = serde_json::from_value::<MitigationResponse>(serde_json::json!({
+            "mitigation_id": "7f72a903-63d1-4a4a-a5db-0517e0a7df1d",
+            "status": "active", "customer_id": null, "victim_ip": "203.0.113.10",
+            "dst_prefix": "203.0.113.10/32", "vector": "udp_flood",
+            "action_type": "discard", "rate_bps": null, "origin_mode": "dry-run",
+            "created_at": "2026-01-18T10:30:00Z", "expires_at": "2026-01-18T11:30:00Z",
+            "scope_hash": "scope"
+        }))
+        .unwrap();
+        assert!(dry_run.export_evidence_lines().is_empty());
     }
 
     #[test]

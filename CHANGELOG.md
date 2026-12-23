@@ -341,6 +341,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rustbgpd drop-ins. Releases through v0.30.0 do not include the units. The
   install contract checks that a newer tarball's units equal those at the tag,
   and the deployment guide directs local unit changes to drop-ins.
+- **[Check whether a rule was exported to peers](docs/reference/cli.md#get-mitigation).**
+  `prefixdctl mitigations get` prints the detail API's `export_evidence` in
+  words: when it was read, how many Established sessions have the rule in their
+  outgoing table, and each session that does not with its reason. No evidence
+  yet, historical evidence and a speaker that does not report export have
+  separate texts. `-f json` keeps the field as sent, including values this CLI
+  does not recognize.
 - **[Walk an attack from report to review](docs/cookbook/attack-to-review.md).**
   The new cookbook recipe follows one detector report through the rule, speaker
   and peer export evidence, extension, confirmed withdrawal, audit, address
