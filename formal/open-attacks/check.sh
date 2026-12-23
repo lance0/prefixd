@@ -24,8 +24,11 @@ run() {
         sed -i "s/^${setting%%=*} .*/${setting%%=*} $op ${setting#*=}/" run.cfg
     done
     sed -i "s/^Fault = .*/Fault = \"$fault\"/" run.cfg
-    # The release before renewal defers rules that another attack lists.
-    if [[ $settings == *Upgrade=TRUE* ]]; then sed -i '/^INVARIANT HeldHasNoHolder$/d' run.cfg; fi
+    # The release before renewal defers rules that another attack lists, and lets
+    # a late retry pass the stop. The new release can inherit both.
+    if [[ $settings == *Upgrade=TRUE* ]]; then
+        sed -i '/^INVARIANT \(HeldHasNoHolder\|EndsByStop\)$/d' run.cfg
+    fi
     if [[ -n $rule ]]; then
         # TLC reads a state formula in every state only as an INVARIANT. As a
         # PROPERTY it would hold as soon as the first state satisfies it.

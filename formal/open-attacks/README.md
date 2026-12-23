@@ -67,7 +67,7 @@ The runner requires a trace for each, so this list cannot go stale unnoticed.
 | An ended attack never becomes open again | `NeverReopens` |
 | A replayed unban gives the same answer | `SameAnswer` |
 | Every rule ends | `EndsByStop` bounds each deadline. `RulesEnd`: when time goes on and the expiry check runs, every rule ends for good |
-| The result table of section 6 | `ResultTable` and `OthersKeepTTL`. `SeeSameFirst`, `SeeSameLast`, `SeeOwnerLast`, `SeeOwnerFirst` and `SeeMixed` show that each order is reached, and that one unban can keep one rule and end another |
+| The result table of section 6 | `ResultTable` when the unban decides, `AsDecided` when its COMMIT lands, and `OthersKeepTTL`. `SeeSameFirst`, `SeeSameLast`, `SeeOwnerLast`, `SeeOwnerFirst` and `SeeMixed` show that each order is reached, and that one unban can keep one rule and end another |
 | A write never shortens a deadline and buys enough time | `NeverShorter`, `Paced` |
 | The lease bound follows stored deadlines only | `LeaseStored` |
 
@@ -104,7 +104,10 @@ Some guards protect less than their names suggest:
   unban defers only a rule that no other open or `unknown` attack lists, and a ban
   that lists it clears the deferral. `HeldHasNoHolder` checks this. The release
   that records attacks but does not renew defers a listed rule as today, and that
-  rule can meet the new release. `Upgrade` starts there.
+  rule can meet the new release. `Upgrade` starts there. That release also accepts
+  a late retry, so an inherited deadline can pass the stop; it is at most one TTL
+  after that retry. The upgrade runs therefore leave out `HeldHasNoHolder` and
+  `EndsByStop`.
 - **`setting` and `safelist`** matter only in the two overlaps above. Otherwise the
   stored end already stops the renewal.
 - **`withdraw end`** changes what is shown and alerted. The rule is gone and never
@@ -160,24 +163,25 @@ With more than two attacks, rules or commits in flight, nothing is claimed.
 ### Measured runs
 
 2026-12-22, OpenJDK 21, four TLC workers, on a busy shared host. The runner took
-178 seconds with one control at a time (`JOBS=1`), of which the runs without a
-fault took about 70. All 25 actions were reached and all 37 guards have a control
-that fails; 52 expected failures in total. "Changes" is `Budget`. "All" means the
-five source layouts, "one" a shared source with exact IDs.
+154 seconds with one control at a time (`JOBS=1`). An earlier revision of this
+model took 3 minutes 21 seconds as a hosted CI job, with four controls at once. All
+25 actions were reached, and each of the 37 guards has a control that fails: 52
+expected failures in total. "Changes" is `Budget`. "All" means the five source
+layouts, "one" a shared source with exact IDs.
 
 | Bounds | Layouts | Rules | Changes | Distinct states | Seconds |
 |---|---|---:|---:|---:|---:|
-| Base | all | 2 | 0 | 261,705 | 7 |
-| Base | all | 1 | 1 | 1,100,664 | 23 |
-| Lease bound | one | 1 | 1 | 276,245 | 7 |
-| Upgrade | one | 1 | 1 | 275,857 | 7 |
-| `RulesEnd` | one | 1 | 1 | 151,565 | 13 |
-| Deep | all | 2 | 1 | 9,224,065 | 260 |
-| Deep | all | 1 | 2 | 11,676,818 | 340 |
-| Deep | one | 2 | 2 | 15,034,326 | 457 |
-| Deep, upgrade | one | 2 | 1 | 2,063,850 | 44 |
-| Deep, age 4 | all | 1 | 1 | 1,705,397 | 34 |
-| Deep, `RulesEnd` | one | 2 | 1 | 1,307,438 | 117 |
+| Base | all | 2 | 0 | 261,705 | 6 |
+| Base | all | 1 | 1 | 1,101,766 | 20 |
+| Lease bound | one | 1 | 1 | 276,008 | 6 |
+| Upgrade | one | 1 | 1 | 302,339 | 6 |
+| `RulesEnd` | one | 1 | 1 | 151,942 | 9 |
+| Deep | all | 2 | 1 | 9,225,878 | 231 |
+| Deep | all | 1 | 2 | 11,675,688 | 288 |
+| Deep | one | 2 | 2 | 14,998,730 | 436 |
+| Deep, upgrade | one | 2 | 1 | 2,240,490 | 60 |
+| Deep, age 4 | all | 1 | 1 | 1,706,553 | 32 |
+| Deep, `RulesEnd` | one | 2 | 1 | 1,308,601 | 130 |
 
-The deep runs took 21 minutes and at most 0.8 GB of state files. Two rules and two
+The deep runs took 20 minutes and at most 0.8 GB of state files. Two rules and two
 changes together were checked for one layout only.

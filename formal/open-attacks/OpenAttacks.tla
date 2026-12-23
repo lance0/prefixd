@@ -26,8 +26,9 @@ Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 Least(S) == CHOOSE x \in S : \A y \in S : x <= y
 
 Idle == [k |-> "none", a |-> 0, r |-> 0, want |-> {}, clear |-> FALSE, plan |-> {}]
-Nothing == [att |-> {}, rule |-> {}]
-Unsent == [op |-> "none", x |-> 0, r |-> 0, saw |-> Nothing, ans |-> "none", mode |-> FALSE, at |-> 0]
+NoUnban == [done |-> FALSE, kept |-> {}, held |-> {}, out |-> {}]
+Unsent == [op |-> "none", x |-> 0, r |-> 0, saw |-> {}, plan |-> NoUnban,
+           ans |-> "none", mode |-> FALSE, at |-> 0]
 NewAttack == [ans |-> "new", mode |-> FALSE, recv |-> 0, list |-> {},
               ended |-> FALSE, over |-> FALSE]
 NoRule == [st |-> "none", by |-> 0, dl |-> 0, made |-> 0, last |-> 0, held |-> FALSE]
@@ -36,7 +37,7 @@ Init == s \in {[shape |-> x, now |-> 0, left |-> Budget,
     att |-> [a \in Two |-> NewAttack],
     rule |-> [r \in Two |-> IF r = 1 /\ Kind = "manual"
                 THEN [NoRule EXCEPT !.st = "live", !.dl = TTL] ELSE NoRule],
-    unb |-> [u \in Two |-> [done |-> FALSE, kept |-> {}, held |-> {}, out |-> {}]],
+    unb |-> [u \in Two |-> NoUnban],
     job |-> Idle, sent |-> Unsent, stale |-> 0, lease |-> 0, differs |-> FALSE,
     renews |-> ~Upgrade] : x \in Shapes}
 
@@ -53,13 +54,13 @@ Holds(a, r) == Lists(a, r) /\ Unended(a) /\ s.att[a].ans = "open"
 Live(r) == s.rule[r].st = "live"
 
 \* A COMMIT that outlived its caller keeps its row locks until it resolves.
-EndedBy(u, saw) == {a \in saw.att : Src(a) = Src(u) /\ (Exact => a = u) /\ s.att[a].mode}
+EndedBy(u, saw) == {a \in saw : Src(a) = Src(u) /\ (Exact => a = u) /\ s.att[a].mode}
 Selected(u) == {r \in Two : Live(r) /\ s.rule[r].by = Src(u) /\ (Exact => s.rule[r].last = u)}
-Considered(u, saw) == saw.rule \cap (Selected(u) \cup
+Considered(u, saw) == Selected(u) \cup
     IF On("own rules") /\ s.renews THEN {r \in Two : Live(r) /\ s.rule[r].by = Src(u)
-                                /\ \E a \in EndedBy(u, saw) : Holds(a, r)} ELSE {})
+                                /\ \E a \in EndedBy(u, saw) : Holds(a, r)} ELSE {}
 SentRules == CASE s.sent.op \in {"link", "withdraw"} -> {s.sent.r}
-               [] s.sent.op = "unban" -> Considered(s.sent.x, s.sent.saw)
+               [] s.sent.op = "unban" -> s.sent.plan.kept \cup s.sent.plan.held \cup s.sent.plan.out
                [] OTHER -> {}
 SentAttacks == CASE s.sent.op \in {"link", "answer"} -> {s.sent.x}
                  [] s.sent.op = "unban" -> EndedBy(s.sent.x, s.sent.saw)
@@ -111,7 +112,8 @@ BanStore ==
        IN \/ s' = Insert(s, a, mode, s.now)
           \/ s.left > 0 /\ s' = Spend(Done(s))
           \/ Sendable /\ s' = [Send(Done(s), "store", a, 0) EXCEPT !.sent.mode = mode]
-Late(a) == On("late retry") /\ s.now + TTL > s.att[a].recv + Age
+\* The release without renewal does not refuse a late retry.
+Late(a) == On("late retry") /\ s.renews /\ s.now + TTL > s.att[a].recv + Age
 CanLink(a, r) == s.job.clear /\ ~s.paused /\ s.policy /\ s.rule[r].st \in {"none", "live"} /\ ~Late(a)
                  /\ ((Life > 0 /\ Live(r)) => s.now + TTL <= s.rule[r].made + Life)
 Link(t, a, r, at) == LET last == IF Exact THEN a ELSE 0 IN    \* only an exact unban reads it
@@ -145,23 +147,24 @@ BanAnswer ==
 
 ---------------------------------------------------------------------------
 \* An unban or resolve: read, then end its attacks and decide on each rule in
-\* one transaction. `saw` is what its statements could see.
+\* one transaction. `saw` is the set of attacks its statements could see.
 Others(r, u, saw) == {b \in Two \ EndedBy(u, saw) : Lists(b, r) /\ (Open(b) \/ (On("unknown keeps") /\ Unknown(b)))}
 EndKnown(a, u, saw) == a # 0 /\ (a \in EndedBy(u, saw) \/ (s.att[a].mode /\ s.att[a].ended))
 Kept(u, saw) == IF ~s.renews THEN {} ELSE {r \in Considered(u, saw) :
     \/ On("keep") /\ Others(r, u, saw) # {}
     \/ On("last writer") /\ r \notin Selected(u) /\ ~EndKnown(s.rule[r].last, u, saw)}
-Unban(t, u, saw, kept, hold) ==
+Decide(u, saw, kept, hold) ==
     LET out == Considered(u, saw) \ kept
         held == {r \in out : s.rule[r].dl > s.now /\ (s.rule[r].held \/ hold)}
-        ended == End(t, EndedBy(u, saw), On("unban end"))
-    IN [ended EXCEPT !.unb[u] = [done |-> TRUE, kept |-> kept, held |-> held, out |-> out \ held],
-        !.att[u].over = @ \/ Exact,
+    IN [done |-> TRUE, kept |-> kept, held |-> held, out |-> out \ held]
+\* Decided at time `at`. A COMMIT that lands later does not decide again.
+Unban(t, u, saw, plan, at) ==
+    [End(t, EndedBy(u, saw), On("unban end")) EXCEPT !.unb[u] = plan, !.att[u].over = @ \/ Exact,
         !.rule = [r \in Two |->
-            IF r \in held /\ ~s.rule[r].held THEN [s.rule[r] EXCEPT !.held = TRUE, !.dl = s.now + 1]
-            ELSE IF r \in out \ held THEN [s.rule[r] EXCEPT !.st = "withdrawing"]
+            IF r \in plan.held /\ ~s.rule[r].held THEN [s.rule[r] EXCEPT !.held = TRUE, !.dl = at + 1]
+            ELSE IF r \in plan.out THEN [s.rule[r] EXCEPT !.st = "withdrawing"]
             ELSE s.rule[r]]]
-Visible == [att |-> {a \in Two : Stored(a)}, rule |-> {r \in Two : Live(r)}]
+Visible == {a \in Two : Stored(a)}
 UnbanRead ==
     /\ Free
     /\ \E u \in Two : /\ ~s.unb[u].done /\ ~(s.sent.op = "unban" /\ s.sent.x = u)
@@ -175,9 +178,11 @@ UnbanCommit ==
        IN /\ ~IdBusy("store", u)
           /\ Considered(u, Visible) \cap SentRules = {}
           /\ EndedBy(u, Visible) \cap SentAttacks = {}
-          /\ \/ \E hold \in BOOLEAN : s' = Unban(Done(s), u, Visible, kept, hold)
-             \/ s.left > 0 /\ s' = Spend(Done(s))
-             \/ Sendable /\ s' = [Send(Done(s), "unban", u, 0) EXCEPT !.sent.saw = Visible]
+          /\ \/ s.left > 0 /\ s' = Spend(Done(s))
+             \/ \E hold \in BOOLEAN : LET plan == Decide(u, Visible, kept, hold) IN
+                \/ s' = Unban(Done(s), u, Visible, plan, s.now)
+                \/ Sendable /\ s' = [Send(Done(s), "unban", u, 0) EXCEPT !.sent.saw = Visible,
+                                    !.sent.plan = plan, !.sent.mode = s.renews]
 \* The answer comes from the stored sets alone. The controls build it from
 \* the present rules or holders, or plan again.
 Status(k, h, o) == IF h # {} THEN "deferred" ELSE IF o # {} THEN "withdrawn"
@@ -194,7 +199,7 @@ Replay ==
                         ELSE IF held # {} THEN "deferred"
                         ELSE IF b.held \cup b.out # {} THEN "withdrawn" ELSE Status(kept, {}, {})
            IN s' = IF On("replay plans") THEN [s EXCEPT !.differs = @ \/ again # first]
-                   ELSE LET new == Unban(s, u, Visible, Kept(u, Visible), FALSE)
+                   ELSE LET new == Unban(s, u, Visible, Decide(u, Visible, Kept(u, Visible), FALSE), s.now)
                             n == new.unb[u]
                         IN [new EXCEPT !.differs = @ \/ Status(n.kept, n.held, n.out) # first]
 
@@ -255,8 +260,7 @@ Land ==
           \/ m.op = "link" /\ s' = Link(t, m.x, m.r, m.at)
           \/ m.op = "answer" /\ s' = Answer(t, m.x, m.ans)
           \/ m.op = "withdraw" /\ s' = Withdraw(t, m.r)
-          \/ m.op = "unban" /\ \E hold \in BOOLEAN :
-                s' = Unban(t, m.x, m.saw, Kept(m.x, m.saw), hold)
+          \/ m.op = "unban" /\ s' = Unban(t, m.x, m.saw, m.plan, m.at)
 Vanish == s.sent.op # "none" /\ s' = [s EXCEPT !.sent = Unsent]
 
 ---------------------------------------------------------------------------
@@ -332,7 +336,7 @@ Renewed(r) == /\ s'.rule[r].dl # s.rule[r].dl
                  \/ s.stale # 0 /\ s'.stale = 0
 Renews(P(_)) == \A r \in Two : Renewed(r) => P(r)
 NotAfterEnd == [][Renews(LAMBDA r : Holding(r) # {})]_s
-NotPastStop == [][Renews(LAMBDA r : \E a \in Two : Lists(a, r) /\ s'.rule[r].dl <= s.att[a].recv + Age)]_s
+NotPastStop == [][Renews(LAMBDA r : \E a \in Holding(r) : s.on[Src(a)] /\ s'.rule[r].dl <= s.att[a].recv + Age)]_s
 NotPastDeadline == [][Renews(LAMBDA r : s.now < s.rule[r].dl)]_s
 NotPaused == [][Renews(LAMBDA r : ~s.paused)]_s
 NotDeferred == [][Renews(LAMBDA r : ~s.rule[r].held)]_s
@@ -345,7 +349,8 @@ NeverShorter == [][Renews(LAMBDA r : s'.rule[r].dl > s.rule[r].dl)]_s
 \* Each write buys half a TTL, or reaches the stop, and is worth having.
 Paced == [][Renews(LAMBDA r : /\ s'.rule[r].dl >= s.now + MinTTL
                               /\ \/ s'.rule[r].dl - s.rule[r].dl >= TTL - (TTL \div 2)
-                                 \/ \E a \in Two : s'.rule[r].dl = s.att[a].recv + Age)]_s
+                                 \/ \E a \in Holding(r) : s'.rule[r].dl = s.att[a].recv + Age
+                                 \/ Life > 0 /\ s'.rule[r].dl = s.rule[r].made + Life)]_s
 LeaseStored == [][s'.lease > s.lease => \E r \in Two : s'.rule[r].st = "live" /\ s'.lease <= s'.rule[r].dl]_s
 
 NeverReopens == \A a \in Two : Open(a) => ~s.att[a].over
@@ -367,17 +372,30 @@ SeeMixed == \A u \in Two : Cardinality(s.unb[u].kept) # 1 \/ s.unb[u].held \cup 
 RulesEnd == <>[](\A r \in Two : ~Live(r))
 
 \* What an unban did, from the state before it and the truth about each attack.
-Unbans(P(_, _)) == s.renews => \A u \in Two : (s'.unb[u].done /\ ~s.unb[u].done) => \A r \in Two : Live(r) => P(u, r)
-Saw(u) == IF s.sent.op = "unban" /\ s.sent.x = u THEN s.sent.saw ELSE Visible
+\* Unbans looks at the commit, Decides at the decision. The release without
+\* renewal is not judged.
+Landing(u) == s.sent.op = "unban" /\ s.sent.x = u
+Saw(u) == IF Landing(u) THEN s.sent.saw ELSE Visible
+Unbans(P(_, _)) == \A u \in Two :
+    (s'.unb[u].done /\ ~s.unb[u].done /\ IF Landing(u) THEN s.sent.mode ELSE s.renews)
+        => \A r \in Two : Live(r) => P(u, r)
 Else(u, r) == Listing(r) \ EndedBy(u, Saw(u))
 Same(r) == s'.rule[r] = s.rule[r]
+Sends == s'.sent # s.sent /\ s'.sent.op = "unban"
+Decides(P(_, _, _)) == (s.job.k = "unban" /\ s'.job.k = "none" /\ s.renews /\ (Sends \/ s'.unb # s.unb)) =>
+    LET u == s.job.a
+        plan == IF Sends THEN s'.sent.plan ELSE s'.unb[u]
+    IN \A r \in Two : Live(r) => P(u, r, r \in plan.held \cup plan.out)
 UnbanSpares == [][Unbans(LAMBDA u, r : Else(u, r) # {} => Same(r))]_s
 NoneLeft == [][Unbans(LAMBDA u, r : (s.rule[r].by = Src(u) /\ Else(u, r) = {}) =>
     (\A a \in Two : Lists(a, r) => ~(Holds(a, r)' /\ s'.on[Src(a)] /\ Live(r)' /\ ~s'.rule[r].held)))]_s
-ResultTable == [][Unbans(LAMBDA u, r : EndedBy(u, Saw(u)) \cap Holding(r) # {} =>
-    IF s.rule[r].by # Src(u) \/ Else(u, r) # {} THEN Same(r)
-    ELSE \/ s'.rule[r].st = "withdrawing" \/ s'.rule[r].held
-         \/ LET l == s.rule[r].last IN ~(l \in EndedBy(u, Saw(u)) \/ (s.att[l].mode /\ s.att[l].over)) /\ Same(r))]_s
+ResultTable == [][Decides(LAMBDA u, r, ends : EndedBy(u, Visible) \cap Holding(r) # {} =>
+    IF s.rule[r].by # Src(u) \/ Else(u, r) # {} THEN ~ends
+    ELSE \/ ends
+         \/ Exact /\ LET l == s.rule[r].last IN ~(l \in EndedBy(u, Visible) \/ (s.att[l].mode /\ s.att[l].over)))]_s
+AsDecided == [][Unbans(LAMBDA u, r : LET plan == IF Landing(u) THEN s.sent.plan ELSE s'.unb[u] IN
+    IF r \in plan.out THEN s'.rule[r].st = "withdrawing"
+    ELSE IF r \in plan.held THEN s'.rule[r].held /\ s'.rule[r].dl <= s.rule[r].dl ELSE Same(r))]_s
 \* Rules that lose their TTL to an unban were asked for by nobody else.
 OthersKeepTTL == [][Unbans(LAMBDA u, r : (Exact /\ s.rule[r].last \notin {0, u} /\ ~s.att[s.rule[r].last].over)
     => Same(r))]_s
