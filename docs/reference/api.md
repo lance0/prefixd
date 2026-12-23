@@ -7059,7 +7059,7 @@ Authorization: Bearer <token>
 
 Returns the current operator's notification preferences. Preferences belong to
 an operator account, so both preference routes need a signed-in session; a
-token, an mTLS client and `none` mode get `403`. Defaults to all toasts enabled, no quiet hours. `quiet_hours_start` and `quiet_hours_end` are always present (as integers or `null`). Stored legacy `mitigation.escalated` mutes are omitted from `muted_events`; other mutes and quiet hours are preserved.
+token, an mTLS client and `none` mode get `403`. Defaults to all toasts enabled, no quiet hours. `quiet_hours_start` and `quiet_hours_end` are always present (as integers or `null`). They are hours from 0 to 23 without a time zone; the dashboard reads them in the time zone that browser displays. Stored legacy `mitigation.escalated` mutes are omitted from `muted_events`; other mutes and quiet hours are preserved.
 
 **Response (operator with preferences):**
 
