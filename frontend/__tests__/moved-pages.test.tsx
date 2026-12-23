@@ -60,11 +60,21 @@ describe("signal groups, now under History", () => {
 })
 
 describe("the configuration page", () => {
+  it("has the alerts at their old address, as a page of their own", async () => {
+    signIn(controller, "credentials", operatorResponse("admin"))
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: [], events: [], revision: "a" }))
+    renderApp(<ConfigPage />, { url: "/config?tab=alerting" })
+    await settle()
+    expect(screen.getByText("No alert destinations configured")).toBeVisible()
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Alerts")
+    expect(screen.getByRole("button", { name: "Reload" })).toBeVisible()
+    expect(screen.queryByRole("list", { name: /^Playbooks/ })).not.toBeInTheDocument()
+  })
+
   it.each(["/config", "/config?tab=nothing"])("opens playbooks at %s", async (url) => {
     signIn(controller, "credentials", operatorResponse("admin"))
     renderApp(<ConfigPage />, { url })
     await settle()
-    expect(screen.getByRole("tab", { selected: true })).toHaveTextContent(/^Playbooks/)
-    expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument()
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Playbooks")
   })
 })

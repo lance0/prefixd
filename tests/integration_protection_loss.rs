@@ -11,8 +11,7 @@ use prefixd::AppState;
 use prefixd::alerting::AlertingConfig;
 use prefixd::bgp::MockAnnouncer;
 use prefixd::config::{
-    AllowedPorts, Asset, AuthMode, Customer, Inventory, Playbooks, PolicyProfile, Service,
-    Settings, TlsConfig,
+    AllowedPorts, Asset, AuthMode, Customer, Inventory, Playbooks, Service, Settings, TlsConfig,
 };
 use prefixd::correlation::CorrelationConfig;
 use prefixd::db::{MockRepository, RepositoryTrait};
@@ -104,7 +103,6 @@ fn network_customer(id: &str, name: &str, prefixes: &[&str]) -> Customer {
             .iter()
             .map(|prefix| (*prefix).to_string())
             .collect(),
-        policy_profile: PolicyProfile::Normal,
         services: Vec::new(),
     }
 }
@@ -114,7 +112,6 @@ fn asset_customer(id: &str, name: &str, assets: &[&str]) -> Customer {
         customer_id: id.into(),
         name: name.into(),
         prefixes: Vec::new(),
-        policy_profile: PolicyProfile::Normal,
         services: vec![Service {
             service_id: "svc".into(),
             name: "Service".into(),

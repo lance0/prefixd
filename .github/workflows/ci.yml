@@ -548,7 +548,10 @@ jobs:
 
       - name: Check that the SSO callback query stays out of nginx logs
         if: matrix.image == 'prefixd'
-        run: scripts/test-nginx-logs.sh
+        run: |
+          scripts/test-nginx-logs.sh configs/nginx.conf
+          scripts/test-nginx-logs.sh configs/nginx-https.conf
+          scripts/check-nginx-locations.py configs/nginx.conf configs/nginx-https.conf
 
       - name: Exercise PostgreSQL upgrades and the documented move
         if: matrix.image == 'prefixd' && matrix.arch == 'amd64'

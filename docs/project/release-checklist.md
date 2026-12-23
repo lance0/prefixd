@@ -4,8 +4,8 @@ Follow this page for every prefixd release. A release publishes:
 
 - the `prefixd` and `prefixd-dashboard` images on `ghcr.io/lance0`, tagged
   `X.Y.Z` and `X.Y`, each one index for linux/amd64 and linux/arm64;
-- a Linux amd64 tarball and a Linux arm64 tarball, each holding `prefixd` and
-  `prefixdctl`;
+- a Linux amd64 tarball and a Linux arm64 tarball, each holding `prefixd`,
+  `prefixdctl`, `LICENSE` and the systemd units under `systemd/` from v0.30.1 on;
 - a CycloneDX SBOM;
 - `SHA256SUMS` and the image index digests;
 - `prefixd-release-manifest.json` and its Sigstore bundle, signed by that
@@ -104,7 +104,8 @@ release. If a tag can't release, fix forward with the next patch version.
      version that already has a release, qualifies the version against
      `release/upgrades.json`, then extracts the notes.
    - `binaries` builds on Debian 12 (glibc 2.36) and produces each
-     architecture's tarball and checksums, and the SBOM.
+     architecture's tarball with the systemd units and its checksums, and the
+     SBOM.
    - `images` builds each image for each architecture, smoke-tests it, then
      pushes it by digest with no image tag. The build stamps the release tag,
      so these images are a separate compile from ci.yml's `main` images of the
@@ -161,6 +162,9 @@ release. If a tag can't release, fix forward with the next patch version.
      digest in the signed manifest;
    - `SHA256SUMS` covers both tarballs, the SBOM, manifest and signature bundle;
    - that architecture's tarball binaries run and report `X.Y.Z`;
+   - from v0.30.1 on, the tarball's `systemd/` units equal `dist/systemd` at the
+     tag, and a tarball without them is refused; releases through v0.30.0 are
+     exempt;
    - the SBOM is CycloneDX;
    - both images resolve by their exact `X.Y.Z` tag to the recorded index
      digests, hold exactly linux/amd64 and linux/arm64, and pass the image

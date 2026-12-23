@@ -12,9 +12,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use prefixd::AppState;
 use prefixd::bgp::MockAnnouncer;
-use prefixd::config::{
-    AuthMode, Customer, Inventory, PlaybookAction, Playbooks, PolicyProfile, Settings,
-};
+use prefixd::config::{AuthMode, Customer, Inventory, PlaybookAction, Playbooks, Settings};
 use prefixd::correlation::{
     CorrelationConfig, MatchDimension, SourceConfig, SourceMode, WebhookAdapter, WebhookAuth,
     WebhookFieldMap,
@@ -127,7 +125,6 @@ async fn fixture_with(settings: Settings, repo: Arc<MockRepository>) -> Fixture 
         customer_id: "bound".into(),
         name: "Source binding".into(),
         prefixes: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
     let state = AppState::new(
@@ -1823,7 +1820,6 @@ async fn failing_fixture(pop: &str) -> (Fixture, Arc<FailingTcpWithdrawals>) {
         customer_id: "bound".into(),
         name: "Source binding".into(),
         prefixes: vec!["203.0.113.0/24".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
     let state = AppState::new(
@@ -2658,7 +2654,6 @@ async fn hanging_fixture() -> (Fixture, Arc<HangingTcpWithdrawals>) {
             customer_id: "bound".into(),
             name: "Source binding".into(),
             prefixes: vec!["203.0.113.0/24".into()],
-            policy_profile: PolicyProfile::Normal,
             services: vec![],
         }]),
         detector_fixture_playbooks(),
@@ -3706,7 +3701,6 @@ async fn every_ban_route_selects_by_bound_source_inventory_and_size() {
                     customer_id: customer.into(),
                     name: "Matchers".into(),
                     prefixes: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
-                    policy_profile: PolicyProfile::Normal,
                     services: vec![],
                 }]);
                 let token = f

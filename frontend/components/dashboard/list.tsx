@@ -119,7 +119,7 @@ const HOUR_MS = 3_600_000
 
 const SINCE = new Map([["1h", ["Last hour", HOUR_MS]], ["24h", ["Last 24 hours", 24 * HOUR_MS]], ["7d", ["Last 7 days", 168 * HOUR_MS]], ["30d", ["Last 30 days", 720 * HOUR_MS]]] as const)
 
-const SINCE_OPTIONS: Option[] = [{ value: "", label: "Any time" }, ...Array.from(SINCE, ([value, [label]]) => ({ value, label }))]
+export const SINCE_OPTIONS: Option[] = [{ value: "", label: "Any time" }, ...Array.from(SINCE, ([value, [label]]) => ({ value, label }))]
 
 /** The time of a `since` filter now, or undefined for any time. */
 export function sinceTime(since: string): string | undefined {
