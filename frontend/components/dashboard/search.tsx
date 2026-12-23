@@ -10,7 +10,7 @@ import { usePermissions } from "@/hooks/use-permissions"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { openAddRule } from "@/lib/add-rule"
 import { formatConfidence } from "@/lib/confidence"
-import { ALL_PAGES, pagesFor } from "@/lib/navigation"
+import { ALL_PAGES, LIVE, pagesFor, WALL } from "@/lib/navigation"
 import { ruleWords } from "@/lib/rule-words"
 
 const RESULTS = 5
@@ -93,7 +93,7 @@ function SearchBody({ close }: { close: () => void }) {
     return words.every((word) => name.includes(word))
   }
 
-  const pages = pagesFor(ALL_PAGES, permissions).filter((page) => found(`${page.label} ${page.also}`))
+  const pages = pagesFor([...ALL_PAGES, LIVE, WALL], permissions).filter((page) => found(`${page.label} ${page.also}`))
 
   const actions = [
     ...(permissions.canWithdraw ? [{

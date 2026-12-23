@@ -18,7 +18,15 @@ export interface Section {
 
 export const OVERVIEW: Page = { href: "/", label: "Overview", key: "o", also: "now dashboard start" }
 
-export const LIVE: Page = { href: "/?view=live", label: "Live", also: "wall screen overview" }
+export const LIVE: Page = { href: "/?view=live", label: "Live", also: "overview" }
+
+/** The Live view on a screen that nobody touches. */
+export const WALL: Page = { href: `${LIVE.href}&wall=1`, label: "Wall mode", also: "live full screen tv kiosk" }
+
+/** In the session storage: the query of the wall that a sign-in goes back to. */
+export const RETURN_KEY = "prefixd-return-to-wall"
+
+export const isWall = (pathname: string, query: Pick<URLSearchParams, "get">) => pathname === OVERVIEW.href && query.get("wall") === "1"
 
 /** The menu, in its order. A section with one page has no menu of its own. */
 export const SECTIONS: Section[] = [

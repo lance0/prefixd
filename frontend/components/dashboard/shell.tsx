@@ -11,7 +11,7 @@ import { Search } from "@/components/dashboard/search"
 import { SectionNav } from "@/components/dashboard/section-nav"
 import { ShortcutsDialog } from "@/components/dashboard/shortcuts-dialog"
 import { MenuButtons, Sidebar, useCollapsed } from "@/components/dashboard/sidebar"
-import { ViewSwitch } from "@/components/dashboard/view-switch"
+import { ViewSwitch, WallButton } from "@/components/dashboard/view-switch"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts"
@@ -69,7 +69,7 @@ function useNews(addresses: string[] | null | undefined, checked: boolean): { te
 }
 
 /** Says what is new to a screen reader. A new element, because the same text in the old one is not read again. */
-function News() {
+export function News() {
   const view = useNowView()
   const { text, count } = useNews(addressesInNeed(view), view.rules.every(({ state }) => state.id !== "checking"))
 
@@ -119,7 +119,7 @@ export function Shell({ children }: { children: ReactNode }) {
           <header ref={bar} className="sticky top-0 z-20 border-b bg-background">
             <div className="flex h-14 items-center gap-2 px-4 lg:px-6">
               <MenuButtons collapsed={collapsed} onToggle={toggle} onShortcuts={showShortcuts} />
-              {pathname === OVERVIEW.href ? <ViewSwitch /> : <span className="truncate font-medium">{section.label}</span>}
+              {pathname === OVERVIEW.href ? <><ViewSwitch /><WallButton /></> : <span className="truncate font-medium">{section.label}</span>}
               <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
                 <LivePanel />
                 <Button variant="outline" onClick={() => setSearchOpen(true)} aria-keyshortcuts="/ Meta+K Control+K" className="w-44 justify-start px-2.5 font-normal text-muted-foreground max-lg:hidden">

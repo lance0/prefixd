@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils"
 /** 120 s is the evaluator's withdrawal Degraded threshold (`signals_for` in src/scheduler/operations.rs); keep them in step. */
 const OLD_WITHDRAWAL_SECONDS = 120
 
-interface Warning {
+export interface Warning {
   id: string
   /** Red. The others are amber. */
   serious: boolean
@@ -225,7 +225,7 @@ function warningsOf(health: HealthResponse, receiptAge: number, formatTime: (val
 }
 
 /** "88 seconds"; minutes from 2 minutes on, hours from 2 hours on. */
-function waitText(ageMs: number): string {
+export function waitText(ageMs: number): string {
   const seconds = Math.floor(ageMs / 1000)
 
   if (seconds < 120) return `${seconds} seconds`
@@ -233,7 +233,7 @@ function waitText(ageMs: number): string {
   return seconds < 7200 ? `${Math.floor(seconds / 60)} minutes` : `${Math.floor(seconds / 3600)} hours`
 }
 
-function useWarnings(): Warning[] {
+export function useWarnings(): Warning[] {
   const { data: health, error, isStale, receiptAge } = useHealthDetail()
   // The feed does not matter here: only answers to requests say how old the page is.
   const page = useDataFreshness("polling")
@@ -260,7 +260,7 @@ function useWarnings(): Warning[] {
   return warningsOf(health, receiptAge, formatTime, formatMoment)
 }
 
-function WarningText({ serious, lead, rest }: Warning) {
+export function WarningText({ serious, lead, rest }: Warning) {
   return <><strong className={cn("font-medium", serious ? "text-destructive" : "text-warning")}>{lead}</strong>{rest ? <> {rest}</> : null}</>
 }
 
