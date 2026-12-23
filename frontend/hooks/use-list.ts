@@ -103,8 +103,8 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
   })
 
   const isOld = data !== undefined && data.of !== of
-  // A longer list is read less often, which alone does not make it old.
-  const isLate = useEverySecond(() => (data && !isOld && controllerNow() - Date.parse(data.readAt) - (interval - refreshInterval(0)) > STALE_AFTER_MS ? 1 : 0)) === 1
+  // A longer list is read less often, which alone does not make it old. Rows for other filters go on aging, by how often they were read.
+  const isLate = useEverySecond(() => (data && controllerNow() - Date.parse(data.readAt) - ((source.interval ?? refreshInterval(data.size)) - refreshInterval(0)) > STALE_AFTER_MS ? 1 : 0)) === 1
   // Rows for other filters are no answer to these ones.
   const shown = key === null || (isOld && error) ? undefined : data
   const state = more?.of === of ? more.state : "idle"

@@ -245,7 +245,7 @@ function Entries({ entries, all, onRemove }: { entries: SafelistEntry[]; all: Sa
 
 /** What must never get a rule: whether an address is among it, the entries, adding and removing them. */
 export function ProtectedView() {
-  const { data, error, isOld, mutate } = useSafelist()
+  const { data, error, isOld, mutate, put } = useSafelist()
   const { canManageSafelist } = usePermissions()
   const { values: { q }, refusal, change, clear, cleared, isFiltered } = useUrlFilters(FILTERS)
   const protection = useProtectionLossConfirmation()
@@ -272,7 +272,7 @@ export function ProtectedView() {
     setUnknown({ prefix, action, check: { kind: "loading" } })
     void getSafelistFresh().then(
       (entries) => {
-        void mutate(entries, { revalidate: false })
+        void put(entries)
         const found = entries.find((entry) => sameNetwork(entry.prefix, prefix))
         setUnknown((current) => current && current.prefix === prefix && current.action === action
           ? { ...current, check: found ? { kind: "present", prefix: found.prefix } : { kind: "absent" } }

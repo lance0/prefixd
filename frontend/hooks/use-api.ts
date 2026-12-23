@@ -156,7 +156,14 @@ function useOwnRead<Data>(key: Key, read: (() => Promise<Data>) | null, interval
   // A longer time between two reads does not make the answer old. A read that takes long does, before it fails.
   const isLate = useEverySecond(() => (performance.now() - (answeredAt.get(of) ?? -Infinity) - (interval - REFRESH_INTERVAL) > STALE_AFTER_MS ? 1 : 0))
 
-  return { data, error, isLoading, mutate, isOld: error !== undefined || (data !== undefined && isLate === 1) }
+  /** For an answer that a page has asked for itself, which `mutate` would leave as old as the one before. */
+  const put = (answer: Data) => {
+    answeredAt.set(of, performance.now())
+
+    return mutate(answer, { revalidate: false })
+  }
+
+  return { data, error, isLoading, mutate, put, isOld: error !== undefined || (data !== undefined && isLate === 1) }
 }
 
 /** `null` fetches nothing, for a query that depends on data still loading. */
@@ -397,11 +404,16 @@ export function useDayOfReports() {
 
 /** The newest stored report of each of these detectors, however old, or null. */
 export function useNewestReports(names: string[] | null) {
-  return useSWR(names && ["detector-newest", ...names], async () => {
+  const { data, error, isLoading, mutate } = useSWR(names && ["detector-newest", ...names], async () => {
     const found = await Promise.all((names ?? []).map(async (source) => [source, (await api.getEvents({ source, limit: 1 })).events.at(0) ?? null] as const))
 
-    return new Map(found)
+    return { reports: new Map(found), receivedAt: performance.now() }
   }, { ...DETECTOR_READS, keepPreviousData: true })
+
+  // What was read for other detectors stays until the next answer, so the time is a part of it.
+  const isLate = useEverySecond(() => (names && data && performance.now() - data.receivedAt - (DETECTOR_READS.refreshInterval - REFRESH_INTERVAL) > STALE_AFTER_MS ? 1 : 0))
+
+  return { data: data?.reports, error, isLoading, mutate, isOld: error !== undefined || isLate === 1 }
 }
 
 export function useCorroboratorActivity() {

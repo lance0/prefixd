@@ -1,5 +1,5 @@
 import { Suspense } from "react"
-import { act, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import CorrelationPage from "@/app/(dashboard)/correlation/page"
@@ -15,6 +15,7 @@ import { serveDetectorReads } from "./support/detectors"
 import { deferred, json, operatorResponse, signIn, useFakeController } from "./support/fake-controller"
 import { at, customer, entry, renderLive, report, rule, serveInventory } from "./support/inventory"
 import { itemButton } from "./support/list-page"
+import { choose } from "./support/native-select"
 
 // A read that gets no answer fails only after a minute. What it brought before is old long before that.
 
@@ -139,6 +140,51 @@ describe("a read that does not answer", () => {
     await wait(25)
     expect(screen.getByText(/This is from an earlier read/)).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /^Remove/ })).not.toBeInTheDocument()
+  }))
+
+  it("does not leave the rows of other filters as current", clocked(async () => {
+    renderLive(<RulesView />, "/mitigations")
+    await screen.findByText(ADDRESS)
+    await wait(31)
+    expect(itemButton("one").closest("tr")).toHaveTextContent("Active")
+    hang("/v1/mitigations")
+    await choose(screen.getByRole("combobox", { name: "Status" }), "Any status")
+    await wait(25)
+    expect(screen.getByText("The rules could not be read again.")).toBeInTheDocument()
+    expect(itemButton("one").closest("tr")).toHaveTextContent("Out of date")
+  }))
+
+  it("is made good by a list of the protected addresses that the page asks for itself", clocked(async () => {
+    renderLive(<AdminPage />, "/admin?tab=safelist")
+    await screen.findByRole("button", { name: /^Remove/ })
+    fireEvent.click(screen.getByRole("button", { name: "Protect an address" }))
+    const dialog = await screen.findByRole("dialog", { name: "Protect an address" })
+    fireEvent.change(within(dialog).getByLabelText("Address or prefix"), { target: { value: "192.0.2.9" } })
+    hang("/v1/safelist")
+    await wait(25)
+    expect(screen.getByText("The protected addresses could not be read again.")).toBeInTheDocument()
+    controller.route("POST", "/v1/safelist", () => json({ code: "mutation_outcome_unknown", error: "lost" }, 500))
+    controller.route("GET", "/v1/safelist", () => {
+      hang("/v1/safelist")
+
+      return json([entry("192.0.2.1/32"), entry("192.0.2.9/32")])
+    })
+    await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Protect it" })) })
+    await waitFor(() => expect(screen.getAllByRole("button", { name: /^Remove/ })).toHaveLength(2))
+    expect(screen.queryByText("The protected addresses could not be read again.")).not.toBeInTheDocument()
+  }))
+
+  it("does not leave a silent detector as one without any report", clocked(async () => {
+    const answer = (query: URLSearchParams) => (query.get("source") ? [] : [report("one", ADDRESS, { source: "kentik" })])
+    serveDetectorReads(controller)
+    controller.route("GET", "/v1/events", ({ query }) => json({ events: answer(query), count: 1, next_cursor: null, has_more: false }))
+    renderLive(<CorrelationPage />, "/correlation")
+    await waitFor(() => expect(itemButton("fastnetmon").closest("li")).toHaveTextContent("No report stored"))
+    controller.route("GET", "/v1/events", ({ query }) => (query.get("source") ? deferred<Response>().promise : json({ events: answer(query), count: 1, next_cursor: null, has_more: false })))
+    await wait(50)
+    expect(itemButton("fastnetmon").closest("li")).toHaveTextContent("Not known")
+    expect(itemButton("fastnetmon").closest("li")).not.toHaveTextContent("No report stored")
+    expect(screen.getByText("Not everything that the detectors reported could be read.")).toBeInTheDocument()
   }))
 
   it("does not leave a detector with its last reports", clocked(async () => {
