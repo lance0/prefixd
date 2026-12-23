@@ -3242,7 +3242,6 @@ mod tests {
                 customer_id: "prefix-owner".into(),
                 name: "Prefix owner".into(),
                 prefixes: prefixes.iter().map(|prefix| (*prefix).into()).collect(),
-                policy_profile: crate::config::PolicyProfile::Normal,
                 services: vec![],
             }]);
         state
@@ -3377,7 +3376,6 @@ mod tests {
                 customer_id: "unrelated".into(),
                 name: "Unrelated".into(),
                 prefixes: vec!["198.51.100.0/33".into()],
-                policy_profile: crate::config::PolicyProfile::Normal,
                 services: vec![],
             });
         let reconciler = ReconciliationLoop::new(
@@ -3625,7 +3623,6 @@ mod tests {
                                     customer_id: "own".into(),
                                     name: "Own space".into(),
                                     prefixes: vec![source.into()],
-                                    policy_profile: crate::config::PolicyProfile::Normal,
                                     services: vec![],
                                 }]);
                         }

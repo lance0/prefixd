@@ -9,7 +9,7 @@ use axum::http::{Request, StatusCode};
 use prefixd::AppState;
 use prefixd::api::create_test_router;
 use prefixd::bgp::MockAnnouncer;
-use prefixd::config::{Customer, Inventory, PolicyProfile};
+use prefixd::config::{Customer, Inventory};
 use prefixd::correlation::{
     CorrelationConfig, SourceConfig, WebhookAdapter, WebhookAuth, WebhookFieldMap,
 };
@@ -77,7 +77,6 @@ async fn fixture_with(
         customer_id: "canonical".into(),
         name: "Canonical victims".into(),
         prefixes: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
     edit(&mut settings);
@@ -409,7 +408,6 @@ async fn history_and_incident_report_name_customer_for_mapped_spelling() {
             json!({
                 "customer_id": "canonical",
                 "name": "Canonical victims",
-                "policy_profile": "normal",
             }),
             "{form}: {body}"
         );

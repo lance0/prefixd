@@ -20,22 +20,8 @@ pub struct Customer {
     pub customer_id: String,
     pub name: String,
     pub prefixes: Vec<String>,
-    #[serde(default = "default_policy_profile")]
-    pub policy_profile: PolicyProfile,
     #[serde(default)]
     pub services: Vec<Service>,
-}
-
-fn default_policy_profile() -> PolicyProfile {
-    PolicyProfile::Normal
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PolicyProfile {
-    Strict,
-    Normal,
-    Relaxed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,7 +55,6 @@ pub struct AllowedPorts {
 pub struct IpContext {
     pub customer_id: String,
     pub customer_name: String,
-    pub policy_profile: PolicyProfile,
     pub service_id: Option<String>,
     pub service_name: Option<String>,
     pub interface: Option<String>,
@@ -88,7 +73,11 @@ impl Inventory {
     }
 
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
-        Ok(Self::load_with_unknown_keys(path)?.0)
+        let (inventory, mut keys) = Self::load_with_unknown_keys(path)?;
+        if let Some(warning) = inventory.profile_warning(&mut keys) {
+            tracing::warn!("{warning}");
+        }
+        Ok(inventory)
     }
 
     /// [`Inventory::load`], also returning the keys the document contains but
@@ -105,6 +94,40 @@ impl Inventory {
         inventory.validate()?;
         inventory.build_index();
         Ok((inventory, unknown_keys))
+    }
+
+    /// Replace per-customer unknown-key notices with one actionable warning.
+    /// Use only the positions reported by serde, never the ignored values.
+    pub(crate) fn profile_warning(&self, keys: &mut Vec<String>) -> Option<String> {
+        use std::fmt::Write;
+
+        let mut ids = String::new();
+        let mut count = 0;
+        keys.retain(|key| {
+            let Some(index) = key
+                .strip_prefix("customers[")
+                .and_then(|rest| rest.strip_suffix("].policy_profile"))
+                .and_then(|index| index.parse::<usize>().ok())
+            else {
+                return true;
+            };
+            if count < 3 {
+                if count > 0 {
+                    ids.push_str(", ");
+                }
+                write!(ids, "{:?}", self.customers[index].customer_id).unwrap();
+            }
+            count += 1;
+            false
+        });
+        if count > 3 {
+            write!(ids, " and {} more", count - 3).unwrap();
+        }
+        (count > 0).then(|| {
+            format!(
+                "inventory.yaml: policy_profile ignored for customers {ids}; it had no effect. Delete this line from each customer."
+            )
+        })
     }
 
     /// Reject prefixes and asset addresses that lookups would otherwise skip.
@@ -297,7 +320,6 @@ impl Inventory {
         Some(IpContext {
             customer_id: customer.customer_id.clone(),
             customer_name: customer.name.clone(),
-            policy_profile: customer.policy_profile,
             service_id: svc_id,
             service_name: svc_name,
             interface,
@@ -361,6 +383,28 @@ customers:
           udp: [53]
           tcp: [53]
 ";
+
+    #[test]
+    fn legacy_profiles_warn_once_and_only_the_obsolete_field_is_dropped() {
+        let clean = CUSTOMER.replace(
+            "          - ip: 203.0.113.10",
+            "          - ip: 203.0.113.10\n            role: primary\n            interface: eth0",
+        );
+        let legacy = clean.replace(
+            "    name: ACME",
+            "    name: ACME\n    policy_profile: strict",
+        );
+        let (inventory, mut keys) = Inventory::from_yaml(&legacy).unwrap();
+        let warning = inventory.profile_warning(&mut keys).unwrap();
+        assert!(warning.contains("acme"), "{warning}");
+        assert!(keys.is_empty());
+        let saved = serde_saphyr::to_string(&inventory).unwrap();
+        let yaml = |text: &str| crate::config::parse_yaml::<serde_json::Value>(text).unwrap();
+        assert_eq!(yaml(&saved), yaml(&clean));
+        let (reloaded, mut keys) = Inventory::from_yaml(&saved).unwrap();
+        assert!(reloaded.profile_warning(&mut keys).is_none());
+        assert!(keys.is_empty());
+    }
 
     #[test]
     fn reports_unknown_top_level_key() {
@@ -429,7 +473,6 @@ mod prefix_tests {
             customer_id: id.into(),
             name: id.into(),
             prefixes: prefixes.iter().map(|p| (*p).into()).collect(),
-            policy_profile: PolicyProfile::Normal,
             services: vec![],
         }
     }

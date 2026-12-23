@@ -99,7 +99,6 @@ fn app_state(repo: Arc<dyn RepositoryTrait>, speaker: Arc<FaultyBlackholes>) -> 
         customer_id: "prefix-owner".into(),
         name: "Prefix owner".into(),
         prefixes: vec!["203.0.112.0/22".into()],
-        policy_profile: crate::config::PolicyProfile::Normal,
         services: vec![],
     }]);
     AppState::new(
