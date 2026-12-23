@@ -55,7 +55,7 @@ function createRetries(cache: Cache, mutate: ScopedMutator) {
     },
     // Deferred like SWR's own focus refresh, which goes first: a key it already read has no retry
     // left or a new one.
-    resume() {
+    resume: () => {
       const waiting = [...retries]
       setTimeout(() => {
         for (const [key, retry] of waiting) if (retries.get(key) === retry) read(key)
@@ -90,7 +90,7 @@ export function SWRProvider({ children }: { children: React.ReactNode }) {
         // a panel back.
         shouldRetryOnError: false,
         onSuccess: (_data, key) => { retries.clear(key) },
-        onError: (error, key) => {
+        onError: (error: Error, key) => {
           retries.failed(key, error)
 
           if (!isAuthenticationFailure(error)) {

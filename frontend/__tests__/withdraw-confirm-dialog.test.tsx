@@ -24,7 +24,7 @@ function Harness({ onConfirm, onClose, trigger = "present", ...rest }: HarnessPr
 
   return <>
     <h1 ref={fallback} tabIndex={-1}>Fallback</h1>
-    {trigger !== "removed" && <button ref={triggerRef} disabled={trigger === "disabled"} onClick={() => setOpen(true)}>Open</button>}
+    {trigger !== "removed" && <button type="button" ref={triggerRef} disabled={trigger === "disabled"} onClick={() => setOpen(true)}>Open</button>}
     <WithdrawConfirmDialog
       open={open}
       onClose={() => { onClose?.(); setOpen(false) }}

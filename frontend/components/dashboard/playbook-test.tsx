@@ -128,8 +128,8 @@ export function PlaybookTest({ draft, loaded, busy = false, ref }: {
       next = report.policy.kind === kind
         ? { report, errors: [], stale: false }
         : { report: null, errors: ["The controller did not say it tested the playbooks you chose, so its answer is not shown."], stale: false }
-    } catch (cause) {
-      const error = cause instanceof Error ? cause : new Error(String(cause))
+    } catch (error_) {
+      const error = error_ instanceof Error ? error_ : new Error(String(error_))
 
       next = {
         report: null,
@@ -154,7 +154,7 @@ export function PlaybookTest({ draft, loaded, busy = false, ref }: {
   )
 
   const amount = { inputMode: "numeric", pattern: "[0-9]{1,15}", title: "Digits only, for example 5000000", placeholder: "Not reported" } as const
-  const ports = { pattern: "\\s*[0-9]{1,5}(\\s*,\\s*[0-9]{1,5})*\\s*", title: "Port numbers separated by commas, for example 53, 123", placeholder: "Not reported" } as const
+  const ports = { pattern: String.raw`\s*[0-9]{1,5}(\s*,\s*[0-9]{1,5})*\s*`, title: "Port numbers separated by commas, for example 53, 123", placeholder: "Not reported" } as const
 
   return (
     <details className="rounded-md border bg-card" onToggle={(event) => setOpen(event.currentTarget.open)}>

@@ -139,8 +139,8 @@ export function useConfigDraft<T extends { revision: string }>(
       setRefused((reason) => reason === "version_changed" || next?.revision !== base?.revision ? null : reason)
 
       return next ?? null
-    } catch (cause) {
-      setProblem(asError(cause))
+    } catch (error_) {
+      setProblem(asError(error_))
 
       return null
     } finally {
@@ -199,8 +199,8 @@ export function useConfigDraft<T extends { revision: string }>(
       setSavedUnread(unread)
 
       return true
-    } catch (cause) {
-      const failure = asError(cause)
+    } catch (error_) {
+      const failure = asError(error_)
       const result = await recordFailure(failure, true)
 
       onFailure?.(result)
@@ -233,8 +233,8 @@ export function useConfigDraft<T extends { revision: string }>(
       const status = reloadStatus(await reloadConfiguration(mutateAll))
 
       if (status.tone !== "ok") toast.warning(status.text)
-    } catch (cause) {
-      setProblem(new Error(reloadStatus(asError(cause)).text))
+    } catch (error_) {
+      setProblem(new Error(reloadStatus(asError(error_)).text))
     } finally {
       setReading(false)
     }

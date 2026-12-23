@@ -57,8 +57,8 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
       body: JSON.stringify(credentials),
       signal: AbortSignal.timeout(DEFAULT_REQUEST_TIMEOUT_MS),
     })
-  } catch (cause) {
-    throw new Error(UNREACHABLE, { cause })
+  } catch (error) {
+    throw new Error(UNREACHABLE, { cause: error })
   }
 
   // The controller already refused the credentials; a stalled or broken body must not hide that.
@@ -69,8 +69,8 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
   // The body read is transport too: the connection can drop after the headers arrive.
   try {
     text = await res.text()
-  } catch (cause) {
-    throw new Error(UNREACHABLE, { cause })
+  } catch (error) {
+    throw new Error(UNREACHABLE, { cause: error })
   }
 
   const body = parseJson(text)
@@ -151,7 +151,8 @@ export async function getCurrentUser(): Promise<Operator | null> {
   let data: OperatorResponse
 
   try {
-    data = await res.json()
+    // SAFETY: the controller answers with the operator; a body without one is refused below.
+    data = await res.json() as OperatorResponse
   } catch (error) {
     if (error instanceof SyntaxError) return null
 

@@ -91,7 +91,7 @@ export default function SignalGroupDetailPage({
       ? rawConfidence
       : isConfidence(rawConfidence)
         ? totalWeight === 0 ? 0 : (rawConfidence * e.source_weight) / totalWeight
-        : NaN
+        : Number.NaN
 
     return {
       source: e.source,
@@ -173,7 +173,7 @@ export default function SignalGroupDetailPage({
             <StatusPill tone={signalGroupTone(group.status, group.corroboration_met)}>
               {statusLabel(group.status, group.corroboration_met)}
             </StatusPill>
-            <Tag>{group.vector.replace(/_/g, " ")}</Tag>
+            <Tag>{group.vector.replaceAll("_", " ")}</Tag>
             <span className="text-muted-foreground tabular-nums">
               {group.source_count} source{group.source_count !== 1 ? "s" : ""}
             </span>

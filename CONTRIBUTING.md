@@ -430,12 +430,14 @@ bun audit
 ```
 
 The dashboard always uses the configured API. Keep response fixtures in tests;
-`NEXT_PUBLIC_MOCK_MODE` is retired. `bun run lint` runs Oxlint with the vendored
-anti-slop rules in `frontend/tools/oxlint/anti-slop/`; it must report no errors
-or warnings. Fix findings rather than suppressing them. Tests replace the
-controller with `frontend/__tests__/support/fake-controller.tsx` behind the real
-fetch path instead of mocking modules. CI also runs the real authenticated
-withdrawal smoke described above. Production builds enforce TypeScript checks;
+`NEXT_PUBLIC_MOCK_MODE` is retired. `bun run lint` runs Oxlint with
+[Cloudflare's shared rules](https://github.com/cloudflare/oxlint-config); it
+must report no errors or warnings. Fix findings rather than suppressing them. A
+rule that does not fit is changed in `frontend/oxlint.config.mts`, with the
+reason. Tests replace the controller with
+`frontend/__tests__/support/fake-controller.tsx` behind the real fetch path
+instead of mocking modules. CI also runs the real authenticated withdrawal smoke
+described above. Production builds enforce TypeScript checks;
 `bun run typecheck` runs them independently.
 
 `bun run typecheck:fast` runs `next typegen` and Bun's built-in `bun check`,

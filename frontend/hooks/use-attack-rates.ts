@@ -1,7 +1,8 @@
 "use client"
 
 import { useDeferredValue, useMemo } from "react"
-import useSWR, { unstable_serialize, useSWRConfig } from "swr"
+import { unstable_serialize, useSWRConfig } from "swr"
+import { useSWR } from "@/hooks/use-swr"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { getEvents, type Event } from "@/lib/api"
 import { attackRates, MINUTE, REPORT_HOLDS_MS, type AttackRates } from "@/lib/attack-rates"
@@ -109,7 +110,7 @@ export interface AttackRatesView extends AttackRates {
 export function useReports(isNeeded = true) {
   const { cache } = useSWRConfig()
 
-  return useSWR<Loaded>(isNeeded ? KEY : null, () => {
+  return useSWR(isNeeded ? KEY : null, () => {
     // SAFETY: only this hook writes under its key.
     const known = cache.get(unstable_serialize(KEY))?.data as Loaded | undefined
 

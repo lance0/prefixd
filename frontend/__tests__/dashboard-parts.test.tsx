@@ -94,7 +94,7 @@ describe("time left", () => {
 
   it("counts down by itself", () => {
     const shown = time(at(272), state("held", "held", "held"))
-    act(() => vi.advanceTimersByTime(2_000))
+    act(() => { vi.advanceTimersByTime(2_000) })
     expect(within(shown).getByRole("timer")).toHaveTextContent("4:30")
   })
 

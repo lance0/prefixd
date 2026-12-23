@@ -1,8 +1,9 @@
 "use client"
 
 import { useEffect, useState } from "react"
-import useSWR, { useSWRConfig, type ScopedMutator } from "swr"
+import { useSWRConfig, type ScopedMutator } from "swr"
 import useSWRInfinite from "swr/infinite"
+import { useSWR } from "@/hooks/use-swr"
 import * as api from "@/lib/api"
 import { recordControllerTime } from "@/lib/controller-clock"
 
@@ -148,7 +149,7 @@ export function useMitigations(params?: Parameters<typeof api.getMitigations>[0]
 }
 
 export function useMitigation(id: string | null) {
-  const fetcher = () => api.getMitigation(id!)
+  const fetcher = id ? () => api.getMitigation(id) : null
 
   return useSWR(
     id ? ["mitigation", id] : null,
@@ -179,7 +180,7 @@ export function useWithdrawalCache() {
         { revalidate },
       ),
       mutate<api.Mitigation>(
-        (key) => Array.isArray(key) && key[0] === "mitigation" && patches.has(key[1]),
+        (key) => Array.isArray(key) && key[0] === "mitigation" && patches.has(String(key[1])),
         (row) => row && patch(row),
         { revalidate },
       ),
@@ -336,7 +337,7 @@ export function useDiversions() {
 export function useIpHistory(ip: string | null) {
   return useSWR(
     ip ? ["ip-history", ip] : null,
-    () => api.getIpHistory(ip!),
+    ip ? () => api.getIpHistory(ip) : null,
     {
       refreshInterval: 0,
       revalidateOnFocus: true,
@@ -391,12 +392,13 @@ export function useSignalGroupsPaginated(params?: {
   }
 
   const fetcher = async (_key: string[]): Promise<api.SignalGroupsResponse> => {
-        const parsedParams = JSON.parse(_key[1])
+        // SAFETY: `getKey` wrote it.
+        const parsedParams = JSON.parse(_key[1]) as Parameters<typeof api.getSignalGroups>[0]
 
         return api.getSignalGroups(parsedParams)
       }
 
-  return useSWRInfinite(getKey, fetcher, {
+  return useSWRInfinite<api.SignalGroupsResponse, Error>(getKey, fetcher, {
     refreshInterval: REFRESH_INTERVAL,
     revalidateAll: true,
     revalidateOnFocus: true,
@@ -404,7 +406,7 @@ export function useSignalGroupsPaginated(params?: {
 }
 
 export function useSignalGroupDetail(id: string | null) {
-  const fetcher = () => api.getSignalGroupDetail(id!)
+  const fetcher = id ? () => api.getSignalGroupDetail(id) : null
 
   return useSWR(
     id ? ["signal-group", id] : null,

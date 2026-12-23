@@ -3,8 +3,9 @@ import { describe, expect, it, vi, type MockInstance } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import { diffLines } from "@/lib/config-revision"
 import { confirmSaveReview, json, renderApp, settle, useFakeController } from "./support/fake-controller"
+import type { createDocuments } from "./support/config-drafts"
 import {
-  ALERTING, PLAYBOOKS, configDraftTools, conflict, createDocuments, editors, installConfigDrafts, LiveSearchParams,
+  ALERTING, PLAYBOOKS, configDraftTools, conflict, editors, installConfigDrafts, LiveSearchParams,
   playbook, registerDraftEditorSuite,
 } from "./support/config-drafts"
 

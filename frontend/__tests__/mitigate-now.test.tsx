@@ -55,7 +55,7 @@ afterEach(() => {
 
 /** The shell shows this button on every page. */
 function AddRule() {
-  return <button data-add-rule onClick={() => openAddRule()}>Add rule</button>
+  return <button type="button" data-add-rule onClick={() => openAddRule()}>Add rule</button>
 }
 
 async function openAs(role: "admin" | "operator" | "viewer", url = "/mitigations") {
