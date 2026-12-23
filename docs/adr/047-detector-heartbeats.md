@@ -66,7 +66,10 @@ Accept at most one beat/s per source. Alone that allows 3 or 50/s and cannot
 bound lookups: identity comes after SQL. Also limit before auth (5/s per
 controller, burst 50, separate bucket). Stagger senders. Bursts still
 can delay auth in the shared ten-connection pool. Credential reads have nine
-permits and yield the last slot. No new pool, worker or batching.
+permits and yield the last slot. No new pool, worker or batching. A flood
+without valid tokens can use up the pre-auth bucket: real beats then get `429`
+and the source is reported silent. That warning is right, since its beats do not
+arrive, and bans keep their own limit.
 
 ## What the controller remembers
 
