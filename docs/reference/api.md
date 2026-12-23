@@ -4666,6 +4666,15 @@ Depending on the check it can include `peer`, `admin_state`, `family`, `mitigati
 strings. A failed read has no count. `result` is `fail` if any check fails,
 otherwise `unobserved` if any evidence is missing, otherwise `pass`.
 
+`uptime_seconds` and `detector_watches` use the controller clock and the
+same fields as authenticated health detail. Each watch adds a
+`detector_heartbeat` check with `source`, in source order. A quiet detector
+can pass with no attack reports. Silence or stale traffic fails the check.
+Waiting for a beat or for counters to advance is unobserved. So are standby,
+loss of ownership during the read and token-store failure. The last three
+clear the ages in the report and leave `observed_at` null. No check is
+added for an empty list. Older controllers omit the list.
+
 - `controller`, `database`, `fence` and `lease` describe local readiness,
   storage, continuous ownership and lease evidence. `lease` reports a check,
   not a copy of the state: `expired` requires a complete speaker read that
@@ -4709,6 +4718,7 @@ a failed probe can leave a dependent check unobserved with the same reason.
 |---|---|
 | Reads and dependent checks | `unsupported`, `binding_mismatch`, `read_failed`, `timeout`, `deadline_exceeded` |
 | `controller`, `database`, `fence` | `ready`, `draining`, `binding_mismatch`, `readable`, `active`, `standby`, `fence_lost` |
+| `detector_heartbeat` | `detector_current`, `detector_waiting`, `detector_silent`, `detector_traffic_waiting`, `detector_traffic_stale`, `standby`, `fence_lost`, `credential_store_unavailable` |
 | `lease` | `disabled`, `standby`, `not_renewing`, `no_generation`, `missing_generation`, `live`, `estimate_lapsed`, `expired`, `renewal_failing`, `renewal_overdue`, `renewal_stopped`, `stale`, `consumed` |
 | `speaker`, `version` | `healthy`, `unhealthy`, `list_peer_complete`, `supported`, `too_old`, `unparsable` |
 | `roster` | `complete`, `empty`, `no_enabled_peers` |
@@ -6483,6 +6493,18 @@ and before the first successful read. A failed read sets
 timestamp; it never exports a failed read as zero. The shipped
 [quota alerts](../how-to/grafana.md#operational-alerts) require fresh successful
 reads.
+
+### Detector heartbeats
+
+Only the active controller publishes these counts, including in dry-run.
+Every state has a series, even when the count is zero. A token-store outage
+moves watches to `unknown` and monitored traffic to `unobserved`. A scrape
+reads local evidence without querying the database.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `prefixd_detector_watches` | `state` | Watches `waiting`, `current`, `silent` or `unknown`. |
+| `prefixd_detector_traffic` | `state` | Watches expecting traffic counters only: `waiting`, `current`, `stale` or `unobserved`. |
 
 ### API token expiry
 

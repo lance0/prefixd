@@ -1056,7 +1056,14 @@ both settings and reload to retire a watch. Restoring it starts a new wait.
 A restart, takeover or failed token-store lookup clears local evidence.
 After a failure, prefixd checks the token store every five seconds and starts
 the wait when a read succeeds. Automation pause leaves watches running.
-This release shows receipts in authenticated health detail without alerting.
+
+On **Detectors**, edit the source and set **Longest gap (seconds)**.
+Select **Expects traffic counters** only if the detector measures traffic
+and the counters should keep advancing. Clear the gap to stop both checks.
+**Last report** tracks attack reports, not liveness. **Last heartbeat**
+shows check-ins even for detectors that have never reported an attack.
+A failed or old health read cannot confirm a check-in. See also
+[status and doctor](cli.md#detector-watches-in-status). No alerts are sent.
 
 #### Open attacks
 
