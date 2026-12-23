@@ -11,6 +11,15 @@
 
 **Turn DDoS detector signals into guarded BGP FlowSpec mitigations.**
 
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (prefers-color-scheme: dark)" srcset="docs/images/dashboard-still-dark.webp">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/images/dashboard-still.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.webp">
+  <img src="docs/images/dashboard.webp" width="100%" alt="The prefixd dashboard during a simulated attack. Reported traffic rises on the Live page, prefixd adds a rule that limits it, the rule's details open, and the Overview lists the attack with the time the rule has left.">
+</picture>
+
+<p align="center"><em>A simulated attack in a lab, shown faster than it ran. This dashboard is on main and comes with the next release.</em></p>
+
 Detectors post attack events over HTTP. prefixd maps the target to your
 inventory, picks a playbook, checks guardrails, and asks a separate BGP speaker
 to announce a FlowSpec rule with a mandatory TTL. No detector speaks BGP.
@@ -122,14 +131,6 @@ IP/UUID search and exact source/vector filters. CSV export walks all matching
 pages; see [event listing](docs/reference/api.md#list-events) for live-export
 and browser-memory limits.
 
-<img src="docs/images/dashboard-overview.png#gh-light-mode-only" alt="Dashboard overview">
-<img src="docs/images/dashboard-overview-dark.png#gh-dark-mode-only" alt="Dashboard overview">
-
-<img src="docs/images/dashboard-mitigations.png#gh-light-mode-only" alt="Mitigations list">
-<img src="docs/images/dashboard-mitigations-dark.png#gh-dark-mode-only" alt="Mitigations list">
-
-*Synthetic data; router installation is unobserved.*
-
 For GoBGP, start a fresh deployment with
 `scripts/compose-bootstrap.sh env gobgp` and
 `docker compose --profile gobgp up -d --pull always --no-build`, run
@@ -138,6 +139,33 @@ For GoBGP, start a fresh deployment with
 rules or the database's speaker binding. The
 [quickstart](docs/tutorials/quickstart.md) covers configuration storage,
 stopping the stack, building from source and troubleshooting.
+
+## The dashboard
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-overview-dark.webp">
+    <img src="docs/images/dashboard-overview.webp" width="100%" alt="The Overview during five simulated attacks: total reported traffic, attacks, active rules and connected routers above a chart of each attack, then a table of the active rules with their address, limit, reported rate and time left.">
+  </picture>
+</p>
+
+**Overview** shows what detectors report now, which rule answers each attack and when that rule ends.
+
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/wall-attacks-dark.webp">
+    <img src="docs/images/wall-attacks.webp" width="416" alt="Wall mode during five simulated attacks, in large letters: the total reported traffic with its chart, cards with the rate and rule of four attacks, and all five rules with their time left.">
+  </picture>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/wall-quiet-dark.webp">
+    <img src="docs/images/wall-quiet.webp" width="416" alt="Wall mode without attacks: a green shield and the words All quiet, above the state of automation, mode, speaker and routers.">
+  </picture>
+</p>
+
+**Wall mode** puts attacks and rules on a shared screen, the most urgent first.
+When nothing is reported, it says so and shows whether prefixd is ready for the next attack.
+
+*Simulated attacks in a lab. The dashboard does not show whether a router applies a rule.*
 
 ## Guardrails run before the speaker sees a rule
 
@@ -260,3 +288,5 @@ Start with the [documentation index](docs/README.md), or go to your task:
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+The bat in the logo is Echo, because bats find things by listening for echoes.
