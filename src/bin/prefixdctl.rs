@@ -266,7 +266,7 @@ enum OperatorCommands {
 enum TokenCommands {
     /// Create a token and print its secret once
     Create {
-        /// Name, ^[a-z0-9][a-z0-9-]{0,57}$; never reused
+        /// Up to 58 lowercase letters, digits and hyphens, not starting with a hyphen; never reused
         #[arg(long)]
         name: String,
 
