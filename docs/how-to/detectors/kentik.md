@@ -46,7 +46,9 @@ supplies that template. Documentation read 2026-12-22 and re-checked 2026-12-23:
 ## 1. Start in dry-run
 
 Set `mode: dry-run` in the controller's `prefixd.yaml` and restart it; reloading
-`correlation.yaml` does not change the mode. Confirm:
+`correlation.yaml` does not change the mode. Export `PREFIXD_API` (here
+`https://prefixd.example.com`) and an Admin `PREFIXD_TOKEN` for token creation
+and preview. Confirm:
 
 ```bash
 prefixdctl status | grep '^Mode:'
@@ -111,7 +113,8 @@ control; the adapter maps these labels:
 | `SYN_FLOOD` | `syn_flood` | SYN-flood policy only |
 | `ACK_FLOOD` | `ack_flood` | ACK-flood policy only |
 | `ICMP_FLOOD` | `icmp_flood` | ICMP-flood policy only |
-| missing, `UDP Fragments Attack`, severity, or any other value | `unknown` | `default_vector`; no port or decoder evidence is mapped |
+| unmapped [prefixd vector name](generic-webhook.md#vector-normalization), e.g. `icmp_flood` | unchanged | `vector_map` is not an allowlist |
+| missing or unrecognized label, e.g. `UDP Fragments Attack` | `unknown` | `default_vector` |
 
 ## 3. Add the prefixd adapter
 
@@ -173,8 +176,9 @@ new alarm ID for the same victim and vector extends the existing rule.
 
 No `action` field is mapped, so every selected event is a **ban**. Do not add an unban
 action or map a clear into this endpoint. A cleared alarm is an end signal, but a
-generic webhook `unban` would withdraw this source's live rules for the victim, not just
-one alarm episode, and a delayed clear could remove a newer rule. The recipe therefore
+generic webhook `unban` selects this source's rules for the victim by vector, not
+alarm. `unknown` selects all vectors and either UDP vector selects both UDP types.
+A delayed clear could remove a newer rule. The recipe therefore
 filters clears and sends no unban. Rules end by TTL when updates stop; if the channel
 stops delivering without an end, the last rule expires at its playbook TTL and prefixd
 shows no open attack because `reports_end` is left out. Use the
@@ -184,18 +188,15 @@ notification, so size the playbook TTL for the alarm duration; a later notificat
 a new alarm ID can extend the rule.
 
 The KB does not document whether Kentik retries a failed Custom Webhook delivery or how
-it treats repeated `400` responses. Check the channel's delivery results: `400`, `401`,
-`403` and `422` from prefixd are final refusals; `408`, `429` and a `503` that names a
-retryable item (`storage_unavailable`, `ban_admission_changed` and the other retryable
-codes in the [API reference](../../reference/api.md#error-codes)) are retryable with the
-same active alarm (the same `AlarmID` gives the same event ID). A `503` is returned only
-when an item needs a retry; `internal_error` alone answers `200` and counts in `failed`,
-and any `200` response can still contain `failed: 1` with a per-item error. Inspect
-`failed` and each `results[].code` even on `200`; do not retry `internal_error`, repair
-the stored data first. A ban whose matching detector end was already stored answers
-`attack_already_ended`, a success that creates no rule; use a fresh `AlarmID` for each
-attack. A source-keyed or outgoing alarm has no `IP_dst` and stores nothing; keep the
-channel only on the destination-IP host policy.
+it treats repeated `400` responses. Inspect `failed` and `results[].code` even
+on HTTP 200. Only retryable items such as `storage_unavailable` or
+`ban_admission_changed` make a batch HTTP 503. Item-level client errors and `internal_error`
+are final. Without results, retry transport failures, `408`, `429` (wait
+`retry_after_seconds`) and `502`/`503`/`504`, not other `4xx` responses.
+Follow [webhook retry rules](generic-webhook.md#delivery-and-retries) with
+the same active `AlarmID`. `attack_already_ended` is a success without a rule.
+Use a fresh `AlarmID` per attack. Keep the channel on the destination-IP host
+policy: a source-keyed or outgoing alarm has no `IP_dst` and stores nothing.
 
 ## 4. Preview and send the sample
 

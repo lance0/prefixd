@@ -121,6 +121,9 @@ revoking prefix authority never touches host mitigation
 `set -C` keeps an existing file, which may hold a working token. If the command
 fails, remove the file only if it is empty, then retry.
 
+Install `fnm-hostgroup-pop1.token` as `/etc/prefixd/hostgroup.token` on the
+FastNetMon host, readable only by the script user.
+
 FastNetMon Advanced runs `notify_script_hostgroup_path` with the alert JSON on
 stdin. Its web callback cannot carry a credential, so use a script that adds
 the token and posts the JSON unchanged. **Fixture-qualified:** this sketch has
@@ -141,8 +144,11 @@ printf 'header = "Authorization: Bearer %s"\n' "$(cat /etc/prefixd/hostgroup.tok
     -H "Content-Type: application/json" --data-binary "$payload"
 ```
 
-Treat `400`, `403` and `422` as final, and never resend a refused prefix as a
-host event. Resend on `503`, which also covers a ban that failed on the database.
+This sketch sends once. In a retrying sender, keep the same `attack_uuid`
+and action on transport failures, `408 request_body_timeout`, `429 rate_limited`
+(wait `retry_after_seconds`), gateway `502`/`504` and transient `503` responses.
+Other `4xx` responses and `internal_error` are final. Never resend a refused
+prefix as a host event.
 
 ### Prefix events from a shim
 
@@ -552,7 +558,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 422 | `invalid_body` or a guardrail code such as `safelisted`, `quota_exceeded` | guardrail or VPN scope refused; the event may still be recorded. `details.renewed` names a smaller rule that was renewed instead | the code and error text: safelist, quota, `l3vpn` capability |
 | 429 | `rate_limited`, `retry_after_seconds` | event rate limit | `http.rate_limit`; the script retries after the bounded wait |
 | 409 | `duplicate_event` with `event_outcome`; or a `conflict_*` code | completed duplicate; historical unknown outcome, speaker binding, owner or POP conflict | only a retried ban's `duplicate_event` is interpreted; other conflicts are final |
-| 500 | `internal_error`, `mutation_outcome_unknown` | an unexpected server error, such as a stored row that cannot be decoded | the script does not retry; read the controller log |
+| 500 | `internal_error` | an unexpected server error, such as a stored row that cannot be decoded | the script does not retry; read the controller log |
 | 503 | `storage_unavailable`, `unavailable`, `lookup_unavailable`, `standby`, `fence_lost`, `shutting_down`, `ban_admission_changed`, `automation_changed`, `automation_state_unavailable`, `withdrawal_incomplete`, `withdrawal_unknown` | the database failed or was too slow, controller unavailable, withdrawal incomplete, or a mitigation changed during admission | the script retries the same event ID; inspect the final response if retries exhaust |
 
 `SUCCESS` means prefixd committed mitigation intent (created or extended) and
@@ -698,8 +704,8 @@ script's `POST /v1/events` and the native endpoint's ban. `prefixd --check` prin
 the effective setting and maximum ages. It does not keep the rule alive, so a
 playbook TTL should [cover `ban_time`](#cover-the-community-ban-window). An
 attack without an end closes at the longer of the two
-`timers.open_attack_max_age_seconds` values, counted from receipt: six hours for
-police and one hour for discard by default. The rule still ends at its TTL.
+`timers.open_attack_max_age_seconds` values: six hours from receipt by default
+for both police and discard. The rule still ends at its TTL.
 
 The script can deliver a report up to ten minutes late. prefixd counts the age
 from the time it receives the ban, and an unban ends every attack that is stored

@@ -78,8 +78,8 @@ New installations set `reports_end: true` for `fastnetmon` in the sample
 `correlation.yaml`, so prefixd shows the attack as open until FastNetMon's unban.
 prefixd keeps no rule alive: the rule expires at its playbook TTL if the unban
 does not arrive. If FastNetMon stops or loses its ban list without an unban, the
-attack closes at the open-attack maximum age (`timers.open_attack_max_age_seconds`:
-six hours for police, one hour for discard by default).
+attack closes at the longer of the two `timers.open_attack_max_age_seconds`
+values: six hours from receipt by default for both police and discard.
 
 ## Send it your own traffic
 

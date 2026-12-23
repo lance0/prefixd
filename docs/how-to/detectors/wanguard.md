@@ -9,16 +9,15 @@ applies; the optional `Message as body` decoder mapping is under
 [Vector normalization](#vector-normalization).
 
 Wanguard does not retry a missed webhook: it times out after 30 seconds and logs an
-HTTP status of 400 or higher as an ERROR event. That covers prefixd's `4xx` and `5xx`
-responses, including `401`, `403`, `408`, `422`, `429` and `503`. A `503` means at least
-one item needs a retry, such as `storage_unavailable` or `ban_admission_changed`;
-`internal_error` alone answers `200` and counts in `failed`, and any `200` can still
-carry `failed: 1`. Inspect `failed` and each `results[].code` even on `200`; do not
-retry `internal_error`, repair the stored data first. After a controller error or
-restart, compare active anomalies with prefixd rules. A ban whose matching detector end
-was already stored answers `attack_already_ended`, a success that creates no rule; use a
-fresh anomaly ID for each attack. The FastNetMon script's retry window does not cover
-Wanguard.
+HTTP status of 400 or higher as an ERROR event. Compare active anomalies with
+prefixd rules after a missed delivery. Inspect `failed` and `results[].code`
+even on HTTP 200. Only retryable items such as `storage_unavailable` or
+`ban_admission_changed` make a batch HTTP 503. Item-level client errors and `internal_error`
+are final. `attack_already_ended` succeeds without creating a rule.
+If you relay deliveries, retry transport failures, `408`, `429` (wait
+`retry_after_seconds`) and `502`/`503`/`504` without results, not other `4xx`
+responses. Follow [webhook retry rules](generic-webhook.md#delivery-and-retries)
+with the same anomaly ID. Use a fresh ID for each attack.
 
 **Fixture-qualified:** tested with the page's configuration against the vendor's
 published JSON object sample and locally expanded `Message as body` template,
@@ -53,7 +52,9 @@ Read from the vendor's latest documentation on 2026-12-22 and re-checked 2026-12
 
 ## 1. Start in dry-run
 
-Set `mode: dry-run` in the controller's `prefixd.yaml` and restart it; reloading `correlation.yaml` does not change the mode. Confirm:
+Set `mode: dry-run` in the controller's `prefixd.yaml` and restart it; reloading
+`correlation.yaml` does not change the mode. Export `PREFIXD_API` (here
+`https://prefixd.example.com`) and an Operator or Admin `PREFIXD_TOKEN`. Confirm:
 
 ```bash
 prefixdctl status | grep '^Mode:'
@@ -94,8 +95,8 @@ anomaly expires…**.
 
 The vendor has a separate **When an anomaly expires…** panel, but publishes no distinct
 end-of-attack payload or state field for it. A generic webhook `unban` would withdraw
-this source's live rules at the POP for the victim (and vector if mapped; `unknown`
-selects any vector), not just the episode or port that sent it, and a delayed clear
+this source's live rules at the POP for the victim by vector, not episode or port.
+`unknown` selects all vectors and either UDP vector selects both UDP types. A delayed clear
 could withdraw a newer ban. Rules end by TTL when updates stop; use the
 [dry-run rollout](../../cookbook/dry-run-rollout.md) or a manual prefixd withdrawal to
 remove a rehearsal rule early. For the same reason, leave
@@ -110,8 +111,8 @@ same value in Wanguard's **Secret** field. The variable name must start with
 `PREFIXD_WEBHOOK_`.
 
 ```bash
-openssl rand -hex 32
-# Set PREFIXD_WEBHOOK_WANGUARD_SECRET to that value in the controller environment.
+PREFIXD_WEBHOOK_WANGUARD_SECRET="$(openssl rand -hex 32)" &&
+  export PREFIXD_WEBHOOK_WANGUARD_SECRET
 ```
 
 Merge `sources.wanguard` and `webhook_adapters` into the live `correlation.yaml`; the block
@@ -188,7 +189,8 @@ published JSON object sample supplies no decoder, so it stays `unknown`.
 | `UDP` | `udp_flood` | UDP rate anomaly; Wanguard sends no destination ports |
 | `ICMP` | `icmp_flood` | ICMP/ICMPv6 rate anomaly |
 | `IP`, `IPV4`, `IPV6`, `TCP`, `OTHER`, `FRAGMENT`, `FLOWS`, flag variants such as `TCP+SYNACK`, and port-specific decoders such as `DNS`, `NTP`, `MEMCACHED`, `SNMP`, `SSDP` and `CLDAP` | `unknown` | aggregate, incomplete or port-only evidence; no ports are sent |
-| missing, or any other decoder | `unknown` | `default_vector` |
+| unmapped [prefixd vector name](generic-webhook.md#vector-normalization), e.g. `icmp_flood` | unchanged | `vector_map` is not an allowlist |
+| missing or unrecognized decoder | `unknown` | `default_vector` |
 
 ## 4. Preview one sample
 
@@ -279,7 +281,18 @@ periodic refreshes and nonzero confidence, use **Message as body** with Content-
 }
 ```
 
-This locally rendered body keeps the selected `anomaly` paths; `{direction}` must stay a token, not a literal, or outgoing refreshes match `root_path` and become bans. Set `confidence` to the value you want (not `{severity}`) and raise `confidence_threshold` above 0.0 before enforcement. A new `{duration}` gives a new event ID and extends the rule until updates stop and the TTL ends. Check Wanguard's execution log that `duration` advances; a repeated duration is a duplicate and does not extend the TTL. Wanguard does not escape tokens in `Message as body`, so keep tokens to `{prefix}`, `{direction}`, `{decoder}` and numeric fields, and use the host-only precondition; do not use free-text tokens such as `{anomaly}` or `{message}`. Keep custom decoder names free of JSON metacharacters or leave `vector` unmapped. Set TTL longer than periodic cadence plus delivery margin (5 seconds Packet Sensor, 5–60 Flow Sensor, 30-second timeout); the dry-run sample uses the shipped 60-second policy.
+Keep the host-only precondition and `{direction}` token. A literal `incoming`
+would turn outgoing refreshes into bans. Wanguard does not escape tokens in
+`Message as body`. Avoid free text such as `{anomaly}` or `{message}`. If a
+decoder name can contain quotes, backslashes or control characters, remove
+`"decoder": "{decoder}",` from the template and omit `fields.vector`. Removing
+the mapping alone cannot fix invalid JSON.
+
+Set `confidence` yourself (not `{severity}`) and raise `confidence_threshold`
+above 0.0 before enforcement. Check that `{duration}` advances in the execution
+log. A new ID extends the rule; a duplicate does not. Set TTL above the update
+interval (5 seconds Packet Sensor, 5–60 Flow Sensor) plus delivery margin
+(30-second timeout). The dry-run sample uses the shipped 60-second policy.
 
 ## Before leaving dry-run
 

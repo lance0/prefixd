@@ -46,10 +46,12 @@ sources:
 
 Apply the change under **Settings → Detectors → Configuration** in the dashboard, or
 through the API, which takes JSON. The API needs an admin API token in
-`PREFIXD_TOKEN`; `-H @<(...)` (bash) keeps it off the command line. Fetch the
+`PREFIXD_TOKEN`; `-H @<(...)` (bash) keeps it off the command line. Export the
+token and controller URL for `prefixdctl` and the Python example. Fetch the
 running configuration with its `revision`:
 
 ```bash
+export PREFIXD_API=https://prefixd.example.com PREFIXD_TOKEN
 file=prefixd-correlation.json
 if [ -e "$file" ]; then
   echo "$file is left from an earlier edit; send it or delete it first." >&2
@@ -100,7 +102,7 @@ fails, remove the file only if it is empty, then retry. Use that token for the
 corroborator route; an Operator token or an Operator session gets `403`.
 
 ```bash
-ROUTER_CPU_TOKEN="$(cat router-cpu.token)"
+export ROUTER_CPU_TOKEN="$(cat router-cpu.token)"
 printf 'header = "Authorization: Bearer %s"\n' "$ROUTER_CPU_TOKEN" |
 curl -K - -X POST https://prefixd.example.com/v1/signals/corroborator \
      -H 'Content-Type: application/json' \
@@ -143,7 +145,8 @@ Response:
 Use the `router-cpu` token file; an Operator token or Operator session gets `403`.
 
 ```bash
-PREFIXD_TOKEN_FILE=router-cpu.token prefixdctl send-corroborator \
+env -u PREFIXD_TOKEN -u PREFIXD_SESSION_COOKIE PREFIXD_TOKEN_FILE=router-cpu.token \
+  prefixdctl send-corroborator \
   --source router-cpu \
   --pop iad1 \
   --customer-id cust_42 \
