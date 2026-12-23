@@ -32,7 +32,7 @@ function LoginForm() {
   const [error, setError] = useState<string | null>(null)
   const [isLoading, setIsLoading] = useState(false)
   const { login, isAuthenticated, isLoading: authLoading } = useAuth()
-  const { data: health, error: healthError, isLoading: healthPending } = useHealth()
+  const { data: health, error: healthError, isLoading: healthPending, mutate: retryHealth } = useHealth()
   // A retry keeps the last failure on screen instead of announcing it again.
   const healthLoading = healthPending && !healthError
   const apiOnly = health?.auth_mode === "mtls"
@@ -106,13 +106,18 @@ function LoginForm() {
               <Button className="w-full" nativeButton={false} role="link" render={<Link href="/" />}>Continue to the dashboard</Button>
             </>
           ) : !settled || authDisabled || isAuthenticated ? (
-            <p role="status" className="text-sm text-muted-foreground">
-              {healthLoading || authLoading
-                ? "Checking authentication…"
-                : !health
-                  ? "How to sign in could not be read. Reload to try again."
-                  : "Opening dashboard…"}
-            </p>
+            !health && !healthLoading && !authLoading ? (
+              <div role="status" className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+                <span>How to sign in could not be read.</span>
+                <Button variant="outline" size="sm" onClick={() => { void retryHealth() }} disabled={healthPending}>
+                  Retry
+                </Button>
+              </div>
+            ) : (
+              <p role="status" className="text-sm text-muted-foreground">
+                {healthLoading || authLoading ? "Checking authentication…" : "Opening dashboard…"}
+              </p>
+            )
           ) : (
             <form onSubmit={handleSubmit} className="space-y-4">
               {health?.oidc_enabled && (
@@ -125,7 +130,7 @@ function LoginForm() {
               >
                 {error && (
                   <>
-                    <AlertCircle className="h-4 w-4" />
+                    <AlertCircle className="h-4 w-4" aria-hidden="true" />
                     {error}
                   </>
                 )}
@@ -158,7 +163,7 @@ function LoginForm() {
               <Button type="submit" className="w-full" disabled={isLoading}>
                 {isLoading ? (
                   <>
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />
                     Signing in…
                   </>
                 ) : (

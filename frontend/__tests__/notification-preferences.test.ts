@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { operationsToastRaised, shouldShowOperationsToast, shouldShowToast } from "@/components/websocket-provider"
 import type { NotificationPreferences } from "@/lib/api"
 
@@ -69,21 +69,27 @@ describe("shouldShowToast", () => {
     expect(shouldShowToast("mitigation_withdrawn", prefs)).toBe(true)
   })
 
-  it("handles quiet hours wrapping midnight", () => {
-    const now = new Date().getUTCHours()
-    // Wrap: start > end means overnight (e.g. 22:00-06:00)
-    // Set so 'now' is inside the wrap window
-    const start = (now - 1 + 24) % 24
-    const end = (now + 2) % 24
+  describe("overnight in New York", () => {
+    afterEach(() => { vi.useRealTimers() })
 
-    const prefs: NotificationPreferences = {
-      muted_events: [],
-      quiet_hours_start: start,
-      quiet_hours_end: end,
-    }
+    it.each([
+      ["2026-01-02T02:59:59Z", true],  // 21:59 on the previous day
+      ["2026-01-02T03:00:00Z", false], // 22:00 on the previous day
+      ["2026-01-02T05:00:00Z", false], // midnight
+      ["2026-03-08T06:59:59Z", false], // 01:59 before the spring jump
+      ["2026-03-08T07:00:00Z", true],  // 03:00, the first hour after the gap
+      ["2026-11-01T05:30:00Z", false], // first 01:30
+      ["2026-11-01T06:30:00Z", false], // repeated 01:30
+      ["2026-11-01T07:00:00Z", true],  // 02:00, exclusive end
+    ] as const)("applies 22:00 to 02:00 at %s", (instant, shown) => {
+      vi.useFakeTimers({ now: Date.parse(instant) })
+      const prefs = { muted_events: [], quiet_hours_start: 22, quiet_hours_end: 2 }
+      const zone = "America/New_York"
 
-    expect(shouldShowToast("mitigation_expired", prefs)).toBe(false)
-    expect(shouldShowToast("mitigation_created", prefs)).toBe(true)
+      expect(shouldShowToast("mitigation_expired", prefs, zone)).toBe(shown)
+      expect(shouldShowOperationsToast("resolved", prefs, zone)).toBe(shown)
+      expect(shouldShowToast("mitigation_created", prefs, zone)).toBe(true)
+    })
   })
 
   it("mutes TTL-extension updates with created and ignores a legacy escalated mute", () => {

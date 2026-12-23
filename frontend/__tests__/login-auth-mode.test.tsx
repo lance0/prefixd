@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { fireEvent, screen, waitFor } from "@testing-library/react"
+import { fireEvent, screen, waitFor, within } from "@testing-library/react"
 import LoginPage from "@/app/login/page"
 import { deferred, failure, json, operatorResponse, renderApp, settle, useFakeController } from "./support/fake-controller"
 
@@ -215,6 +215,49 @@ describe("login authentication mode", () => {
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }))
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Can't reach the controller. Check your connection and try again."))
     expect(document.body.textContent).not.toContain("seed-network-detail")
+  })
+
+  it("retries a failed mode check repeatedly and shows the form once it succeeds", async () => {
+    let calls = 0
+    controller.route("GET", "/v1/health", () => {
+      calls += 1
+
+      return calls <= 2 ? failure(503) : json({ status: "ok", version: "test", auth_mode: "credentials" })
+    })
+    controller.route("GET", "/v1/auth/me", () => failure(401, "unauthorized"))
+    const { router } = renderApp(<LoginPage />)
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("How to sign in could not be read"))
+    expect(screen.queryByRole("textbox", { name: "Username" })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
+    await waitFor(() => expect(controller.calls("GET", "/v1/health")).toHaveLength(2))
+    await settle()
+    expect(screen.getByRole("status")).toHaveTextContent("How to sign in could not be read")
+    expect(screen.queryByRole("textbox", { name: "Username" })).not.toBeInTheDocument()
+    await waitFor(() => expect(within(screen.getByRole("status")).getByRole("button", { name: "Retry" })).toBeEnabled())
+
+    fireEvent.click(within(screen.getByRole("status")).getByRole("button", { name: "Retry" }))
+    await waitFor(() => expect(controller.calls("GET", "/v1/health")).toHaveLength(3))
+    expect(await screen.findByRole("textbox", { name: "Username" })).toBeInTheDocument()
+    expect(screen.getByLabelText("Password")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled()
+    expect(router.push).not.toHaveBeenCalled()
+  })
+
+  it("hides decorative icons from screen readers while signing in and after a failure", async () => {
+    session({ mode: "credentials" })
+    const pending = deferred<Response>()
+    controller.route("POST", "/v1/auth/login", () => pending.promise)
+    renderApp(<LoginPage />)
+    fireEvent.change(await screen.findByRole("textbox", { name: "Username" }), { target: { value: "alice" } })
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong-password" } })
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }))
+    await waitFor(() => expect(screen.getByRole("button", { name: "Signing in…" })).toBeDisabled())
+    expect(screen.getByRole("button", { name: "Signing in…" }).querySelector("svg")).toHaveAttribute("aria-hidden", "true")
+
+    pending.resolve(json({ error: "seed-server-detail", code: "invalid_credentials" }, 401))
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("Invalid username or password"))
+    expect(screen.getByRole("alert").querySelector("svg")).toHaveAttribute("aria-hidden", "true")
   })
 
   it("keeps the form hidden until a known mode resolves, even with a retained operator", async () => {

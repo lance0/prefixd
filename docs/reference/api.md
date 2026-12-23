@@ -7059,7 +7059,7 @@ Authorization: Bearer <token>
 
 Returns the current operator's notification preferences. Preferences belong to
 an operator account, so both preference routes need a signed-in session; a
-token, an mTLS client and `none` mode get `403`. Defaults to all toasts enabled, no quiet hours. `quiet_hours_start` and `quiet_hours_end` are always present (as integers or `null`). Stored legacy `mitigation.escalated` mutes are omitted from `muted_events`; other mutes and quiet hours are preserved.
+token, an mTLS client and `none` mode get `403`. Defaults to all toasts enabled, no quiet hours. `quiet_hours_start` and `quiet_hours_end` are always present (as integers or `null`). They are hours from 0 to 23 without a time zone; the dashboard reads them in the time zone that browser displays. Stored legacy `mitigation.escalated` mutes are omitted from `muted_events`; other mutes and quiet hours are preserved.
 
 **Response (operator with preferences):**
 
@@ -7095,7 +7095,7 @@ Content-Type: application/json
 }
 ```
 
-Updates the current operator's notification preferences. `muted_events` contains event type strings that should not produce dashboard toast notifications. `quiet_hours_start`/`quiet_hours_end` are UTC hours (0-23); during quiet hours, only critical events produce toasts: `mitigation.created` and `operations.degraded`. `operations.recovered` obeys quiet hours. A muted event never produces a toast, critical or not. Set both to `null` to disable quiet hours. Mutes and quiet hours apply to this operator's dashboard toasts only; they never change what alert destinations receive.
+Updates the current operator's notification preferences. `muted_events` contains event type strings that should not produce dashboard toast notifications. `quiet_hours_start` and `quiet_hours_end` are hours from 0 to 23 without a time zone; the dashboard reads them in the time zone that browser displays. During quiet hours, only critical events produce toasts: `mitigation.created` and `operations.degraded`. `operations.recovered` obeys quiet hours. A muted event never produces a toast, critical or not. Set both to `null` to disable quiet hours. Mutes and quiet hours apply to this operator's dashboard toasts only; they never change what alert destinations receive.
 
 **Response:** `200 OK` with no body on success.
 

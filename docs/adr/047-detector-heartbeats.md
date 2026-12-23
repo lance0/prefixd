@@ -11,14 +11,20 @@ flows. Ask separately when the source checked in and when it last saw traffic.
 Opt in per `(POP, source)` in `correlation.yaml`. Under `sources.fastnetmon`,
 for example, set `heartbeat_interval_seconds: 90`. Ship no watches enabled.
 Monitoring works with correlation off. Send every 30 seconds; set the
-maximum gap to 60–86400 seconds. Use **one interval** for both gaps: report
-traffic age only on feeds expected to advance that often. A quiet feed looks
-like lost input.
+maximum gap to 60–86400 seconds. Set `heartbeat_traffic: true` only for feeds
+expected to advance within the same interval. This setting defaults to off
+and requires an interval. A quiet feed looks like lost input.
+
+After a restart or takeover, an open incident records stale traffic but not
+which source owed progress. A beat without an age could come from Watchdog
+or from a broken counter reader. Requiring progress from both would prevent
+recovery. Counting either beat as progress could clear a real fault.
 
 One silent source warrants the usual operations warning, including to opted-in
 pagers. Another live source never suppresses it: matching customers, weights
 or reports cannot prove both watch the same links, families and vectors.
-Neither silence nor a live beat proves protection, detection quality or loss.
+A beat proves neither coverage nor a working ban script. Silence alone
+does not prove lost protection. Neither warrants a route change.
 
 Only explicit beats count. Normal, outgoing, refused or replayed reports and
 authentication alone never count: a human or retry can send an event without
@@ -31,10 +37,12 @@ correlation, leases or readiness. No ban waits for a beat or takes its lock.
 `POST /v1/detectors/heartbeat` with `Authorization: Bearer <ingest token>` and
 `application/json` over TLS outside the isolated kit. `{"traffic_age_seconds":12}`
 gives nonnegative whole seconds since progress on the sender's monotonic clock.
-Use `null` for no progress yet, `{}` for liveness only. Reject duplicate and
-unknown fields including source, POP and timestamps. A replay counts again:
-under TLS whoever can replay the request has the token and can send a fresh
-one. No clock comparison or replay window. Never queue old beats.
+`{}` counts for liveness alone on any watch. With `heartbeat_traffic: true`,
+send `{"traffic_age_seconds":null}` until the first increase, then send the
+age. Without traffic monitoring, reject the field even if null (`400`).
+Reject duplicate and unknown fields, including source, POP and timestamps.
+A replay counts again: under TLS a sender able to replay the request already
+has the token. No clock comparison or replay window. Never queue old beats.
 
 Extend [ADR 034](034-source-bound-api-tokens.md) in `credentials` only. Use the
 ordinary token check including expiry, revocation and POP. Credit only the bound
@@ -63,8 +71,9 @@ next request. At one token per source, beats every 30 s and stamps every 60 s:
 | 50 | 100 | 1.67 | 50 |
 
 Accept at most one beat/s per source. Alone that allows 3 or 50/s and cannot
-bound lookups: identity comes after SQL. Also limit before auth (5/s per
-controller, burst 50, separate bucket). Stagger senders. Bursts still
+bound lookups: identity comes after SQL. Before authentication use one bucket
+for the route per controller (5/s, burst 50), shared across clients and
+separate from reports and other writes. Stagger senders. Bursts still
 can delay auth in the shared ten-connection pool. Credential reads have nine
 permits and yield the last slot. No new pool, worker or batching. A flood
 without valid tokens can use up the pre-auth bucket: real beats then get `429`
@@ -80,15 +89,20 @@ reports traffic, missing data cannot renew it: age the previous evidence.
 While silent, report silence, not a new traffic fault. Neither silence nor a
 liveness-only beat clears an existing traffic fault.
 
-Start, takeover and first enable give a full interval in `waiting`, even for a
-source never connected. Fence loss discards samples; refuse late results from
-the old [tenure](042-controller-fence.md). If the database cannot verify tokens,
-reset all watches to waiting. While unavailable, let the existing five-second
-check try one bounded token lookup; restart the interval when the store answers,
-even if no detector returns. Rejection of a revoked token is an answer, not an
-outage. Wall-clock jumps do not age receipts. Unchanged reloads preserve them.
-For maintenance remove the interval and reload. Removing a source also retires
-its watch; re-enabling starts fresh.
+Start the clock on becoming active or enabling a watch, even if no beat
+ever arrives. Show fresh evidence at once, but allow a full interval before
+opening either fault. At the limit a gap is overdue. Changing the interval
+keeps the evidence and applies the new limit. For maintenance remove the
+interval, and `heartbeat_traffic` with it, or the whole source, and reload.
+Restoring the watch starts over. Turning off traffic monitoring retires only
+the traffic check.
+
+Standby returns `503`. Fence loss discards samples; reject late results from
+the old [tenure](042-controller-fence.md) or a retired watch. While token
+checks are unavailable, return `503`, reset all watches to waiting and try
+one bounded token lookup per five-second check. Restart the interval when
+the store answers, even if no detector returns. Rejection of a revoked token
+is an answer, not an outage. Wall-clock jumps do not age receipts.
 
 A restart can delay detection by a full interval plus one check. More frequent
 restarts can hide silence. Show uptime, waiting since reset and last beat
@@ -101,13 +115,20 @@ only: `prefixd_detector_watches{state}` and `prefixd_detector_traffic{state}`.
 ## Incidents
 
 Extend the [existing evaluator](../../src/scheduler/operations.rs) and cause text.
-The only migration adds `detector_silent` and `detector_traffic_stale` to the
+Migration 038 adds `detector_silent` and `detector_traffic_stale` to the
 [031 constraint](../../migrations/031_operations_incidents.sql) in a new file.
 Every five seconds after first reconciliation, any overdue watch confirms its
-cause. Unknown or waiting neither opens nor clears. Adopt the open POP incident
-on takeover. Clear each cause only after fresh evidence or explicit retirement
-for all affected watches and the existing healthy hold (at least 60 seconds or
-two reconciliation intervals, whichever is longer). Dry-run only displays state.
+cause. Unknown or waiting neither opens nor clears. Dry-run only displays state.
+The five seconds cover sampling, not database delays or alert delivery.
+
+Adopt the open POP incident on restart or takeover. Only the incident and
+cause codes survive, not receipts, affected source names or recovery timers.
+Keep watch settings identical across controllers. After a reset require fresh
+evidence or explicit retirement from all watches for silence and all traffic
+watches for stale traffic. Otherwise check only affected sources. Clear each
+cause after continuous health for 60 seconds or two reconciliation intervals,
+whichever is longer. A late beat or a blind period breaks the hold even
+between checks.
 
 Keep [post-commit alerts](../how-to/alerting.md#send-operational-incidents):
 `operations.degraded` on open or cause change, `operations.recovered` on final
@@ -124,14 +145,19 @@ token” or “Heartbeat received; no counter progress for 90 s.”
 
 ## Implementation and pass bars
 
+Land after the switch to jiff and open attacks step 2 (migration 037).
+
 1. **Config and endpoint.** Validate startup, check, reload and editor round trips.
    Test all modes, scopes, POPs, rotation, limits and 3/50-source costs. No lost
    ban quota, lifecycle lock or secret leakage. No interval means no alert.
-2. **Incidents and displays.** Stop one of two sources, revoke its token or block
+2. **Displays.** Test never connected, mixed traffic and liveness watches,
+   doctor exits and bounded metrics. No incident writes yet.
+3. **Incidents (038).** Stop one of two sources, revoke its token or block
    its path: same single incident by interval plus one check. Restart, failover,
-   pause, clock jumps and store loss cause no false open or recovery. Test never
-   connected, retirement, concurrent causes, doctor exits and bounded metrics.
-3. **Senders.** Independently of ban scripts, run a 30 s systemd timer checking
+   pause, clock jumps and store loss cause no false open or recovery. Test
+   retirement, concurrent causes and takeover with a stale traffic cause.
+4. **FastNetMon.** Enable `heartbeat_traffic` for the monitored feed.
+   Independently of ban scripts, run a 30 s systemd timer checking
    the [FastNetMon service](https://fastnetmon.com/wp-content/uploads/2023/07/fastnetmon_community_book_20_jul_2023.pdf)
    and loopback [metrics](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/fastnetmon_logic.cpp#L3312-L3350).
    Track increases in [`fastnetmon_netflow_ipfix_all_protocols_total_flows`](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/netflow_plugin/netflow_collector.cpp#L156-L157) or
@@ -141,7 +167,8 @@ token” or “Heartbeat received; no counter progress for 90 s.”
    loopback metrics and a companion for the [dry-run kit](../tutorials/fastnetmon-starter.md).
    Repeat with that service and an isolated enforced controller: stopping opens
    one incident by interval + 5 s; starting with flows clears after the hold.
-   Stop flows alone: report stale traffic while beats continue. Route only firing
+   Stop flows alone: report stale traffic while beats continue.
+5. **Alertmanager.** Leave traffic monitoring off. Route only firing
    [Watchdog](https://github.com/prometheus-operator/kube-prometheus/blob/main/manifests/kubePrometheus-prometheusRule.yaml)
    to a [dedicated webhook](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config)
    with fixed `{}` payload, bearer file, `send_resolved: false`, group interval
