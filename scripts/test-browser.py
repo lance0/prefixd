@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 VICTIM = "203.0.113.10"
+KEYBOARD_VICTIM = "203.0.113.11"
 
 
 def command(*args, combined=False, **kwargs):
@@ -58,16 +59,28 @@ def wait_ready(probe, processes=()):
     raise TimeoutError("owned service did not become ready")
 
 
-def assert_routes(snapshot, present):
+def expected_rule(victim):
+    return {
+        "nlri": {"dst_prefix": f"{victim}/32", "protocol": 17, "dst_ports": [53]},
+        "actions": [{"action_type": "discard"}],
+    }
+
+
+def assert_routes(snapshot, present, victims=(VICTIM,)):
     assert snapshot["backend"] == "rustbgpd"
     assert snapshot["observation_scope"] == "retained_local_flow_spec_intent"
     routes = snapshot["routes"]
     assert isinstance(routes, list)
-    expected = {
-        "nlri": {"dst_prefix": f"{VICTIM}/32", "protocol": 17, "dst_ports": [53]},
-        "actions": [{"action_type": "discard"}],
-    }
-    assert routes == ([expected] if present else []), "unexpected retained local FlowSpec inventory"
+    expected = (
+        sorted(
+            (expected_rule(victim) for victim in victims),
+            key=lambda rule: rule["nlri"]["dst_prefix"],
+        )
+        if present
+        else []
+    )
+    actual = sorted(routes, key=lambda rule: rule["nlri"]["dst_prefix"])
+    assert actual == expected, "unexpected retained local FlowSpec inventory"
 
 
 def stop_process_group(process):
@@ -348,8 +361,21 @@ prefixd-browser = "operator"
                 },
             )
             assert mitigation["status"] == "active"
+            keyboard_mitigation = request(
+                "/mitigations",
+                {
+                    "victim_ip": KEYBOARD_VICTIM,
+                    "protocol": "udp",
+                    "dst_ports": [53],
+                    "action": "discard",
+                    "ttl_seconds": 600,
+                    "reason": "isolated keyboard browser fixture",
+                },
+            )
+            assert keyboard_mitigation["status"] == "active"
+            assert keyboard_mitigation["mitigation_id"] != mitigation["mitigation_id"]
             before = request("/speaker/routes")
-            assert_routes(before, True)
+            assert_routes(before, True, (VICTIM, KEYBOARD_VICTIM))
             stack.retain("speaker-before.json", json.dumps(before, indent=2) + "\n")
             port = free_port()
             origin = f"http://127.0.0.1:{port}"
@@ -366,6 +392,25 @@ prefixd-browser = "operator"
                     return response.status == 200
 
             wait_ready(dashboard_ready, [backend, frontend])
+            stage = "accessibility, keyboard and tab order checks"
+            layout_env = {
+                **env,
+                "PREFIXD_LAYOUT_URL": origin,
+                "PREFIXD_LAYOUT_USERNAME": "browser-smoke",
+                "PREFIXD_LAYOUT_PASSWORD": password,
+            }
+            layout = stack.process(
+                "layout",
+                ["bun", "scripts/check-layout.ts", "--accessibility"],
+                ROOT / "frontend",
+                layout_env,
+            )
+            if layout.wait(timeout=180) != 0:
+                log = (stack.logs / "layout.log").read_text()
+                for secret in stack.secrets:
+                    log = log.replace(secret, "[redacted]")
+                print(log, file=sys.stderr)
+                raise AssertionError("accessibility, keyboard or tab order checks failed")
             stage = "authenticated browser withdrawal"
             browser_env = {
                 **env,
@@ -373,13 +418,19 @@ prefixd-browser = "operator"
                 "PREFIXD_SMOKE_USERNAME": "browser-smoke",
                 "PREFIXD_SMOKE_PASSWORD": password,
                 "PREFIXD_SMOKE_MITIGATION_ID": mitigation["mitigation_id"],
+                "PREFIXD_SMOKE_KEYBOARD_MITIGATION_ID": keyboard_mitigation["mitigation_id"],
                 "PREFIXD_SMOKE_OUTPUT_DIR": str(output / "browser"),
                 "PREFIXD_SMOKE_UI_SOURCE": f"candidate-local {revision}",
             }
             browser = stack.process(
                 "browser", ["bun", "scripts/smoke-withdraw.ts"], ROOT / "frontend", browser_env
             )
-            assert browser.wait(timeout=150) == 0, "browser smoke failed"
+            if browser.wait(timeout=180) != 0:
+                log = (stack.logs / "browser.log").read_text()
+                for secret in stack.secrets:
+                    log = log.replace(secret, "[redacted]")
+                print(log, file=sys.stderr)
+                raise AssertionError("browser smoke failed")
             assert json.loads((output / "browser/receipt.json").read_text())["status"] == "passed"
             stage = "verify retained local intent absent"
             after = request("/speaker/routes")
