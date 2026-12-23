@@ -2290,6 +2290,8 @@ playbook's first step must fit the maximum attack age for each `police` or
 `discard` action, including actions in `rules`. This applies even without
 correlation and in dry-run. Startup, `--check`, reload and saves of either
 playbooks or correlation refuse a longer TTL.
+With `amplification.reflector_ports: []`, a step containing `src_ports: from_event`
+always falls back to `udp_flood`. The age check skips that entire step.
 Equality fits the first request but leaves no time to retry an interrupted
 ban, even after a restart. Leave at least the detector's resend interval
 between the TTL and the maximum age.
@@ -2300,7 +2302,7 @@ hand-edited files before saving in the dashboard and run `prefixd --check`
 before restarting.
 
 Reload, checks and playbook saves also check the limits the next start will use in
-`prefixd.yaml` (`timers`, `guardrails` and `blackhole`), and refuse a playbook
+`prefixd.yaml` (`timers`, `guardrails`, `amplification` and `blackhole`), and refuse a playbook
 the next start would refuse. Failures say whether the running limits or
 `after the next restart (prefixd.yaml)` failed; an issue the running limits
 already report is not repeated for the next start, and a next-start refusal is

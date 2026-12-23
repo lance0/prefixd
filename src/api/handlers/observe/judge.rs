@@ -311,6 +311,9 @@ fn admit(
             None => Stopped::Unknown("policy produced no rules"),
         });
     }
+    ban.age
+        .check_step(state, decision, &owners, ban.observing.age_check_at)
+        .map_err(Stopped::Refused)?;
     whole_prefix(state, ban, live, decision, &owners).map_err(Stopped::Refused)?;
     unmet_gate(ban, gate)?;
     // An earlier rule of the same playbook and event takes quota from a later one.
@@ -452,7 +455,7 @@ fn extend(
         intent,
         event.event_id,
         ban.observing.at,
-        crate::api::handlers::AdmissionAge::Untracked,
+        ban.age.checked_step(),
     )?;
     Ok(Applied {
         effect: ObservedEffect::Extend,
@@ -517,6 +520,9 @@ fn create(
         live.now.global + placed,
     )?;
     let mut rule = new_rule(ban, vector, intent);
+    ban.age
+        .checked_step()
+        .apply(state, &mut rule, intent.ttl_seconds, ban.observing.at, None)?;
     crate::guardrails::validate_total_lifetime(
         rule.expires_at - rule.created_at,
         state.settings.guardrails.max_lifetime_seconds,
