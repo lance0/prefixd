@@ -37,253 +37,293 @@ was never used for the other 40.
 
 ## Decision
 
-An **open attack** is a stored ban from a source that reports ends. It opens with
-the first report and closes at its end. While it is open, the active controller
-keeps its rule alive in steps of the playbook TTL. A repeat changes nothing,
-because the open attack already does the work.
+An **open attack** is a stored ban from a source that reports ends. It opens when
+its answer is recorded and closes at its end. While it is open, the active
+controller keeps its live rules alive in steps of the playbook TTL. It never
+creates a rule. An open attack without a rule is shown and alerted, and a person
+decides.
 
 ### 1. Do not tell a repeat from a retry
 
-No route carries a delivery ID, and a signed webhook body has no nonce.
-
-| Route | Identity | A retry and a repeat |
-| --- | --- | --- |
-| `/v1/events`, batch | `event_id` from the sender | Look the same |
-| Bundled FastNetMon script | Random ID per call, kept for its retries | Retry has the same ID; there is no repeat |
-| `/v1/signals/fastnetmon`, host and hostgroup | `attack_uuid` | Look the same |
-| `/v1/signals/alertmanager` | `fingerprint` and `startsAt` | Look the same |
-| `/v1/signals/webhook/*` | `fields.source_id` | Look the same. Without an ID every delivery is new |
+No route carries a delivery ID, and a signed webhook body has no nonce. On
+`/v1/events`, the batch route and every `/v1/signals/*` adapter, a retry and a
+repeat with the same ID look the same. Only the bundled FastNetMon script
+differs: it has one random ID per call, and it never repeats.
 
 A report with a known ID therefore never moves a deadline. Its answer stays
-`duplicate` or `duplicate_event`. A replayed webhook gains nothing: the maximum
-age counts from the first report. A report with a new ID is a new report and
-extends the rule as it does today.
+`duplicate` or `duplicate_event`, and a replayed webhook gains nothing. A report
+with a new ID is a new attack and extends the rule as it does today.
 
-### 2. What a repeat does
-
-The table is for the same ID from a source that reports ends. For other sources
-everything stays as it is today.
-
-| State of the attack | The repeat | The open attack |
+| State of the attack | Repeat with the same ID | Open attack |
 | --- | --- | --- |
-| Rule live | Nothing | Already renews the rule |
-| Rule ended by TTL | Nothing | Stays open; section 6 can create a rule |
-| Rule withdrawn by a person | Nothing | Ended; never gets a rule again |
+| Rule live | Nothing | Renews the rule |
+| Rule ended by TTL | Nothing | Stays open without a rule |
+| Rule withdrawn by a person | Nothing | Ended, if no other rule of it is live |
 | Ended by an unban or resolve | Nothing | Ended |
-| Refused for now: quota, new rules per minute, not in inventory, no playbook | Nothing | Stays open without a rule; section 6 tries again |
-| Below its corroboration threshold | Nothing | Stays open and visible. Only a later report that passes the gate acts |
-| Refused by another owner or by the speaker | Nothing | Stays open and visible; not tried again |
+| Refused: quota, rate, inventory, playbook, other owner, speaker | Nothing | Stays open without a rule |
+| Below its corroboration threshold | Nothing | Stays open without a rule. A later report that passes acts as today |
 | Safelisted address | Nothing | Ended |
-| Recorded during a pause | Nothing | Never opened |
-| Outgoing only | Nothing | Never opened |
+| Recorded during a pause, or outgoing only | Nothing | Never opened |
+| Answer missing or `failed` | As today | Never opened; shown as `unknown` |
 
-### 3. State, ends and maximum age
+### 2. State
 
-Three nullable columns on `events` hold the state: `attack_mode` (`enforced` or
-`dry-run`; null means never opened), `attack_ended_at` and `attack_ended_by`. A
-partial index covers open rows. The existing `outcome_mitigation_ids` links the
-rules. The event `outcome` remains the first answer and is not rewritten. A
-signal group cannot carry this: it closes when a rule is created, lasts 300
-seconds and does not exist with correlation off.
+Four nullable columns on `events`, with a partial index on open rows:
 
-The controller acts only on attacks of its own POP and mode. A dry-run attack
-never becomes a real rule. An attack ends by the first of:
-
-- **An unban or resolve**, in the transaction that stores it. It uses the
-  selection of today: victim and vector for the same source, or the episode for
-  Alertmanager and hostgroups. It also ends attacks that have no rule. A ban that
-  arrives after its end does not open where both carry the same ID.
-- **A person's withdrawal**, in its transaction. It ends each attack whose last
-  live rule it removes, and each attack without a rule for the same victim and
-  vector family. If other rules of the attack are live, they stay, but the attack
-  gets no new rule.
-- **A safelist entry** that covers the victim. The next reconciliation pass
-  records it.
-- **Resume after a pause**, in its transaction, for attacks without a live rule.
-  This keeps the promise of [ADR 039](039-pause-automated-mitigations.md) that
-  resume starts nothing. The pre-resume review lists them.
-- **The maximum age**, 6 hours from the first report, configurable from 1 to 24.
-
-Cloudflare reports that [90.6% of network-layer attacks end within 10
-minutes][cloudflare]. Six hours outlasts nearly all of them and bounds a lost
-unban to one working shift.
-
-| Failure | Result |
+| Column | Written |
 | --- | --- |
-| Lost unban | Rule stays until the maximum age. An unban of a later ban for the same victim ends both attacks |
-| Detector restarts | FastNetMon keeps bans [in memory only][fnm-mem] and [exits without unbans][fnm-exit]. A continuing attack is reported again with a new ID; a finished one stays open until the maximum age |
-| Controller restarts | State is in PostgreSQL. A rule with life left is renewed. An overdue one expires first and is never revived |
-| Pause | No renewals. The rule ends at its TTL |
-| Database outage | No renewals. The lease stops at the last stored deadline, as in [ADR 003](003-fail-open-ttl.md) |
-| Standby | Reads and writes nothing here |
+| `attack_mode`: `enforced` or `dry-run`; null means never opened | With the final answer, in the same `UPDATE` |
+| `attack_rules_refused`: how many rules the first answer refused | With the final answer |
+| `attack_ended_at`, `attack_ended_by` | At the end, once |
 
-### 4. One setting per source
+**No link table.** `outcome_mitigation_ids` already lists each rule that the ban
+created or extended, written in the transaction that wrote the rule. No rule is
+created later, so this list is complete once the answer is recorded, and it stays
+the first answer. An attack **holds** the rules in its list if it is open and its
+answer is `mitigated`, `extended` or `dry_run`. A waiting, refused, failed or
+missing answer holds nothing, even with a link. This fails closed after a lost
+reply: the rule ends at its TTL and the attack shows as `unknown`.
 
-`reports_end: true` under `sources` in `correlation.yaml` says that the source
-sends an end for each attack. It works with correlation off. "Reports once" or
-"repeats" is not a setting, because section 1 makes the difference irrelevant.
+**Coverage is computed.** A rule is live if it is active, its deadline has not
+passed and it has no pending withdrawal, whether or not the expiry check has run.
+`all` means every linked rule is live and none was refused, `some` that at least
+one is live, `none` that no rule is. Each live rule is renewed by itself, and
+`some` never becomes `all` later. Coverage says what prefixd wants installed, not
+what a router enforces.
 
-The default in code is `false`: an upgrade changes no rule. The configuration
-shipped to new installs sets it for `fastnetmon` and `alertmanager`. It stays off
-for `fastnetmon-hostgroup` until a live pair shows one `attack_uuid`, and for the
-Kentik and Wanguard recipes, which send no unban. A webhook adapter with the
-setting must map `fields.source_id`. Turning it off stops renewals at once.
+**POP and mode.** A controller reads and writes only attacks whose
+`ban_admission_pop` is its own. The same ID at a second POP stays a conflict, and
+an unban there ends nothing here. `mode` changes only with a restart; startup
+ends the open attacks of the other mode before the first renewal. Going back
+cannot revive them.
+
+### 3. What ends an attack
+
+Each end is stored in the transaction of the decision, so undoing the decision a
+moment later cannot revive the attack.
+
+| End | Stored with |
+| --- | --- |
+| Unban or resolve | The unban event. It uses the selection of today: source, victim, vector family and direction, or the exact ID for Alertmanager. It also ends attacks without a rule and those shown as `unknown`. A replayed unban ends nothing new |
+| A person withdraws a rule | The withdrawal request, for each attack that has no other live rule |
+| Safelist entry | The entry. The safelist has no POP, so this is the one write that covers all POPs |
+| Setting turned off | The change, before it takes effect: a save must take the lifecycle lock, as reload does. If the end cannot be stored, the change is refused. Startup does the same for a file edited while prefixd was down |
+| Maximum age | Nothing to store: age counts from `ingested_at`, the controller's own receipt time. The next pass writes the end for display |
+
+An inventory change, a changed playbook or a pause does not end an attack. The rule
+is not renewed while that lasts, and an expired rule never comes back.
+
+**An end before its ban.** Alertmanager and host JSON store the end under the
+same ID. A ban that arrives later still creates its rule, as today, but its attack
+is stored as ended and is never renewed. The script uses two IDs, so prefixd
+cannot order them; the attack then runs until the next unban for that victim or
+its maximum age. The two calls are one `ban_time` apart, so this needs a
+`ban_time` shorter than the script's retries. A hostgroup unban without a known
+ban is not stored at all. `fastnetmon-hostgroup` therefore cannot have the
+setting until that is fixed and a live pair shows one `attack_uuid`.
+
+### 4. Maximum age and settings
+
+`timers.open_attack_max_age_seconds` has `police` (default 6 hours) and `discard`
+(default 1 hour), each from 1 to 24 hours. A police rule that outlives its attack
+limits good traffic; a discard rule drops all of what it matches. Cloudflare
+reports that [90.6% of network-layer attacks end within 10 minutes][cloudflare],
+which says little about one that is still running after an hour. Hence the warning
+in section 7.
+
+The age is a hard stop for automatic work. A rule's stop is the latest of its
+holders' receipt times plus the age for its action, or `max_lifetime_seconds` if
+that comes first. No renewal passes it. A late retry of a failed ban is refused if
+its TTL would pass it. The attack itself closes at the longer of the two ages, so
+a discard that stopped after an hour stays visible. A person can still extend the
+rule by hand.
+
+`reports_end: true` under `sources` in `correlation.yaml` turns this on for one
+source. It works with correlation off.
+
+- A missing key means off, on every install. The configuration shipped to new
+  installs has the key for `fastnetmon` and `alertmanager`. The Kentik and
+  Wanguard recipes send no unban and leave it out.
+- `prefixd --check` and authenticated health show the effective setting and ages
+  for each source. The check also names `fastnetmon` and `alertmanager` when they
+  have no key.
+- The check refuses a playbook TTL longer than the age for its action, a
+  corroborating source, `fastnetmon-hostgroup`, and a webhook adapter without
+  `fields.source_id` or without an unban mapping. No TTL is shortened silently.
+- The upgrade notes say how to turn it on, and that Alertmanager needs
+  `send_resolved: true`. prefixd cannot see that setting.
 
 ### 5. Renewal
 
-The one-second expiry check renews a rule when at most half of its TTL step is
-left. The new expiry is the earliest of now plus the current playbook TTL, the
-first report plus the maximum age, and creation plus `max_lifetime_seconds`.
-It never lowers an expiry and never moves one that has passed.
+The one-second check renews a rule when at most half of its TTL step is left. The
+new deadline is now plus the current playbook TTL, or the rule's stop if that is
+earlier. It is written only if it is later than the present one and leaves at least
+the minimum TTL. Otherwise the rule keeps its deadline.
 
-The transaction locks in the order of ADR 039 and checks again that the
-attack is open, automation runs in the same pause revision, the victim has the
-same owner and is not safelisted, and the enforced playbook still selects this
-rule and TTL. If a check fails, the rule keeps its deadline. The signal gate is not
-checked again: the rule already passed it.
+**Order.** Controller turn, lifecycle lock, `automation_controls` row shared,
+rules by ID for update, events by ID shared. After the last wait, one statement
+reads the database clock and checks everything again: turn held, automation not
+paused, deadline not passed, no pending withdrawal, no deferral, a holder still
+open, setting on, not safelisted. The lifecycle lock also covers inventory and
+policy: the rule must have the same customer, and the enforced playbook must
+select the same match, action and rate for a holder. The signal gate is not asked
+again.
 
-One renewal is one `UPDATE` of one row: no new row, no audit entry and no speaker
-call. A 120-second rule costs one write a minute. One check renews at most 20
-rules, earliest expiry first, so the lifecycle lock is not held for long. Several
-open attacks on one rule cause one renewal.
+**Never renewed:** a blackhole, a rule a person created, a rule with
+`deferred_by`, and a rule past its deadline. Renewal is its own
+write. The extension of today clears a deferral and must not be reused.
 
-Renewal does not move `unban_hold_until`. A rule with `deferred_by` set is never
-renewed: the unban ended its attack, and the hold of
-[ADR 036](036-unban-hold.md) runs out as before. Manual rules keep the deadline a
-person chose. Blackholes also keep their TTL, because they drop all traffic to
-the victim; their attacks are recorded and shown.
+**No route change.** A renewal sends no add and no delete, and writes no new row and
+no audit entry: one `UPDATE` per half TTL. After the commit it raises the lease
+bound the way an extension does. After an unknown commit it raises nothing until
+the next successful read.
 
-### 6. An open attack without a rule
+| | What a deadline means at the speaker |
+| --- | --- |
+| Leased (rustbgpd) | One lease covers all rules of the controller. In a database outage renewal of the lease stops one lease after the latest stored deadline, and the speaker removes the rules within one more. A longer rule can therefore keep a shorter one installed, as in [ADR 003](003-fail-open-ttl.md) |
+| Unleased (all GoBGP rules) | Nothing. If prefixd stops, the rule stays until prefixd returns and removes it, also past the maximum age |
 
-Each reconciliation pass looks at open attacks without a rule, in order of first
-report. Rates are not a better order, since a detector that reports once
-never updates them. A pass reads quotas once and tests at most 1,000 attacks
-in memory, continuing where the last pass stopped. A refused test writes nothing.
+**Load.** Each check first finishes withdrawals and expiries, then renews up to
+100 rules in one transaction, earliest deadline first, after leaving out rules that
+cannot be renewed. It also runs between repairs, as expiry does. The supported load
+is 1,000 renewable rules per POP with TTLs of 60 seconds or more, or 500 at 30.
+That leaves about 20 and 10 seconds of slack for a slow pass. Slice 2 must prove it.
 
-At most five attacks per pass go through normal admission, with every guardrail
-and a free lifecycle lock between them. That is 10 a minute of the default
-30 new rules, so new bans keep room. `max_lifetime_seconds` counts from the first
-rule of the attack. An attack waits while a withdrawal for its match is pending.
+### 6. Two attacks on one rule
 
-When an unban ends one attack while another open attack holds the same rule, the
-rule stays. Deleting and adding it again is unsafe, because
-[a late delete can remove the new rule](../../formal/rule-ownership/README.md).
+An unban first ends its attacks, then looks at each rule it would withdraw today
+and each rule those attacks hold that the same source created. In the same
+transaction, after locking the rules:
 
-An Operator can end an attack without a rule, with a reason and an audit entry.
+- If another open attack holds the rule, it stays, with no hold and no delete. The
+  answer is the new outcome `rule_kept`.
+- Otherwise it is withdrawn, or held under [ADR 036](036-unban-hold.md), as today.
+
+This is right in either order, because it counts holders and does not look at
+which attack wrote last. An unban still never withdraws a rule that another
+source created. If the extending source ends last, renewals stop and the rule ends
+within one TTL. A source without the setting has no open attack and holds nothing,
+as today.
 
 ### 7. What an operator sees
 
-- Event JSON and the dashboard show open or ended, by what, whether a rule is
-  live and why not. `GET /v1/events` filters on open attacks without a rule.
-- `prefixd_open_attacks{pop,protected}` counts them. A failed read removes the
+- Events and the dashboard show open, ended (and by what) or `unknown`, coverage,
+  the reason, and the stop as a UTC time. `GET /v1/events` filters on open attacks
+  without a rule.
+- `prefixd_open_attacks{pop,coverage}` counts them. A failed read removes the
   series; it never reports zero.
-- `attack.unprotected`, a warning, is sent when a rule ends while its attack is
-  open or by its maximum age, and when a quota, another owner or the speaker
-  refuses the rule. Each pass sends at most one per customer, with a count and up
-  to ten attacks. A person's withdrawal, a safelisted address, a missing playbook
-  and a missing corroboration send none.
+- The pre-resume review of [ADR 039](039-pause-automated-mitigations.md) also
+  lists open attacks whose rule ended during the pause: victim, vector, source,
+  age, and the match, action and rate of the lost rule, ready for a manual one.
+  Resume starts nothing. A rule past its deadline counts as ended.
 
-### 8. A detector's own ban list
-
-Not read. In FastNetMon Community, [`GetBanlist`][fnm-api] returns addresses
-only: no attack ID, start or direction. Reading it also needs a client and a
-trusted path into each detector. Reopen this if operators often see attacks end
-at the maximum age, or if the API returns an attack ID and start time.
-
-## Example: FastNetMon Community with its defaults
-
-`ban_time` 1900, `udp_flood` TTL 120, lease 60, source set to `reports_end`.
-
-| Case | What happens |
+| Alert | Sent |
 | --- | --- |
-| Normal end | Ban at 0 seconds, rule until 120. Renewed at 60 until 180, then once a minute. FastNetMon unbans at about 1900 to 1960 if the attack is over, and the rule is withdrawn. If an IPv4 attack goes on, both continue |
-| Lost unban | The script gives up after its retries. Renewals continue until 21,600 seconds. The rule ends and `attack.unprotected` names the maximum age |
-| Controller restart | A rule has 60 to 120 seconds left. Back before the lease ends: no change. Later but before the deadline: the speaker has dropped the rule and reconciliation restores it. After the deadline: the rule expires, the alert is sent and section 6 creates a new one. An unban lost in the gap is the case above |
-| Pause at 600 | The rule ends by 720 and the alert is sent. FastNetMon stays silent. Resume closes the attack; a person who wants protection creates a rule by hand |
+| `attack.ending`, warning | 15 minutes before a rule reaches its stop, and 15 minutes before a blackhole ends while its attack is open; at once if less is left. Gives the exact time and what a person can do. Once per rule and stop |
+| `attack.unprotected`, warning | When an attack becomes `none`, or opens with a rule refused by quota, rate, another owner or the speaker, or becomes `unknown`. Not for a person's withdrawal, a missing playbook or a missing corroboration; `event.not_owned` covers inventory |
+
+`attack.unprotected` is one message per customer with a count and up to ten
+attacks. The first is sent at once. More within five minutes wait for one summary,
+so a burst across passes is not lost. It is not repeated for the same attacks; the
+metric serves as the reminder. This state is in memory. After a restart or a change
+of controller, the first complete read sends one message per customer again, under
+the same incident key. A failed read sends nothing and forgets nothing.
+
+## Example and failures
+
+FastNetMon Community with `ban_time` 1900, police TTL 120 and lease 60:
+
+| Case | Result |
+| --- | --- |
+| Normal end | Rule until 120 seconds, renewed at 60 and then once a minute. The unban comes at about 1900 to 1960 if the attack is over, and the rule is withdrawn |
+| Lost unban | Warning at 5:45 hours, last deadline at 6:00, then `attack.unprotected`. The unban of a later ban for the same victim ends both attacks |
+| FastNetMon restarts | It keeps bans [in memory only][fnm-mem] and [exits without unbans][fnm-exit]. A running attack gets a new ID; a finished one is a lost unban |
+| Pause at 600 | Rule ends by 720, then the alert. FastNetMon stays silent. The review shows what to create by hand. After a shorter pause the live rule is renewed again |
+| prefixd is back before the deadline, 60 to 120 seconds away | A leased rule leaves the speaker after one lease and returns with prefixd |
+| **prefixd is down longer than that** | **The rule is gone and does not come back.** The attack stays open and is shown as `none`. `attack.unprotected` is sent after the first read, and a person creates the rule |
+
+The FastNetMon guide therefore recommends a TTL of 600 seconds once slice 2 is in:
+its deadline is then always at least five minutes away when prefixd stops. An unban
+still withdraws it at once.
+
+Pruning needs no change: an attack is open for at most 24 hours, and the
+documented cleanup keeps events for 7 days. A shorter period must stay above the
+maximum age.
 
 ## Slices
 
-Every slice covers the mock and PostgreSQL, uses a controlled clock and explicit
-interleavings, and has a negative control for each bar.
+**0. Guide and check.** A playbook TTL that covers `ban_time`, the caps and quotas
+that go with it, and a check that refuses a FlowSpec TTL above its cap. Separate
+change.
 
-**0. Documentation and one check, now.** In the FastNetMon guide: until slice 2, set the TTL of
-each FlowSpec playbook that FastNetMon uses to at least `ban_time` plus 200
-seconds, so 2100 for the sample. Raise `timers.max_ttl_seconds`, and
-`guardrails.max_ttl_seconds` if set, from 1800 to at least that value, and
-`max_lifetime_seconds` if set. Raise `quotas.max_active_per_customer` (20) to the
-number of addresses of one customer that can be under attack at once, times the
-rules one ban can make (up to eight), then check the POP and global quotas and
-the router's table. Raise `max_new_per_minute` (30) if more bans can arrive in a
-minute. State the cost: a lost unban lasts the full TTL, and an IPv4 attack longer
-than the TTL still loses its rule. In the starter kit: its `ban_time` is 20, so
-120 seconds covers it; copying the file with a real `ban_time` needs the values
-above.
-A FlowSpec TTL above the cap makes the guardrail refuse every ban, and
-`prefixd --check` does not notice. The guide's present 1900-second police example
-has this fault under the default cap. The check must name the playbook and both
-values, as it does for blackholes.
-*Bar:* the check accepts the documented example and refuses it with the old cap.
-A ban through the documented example creates a rule of 2100 seconds.
+**1. Record, show and alert.** Sections 2 to 4 and 7, without the stop, its warning
+and `rule_kept`. An attack whose rule ran out is alerted. Bars:
 
-**1. Record, show and alert.** The columns, the setting, all ends of section 3,
-the event fields and filter, the metric, the alert and the upgrade notes. No rule
-changes.
-- For the same input, rules, deadlines and speaker calls equal those of the
-  previous release with the setting on and off.
-- Every ingest route opens an attack once. A repeat, a retry and a replay write
-  no row and move no time.
-- Each end works with and without a rule. An unban racing its ban leaves no
-  open attack, in both orders where they share an ID.
-- Paused, outgoing-only and safelisted reports never stay open. An unban never
-  ends another source's or POP's attack.
-- The 60-ban case shows 40 attacks without a rule and sends one alert.
-- A standby writes nothing. A failed read removes the metric.
-- The migration runs on a filled 034 database, and its lock time is recorded.
+- Rules, deadlines, answers and speaker calls equal those of the previous release
+  for the same input, with the setting on and off. This includes an end before its
+  ban and a hostgroup end without one.
+- Each ingest route opens an attack once. A repeat, retry or replay writes nothing.
+- Each end in section 3 survives its own undo before the next pass.
+- A failed or lost answer, partial links and a lost commit reply never count as
+  open. A mixed batch gives each event its own state.
+- Coverage is right for a partly refused ban, for a rule past its deadline but not
+  yet swept, and for one with a pending withdrawal.
+- With two POPs on one database, the same ID and different modes, neither closes,
+  counts or alerts for the other.
+- 60 refused reports for one customer over several passes give two messages, and a
+  restart one more. A failed read sends none and removes the metric.
+- A dashboard save keeps the setting. Check and health show it for every source.
+- The migration runs on a filled 034 database and its lock time is recorded. It is
+  one-way: an older controller refuses the newer schema.
 
-**2. Renew live rules.** Section 5.
-- One ban with TTL 120 keeps one rule for 1900 seconds, with at most one write
-  per half TTL, no audit entry and no speaker call.
-- The rule ends on time after an unban, a withdrawal, the hold, the maximum age,
-  `max_lifetime_seconds`, a pause, a database outage and a lost fence.
-- A withdrawal, unban, pause or safelist entry that commits before a waiting
-  renewal wins.
-- An expired rule is never revived. A manual rule and a blackhole never move.
-- 500 rules at TTL 120 are renewed with none late, and the longest hold of the
-  lifecycle lock is recorded.
+**2. Keep live rules alive.** Sections 5 and 6 and the stop. Before it merges, a
+TLA+ model under `formal/` must pass, with two attacks, rules and sources, pause,
+restart, a safelist entry and an unknown commit. No rule may be renewed after its
+end, stop or deadline; an unban never withdraws a held rule and never leaves an
+unheld one of its source. Removing any one guard must fail the model. Bars:
 
-**3. Create a rule for an open attack.** Section 6.
-- The 60-ban case: as quota frees up, the other 40 get rules in order of first
-  report, at most five per pass.
-- 1,000 refused attacks write no rows and no audit entries over ten passes.
-- Adding the victim to the inventory creates a rule within two passes.
-- An attack ended in any way, or with a rule withdrawn by a person, never gets
-  one. A new ban is not refused because of this work under the default limits.
-- An unban of one of two attacks on a rule makes no speaker call.
+- One ban with TTL 120 keeps one rule for 1900 seconds: at most one write per half
+  TTL, no audit entry, no add or delete.
+- An unban, withdrawal, pause, safelist entry, setting or inventory change, or lost
+  turn that commits while a renewal waits for a lock wins.
+- Two attacks on one rule, ended in either order, keep it and then withdraw it. Also
+  with two sources, one source without the setting, a hold, a replayed unban and a
+  restart in between.
+- No automatic deadline passes the stop, whatever the sender's clock says. The
+  warning comes first.
+- An expired, deferred or manual rule and a blackhole never move.
+- A database loss right after a commit, a stale read and a lost lease end each
+  leased rule within the bound of section 5. A test records what GoBGP keeps.
+- The supported load holds with synchronized deadlines, a slow repair pass and a
+  restart. Withdrawals and expiries are no later than without renewals, and the
+  longest hold of the lifecycle lock is recorded.
 
-## Alternatives and what is left out
+Tests use the mock and PostgreSQL, a controlled clock, explicit interleavings and a
+negative control for each guard.
 
-- **Extend on every repeat.** Rejected: a retry and a replay would count as an
-  attack, and it does nothing for a detector that reports once.
-- **Guess a repeat from the time between reports.** Rejected: an Alertmanager
-  retry can come minutes later.
-- **Let silence close an attack.** Left out: no supported detector needs it. With
-  "Message as body", Wanguard sends new IDs, which extend a rule today.
-- **Only use a long TTL.** This is slice 0. It cannot cover an attack of unknown
-  length, and it holds quota after a lost unban.
-- **A new table.** Rejected: an open attack has the key and life of its event.
-- **Reports refused before they are stored.** Left out: they have no event.
-- **Hold blackholes, or let a corroborating signal create a rule.** Left out:
-  each needs its own decision.
+## Left out
+
+- **Create a rule later**, for a freed quota or an expired rule, or top up a partly
+  refused ban. A [late delete](../../formal/rule-ownership/README.md) can remove the
+  new rule, the address can have a new customer, and a rule that a person or a cap
+  ended could return. A later decision needs a delete that checks the generation or
+  a proven drain, durable links between attacks and rules, quota and rate refusals
+  only, the same owner and policy, and an opt-in.
+- **Renew blackholes.** They drop all traffic to the victim. The warning comes first.
+- **Read a detector's own ban list.** [`GetBanlist`][fnm-api] in FastNetMon Community
+  returns addresses only. Reopen this if many attacks reach the maximum age, or if it
+  gives an attack ID and start time.
+- **Extend on every repeat, or guess a repeat from its timing.** A retry and a replay
+  would count as an attack, and a detector that reports once gains nothing.
 
 ## Consequences
 
-- A lost unban keeps a rule, and its quota, for up to 6 hours instead of one TTL.
-  A police or discard rule on a finished attack can still hurt a customer. The
-  dashboard and the maximum age limit this; a shorter age limits it further.
-- Quotas fill sooner, because rules live as long as attacks.
-- The migration adds nullable columns and an index to `events`, a busy table. It
-  runs once, at start, and takes longer on a large history.
-- Older controllers ignore the setting and let rules end at their TTL.
+- A lost unban keeps a police rule for up to 6 hours and a discard for up to 1. Both
+  can hurt good traffic for that time.
+- Rules live as long as attacks, so quotas fill sooner. Attacks refused by a quota
+  stay without a rule until a person acts.
+- `rule_kept`, the event fields, the metric and the two alerts are new public
+  surfaces. Explicit alert filters must add the alerts.
 
 [fnm-conf]: https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/fastnetmon.conf#L46-L52
 [fnm-ban]: https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/fastnetmon_logic.cpp#L1265-L1280
