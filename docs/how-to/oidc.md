@@ -6,6 +6,8 @@ accounts keep working beside it. [ADR 035](../adr/035-directory-group-mapping.md
 explains the design.
 
 [Before you start](#before-you-start) · [Configure prefixd](#configure-prefixd) ·
+[Signing algorithms](#signing-algorithms) ·
+[Compose install, step by step](#compose-install-step-by-step) ·
 [Issuers](#issuers) · [Private CA](#private-ca) ·
 [Sessions and roles](#sessions-and-roles) · [Remove access](#remove-access) ·
 [Accounts and audit](#accounts-and-audit) · [Failed sign-ins](#failed-sign-ins) ·
@@ -91,6 +93,140 @@ keys smaller than 2048 bits, so a token signed by one is refused. The RSA
 library refuses keys larger than 4096 bits. These rules apply only to the keys
 that sign ID tokens. None of these algorithms is quantum-safe.
 
+**Keycloak keys.** A new Keycloak realm has an RSA-generated signing key and
+signs ID tokens with RS256, which prefixd supports without a key change. ES256
+and ES384 need an **ECDSA-generated** key provider (`ecdsa-generated`) first,
+with curve **P-256** for ES256 or **P-384** for ES384. Keycloak can also generate
+an **EdDSA-generated** key (`eddsa-generated`) with curve **Ed25519** for EdDSA.
+Keycloak's ES512 (P-521) is not in the list above, so prefixd refuses it.
+
+## Compose install, step by step
+
+The [quickstart](../tutorials/quickstart.md) serves plain HTTP and has no `oidc`
+block. This procedure starts from a fresh copy of that stack, keeps the local
+Admin account, and adds HTTPS through the shipped nginx image and directory
+sign-in. The example uses `localhost` for the dashboard and the documentation
+hostname `sso.example.org` for the issuer. In a real deployment, use the
+dashboard's and issuer's hostnames and a certificate issued for the dashboard's
+hostname.
+
+1. **Prepare the stack.** Follow the quickstart through
+   `scripts/compose-bootstrap.sh env rustbgpd`. Add the optional HTTPS and SSO
+   overlay to `.env` in the repository root:
+
+   ```dotenv
+   COMPOSE_FILE=docker-compose.yml:docker-compose.sso.yml
+   ```
+
+   If `.env` already sets `COMPOSE_FILE`, append `:docker-compose.sso.yml` to
+   that line instead. [`docker-compose.sso.yml`](../../docker-compose.sso.yml)
+   replaces the nginx configuration and host ports, mounts the certificate and
+   key, and reads the client secret from `.prefixd/oidc.env`.
+   `PREFIXD_HTTPS_PORT` and `PREFIXD_HTTP_PORT` change the published ports from
+   their defaults of `443` and `80`. The HTTP redirect in the example assumes
+   HTTPS on port 443.
+
+2. **Make the certificate.** For a local trial, generate a self-signed P-384
+   certificate for `localhost` into the Git-ignored `.prefixd` directory:
+
+   ```bash
+   mkdir -p .prefixd/tls
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes \
+     -keyout .prefixd/tls/server.key -out .prefixd/tls/server.crt \
+     -days 30 -subj "/CN=localhost" \
+     -addext "subjectAltName=DNS:localhost"
+   chmod 600 .prefixd/tls/server.key
+   chmod 644 .prefixd/tls/server.crt
+   ```
+
+   For a real install, put the CA-issued certificate and key at those paths, or
+   change the paths in the overlay. Browsers must trust the certificate. The
+   example's `--cacert` command below trusts `.prefixd/tls/server.crt` only for
+   the commands that use it.
+
+3. **Inspect nginx.** The overlay mounts
+   [`configs/nginx-https.conf`](../../configs/nginx-https.conf). It terminates
+   TLS 1.3, sends HSTS, keeps the callback query out of access and error logs,
+   and sends `Referrer-Policy: no-referrer` on both callback paths. If using a
+   different nginx file, copy those callback rules from it or from
+   [keep the SSO callback out of proxy logs](deployment.md#keep-the-sso-callback-out-of-proxy-logs).
+
+4. **Store the client secret as a file.** Put the secret in
+   `.prefixd/oidc.env` without putting it in shell history or on a command line:
+
+   ```bash
+   (umask 077; printf 'Client secret: ' >&2; IFS= read -rs PREFIXD_OIDC_SECRET; printf '\n' >&2; printf 'PREFIXD_OIDC_SECRET=%s\n' "$PREFIXD_OIDC_SECRET" > .prefixd/oidc.env)
+   ```
+
+   Compose passes `PREFIXD_OIDC_SECRET` from that file to the controller, and
+   `client_secret_env` names the variable. `.prefixd` is mode 0700 in the
+   quickstart and is ignored by Git.
+
+5. **Configure prefixd.** Remove `secure_cookies: false` from
+   `configs/prefixd.yaml` so cookies carry `Secure`. Add the `oidc` block under
+   `http.auth`, and register the callback with the issuer:
+
+   ```yaml
+   http:
+     auth:
+       mode: credentials
+       oidc:
+         issuer: https://sso.example.org/realms/network
+         client_id: prefixd
+         client_secret_env: PREFIXD_OIDC_SECRET
+         redirect_uri: https://localhost/api/prefixd/v1/auth/oidc/callback
+         role_claim: groups
+         role_mappings:
+           /netops/audit: viewer
+           /netops/on-call: operator
+           /netops/leads: admin
+   ```
+
+   If the issuer uses a private CA, follow
+   [add a private CA with Compose](deployment.md#add-a-private-ca-with-compose)
+   before starting. For GoBGP, use `configs/prefixd-gobgp.yaml` and replace
+   `prefixd-rustbgpd` with `prefixd-gobgp` in the commands below.
+
+6. **Start prefixd and nginx.**
+
+   ```bash
+   docker compose --profile rustbgpd up -d --no-build --force-recreate nginx prefixd-rustbgpd
+   ```
+
+   On a fresh stack, create the local Admin account and token files with the
+   quickstart's bootstrap command:
+
+   ```bash
+   scripts/compose-bootstrap.sh rustbgpd
+   ```
+
+7. **Check the configuration and health.** The check uses the controller's
+   secret file and configuration mounts and does not contact the issuer:
+
+   ```bash
+   docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check --config /etc/prefixd
+   curl -fsS --cacert .prefixd/tls/server.crt https://localhost/v1/health
+   ```
+
+   The health response includes `"oidc_enabled":true`. If `--check` reports a
+   missing or empty client secret, check `.prefixd/oidc.env` and its mode.
+
+8. **Sign in.** Open `https://localhost` and choose **Sign in with SSO**. A user
+   in a mapped group gets that role; a user with no mapped group is refused with
+   the fixed `no_role` message. The local Admin still signs in with the username
+   and password fields.
+
+### If the identity provider is down
+
+The local account is the way back in. Username and password sign-in does not
+contact the issuer, and `--check` and startup only require the secret variable
+to be present; they do not contact the issuer either. If the issuer is
+unreachable, **Sign in with SSO** returns the login page with
+`sso_error=provider_unavailable`, and the local fields continue to work. Keep at
+least one local Admin account; prefixd refuses to delete the last one. If the
+stack will not start, restore `.prefixd/oidc.env`, including its mode 0600, and
+the certificate files before restarting.
+
 ## Issuers
 
 ### Microsoft Entra ID
@@ -123,12 +259,16 @@ registration, every user gets a new prefixd account and audit ID.
 
 1. Create an OpenID Connect client with client authentication and the standard
    flow enabled.
-2. On the client's dedicated scope, add a **Group Membership** mapper. Set the
-   token claim name to `groups`, include it in the ID token, and turn on the full
-   group path.
+2. Add a **Group Membership** mapper on the client's dedicated scope
+   (`prefixd-dedicated` under the client's **Client scopes**) or directly on the
+   client. Set the token claim name to `groups`, include it in the ID token, and
+   turn on the full group path.
 3. In the client's advanced settings, choose an ID token signature algorithm
    from [the list above](#signing-algorithms), and make sure the realm has an
-   active key for it.
+   active key for it. The default RSA-generated key signs RS256 and works as is.
+   For ES256 or ES384, first add an **ECDSA-generated** key provider with curve
+   P-256 or P-384 under the realm's keys. For EdDSA, add an **EdDSA-generated**
+   provider with curve Ed25519. Keycloak's ES512 curve P-521 is not accepted.
 
 The configuration above matches this setup. Keycloak's short access token
 lifetime does not shorten prefixd sessions.
@@ -350,14 +490,30 @@ Automated tests run the real sign-in routes, PostgreSQL storage and issuer clien
 against a test issuer that uses HTTPS and a private CA. A separate test checks the
 shipped nginx configuration's logs.
 
+**Compose walkthrough, 2026-12-23.** A fresh copy of the quickstart stack ran
+prefixd 0.30.0, the 0.30.0 dashboard, rustbgpd 0.89.1, nginx 1.31.11,
+PostgreSQL 18 and Keycloak 26.8.2. The stack served HTTPS through the shipped
+nginx configuration with self-signed test certificates, and the controller
+trusted a private test CA for the scratch issuer. A scripted form with curl
+completed sign-ins through nginx, the dashboard proxy and the controller for an
+operator group and a viewer group, refused a user without a mapped group with
+`no_role`, and then signed in with the local Admin account after Keycloak was
+stopped. The main sign-ins used ES256 with an `ecdsa-generated` P-256 key;
+operator sign-in was also checked with ES384 (P-384), EdDSA (Ed25519) and RS256.
+This was control-plane evidence only: no mitigation, speaker rule or router
+enforcement was exercised.
+
+**Earlier Compose check, 2026-12-11.** A complete sign-in through nginx, the
+dashboard and the controller was tested with Keycloak 26.8.2, control plane only.
+
 **Not tested:**
 
 - a live Entra tenant, including app roles and large group lists;
 - AD FS, including how it sends a single group;
-- production HTTPS, or an issuer with a production private CA;
-- a full sign-in through nginx, the dashboard and the controller together;
+- a production public certificate authority, or an issuer with a production
+  private CA;
 - a slow request body through nginx or the dashboard;
-- current Keycloak or Dex releases with this version of sign-in.
+- Dex with this version of sign-in.
 
 **Earlier draft, 2026-11-19.** Separate local fixtures exercised an earlier draft
 with Keycloak 26.4.0, and with Dex 2.43.1 and OpenLDAP. Each issuer authenticated
