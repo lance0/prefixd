@@ -26,7 +26,7 @@ import { cn } from "@/lib/utils"
 /** One row; on a phone the search is above the others. `onClear` is given while a filter is set. */
 export function Filters({ onClear, children }: { onClear: (() => void) | null; children: ReactNode }) {
   return (
-    <div role="search" aria-label="Filters" className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+    <div role="search" aria-label="Filters" className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-start">
       {children}
       {onClear ? <Button variant="ghost" onClick={onClear} className="justify-self-start text-muted-foreground"><X aria-hidden="true" />Clear filters</Button> : null}
     </div>
