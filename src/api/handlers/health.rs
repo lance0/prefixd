@@ -72,11 +72,24 @@ pub struct HealthResponse {
     router_sessions: RouterSessionsHealth,
     /// Playbooks that only observe and install no rules (ADR 044).
     observing_playbooks: Vec<String>,
+    /// Which detector sources keep their attacks open until the detector ends
+    /// them (ADR 045), and for how long at most.
+    open_attacks: OpenAttackSettings,
     /// Operations incident state for this POP: ok, degraded, unknown or
     /// not_evaluated (standby, dry run, or before the first reconciliation pass).
     operations: OperationsHealth,
     /// Every cause currently making `status` degraded; empty otherwise.
     reasons: Vec<HealthReason>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct OpenAttackSettings {
+    /// The effective `reports_end` of each configured source, webhook adapter
+    /// and of `fastnetmon` and `alertmanager`.
+    sources: std::collections::BTreeMap<String, bool>,
+    /// Maximum ages for these sources, by the action of the rule. An attack
+    /// closes at the longer one.
+    max_age_seconds: crate::config::OpenAttackMaxAge,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -877,6 +890,14 @@ pub async fn health_detail(
         withdrawal_backlog,
         automation,
         router_sessions: peers.router_sessions,
+        open_attacks: OpenAttackSettings {
+            sources: state
+                .correlation_config
+                .read()
+                .await
+                .reports_end_by_source(),
+            max_age_seconds: state.settings.timers.open_attack_max_age_seconds,
+        },
         observing_playbooks: (state.playbooks.read().await.observing())
             .map(|book| book.name.clone())
             .collect(),

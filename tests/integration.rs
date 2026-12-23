@@ -1275,6 +1275,7 @@ fn test_settings() -> Settings {
             max_ttl_seconds: 1800,
             reconciliation_interval_seconds: 30,
             unban_hold_seconds: 0,
+            open_attack_max_age_seconds: Default::default(),
         },
         storage: StorageConfig {
             connection_string: "postgres://unused:unused@localhost/unused".to_string(),
@@ -11088,6 +11089,7 @@ async fn setup_app_with_corroborating_source(
             confidence_mapping: std::collections::HashMap::new(),
             mode: SourceMode::Corroborating,
             match_dimensions: dims,
+            reports_end: None,
         },
     );
 
@@ -11200,6 +11202,7 @@ async fn test_corroborator_attaches_to_matching_primary_group() {
             confidence_mapping: std::collections::HashMap::new(),
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Pop],
+            reports_end: None,
         },
     );
 
@@ -11280,6 +11283,7 @@ async fn test_primary_event_rejects_corroborating_source_before_write() {
             confidence_mapping: std::collections::HashMap::new(),
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Pop],
+            reports_end: None,
         },
     );
 
@@ -11345,6 +11349,7 @@ fn setup_corroborating_ban_paths() -> (axum::Router, Arc<dyn RepositoryTrait>, A
                 confidence_mapping: std::collections::HashMap::new(),
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop],
+                reports_end: None,
             },
         );
     }
@@ -11514,6 +11519,7 @@ async fn test_corroborator_does_not_match_via_undeclared_dimension() {
             confidence_mapping: std::collections::HashMap::new(),
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Pop],
+            reports_end: None,
         },
     );
 
@@ -11578,6 +11584,7 @@ async fn test_corroborator_attaches_on_interface_dimension() {
             confidence_mapping: std::collections::HashMap::new(),
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Interface],
+            reports_end: None,
         },
     );
     let inventory = Inventory::new(vec![Customer {
@@ -11956,6 +11963,7 @@ async fn test_late_corroborator_finalizes_with_playbook_override() {
             confidence_mapping: std::collections::HashMap::new(),
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Pop],
+            reports_end: None,
         },
     );
 
@@ -12122,6 +12130,7 @@ async fn test_late_corroborator_skips_when_playbook_name_is_stale() {
                 confidence_mapping: std::collections::HashMap::new(),
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop],
+                reports_end: None,
             },
         );
     }
@@ -12589,6 +12598,7 @@ async fn test_cache_listing_endpoint_returns_unattached_signals() {
             confidence_mapping: std::collections::HashMap::new(),
             mode: SourceMode::Corroborating,
             match_dimensions: vec![MatchDimension::Pop],
+            reports_end: None,
         },
     );
 
@@ -12683,6 +12693,7 @@ async fn test_cache_listing_endpoint_source_filter_scopes_aggregates() {
                 confidence_mapping: std::collections::HashMap::new(),
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop],
+                reports_end: None,
             },
         );
     }

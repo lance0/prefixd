@@ -678,6 +678,27 @@ pub struct TimersConfig {
     /// Global detector-unban hold in seconds (ADR 036), restart-only. `0` is off.
     #[serde(default)]
     pub unban_hold_seconds: u32,
+    /// How long an attack without an end counts as open (ADR 045), restart-only.
+    #[serde(default)]
+    pub open_attack_max_age_seconds: OpenAttackMaxAge,
+}
+
+/// Maximum ages by the action of the attack's rule. This version changes no
+/// rule, so an attack closes at the longer of the two.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(default)]
+pub struct OpenAttackMaxAge {
+    pub police: u32,
+    pub discard: u32,
+}
+
+impl Default for OpenAttackMaxAge {
+    fn default() -> Self {
+        Self {
+            police: 21_600,
+            discard: 3_600,
+        }
+    }
 }
 
 fn default_ttl() -> u32 {
@@ -1228,6 +1249,14 @@ impl Settings {
                 "timers.unban_hold_seconds {} exceeds the FlowSpec TTL cap {}",
                 self.timers.unban_hold_seconds, flowspec_ttl_cap
             ));
+        }
+        let age = &self.timers.open_attack_max_age_seconds;
+        for (key, seconds) in [("police", age.police), ("discard", age.discard)] {
+            if !(3_600..=86_400).contains(&seconds) {
+                errors.push(format!(
+                    "timers.open_attack_max_age_seconds.{key} must be 3600 to 86400, got {seconds}"
+                ));
+            }
         }
         for (key, sources) in [
             (

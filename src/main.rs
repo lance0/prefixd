@@ -71,6 +71,9 @@ async fn main() -> anyhow::Result<()> {
         }
         if check.is_ok() {
             println!("{}", check.summary());
+            for source in &check.open_attacks {
+                println!("{source}");
+            }
             for skipped in prefixd::config::CHECK_SKIPPED {
                 println!("skipped: {skipped}");
             }

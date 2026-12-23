@@ -575,6 +575,8 @@ pub struct ConfigCheck {
     pub warnings: Vec<String>,
     /// Files parsed and checked.
     pub validated: Vec<&'static str>,
+    /// The effective open-attack setting of each source (ADR 045).
+    pub open_attacks: Vec<String>,
 }
 
 impl ConfigCheck {
@@ -720,6 +722,7 @@ impl AppConfig {
             loaded.playbooks.as_ref(),
             config_dir,
         ));
+        check.open_attacks = Self::open_attack_lines(settings);
         if let Some(playbooks) = &loaded.playbooks {
             let path = config_dir.join("playbooks.yaml");
             check.warnings.extend(
@@ -740,6 +743,36 @@ impl AppConfig {
             );
         }
         check
+    }
+
+    fn open_attack_lines(settings: &Settings) -> Vec<String> {
+        let correlation = &settings.correlation;
+        let age = &settings.timers.open_attack_max_age_seconds;
+        correlation
+            .reports_end_by_source()
+            .into_iter()
+            .map(|(name, on)| {
+                let name = name.escape_debug();
+                if on {
+                    return format!(
+                        "open attacks: {name}: on, maximum age {} s for police and {} s for discard",
+                        age.police, age.discard
+                    );
+                }
+                let unset = correlation
+                    .sources
+                    .get(name.to_string().as_str())
+                    .is_none_or(|source| source.reports_end.is_none());
+                let hint = if unset
+                    && crate::correlation::REPORTS_END_SOURCES.contains(&name.to_string().as_str())
+                {
+                    "; it has no reports_end key, see the upgrade guide"
+                } else {
+                    ""
+                };
+                format!("open attacks: {name}: off{hint}")
+            })
+            .collect()
     }
 
     /// The configuration-only checks startup runs after loading and before it
