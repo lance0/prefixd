@@ -138,7 +138,8 @@ setting. Rule 1 can also be a blackhole or a person's rule. The clock has whole
 steps: a TTL is 2, renewal starts with 1 left, and the age is 3. A running ban or
 unban takes no time. `later`, `half`
 and `minimum` need a finer clock with a TTL of 4. A new attack arrives at step 0 or
-1, and time stops when the last possible deadline has passed. `Budget` limits
+1. A failed ban without a rule can be sent again up to step 4, and time goes on
+until the last deadline has passed. `Budget` limits
 operator changes, restarts and lost or failed commits together. Undoing a change
 is free.
 
@@ -158,30 +159,32 @@ Not modeled:
   without an ID;
 - coverage, alerts, metrics, and the load and batch limits of section 5.
 
-With more than two attacks, rules or commits in flight, nothing is claimed.
+With more than two attacks or rules, or more than one COMMIT in flight, nothing is
+claimed.
 
 ### Measured runs
 
 2026-12-22, OpenJDK 21, four TLC workers, on a busy shared host. The runner took
-154 seconds with one control at a time (`JOBS=1`). An earlier revision of this
-model took 3 minutes 21 seconds as a hosted CI job, with four controls at once. All
+203 seconds with one control at a time (`JOBS=1`). The previous revision of this
+model took 3 minutes 10 seconds as a hosted CI job, with four controls at once. All
 25 actions were reached, and each of the 37 guards has a control that fails: 52
 expected failures in total. "Changes" is `Budget`. "All" means the five source
 layouts, "one" a shared source with exact IDs.
 
 | Bounds | Layouts | Rules | Changes | Distinct states | Seconds |
 |---|---|---:|---:|---:|---:|
-| Base | all | 2 | 0 | 261,705 | 6 |
-| Base | all | 1 | 1 | 1,101,766 | 20 |
-| Lease bound | one | 1 | 1 | 276,008 | 6 |
-| Upgrade | one | 1 | 1 | 302,339 | 6 |
-| `RulesEnd` | one | 1 | 1 | 151,942 | 9 |
-| Deep | all | 2 | 1 | 9,225,878 | 231 |
-| Deep | all | 1 | 2 | 11,675,688 | 288 |
-| Deep | one | 2 | 2 | 14,998,730 | 436 |
-| Deep, upgrade | one | 2 | 1 | 2,240,490 | 60 |
-| Deep, age 4 | all | 1 | 1 | 1,706,553 | 32 |
-| Deep, `RulesEnd` | one | 2 | 1 | 1,308,601 | 130 |
+| Base | all | 2 | 0 | 261,705 | 7 |
+| Base | all | 1 | 1 | 1,118,054 | 24 |
+| Lease bound | one | 1 | 1 | 276,008 | 8 |
+| Upgrade | one | 1 | 1 | 322,951 | 9 |
+| `RulesEnd` | one | 1 | 1 | 151,942 | 10 |
+| `RulesEnd`, upgrade | one | 1 | 1 | 322,951 | 20 |
+| Deep | all | 2 | 1 | 9,336,884 | 264 |
+| Deep | all | 1 | 2 | 12,391,020 | 324 |
+| Deep | one | 2 | 2 | 15,577,294 | 513 |
+| Deep, upgrade | one | 2 | 1 | 2,384,134 | 73 |
+| Deep, age 4 | all | 1 | 1 | 1,730,575 | 34 |
+| Deep, `RulesEnd` | one | 2 | 1 | 1,308,601 | 124 |
 
-The deep runs took 20 minutes and at most 0.8 GB of state files. Two rules and two
+The deep runs took 23 minutes and at most 0.8 GB of state files. Two rules and two
 changes together were checked for one layout only.

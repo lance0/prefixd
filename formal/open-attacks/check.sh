@@ -88,7 +88,7 @@ END
     exit
 fi
 
-# The last but one has a finer clock: a TTL of 4 units, renewed at 2 or fewer.
+# The run with TTL=4 has a finer clock: renewal starts with 2 of 4 left.
 holds << 'END'
 none||Budget=0
 none||Rules={1}
@@ -99,6 +99,7 @@ none||Shapes=OneShape Rules={1} Lease=TRUE
 none||Shapes=OneShape Rules={1} Upgrade=TRUE
 none||Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8
 none|RulesEnd|Shapes=OneShape Rules={1}
+none|RulesEnd|Shapes=OneShape Rules={1} Upgrade=TRUE
 END
 
 # Every action in Input, Work and Next must generate a successor.
@@ -157,10 +158,10 @@ last writer|OthersKeepTTL|Rules={1}
 kept ids|SameAnswer|Budget=0 Rules={1}
 replay sets|SameAnswer|Budget=0 Rules={1}
 replay plans|SameAnswer|Budget=0 Rules={1}
-none|SeeSameFirst|Budget=0 Rules={1}
-none|SeeSameLast|Budget=0 Rules={1}
-none|SeeOwnerLast|Budget=0 Rules={1}
-none|SeeOwnerFirst|Budget=0 Rules={1}
+none|SeeSameFirst|Budget=0 Rules={1} Witness=TRUE
+none|SeeSameLast|Budget=0 Rules={1} Witness=TRUE
+none|SeeOwnerLast|Budget=0 Rules={1} Witness=TRUE
+none|SeeOwnerFirst|Budget=0 Rules={1} Witness=TRUE
 none|SeeMixed|Budget=0
 none|StopStays|Budget=0 Shapes=DifferentSources Rules={1}
 none|EntryEndsAll|Rules={1}

@@ -7,6 +7,7 @@ CONSTANTS Shapes,   \* the source layouts to start from, see AllShapes
           TTL, MinTTL, Age, Life, LastBan, Horizon,
           Lease,    \* follow the lease bound
           Upgrade,  \* start with the release that records attacks but does not renew
+          Witness,  \* record which unban came first, for the See properties
           Fault     \* one guard removed, "none" for the design
 VARIABLE s
 
@@ -39,7 +40,7 @@ Init == s \in {[shape |-> x, now |-> 0, left |-> Budget,
                 THEN [NoRule EXCEPT !.st = "live", !.dl = TTL] ELSE NoRule],
     unb |-> [u \in Two |-> NoUnban],
     job |-> Idle, sent |-> Unsent, stale |-> 0, lease |-> 0, differs |-> FALSE,
-    renews |-> ~Upgrade] : x \in Shapes}
+    renews |-> ~Upgrade, first |-> 0] : x \in Shapes}
 
 ---------------------------------------------------------------------------
 \* Stored facts. The ghost `over` says that a decision ended the attack,
@@ -85,13 +86,13 @@ End(t, A, stored) == [t EXCEPT !.att = [a \in Two |->
 \* A ban: check, store the event, link each rule, record the answer. The
 \* safelist and the pause are read first; the event, each link and the answer
 \* are separate commits, and each can fail, or land after its caller is gone.
-Retry(a) == s.att[a].mode /\ s.att[a].ans = "missing" /\ s.att[a].list = {}
+Retry(a) == s.att[a].ans = "missing" /\ s.att[a].list = {}
 BanCheck ==
     /\ Free
     /\ \E a \in Two, want \in (SUBSET Rules) \ {{}} :
         /\ s.sent.x # a \/ s.sent.op \notin {"store", "link", "answer"}
         /\ a \notin SentAttacks
-        /\ (~Stored(a) /\ s.now <= LastBan) \/ Retry(a)
+        /\ s.now <= (IF Stored(a) THEN Horizon ELSE LastBan) /\ (~Stored(a) \/ Retry(a))
         /\ (a = 2 /\ s.shape.second = 1) => Stored(1)              \* symmetry
         /\ 2 \in want => (1 \in want \/ s.rule[1].st # "none")     \* symmetry
         /\ s' = IF s.paused
@@ -112,12 +113,14 @@ BanStore ==
        IN \/ s' = Insert(s, a, mode, s.now)
           \/ s.left > 0 /\ s' = Spend(Done(s))
           \/ Sendable /\ s' = [Send(Done(s), "store", a, 0) EXCEPT !.sent.mode = mode]
-\* The release without renewal does not refuse a late retry.
-Late(a) == On("late retry") /\ s.renews /\ s.now + TTL > s.att[a].recv + Age
+\* The release without renewal does not refuse a late retry, and an attack from
+\* a source without the setting has no age.
+Late(a) == On("late retry") /\ s.renews /\ s.att[a].mode /\ s.now + TTL > s.att[a].recv + Age
 CanLink(a, r) == s.job.clear /\ ~s.paused /\ s.policy /\ s.rule[r].st \in {"none", "live"} /\ ~Late(a)
                  /\ ((Life > 0 /\ Live(r)) => s.now + TTL <= s.rule[r].made + Life)
 Link(t, a, r, at) == LET last == IF Exact THEN a ELSE 0 IN    \* only an exact unban reads it
     [t EXCEPT !.att[a].list = @ \cup {r},
+    !.att[a].recv = IF t.att[a].mode THEN @ ELSE at,    \* no age: its last admission
     !.rule[r] = IF @.st = "none"
         THEN [NoRule EXCEPT !.st = "live", !.by = Src(a), !.dl = at + TTL,
               !.made = IF Life > 0 THEN at ELSE 0, !.last = last]
@@ -160,6 +163,7 @@ Decide(u, saw, kept, hold) ==
 \* Decided at time `at`. A COMMIT that lands later does not decide again.
 Unban(t, u, saw, plan, at) ==
     [End(t, EndedBy(u, saw), On("unban end")) EXCEPT !.unb[u] = plan, !.att[u].over = @ \/ Exact,
+        !.first = IF Witness /\ @ = 0 /\ Holds(1, 1) /\ Holds(2, 1) THEN u ELSE @,
         !.rule = [r \in Two |->
             IF r \in plan.held /\ ~s.rule[r].held THEN [s.rule[r] EXCEPT !.held = TRUE, !.dl = at + 1]
             ELSE IF r \in plan.out THEN [s.rule[r] EXCEPT !.st = "withdrawing"]
@@ -314,7 +318,8 @@ Expire ==
 LeaseRead ==
     /\ Lease
     /\ s' = [s EXCEPT !.lease = Max({0} \cup {s.rule[r].dl : r \in {q \in Two : Live(q)}})]
-Tick == s.now < Horizon /\ s.job.k \notin {"ban", "unban"} /\ s' = [s EXCEPT !.now = @ + 1]
+\* Reports stop at the horizon. Time goes on until the last deadline.
+Tick == (s.now < Horizon \/ \E r \in Two : Live(r) /\ s.rule[r].dl > s.now) /\ s.job.k \notin {"ban", "unban"} /\ s' = [s EXCEPT !.now = @ + 1]
 
 Input == BanCheck \/ UnbanRead \/ Replay \/ PersonWithdraws \/ SafelistAdd \/ SafelistRemove
          \/ Pause \/ Resume \/ SettingOff \/ SettingOn \/ PolicyChange \/ Restart \/ Upgraded
@@ -356,18 +361,19 @@ LeaseStored == [][s'.lease > s.lease => \E r \in Two : s'.rule[r].st = "live" /\
 NeverReopens == \A a \in Two : Open(a) => ~s.att[a].over
 SameAnswer == ~s.differs
 EndsByStop == \A r \in Two : Live(r) /\ ~(r = 1 /\ Kind = "manual")
-                 => \E a \in Two : Lists(a, r) /\ s.rule[r].dl <= s.att[a].recv + Age
+    => \E a \in Two : Lists(a, r) /\ s.rule[r].dl <= s.att[a].recv + IF s.att[a].mode THEN Age ELSE TTL
 WithinLifetime == Life > 0 => \A r \in Two : Live(r) => s.rule[r].dl <= s.rule[r].made + Life
 \* Limits of the design, see the README. TLC must find a trace for each.
 StopStays == \A r \in Two : Live(r) /\ Holding(r) # {} => \E a \in Holding(r) : s.rule[r].dl <= s.att[a].recv + Age
 EntryEndsAll == \A a \in Two : s.safe => ~Open(a)
 OffEndsAll == \A a \in Two : Open(a) => s.on[Src(a)]
 \* Each order in the result table is reached: TLC must refute that it is not.
-Both == Lists(1, 1) /\ Lists(2, 1) /\ s.unb[1].done /\ s.unb[2].done
-SeeSameFirst == ~(Both /\ s.unb[1].kept = {1} /\ s.unb[2].out = {1})
-SeeSameLast == ~(Both /\ s.unb[2].kept = {1} /\ s.unb[1].held = {1})
-SeeOwnerLast == ~(Both /\ s.shape.second = 2 /\ s.unb[2].kept = {} /\ s.unb[1].out = {1} /\ s.rule[1].by = 1)
-SeeOwnerFirst == ~(Both /\ s.shape.second = 2 /\ s.unb[1].kept = {1} /\ s.rule[1].by = 1 /\ Live(1) /\ s.rule[1].dl > s.now)
+\* `first` is the first unban that found both attacks open and holding rule 1.
+Order(u, second) == s.first = u /\ s.shape.second = second /\ s.unb[1].done /\ s.unb[2].done /\ s.rule[1].by = 1
+SeeSameFirst == ~(Order(1, 1) /\ s.unb[1].kept = {1} /\ s.unb[2].out = {1})
+SeeSameLast == ~(Order(2, 1) /\ s.unb[2].kept = {1} /\ s.unb[1].held = {1})
+SeeOwnerLast == ~(Order(2, 2) /\ s.unb[2].kept = {} /\ s.unb[1].out = {1})
+SeeOwnerFirst == ~(Order(1, 2) /\ s.unb[1].kept = {1} /\ Live(1) /\ s.rule[1].dl > s.now)
 SeeMixed == \A u \in Two : Cardinality(s.unb[u].kept) # 1 \/ s.unb[u].held \cup s.unb[u].out = {}
 RulesEnd == <>[](\A r \in Two : ~Live(r))
 
