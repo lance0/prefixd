@@ -24,6 +24,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { useMitigation } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
+import { useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { steadyState } from "@/hooks/use-now"
 import { usePermissions } from "@/hooks/use-permissions"
 import { getIncidentReport, invalidateMitigationRequestCache, type Mitigation } from "@/lib/api"
@@ -143,6 +144,7 @@ export function RuleActions({ row, onChanged, hasKeys = false }: { row: RuleRow;
   const { mitigation } = row
   const withdraw = useWithdraw()
   const { canWithdraw } = usePermissions()
+  const [singleKeys] = useSingleKeyShortcuts()
   const now = useEverySecond((time) => Math.floor(time / 15_000) * 15_000)
   const [report, setReport] = useState<{ markdown: string | null; loading: boolean } | null>(null)
 
@@ -156,7 +158,7 @@ export function RuleActions({ row, onChanged, hasKeys = false }: { row: RuleRow;
     <>
       {canWithdraw && canEnd(row) ? (
         <Button variant="outline" size="sm" className="text-destructive hover:text-destructive" onClick={(event) => withdraw(mitigation, event.currentTarget)}>
-          Withdraw{hasKeys ? <Kbd aria-hidden="true" className="max-lg:hidden">W</Kbd> : null}
+          Withdraw{hasKeys && singleKeys ? <Kbd aria-hidden="true" className="max-lg:hidden">W</Kbd> : null}
         </Button>
       ) : null}
       <ExtendLifetimeDialog mitigation={mitigation} now={now} onUpdated={onChanged} />

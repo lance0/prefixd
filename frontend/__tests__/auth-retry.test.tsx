@@ -2,7 +2,7 @@ import { act } from "react"
 import { describe, expect, it, vi } from "vitest"
 import { fireEvent, screen, within } from "@testing-library/react"
 import { RequireAuth } from "@/components/require-auth"
-import { AUTH_RETRYING_MESSAGE } from "@/components/auth-retrying-notice"
+import { AUTH_CHECKING_MESSAGE, AUTH_RETRYING_MESSAGE } from "@/components/auth-retrying-notice"
 import { useAuth } from "@/hooks/use-auth"
 import { deferred, failure, json, operatorResponse, renderApp, useFakeController } from "./support/fake-controller"
 
@@ -72,6 +72,32 @@ function bodyReadFailure(error: Error): Response {
 }
 
 describe("auth check retry behavior", () => {
+  it("announces the checking label while the route guard waits", async () => {
+    await withFakeTimers(async () => {
+      const pending = deferred<Response>()
+      controller.route("GET", "/v1/auth/me", () => pending.promise)
+      health()
+      renderApp(
+        <RequireAuth>
+          <div>Protected</div>
+        </RequireAuth>,
+      )
+      await flush()
+
+      const status = screen.getByRole("status")
+      expect(status).toHaveTextContent(AUTH_CHECKING_MESSAGE)
+      expect(within(status).getByText(AUTH_CHECKING_MESSAGE)).toHaveClass("sr-only")
+      expect(status.parentElement!.querySelector("svg")).toHaveAttribute("aria-hidden", "true")
+      expect(screen.queryByText("Protected")).not.toBeInTheDocument()
+
+      pending.resolve(json(operatorResponse("admin", "alice")))
+      await flush()
+
+      expect(screen.getByText("Protected")).toBeInTheDocument()
+      expect(screen.queryByText(AUTH_CHECKING_MESSAGE)).not.toBeInTheDocument()
+    })
+  })
+
   it("sends a first-load 401 to /login without retrying", async () => {
     await withFakeTimers(async () => {
       controller.route("GET", "/v1/auth/me", () => failure(401, "unauthorized"))
@@ -167,6 +193,7 @@ describe("auth check retry behavior", () => {
 
       const status = screen.getByRole("status")
       expect(status).toHaveTextContent(AUTH_RETRYING_MESSAGE)
+      expect(status.querySelector("svg")).toHaveAttribute("aria-hidden", "true")
       fireEvent.click(within(status).getByRole("button", { name: "Retry now" }))
       await flush()
 

@@ -5,15 +5,17 @@ import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
 export const AUTH_RETRYING_MESSAGE = "Can't confirm your session with the controller. Retrying automatically."
+export const AUTH_CHECKING_MESSAGE = "Checking authentication…"
 
 interface AuthRetryingNoticeProps {
   retrying?: boolean
+  waiting?: boolean
   onRetry?: () => void
   className?: string
 }
 
-/** Keeps the status container mounted and changes only its content while the session check retries. */
-export function AuthRetryingNotice({ retrying = true, onRetry, className }: AuthRetryingNoticeProps) {
+/** Keeps the status container mounted and changes only its content while the session check waits or retries. */
+export function AuthRetryingNotice({ retrying = true, waiting = false, onRetry, className }: AuthRetryingNoticeProps) {
   return (
     <div
       role="status"
@@ -32,6 +34,8 @@ export function AuthRetryingNotice({ retrying = true, onRetry, className }: Auth
             </Button>
           ) : null}
         </>
+      ) : waiting ? (
+        <span className="sr-only">{AUTH_CHECKING_MESSAGE}</span>
       ) : null}
     </div>
   )
