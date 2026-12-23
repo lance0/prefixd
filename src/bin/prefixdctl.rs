@@ -1104,17 +1104,9 @@ struct ExportEvidenceView {
     #[serde(default)]
     not_established_peers: Option<Vec<NotEstablishedPeerView>>,
     #[serde(default)]
-    counts: ExportCountsView,
-    #[serde(default)]
     warning: Option<ExportWarningView>,
     #[serde(default)]
     error: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ExportCountsView {
-    #[serde(default)]
-    committed: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1158,7 +1150,11 @@ fn export_evidence_text(evidence: ExportEvidenceView) -> Vec<String> {
         |time| format!("read at {time}"),
     );
     let established = evidence.peers.len();
-    let committed = evidence.counts.committed;
+    let committed = evidence
+        .peers
+        .iter()
+        .filter(|peer| peer.disposition == "committed")
+        .count();
     let mut lines = Vec::new();
 
     if evidence.historical {
@@ -1170,6 +1166,9 @@ fn export_evidence_text(evidence: ExportEvidenceView) -> Vec<String> {
                 "  The last export read failed{}; export is unknown, not empty",
                 export_error_suffix(evidence.error.as_deref())
             ));
+            if !evidence.peers.is_empty() {
+                lines.push(last_complete_read_line(&evidence));
+            }
         } else if status == "observed" {
             lines.push(format!(
                 "  At that read, the rule was in the outgoing table (Adj-RIB-Out) of {committed} of {established} Established peers"
@@ -1205,14 +1204,21 @@ fn export_evidence_text(evidence: ExportEvidenceView) -> Vec<String> {
             append_not_established(&mut lines, &evidence);
         }
         "error" => {
-            let read = evidence
-                .observed_at
-                .as_deref()
-                .map_or_else(String::new, |time| format!("; read at {time}"));
+            let failed_at = if evidence.peers.is_empty() {
+                evidence
+                    .observed_at
+                    .as_deref()
+                    .map_or_else(String::new, |time| format!("; read attempted at {time}"))
+            } else {
+                String::new()
+            };
             lines.push(format!(
-                "Export:         export is unknown; the last export read failed{}; this is not an empty peer list{read}",
+                "Export:         export is unknown; the last export read failed{}; this is not an empty peer list{failed_at}",
                 export_error_suffix(evidence.error.as_deref())
             ));
+            if !evidence.peers.is_empty() {
+                lines.push(last_complete_read_line(&evidence));
+            }
             append_export_warning(&mut lines, &evidence, status);
             append_export_peers(&mut lines, &evidence, "At the last complete read, peer");
             append_not_established(&mut lines, &evidence);
@@ -1239,6 +1245,22 @@ fn export_error_suffix(error: Option<&str>) -> String {
     error
         .filter(|text| !text.is_empty())
         .map_or_else(String::new, |text| format!(": {text}"))
+}
+
+fn last_complete_read_line(evidence: &ExportEvidenceView) -> String {
+    let time = evidence
+        .observed_at
+        .as_deref()
+        .unwrap_or("time not reported");
+    let established = evidence.peers.len();
+    let committed = evidence
+        .peers
+        .iter()
+        .filter(|peer| peer.disposition == "committed")
+        .count();
+    format!(
+        "  At the last complete read, {time}, the rule was in the outgoing table (Adj-RIB-Out) of {committed} of {established} Established peers"
+    )
 }
 
 fn append_export_warning(lines: &mut Vec<String>, evidence: &ExportEvidenceView, status: &str) {
@@ -1306,7 +1328,7 @@ fn append_not_established(lines: &mut Vec<String>, evidence: &ExportEvidenceView
             }
         }
         Some(peers) => {
-            if !membership_observed && evidence.status != "error" {
+            if !membership_observed {
                 return;
             }
             for peer in peers {
@@ -1320,7 +1342,7 @@ fn append_not_established(lines: &mut Vec<String>, evidence: &ExportEvidenceView
                     .as_deref()
                     .unwrap_or("session state not observed");
                 let lead = if evidence.historical {
-                    "  At that read, Peer"
+                    "  At that read, peer"
                 } else {
                     "  Peer"
                 };
@@ -4548,7 +4570,7 @@ mod tests {
         })));
         assert!(
             error.contains(
-                "Export:         export is unknown; the last export read failed: RPC failed: Unavailable; this is not an empty peer list; read at 2026-10-20T12:00:00Z"
+                "Export:         export is unknown; the last export read failed: RPC failed: Unavailable; this is not an empty peer list; read attempted at 2026-10-20T12:00:00Z"
             ),
             "{error}"
         );
@@ -4590,6 +4612,13 @@ mod tests {
             historical.contains("  At that read, peer 192.0.2.11: withheld, reason export_policy"),
             "{historical}"
         );
+        assert!(
+            historical.contains(
+                "  At that read, peer 192.0.2.13: not Established (active); sent nothing"
+            ),
+            "{historical}"
+        );
+        assert!(!historical.contains("At that read, Peer"), "{historical}");
 
         let unsupported = export_text(Some(serde_json::json!({
             "status": "unsupported", "historical": false, "observed_at": null,
@@ -4611,6 +4640,74 @@ mod tests {
         assert_ne!(not_observed, historical);
         assert_ne!(not_observed, unsupported);
         assert_ne!(historical, unsupported);
+    }
+
+    #[test]
+    fn export_evidence_failed_refresh_counts_rows_and_omits_newer_sessions() {
+        let peers = serde_json::json!([
+            {"peer_address": "192.0.2.10", "disposition": "committed", "reason": "",
+             "explain_code": "", "detail": "", "advertised_path_id": 0},
+            {"peer_address": "192.0.2.14", "disposition": "committed", "reason": "",
+             "explain_code": "", "detail": "", "advertised_path_id": 0},
+            {"peer_address": "192.0.2.12", "disposition": "withheld",
+             "reason": "export_policy", "explain_code": "policy_denied",
+             "detail": "export policy denied this route", "advertised_path_id": 0}
+        ]);
+        let evidence = serde_json::json!({
+            "status": "error", "historical": false,
+            "observed_at": "2026-10-20T12:00:00Z",
+            "peers": peers,
+            "not_established_peers": [{"peer_address": "192.0.2.13", "state": "active"}],
+            "counts": {"committed": 0, "withheld": 0, "pending": 0},
+            "warning": null, "error": "speaker unavailable"
+        });
+        let failed = export_text(Some(evidence.clone()));
+        assert!(
+            failed.contains(
+                "Export:         export is unknown; the last export read failed: speaker unavailable; this is not an empty peer list\n"
+            ),
+            "{failed}"
+        );
+        assert!(
+            failed.contains(
+                "  At the last complete read, 2026-10-20T12:00:00Z, the rule was in the outgoing table (Adj-RIB-Out) of 2 of 3 Established peers\n"
+            ),
+            "{failed}"
+        );
+        assert!(
+            failed.contains(
+                "  At the last complete read, peer 192.0.2.12: withheld, reason export_policy"
+            ),
+            "{failed}"
+        );
+        assert!(!failed.contains("read at 2026-10-20T12:00:00Z"), "{failed}");
+        assert!(!failed.contains("sent nothing"), "{failed}");
+        assert!(!failed.contains("192.0.2.13"), "{failed}");
+
+        let historical = export_text(Some(serde_json::json!({
+            "status": "error", "historical": true,
+            "observed_at": "2026-10-19T11:00:00Z",
+            "peers": evidence["peers"].clone(),
+            "not_established_peers": null,
+            "counts": {"committed": 0, "withheld": 0, "pending": 0},
+            "warning": null, "error": "speaker unavailable"
+        })));
+        assert!(
+            historical.contains(
+                "  The last export read failed: speaker unavailable; export is unknown, not empty\n"
+            ),
+            "{historical}"
+        );
+        assert!(
+            historical.contains(
+                "  At the last complete read, 2026-10-19T11:00:00Z, the rule was in the outgoing table (Adj-RIB-Out) of 2 of 3 Established peers\n"
+            ),
+            "{historical}"
+        );
+        assert!(
+            historical.contains("  At that read, peer 192.0.2.12: withheld, reason export_policy"),
+            "{historical}"
+        );
     }
 
     #[test]

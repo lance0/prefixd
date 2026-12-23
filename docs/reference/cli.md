@@ -762,15 +762,24 @@ evidence yet; `historical` says the retained evidence is not current until a
 fresh complete read; `unsupported` says this speaker does not report per-peer
 export (rustbgpd does, GoBGP does not); `error` says export is unknown; and
 `no_local_route` says the speaker holds no local route, which reconciliation
-re-adds. An unrecognized status from a newer controller is printed as
-unrecognized without failing the command. Output from the API is escaped for
-terminal display like other CLI text. `-f json` keeps `export_evidence` exactly
-as the API sent it, including unknown values and added fields, and leaves exit
-codes unchanged. Older controllers that omit the field print
-`Export:         unavailable (this controller did not report export evidence)`
-for an active non-dry-run rule; dry-run and terminal rows omit the line. A
-null field prints `Export:         unavailable (the controller sent no export
-evidence)`.
+re-adds. When a failed FlowSpec refresh retains the last complete read's peer
+rows, `get` prints `At the last complete read, <time>, the rule was in the
+outgoing table (Adj-RIB-Out) of X of Y Established peers`, counting `X` from
+the committed rows rather than the API's zeroed `counts`, before the peers
+that did not have the rule. A failed blackhole read with no retained rows
+names the attempted read time instead and prints no last-complete-read line.
+Configured peers without an Established session are omitted in the
+non-historical error state because they come from a separate session read.
+Historical evidence that also failed keeps the historical heading and the
+last-complete-read count from its retained rows. An unrecognized status from a
+newer controller is printed as unrecognized without failing the command.
+Output from the API is escaped for terminal display like other CLI text.
+`-f json` keeps `export_evidence` exactly as the API sent it, including unknown
+values and added fields, and leaves exit codes unchanged. Older controllers
+that omit the field print `Export:         unavailable (this controller did not
+report export evidence)` for an active non-dry-run rule; dry-run and terminal
+rows omit the line. A null field prints `Export:         unavailable (the
+controller sent no export evidence)`.
 
 ```bash
 prefixdctl mitigations get <id>
