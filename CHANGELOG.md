@@ -928,6 +928,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A standby no longer adds its configured safelist to the active controller's
+  database at startup. It imports once before accepting bans or reconciling
+  on takeover, skipping entries deleted since the standby started. A later
+  reconnect does not restore deleted entries.
 - FastNetMon Community retries bans and unbans through controller restarts
   and gateway failures. An unban cancels matching waiting bans, except
   that outgoing unbans preserve incoming bans.
