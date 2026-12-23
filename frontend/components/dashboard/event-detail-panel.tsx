@@ -8,9 +8,10 @@ import { StatusIcon } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useEvents, useObservedRules } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { eventDirection, type Event, type ObservedRule } from "@/lib/api"
+import { eventDirection, type Event } from "@/lib/api"
 import { isConfidence } from "@/lib/confidence"
 import { formatBps, formatPps } from "@/lib/format"
+import { observedWords, playbookHref } from "@/lib/playbook-words"
 import { outcomeOf } from "@/lib/report"
 import { protocolName, vectorName } from "@/lib/rule-row"
 
@@ -73,20 +74,6 @@ function PortGaps({ event }: { event: Event }) {
   )
 }
 
-function observedWords({ result, action_type: action, rate_bps: rate }: ObservedRule): string {
-  switch (result) {
-    case "would_apply":
-      return action === "police" && rate !== null ? `Would have limited it to ${formatBps(rate)}`
-        : action === "discard" ? "Would have dropped it" : action === "blackhole" ? "Would have blackholed the address" : "Would have made a rule"
-    case "refused":
-      return "Its rule would have been refused"
-    case "awaiting_corroboration":
-      return "Would have waited for another detector"
-    case "not_evaluated":
-      return "Was not evaluated"
-  }
-}
-
 /** What the playbooks that only observe would have done. Nothing is there when there was none. */
 function Observed({ id }: { id: string }) {
   const { data, error } = useObservedRules(id)
@@ -103,7 +90,7 @@ function Observed({ id }: { id: string }) {
         {data.map((rule) => (
           <li key={`${rule.observation_id} ${rule.sequence}`} className="flex gap-2">
             <Eye aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-            <p className="min-w-0 text-pretty wrap-anywhere">{observedWords(rule)}<span className="block text-muted-foreground"><span className="font-mono text-[13px]">{rule.playbook}</span>{rule.reason ? `. ${rule.reason}` : ""}</span></p>
+            <p className="min-w-0 text-pretty wrap-anywhere">{observedWords(rule)}<span className="block text-muted-foreground"><Link href={playbookHref(rule.playbook)} className="rounded-sm font-mono text-[13px] underline underline-offset-4">{rule.playbook}</Link>{rule.reason ? `. ${rule.reason}` : ""}</span></p>
           </li>
         ))}
       </ul>

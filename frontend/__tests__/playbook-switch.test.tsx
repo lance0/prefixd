@@ -2,6 +2,8 @@ import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/re
 import { afterEach, beforeEach, expect, it } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import { confirmSaveReview, deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { itemButton, windowWidth } from "./support/list-page"
+import { editPlaybook, findPlaybooks } from "./support/playbook-editor"
 
 const controller = useFakeController()
 const path = "/v1/config/playbooks"
@@ -32,6 +34,7 @@ function button(name: string) {
 }
 
 async function openYaml() {
+  windowWidth(1440)
   renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
   fireEvent.click(await screen.findByRole("button", { name: "YAML" }))
 
@@ -104,9 +107,11 @@ function holdSave() {
 
 it("locks the order and form fields during a pending save", async () => {
   const pending = holdSave()
+  windowWidth(1440)
   renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-  fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
-  const source = screen.getByLabelText("Source")
+  await findPlaybooks()
+    editPlaybook("edge")
+  const source = screen.getByLabelText("Detector")
 
   if (!(source instanceof HTMLInputElement)) throw new Error("expected source input")
   fireEvent.change(source, { target: { value: "sensor" } })
@@ -116,6 +121,7 @@ it("locks the order and form fields during a pending save", async () => {
   expect(screen.getByRole("dialog")).toBeInTheDocument()
   confirmSaveReview()
   expect([source.selectionStart, source.selectionEnd]).toEqual([2, 4])
+  fireEvent.click(itemButton("second"))
   const hiddenButton = (name: string) => screen.getByRole("button", { name, hidden: true })
   fireEvent.click(hiddenButton("Move second up"))
   expect(hiddenButton("Move second up").compareDocumentPosition(source) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy()
@@ -126,7 +132,7 @@ it("locks the order and form fields during a pending save", async () => {
 
   expect(screen.getByText("Add playbook").closest("button")).toBeDisabled()
 
-  for (const name of ["Remove playbook second", "Add step", "Remove step 1", "Done", "YAML"]) {
+  for (const name of ["Remove playbook second", "Add step", "Done", "YAML"]) {
     expect(hiddenButton(name)).toBeDisabled()
   }
 
@@ -134,8 +140,8 @@ it("locks the order and form fields during a pending save", async () => {
   await waitFor(() => expect(controller.calls("PUT", path)).toHaveLength(1))
   pending.resolve(json({}))
   await waitFor(() => expect(source).not.toBeInTheDocument())
-  expect(screen.getByText(/Source: sensor/)).toBeVisible()
-  expect(button("Save all")).toBeDisabled()
+  expect(itemButton("edge")).toHaveAccessibleName(/reported by sensor/)
+  expect(screen.queryByRole("button", { name: "Save all" })).not.toBeInTheDocument()
 })
 
 it("locks YAML during a pending save and reloads the submitted draft", async () => {
@@ -167,10 +173,10 @@ it.each(["form", "yaml"])("unlocks %s after a refused pending save", async (view
 
   if (!yaml) {
     fireEvent.click(button("Form"))
-    fireEvent.click(button("Edit playbook edge"))
+    editPlaybook("edge")
   }
 
-  const field = yaml ? editor : screen.getByLabelText("Source")
+  const field = yaml ? editor : screen.getByLabelText("Detector")
   const value = (name: string) => yaml ? JSON.stringify({ playbooks: [{ ...base, name }] }) : name
   fireEvent.change(field, { target: { value: value("submitted") } })
   fireEvent.click(button(yaml ? "Apply" : "Save all"))
@@ -231,13 +237,15 @@ it("sends the same Apply payload with or without a form round trip", async () =>
 it("shows enabled HMAC sources and waits for inventory before warning", async () => {
   const inventory = deferred<Response>()
   controller.route("GET", "/v1/config/inventory", () => inventory.promise)
+  windowWidth(1440)
   renderApp(<ConfigPage />, { url: "/config?tab=playbooks" })
-  fireEvent.click(await screen.findByRole("button", { name: "Edit playbook edge" }))
+  await findPlaybooks()
+    editPlaybook("edge")
   expect(screen.getByLabelText("Customer")).toHaveAccessibleDescription(/Loading inventory/)
   expect(screen.queryByText("Inventory unavailable")).toBeNull()
   inventory.resolve(json({ customers: [] }))
   await waitFor(() => expect(screen.queryByText(/Loading inventory/)).toBeNull())
-  const source = screen.getByLabelText("Source")
+  const source = screen.getByLabelText("Detector")
 
   if (!(source instanceof HTMLInputElement)) throw new Error("expected source input")
   expect(source.list?.querySelector('option[value="hmac-east"]')).not.toBeNull()

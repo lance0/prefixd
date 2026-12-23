@@ -2,14 +2,13 @@
 
 import { useCallback, useLayoutEffect, useMemo, useState } from "react"
 import * as yaml from "js-yaml"
-import { Card, CardContent } from "@/components/ui/card"
-import { Button } from "@/components/ui/button"
-import { StatusPill } from "@/components/dashboard/status-pill"
-import { AlertCircle, Undo2 } from "lucide-react"
+import { Card } from "@/components/ui/card"
 import { isText, serverErrors, type ConfigPlaybook, type JsonValue } from "@/lib/api"
 import { toYaml } from "@/lib/config-revision"
-import { MODE_SENTENCES, PlaybookSaveButton, SaveErrors, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
-import { playbookMode, withExplicitModes } from "@/lib/playbook-mode"
+import { WithDetails } from "@/components/dashboard/details"
+import { SaveBar, validatePlaybooks, type EditorProps } from "@/components/dashboard/playbook-editor"
+import { PlaybookTestPanel } from "@/components/dashboard/playbook-test"
+import { MODE_SENTENCES, playbookMode, withExplicitModes } from "@/lib/playbook-mode"
 
 /**
  * Whether a decimal literal has a fraction that its parsed number lost, as 9007199254740991.4
@@ -180,7 +179,7 @@ function enforcedPromotions(loaded: ConfigPlaybook[], draft: ConfigPlaybook[]): 
   return promoted
 }
 
-export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts, saveButtonRef }: EditorProps) {
+export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft, onDirtyChange, onSave, saving, saveBlocked = false, discardBlocked = false, alerts, saveButtonRef, header, viewSwitch, test }: EditorProps) {
   const initialYaml = useMemo(() => playbooksToYaml(initialPlaybooks), [initialPlaybooks])
   const [text, setText] = useState(() => seed ? playbooksToYaml(seed) : initialYaml)
   const [saveErrors, setSaveErrors] = useState<string[]>([])
@@ -219,55 +218,39 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
   }, [parsed, onSave])
 
   return (
-    <div className="space-y-3">
-      {onDraft && !compatible && !allErrors.length && (
-        <p role="alert" className="text-xs text-warning">The form cannot preserve this YAML. Check for blank values, unknown keys or incorrect field types.</p>
-      )}
-      <div className="flex flex-wrap items-center justify-end gap-2">
-        {hasChanges && (
-          <StatusPill tone="warning">Unsaved changes</StatusPill>
-        )}
-        <Button variant="ghost" size="sm" onClick={handleDiscard} disabled={!hasChanges || saving || discardBlocked}>
-          <Undo2 className="h-3.5 w-3.5 mr-1.5" />
-          Discard
-        </Button>
-        <PlaybookSaveButton yaml saving={saving} disabled={!hasChanges || allErrors.length > 0 || saveBlocked} onSave={handleSave} buttonRef={saveButtonRef} />
-      </div>
-
-       {alerts?.(() => text)}
-
-       {enforceNotice && <p role="status" className="text-xs text-warning">{MODE_SENTENCES.enforce}</p>}
-
-       <SaveErrors errors={saveErrors} />
-
-      {/* Errors */}
-      {allErrors.length > 0 && hasChanges && (
-        <Card className="border-destructive/50 bg-destructive/5">
-          <CardContent>
-            <div className="flex items-start gap-2">
-              <AlertCircle className="h-4 w-4 text-destructive shrink-0 mt-0.5" />
-              <div className="space-y-1">
-                {allErrors.map((err, i) => (
-                  <p key={i} className="text-xs text-destructive">{err}</p>
-                ))}
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-      )}
-
-      {/* YAML textarea */}
-      <textarea
-        value={text}
-        readOnly={saving}
-        onChange={saving ? undefined : (e) => setText(e.target.value)}
-        spellCheck={false}
-        aria-label="Playbooks YAML"
-        className={
-          "w-full min-h-[400px] bg-secondary/50 border border-input-border rounded-md p-4 " +
-          "text-xs font-mono text-foreground resize-y focus:outline-none focus:ring-1 focus:ring-primary"
-        }
-      />
-    </div>
+    <WithDetails id={test?.openFrom ?? null} onSelect={() => test?.setOpenFrom(null)} panel={test?.openFrom ? (props) => <PlaybookTestPanel {...props} test={test} /> : null}>
+      {header?.()}
+      {alerts?.(() => text)}
+      <Card className="gap-0 py-0">
+        <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b px-4 py-2">
+          <p>All playbooks as text<span className="text-muted-foreground max-md:hidden">, with the settings that the form does not show</span></p>
+          {viewSwitch}
+        </div>
+        {onDraft && !compatible && !allErrors.length ? <p role="alert" className="border-b px-4 py-3 text-pretty text-warning">The form cannot preserve this YAML. Check for blank values, unknown keys or incorrect field types.</p> : null}
+        {enforceNotice ? <p role="status" className="border-b px-4 py-3 text-pretty text-warning">{MODE_SENTENCES.enforce}</p> : null}
+        <textarea
+          value={text}
+          readOnly={saving}
+          onChange={saving ? undefined : (event) => setText(event.target.value)}
+          spellCheck={false}
+          aria-label="Playbooks YAML"
+          rows={Math.max(16, text.split("\n").length + 1)}
+          className="block w-full resize-none rounded-b-xl bg-transparent p-4 font-mono text-[13px] leading-5 outline-none focus-visible:inset-ring-2 focus-visible:inset-ring-ring max-md:text-base"
+        />
+      </Card>
+      {hasChanges ? (
+        <SaveBar
+          isYaml
+          errors={allErrors}
+          refused={saveErrors}
+          saving={saving}
+          canSave={allErrors.length === 0 && !saveBlocked}
+          canDiscard={!discardBlocked}
+          onSave={() => { void handleSave() }}
+          onDiscard={handleDiscard}
+          buttonRef={saveButtonRef}
+        />
+      ) : null}
+    </WithDetails>
   )
 }
