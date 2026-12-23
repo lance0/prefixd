@@ -10,7 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **[Upgrade controllers before the FastNetMon script](docs/how-to/upgrading.md#fastnetmon-outgoing-reports).**
-  Add `event.outgoing_only` to explicit alert filters.
+  Check `min_bps` and `min_pps` against the new Community rates.
+  Add `event.outgoing_only` to explicit alert filters. Before downgrading,
+  remove it from filters and saved mutes and stop retries of skipped reports.
 - **Compose keeps existing PostgreSQL 16 data.** Fresh bootstrap installs use
   18. Stage `docker-compose.postgres.yml` and `scripts/postgres-guard.sh` with
   the base file. The first full `up` recreates the database container. The move

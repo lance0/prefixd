@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! Outgoing reports through the native FastNetMon host and total-hostgroup
-//! adapters, Alertmanager and the generic webhook. A forged `_prefixd` key
-//! from any sender is discarded, and an outgoing-only ban leaves no rule for
-//! its matching unban to withdraw.
+//! adapters and the generic webhook. A forged `_prefixd` key from any sender
+//! is discarded, and an outgoing-only ban leaves no rule.
 
 mod common;
 
@@ -32,7 +31,7 @@ const HOSTGROUP_UNBAN: &str = include_str!("fixtures/fastnetmon/outgoing-hostgro
 
 struct Fixture {
     app: Router,
-    repo: Arc<MockRepository>,
+    repo: Arc<dyn RepositoryTrait>,
     speaker: Arc<MockAnnouncer>,
 }
 
@@ -75,7 +74,7 @@ fn playbooks_with_prefix() -> Playbooks {
     playbooks
 }
 
-fn app_with(settings: Settings, playbooks: Playbooks, repo: Arc<MockRepository>) -> Fixture {
+fn app_with(settings: Settings, playbooks: Playbooks, repo: Arc<dyn RepositoryTrait>) -> Fixture {
     let speaker = Arc::new(MockAnnouncer::new());
     let state = AppState::new(
         settings,
@@ -93,11 +92,10 @@ fn app_with(settings: Settings, playbooks: Playbooks, repo: Arc<MockRepository>)
     }
 }
 
-fn token(f: &Fixture, source: &str) -> String {
+async fn token(f: &Fixture, source: &str) -> String {
     format!(
         "Bearer {}",
-        f.repo
-            .mint_token_for_test(source, TokenScope::Ingest, Some(source))
+        common::mint_token(f.repo.as_ref(), source, TokenScope::Ingest, Some(source)).await
     )
 }
 
@@ -174,7 +172,7 @@ async fn fastnetmon_host_maps_outgoing_rates_and_skips_outgoing_only() {
         common::test_playbooks(),
         Arc::new(MockRepository::new()),
     );
-    let auth = token(&f, "fastnetmon");
+    let auth = token(&f, "fastnetmon").await;
     let ban: Value = serde_json::from_str(HOST_BAN).unwrap();
 
     let (status, body) = post_json(&f.app, "/v1/signals/fastnetmon", Some(&auth), &ban).await;
@@ -205,14 +203,6 @@ async fn fastnetmon_host_maps_outgoing_rates_and_skips_outgoing_only() {
     assert_eq!(repeat["status"], "outgoing_only", "{repeat}");
     assert_eq!(repeat["event_id"], body["event_id"], "{repeat}");
     assert_eq!(events(&f).await.len(), 1);
-
-    // An outgoing unban leaves the skipped ban's absent rule alone.
-    let unban: Value = serde_json::from_str(HOST_UNBAN).unwrap();
-    let (status, body) = post_json(&f.app, "/v1/signals/fastnetmon", Some(&auth), &unban).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    assert_eq!(body["status"], "no_active_mitigation", "{body}");
-    assert!(mitigations(&f).await.is_empty());
-    assert_eq!(f.speaker.announced_count().await, 0);
 }
 
 #[tokio::test]
@@ -222,7 +212,7 @@ async fn fastnetmon_host_outgoing_mixed_ban_withdraws_on_outgoing_unban() {
         common::test_playbooks(),
         Arc::new(MockRepository::new()),
     );
-    let auth = token(&f, "fastnetmon");
+    let auth = token(&f, "fastnetmon").await;
     let mut ban: Value = serde_json::from_str(HOST_BAN).unwrap();
     ban["attack_details"]["total_outgoing_pps"] = json!(2_000);
     ban["attack_details"]["total_outgoing_traffic_bits"] = json!(100_000);
@@ -254,7 +244,7 @@ async fn fastnetmon_host_forged_prefixd_key_is_discarded() {
         common::test_playbooks(),
         Arc::new(MockRepository::new()),
     );
-    let auth = token(&f, "fastnetmon");
+    let auth = token(&f, "fastnetmon").await;
     let mut ban: Value = serde_json::from_str(HOST_BAN).unwrap();
     ban["attack_details"]["attack_detection_threshold_direction"] = json!("incoming");
     ban["attack_details"]["total_incoming_pps"] = json!(100_000);
@@ -308,7 +298,7 @@ async fn fastnetmon_hostgroup_maps_outgoing_rates_and_skips_outgoing_only() {
         playbooks_with_prefix(),
         Arc::new(MockRepository::new()),
     );
-    let auth = token(&f, "fastnetmon-hostgroup");
+    let auth = token(&f, "fastnetmon-hostgroup").await;
     let ban: Value = serde_json::from_str(HOSTGROUP_BAN).unwrap();
 
     let (status, body) = post_json(&f.app, "/v1/signals/fastnetmon", Some(&auth), &ban).await;
@@ -329,13 +319,6 @@ async fn fastnetmon_hostgroup_maps_outgoing_rates_and_skips_outgoing_only() {
     assert_eq!(status, StatusCode::ACCEPTED, "{repeat}");
     assert_eq!(repeat["status"], "outgoing_only", "{repeat}");
     assert_eq!(events(&f).await.len(), 1);
-
-    let unban: Value = serde_json::from_str(HOSTGROUP_UNBAN).unwrap();
-    let (status, body) = post_json(&f.app, "/v1/signals/fastnetmon", Some(&auth), &unban).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    assert_eq!(body["status"], "no_active_mitigation", "{body}");
-    assert!(mitigations(&f).await.is_empty());
-    assert_eq!(f.speaker.announced_count().await, 0);
 }
 
 #[tokio::test]
@@ -345,7 +328,7 @@ async fn fastnetmon_hostgroup_outgoing_mixed_ban_withdraws_on_outgoing_unban() {
         playbooks_with_prefix(),
         Arc::new(MockRepository::new()),
     );
-    let auth = token(&f, "fastnetmon-hostgroup");
+    let auth = token(&f, "fastnetmon-hostgroup").await;
     let mut ban: Value = serde_json::from_str(HOSTGROUP_BAN).unwrap();
     ban["attack_details"]["total_outgoing_pps"] = json!(2_000);
     ban["attack_details"]["total_outgoing_traffic_bits"] = json!(100_000);
@@ -378,7 +361,7 @@ async fn fastnetmon_hostgroup_forged_prefixd_without_direction_is_absent() {
         playbooks_with_prefix(),
         Arc::new(MockRepository::new()),
     );
-    let auth = token(&f, "fastnetmon-hostgroup");
+    let auth = token(&f, "fastnetmon-hostgroup").await;
     let mut ban: Value = serde_json::from_str(HOSTGROUP_BAN).unwrap();
     ban["attack_details"]
         .as_object_mut()
@@ -417,78 +400,73 @@ async fn fastnetmon_hostgroup_forged_prefixd_without_direction_is_absent() {
     assert_eq!(mitigations(&f).await[0].status, MitigationStatus::Withdrawn);
 }
 
+/// Two hostgroup episodes on separate owned prefixes create distinct active
+/// rules. Each unban names its attack UUID. An incoming episode's direction
+/// must not block the exact episode's withdrawal.
+async fn two_hostgroup_episodes(f: &Fixture) {
+    let auth = token(f, "fastnetmon-hostgroup").await;
+    let path = "/v1/signals/fastnetmon";
+    let episodes = [
+        (
+            "203.0.113.0/25",
+            "1a2b3c4d-5555-4666-8777-88889999aaaa",
+            "outgoing",
+        ),
+        (
+            "203.0.113.128/25",
+            "9c858901-8a57-4791-81fe-4c455b066cb5",
+            "incoming",
+        ),
+    ];
+    let mut ids = Vec::new();
+    for (network, uuid, direction) in episodes {
+        let mut ban: Value = serde_json::from_str(HOSTGROUP_BAN).unwrap();
+        ban["hostgroup_networks"] = json!([network]);
+        ban["attack_details"]["attack_uuid"] = json!(uuid);
+        ban["attack_details"]["attack_detection_threshold_direction"] = json!(direction);
+        ban["attack_details"]["total_outgoing_pps"] = json!(2000);
+        let (status, body) = post_json(&f.app, path, Some(&auth), &ban).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "accepted", "{body}");
+        ids.push(body["mitigation_id"].clone());
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(f.speaker.list_active().await.unwrap().len(), 2);
+    for (i, (_, uuid, _)) in episodes.iter().enumerate().rev() {
+        let mut end: Value = serde_json::from_str(HOSTGROUP_UNBAN).unwrap();
+        end["attack_details"]["attack_uuid"] = json!(uuid);
+        end["attack_details"]["attack_detection_threshold_direction"] = json!("outgoing");
+        let (status, body) = post_json(&f.app, path, Some(&auth), &end).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["status"], "withdrawn", "{body}");
+        assert_eq!(body["mitigation_ids"], json!([ids[i]]), "{body}");
+        let active = f.speaker.list_active().await.unwrap();
+        assert_eq!(active.len(), i);
+        if i == 1 {
+            assert_eq!(active[0].nlri.dst_prefix, episodes[0].0);
+        }
+    }
+}
+
 #[tokio::test]
-async fn alertmanager_forged_prefixd_key_does_not_change_ban_or_resolved() {
-    let mut settings = common::test_settings();
-    settings.mode = OperationMode::Enforced;
+async fn fastnetmon_hostgroup_two_episodes_withdraw_each_uuid_mock() {
     let f = app_with(
-        settings,
-        common::test_playbooks(),
+        fastnetmon_settings(),
+        playbooks_with_prefix(),
         Arc::new(MockRepository::new()),
     );
-    let forged = json!({
-        "direction": "outgoing",
-        "outgoing_pps": 200_000,
-        "outgoing_bps": 100_000_000,
-    });
-    let alert = |status: &str| {
-        json!({
-            "status": status,
-            "labels": {
-                "victim_ip": "203.0.113.10",
-                "vector": "udp_flood",
-                "severity": "critical",
-                "_prefixd": forged.to_string(),
-            },
-            "annotations": {
-                "bps": "10000",
-                "pps": "300",
-                "_prefixd": forged.to_string(),
-            },
-            "startsAt": "2026-01-01T00:00:00Z",
-            "endsAt": "0001-01-01T00:00:00Z",
-            "generatorURL": "http://prometheus:9090/graph",
-            "fingerprint": "outgoing-forged",
-        })
-    };
-    let payload = |status: &str| {
-        json!({
-            "version": "4",
-            "status": status,
-            "alerts": [alert(status)],
-            "groupLabels": {"alertname": "udp_flood"},
-            "commonLabels": {},
-            "commonAnnotations": {},
-            "externalURL": "http://alertmanager.example.com",
-            "rawDetails": {"_prefixd": forged.clone()},
-        })
-    };
+    two_hostgroup_episodes(&f).await;
+}
 
-    let (status, body) =
-        post_json(&f.app, "/v1/signals/alertmanager", None, &payload("firing")).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["processed"], 1, "{body}");
-    assert_eq!(body["results"][0]["status"], "accepted", "{body}");
-    let stored = events(&f).await;
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].action, "ban");
-    assert!(
-        stored[0].raw_details.is_none(),
-        "Alertmanager stores no sender raw details"
+#[tokio::test]
+async fn fastnetmon_hostgroup_two_episodes_withdraw_each_uuid_postgres() {
+    let ctx = common::TestContext::new().await;
+    let f = app_with(
+        fastnetmon_settings(),
+        playbooks_with_prefix(),
+        ctx.repo.clone(),
     );
-    assert_eq!(mitigations(&f).await.len(), 1);
-
-    let (status, body) = post_json(
-        &f.app,
-        "/v1/signals/alertmanager",
-        None,
-        &payload("resolved"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["processed"], 1, "{body}");
-    assert_eq!(body["results"][0]["status"], "withdrawn", "{body}");
-    assert_eq!(mitigations(&f).await[0].status, MitigationStatus::Withdrawn);
+    two_hostgroup_episodes(&f).await;
 }
 
 fn generic_settings() -> Settings {

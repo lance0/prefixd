@@ -1432,7 +1432,7 @@ pub(crate) async fn handle_unban(
 
 pub(crate) enum UnbanSelection {
     Victim,
-    /// Native Alertmanager resolves only the firing that last changed a rule.
+    /// Resolve only the exact episode that last changed a rule.
     Episode,
 }
 
@@ -1493,7 +1493,7 @@ pub(crate) async fn handle_unban_with_selection(
         owners,
         refusal,
         now,
-        release,
+        outgoing,
     } = match plan {
         UnbanDecision::Replay(replay) => {
             return answer_unban_replay(&state, replay, &turn).await;
@@ -1514,7 +1514,7 @@ pub(crate) async fn handle_unban_with_selection(
             .await?;
             // Here, so a client that disconnects cannot lose the mark. A replay
             // is not `Committed`, and an unknown COMMIT returned above.
-            if release && matches!(outcome, crate::domain::UnbanPlanOutcome::Committed(_)) {
+            if matches!(outcome, crate::domain::UnbanPlanOutcome::Committed(_)) {
                 state
                     .observer
                     .queue_unban(turn, || crate::domain::ObservedUnban {
@@ -1523,6 +1523,7 @@ pub(crate) async fn handle_unban_with_selection(
                         victim_ip: event.victim_ip,
                         vector,
                         episode: event.external_event_id.filter(|_| episode),
+                        outgoing,
                         at: now,
                     });
             }
@@ -1639,7 +1640,7 @@ struct UnbanReplayPlan {
 
 /// A new unban's complete decision, read but not yet written.
 struct UnbanPlan {
-    release: bool,
+    outgoing: bool,
     event: AttackEvent,
     prepared: Vec<crate::domain::PreparedDetectorWithdrawal>,
     deferrals: Vec<crate::domain::PreparedDetectorDeferral>,
@@ -1780,15 +1781,16 @@ async fn plan_unban(
     // whole victim, as the FastNetMon unbans, which carry no reliable attack
     // details, need.
     let vector = input.vector;
-    let release = input.direction != Some(crate::domain::Direction::Outgoing)
-        || repo.permits_outgoing_unban(grant.source(), victim).await?;
-    let live = if release {
-        repo.list_live_by_victim_and_source(victim, pop, grant.source(), false)
-            .await?
+    let outgoing = matches!(selection, UnbanSelection::Victim)
+        && input.direction == Some(crate::domain::Direction::Outgoing);
+    let filter = if outgoing {
+        crate::db::LiveRules::OutgoingUnban
     } else {
-        Vec::new()
+        crate::db::LiveRules::All
     };
-    let mitigations: Vec<_> = live
+    let mitigations: Vec<_> = repo
+        .list_live_by_victim_and_source(victim, pop, grant.source(), filter)
+        .await?
         .into_iter()
         .filter(|mitigation| match selection {
             UnbanSelection::Victim => true,
@@ -1869,7 +1871,7 @@ async fn plan_unban(
         }
     }
     Ok(UnbanDecision::Plan(Box::new(UnbanPlan {
-        release,
+        outgoing,
         event,
         prepared,
         deferrals,
@@ -3976,8 +3978,13 @@ async fn live_rules(
     repo: &dyn crate::db::RepositoryTrait,
     event: &AttackEvent,
 ) -> crate::error::Result<Vec<Mitigation>> {
-    repo.list_live_by_victim_and_source(&event.victim_ip, &state.settings.pop, &event.source, true)
-        .await
+    repo.list_live_by_victim_and_source(
+        &event.victim_ip,
+        &state.settings.pop,
+        &event.source,
+        crate::db::LiveRules::Resolvable,
+    )
+    .await
 }
 
 /// While the selected playbook waits for corroboration or after its rule was

@@ -4,7 +4,7 @@ use super::*;
 use crate::api::error::decode_unique;
 use crate::config::{Playbook, Playbooks, present};
 use crate::correlation::PlaybookCorrelationOverride;
-use crate::domain::{AttackVector, OperatorRole};
+use crate::domain::{AttackVector, OperatorRole, deserialize_direction, deserialize_outgoing_size};
 use crate::policy::{self, Attempt};
 use axum::{
     extract::{FromRequest, Request},
@@ -78,11 +78,11 @@ struct SampleBan {
     pps: Option<i64>,
     #[serde(default, deserialize_with = "present")]
     bps: Option<i64>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "deserialize_direction")]
     direction: Option<crate::domain::Direction>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
     outgoing_pps: Option<i64>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
     outgoing_bps: Option<i64>,
     #[serde(default, deserialize_with = "present")]
     #[schema(max_items = 256)]

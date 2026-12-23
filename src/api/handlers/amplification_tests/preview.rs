@@ -760,3 +760,48 @@ async fn an_inherited_hold_ends_with_the_rule() {
     let report = parity(&loaded(|s, _| s.timers.unban_hold_seconds = 121), sample()).await;
     assert_eq!(report["policy"]["rules"][0]["ttl_seconds"], 120);
 }
+
+#[tokio::test]
+async fn unclear_direction_and_outgoing_sizes_are_missing() {
+    let _guard = METRICS_TEST_LOCK.lock().await;
+    let f = loaded(|_, _| {});
+    for (direction, pps, bps, expected) in [
+        (
+            json!("inbound"),
+            json!(200000),
+            json!(160000000),
+            "selected",
+        ),
+        (json!(7), json!(200000), json!(160000000), "selected"),
+        (
+            json!("Incoming"),
+            json!(200000),
+            json!(160000000),
+            "selected",
+        ),
+        (
+            json!("Outgoing"),
+            json!(200000),
+            json!(160000000),
+            "outgoing_only",
+        ),
+        (
+            json!("outgoing"),
+            json!("bad"),
+            json!(160000000),
+            "selected",
+        ),
+        (json!("outgoing"), json!(-1), json!(160000000), "selected"),
+        (json!("outgoing"), json!(200000), json!(true), "selected"),
+        (json!("outgoing"), json!(200000), json!(-1), "selected"),
+    ] {
+        let mut event = sample();
+        event["pps"] = json!(300);
+        event["bps"] = json!(240000);
+        event["direction"] = direction;
+        event["outgoing_pps"] = pps;
+        event["outgoing_bps"] = bps;
+        let report = preview(&f, &event).await;
+        assert_eq!(report["policy"]["status"], expected, "{event}: {report}");
+    }
+}

@@ -555,6 +555,7 @@ async fn a_blocked_worker_and_a_full_queue_hold_up_no_item() {
                 victim_ip: VICTIM.into(),
                 vector: AttackVector::UdpFlood,
                 episode: None,
+                outgoing: false,
                 at: chrono::Utc::now(),
             };
             f.state.observer.queue_unban(turn.clone(), unban);

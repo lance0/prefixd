@@ -364,6 +364,11 @@ Content-Type: application/json
 
 #### Outgoing reports
 
+Single events, batches and preview accept `incoming` and `outgoing` in
+any letter case. Other values, including nonstrings, mean no direction.
+A negative or noninteger `outgoing_pps` or `outgoing_bps` counts as missing.
+These fields alone never cause a ban or unban to be rejected.
+
 Single and batch bans use the same test. Only an explicit `outgoing` ban
 with both incoming rates strictly below a tenth of their outgoing counterparts
 returns `202` with status `outgoing_only`, both rate pairs in `reason` and
@@ -372,15 +377,23 @@ incoming rate leave the ordinary policy in effect. Two measured incoming
 zeros qualify if both outgoing rates are positive. A pause takes precedence.
 The skipped report creates no group, confirms no other report and extends
 nothing. A matching observing playbook records `not_evaluated` with event
-outcome `outgoing_only`. Each new skip sends an `event.outgoing_only` warning,
-including in dry-run. See [FastNetMon](../how-to/detectors/fastnetmon.md#outgoing-reports).
+outcome `outgoing_only`. After the database confirms the insert, prefixd
+sends an `event.outgoing_only` warning, including in dry-run. A lost reply
+can leave a stored event without a warning.
+See [FastNetMon](../how-to/detectors/fastnetmon.md#outgoing-reports).
 
-An outgoing unban checks the newest stored ban from the same source for
-the same address. An incoming ban, a skipped report or an outgoing ban
-without a linked mitigation leaves every rule alone. A ban without direction
-(including older rows), or an outgoing ban that created or extended a rule,
-allows normal withdrawal. An incoming or undirected unban works as before.
-Without an episode ID, successive outgoing bans cannot be distinguished.
+An outgoing unban by address checks each selected rule separately. It
+leaves the rule active if `last_event_id` names an explicitly incoming
+report from the same source. If another source extended the rule, the
+triggering report decides instead. A renewal while a ban waits keeps the
+previous `last_event_id`. A skipped or paused report changes neither ID.
+Rules that stay active still expire at their TTL.
+
+Outgoing, undirected and pre-upgrade reports allow normal withdrawal.
+An extension between selection and commit invalidates the plan. An exact
+episode resolution uses the episode ID instead of direction. An incoming
+or undirected unban works as before. Each observation uses its own event;
+without that event, the ordinary unban mark applies.
 
 `GET /v1/events` shows the controller's `raw_details._prefixd` object with
 `direction`, `outgoing_pps` and `outgoing_bps` when direction was supplied.

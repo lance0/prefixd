@@ -20,8 +20,8 @@ use crate::api::auth::{
 use crate::auth::AuthSession;
 use crate::db::ListParams;
 use crate::domain::{
-    AttackEventInput, AttackVector, Direction, refuse_nul, validate_confidence,
-    validate_raw_details, validate_source,
+    AttackEventInput, AttackVector, Direction, deserialize_outgoing_size, refuse_nul,
+    validate_confidence, validate_raw_details, validate_source,
 };
 use crate::error::{ApiErrorCode, PrefixdError};
 
@@ -725,8 +725,9 @@ pub struct FastNetMonAttackDetails {
     /// Detection threshold type: "bytes per second", "packets per second", etc.
     #[serde(default)]
     pub attack_detection_threshold: Option<String>,
-    /// Detection direction: "incoming", "outgoing"
-    #[serde(default)]
+    /// Detection direction: "incoming", "outgoing"; unclear or wrongly typed
+    /// values mean undirected.
+    #[serde(default, deserialize_with = "fastnetmon_direction_value")]
     pub attack_detection_threshold_direction: Option<String>,
     /// Attack start timestamp
     #[serde(default)]
@@ -770,9 +771,9 @@ pub struct FastNetMonAttackDetails {
     pub total_incoming_traffic_bits: Option<i64>,
     #[serde(default)]
     pub total_incoming_flows: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
     pub total_outgoing_pps: Option<i64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
     pub total_outgoing_traffic_bits: Option<i64>,
     #[serde(default)]
     pub total_outgoing_flows: Option<i64>,
@@ -876,14 +877,21 @@ fn classify_fastnetmon(
     )
 }
 
+/// A FastNetMon direction value. Missing, null or wrongly typed values mean no
+/// direction, as does any string `fastnetmon_direction` does not recognize.
+fn fastnetmon_direction_value<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_str()
+        .map(str::to_owned))
+}
+
 /// Direction of a FastNetMon trigger. Missing or unrecognized values stay
 /// undirected, which ingestion treats as incoming.
 fn fastnetmon_direction(details: Option<&FastNetMonAttackDetails>) -> Option<Direction> {
-    match details?.attack_detection_threshold_direction.as_deref() {
-        Some(value) if value.eq_ignore_ascii_case("incoming") => Some(Direction::Incoming),
-        Some(value) if value.eq_ignore_ascii_case("outgoing") => Some(Direction::Outgoing),
-        _ => None,
-    }
+    Direction::parse(details?.attack_detection_threshold_direction.as_deref()?)
 }
 
 /// Ingest a signal from FastNetMon
@@ -2149,11 +2157,11 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
 mod tests {
     use super::{
         FastNetMonAttackDetails, FastNetMonPayload, classify_fastnetmon,
-        classify_fastnetmon_hostgroup, classify_fastnetmon_vector, fastnetmon_hostgroup_network,
-        parse_port_list,
+        classify_fastnetmon_hostgroup, classify_fastnetmon_vector, fastnetmon_direction,
+        fastnetmon_hostgroup_network, parse_port_list,
     };
     use crate::config::AmplificationConfig;
-    use crate::domain::AttackVector;
+    use crate::domain::{AttackVector, Direction};
     use chrono::Utc;
     use serde_json::json;
 
@@ -2280,6 +2288,43 @@ mod tests {
             p.as_object_mut().unwrap().remove("attack_details");
         });
         assert_eq!(classify(&payload), (AttackVector::Unknown, None));
+    }
+
+    #[test]
+    fn unclear_direction_and_outgoing_totals_are_missing() {
+        for direction in [json!(7), json!(["outgoing"]), json!(null)] {
+            let payload = native(|p| {
+                p["attack_details"]["attack_detection_threshold_direction"] = direction.clone();
+                p["attack_details"]["total_outgoing_pps"] = json!("many");
+                p["attack_details"]["total_outgoing_traffic_bits"] = json!(-1);
+            });
+            let details = payload.attack_details.as_ref().unwrap();
+            assert_eq!(fastnetmon_direction(Some(details)), None, "{direction}");
+            assert_eq!(details.total_outgoing_pps, None, "{direction}");
+            assert_eq!(details.total_outgoing_traffic_bits, None, "{direction}");
+        }
+        for (direction, expected) in [
+            (json!("incoming"), Some(Direction::Incoming)),
+            (json!("Incoming"), Some(Direction::Incoming)),
+            (json!("OUTGOING"), Some(Direction::Outgoing)),
+            (json!("inbound"), None),
+        ] {
+            let payload = native(|p| {
+                p["attack_details"]["attack_detection_threshold_direction"] = direction.clone();
+            });
+            assert_eq!(
+                fastnetmon_direction(payload.attack_details.as_ref()),
+                expected,
+                "{direction}"
+            );
+        }
+        let payload = native(|p| {
+            p["attack_details"]["total_outgoing_pps"] = json!("7");
+            p["attack_details"]["total_outgoing_traffic_bits"] = json!(-5);
+        });
+        let details = payload.attack_details.as_ref().unwrap();
+        assert_eq!(details.total_outgoing_pps, None);
+        assert_eq!(details.total_outgoing_traffic_bits, None);
     }
 
     /// FastNetMon's published total-hostgroup examples (see

@@ -170,7 +170,12 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
         &stored,
     );
     let live = repo
-        .list_live_by_victim_and_source(victim, &mitigation.pop, "fastnetmon", false)
+        .list_live_by_victim_and_source(
+            victim,
+            &mitigation.pop,
+            "fastnetmon",
+            crate::db::LiveRules::All,
+        )
         .await
         .unwrap();
     assert_eq!(live.len(), 1);

@@ -424,7 +424,7 @@ prefixd sends these events:
 | `mitigation.created` | A new mitigation is admitted, from a detector or by hand. Also sent in dry-run. Not sent when an event extends an existing mitigation. |
 | `mitigation.withdrawn` | An operator withdraws a mitigation, a detector sends an unban, a safelist addition withdraws one, or the controller completes a pending withdrawal. |
 | `mitigation.expired` | A mitigation's TTL expires and the controller withdraws it. Expiry needs the running controller. |
-| `event.outgoing_only` | A detector reported a ban as outgoing only, so the controller stored it without a rule. Sent once per stored report; a duplicate sends nothing. |
+| `event.outgoing_only` | A detector reported a ban as outgoing only, so the controller stored it without a rule. Sent when a new report is stored; a duplicate sends nothing. A lost database reply can lose the alert. |
 
 Filters still accept `config.reloaded` and `guardrail.rejected` so
 configuration files written by older releases keep loading, but prefixd sends
@@ -604,7 +604,7 @@ details.
 | `mitigation.created` | Mitigation Created | warning | `discard mitigation for 203.0.113.10 (udp_flood) in iad1` |
 | `mitigation.withdrawn` | Mitigation Withdrawn | info | `Withdrawn discard for 203.0.113.10` |
 | `mitigation.expired` | Mitigation Expired | info | `TTL expired for 203.0.113.10 (udp_flood)` |
-| `event.outgoing_only` | Outgoing-only Report | warning | `Outgoing-only report from fastnetmon for 203.0.113.10: <reason>. FastNetMon Community reports this host once and stays silent until its ban ends, so a later incoming attack may go unreported.` |
+| `event.outgoing_only` | Outgoing-only Report | warning | `Outgoing-only report from fastnetmon for 203.0.113.10: <reason>. Some detectors, such as FastNetMon Community, report this host once and stay silent until its ban ends, so a later incoming attack may go unreported.` |
 | `operations.degraded` | Operations Degraded | warning | `Operations degraded at iad1: pending withdrawals` |
 | `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1` |
 
@@ -624,7 +624,10 @@ and Opsgenie add `incident_id`, `causes`, `opened_at` and `resolved_at` to their
 details. Customer and POP appear only when the mitigation has them.
 Outgoing-only alerts name the source, the address and both rate pairs from the
 stored reason in the message and carry the address as `victim_ip`; they have no
-mitigation ID and key PagerDuty and Opsgenie by the event ID.
+mitigation ID and key PagerDuty and Opsgenie by the event ID. For FastNetMon,
+incoming bits are an upper bound for a truncated Mbit/s value, so `999999 bps`
+means under 1 Mbit/s; see the
+[FastNetMon guide](detectors/fastnetmon.md#outgoing-reports).
 
 A dry-run mitigation's alerts say so: the title starts with `Dry Run: `, the
 message ends with `— dry run, not announced`, and the generic webhook JSON adds

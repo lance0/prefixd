@@ -316,6 +316,14 @@ type MockGroupEventLink = (
     Option<chrono::DateTime<chrono::Utc>>,
 );
 
+fn is_incoming(event: &AttackEvent) -> bool {
+    event
+        .raw_details
+        .as_ref()
+        .and_then(|v| v.pointer("/_prefixd/direction"))
+        .is_some_and(|d| d == "incoming")
+}
+
 fn record_ban_mitigation(events: &mut [AttackEvent], event_id: Uuid, mitigation_id: Uuid) {
     if let Some(event) = events.iter_mut().find(|event| {
         event.event_id == event_id
@@ -1633,25 +1641,6 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
-    async fn permits_outgoing_unban(&self, source: &str, victim: &str) -> Result<bool> {
-        let events = self.events.lock().unwrap();
-        let latest = events
-            .iter()
-            .filter(|e| e.source == source && e.victim_ip == victim && e.action == "ban")
-            .max_by_key(|e| (e.ingested_at, e.event_id));
-        Ok(latest.is_some_and(|e| {
-            e.outcome.outcome != crate::domain::EventOutcome::OutgoingOnly
-                && match e
-                    .raw_details
-                    .as_ref()
-                    .and_then(|v| v.pointer("/_prefixd/direction"))
-                {
-                    None => true,
-                    Some(d) => d == "outgoing" && !e.outcome.outcome_mitigation_ids.is_empty(),
-                }
-        }))
-    }
-
     async fn find_ban_event_by_external_id(
         &self,
         source: &str,
@@ -2019,7 +2008,15 @@ impl RepositoryTrait for MockRepository {
     ) -> Result<()> {
         self.observed_write(fence)?;
         let mut stored = self.observed_rules.lock().unwrap();
+        let events = unban.outgoing.then(|| self.events.lock().unwrap());
         for row in stored.iter_mut().filter(|row| unban.selects(row)) {
+            if events.as_ref().is_some_and(|events| {
+                events
+                    .iter()
+                    .any(|e| e.event_id == row.event_id && is_incoming(e))
+            }) {
+                continue;
+            }
             row.unban_reported_at = Some(unban.at);
         }
         Ok(())
@@ -3214,7 +3211,7 @@ impl RepositoryTrait for MockRepository {
         victim_ip: &str,
         pop: &str,
         source: &str,
-        resolvable: bool,
+        selection: super::LiveRules,
     ) -> Result<Vec<Mitigation>> {
         if self
             .fail_unban_reads
@@ -3222,33 +3219,45 @@ impl RepositoryTrait for MockRepository {
         {
             return Err(PrefixdError::Internal("seeded unban read failure".into()));
         }
-        // One lock at a time, so no lock order can deadlock another method.
-        let from_source: std::collections::HashMap<Uuid, _> = self
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|e| e.source == source)
-            .map(|e| (e.event_id, (e.attack_vector(), e.external_event_id.clone())))
-            .collect();
+        // Take the rule snapshot first. Every referenced event already exists;
+        // a later extension changes the snapshot checked at commit.
         let mut found: Vec<_> = self
             .mitigations
             .lock()
             .unwrap()
             .iter()
             .filter(|m| {
-                crate::domain::same_victim(&m.victim_ip, victim_ip)
-                    && m.pop == pop
-                    && m.is_active()
-                    && from_source.contains_key(&m.triggering_event_id)
+                crate::domain::same_victim(&m.victim_ip, victim_ip) && m.pop == pop && m.is_active()
             })
             .cloned()
             .collect();
-        if resolvable {
+        let from_source: HashMap<Uuid, _> = self
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.source == source)
+            .map(|e| {
+                let incoming = selection == super::LiveRules::OutgoingUnban && is_incoming(e);
+                (
+                    e.event_id,
+                    (e.attack_vector(), e.external_event_id.clone(), incoming),
+                )
+            })
+            .collect();
+        found.retain(|m| from_source.contains_key(&m.triggering_event_id));
+        if selection == super::LiveRules::OutgoingUnban {
+            found.retain(|m| {
+                let (_, _, incoming) = from_source
+                    .get(&m.last_event_id)
+                    .unwrap_or_else(|| &from_source[&m.triggering_event_id]);
+                !incoming
+            });
+        } else if selection == super::LiveRules::Resolvable {
             found.retain(|m| {
                 from_source
                     .get(&m.last_event_id)
-                    .is_some_and(|(vector, id)| {
+                    .is_some_and(|(vector, id, _)| {
                         vector.unban_selects(m.vector)
                             && id
                                 .as_deref()

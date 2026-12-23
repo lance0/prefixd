@@ -2370,27 +2370,6 @@ impl RepositoryTrait for Repository {
         Ok(replay)
     }
 
-    async fn permits_outgoing_unban(&self, source: &str, victim: &str) -> Result<bool> {
-        let mut connection = self.bounded_read_connection().await?;
-        // Older rows could contain arbitrary data under _prefixd.
-        Ok(sqlx::query_scalar(
-            "SELECT CASE
-                WHEN schema_version < 2 THEN true
-                WHEN outcome = 'outgoing_only' THEN false
-                WHEN raw_details #>> '{_prefixd,direction}' IS NULL THEN true
-                ELSE raw_details #>> '{_prefixd,direction}' = 'outgoing'
-                     AND cardinality(outcome_mitigation_ids) > 0 END
-             FROM events WHERE source = $1 AND action = 'ban'
-               AND prefixd_victim_inet(victim_ip) = $2::inet
-             ORDER BY ingested_at DESC, event_id DESC LIMIT 1",
-        )
-        .bind(source)
-        .bind(victim)
-        .fetch_optional(&mut *connection)
-        .await?
-        .unwrap_or(false))
-    }
-
     async fn find_ban_event_by_external_id(
         &self,
         source: &str,
@@ -2927,7 +2906,11 @@ impl RepositoryTrait for Repository {
                        AND result = 'would_apply' AND unban_reported_at IS NULL
                        AND effective_expires_at > $4
                        AND vector = ANY($5)
-                       AND ($6::text IS NULL OR external_event_id = $6)",
+                       AND ($6::text IS NULL OR external_event_id = $6)
+                       AND (NOT $7 OR NOT EXISTS (
+                           SELECT 1 FROM events e WHERE e.event_id = observed_rules.event_id
+                             AND e.schema_version = 2
+                             AND e.raw_details #>> '{_prefixd,direction}' = 'incoming'))",
                 )
                 .bind(&unban.pop)
                 .bind(&unban.source)
@@ -2935,6 +2918,7 @@ impl RepositoryTrait for Repository {
                 .bind(unban.at)
                 .bind(unban.vectors())
                 .bind(&unban.episode)
+                .bind(unban.outgoing)
                 .execute(&mut *tx)
                 .await?;
                 Ok(())
@@ -4029,7 +4013,7 @@ impl RepositoryTrait for Repository {
         victim_ip: &str,
         pop: &str,
         source: &str,
-        resolvable: bool,
+        selection: super::LiveRules,
     ) -> Result<Vec<Mitigation>> {
         self.read_phase("list_live_by_victim_and_source", async |db| {
             let mut connection = db.bounded_read_connection().await?;
@@ -4046,12 +4030,17 @@ impl RepositoryTrait for Repository {
                    m.deferred_unban_reason, m.deferred_unban_at, m.policy_decision
             FROM mitigations m
             JOIN events e ON e.event_id = m.triggering_event_id
+            LEFT JOIN events l ON ($5 OR $6) AND l.event_id = m.last_event_id AND l.source = $3
             WHERE (m.victim_ip = $1 OR prefixd_victim_inet(m.victim_ip) = ANY($4::inet[]))
               AND m.pop = $2 AND e.source = $3
               AND m.status IN ('active', 'escalated')
-              AND (NOT $5 OR EXISTS (
-                  SELECT 1 FROM events l
-                  WHERE l.event_id = m.last_event_id AND l.source = $3
+              -- Fall back to the triggering report only for a different writer,
+              -- not for an undirected report from this source.
+              AND (NOT $6 OR (CASE WHEN l.event_id IS NULL
+                  THEN e.schema_version = 2 AND e.raw_details #>> '{_prefixd,direction}' = 'incoming'
+                  ELSE l.schema_version = 2 AND l.raw_details #>> '{_prefixd,direction}' = 'incoming'
+                  END) IS NOT TRUE)
+              AND (NOT $5 OR (l.event_id IS NOT NULL
                     AND (l.vector IN ('unknown', m.vector)
                       OR (l.vector IN ('udp_flood', 'udp_amplification')
                         AND m.vector IN ('udp_flood', 'udp_amplification')))
@@ -4067,7 +4056,8 @@ impl RepositoryTrait for Repository {
             .bind(pop)
             .bind(source)
             .bind(crate::domain::victim_lookup_keys(victim_ip))
-            .bind(resolvable)
+            .bind(selection == super::LiveRules::Resolvable)
+            .bind(selection == super::LiveRules::OutgoingUnban)
             .fetch_all(&mut *connection)
             .await?;
             rows.into_iter().map(Mitigation::from_row).collect()

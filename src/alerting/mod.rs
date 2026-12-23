@@ -316,10 +316,11 @@ impl Alert {
     }
 
     /// A ban skipped as outgoing only, with the stored reason that names both
-    /// incoming and outgoing rates. The detector reports the host once and
-    /// stays silent until its ban ends, so the alert asks for a person to look
-    /// at the host; PagerDuty and Opsgenie key the incident by the event ID
-    /// and leave it open for a person to close.
+    /// incoming and outgoing rates. Some detectors, such as FastNetMon
+    /// Community, report the host once and stay silent until its ban ends, so
+    /// the alert asks for a person to look at the host; PagerDuty and Opsgenie
+    /// key the incident by the event ID and leave it open for a person to
+    /// close.
     pub fn outgoing_only(event: &AttackEvent, reason: &str) -> Self {
         let reason = reason.trim_end_matches('.');
         Self {
@@ -327,7 +328,7 @@ impl Alert {
             severity: AlertSeverity::Warning,
             title: "Outgoing-only Report".into(),
             message: format!(
-                "Outgoing-only report from {} for {}: {reason}. FastNetMon Community reports this host once and stays silent until its ban ends, so a later incoming attack may go unreported.",
+                "Outgoing-only report from {} for {}: {reason}. Some detectors, such as FastNetMon Community, report this host once and stay silent until its ban ends, so a later incoming attack may go unreported.",
                 event.source, event.victim_ip
             ),
             victim_ip: Some(event.victim_ip.clone()),
@@ -2549,7 +2550,7 @@ mod tests {
             "203.0.113.10",
             "incoming 300 pps / 240000 bps",
             "outgoing 200000 pps / 160000000 bps",
-            "reports this host once",
+            "Some detectors, such as FastNetMon Community, report this host once",
         ] {
             assert!(
                 alert.message.contains(needle),
@@ -2571,7 +2572,11 @@ mod tests {
             opsgenie::build_payload(&alert).to_string(),
             generic.to_string(),
         ] {
-            for needle in ["fastnetmon", "203.0.113.10", "reports this host once"] {
+            for needle in [
+                "fastnetmon",
+                "203.0.113.10",
+                "Some detectors, such as FastNetMon Community, report this host once",
+            ] {
                 assert!(payload.contains(needle), "{needle}: {payload}");
             }
             assert!(payload.contains("200000 pps"), "{payload}");

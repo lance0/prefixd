@@ -33,6 +33,16 @@ impl TokenExpiryCounts {
     pub(crate) const WINDOW: chrono::TimeDelta = chrono::TimeDelta::days(14);
 }
 
+/// Which source-owned rules to consider for a detector operation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LiveRules {
+    All,
+    /// Skip rules whose last report from this source was explicitly incoming.
+    OutgoingUnban,
+    /// Only rules that a resolution of the last event could still end.
+    Resolvable,
+}
+
 /// What a stored detector unban withdraws, for a resend or replay of its
 /// event ID on the same POP.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -377,9 +387,6 @@ pub trait RepositoryTrait: Send + Sync {
         event: &AttackEvent,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
-    /// Whether the newest ban permits an outgoing release. Never infer
-    /// direction from the unban's traffic measurements.
-    async fn permits_outgoing_unban(&self, source: &str, victim: &str) -> Result<bool>;
     /// Find the most recent ban event by external_event_id.
     /// Used for duplicate detection (ban) and correlation (unban).
     /// external_event_id should be unique per ban occurrence. This method returns
@@ -636,7 +643,7 @@ pub trait RepositoryTrait: Send + Sync {
     /// Live mitigations for any spelling of `victim_ip` on `pop` whose triggering
     /// event came from `source`, oldest first: what a detector unban withdraws.
     /// Manual mitigations have no triggering event and never match.
-    /// `resolvable` keeps only rows that resolving their last event would still
+    /// `Resolvable` keeps only rows that resolving their last event would still
     /// end: that event is from `source`, its vector passes
     /// `AttackVector::unban_selects`, and no unban with its external ID is
     /// recorded on `pop`, since a repeat of one selects nothing.
@@ -645,7 +652,7 @@ pub trait RepositoryTrait: Send + Sync {
         victim_ip: &str,
         pop: &str,
         source: &str,
-        resolvable: bool,
+        selection: LiveRules,
     ) -> Result<Vec<Mitigation>>;
     /// One page of mitigations with each row's pending withdrawal, in one query.
     async fn list_mitigations_with_pending(

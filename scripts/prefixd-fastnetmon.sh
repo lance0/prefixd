@@ -13,7 +13,7 @@
 # Total incoming/outgoing lines to pps/bps and outgoing_pps/outgoing_bps;
 # Type $3 is never sent as incoming pps on an outgoing ban. FastNetMon prints
 # Mbit/s truncated, so incoming bits use the upper bound and outgoing bits the
-# lower bound.
+# lower bound. Zero incoming pps and zero incoming traffic send bps 0.
 #
 # Both actions post an event to /v1/events under source "fastnetmon" with an
 # ingest token bound to that source. An unban names the victim; prefixd
@@ -169,6 +169,9 @@ total_rates() {
             if (length(n) > 19 || (length(n) == 19 && "x" n > "x9223372036854775807")) return
             printf "\"%s\":%s,", key, n
         }
+        function is_zero(n) {
+            return (n ~ /^[0-9]+$/) && (n !~ /[1-9]/)
+        }
         /^Total (incoming|outgoing) (pps|traffic): / {
             key = $2 $3
             if (++count[key] == 1) rate[key] = $4
@@ -176,9 +179,11 @@ total_rates() {
         }
         END {
             if (direction == "incoming" && !count["incomingpps:"]) rate["incomingpps:"] = chosen
+            suffix = "999999"
+            if (is_zero(rate["incomingpps:"]) && is_zero(rate["incomingtraffic:"])) suffix = ""
             emit("pps", rate["incomingpps:"], "")
             emit("outgoing_pps", rate["outgoingpps:"], "")
-            emit("bps", rate["incomingtraffic:"], "999999")
+            emit("bps", rate["incomingtraffic:"], suffix)
             emit("outgoing_bps", rate["outgoingtraffic:"], "000000")
         }' <<< "$RAW_DETAILS"
 }

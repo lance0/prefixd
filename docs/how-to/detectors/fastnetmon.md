@@ -427,7 +427,8 @@ sudo systemctl restart fastnetmon
    side's pps and is never sent as incoming `pps` on an outgoing ban.
    FastNetMon truncates Mbit/s, so incoming bits use the upper bound
    (`N * 1000000 + 999999`) and outgoing bits the lower bound
-   (`N * 1000000`).
+   (`N * 1000000`). When both incoming pps and incoming traffic are zero, the
+   script sends `bps: 0` instead of `999999`.
 4. Sends `POST /v1/events` with `action: "ban"`, `pps` and `bps` as the
    incoming pair, `outgoing_pps` and `outgoing_bps` as the outgoing pair, and
    numeric `confidence: 0.9`, retrying a connection
@@ -514,7 +515,12 @@ incoming or absent. A victim that answers a SYN flood one for one keeps its
 rule, and a blackhole playbook follows the same decision. The script sends
 the anchored `Total` lines from the header before the packet dump; missing
 lines are omitted, which protects. Incoming Mbit/s uses its upper bound and
-outgoing Mbit/s its lower bound because FastNetMon truncates the value.
+outgoing Mbit/s its lower bound because FastNetMon truncates the value. When
+both incoming pps and incoming traffic are zero, the script sends `bps: 0`
+instead of the upper bound so the controller sees both incoming rates at zero.
+Otherwise an incoming `0 mbps` with nonzero pps is sent as `999999 bps`, an
+upper bound below 1 Mbit/s, not a measurement; stored reasons and alerts show
+that bound.
 
 A skipped report is stored with outcome `outgoing_only` and a `reason` naming
 both rate pairs, and answers `202` with no `mitigation_id`. No mitigation,
@@ -566,11 +572,14 @@ can receive the script's events is upgraded.
    `no_active_mitigation`, which the script logs as `NO_MITIGATION` and treats
    as done. If a delete fails or its outcome is unknown, prefixd answers
    `503` with the withdrawal intent recorded; the script resends the same
-   event, and prefixd reuses the pending intent. An outgoing unban checks
-   this source's newest stored ban for the address: after an
-   `outgoing_only` skip or an incoming ban it touches no rule; after an
-   outgoing ban that made a rule it withdraws as usual. An incoming or absent
-   unban direction withdraws as before.
+   event, and prefixd reuses the pending intent. An outgoing unban leaves a
+   live rule alone only when that rule's latest same-source event is
+   explicitly `incoming`; if another source extended the rule, the triggering
+   event decides. Rows from before the upgrade or without a direction
+   withdraw as usual, and an unban that selects an exact episode by event UUID
+   bypasses this check. See
+   [outgoing reports](../../reference/api.md#outgoing-reports). An incoming
+   or absent unban direction withdraws as before.
 
 Other sources' mitigations for the same victim and manual mitigations are
 never touched. The script keeps no state: a re-ban that extended a mitigation,

@@ -91,6 +91,42 @@ pub enum Direction {
     Outgoing,
 }
 
+impl Direction {
+    /// Parse a report direction in any case. Anything else is no direction.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        if value.eq_ignore_ascii_case("incoming") {
+            Some(Self::Incoming)
+        } else if value.eq_ignore_ascii_case("outgoing") {
+            Some(Self::Outgoing)
+        } else {
+            None
+        }
+    }
+}
+
+/// A report's direction. Missing, unrecognized and wrongly typed values mean
+/// no direction, so the report keeps its ordinary handling.
+pub(crate) fn deserialize_direction<'de, D>(deserializer: D) -> Result<Option<Direction>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(value) => Direction::parse(&value),
+        _ => None,
+    })
+}
+
+/// An outgoing size. Missing, wrongly typed and negative values are stored as
+/// missing instead of refusing the report.
+pub(crate) fn deserialize_outgoing_size<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(serde_json::Value::deserialize(deserializer)?
+        .as_i64()
+        .filter(|size| *size >= 0))
+}
+
 /// API input for attack events
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AttackEventInput {
@@ -108,8 +144,15 @@ pub struct AttackEventInput {
     #[serde(default)]
     pub pps: Option<i64>,
     /// With direction present, pps and bps still measure incoming traffic.
+    /// Unclear or wrongly typed values mean no direction.
+    #[serde(default, deserialize_with = "deserialize_direction")]
     pub direction: Option<Direction>,
+    /// Outgoing packets per second. Outgoing sizes never select a rule, so a
+    /// wrongly typed or negative value is stored as missing.
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
     pub outgoing_pps: Option<i64>,
+    /// As for `outgoing_pps`.
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
     pub outgoing_bps: Option<i64>,
     /// Destination ports, stored as sent. Destination-based steps filter by service,
     /// take the first eight distinct eligible ports in report order and split the sorted result
@@ -227,11 +270,13 @@ impl AttackEventInput {
             validate_string_len(id, "event_id", MAX_STRING_LEN)?;
             refuse_nul("event_id", Some(id))?;
         }
+        // Outgoing sizes never select a rule or a direction: an unclear or
+        // negative one is missing rather than a reason to refuse the report.
+        self.outgoing_pps = self.outgoing_pps.filter(|size| *size >= 0);
+        self.outgoing_bps = self.outgoing_bps.filter(|size| *size >= 0);
         if self.action == "unban" {
             self.bps = self.bps.filter(|bps| *bps >= 0);
             self.pps = self.pps.filter(|pps| *pps >= 0);
-            self.outgoing_pps = self.outgoing_pps.filter(|n| *n >= 0);
-            self.outgoing_bps = self.outgoing_bps.filter(|n| *n >= 0);
             self.confidence = self
                 .confidence
                 .filter(|value| validate_confidence(Some(*value)).is_ok());
@@ -243,12 +288,7 @@ impl AttackEventInput {
         }
         validate_confidence(self.confidence)?;
         validate_top_src_ports(self.top_src_ports.as_deref())?;
-        for (field, size) in [
-            ("bps", self.bps),
-            ("pps", self.pps),
-            ("outgoing_pps", self.outgoing_pps),
-            ("outgoing_bps", self.outgoing_bps),
-        ] {
+        for (field, size) in [("bps", self.bps), ("pps", self.pps)] {
             if size.is_some_and(|size| size < 0) {
                 return Err(crate::error::PrefixdError::InvalidRequest(format!(
                     "{field} must not be negative"

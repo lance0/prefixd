@@ -1565,6 +1565,46 @@ fn outgoing_ban_never_uses_dollar3_as_incoming_pps() {
 }
 
 #[test]
+fn zero_incoming_rates_send_zero_bps_only_when_both_are_zero() {
+    let details = community_fixture("community-outgoing-zero-incoming.txt");
+    let run = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "outgoing",
+        "200000",
+        &details,
+        &[&created("accepted")],
+        &[],
+    );
+    assert!(run.ok, "{}", run.log);
+    let payload = run.calls[0].payload();
+    assert_eq!(payload["pps"], 0, "{payload}");
+    assert_eq!(payload["bps"], 0, "{payload}");
+    assert_eq!(payload["outgoing_pps"], 200_000, "{payload}");
+    assert_eq!(payload["outgoing_bps"], 100_000_000, "{payload}");
+
+    // A zero Mbit/s line with nonzero traffic stays the truncated upper bound.
+    let details = "Attack protocol: udp\n\
+                   Total incoming traffic: 2 mbps\n\
+                   Total outgoing traffic: 100 mbps\n\
+                   Total incoming pps: 0 packets per second\n\
+                   Total outgoing pps: 200000 packets per second\n";
+    let run = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "outgoing",
+        "200000",
+        details,
+        &[&created("accepted")],
+        &[],
+    );
+    assert!(run.ok, "{}", run.log);
+    let payload = run.calls[0].payload();
+    assert_eq!(payload["pps"], 0, "{payload}");
+    assert_eq!(payload["bps"], 2_999_999, "{payload}");
+}
+
+#[test]
 fn incoming_ban_prefers_total_rates_and_falls_back_to_dollar3() {
     let details = community_fixture("community-syn-flood.txt");
     let run = run_script_args(
@@ -1680,9 +1720,10 @@ fn outgoing_only_202_is_recorded_without_retry() {
     assert!(!run.log.contains("SUCCESS"), "{}", run.log);
 }
 
-/// The script's outgoing report is stored as outgoing_only on the controller
-/// with no rule, including a resend, while a separate outgoing report whose
-/// incoming pps answers the outgoing flood still creates a mitigation.
+/// The script's outgoing reports are stored as outgoing_only on the controller
+/// with no rule, including an all-zero incoming report and a resend, while a
+/// separate outgoing report whose incoming pps answers the outgoing flood still
+/// creates a mitigation.
 #[tokio::test]
 async fn script_outgoing_report_skips_building_while_reply_flood_keeps_rule() {
     use axum::body::Body;
@@ -1772,6 +1813,35 @@ async fn script_outgoing_report_skips_building_while_reply_flood_keeps_rule() {
     assert_eq!(repo.count_active_global().await.unwrap(), 0);
 
     assert_eq!(counter.get(), before + 1.0);
+    let zero = run_script_args(
+        "ban",
+        "203.0.113.10",
+        "outgoing",
+        "200000",
+        &community_fixture("community-outgoing-zero-incoming.txt"),
+        &["202"],
+        &[],
+    );
+    let zero_payload = zero.calls[0].payload();
+    assert_eq!(zero_payload["pps"], 0, "{zero_payload}");
+    assert_eq!(zero_payload["bps"], 0, "{zero_payload}");
+    for attempt in ["first", "resend"] {
+        let (status, body) = post(zero_payload.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{attempt}: {body}");
+        assert_eq!(body["status"], "outgoing_only", "{attempt}: {body}");
+        assert_eq!(
+            body["reason"], "incoming 0 pps, 0 bps; outgoing 200000 pps, 100000000 bps",
+            "{attempt}: {body}"
+        );
+        assert!(body["mitigation_id"].is_null(), "{attempt}: {body}");
+        assert_eq!(
+            body["mitigation_ids"],
+            serde_json::json!([]),
+            "{attempt}: {body}"
+        );
+    }
+    assert_eq!(repo.count_active_global().await.unwrap(), 0);
+    assert_eq!(counter.get(), before + 2.0);
     let mixed = community_fixture("community-outgoing-mixed.txt");
     let reply = run_script_args(
         "ban",
