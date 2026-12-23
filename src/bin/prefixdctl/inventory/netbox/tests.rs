@@ -41,6 +41,90 @@ const URL: &str = "https://example.org";
 const SECRET: &str = "nbt_key.secret";
 const P: &str = "192.0.2.0/24";
 
+#[tokio::test]
+async fn timer_checks_running_inventory_before_and_after_reload() {
+    for stale_before in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = args(dir.path());
+        a.additions_only = true;
+        let old = "customers: []\n";
+        fs::write(&a.file, old).unwrap();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let calls = posts.clone();
+        let app = Router::new()
+            .route(
+                "/v1/config/inventory",
+                get(move || async move {
+                    Json(Inventory::new(if stale_before {
+                        vec![customer(2, &[P])]
+                    } else {
+                        vec![]
+                    }))
+                }),
+            )
+            .route(
+                "/v1/config/reload",
+                post(move || async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({"reloaded":["inventory"]}))
+                }),
+            );
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cl = Client::new(format!("http://{}", sock.local_addr().unwrap()), None).unwrap();
+        let server = tokio::spawn(async move { axum::serve(sock, app).await.unwrap() });
+        let err = apply(&cl, &a, URL, vec![customer(1, &[P])], SECRET)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("differs from disk"));
+        assert_eq!(posts.load(Ordering::Relaxed), usize::from(!stale_before));
+        assert_eq!(fs::read_to_string(&a.file).unwrap() == old, stale_before);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn invalid_baselines_credential_echo_and_cross_source_assets_never_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = args(dir.path());
+    let cl = offline();
+    for bad in ["customers: invalid", "customers: []\nunknown: ignored"] {
+        fs::write(&a.file, bad).unwrap();
+        assert!(
+            apply(&cl, &a, URL, vec![customer(1, &[P])], SECRET)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&a.file).unwrap(), bad);
+    }
+    fs::write(&a.file, "customers: []").unwrap();
+    let mut c = customer(1, &[P]);
+    c.name = SECRET.into();
+    let err = apply(&cl, &a, URL, vec![c], SECRET).await.unwrap_err();
+    assert!(!err.message.contains(SECRET));
+    let mut manual = customer(2, &[]);
+    manual.customer_id = "manual".into();
+    manual.services.push(
+        serde_json::from_value(
+            json!({"service_id":"manual-dns","name":"DNS","assets":[{"ip":"192.0.2.53"}]}),
+        )
+        .unwrap(),
+    );
+    let mut generated = customer(1, &[P]);
+    assert!(
+        normalize(&mut [manual.clone(), generated.clone()])
+            .unwrap_err()
+            .contains("overlapping")
+    );
+    generated.services = manual.services.clone();
+    generated.services[0].service_id = "nb-lab-s1".into();
+    assert!(
+        normalize(&mut [manual, generated])
+            .unwrap_err()
+            .contains("duplicate asset")
+    );
+    assert_eq!(fs::read_to_string(&a.file).unwrap(), "customers: []");
+}
+
 #[test]
 fn timer_cannot_initialize_or_confirm() {
     for flag in ["--init", "--accept-removals=abc"] {
@@ -146,7 +230,7 @@ async fn hidden_rows_and_transfer_need_exact_fresh_approval() {
     assert_eq!(held.code(), 13);
     a.accept_removals = Some(held.message.split_whitespace().last().unwrap().into());
     assert_eq!(
-        apply(&cl, &a, "https://other.example.org", moved.clone(), SECRET)
+        apply(&cl, &a, "https://example.net", moved.clone(), SECRET)
             .await
             .unwrap_err()
             .code(),
@@ -164,7 +248,7 @@ async fn hidden_rows_and_transfer_need_exact_fresh_approval() {
     );
     a.base = None;
     assert_eq!(fs::read_to_string(&a.file).unwrap(), old);
-    fs::write(&a.file, format!("{old}\n")).unwrap();
+    fs::write(&a.file, old.replace("Example", "Changed")).unwrap();
     assert_eq!(
         apply(&cl, &a, URL, moved.clone(), SECRET)
             .await
@@ -265,12 +349,30 @@ async fn timer_reloads_only_additions_and_restores_on_protection_refusal() {
         let p = a.file.clone();
         let posts = Arc::new(AtomicUsize::new(0));
         let calls = posts.clone();
-        let app=Router::new().route("/v1/config/inventory",get(move || async move {Json(Inventory::load(p).unwrap())}))
-            .route("/v1/config/reload",post(move |Json(body):Json<Value>| async move {
-                assert_eq!(body,json!({})); calls.fetch_add(1,Ordering::Relaxed);
-                let family=json!({"addresses_added":"0","addresses_removed":"256","customers_added":0,"customers_removed":1});
-                (status,Json(json!({"reloaded":["inventory"],"code":"protection_loss_unconfirmed","details":{"digest":"review","reason":"customer_loss","impact":{"ipv4":family,"ipv6":family,"customers":[],"omitted":0}}})))
-            }));
+        let app = Router::new()
+            .route(
+                "/v1/config/inventory",
+                get(move || async move { Json(Inventory::load(p).unwrap()) }),
+            )
+            .route(
+                "/v1/config/reload",
+                post(move |Json(body): Json<Value>| async move {
+                    assert_eq!(body, json!({}));
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    let family = json!({
+                        "addresses_added":"0", "addresses_removed":"256",
+                        "customers_added":0, "customers_removed":1
+                    });
+                    (
+                        status,
+                        Json(json!({
+                            "reloaded":["inventory"], "code":"protection_loss_unconfirmed",
+                            "details":{"digest":"review","reason":"customer_loss",
+                                "impact":{"ipv4":family,"ipv6":family,"customers":[],"omitted":0}}
+                        })),
+                    )
+                }),
+            );
         let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cl = Client::new(format!("http://{}", sock.local_addr().unwrap()), None).unwrap();
         let server = tokio::spawn(async move { axum::serve(sock, app).await.unwrap() });

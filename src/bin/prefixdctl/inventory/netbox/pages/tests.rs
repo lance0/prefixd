@@ -109,7 +109,7 @@ struct Response {
     api_version: Option<String>,
     headers: Vec<(String, String)>,
     body: String,
-    delay: Option<Duration>,
+    stall: bool,
 }
 
 impl Response {
@@ -119,7 +119,7 @@ impl Response {
             api_version: Some("4.7".into()),
             headers: Vec::new(),
             body: body.to_string(),
-            delay: None,
+            stall: false,
         }
     }
 
@@ -129,7 +129,7 @@ impl Response {
             api_version: Some("4.7".into()),
             headers: Vec::new(),
             body: body.to_owned(),
-            delay: None,
+            stall: false,
         }
     }
 }
@@ -210,8 +210,8 @@ where
                 };
                 seen.lock().unwrap().push(request.clone());
                 let response = handler(&request, &base);
-                if let Some(delay) = response.delay {
-                    tokio::time::sleep(delay).await;
+                if response.stall {
+                    std::future::pending::<()>().await;
                 }
                 let reason = match response.status {
                     200 => "OK",
@@ -854,7 +854,7 @@ async fn enforces_page_row_byte_and_time_bounds() {
 
     let server = start_server(move |request, base| {
         let mut response = fixture().respond(request, base);
-        response.delay = Some(Duration::from_secs(5));
+        response.stall = true;
         response
     })
     .await;
