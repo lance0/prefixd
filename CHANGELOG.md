@@ -611,6 +611,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **The prefixd bat is the logo of the dashboard** and its browser icon.
 - **The dashboard has a new look, menu and main page.** The menu at the side
   has **Overview**, **Rules**, **Attacks**, **History**, **Playbooks** and
   **Settings**. A click on an empty part of it, or the button in the top bar,
