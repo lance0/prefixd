@@ -20,12 +20,12 @@ import { toast } from "@/components/ui/toast"
 const REMOVED_EVENT = "mitigation.escalated"
 
 const EVENT_TYPES = [
-  { value: "mitigation.created", label: "Mitigation created or extended", critical: true },
-  { value: "mitigation.withdrawn", label: "Mitigation withdrawn", critical: false },
-  { value: "mitigation.expired", label: "Mitigation expired", critical: false },
-  { value: "operations.degraded", label: "Operations incident opened or changed", critical: true },
-  { value: "operations.recovered", label: "Operations incident resolved", critical: false },
-  { value: "config.reloaded", label: "Connection resync (missed updates)", critical: false },
+  { value: "mitigation.created", label: "Rule added", critical: true },
+  { value: "mitigation.withdrawn", label: "Rule withdrawn", critical: false },
+  { value: "mitigation.expired", label: "Rule expired", critical: false },
+  { value: "operations.degraded", label: "Incident opened or changed", critical: true },
+  { value: "operations.recovered", label: "Incident resolved", critical: false },
+  { value: "config.reloaded", label: "Live updates were missed", critical: false },
 ] as const
 
 const HOURS = Array.from({ length: 24 }, (_, i) => i)
@@ -86,7 +86,7 @@ export function NotificationPreferencesPanel() {
   if (error || !data) {
     return (
       <ErrorState
-        title="Unable to load notification preferences"
+        title="The notification settings could not be loaded"
         detail="Your saved preferences are unchanged. Retry before editing them."
         onRetry={() => { void mutate() }}
       />
@@ -97,9 +97,9 @@ export function NotificationPreferencesPanel() {
     <div className="space-y-4">
       <Card>
         <CardHeader>
-          <CardTitle>Toast notifications</CardTitle>
+          <CardTitle>Messages</CardTitle>
           <p className="text-xs text-muted-foreground">
-            Muted events will not show toast notifications. SWR cache updates still happen.
+            What is switched off shows no message. The pages still follow every change.
           </p>
         </CardHeader>
         <CardContent>
@@ -129,8 +129,8 @@ export function NotificationPreferencesPanel() {
         <CardHeader>
           <CardTitle>Quiet hours (UTC)</CardTitle>
           <p className="text-xs text-muted-foreground">
-            During quiet hours, only critical events show toasts: a mitigation created or
-            extended, and an operations incident opened or changed. A muted event never shows.
+            During quiet hours, only critical news shows: a rule added,
+            and an incident opened or changed. What is switched off never shows.
             These hours stay in UTC regardless of your display timezone.
           </p>
         </CardHeader>
