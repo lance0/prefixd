@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { WebSocketProvider } from "@/components/websocket-provider"
 import { addressesInNeed, useNow } from "@/hooks/use-now"
 import type { Event, LocalFlowSpecRule, Mitigation, SignalGroup } from "@/lib/api"
-import { appWrapper, failure, json, useFakeController, type ApiRequest } from "./support/fake-controller"
+import { appWrapper, deferred, failure, json, useFakeController, type ApiRequest } from "./support/fake-controller"
 
 const controller = useFakeController()
 const at = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString()
@@ -102,6 +102,20 @@ describe("what is going on now", () => {
     const { result } = show()
     await waitFor(() => expect(result.current.attacks).toBe("known"))
     expect(result.current.refused).toEqual([])
+  })
+
+  it.each([["the open attacks", "/v1/signal-groups"], ["the refused reports", "/v1/events"]])("does not call the list complete when %s take too long to be read again", async (_, path) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+
+    try {
+      const { result } = show()
+      await waitFor(() => expect(result.current.attacks).toBe("known"))
+      controller.route("GET", path, () => deferred<Response>().promise)
+      await act(() => vi.advanceTimersByTimeAsync(25_000))
+      expect(result.current.attacks).toBe("unknown")
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("does not call the list complete when the latest reports or the settings cannot be read again", async () => {

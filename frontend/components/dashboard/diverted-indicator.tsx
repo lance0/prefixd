@@ -36,9 +36,9 @@ export function findDiversion(rows: ScrubberDiversion[], host: string, scope?: V
  * never "not diverted"; `showUnknown` says so where there is room.
  */
 export function DivertedIndicator({ host, scope, pop, showUnknown = false }: { host: string; scope?: VpnScopeIdentity | null; pop?: string; showUnknown?: boolean }) {
-  const { data, error } = useDiversions()
+  const { data, isOld } = useDiversions()
 
-  if (error) return showUnknown ? <StatusPill tone="neutral">Diversion state unknown</StatusPill> : null
+  if (isOld) return showUnknown ? <StatusPill tone="neutral">Diversion state unknown</StatusPill> : null
 
   const row = data && findDiversion(data, host, scope, pop)
   const state = row && DIVERTING[row.status]
@@ -62,9 +62,9 @@ export function DivertedIndicator({ host, scope, pop, showUnknown = false }: { h
 
 /** One line for a list whose rows stay quiet when the diversions read fails. */
 export function DiversionsUnknownNotice({ className }: { className?: string }) {
-  const { error } = useDiversions()
+  const { isOld } = useDiversions()
 
-  if (!error) return null
+  if (!isOld) return null
 
   return (
     <p role="status" className={className}>

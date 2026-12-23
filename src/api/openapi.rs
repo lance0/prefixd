@@ -676,6 +676,30 @@ mod tests {
         );
     }
 
+    /// Authenticated read routes in the audit and stats handler document the
+    /// refusal a credential-free request receives.
+    #[test]
+    fn audit_and_stats_reads_document_authentication() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        for path in [
+            "/v1/audit",
+            "/v1/stats",
+            "/v1/pops",
+            "/v1/stats/timeseries",
+            "/v1/ip/{ip}/history",
+            "/v1/reports/incident",
+        ] {
+            assert!(
+                doc["paths"][path]["get"]["responses"]["401"].is_object(),
+                "{path} does not document 401"
+            );
+        }
+        // The audit trail also requires the Operator role.
+        assert!(doc["paths"]["/v1/audit"]["get"]["responses"]["403"].is_object());
+        // Negative control: the public liveness probe documents no 401.
+        assert!(doc["paths"]["/v1/health"]["get"]["responses"]["401"].is_null());
+    }
+
     /// Every operation that accepts a token documents the token store outage
     /// (503) and the POP mismatch (403), reads included.
     #[test]
