@@ -1148,6 +1148,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dashboard live views keep updating during a burst of rule messages.**
+  Rule, scrubber and operations messages now share one refresh at a time per
+  feed instead of starting a read for every message, and the last change is
+  read again after the burst. A slow read is replaced after five seconds.
 - **Dashboard search keeps the keyboard focus.** The search field now shows that
   it has the focus. Closing the search returns to where it was opened, and after
   opening a result the focus is on the Search button.
