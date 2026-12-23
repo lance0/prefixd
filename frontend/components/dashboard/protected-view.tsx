@@ -28,7 +28,7 @@ const TITLE = { title: "Protected addresses", note: "Addresses that must never g
 const FILTERS = ["q"] as const
 const NO_ENTRIES: SafelistEntry[] = []
 const COLUMNS = "@2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1.6fr)_minmax(0,1fr)_7rem]"
-const LINK = "rounded-sm underline underline-offset-4"
+const LINK = "rounded-sm py-0.5 underline underline-offset-4"
 const MONO = "font-mono text-[13px]"
 
 const number = (value: number) => value.toLocaleString("en-US")

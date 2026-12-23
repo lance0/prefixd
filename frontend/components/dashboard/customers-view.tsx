@@ -28,7 +28,7 @@ const SHOW_OPTIONS: Option[] = [{ value: "", label: "All customers" }, { value: 
 const COLUMNS = "@2xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1.2fr)_minmax(0,.7fr)_minmax(0,.9fr)]"
 const PAGE = 100
 const NO_RULES = new Map<string, never>()
-const LINK = "rounded-sm underline underline-offset-4"
+const LINK = "rounded-sm py-0.5 underline underline-offset-4"
 
 const number = (value: number) => value.toLocaleString("en-US")
 const several = (count: number, one: string) => `${number(count)} ${count === 1 ? one : `${one}s`}`
