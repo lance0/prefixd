@@ -1429,7 +1429,27 @@ async fn sessionless_public_routes_ignore_cookie_when_session_store_is_down() {
 
     let mut settings = test_settings();
     settings.http.auth.mode = AuthMode::Credentials;
-    let repo: Arc<dyn RepositoryTrait> = Arc::new(MockRepository::new());
+    for source in ["fastnetmon", "alertmanager"] {
+        settings.correlation.sources.insert(
+            source.into(),
+            prefixd::correlation::SourceConfig {
+                heartbeat_interval_seconds: Some(60),
+                ..Default::default()
+            },
+        );
+    }
+    let mock = Arc::new(MockRepository::new());
+    let fnm = mock.mint_token_for_test(
+        "fnm",
+        prefixd::domain::TokenScope::Ingest,
+        Some("fastnetmon"),
+    );
+    let am = mock.mint_token_for_test(
+        "am",
+        prefixd::domain::TokenScope::Ingest,
+        Some("alertmanager"),
+    );
+    let repo: Arc<dyn RepositoryTrait> = mock;
     let state = AppState::new(
         settings,
         test_inventory(),
@@ -1478,6 +1498,44 @@ async fn sessionless_public_routes_ignore_cookie_when_session_store_is_down() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["status"], "ok");
     assert_eq!(json["auth_mode"], "credentials");
+
+    // The heartbeat route sits outside the session layer: a cookie alone is
+    // never loaded (401, not a store outage), and a valid bearer beside a
+    // cookie is accepted without touching the unreachable store.
+    let heartbeat = |headers: &[(&str, &str)]| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/detectors/heartbeat")
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        app.clone().oneshot(request.body(Body::from("{}")).unwrap())
+    };
+    for headers in [vec![], vec![("cookie", cookie.as_str())]] {
+        let response = heartbeat(&headers).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{headers:?}");
+        assert!(!response.headers().contains_key("set-cookie"));
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "authentication_required", "{headers:?}");
+    }
+    let fnm = format!("Bearer {fnm}");
+    let am = format!("Bearer {am}");
+    for headers in [
+        vec![("authorization", fnm.as_str())],
+        vec![("authorization", am.as_str()), ("cookie", cookie.as_str())],
+    ] {
+        let response = heartbeat(&headers).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{headers:?}");
+        assert!(!response.headers().contains_key("set-cookie"));
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(body.is_empty(), "{headers:?}: {body:?}");
+    }
 
     // Control: the cookie does reach the unreachable store on session routes,
     // and the failure exposes nothing about the session or the database.

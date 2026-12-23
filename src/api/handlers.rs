@@ -89,6 +89,7 @@ mod rates;
 pub(crate) use rates::{__path_attack_rates, ChartWindow, RateCache, attack_rates};
 
 mod health;
+pub(crate) mod heartbeat;
 pub use health::{
     __path_health, __path_health_detail, __path_health_peers, __path_ready, ComponentHealth,
     DaemonHealthObservation, HealthResponse, OperationsHealth, PeerSessionEntry,

@@ -833,7 +833,10 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
             }
             let (stop_tx, stop) = watch::channel(false);
             let (result, stopped) = {
-                let work = evaluator.step(&state, &turn, &stop);
+                let work = async {
+                    state.detector_watches.probe(&state, &turn).await;
+                    evaluator.step(&state, &turn, &stop).await
+                };
                 tokio::pin!(work);
                 // Shutdown or fence loss abandons preparation. A COMMIT already
                 // sent still finishes; the repository refuses to send one after

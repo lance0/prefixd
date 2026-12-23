@@ -27,6 +27,7 @@ pub(super) struct RetryAfterSeconds(pub u32);
 pub enum RateLimitClass {
     /// Detector events: `POST /v1/events` and `/v1/events/batch`.
     Ingest,
+    Heartbeat,
     Preview,
     /// Detector and corroborator adapters: `POST /v1/signals/*`.
     Signals,
@@ -40,8 +41,9 @@ pub enum RateLimitClass {
 }
 
 impl RateLimitClass {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Ingest,
+        Self::Heartbeat,
         Self::Preview,
         Self::Signals,
         Self::Mutation,
@@ -52,6 +54,7 @@ impl RateLimitClass {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ingest => "ingest",
+            Self::Heartbeat => "heartbeat",
             Self::Preview => "preview",
             Self::Signals => "signals",
             Self::Mutation => "mutation",
@@ -73,6 +76,7 @@ impl RateLimitClass {
             return Some(Self::Read);
         }
         Some(match route {
+            "/v1/detectors/heartbeat" => Self::Heartbeat,
             "/v1/events/preview" => Self::Preview,
             r if r == "/v1/events" || r.starts_with("/v1/events/") => Self::Ingest,
             r if r.starts_with("/v1/signals/") => Self::Signals,
@@ -142,6 +146,7 @@ pub struct RateLimiter {
 
 struct Buckets {
     map: HashMap<(RateLimitClass, Option<IpAddr>), Bucket>,
+    heartbeat: Bucket,
     last_prune: Instant,
     /// Indexed by class.
     refusals: [RefusalLog; RateLimitClass::ALL.len()],
@@ -162,6 +167,10 @@ impl RateLimiter {
             refill: Duration::from_secs_f64(burst / rate),
             state: Mutex::new(Buckets {
                 map: HashMap::new(),
+                heartbeat: Bucket {
+                    tokens: 50.0,
+                    last_update: Instant::now(),
+                },
                 last_prune: Instant::now(),
                 refusals: Default::default(),
             }),
@@ -185,19 +194,24 @@ impl RateLimiter {
             state.last_prune = now;
         }
 
-        let bucket = state.map.entry((class, client)).or_insert(Bucket {
-            tokens: self.burst,
-            last_update: now,
-        });
+        let (bucket, rate, burst) = if class == RateLimitClass::Heartbeat {
+            (&mut state.heartbeat, 5.0, 50.0)
+        } else {
+            let bucket = state.map.entry((class, client)).or_insert(Bucket {
+                tokens: self.burst,
+                last_update: now,
+            });
+            (bucket, self.rate, self.burst)
+        };
         let elapsed = now.duration_since(bucket.last_update).as_secs_f64();
-        bucket.tokens = (bucket.tokens + elapsed * self.rate).min(self.burst);
+        bucket.tokens = (bucket.tokens + elapsed * rate).min(burst);
         bucket.last_update = now;
 
         if bucket.tokens >= 1.0 {
             bucket.tokens -= 1.0;
             Ok(())
         } else {
-            let wait = Duration::from_secs_f64((1.0 - bucket.tokens) / self.rate);
+            let wait = Duration::from_secs_f64((1.0 - bucket.tokens) / rate);
             Err(Refusal {
                 wait,
                 log: state.refusals[class as usize].refused(now),
@@ -239,7 +253,10 @@ pub async fn rate_limit_middleware(
                 );
             }
 
-            rate_limited(retry_after, class == RateLimitClass::Preview)
+            rate_limited(
+                retry_after,
+                matches!(class, RateLimitClass::Preview | RateLimitClass::Heartbeat),
+            )
         }
     }
 }
@@ -306,6 +323,22 @@ mod tests {
         assert!(limiter.check(Ingest, other).is_ok());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_never_spends_report_or_mutation_quota() {
+        let limiter = limiter(1, 1);
+        for _ in 0..50 {
+            limiter.check(Heartbeat, None).unwrap();
+        }
+        assert!(limiter.check(Heartbeat, None).is_err());
+        for class in [Ingest, Signals, Mutation] {
+            limiter.check(class, None).unwrap();
+            assert!(limiter.check(class, None).is_err());
+        }
+        tokio::time::advance(Duration::from_millis(200)).await;
+        limiter.check(Heartbeat, None).unwrap();
+        assert!(limiter.check(Heartbeat, None).is_err());
+    }
+
     #[test]
     fn classifies_routes() {
         let cases = [
@@ -314,6 +347,11 @@ mod tests {
             (Method::GET, Some("/metrics"), None),
             (Method::POST, Some("/v1/events"), Some(Ingest)),
             (Method::POST, Some("/v1/events/batch"), Some(Ingest)),
+            (
+                Method::POST,
+                Some("/v1/detectors/heartbeat"),
+                Some(Heartbeat),
+            ),
             (Method::POST, Some("/v1/events/preview"), Some(Preview)),
             (Method::GET, Some("/v1/events"), Some(Read)),
             (Method::POST, Some("/v1/signals/fastnetmon"), Some(Signals)),
