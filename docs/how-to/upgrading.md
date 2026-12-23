@@ -12,7 +12,8 @@ This also changes which playbook can match. A report with only port 0 skips
 playbooks with `require_top_ports: true` and uses the next playbook that
 matches, which can be broader, including a blackhole that was configured for
 reports without ports. Before upgrading, inspect the playbooks that follow
-port-requiring playbooks for the same vector and source. After upgrading, test a
+port-requiring playbooks for the same vector and source, and preview a report
+without ports: it shows what a report with only port 0 will do. After upgrading, test a
 report with `top_dst_ports: [0]` in the preview for every source and size limit
 in use.
 

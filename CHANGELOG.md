@@ -12,8 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[Destination port 0 means fragments or unknown](docs/how-to/upgrading.md#destination-port-0).**
   Detector reports no longer create a rule for port 0. A report with only port
   0 now skips playbooks with `require_top_ports: true` and can match a later,
-  broader playbook, including a blackhole; preview `[0]` for every source and
-  size limit before upgrading. Existing rules stay unchanged, and manual port 0
+  broader playbook, including a blackhole. Before upgrading, preview a report
+  without ports for every source and size limit: it shows the new result.
+  Existing rules stay unchanged, and manual port 0
   rules remain allowed.
 - **[Check scripts for protection loss refusals](docs/how-to/upgrading.md#review-protection-loss).**
   Broad safelist additions and large inventory losses now need confirmation.
