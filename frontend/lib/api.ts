@@ -41,6 +41,35 @@ export class UnansweredRequestError extends Error {
 }
 
 const API_ERROR_CODE_PATTERN = /^[a-z][a-z0-9_]*$/
+const DECIMAL_COUNT_PATTERN = /^(0|[1-9][0-9]*)$/
+
+export interface ProtectionLossDelta {
+  addresses_added: string
+  addresses_removed: string
+  customers_added: number
+  customers_removed: number
+}
+
+export interface ProtectionLossCustomer {
+  id: string
+  name: string
+}
+
+export interface ProtectionLossImpact {
+  ipv4: ProtectionLossDelta
+  ipv6: ProtectionLossDelta
+  customers: ProtectionLossCustomer[]
+  omitted: number
+}
+
+/** The reviewed change a `409 protection_loss_unconfirmed` binds its digest to. */
+export interface ProtectionLossRefusal {
+  digest: string
+  reason: string
+  /** The files changed since the last review, whether or not the change still removes protection. */
+  stale: boolean
+  impact: ProtectionLossImpact
+}
 
 interface ParsedApiErrorBody {
   code: string | null
@@ -51,6 +80,51 @@ interface ParsedApiErrorBody {
   eventOutcome: JsonValue | null
   retryAfterSeconds: number | null
   observeSwitches: ObserveSwitchReport[] | null
+  protectionLoss: ProtectionLossRefusal | null
+}
+
+function parseProtectionLossDelta(value: JsonValue | undefined): ProtectionLossDelta | null {
+  if (!isRecord(value)) return null
+  if (!isText(value.addresses_added) || !DECIMAL_COUNT_PATTERN.test(value.addresses_added)) return null
+  if (!isText(value.addresses_removed) || !DECIMAL_COUNT_PATTERN.test(value.addresses_removed)) return null
+  if (!isWholeNumber(value.customers_added) || value.customers_added < 0) return null
+  if (!isWholeNumber(value.customers_removed) || value.customers_removed < 0) return null
+
+  return {
+    addresses_added: value.addresses_added,
+    addresses_removed: value.addresses_removed,
+    customers_added: value.customers_added,
+    customers_removed: value.customers_removed,
+  }
+}
+
+/** All fields are required; any missing or malformed part leaves no confirmable impact. */
+export function parseProtectionLossImpact(value: JsonValue | undefined): ProtectionLossImpact | null {
+  if (!isRecord(value)) return null
+  const ipv4 = parseProtectionLossDelta(value.ipv4)
+  const ipv6 = parseProtectionLossDelta(value.ipv6)
+
+  if (!ipv4 || !ipv6 || !Array.isArray(value.customers)) return null
+
+  const customers: ProtectionLossCustomer[] = []
+
+  for (const entry of value.customers) {
+    if (!isRecord(entry) || !isText(entry.id) || !isText(entry.name)) return null
+
+    customers.push({ id: entry.id, name: entry.name })
+  }
+
+  if (!isWholeNumber(value.omitted) || value.omitted < 0) return null
+
+  return { ipv4, ipv6, customers, omitted: value.omitted }
+}
+
+function parseProtectionLossRefusal(details: JsonValue | null): ProtectionLossRefusal | null {
+  if (!isRecord(details) || !isText(details.digest) || details.digest.length === 0 || !isText(details.reason)) return null
+  if (typeof details.stale !== "boolean") return null
+  const impact = parseProtectionLossImpact(details.impact)
+
+  return impact ? { digest: details.digest, reason: details.reason, stale: details.stale, impact } : null
 }
 
 function parseTakeover(value: JsonValue | undefined): ObserveSwitchTakeover | null {
@@ -159,6 +233,7 @@ function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody 
       eventOutcome: null,
       retryAfterSeconds: null,
       observeSwitches: null,
+      protectionLoss: null,
     }
   }
 
@@ -174,6 +249,10 @@ function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody 
 
   const observeSwitches = code === "takeover_unconfirmed" && details
     ? parseObserveSwitchReports(details.observe_switches)
+    : null
+
+  const protectionLoss = code === "protection_loss_unconfirmed" && details
+    ? parseProtectionLossRefusal(details)
     : null
 
   // A documented API error is not necessarily a pre-save refusal.
@@ -196,6 +275,7 @@ function parseApiErrorBody(rawBody: string, status: number): ParsedApiErrorBody 
     eventOutcome,
     retryAfterSeconds,
     observeSwitches,
+    protectionLoss,
   }
 }
 
@@ -219,6 +299,8 @@ export class ApiError extends Error {
   readonly retry_after_seconds: number | null
   /** The takeover list on a `409 takeover_unconfirmed`, when the body carries a valid one. */
   readonly observeSwitches: ObserveSwitchReport[] | null
+  /** The reviewed change on a `409 protection_loss_unconfirmed`, when the body carries a complete one. */
+  readonly protectionLoss: ProtectionLossRefusal | null
 
   constructor(status: number, rawBody: string) {
     const body = parseApiErrorBody(rawBody, status)
@@ -233,6 +315,7 @@ export class ApiError extends Error {
     this.eventOutcome = body?.eventOutcome ?? null
     this.retry_after_seconds = body?.retryAfterSeconds ?? null
     this.observeSwitches = body?.observeSwitches ?? null
+    this.protectionLoss = body?.protectionLoss ?? null
   }
 }
 
@@ -965,7 +1048,10 @@ export interface HealthResponse {
   router_sessions?: RouterSessionsHealth
   /** Loaded playbooks that only observe and install no rules. */
   observing_playbooks?: string[]
+  /** Loaded playbooks whose FlowSpec first step would fail the running TTL limits. */
   playbook_ttl_warnings?: string[]
+  /** Current inventory and safelist warnings; null when coverage could not be read. */
+  protection_warnings?: string[] | null
   /** Whether detectors add and extend rules; additive, absent from older controllers. */
   automation?: {
     state: "active" | "paused" | "unknown"
@@ -1057,7 +1143,7 @@ const refusalStatus = {
   conflict_wrong_pop: 409, conflict_ownership_changed: 409, conflict_speaker_target: 409,
   conflict_withdrawal_state: 409, conflict_lifetime_state: 409, conflict_source_scope: 409,
   conflict_pair_overlap: 409, conflict_untracked_route: 409, conflict_dry_run_owner: 409,
-  conflict_manual_marking: 409, retired_at_admission: 409,
+  conflict_manual_marking: 409, retired_at_admission: 409, protection_loss_unconfirmed: 409,
   payload_too_large: 413, unsupported_media_type: 415,
   invalid_body: 422, config_invalid: 422, invalid_action: 422, ttl_required: 422,
   ttl_out_of_bounds: 422, lifetime_cap_exceeded: 422, prefix_length_violation: 422,
@@ -2237,10 +2323,19 @@ export async function getSafelist(): Promise<SafelistEntry[]> {
   return fetchApi<SafelistEntry[]>("/v1/safelist")
 }
 
-export async function addSafelist(prefix: string, reason: string): Promise<AddSafelistResponse> {
+export interface AddSafelistOptions {
+  /** The digest from a `409 protection_loss_unconfirmed` preview. */
+  confirmProtectionLoss?: string
+}
+
+export async function addSafelist(prefix: string, reason: string, options: AddSafelistOptions = {}): Promise<AddSafelistResponse> {
+  const body: { prefix: string; reason: string; confirm_protection_loss?: string } = { prefix, reason }
+
+  if (options.confirmProtectionLoss !== undefined) body.confirm_protection_loss = options.confirmProtectionLoss
+
   const value = await fetchApi<JsonValue>("/v1/safelist", {
     method: "POST",
-    body: JSON.stringify({ prefix, reason }),
+    body: JSON.stringify(body),
   })
 
   if (!isRecord(value)) return { withdrawn_mitigation_ids: [] }
@@ -2275,7 +2370,30 @@ export interface ReloadResponse {
   observe_switches?: ObserveSwitchReport[]
   /** The file moved several playbooks or also changed others, so the switch list may be incomplete. */
   observe_switches_incomplete?: boolean
+  /** Address and customer protection counts for the applied reload; absent from older controllers. */
+  protection?: ProtectionLossImpact
   timestamp: string
+}
+
+/** One line of every affected count, by family, in the contract's field order. */
+export function protectionLossCountText(impact: ProtectionLossImpact): string {
+  const family = (name: string, delta: ProtectionLossDelta) =>
+    `${name}: addresses added ${delta.addresses_added}, addresses removed ${delta.addresses_removed}, customers added ${delta.customers_added}, customers removed ${delta.customers_removed}`
+
+  return `${family("IPv4", impact.ipv4)}; ${family("IPv6", impact.ipv6)}`
+}
+
+/** A bounded plain-text sample for toasts; React renders it as text, never markup. */
+export function protectionLossSamplesText(impact: ProtectionLossImpact): string | null {
+  const listed = impact.customers.map((customer) => customer.name ? `${customer.name} (${customer.id})` : customer.id).join(", ")
+  const omitted = impact.omitted > 0
+    ? `${impact.omitted} more affected ${impact.omitted === 1 ? "customer" : "customers"} not shown`
+    : null
+
+  if (listed && omitted) return `${listed}; ${omitted}`
+  if (omitted) return omitted
+
+  return listed || null
 }
 
 /** What a playbook taking over a report does to traffic. */
@@ -2287,13 +2405,30 @@ export function takeoverConsequence(action: string): string {
   return "police the matching traffic"
 }
 
-export async function reloadConfig(): Promise<ReloadResponse> {
-  return fetchApi<ReloadResponse>("/v1/config/reload", { method: "POST" })
+export interface ReloadConfigOptions {
+  /** The digest from a `409 protection_loss_unconfirmed` preview. */
+  confirmProtectionLoss?: string
+}
+
+export async function reloadConfig(options: ReloadConfigOptions = {}): Promise<ReloadResponse> {
+  const init: Omit<RequestInit, "headers"> = { method: "POST" }
+
+  if (options.confirmProtectionLoss !== undefined) {
+    init.body = JSON.stringify({ confirm_protection_loss: options.confirmProtectionLoss })
+  }
+
+  const raw = await fetchApi<Omit<ReloadResponse, "protection"> & { protection?: JsonValue }>("/v1/config/reload", init)
+  const { protection: rawProtection, ...rest } = raw
+  const protection = parseProtectionLossImpact(rawProtection)
+
+  return protection ? { ...rest, protection } : rest
 }
 
 export interface ReloadStatus {
   tone: "ok" | "warning" | "error"
   text: string
+  /** Present when a successful reload carried valid protection counts. */
+  protection?: ProtectionLossImpact
 }
 
 /** The status line after a reload: keys still waiting on a restart, or the controller's reason. */
@@ -2336,7 +2471,18 @@ export function reloadStatus(outcome: ReloadResponse | Error): ReloadStatus {
     notes.push("more than one playbook moved to observe or other playbooks changed, so the switch list may be incomplete")
   }
 
-  if (notes.length > 0) return { tone: "warning", text: `Reloaded; ${notes.join(". ")}` }
+  const protection = outcome.protection
+  const counts = protection ? protectionLossCountText(protection) : null
+
+  if (notes.length > 0) {
+    return {
+      tone: "warning",
+      text: `Reloaded; ${notes.join(". ")}${counts ? `. ${counts}` : ""}`,
+      protection,
+    }
+  }
+
+  if (counts) return { tone: "ok", text: `Configuration reloaded; ${counts}`, protection }
 
   return { tone: "ok", text: "Configuration reloaded" }
 }

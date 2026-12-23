@@ -1419,6 +1419,7 @@ scrape_configs:
 | `prefixd_http_request_duration_seconds` | Request latency histogram |
 | `prefixd_db_pool_connections` | DB pool stats (active, idle, total) |
 | `prefixd_db_row_parse_errors_total` | Corrupted row parse errors |
+| `prefixd_config_reload_total` | Configuration reloads by `status`: `success`, `refused` (protection review required), or `error` |
 | `prefixd_signal_groups_total` | Signal groups created (correlation) |
 | `prefixd_corroboration_met_total` | Groups that met corroboration threshold |
 | `prefixd_corroboration_timeout_total` | Groups that expired without corroboration |
