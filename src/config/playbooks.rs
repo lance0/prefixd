@@ -410,6 +410,69 @@ impl PlaybookRule {
     }
 }
 
+/// Every playbook check against one set of settings and speaker capabilities.
+/// Callers label the set they used: startup-fatal refusals, FlowSpec TTL
+/// conflicts that startup only warns about but admission refuses, and issues
+/// that only warn at startup.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PlaybookLimits {
+    /// Refused at startup: match settings, VPN scope, blackhole gate and holds.
+    pub refused: Vec<String>,
+    /// Enforced FlowSpec TTL conflicts with admission limits.
+    pub ttl: Vec<String>,
+    /// Observing TTL conflicts and inherited unban holds; warnings at startup.
+    pub warnings: Vec<String>,
+}
+
+impl PlaybookLimits {
+    /// Refusals for a check against the running limits.
+    fn running_errors(&self) -> impl Iterator<Item = String> + '_ {
+        self.refused
+            .iter()
+            .chain(&self.ttl)
+            .map(String::as_str)
+            .map(running_limit_message)
+    }
+
+    /// Warnings for a check against the running limits.
+    fn running_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.warnings
+            .iter()
+            .map(String::as_str)
+            .map(running_limit_message)
+    }
+
+    /// Whether this set already reports the same issue text. The text holds
+    /// the limit, so equal text means equal limit.
+    fn reports(&self, issue: &str) -> bool {
+        self.refused.iter().any(|seen| seen == issue)
+            || self.ttl.iter().any(|seen| seen == issue)
+            || self.warnings.iter().any(|seen| seen == issue)
+    }
+}
+
+/// Errors and warnings for a save, check, preview or reload: the running
+/// limits and, when available, the limits in `prefixd.yaml` for the next start.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PlaybookChecks {
+    /// Running refusals and next-start refusals not already reported for the
+    /// running limits.
+    pub errors: Vec<String>,
+    /// Running warnings and next-start warnings not already reported for the
+    /// running limits.
+    pub warnings: Vec<String>,
+    /// The next-start warnings in `warnings`, for logging after a reload.
+    pub next_start_warnings: Vec<String>,
+}
+
+fn running_limit_message(error: &str) -> String {
+    format!("{error} (running limit; a change in prefixd.yaml needs a restart)")
+}
+
+fn next_start_limit_message(error: &str) -> String {
+    format!("after the next restart (prefixd.yaml): {error}")
+}
+
 impl Playbooks {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         Self::from_yaml(&std::fs::read_to_string(path)?)
@@ -456,13 +519,91 @@ impl Playbooks {
             errors.push("blackhole playbooks cannot use a VPN automatic default scope".into());
         }
 
-        if let Err(error) =
-            crate::guardrails::check_blackhole_playbooks(settings, speaker.blackhole_lease, self)
-        {
-            errors.push(error.to_string());
-        }
+        errors.extend(
+            crate::guardrails::blackhole_playbook_errors(settings, speaker.blackhole_lease, self)
+                .into_iter()
+                .map(|message| crate::error::PrefixdError::Config(message).to_string()),
+        );
         errors.extend(self.unban_hold_errors(settings));
         errors
+    }
+
+    /// The one place every playbook limit check is collected: settings- and
+    /// speaker-dependent refusals, admission TTL conflicts, and startup-only
+    /// warnings. Startup, `--check`, reload and the dashboard save and check
+    /// all use this instead of calling the pieces separately.
+    pub fn check_limits(
+        &self,
+        settings: &crate::config::Settings,
+        speaker: crate::bgp::SpeakerCapabilities,
+    ) -> PlaybookLimits {
+        let mut ttl = Vec::new();
+        let mut warnings = Vec::new();
+        for (observing, issue) in self.ttl_issues(settings) {
+            if observing {
+                warnings.push(issue);
+            } else {
+                ttl.push(issue);
+            }
+        }
+        warnings.extend(self.unban_hold_warnings(settings));
+        PlaybookLimits {
+            refused: self.check_settings(settings, speaker),
+            ttl,
+            warnings,
+        }
+    }
+
+    /// Checks against the running limits and, when given, the limits in
+    /// `prefixd.yaml` for the next start, labelled for callers. A next-start
+    /// issue whose text the running limits already report is not repeated:
+    /// the text holds the limit, so equal text means equal limit.
+    pub fn check_limits_for(
+        &self,
+        running_books: &Playbooks,
+        running_settings: &crate::config::Settings,
+        next: Option<&crate::config::Settings>,
+        speaker: crate::bgp::SpeakerCapabilities,
+    ) -> PlaybookChecks {
+        let running = self.check_limits(running_settings, speaker);
+        let mut checks = PlaybookChecks {
+            errors: running.running_errors().collect(),
+            warnings: running.running_warnings().collect(),
+            next_start_warnings: Vec::new(),
+        };
+        let Some(next) = next else {
+            return checks;
+        };
+        let next_speaker = {
+            let configured = crate::config::configured_capabilities(next);
+            if next.bgp.mode == running_settings.bgp.mode {
+                speaker.stricter(configured)
+            } else {
+                configured
+            }
+        };
+        let next_limits = self.check_limits(next, next_speaker);
+        let running_under_next = running_books.check_limits(next, next_speaker);
+        for issue in &next_limits.refused {
+            if running.reports(issue) {
+                continue;
+            }
+            if running_under_next.reports(issue) {
+                let warning = next_start_limit_message(issue);
+                checks.next_start_warnings.push(warning.clone());
+                checks.warnings.push(warning);
+            } else {
+                checks.errors.push(next_start_limit_message(issue));
+            }
+        }
+        for issue in next_limits.ttl.iter().chain(&next_limits.warnings) {
+            if !running.reports(issue) {
+                let warning = next_start_limit_message(issue);
+                checks.next_start_warnings.push(warning.clone());
+                checks.warnings.push(warning);
+            }
+        }
+        checks
     }
 
     /// Checks the step admission selects; later steps never run. Each narrowed
@@ -509,15 +650,6 @@ impl Playbooks {
             }
         }
         issues
-    }
-
-    pub(crate) fn ttl_errors(
-        &self,
-        settings: &crate::config::Settings,
-    ) -> impl Iterator<Item = String> {
-        self.ttl_issues(settings)
-            .into_iter()
-            .filter_map(|(observing, issue)| (!observing).then_some(issue))
     }
 
     /// A playbook override must fit the only step that runs, and a blackhole
@@ -1015,6 +1147,34 @@ impl Playbooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_backend_next_start_keeps_live_capabilities_when_stricter() {
+        let books = Playbooks::from_yaml(
+            "playbooks:\n  - name: rtbh\n    match: {vector: udp_flood}\n    steps:\n      - {action: blackhole, ttl_seconds: 120}\n",
+        )
+        .unwrap();
+        let mut next: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        next.bgp.mode = crate::config::BgpMode::Mock;
+        next.mode = crate::config::OperationMode::Enforced;
+        next.blackhole.enabled = true;
+        next.blackhole.leased = true;
+        next.blackhole.next_hop_ipv4 = Some("192.0.2.1".parse().unwrap());
+        let mut running = next.clone();
+        running.mode = crate::config::OperationMode::DryRun;
+
+        let mut live = crate::config::configured_capabilities(&next);
+        live.blackhole_lease = false;
+        let checks = books.check_limits_for(&books, &running, Some(&next), live);
+        assert!(checks.errors.is_empty(), "{checks:?}");
+        assert_eq!(checks.warnings.len(), 1, "{checks:?}");
+        assert!(
+            checks.warnings[0].contains("after the next restart (prefixd.yaml):")
+                && checks.warnings[0].contains("injection lease"),
+            "{checks:?}"
+        );
+    }
 
     fn valid_playbook() -> Playbook {
         Playbook {

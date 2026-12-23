@@ -1,5 +1,6 @@
 //! Lifecycle database budgets against PostgreSQL: client bounds, server
 //! cleanup, pooled settings and the absolute lifetime deadline.
+use super::postgres_server::{EVENT_WAIT, with_frozen_client};
 use super::turn_tests::postgres;
 use super::*;
 use crate::AppState;
@@ -20,6 +21,21 @@ const LIFETIME_APP: &str = "prefixd-budget-lifetime-test";
 const POP: &str = "budget-pop";
 const ORIGINAL_STATEMENT_TIMEOUT_MS: i64 = 4321;
 const ORIGINAL_LOCK_TIMEOUT_MS: i64 = 5432;
+
+/// Let PostgreSQL end the statement. Charge a known, nonzero interval to
+/// the blocked phase so its elapsed-time log is still exercised.
+async fn server_timeout<T>(pool: &PgPool, work: impl Future<Output = T>) -> T {
+    with_frozen_client(async {
+        tokio::pin!(work);
+        tokio::select! {
+            _ = &mut work => panic!("operation finished before reaching the lock"),
+            _ = super::turn_tests::lock_waiter(pool, "%mitigations%") => {}
+        }
+        tokio::time::advance(Duration::from_secs(1)).await;
+        work.await
+    })
+    .await
+}
 
 async fn lifecycle_pool(main: &PgPool, application: &str) -> PgPool {
     sqlx::postgres::PgPoolOptions::new()
@@ -85,11 +101,10 @@ async fn original_pool_settings(pool: &PgPool) {
                 (SELECT setting::bigint FROM pg_settings WHERE name = 'lock_timeout')",
     )
     .fetch_one(pool);
-    let (probe, statement_timeout, lock_timeout) =
-        tokio::time::timeout(Duration::from_secs(5), query)
-            .await
-            .expect("the lifecycle pool must remain usable")
-            .unwrap();
+    let (probe, statement_timeout, lock_timeout) = tokio::time::timeout(EVENT_WAIT, query)
+        .await
+        .expect("the lifecycle pool must remain usable")
+        .unwrap();
     assert_eq!(probe, 1);
     assert_eq!(statement_timeout, ORIGINAL_STATEMENT_TIMEOUT_MS);
     assert_eq!(lock_timeout, ORIGINAL_LOCK_TIMEOUT_MS);
@@ -116,7 +131,7 @@ async fn wait_on_lock(pool: &PgPool, blocker: i32, application: &str, pattern: &
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), waiting)
+    tokio::time::timeout(EVENT_WAIT, waiting)
         .await
         .unwrap_or_else(|_| panic!("no statement blocked by {blocker} matched {pattern}"));
 }
@@ -139,7 +154,7 @@ async fn wait_app_idle(pool: &PgPool, application: &str) {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(8), waiting)
+    tokio::time::timeout(EVENT_WAIT, waiting)
         .await
         .unwrap_or_else(|_| panic!("server work for {application} was not cleaned up"));
 }
@@ -530,17 +545,20 @@ async fn withdrawal_server_statement_timeout_is_logged_once() {
         .await
         .unwrap();
     let (logs, _capture) = capture_timeouts();
-    let result = crate::domain::request_withdrawal_at(
-        repo.as_ref(),
-        &row,
-        false,
-        "operator",
-        "alice",
-        "withdraw".into(),
-        true,
-        None,
-        chrono::Utc::now(),
-        None,
+    let result = server_timeout(
+        &pool,
+        crate::domain::request_withdrawal_at(
+            repo.as_ref(),
+            &row,
+            false,
+            "operator",
+            "alice",
+            "withdraw".into(),
+            true,
+            None,
+            chrono::Utc::now(),
+            None,
+        ),
     )
     .await;
     assert!(
@@ -574,9 +592,11 @@ async fn lifetime_server_lock_timeout_is_logged_once() {
         .await
         .unwrap();
     let (logs, _capture) = capture_timeouts();
-    let result =
-        crate::domain::extend_flowspec_lifetime(&state, id, 600, "alice".into(), "ongoing".into())
-            .await;
+    let result = server_timeout(
+        &pool,
+        crate::domain::extend_flowspec_lifetime(&state, id, 600, "alice".into(), "ongoing".into()),
+    )
+    .await;
     assert!(
         matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)),
         "{result:?}"

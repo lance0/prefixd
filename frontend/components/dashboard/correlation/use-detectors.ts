@@ -15,7 +15,8 @@ export interface Detectors {
   isCut: boolean
   /** The first answer is on its way. */
   isLoading: boolean
-  error: Error | undefined
+  /** One of the reads failed or takes too long. */
+  isOld: boolean
   retry: () => void
 }
 
@@ -25,8 +26,8 @@ const NONE: string[] = []
 export function useDetectors(config: CorrelationConfig): Detectors {
   const day = useDayOfReports()
   const confirming = useCorroboratorActivity()
-  const today = day.error ? undefined : day.data
-  const signals = confirming.error ? undefined : confirming.data
+  const today = day.isOld ? undefined : day.data
+  const signals = confirming.isOld ? undefined : confirming.data
 
   const detectors = useMemo(
     () => detectorsOf(config, [...(today?.events ?? []).map(({ source }) => source), ...(signals ?? []).map(({ source }) => source)]),
@@ -36,15 +37,15 @@ export function useDetectors(config: CorrelationConfig): Detectors {
   const seen = new Set(today?.events.map(({ source }) => source))
   const silent = today ? detectors.filter((detector) => !isConfirming(detector) && !seen.has(detector.name)).map(({ name }) => name) : NONE
   const newest = useNewestReports(silent.length > 0 ? silent : null)
-  // Without the day an earlier answer is still there, and nothing says how old it is.
-  const reads = { day: today, confirming: signals, newest: today && !newest.error ? newest.data : undefined }
+  // Without the day nobody asks for the newest reports, and an earlier answer is still there.
+  const reads = { day: today, confirming: signals, newest: today && !newest.isOld ? newest.data : undefined }
 
   return {
     rows: detectors.map((detector) => ({ ...detector, activity: activityOf(detector, reads, today?.start ?? 0) })),
     reports: today?.events,
     isCut: today?.has_more ?? false,
     isLoading: day.isLoading || confirming.isLoading || newest.isLoading,
-    error: day.error ?? confirming.error ?? newest.error,
+    isOld: day.isOld || confirming.isOld || newest.isOld,
     retry: () => { void Promise.all([day.mutate(), confirming.mutate(), newest.mutate()]) },
   }
 }

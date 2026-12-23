@@ -107,6 +107,9 @@ none||Shapes=OneShape Rules={1} Lease=TRUE
 none||Shapes=OneShape Rules={1} Upgrade=TRUE
 old holder||Budget=0 Rules={1}
 none||Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8
+none||Budget=0 Shapes=OneShape Rules={1} TTL=2 SecondTTL=4 Age=7 Horizon=8 Witness=TRUE
+none||Budget=0 Shapes=OneShape Rules={1} TTL=4 SecondTTL=2 Age=7 Horizon=8 Witness=TRUE
+none||Budget=0 Shapes=OneShape Rules={1} Witness=TRUE
 END
 
 # Every action in Input, Work and Next must generate a successor.
@@ -143,6 +146,9 @@ minimum|Paced|Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8
 unknown lease|LeaseRaisesStored|Rules={1} Lease=TRUE
 rule lock|LandsAsDecided|Rules={1}
 step|RightDeadline|Budget=0 Rules={1} Age=5 Horizon=6
+latest stop|RightDeadline|Budget=0 Shapes=OneShape Rules={1} TTL=2 SecondTTL=4 Age=7 Horizon=8 Witness=TRUE
+shortest ttl|RightDeadline|Budget=0 Shapes=OneShape Rules={1} TTL=4 SecondTTL=2 Age=7 Horizon=8 Witness=TRUE
+event order|RightHolder|Budget=0 Shapes=OneShape Rules={1} Witness=TRUE
 check again|NotAfterEnd|Rules={1}
 check again|NotPastDeadline|Budget=0 Rules={1}
 check again|NotPaused|Rules={1}
@@ -170,6 +176,7 @@ decide locked|UnbanSpares|Rules={1}
 read again|ResultTable|Rules={1}
 own rules|ResultTable|Budget=0 Rules={1}
 last writer|LastKeepsTTL|Rules={1}
+stored end|LastKeepsTTL|Rules={1}
 kept ids|SameAnswer|Budget=0 Rules={1}
 replay sets|SameAnswer|Budget=0 Rules={1}
 replay plans|SameAnswer|Budget=0 Rules={1}

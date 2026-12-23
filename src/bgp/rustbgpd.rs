@@ -127,6 +127,14 @@ impl RustBgpdAnnouncer {
         prepare(config, &bearer_token(config)?).map(drop)
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_announcer() -> Self {
+        Self::new(
+            Endpoint::from_static("http://127.0.0.1:1").connect_lazy(),
+            None,
+        )
+    }
+
     /// Startup contract check: refuse a daemon older than 0.88.0, or one whose
     /// version cannot be read, before any intent is read or written.
     async fn require_minimum_version(&self) -> anyhow::Result<()> {

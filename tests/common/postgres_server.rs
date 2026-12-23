@@ -15,6 +15,25 @@ use std::time::Duration;
 use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres;
 
+/// Hang guard for positive observations, never a deadline under test.
+pub(crate) const EVENT_WAIT: Duration = Duration::from_secs(30);
+
+/// Spend client time only through explicit advances. PostgreSQL timers still
+/// run in real time. The blocking task prevents Tokio from auto-advancing on
+/// socket I/O and doubles as a wall-clock guard if the exchange stalls.
+pub(crate) async fn with_frozen_client<T>(work: impl Future<Output = T>) -> T {
+    let (release, parked) = std::sync::mpsc::channel::<()>();
+    let watchdog = tokio::task::spawn_blocking(move || parked.recv_timeout(EVENT_WAIT));
+    tokio::time::pause();
+    let result = tokio::select! {
+        result = work => result,
+        _ = watchdog => panic!("database exchange stalled for {EVENT_WAIT:?}"),
+    };
+    tokio::time::resume();
+    drop(release);
+    result
+}
+
 /// Image tag for disposable PostgreSQL fixtures. An empty value counts as unset.
 pub fn postgres_tag() -> String {
     std::env::var("PREFIXD_TEST_POSTGRES_TAG")
@@ -111,7 +130,7 @@ async fn start_shared_server(migrate: MigrateTemplate) -> SharedServer {
 async fn connect_admin(base_url: &str) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
         .max_connections(1)
-        .acquire_timeout(Duration::from_secs(10))
+        .acquire_timeout(EVENT_WAIT)
         .connect(&format!("{base_url}/postgres"))
         .await
 }

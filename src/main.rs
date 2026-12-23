@@ -188,10 +188,14 @@ async fn main() -> anyhow::Result<()> {
     // Fence before any speaker connection: without the lock, run in standby (ADR 042).
     let owner = binding.owner();
     let fence_key = fence::fence_lock_key(&owner);
+    let startup_config_sources = config.take_startup_sources();
+    let inventory = Arc::new(config.inventory);
     let (controller_fence, _fence_task) = fence::start_controller(
         fence_options,
         fence_key,
         &config.settings.safelist.prefixes,
+        repo.clone(),
+        inventory.clone(),
         fence::POLL_INTERVAL,
         fence::CHECK_INTERVAL,
     )
@@ -229,13 +233,12 @@ async fn main() -> anyhow::Result<()> {
     // settings or the lease gate refuse (ADR 027).
     let playbook_errors = config
         .playbooks
-        .check_settings(&config.settings, announcer.capabilities());
+        .check_limits(&config.settings, announcer.capabilities())
+        .refused;
     if !playbook_errors.is_empty() {
         anyhow::bail!("playbooks.yaml: {}", playbook_errors.join("; "));
     }
-    config
-        .playbooks
-        .log_warnings(&config.settings, &config.inventory);
+    config.playbooks.log_warnings(&config.settings, &inventory);
     // Recover a live generation before admitting leased writes (ADR 027).
     let lease = if let Some(seconds) = lease_seconds {
         let keeper = prefixd::domain::LeaseKeeper::new(owner.clone(), seconds)
@@ -305,10 +308,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Build app state from the exact bytes startup loaded; the constructor
     // drops those bytes once their revisions are made.
-    let startup_config_sources = config.take_startup_sources();
     let state = AppState::with_loaded_config(
         config.settings.clone(),
-        config.inventory,
+        Arc::unwrap_or_clone(inventory),
         config.playbooks,
         repo.clone(),
         announcer.clone(),
@@ -325,16 +327,6 @@ async fn main() -> anyhow::Result<()> {
         Some(lease) => state.with_lease(lease)?,
         None => state,
     };
-
-    let deadline = tokio::time::Instant::now() + prefixd::bgp::GUARDED_RPC_DEADLINE;
-    match state.protection_warnings(deadline).await {
-        Some(warnings) => {
-            for warning in warnings {
-                tracing::warn!("{warning}");
-            }
-        }
-        None => tracing::warn!("customer protection coverage unknown: safelist unavailable"),
-    }
 
     // Recover durable diversion obligations before accepting manual mutations.
     prefixd::scrubber::ScrubberController::check_startup(&state).await?;

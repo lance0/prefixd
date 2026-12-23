@@ -150,9 +150,17 @@ async fn configured(
         PgConnectOptions::from_str(&ctx.state.settings.storage.connection_string).unwrap();
     let key = fence_lock_key(&binding.owner());
     let (fence, task) = if fenced {
-        let (fence, task) = start_controller(options, key, prefixes, poll, check)
-            .await
-            .unwrap();
+        let (fence, task) = start_controller(
+            options,
+            key,
+            prefixes,
+            ctx.repo.clone(),
+            Arc::new(test_inventory()),
+            poll,
+            check,
+        )
+        .await
+        .unwrap();
         (fence, Some(task))
     } else {
         (Arc::new(ControllerFence::new(true)), None)
@@ -521,6 +529,66 @@ async fn takeover_waits_for_open_safelist_delete_and_does_not_reimport() {
     assert!(standby.mutations() > 0);
 }
 
+async fn promotion_logs(already_stored: bool, invalid: bool) -> String {
+    let ctx = TestContext::new().await;
+    let mut active = start(&ctx, true, SLOW, SLOW).await;
+    let prefix = "203.0.113.0/24";
+    if already_stored {
+        ctx.repo
+            .insert_safelist(prefix, "operator", None)
+            .await
+            .unwrap();
+    }
+    let logs = common::log_capture::CapturedLogs::default();
+    let _guard = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    let standby = configured(
+        &ctx,
+        true,
+        Duration::from_millis(100),
+        SLOW,
+        &[prefix.into()],
+    )
+    .await;
+    assert!(!standby.fence.is_active());
+    if invalid {
+        ctx.repo
+            .insert_safelist("invalid", "operator", None)
+            .await
+            .unwrap();
+    }
+    active.task.take().unwrap().abort();
+    standby.wait_until(true, Duration::from_secs(2)).await;
+    logs.text()
+}
+
+#[tokio::test]
+async fn promotion_warns_once_for_new_or_existing_customer_exemption() {
+    for stored in [false, true] {
+        let logs = promotion_logs(stored, false).await;
+        assert_eq!(
+            logs.matches("safelist covers all addresses of 1 customer")
+                .count(),
+            1,
+            "{logs}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn promotion_warns_but_still_activates_on_invalid_stored_prefix() {
+    let logs = promotion_logs(false, true).await;
+    assert!(logs.contains("invalid stored safelist prefix"), "{logs}");
+    assert!(
+        logs.contains("customer protection coverage unknown"),
+        "{logs}"
+    );
+}
+
 #[tokio::test]
 async fn failed_initial_import_never_serves_a_partial_safelist() {
     let ctx = TestContext::new().await;
@@ -547,6 +615,8 @@ async fn failed_initial_import_never_serves_a_partial_safelist() {
             options,
             key,
             &["192.0.2.1/32".into(), EXEMPT.into()],
+            ctx.repo.clone(),
+            Arc::new(test_inventory()),
             SLOW,
             SLOW
         )

@@ -3,6 +3,26 @@ import type { ConnectionState } from "@/hooks/use-websocket-types"
 /** Data older than this, by browser receipt time, is shown as stale. */
 export const STALE_AFTER_MS = 15_000
 
+/** How long an answer may take after the page came into view, or after a view first showed what was read before. */
+const ON_ITS_WAY_MS = 3_000
+
+let inViewSince = -Infinity
+
+if (typeof document !== "undefined") document.addEventListener("visibilitychange", () => { inViewSince = performance.now() })
+
+/**
+ * False while the answers can still be on their way: a hidden page asks for nothing,
+ * so that what it has is old when it comes back says nothing about the controller.
+ */
+export function hadTimeToAnswer(since = -Infinity): boolean {
+  return typeof document === "undefined" || (document.visibilityState !== "hidden" && performance.now() - Math.max(inViewSince, since) > ON_ITS_WAY_MS)
+}
+
+/** Whether an answer of this age is no longer about now, and the next one failed or takes too long. */
+export function isLate(ageMs: number, hasFailed = false, since?: number): boolean {
+  return ageMs > STALE_AFTER_MS && (hasFailed || hadTimeToAnswer(since))
+}
+
 /** Browser receipt of API data, recorded by every GET so a frozen screen never reads as live. */
 export interface ApiReceipt {
   /** performance.now() at the last successful GET response, or null before the first. */
@@ -24,8 +44,9 @@ export function recordApiResponse(ok: boolean) {
   publish(ok ? { lastSuccessAt: performance.now(), failing: false } : { ...receipt, failing: true })
 }
 
-/** Clears the module-wide receipt between tests. */
+/** Clears what is module-wide here between tests. */
 export function resetApiReceipt() {
+  inViewSince = -Infinity
   publish(initialReceipt)
 }
 
@@ -57,7 +78,7 @@ export function dataFreshness(connection: ConnectionState, api: ApiReceipt, now:
   const ageMs = api.lastSuccessAt === null ? null : Math.max(0, now - api.lastSuccessAt)
   const waited = now - (api.lastSuccessAt ?? startedAt)
 
-  if (waited > STALE_AFTER_MS) return { state: api.failing ? "offline" : "stale", ageMs }
+  if (isLate(waited, api.failing)) return { state: api.failing ? "offline" : "stale", ageMs }
 
   if (api.lastSuccessAt === null) return { state: api.failing ? "offline" : "connecting", ageMs }
 

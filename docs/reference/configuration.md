@@ -1056,16 +1056,17 @@ sources:
 - Turn it on only for a source that sends an unban or a resolve. Otherwise each
   attack stays open until its [maximum age](#timers). Alertmanager needs
   `send_resolved: true`, which prefixd cannot see.
-- A ban opens an attack only if it has an event ID and is neither recorded
-  during a pause nor outgoing only. Bans stored before the setting was on open
-  none.
+- A ban needs an event ID to open an attack. Paused, outgoing-only and
+  `attack_already_ended` reports open none. Neither do bans stored before
+  the setting was on.
 - An attack ends with the detector's unban or resolve, when a person withdraws
   its last live rule, when a safelist entry covers the address, when the setting
   is turned off, at the maximum age, or when the controller restarts in the
   other operation mode. An ended attack never opens again.
-- An end covers every stored ban it applies to, also one whose answer is still
-  missing. An end with the same event ID and address as a ban that arrives up to 24
-  hours later closes that attack from the start.
+- An unban covers every stored attack it selects, including one whose answer
+  is still missing. Even with this setting off, a matching unban received up
+  to 24 hours before the ban prevents it from creating or extending a rule.
+  See [late detector reports](../how-to/upgrading.md#late-detector-reports).
 - Entries from `safelist.prefixes` end attacks when a controller first takes the
   fence, before it accepts bans.
 - A safelist entry does not end an attack whose ban another POP is storing at
@@ -2239,6 +2240,17 @@ their FlowSpec TTLs are not held to these limits. Blackholes have a separate
 dry-run mode. An observing playbook only warns. Startup warns about these
 FlowSpec conflicts instead of disabling other playbooks. For a detector
 that reports only once, [cover its ban window](../how-to/detectors/fastnetmon.md#cover-the-community-ban-window).
+
+Reload, checks and playbook saves also check the limits the next start will use in
+`prefixd.yaml` (`timers`, `guardrails` and `blackhole`), and refuse a playbook
+the next start would refuse. Failures say whether the running limits or
+`after the next restart (prefixd.yaml)` failed; an issue the running limits
+already report is not repeated for the next start, and a next-start refusal is
+a warning when the running playbooks already have the same issue under those
+limits, so playbooks can be repaired one at a time while an unrelated edit is
+not blocked. A FlowSpec TTL conflict only warns there, as it does at startup.
+When `prefixd.yaml` cannot be read or parsed, the save still succeeds and
+returns a warning; reload already requires `prefixd.yaml`.
 
 Startup, reload, `--check` and `PUT` also warn about a `discard` or `blackhole`
 playbook that sets no constraint besides `vector` and `scope`, because it

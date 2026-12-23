@@ -153,6 +153,7 @@ fn judge_playbook(
         source: event.source.clone(),
         victim_ip: crate::domain::canonical_destination(&event.victim_ip)
             .unwrap_or_else(|_| event.victim_ip.clone()),
+        direction: ban.observing.direction,
         vector: event.attack_vector(),
         observed_at: ban.observing.at,
         checked_at: live.map(|live| live.now.read_at),

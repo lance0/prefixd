@@ -1,4 +1,4 @@
-//! Operator withdrawal database budget: one allowance per lifecycle acquisition,
+//! Withdrawal database budget: one allowance per lifecycle acquisition,
 //! one fence turn per bulk request, and no speaker delete after exhaustion.
 use super::*;
 use crate::api::auth::{AuthPrincipal, Credential, Principal};
@@ -14,6 +14,8 @@ use crate::domain::{
 use sqlx::postgres::PgPool;
 use std::task::Poll;
 use std::time::Duration;
+
+mod unban;
 
 const REASON: &str = "operator review";
 

@@ -1,6 +1,6 @@
 import { speakerEvidence, type SpeakerEvidence, type SpeakerInventoryEvidence } from "@/hooks/use-speaker-evidence"
 import { liveMitigationStatus, type HealthResponse, type Mitigation, type WithdrawalPending } from "./api"
-import { STALE_AFTER_MS, type FreshnessState } from "./freshness"
+import { hadTimeToAnswer, isLate, type FreshnessState } from "./freshness"
 import { durationWords } from "./rule-words"
 
 /** Where a rule stands. Listed in the order they are checked; the first match decides the row. */
@@ -39,7 +39,7 @@ export interface RuleStateContext {
    * `page` alone is not enough: it counts any answer from the controller, so a
    * rule list that keeps failing beside a working health read still looks live.
    */
-  freshness: { page: FreshnessState; rowsAgeMs: number | null }
+  freshness: { page: FreshnessState; rowsAgeMs: number | null; rowsFailed?: boolean }
   /** Controller time, from `controllerNow`. */
   now: number
   formatTime: (value: string) => string
@@ -57,8 +57,8 @@ export const SPEAKER_READ_MAX_AGE_MS = 75_000
 const NOTHING_SENT = "Added in dry run; nothing was sent."
 const ASSUME_ARRIVING = "Assume the traffic still arrives."
 
-export function rowsAreStale({ page, rowsAgeMs }: RuleStateContext["freshness"]): boolean {
-  return page === "stale" || page === "offline" || rowsAgeMs === null || rowsAgeMs > STALE_AFTER_MS
+export function rowsAreStale({ page, rowsAgeMs, rowsFailed }: RuleStateContext["freshness"]): boolean {
+  return page === "stale" || page === "offline" || rowsAgeMs === null || isLate(rowsAgeMs, rowsFailed)
 }
 
 /** The same evidence, for a record that is not from the read of the live rules. `isOld` is about the read that it is from. */
@@ -115,7 +115,7 @@ function pendingState(mitigation: Mitigation, pending: WithdrawalPending, contex
 }
 
 function speakerReadIsOld({ speakerEvidence: { speaker }, now }: RuleStateContext): boolean {
-  return speaker.state === "ready" && !(now - Date.parse(speaker.read_at) <= SPEAKER_READ_MAX_AGE_MS)
+  return speaker.state === "ready" && !(now - Date.parse(speaker.read_at) <= SPEAKER_READ_MAX_AGE_MS) && hadTimeToAnswer()
 }
 
 /** The speaker read as evidence, which then says "not yet" for a rule that the read cannot speak for. */

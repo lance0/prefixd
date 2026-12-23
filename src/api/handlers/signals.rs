@@ -27,7 +27,7 @@ use crate::error::{ApiErrorCode, PrefixdError};
 
 use super::{
     AnnouncementOutcome, AppError, ErrorResponse, EventResponse, EventRuleOutcome, UnbanSelection,
-    clamp_limit, decode_list_cursor, default_limit, encode_list_cursor, handle_ban, handle_unban,
+    clamp_limit, decode_list_cursor, default_limit, encode_list_cursor, handle_unban,
     handle_unban_with_selection, parse_date_range,
 };
 
@@ -396,7 +396,7 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     request_body = AlertmanagerWebhookPayload,
     responses(
         (status = 200, description = "Alerts processed. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
-        (status = 503, description = "A ban or unban encountered a server error; per-alert results identify it and a resend is safe", body = AlertmanagerWebhookResponse),
+        (status = 503, description = "At least one alert needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one", body = AlertmanagerWebhookResponse),
         (status = 400, description = "Malformed payload"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `alertmanager`"),
@@ -446,12 +446,11 @@ async fn ingest_alertmanager_inner(
     let mut results = Vec::with_capacity(payload.alerts.len());
     let mut processed = 0u32;
     let mut failed = 0u32;
-    // Server failures need a resend. Admitted bans deduplicate; unapplied bans
-    // retry and unbans reuse their pending withdrawal intent.
     let mut retry = false;
 
+    let mut wait_until = None;
     for (index, alert) in payload.alerts.into_iter().enumerate() {
-        match process_alertmanager_alert(&state, &grant, &alert, index).await {
+        match process_alertmanager_alert(&state, &grant, &alert, index, &mut wait_until).await {
             Ok(result) => {
                 processed += 1;
                 results.push(result);
@@ -462,7 +461,7 @@ async fn ingest_alertmanager_inner(
                 details,
             }) => {
                 failed += 1;
-                retry |= code.status().is_server_error();
+                retry |= super::retry_ingest(code);
                 results.push(AlertmanagerAlertResult {
                     announcement_outcome: None,
                     index,
@@ -531,6 +530,7 @@ async fn process_alertmanager_alert(
     grant: &SourceGrant,
     alert: &AlertmanagerAlert,
     index: usize,
+    wait_until: &mut Option<tokio::time::Instant>,
 ) -> Result<AlertmanagerAlertResult, AlertError> {
     let vector_str = extract_vector(&alert.labels).ok_or_else(|| {
         AlertError::validation("missing vector: neither labels.vector nor labels.alertname present")
@@ -612,7 +612,15 @@ async fn process_alertmanager_alert(
             let unban = async {
                 let turn = state.fence.begin_turn().map_err(AppError)?;
                 let episode = UnbanSelection::Episode;
-                handle_unban_with_selection(state.clone(), grant, input, episode, turn).await
+                handle_unban_with_selection(
+                    state.clone(),
+                    grant,
+                    input,
+                    episode,
+                    turn,
+                    tokio::time::Instant::now(),
+                )
+                .await
             };
             match unban.await {
                 // `withdrawn`, `unban_deferred` or `no_active_mitigation`, as the unban answered.
@@ -634,7 +642,15 @@ async fn process_alertmanager_alert(
                 }
             }
         }
-        _ => match handle_ban(state.clone(), grant, input).await {
+        _ => match super::handle_ban_with_adapter(
+            state.clone(),
+            grant,
+            input,
+            super::BanMapping::Direct,
+            wait_until,
+        )
+        .await
+        {
             Ok((_status, Json(resp))) => Ok(AlertmanagerAlertResult {
                 announcement_outcome: resp.announcement_outcome,
                 index,
@@ -907,7 +923,7 @@ fn fastnetmon_direction(details: Option<&FastNetMonAttackDetails>) -> Option<Dir
         (status = 403, description = "The credential is not bound to `fastnetmon` (host alerts) or `fastnetmon-hostgroup` (any other `alert_scope`)"),
         (status = 422, description = "Guardrail refusal, including every detector prefix admission check. `details.renewed` names a smaller rule that was renewed instead of expiring"),
         (status = 500, description = "An unexpected server error, such as a stored row that cannot be decoded"),
-        (status = 503, description = "The database failed or ran out of time, the controller is in standby or draining, or an unban's delete is unconfirmed. A resend is safe"),
+        (status = 503, description = "The database or local blackhole inventory is unavailable (storage_unavailable), admission changed (ban_admission_changed), the controller is in standby or draining, or an unban is incomplete. Resend the same attack ID"),
     )
 )]
 pub async fn ingest_fastnetmon(
@@ -1054,6 +1070,7 @@ async fn ingest_fastnetmon_inner(
                 &grant,
                 input,
                 super::BanMapping::FastNetMon(&payload.action),
+                &mut None,
             )
             .await
         }
@@ -1186,6 +1203,7 @@ async fn ingest_fastnetmon_hostgroup(
                 grant,
                 input,
                 super::BanMapping::FastNetMon(&payload.action),
+                &mut None,
             )
             .await
         }
@@ -1200,13 +1218,16 @@ async fn ingest_fastnetmon_hostgroup(
             // holds the lock until its event is stored, so this waits for it
             // instead of missing it. The shared unban path takes the lock
             // again; a ban seen here is already committed.
-            let ban = {
+            let start = tokio::time::Instant::now();
+            let ban = tokio::time::timeout_at(start + super::UNBAN_STORAGE_TIMEOUT, async {
                 let _lifecycle = state.mitigation_lock.lock().await;
                 state
                     .repo
                     .find_ban_event_by_external_id(grant.source(), &external_id)
                     .await
-            };
+            })
+            .await
+            .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded));
             turn.ensure().map_err(AppError)?;
             let ban = ban.map_err(|error| {
                 tracing::warn!(%error, source = %grant.source(), "hostgroup unban ban lookup failed");
@@ -1227,7 +1248,8 @@ async fn ingest_fastnetmon_hostgroup(
                 ));
             };
             input.victim_ip = ban.victim_ip;
-            handle_unban_with_selection(state, grant, input, UnbanSelection::Episode, turn).await
+            handle_unban_with_selection(state, grant, input, UnbanSelection::Episode, turn, start)
+                .await
         }
         _ => Err(invalid(
             "a total-hostgroup alert's action must be \"ban\" or \"unban\"",
@@ -1317,7 +1339,7 @@ fn mapping_failure(error: &crate::correlation::MapError) -> (ApiErrorCode, Strin
     request_body(content = serde_json::Value, description = "Arbitrary JSON payload mapped via the adapter's JSONPath fields"),
     responses(
         (status = 200, description = "Events processed. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = WebhookResponse),
-        (status = 503, description = "A ban or unban encountered a server error; per-event results identify it. Stable source IDs preserve retry identity", body = WebhookResponse),
+        (status = 503, description = "At least one event needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Stable source IDs preserve retry identity", body = WebhookResponse),
         (status = 400, description = "Malformed payload or no mappable events"),
         (status = 401, description = "HMAC/bearer verification failed"),
         (status = 403, description = "A bearer credential is not bound to the adapter name"),
@@ -1453,14 +1475,15 @@ async fn ingest_webhook_inner(
     let mut results = Vec::with_capacity(mapped.len());
     let mut processed = 0u32;
     let mut failed = 0u32;
-    // Server failures need a resend; see the Alertmanager adapter.
     let mut retry = false;
 
+    let mut wait_until = None;
     for (index, mapped_event) in mapped.into_iter().enumerate() {
         match mapped_event {
             Err(e) => {
                 failed += 1;
                 let (code, message) = mapping_failure(&e);
+                retry |= super::retry_ingest(code);
                 results.push(WebhookEventResult {
                     rules: Vec::new(),
                     announcement_outcome: None,
@@ -1515,7 +1538,8 @@ async fn ingest_webhook_inner(
                     }
                     Err(AppError(e)) => {
                         failed += 1;
-                        retry |= e.status_code().is_server_error();
+                        let code = e.code();
+                        retry |= super::retry_ingest(code);
                         super::log_database_error(&e, "webhook event");
                         results.push(WebhookEventResult {
                             rules: Vec::new(),
@@ -1525,7 +1549,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: Some(e.public_message()),
-                            code: Some(e.code()),
+                            code: Some(code),
                             details: None,
                             reason: None,
                             warning: None,
@@ -1537,6 +1561,7 @@ async fn ingest_webhook_inner(
                     &grant,
                     input,
                     super::BanMapping::Webhook(&adapter, &compiled),
+                    &mut wait_until,
                 )
                 .await
                 {
@@ -1574,7 +1599,8 @@ async fn ingest_webhook_inner(
                     }
                     Err(AppError(e)) => {
                         failed += 1;
-                        retry |= e.status_code().is_server_error();
+                        let code = e.code();
+                        retry |= super::retry_ingest(code);
                         super::log_database_error(&e, "webhook event");
                         results.push(WebhookEventResult {
                             rules: Vec::new(),
@@ -1584,7 +1610,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: Some(e.public_message()),
-                            code: Some(e.code()),
+                            code: Some(code),
                             details: ErrorResponse::from_error(&e).details,
                             reason: None,
                             warning: None,
@@ -2473,7 +2499,7 @@ mod tests {
             input.confidence = Some(confidence);
             let grant = crate::api::auth::SourceGrant::for_test("typed-primary");
             for result in [
-                super::handle_ban(state.clone(), &grant, input.clone()).await,
+                super::super::handle_ban(state.clone(), &grant, input.clone()).await,
                 super::handle_unban(state.clone(), &grant, input).await,
             ] {
                 let error = match result {

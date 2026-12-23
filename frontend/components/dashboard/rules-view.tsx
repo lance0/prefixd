@@ -17,7 +17,7 @@ import { Button } from "@/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { useConfigInventory, useMitigation, usePops } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
-import { refreshInterval, useList, type ListSource } from "@/hooks/use-list"
+import { useList, type ListSource } from "@/hooks/use-list"
 import { steadyState } from "@/hooks/use-now"
 import { useNames, useSteady } from "@/hooks/use-overview"
 import { usePermissions } from "@/hooks/use-permissions"
@@ -25,8 +25,6 @@ import { useUrlFilters } from "@/hooks/use-url-filters"
 import { openAddRule } from "@/lib/add-rule"
 import { apiErrorMessage, formatRoutingScope, getAllMitigations, getMitigations, isNotFound, type Mitigation } from "@/lib/api"
 import { attackKey } from "@/lib/attack-rates"
-import { controllerNow } from "@/lib/controller-clock"
-import { STALE_AFTER_MS } from "@/lib/freshness"
 import { matchWords, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { forRecord } from "@/lib/rule-state"
 
@@ -128,10 +126,8 @@ function Rules() {
   const { data: popRows, error: popsError } = usePops()
   const list = useList(sourceOf(values), refusal === null ? values : null)
   const bulk = useBulkWithdraw(list.isOld ? undefined : list.rows)
-  // Of these rows, not of the live rules that the rest of the page reads. A longer list is read less often, which alone does not make it old.
-  const rowsAreOld = list.readAt === null || controllerNow() - Date.parse(list.readAt) - (list.interval - refreshInterval(0)) > STALE_AFTER_MS
   const rowOf = (rule: Mitigation, isOld: boolean) => ruleRow(rule, steadyState(rule, forRecord(context, isOld)), names)
-  const rows = useSteady((list.rows ?? NOTHING).map((rule) => rowOf(rule, rowsAreOld)))
+  const rows = useSteady((list.rows ?? NOTHING).map((rule) => rowOf(rule, list.isStale)))
 
   const listed = rows.find(({ id }) => id === selected)
   const linked = useMitigation((list.rows || list.error || refusal !== null) && !listed ? selected : null)
