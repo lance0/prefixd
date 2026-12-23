@@ -297,7 +297,9 @@ finds it changed and leaves the rule until its new deadline.
   step after the end. An unban that selects the rule waits for its lock and is not
   affected.
 - A ban whose COMMIT of a new rule is still in flight when its unban decides creates
-  that rule afterward. The attack has ended, so the rule is never renewed.
+  that rule afterward. The attack has ended, so the rule is never renewed. An
+  extension in flight is missed the same way if today's selection does not reach its
+  rule: that rule also keeps its deadline.
 - A safelist entry from another POP does not wait for this controller's lifecycle
   lock. It misses a ban whose event is not yet visible when its statement starts, also
   if that event commits before the entry. The attack can open, but no rule is renewed
@@ -336,14 +338,17 @@ the unban rolls back and starts over, because rules are locked in the order of t
 IDs. All attempts share the time limit of today. If it runs out before the COMMIT is
 sent, nothing is stored. The answer is then a retryable `503`.
 
-The unban then ends its attacks. In the same transaction it decides on each rule it
+The unban then ends its attacks. The ban with its own ID is one of them, whatever the
+vector of either is. In the same transaction it decides on each rule it
 selects today, and on each other rule those attacks hold that the same source created:
 
 - **Kept**, with its deadline, if another open or `unknown` attack lists it. A rule
   outside today's selection is also kept unless its last writer has a stored end, so
   the report that wrote it last keeps its TTL. An earlier report with a longer TTL can
   lose the rest of it, as today. The new answer is `rule_kept`.
-- **Withdrawn or held** under [ADR 036](036-unban-hold.md) otherwise, as today.
+- **Withdrawn or held** under [ADR 036](036-unban-hold.md) otherwise, as today. A
+  pending withdrawal wins over all of this: it keeps its identity and is retried, also
+  if it has already ended the attack that held the rule.
 
 | Attacks end | Result |
 | --- | --- |

@@ -1764,6 +1764,8 @@ on_both!(
     a_failed_delete_is_retried_and_nothing_else,
     a_pending_withdrawal_is_not_kept,
     an_unban_never_keeps_a_rule_for_its_own_ban,
+    an_unban_decides_on_the_rule_of_its_own_id,
+    the_end_of_an_attack_retries_a_pending_withdrawal,
     an_empty_id_ends_no_ban,
     an_unban_ends_only_attacks_of_the_last_day,
     a_new_rule_does_not_inherit_the_attacks_of_the_old_one,

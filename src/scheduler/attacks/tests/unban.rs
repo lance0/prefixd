@@ -84,6 +84,17 @@ impl World {
         stored.unwrap().unwrap()
     }
 
+    /// The operation of each finished withdrawal.
+    async fn withdrawn_by(&self) -> Vec<Value> {
+        let path = "/v1/audit?limit=100";
+        let audit = self.call("GET", path, Value::Null).await.1;
+        let entries = audit["entries"].as_array().unwrap().iter();
+        entries
+            .filter(|entry| entry["action"] == "withdraw")
+            .map(|entry| entry["details"]["operation_id"].clone())
+            .collect()
+    }
+
     fn deletes(&self, fail: bool) {
         self.speaker.fail_flowspec_deletes.store(fail, SeqCst);
     }
@@ -371,13 +382,7 @@ pub(super) async fn an_unban_ends_a_rule_only_with_its_last_attack(db: Db) {
         cases.map(move |case| (restart, case))
     });
     for (n, (restart, (sources, name, steps, expected))) in twice.enumerate() {
-        if let Db::Postgres(pool) = &db {
-            reset(pool).await;
-        }
-        let db = match &db {
-            Db::Mock(_) => Db::mock(),
-            Db::Postgres(pool) => Db::Postgres(pool.clone()),
-        };
+        let db = db.fresh().await;
         let tweak = |settings: &mut Settings| {
             roomy(settings);
             settings.correlation = correlation(sources);
@@ -654,14 +659,7 @@ pub(super) async fn a_pending_withdrawal_is_not_kept(db: Db) {
     assert_eq!(rules[0].status, crate::domain::MitigationStatus::Withdrawn);
     assert!(rules[1].is_active());
     // Its reason is still that of the person.
-    let audit = w.call("GET", "/v1/audit?limit=100", Value::Null).await.1;
-    let entries = audit["entries"].as_array().unwrap().iter();
-    let done: Vec<_> = entries
-        .filter(|entry| entry["action"] == "withdraw")
-        .collect();
-    assert_eq!(done.len(), 1, "{audit}");
-    let operation = json!(pending[0].operation_id);
-    assert_eq!(done[0]["details"]["operation_id"], operation);
+    assert_eq!(w.withdrawn_by().await, [json!(pending[0].operation_id)]);
 }
 
 /// An unban that is outgoing does not select incoming attacks. Its own ID still ends
@@ -671,14 +669,7 @@ pub(super) async fn an_unban_never_keeps_a_rule_for_its_own_ban(db: Db) {
         ("same", "withdrawn [0]"),
         ("different", "rule_kept [], kept [0]"),
     ] {
-        let db = match &db {
-            Db::Mock(_) => Db::mock(),
-            Db::Postgres(pool) => {
-                reset(pool).await;
-                Db::Postgres(pool.clone())
-            }
-        };
-        let w = World::new(&db, roomy);
+        let w = World::new(&db.fresh().await, roomy);
         let mut incoming = ban("same");
         incoming["direction"] = json!("incoming");
         w.send(incoming).await;
@@ -689,6 +680,82 @@ pub(super) async fn an_unban_never_keeps_a_rule_for_its_own_ban(db: Db) {
         assert_eq!(w.said(&answer).await, said, "{id}");
         let ended = w.ended_by("same").await;
         assert_eq!(ended.is_some(), id == "same");
+    }
+}
+
+/// An unban with the ID of a ban ends it whatever vector it names, so it decides on
+/// the rules of that ban too.
+pub(super) async fn an_unban_decides_on_the_rule_of_its_own_id(db: Db) {
+    let end = |id: &str| {
+        let mut end = report(id, "unban");
+        end["vector"] = json!("syn_flood");
+        end
+    };
+    for (name, on, second, id, expected) in [
+        ("alone", true, None, "own", "withdrawn [0]"),
+        ("shared", true, Some(OTHER), "own", "rule_kept [], kept [0]"),
+        (
+            "written later",
+            true,
+            Some(FNM),
+            "own",
+            "rule_kept [], kept [0]",
+        ),
+        ("other ID", true, None, "end", "no_active_mitigation []"),
+        ("off", false, None, "own", "no_active_mitigation []"),
+    ] {
+        let w = World::new(&db.fresh().await, |settings| {
+            roomy(settings);
+            if !on {
+                settings.correlation = correlation(&[]);
+            }
+        });
+        w.send(ban("own")).await;
+        if let Some(source) = second {
+            w.send(from(source, "second", "ban")).await;
+        }
+        let answer = w.send(end(id)).await;
+        assert_eq!(w.said(&answer).await, expected, "{name}");
+        w.repeats(&end(id), &answer).await;
+        let ended = expected.starts_with("withdrawn");
+        assert_eq!(w.rules().await[0].is_active(), !ended, "{name}");
+        if on {
+            let by = w.ended_by("own").await;
+            assert_eq!(by.is_some(), id == "own", "{name}");
+        }
+    }
+}
+
+/// A person's withdrawal whose delete failed is retried by the end of any attack that
+/// holds the rule, as it is by the end of the attack that wrote it last.
+pub(super) async fn the_end_of_an_attack_retries_a_pending_withdrawal(db: Db) {
+    let one = |id: &str| ban(id);
+    // An attack with a second live rule is still open. With one rule the withdrawal
+    // ended it.
+    for (ban, expected) in [
+        (one as fn(&str) -> Value, "withdrawn [0]"),
+        (pair, "withdrawn [0], kept [1]"),
+    ] {
+        let w = World::new(&db.fresh().await, roomy);
+        w.send(ban("first")).await;
+        w.send(ban("second")).await;
+        let rule = w.rules().await[0].mitigation_id;
+        w.deletes(true);
+        let path = format!("/v1/mitigations/{rule}/withdraw");
+        w.call("POST", &path, json!({"reason": "review"})).await;
+        w.deletes(false);
+        let pop = w.state.settings.pop.as_str();
+        let pending = w.state.repo.pending_withdrawals(Some(pop)).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        // It selects no rule by its vector.
+        let mut end = report("first", "unban");
+        end["vector"] = json!("syn_flood");
+        let answer = w.send(end.clone()).await;
+        assert_eq!(w.said(&answer).await, expected);
+        w.repeats(&end, &answer).await;
+        let left = w.state.repo.pending_withdrawals(Some(pop)).await.unwrap();
+        assert!(left.is_empty());
+        assert_eq!(w.withdrawn_by().await, [json!(pending[0].operation_id)]);
     }
 }
 
@@ -705,16 +772,7 @@ pub(super) async fn an_empty_id_ends_no_ban(db: Db) {
     };
     for id in [Some(""), None, Some("real")] {
         let real = id == Some("real");
-        let fresh = async |tweak: fn(&mut Settings)| {
-            if let Db::Postgres(pool) = &db {
-                reset(pool).await;
-            }
-            let db = match &db {
-                Db::Mock(_) => Db::mock(),
-                Db::Postgres(pool) => Db::Postgres(pool.clone()),
-            };
-            World::new(&db, tweak)
-        };
+        let fresh = async |tweak: fn(&mut Settings)| World::new(&db.fresh().await, tweak);
 
         // A stored unban, before or after the ban that wrote the rule last.
         for before in [true, false] {
@@ -931,6 +989,16 @@ pub(super) async fn the_decision_sees_what_a_lock_wait_left(pool: &PgPool) {
 }
 
 impl Db {
+    async fn fresh(&self) -> Self {
+        match self {
+            Self::Mock(_) => Self::mock(),
+            Self::Postgres(pool) => {
+                reset(pool).await;
+                Self::Postgres(pool.clone())
+            }
+        }
+    }
+
     async fn fail_answers_if(&self, condition: bool, on: bool) {
         if condition {
             self.fail_answers(on).await;

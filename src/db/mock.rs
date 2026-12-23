@@ -574,43 +574,46 @@ impl MockRepository {
                 && ban.victim_ip == unban.victim_ip
                 && ban.ban_admission_pop.as_deref() == Some(&unban.pop)
         };
-        let open: Vec<_> = (events.iter())
-            .filter(|ban| {
-                (attacks.get(&ban.event_id)).is_some_and(|attack| {
-                    attack.mode == policy.mode
-                        && Self::attack_end(attack, ban, &events, &unbans).is_none()
-                }) && ban.ban_admission_pop.as_deref() == Some(&unban.pop)
-                    && policy.sources.contains(&ban.source)
-                    && ban.ingested_at > now - policy.max_age
-            })
-            .collect();
+        let current = |ban: &&AttackEvent| {
+            (attacks.get(&ban.event_id)).is_some_and(|attack| attack.mode == policy.mode)
+                && ban.ban_admission_pop.as_deref() == Some(&unban.pop)
+                && policy.sources.contains(&ban.source)
+                && ban.ingested_at > now - policy.max_age
+        };
+        let is_open = |ban: &AttackEvent| {
+            Self::attack_end(&attacks[&ban.event_id], ban, &events, &unbans).is_none()
+        };
+        let current: Vec<_> = events.iter().filter(current).collect();
+        let over = |ban: &AttackEvent| ending.contains(&ban.event_id) || paired(ban);
+        let lists = |ban: &AttackEvent, id: &Uuid| ban.outcome.outcome_mitigation_ids.contains(id);
+        let pending = |id: Uuid| {
+            let mut requests = withdrawals.iter();
+            requests.any(|w| w.mitigation_id == id && w.completed_at.is_none())
+        };
         let selected = rules.len();
         let added = mitigations.iter().filter(|rule| {
             let id = rule.mitigation_id;
+            let retry = rule.is_active() && pending(id);
             rule.pop == unban.pop
-                && is_live(rule, &withdrawals, now)
+                && (retry || is_live(rule, &withdrawals, now))
                 && creator(rule).is_some_and(|creator| creator.source == unban.source)
                 && !rules.contains(&id)
-                && open.iter().any(|attack| {
-                    ending.contains(&attack.event_id)
+                && current.iter().any(|ban| {
+                    over(ban)
                         && matches!(
-                            attack.outcome.outcome,
+                            ban.outcome.outcome,
                             crate::domain::EventOutcome::Mitigated
                                 | crate::domain::EventOutcome::Extended
                                 | crate::domain::EventOutcome::DryRun
                         )
-                        && attack.outcome.outcome_mitigation_ids.contains(&id)
+                        && lists(ban, &id)
+                        && (retry || is_open(ban))
                 })
         });
         let added: Vec<_> = added.map(|rule| rule.mitigation_id).collect();
         rules.extend(added);
-        let listed_by_another = |id: &Uuid| {
-            open.iter().any(|attack| {
-                !ending.contains(&attack.event_id)
-                    && !paired(attack)
-                    && attack.outcome.outcome_mitigation_ids.contains(id)
-            })
-        };
+        let listed_by_another =
+            |id: &Uuid| (current.iter()).any(|ban| !over(ban) && lists(ban, id) && is_open(ban));
         let last_writer_ended = |id: &Uuid| {
             let rule = (mitigations.iter()).find(|rule| rule.mitigation_id == *id);
             rule.is_some_and(|rule| {
@@ -624,9 +627,7 @@ impl MockRepository {
         };
         let kept = (rules.iter().enumerate())
             .filter(|(index, id)| {
-                let pending =
-                    |w: &WithdrawalRequest| w.mitigation_id == **id && w.completed_at.is_none();
-                !withdrawals.iter().any(pending)
+                !pending(**id)
                     && (listed_by_another(id) || (*index >= selected && !last_writer_ended(id)))
             })
             .map(|(_, id)| *id)

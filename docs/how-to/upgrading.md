@@ -542,7 +542,8 @@ this from an unban on every ingest route:
   that changed it last has no stored end. The unban is done, so do not retry it. An older dashboard shows the outcome as not recorded.
 - `withdrawn` for a rule that a later report from the same source extended, once
   all attacks on it have ended. Before, a resolved alert that was not the last one
-  answered `no_active_mitigation` and left the rule to its TTL.
+  answered `no_active_mitigation` and left the rule to its TTL. The same holds for
+  an unban with the ID of the ban but another vector.
 - The same answer for every resend that is still admitted. Before, a resend of an `unban_deferred` changed
   to `withdrawn` once the hold was over or a ban had reclaimed the rule, and could
   answer `409` for a target that is active without a saved withdrawal.

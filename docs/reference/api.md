@@ -1080,7 +1080,8 @@ keeps no state.
   | The creating source first | Kept. The other source cannot withdraw it, so it ends at its TTL |
 
   For this, an unban also decides on the live rules of its own source that the
-  attacks it ends created or extended, even if a later report changed them. Such a
+  attacks it ends created or extended, even if a later report changed them. The ban
+  with the same `event_id` is one of these attacks, whatever its vector was. Such a
   rule is withdrawn only if the report that changed it last has a stored end.
   Otherwise it is kept until its TTL, also when no other attack is open: a report
   without an `event_id`, or with an empty one, never gets such an end.

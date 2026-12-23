@@ -161,17 +161,6 @@ macro_rules! current_attack_sql {
     };
 }
 
-/// Ban `e` has the source, the victim and the ID ($15) of the unban that is being
-/// decided, so storing that unban ends its attack too. See `own_unban_sql`.
-macro_rules! this_unban_sql {
-    () => {
-        "(e.source = $3 AND e.external_event_id = $15 AND e.external_event_id <> ''
-          AND e.ban_admission_pop = $2
-          AND prefixd_victim_inet(e.victim_ip) IS NOT DISTINCT FROM prefixd_victim_inet($1))
-         IS TRUE"
-    };
-}
-
 /// `unended_sql`, and without a stored unban of the same ID. OFFSET 0 keeps that a
 /// lookup for each attack: as a join it could read a whole index each time.
 macro_rules! open_attack_sql {
@@ -2039,23 +2028,39 @@ impl Repository {
         } else {
             concat!(
                 unban_selection_sql!(),
-                ", added AS (
-                     -- Live rules of this source that an ending attack holds and
-                     -- the selection above does not reach.
+                // Storing this unban also ends the ban with its ID ($15), whatever
+                // the vector of either is. See `own_unban_sql`.
+                ", over AS (
+                     SELECT event_id FROM ending
+                     UNION SELECT e.event_id FROM events e
+                     WHERE e.source = $3 AND e.external_event_id = $15
+                       AND e.external_event_id <> '' AND e.action = 'ban'
+                       AND e.ban_admission_pop = $2
+                       AND prefixd_victim_inet(e.victim_ip)
+                           IS NOT DISTINCT FROM prefixd_victim_inet($1)
+                 ), held AS (
+                     SELECT unnest(e.outcome_mitigation_ids) AS mitigation_id, ",
+                open_attack_sql!("$13"),
+                " AS open FROM events e
+                     WHERE e.event_id IN (SELECT event_id FROM over)
+                       AND e.outcome IN ('mitigated', 'extended', 'dry_run') AND ",
+                current_attack_sql!(),
+                "), added AS (
+                     -- Rules of this source that those attacks hold and the selection
+                     -- above does not reach. One with a pending withdrawal is only
+                     -- retried, also when that withdrawal has ended the attack.
                      SELECT m.mitigation_id, m.created_at FROM mitigations m
                      JOIN events c ON c.event_id = m.triggering_event_id
-                     WHERE m.pop = $2 AND c.source = $3 AND ",
-                live_rule_sql!("$14"),
-                "      AND m.mitigation_id IN (
-                           SELECT unnest(e.outcome_mitigation_ids) FROM events e
-                           WHERE e.event_id IN (SELECT event_id FROM ending)
-                             AND e.outcome IN ('mitigated', 'extended', 'dry_run')
-                             AND ",
-                current_attack_sql!(),
-                " AND ",
-                open_attack_sql!("$13"),
-                ")
+                     WHERE m.pop = $2 AND c.source = $3
                        AND m.mitigation_id NOT IN (SELECT mitigation_id FROM selected)
+                       AND (m.mitigation_id IN (SELECT mitigation_id FROM held WHERE open)
+                            AND ",
+                live_rule_sql!("$14"),
+                "           OR m.mitigation_id IN (SELECT mitigation_id FROM held)
+                            AND m.status IN ('active', 'escalated')
+                            AND EXISTS (SELECT 1 FROM withdrawal_requests w
+                                WHERE w.mitigation_id = m.mitigation_id
+                                  AND w.completed_at IS NULL))
                  ), considered AS (
                      SELECT mitigation_id, created_at, false AS added FROM selected
                      UNION ALL SELECT mitigation_id, created_at, true FROM added
@@ -2070,10 +2075,7 @@ impl Repository {
                  ), others AS (
                      -- Whatever its answer was, an unknown one too.
                      SELECT unnest(e.outcome_mitigation_ids) AS mitigation_id FROM listing e
-                     WHERE e.event_id NOT IN (SELECT event_id FROM ending)
-                       AND NOT ",
-                this_unban_sql!(),
-                " AND ",
+                     WHERE e.event_id NOT IN (SELECT event_id FROM over) AND ",
                 open_attack_sql!("$13"),
                 "
                  ), kept AS (
@@ -2087,16 +2089,14 @@ impl Repository {
                          -- Only a stored end proves that the last writer is done, not
                          -- its age, its source or that it is gone.
                          OR (r.added AND NOT (
-                             m.last_event_id IN (SELECT event_id FROM ending)
+                             m.last_event_id IN (SELECT event_id FROM over)
                              OR EXISTS (SELECT 1 FROM attack_ends a
                                         WHERE a.event_id = m.last_event_id)
                              OR EXISTS (SELECT 1 FROM events e
                                         WHERE e.event_id = m.last_event_id AND e.action = 'ban'
-                                          AND (",
-                this_unban_sql!(),
-                "                              OR EXISTS (SELECT 1 FROM events u WHERE ",
+                                          AND EXISTS (SELECT 1 FROM events u WHERE ",
                 own_unban_sql!(),
-                ")))
+                "))
                          )))
                  )
                  SELECT ARRAY(SELECT mitigation_id FROM considered
