@@ -141,7 +141,7 @@ the environment as well.
 | `-a, --api` | `PREFIXD_API` | API endpoint URL |
 | `-t, --token` | `PREFIXD_TOKEN` | API token (`prefixd_...`), sent as `Authorization: Bearer` |
 | `--token-file` | `PREFIXD_TOKEN_FILE` | File holding the API token on one line, such as `/dev/stdin`; a trailing newline is allowed |
-| `--session-cookie` | `PREFIXD_SESSION_COOKIE` | Cookie header from an authenticated Admin session |
+| `--session-cookie` | `PREFIXD_SESSION_COOKIE` | Cookie header from a signed-in session (Admin for identity management) |
 | `-f, --format` | - | Output format: `table` (default) or `json` |
 
 A token file holds one token on one line, at most 1 KiB. `/dev/stdin` on a
@@ -182,7 +182,25 @@ PREFIXD_TOKEN to an API token`, so a stale shell gets a clear message instead of
 a bare 401.
 
 HTTP command examples below assume an operator token in the file that
-`PREFIXD_TOKEN_FILE` names. The CLI does not perform session login.
+`PREFIXD_TOKEN_FILE` names. The CLI does not perform session login; use
+`--session-cookie` or `PREFIXD_SESSION_COOKIE` for a session-only command.
+
+### Required access
+
+Roles are the minimum role or higher. An admin token acts as Admin and an
+operator token as Operator; a Viewer needs a session. The bootstrap
+`.prefixd/cli.token` is an Operator token.
+
+| Command | Minimum access |
+|---------|----------------|
+| `status`, `peers`, `doctor`, `inventory coverage`, `speaker list-routes`, `mitigations list`, `mitigations get`, `events list`, `signal-groups list`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`, `diversions get`, `update verify` | Viewer |
+| `mitigations preview`, `mitigations extend`, `mitigations withdraw`, `events preview`, `audit list` | Operator |
+| `mitigations create` | Operator for a global or VPN destination rule; Admin for `--source-only` |
+| `safelist add`, `safelist remove`, `reload`, `scrubbers arm`, `diversions preview`, `diversions create`, `diversions withdraw` | Admin |
+| `send-corroborator` | Ingest token bound to `--source`, or Admin; an Operator or Viewer token gets `403` |
+| `operators create`, `operators list`, `tokens create`, `tokens list`, `tokens revoke`, `tokens verify`, `migrations`, `rollback` | Local PostgreSQL access; no API token or HTTP role |
+| `version` | Local; no API call |
+| `update check` | Public `GET /v1/health`; no credential needed |
 
 ---
 
@@ -362,6 +380,31 @@ and by controllers that predate it; a successful read with no peers reports
 BGP session row and shows `unknown` for a peer missing from the map; an older
 controller keeps the previous rows. Status JSON includes the map unchanged
 under `router_sessions`, while `bgp_sessions` stays the raw FSM state map.
+
+### Inventory import from NetBox
+
+```bash
+prefixdctl inventory import netbox [FILE] [--source LABEL] [--base FILE]
+prefixdctl inventory import netbox [FILE] --output [--init | --additions-only [--reload] | --reload]
+```
+
+Compare with `FILE` (default `inventory.yaml`) without writing. Use table
+output. Set `NETBOX_URL` to the HTTPS origin, `NETBOX_SOURCE` or `--source`
+to a stable label (lowercase letters and digits only), and exactly one of
+`NETBOX_TOKEN_FILE` (private file) and `NETBOX_TOKEN` (v2 token). These settings
+are separate from controller authentication. NetBox 4.7 must allow two matching
+reads in five minutes. Each request has 30 seconds and 16 MiB; each scan has
+4,000 collection pages, 250,000 rows and 256 MiB.
+
+`--base` merges a separate manual inventory. `--output` replaces the whole file
+after validation. `--init` permits creation only. `--reload` checks the running
+baseline, requests reload after replacement and verifies the result.
+`--additions-only` holds edits as well as losses. Without `--reload`, publication
+needs no controller credential. For verification and reload use an Admin
+credential, not the bootstrap Operator token.
+For reviewed losses, add `--accept-removals DIGEST` to `--output`, optionally
+with `--reload`, never with `--init` or `--additions-only`. This does not
+confirm controller protection loss. See [setup and recovery](../how-to/netbox.md).
 
 ### Inventory coverage
 
@@ -859,8 +902,9 @@ prefixdctl mitigations create 203.0.113.10 --protocol udp --dst-ports 53 \
   --action police --rate-bps 8000000 --ttl-seconds 300 --reason "manual drill"
 ```
 
-`create` sends the same request to the admission preview first and POSTs
-creation only after the preview reports `admissible`. For global, VPN
+`preview` and `create` need the Operator role or higher; `create --source-only`
+needs Admin. `create` sends the same request to the admission preview first and
+POSTs creation only after the preview reports `admissible`. For global, VPN
 destination and source-only requests, `preview` and `create` print the
 controller's `failed_check` and public `reason` on a refused or unavailable
 preview when the error code matches the outcome. `create` sends no creation
@@ -1384,6 +1428,9 @@ again and confirm the new digest. Editing a configuration file does not. Older c
 
 ### Remove from Safelist
 
+Requires an Admin token or session; an Operator or Viewer token gets `403`
+(exit code 4).
+
 ```bash
 prefixdctl safelist remove 10.0.0.1/32
 ```
@@ -1672,7 +1719,8 @@ prefixdctl -f json mitigations list
 | 9 | `safelist add` saved the entry, but the response carried `withdrawal_error`; stderr has the warning and stdout has any withdrawn mitigation IDs |
 | 10 | `doctor`: at least one check failed |
 | 11 | `doctor`: no check failed, but at least one was unobserved |
-| 12 | `reload` or `safelist add` was refused with `409 protection_loss_unconfirmed`; nothing changed, and stderr names the impact and the exact confirming command |
+| 12 | `reload`, `safelist add` or an import reload received `409 protection_loss_unconfirmed`; stderr names the impact and confirming command. Import restores the previous file first. |
+| 13 | `inventory import netbox` held removals or a timer batch with edits; no file changed |
 
 [Doctor](#doctor) uses the report verdict even on HTTP 200. Otherwise the
 codes come from the command's own failure, the HTTP response status, or the
@@ -1698,7 +1746,7 @@ distinguishes the pending answer from an unknown `503` and from other failures.
 carries the warning, stdout lists withdrawn mitigation IDs, and `-f json`
 prints the response body.
 
-`safelist add` and `reload` exit 12 only for a `409` whose body carries the
+`safelist add`, `reload` and import reloads exit 12 only for a `409` whose body carries the
 documented `protection_loss_unconfirmed` code with a complete digest, reason and
 impact. A different conflict keeps exit 1, and a malformed refusal keeps the
 ordinary failure code without printing a confirming command.

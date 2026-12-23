@@ -769,12 +769,10 @@ Configure in `prefixd.yaml`:
 ```yaml
 storage:
   connection_string: "postgres://prefixd:secure-password@postgres.internal:5432/prefixd"
-  max_connections: 10
 ```
 
-Each controller opens up to three connections besides this pool: one for its
-[fence](#controller-fence-connection) and two for
-[what observing playbooks would have done](../reference/configuration.md#observe-a-playbook-before-enforcing-it).
+Check the [PostgreSQL connection budget](../reference/configuration.md#postgresql-connection-budget)
+for active and standby controllers before setting server or pooler limits.
 
 ### High Availability
 
@@ -787,7 +785,7 @@ For production:
 
 ### Controller fence connection
 
-Each controller holds a PostgreSQL session advisory lock on one dedicated
+Each active controller holds a PostgreSQL session advisory lock on one dedicated
 connection, opened from the same connection string as its pool, so that a
 second controller for the same POP and speaker target stays in standby. Session
 locks belong to the server session. **Connect directly or through a session-mode

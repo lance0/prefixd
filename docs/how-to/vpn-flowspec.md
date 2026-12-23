@@ -116,9 +116,11 @@ prefixdctl mitigations create 203.0.113.10 --scope TRANSIT \
   --protocol udp --action discard --ttl-seconds 30 --reason 'Confirmed attack'
 ```
 
-Use an IPv6 scope and destination for VPNv6. Withdrawal and lifetime extension
-select the mitigation ID and retain the original wire identity. Local intent,
-RPC acceptance, peer export and receiver enforcement are separate evidence.
+Both commands need the Operator role or higher; source-only creation below
+needs Admin. Use an IPv6 scope and destination for VPNv6. Withdrawal and
+lifetime extension select the mitigation ID and retain the original wire
+identity. Local intent, RPC acceptance, peer export and receiver enforcement
+are separate evidence.
 
 ## Check the rule on the speaker and router
 

@@ -54,7 +54,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selector alone does not migrate data.
 - **[Upgrade the controller before filtering audit exports](docs/how-to/upgrading.md#update-the-api-clients).**
   Older controllers ignore new filters.
-  Allow two extra PostgreSQL connections per controller for searches.
+- **[Check PostgreSQL connection limits](docs/reference/configuration.md#postgresql-connection-budget).**
+  Allow four extra connections per controller for searches and observations,
+  including on standby.
 - **[PostgreSQL 16 minimum](docs/how-to/upgrading.md#postgresql-16-minimum).**
   PostgreSQL 16 is the minimum supported version, and 16 and 18 are tested.
   prefixd does not check the server version and still starts against 14 or 15;
@@ -346,6 +348,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
+  `prefixdctl inventory import netbox` previews tagged customers, prefixes,
+  services and assets. `--output` publishes the file. Timers can reload
+  additions, but removals require review and exit 13 until approved.
 - **Download the systemd units with the binaries.** The `prefixd-linux-*.tar.gz`
   tarballs now carry `systemd/` with `prefixd.service` and the GoBGP and
   rustbgpd drop-ins. Releases through v0.30.0 do not include the units. The
@@ -410,8 +416,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lists each rule it would have created or extended, or why it would have been
   refused, next to what prefixd really did. A background worker records this, so
   it cannot delay, change or refuse a real rule. prefixd keeps up to 200,000 rows
-  and 30 days for each POP, up to about 400 MB. Each controller opens up to two
-  more PostgreSQL connections. New metrics: `prefixd_observed_rules_total`,
+  and 30 days for each POP, up to about 400 MB. See the
+  [connection budget](docs/reference/configuration.md#postgresql-connection-budget).
+  New metrics: `prefixd_observed_rules_total`,
   `prefixd_observations_dropped_total` and `prefixd_observation_queue_length`.
 - **[Compare observing playbooks with real decisions](docs/reference/api.md#observed-playbook-totals).**
   `GET /v1/playbooks/observations` shows which events each policy would have
@@ -1077,7 +1084,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reconnect does not restore deleted entries.
 - FastNetMon Community retries bans and unbans through controller restarts
   and gateway failures. An unban cancels matching waiting bans, except
-  that outgoing unbans preserve incoming bans.
+  that outgoing unbans preserve incoming bans. A new ban waits for an
+  earlier unban of the same address, even across directions. If the script
+  cannot establish order before the first attempt, it warns and sends a ban
+  once but refuses an unban. Native host
+  webhook senders must [check before retrying an unban](docs/reference/api.md#retrying-after-a-connection-error)
+  if a later ban may have arrived and no stored unban ID is known.
   Large packet dumps no longer exceed the command-line limit. Source
   port counts use the full dump even when the recorded text is truncated.
 - Report FlowSpec playbook TTL conflicts in `prefixdctl status` and

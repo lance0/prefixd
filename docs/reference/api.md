@@ -65,9 +65,9 @@ Each token has a name, one scope and optional bindings:
 
 | Scope | Reaches |
 |-------|---------|
-| `ingest` | Only `POST /v1/events`, `POST /v1/events/batch`, `POST /v1/signals/fastnetmon`, `POST /v1/signals/alertmanager`, `POST /v1/signals/webhook/{name}` for `auth.type: bearer` adapters and `POST /v1/signals/corroborator`. It requires a bound `source` and has no read access. Every other route refuses it with 403 before reading the request body, except the session-only `GET /v1/ws/feed` and `/v1/auth/*`, which answer any token with 401. |
-| `operator` | Every route the Operator role reaches |
-| `admin` | Every route the Admin role reaches, except identity management: [token management](#api-token-management) and operator create, delete and password changes |
+| `ingest` | Only `POST /v1/events`, `POST /v1/events/batch`, `POST /v1/signals/fastnetmon`, `POST /v1/signals/alertmanager`, `POST /v1/signals/webhook/{name}` for `auth.type: bearer` adapters and `POST /v1/signals/corroborator`. It requires a bound `source` and has no read access. Every other route refuses it with 403 before reading the request body, except `GET /v1/auth/me` and `GET /v1/ws/feed`, which answer any token with 401, and public routes, which need no credential. |
+| `operator` | Every route whose [minimum role](#route-access) is Viewer or Operator, except session-only routes ([preferences](#notification-preferences) and identity management) |
+| `admin` | Every route whose [minimum role](#route-access) is Viewer, Operator or Admin, except session-only routes: [token management](#api-token-management), operator create/delete and password changes, [directory accounts](#directory-accounts-admin-session-only) and [notification preferences](#notification-preferences) |
 
 - **Name.** `^[a-z0-9][a-z0-9-]{0,57}$`, unique across every token ever
   created, revoked ones included. Operator and admin tokens act as
@@ -102,8 +102,10 @@ credential, and it replaces the session:
   `--api`, which it would send as Basic auth.
 - HMAC webhook adapters ignore `Authorization`; the signature is their
   credential.
-- `GET /v1/ws/feed` and `/v1/auth/*` stay session-only: the cookie of a token
-  request is removed, so they answer any token with 401.
+- `GET /v1/auth/me` and `GET /v1/ws/feed` stay session-only: the cookie of a token
+  request is removed, so they answer any token with 401. `POST /v1/auth/logout`
+  has no session to end and returns `200`; the public sign-in routes ignore a
+  token.
 
 | Status | Token failure |
 |--------|---------------|
@@ -149,8 +151,8 @@ http:
 | Mode | Description |
 |------|-------------|
 | `credentials` | Username/password login with session cookies, and API tokens |
-| `mtls` | Direct API clients only. Every verified certificate grants Admin access; tokens are not consulted |
-| `none` | No authentication (development only); credentials are ignored |
+| `mtls` | Direct API clients only. Every verified certificate acts as Admin on role-checked routes; tokens are not consulted. Session-only routes answer `403`, and `GET /v1/auth/me` and the WebSocket feed need a session |
+| `none` | No authentication (development only); every request acts as an anonymous Admin on role-checked routes. Session-only routes answer `403` and `GET /v1/auth/me` answers `401`; the WebSocket feed needs no session. Credentials are ignored |
 
 Use `credentials` for dashboard access. The dashboard server makes a separate
 API request, so prefixd does not receive the browser's client certificate.
@@ -159,6 +161,45 @@ feed.
 
 The `bearer` mode and its shared token were removed in 0.28.0; see
 [Source-bound ingest tokens](../how-to/upgrading.md#source-bound-ingest-tokens).
+
+### Route access
+
+Sessions act with their account role. An `operator` or `admin` token acts with
+that role, and `mtls` and `none` act as Admin. "Viewer", "Operator" and
+"Admin" below mean that role or higher. Session-only rows need a cookie;
+tokens, `mtls` and `none` are refused. `POST /v1/auth/login`,
+`GET /v1/auth/oidc/login` and `GET /v1/auth/oidc/callback` need no credential.
+
+| Route | Method | Minimum access |
+|-------|--------|----------------|
+| `/v1/health`, `/v1/ready`, `/metrics`, `/openapi.json` | GET | Public |
+| `/v1/auth/logout` | POST | Any caller; session optional (`200` without one) |
+| `/v1/auth/me` | GET | Signed-in session, any role |
+| `/v1/ws/feed` | GET | Signed-in session in `credentials` and `mtls`; no session in `none` |
+| `/v1/preferences` | GET, PUT | Viewer session only |
+| `/v1/tokens`, `/v1/tokens/{name}/rotate`, `/v1/tokens/{name}/revoke` | GET, POST | Admin session only |
+| `/v1/sso-accounts`, `/v1/sso-accounts/{id}` | GET, DELETE | Admin session only |
+| `/v1/operators` | POST | Admin session only |
+| `/v1/operators/{id}` | DELETE | Admin session only |
+| `/v1/operators/{id}/password` | PUT | Viewer session for the account itself; Admin session for another account |
+| `/v1/operators` | GET | Admin |
+| `/v1/config/reload`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/alerting/test`, `/v1/config/correlation` | POST, PUT | Admin |
+| `/v1/safelist` | POST | Admin |
+| `/v1/safelist/{prefix}` | DELETE | Admin |
+| `/v1/automation/pause`, `/v1/automation/resume` | POST | Admin |
+| `/v1/scrubbers/{profile}/arm`, `/v1/diversions`, `/v1/diversions/preview`, `/v1/vpn/diversions`, `/v1/vpn/diversions/preview`, `/v1/diversions/{id}/withdraw` | POST | Admin |
+| `/v1/vpn/source-rules` | POST | Admin |
+| `/v1/signals/corroborator/cache` | GET | Admin |
+| `/v1/mitigations`, `/v1/vpn/mitigations` | POST | Operator; `action: "blackhole"` needs Admin |
+| `/v1/mitigations/preview`, `/v1/mitigations/{id}/extend`, `/v1/mitigations/{id}/withdraw`, `/v1/mitigations/withdraw`, `/v1/mitigations/acknowledge`, `/v1/vpn/mitigations/preview`, `/v1/vpn/source-rules/preview`, `/v1/events/preview` | POST | Operator |
+| `/v1/audit` | GET | Operator |
+| `/v1/events`, `/v1/events/rates`, `/v1/mitigations`, `/v1/mitigations/{id}`, `/v1/automation`, `/v1/automation/review`, `/v1/safelist`, `/v1/config/settings`, `/v1/config/inventory`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/correlation`, `/v1/playbooks/observations`, `/v1/playbooks/observations/rules`, `/v1/stats`, `/v1/stats/timeseries`, `/v1/ip/{ip}/history`, `/v1/pops`, `/v1/reports/incident`, `/v1/signal-groups`, `/v1/signal-groups/{id}`, `/v1/signals/corroborator/activity`, `/v1/speaker/routes`, `/v1/scrubbers`, `/v1/diversions`, `/v1/diversions/{id}`, `/v1/health/detail`, `/v1/health/peers`, `/v1/doctor` | GET | Viewer |
+| `/v1/events`, `/v1/events/batch`, `/v1/signals/fastnetmon`, `/v1/signals/alertmanager`, `/v1/signals/corroborator` | POST | Ingest token bound to the route's source, or Admin; Operator and Viewer get `403` |
+| `/v1/signals/webhook/{name}` | POST | HMAC adapter signature, or for `auth.type: bearer` an ingest token bound to the adapter name or Admin |
+
+Mitigation lists and details return withdrawal actor and reason to Operator and
+above. `GET /v1/automation` and `/v1/automation/review` return `paused_by` and
+`reason` to Operator and above.
 
 > Unless explicitly marked "Public", `/v1/*` endpoints require authentication.
 
@@ -3228,7 +3269,7 @@ admission can carry a `warning`.
 | 401 | Authentication required |
 | 403 | The credential is not bound to `fastnetmon` (host alert) or `fastnetmon-hostgroup` (total-hostgroup alert) |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, detector prefix admission) |
-| 503 | A ban [failed on the database](#ingest-attack-event), the controller is in standby or draining, or an unban's delete failed or is ambiguous and its intent is pending. A resend is safe, also for a host alert without `attack_uuid` |
+| 503 | A ban [failed on the database](#ingest-attack-event), the controller is in standby or draining, or an unban's delete failed or is ambiguous. Retry in order. A stored unban reuses its targets only with the same `attack_uuid`, source and POP. [Check before retrying a host unban](#retrying-after-a-connection-error) |
 
 **Total-hostgroup alerts:**
 
@@ -6684,7 +6725,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `ban_admission_changed` | 503 | Mitigation changed during detector admission; resend event |
 | `automation_changed` | 503 | Automation pause/resume raced a ban; resend event |
 | `automation_state_unavailable` | 503 | Automation state could not be read or confirmed |
-| `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; resend is safe |
+| `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; [retry with the original ID](#retrying-after-a-connection-error) |
 | `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
 | `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
 | `conflict` | 409 | Fallback for a status-only 409; no route emits it today. Also the code of an internal operations-incident race that no route returns |
@@ -6771,8 +6812,7 @@ resend is safe only where the controller deduplicates it:
 
 - **Event ingest with an external event ID.** A ban resent with the same
   `event_id` from the same source is deduplicated; see
-  [interrupted ban retries](#interrupted-ban-retries). An unban resent with
-  the same `event_id` on the same POP reuses the original unban's targets.
+  [interrupted ban retries](#interrupted-ban-retries).
   Treat a duplicate ban's answer as "already recorded", not as a failure:
   - `POST /v1/events` and `POST /v1/signals/fastnetmon` answer `409` with
     `event_outcome`.
@@ -6780,6 +6820,15 @@ resend is safe only where the controller deduplicates it:
     `duplicate event from <source>: <id>`.
   - `POST /v1/signals/alertmanager` and `POST /v1/signals/webhook/{name}`
     report the item with status `duplicate`.
+- **Unbans.** Keep reports for one address in order, including retries after
+  `503`. Once the controller stores an unban, the same nonempty `event_id`
+  from the same source on the same POP reuses the original targets, even if
+  the reply was lost. An ID alone does not reserve targets before that commit.
+  A host unban without an ID selects live rules again on every attempt.
+  If a newer ban may have arrived and the earlier unban was not clearly
+  stored with an ID, check the detector, active mitigations and
+  [audit log](#audit-log) before resending. A late unban can withdraw the
+  new rule.
 - **Where the ID comes from.** On `/v1/events` and the batch route, it is the
   `event_id` field. For FastNetMon, it is `attack_uuid`. A total-hostgroup
   alert must carry one; a host alert without one is not deduplicated.
@@ -6836,7 +6885,8 @@ the controller has taken the fence back:
   a resend with the same event ID gets `409` with `not_recorded` and the retired
   mitigation's ID.
 - An unban answers `503` or a withdrawal error. A recorded request stays
-  pending. Resend an unban with the same event ID. A single withdrawal whose
+  pending. Follow the [unban retry rules](#retrying-after-a-connection-error).
+  A single withdrawal whose
   completion had already committed keeps its `200`; one whose intent was saved
   without confirmed completion answers `202` pending; an initial COMMIT reply
   that was lost answers `503` with `withdrawal_unknown`; one that saved nothing

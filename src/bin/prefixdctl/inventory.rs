@@ -3,8 +3,20 @@ use ipnet::IpNet;
 use serde::Deserialize;
 use std::io::{BufRead, BufReader};
 
+#[path = "inventory/netbox.rs"]
+mod netbox;
+
+#[derive(clap::Subcommand)]
+pub(super) enum Import {
+    /// Preview a tagged NetBox inventory, or publish with --output
+    Netbox(netbox::Args),
+}
+
 #[derive(clap::Subcommand)]
 pub(super) enum Command {
+    /// Build inventory.yaml from an external source
+    #[command(subcommand)]
+    Import(Import),
     /// List announced address space outside all customer prefixes
     Coverage {
         /// One announced IPv4 or IPv6 prefix per line
@@ -44,9 +56,13 @@ fn subtract(net: IpNet, owned: &[IpNet], gaps: &mut Vec<IpNet>) {
 
 pub(super) async fn run(
     client: &Client,
-    Command::Coverage { prefixes, json }: Command,
+    command: Command,
     format: OutputFormat,
 ) -> Result<(), CliError> {
+    let (prefixes, json) = match command {
+        Command::Import(Import::Netbox(args)) => return netbox::run(client, args, format).await,
+        Command::Coverage { prefixes, json } => (prefixes, json),
+    };
     let name = human_text(&prefixes);
     let file = std::fs::File::open(&prefixes).map_err(|e| format!("{name}: {e}"))?;
     let modified = file
