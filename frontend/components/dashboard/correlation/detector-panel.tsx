@@ -4,7 +4,7 @@ import { useRef, type ReactNode } from "react"
 import Link from "next/link"
 import { ArrowUpRight, BookOpen, CircleDashed, FileText, Flag, Gauge, KeyRound, ListFilter, Radar, Send, Users, Waypoints } from "lucide-react"
 import { Fact, Heading, MoreLink, PanelFrame, Path, Statement, type PanelProps } from "@/components/dashboard/details"
-import { ReportRate, ReportResult } from "@/components/dashboard/report-parts"
+import { ReportRate, ReportState } from "@/components/dashboard/report-parts"
 import { Ago, StatusIcon } from "@/components/dashboard/rule-parts"
 import { ErrorState } from "@/components/dashboard/states"
 import { useTimeFormat } from "@/components/time-zone-provider"
@@ -129,7 +129,7 @@ function LastReports({ name }: { name: string }) {
                 <Link href={`/events?id=${encodeURIComponent(report.event_id)}`} className="rounded-sm underline-offset-4 hover:underline">
                   <span className="font-mono text-[13px] wrap-anywhere">{report.victim_ip}</span> <span className="text-muted-foreground">{vectorName(report.vector)}, <ReportRate event={report} /></span>
                 </Link>
-                <ReportResult event={report} className="text-muted-foreground" />
+                <ReportState event={report} className="text-muted-foreground" />
               </div>
               <span className="shrink-0 text-muted-foreground"><Ago at={report.ingested_at} /></span>
             </li>

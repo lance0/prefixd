@@ -3,7 +3,7 @@
 import { useMemo } from "react"
 import { useSWRConfig } from "swr"
 import { useSWR } from "@/hooks/use-swr"
-import { useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
+import { useSpeakerEvidence } from "@/hooks/use-speaker-evidence"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigPlaybooks, useCorrelationConfig, useHealthDetail, useSignalGroups, OPEN_GROUPS } from "@/hooks/use-api"
 import { seenAt, useReports } from "@/hooks/use-attack-rates"
@@ -22,7 +22,7 @@ const REFRESH_INTERVAL = 5_000
 
 const NO_EVENTS: Event[] = []
 
-interface LiveRules {
+export interface LiveRules {
   mitigations: Mitigation[]
   /** Controller time when they were asked for: a rule that was made after it can be missing. */
   askedAt: number
@@ -108,7 +108,7 @@ export interface NowView {
 export function useNow(): NowView {
   const list = useSWR("live-rules", fetchLiveRules, { refreshInterval: REFRESH_INTERVAL, revalidateOnFocus: true })
   const health = useHealthDetail()
-  const speakerEvidence = useLadderSpeakerEvidence(list.data?.mitigations)
+  const speakerEvidence = useSpeakerEvidence(list.data?.mitigations)
   const { connectionState } = useWebSocket()
   const page = useFreshnessState(connectionState)
   const { formatMoment } = useTimeFormat()

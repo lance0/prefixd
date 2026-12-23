@@ -283,7 +283,7 @@ the victim to attack again; there is no automatic discard, blackhole or fallback
 Viewers and Operators can open **Scrubbers** read-only to see profiles,
 diversions and per-peer export evidence; re-arm, preview, creation and
 withdrawal require an Administrator, and the controller refuses them for other
-roles. Mitigations rows, the mitigation detail page and IP history show
+roles. **Rules**, the page of a rule and **One address** show
 **Diverted**, **Diversion pending** or **Diversion withdrawing** for a victim
 host with outstanding diversion intent at this controller's POP, linked to its
 row on **Scrubbers**. This is local intent, not proof of router forwarding.

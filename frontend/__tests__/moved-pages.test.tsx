@@ -26,9 +26,9 @@ describe("running settings, now under System", () => {
     await settle()
     expect(controller.calls("GET", "/v1/config/settings")).toHaveLength(0)
     fireEvent.click(button)
-    expect(await screen.findByText("Unable to load settings")).toBeInTheDocument()
+    expect(await screen.findByText("The settings could not be loaded")).toBeInTheDocument()
     controller.route("GET", "/v1/config/settings", () => json({ settings: { pop: "iad1" }, loaded_at: "2026-12-22T12:00:00Z" }))
-    const alert = screen.getByText("Unable to load settings").closest("[data-slot=card]")
+    const alert = screen.getByText("The settings could not be loaded").closest("[data-slot=card]")
 
     if (!(alert instanceof HTMLElement)) throw new Error("no card")
     await act(async () => { fireEvent.click(within(alert).getByRole("button", { name: "Retry" })) })

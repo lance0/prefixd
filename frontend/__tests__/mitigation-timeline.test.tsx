@@ -89,40 +89,37 @@ async function renderPageWithApp() {
   await settle()
   await settle()
 
-  return { app, timeline: screen.getByTestId("mitigation-timeline") }
+  return { app, timeline: screen.getByRole("region", { name: "What happened" }) }
 }
 
-const steps = (timeline: HTMLElement) => within(timeline).getAllByRole("listitem").map((step) => step.querySelector("p")?.textContent)
+const steps = (timeline: HTMLElement) => within(timeline).getAllByRole("listitem").map((step) => step.querySelector("p > span")?.textContent)
 
 describe("Mitigation timeline", () => {
   it("lists this mitigation's audit entries with actor, reason and old and new expiry", async () => {
     serve(() => json({ entries, count: entries.length, next_cursor: null, has_more: false }))
     const timeline = await renderPage()
 
-    await waitFor(() => expect(within(timeline).getByText("Lifetime extended")).toBeInTheDocument())
+    await waitFor(() => expect(within(timeline).getByText("Rule extended")).toBeInTheDocument())
     const [request] = controller.calls("GET", "/v1/audit")
     expect(request.query.get("target_type")).toBe("mitigation")
     expect(request.query.get("target_id")).toBe(id)
 
     const steps = within(timeline).getAllByRole("listitem")
     // Oldest first; the create entry stands in for the record's own Created step.
-    expect(steps.map((step) => step.querySelector("p")?.textContent)).toEqual(["Created", "Lifetime extended", "Expires"])
+    expect(steps.map((step) => step.querySelector("p > span")?.textContent)).toEqual(["Rule added", "Rule extended", "Ends"])
 
     const extension = within(steps[1])
     expect(extension.getByText("alice")).toBeInTheDocument()
-    expect(extension.getByText("(operator)")).toBeInTheDocument()
-    expect(extension.getByText("extend")).toBeInTheDocument()
     expect(extension.getByText("attack still ongoing")).toBeInTheDocument()
-    const times = steps[1].querySelectorAll("dd time")
+    const times = steps[1].querySelectorAll("div > p > time")
     expect([...times].map((time) => time.getAttribute("dateTime"))).toEqual([firstExpiry, expiry])
 
     const creation = within(steps[0])
     expect(creation.getByText("fastnetmon")).toBeInTheDocument()
-    expect(creation.getByRole("link", { name: "evt-001" })).toHaveAttribute("href", "/events?id=evt-001")
+    expect(creation.getByRole("link", { name: "evt-001".slice(0, 8) })).toHaveAttribute("href", "/events?id=evt-001")
 
     // The extension is no longer described as a rule change.
     expect(within(timeline).queryByText(/Rule set to/)).not.toBeInTheDocument()
-    expect(within(timeline).getByText(/Record last updated/)).toBeInTheDocument()
   })
 
   it("shows the operation ID and ended lifetime of a withdrawal", async () => {
@@ -145,9 +142,9 @@ describe("Mitigation timeline", () => {
     await waitFor(() => expect(within(timeline).getByText("op-1234-5678")).toBeInTheDocument())
     const steps = within(timeline).getAllByRole("listitem")
     // The audit entry replaces the record's Withdrawn step rather than repeating it.
-    expect(steps.map((step) => step.querySelector("p")?.textContent)).toEqual(["Created", "Lifetime extended", "Withdrawn"])
+    expect(steps.map((step) => step.querySelector("p > span")?.textContent)).toEqual(["Rule added", "Rule extended", "Rule withdrawn"])
     expect(within(steps[2]).getByText("safelisted after admission")).toBeInTheDocument()
-    expect([...steps[2].querySelectorAll("dd time")].map((time) => time.getAttribute("dateTime"))).toEqual([expiry, withdrawnAt])
+    expect([...steps[2].querySelectorAll("div > p > time")].map((time) => time.getAttribute("dateTime"))).toEqual([expiry, withdrawnAt])
   })
 
   it("keeps the record's timeline and shows the error when the audit fails to load", async () => {
@@ -156,15 +153,15 @@ describe("Mitigation timeline", () => {
     const timeline = await renderPage()
 
     const alert = await within(timeline).findByRole("alert")
-    expect(alert).toHaveTextContent("Unable to load audit entries")
+    expect(alert).toHaveTextContent("The changes could not be loaded")
     // The timeline is still there, from the mitigation record.
     const steps = within(timeline).getAllByRole("listitem")
-    expect(steps.map((step) => step.querySelector("p")?.textContent)).toEqual(["Created", "Expires"])
+    expect(steps.map((step) => step.querySelector("p > span")?.textContent)).toEqual(["Rule added", "Ends"])
     expect(within(timeline).queryByText(/Rule set to/)).not.toBeInTheDocument()
 
     fail = false
     await act(async () => { fireEvent.click(within(alert).getByRole("button", { name: "Retry" })) })
-    await waitFor(() => expect(within(timeline).getByText("Lifetime extended")).toBeInTheDocument())
+    await waitFor(() => expect(within(timeline).getByText("Rule extended")).toBeInTheDocument())
     expect(within(timeline).queryByRole("alert")).not.toBeInTheDocument()
   })
 
@@ -193,7 +190,7 @@ describe("Mitigation timeline", () => {
     const timeline = await renderPage()
 
     await waitFor(() => expect(within(timeline).getByText("orphaned after downtime")).toBeInTheDocument())
-    expect(steps(timeline)).toEqual(["Created", "Withdrawn", "Expired"])
+    expect(steps(timeline)).toEqual(["Rule added", "Rule withdrawn", "Rule expired"])
     const expiredStep = within(timeline).getAllByRole("listitem")[2]
     expect(expiredStep.querySelector("time")?.getAttribute("dateTime")).toBe(withdrawnAt)
   })
@@ -203,14 +200,13 @@ describe("Mitigation timeline", () => {
     serve(() => fail ? failure(500, "audit unavailable") : json({ entries, count: entries.length, next_cursor: null, has_more: false }))
     const { app, timeline } = await renderPageWithApp()
 
-    await waitFor(() => expect(within(timeline).getByText("Lifetime extended")).toBeInTheDocument())
+    await waitFor(() => expect(within(timeline).getByText("Rule extended")).toBeInTheDocument())
     fail = true
     await act(async () => { await app.mutate()((key) => Array.isArray(key) && key[0] === "audit") })
     await settle()
 
-    const alert = await within(timeline).findByRole("alert")
-    expect(alert).toHaveTextContent("last successful load")
-    expect(within(timeline).getByText("Lifetime extended")).toBeInTheDocument()
+    expect(await within(timeline).findByText("The changes could not be read again.")).toBeInTheDocument()
+    expect(within(timeline).getByText("Rule extended")).toBeInTheDocument()
   })
 
   it("shows the withdrawal's actor and reason right after withdrawing from the detail page", async () => {
@@ -236,7 +232,7 @@ describe("Mitigation timeline", () => {
       return json({ ...mitigation, status: "withdrawn", withdrawn_at: withdrawnAt })
     })
     const timeline = await renderPage()
-    await waitFor(() => expect(within(timeline).getByText("Lifetime extended")).toBeInTheDocument())
+    await waitFor(() => expect(within(timeline).getByText("Rule extended")).toBeInTheDocument())
     const auditReads = controller.calls("GET", "/v1/audit").length
 
     fireEvent.click(screen.getByRole("button", { name: "Withdraw" }))
@@ -247,7 +243,7 @@ describe("Mitigation timeline", () => {
     // No reload and well inside the 5 s refresh interval: the withdrawal itself revalidates the timeline.
     await waitFor(() => expect(within(timeline).getByText("op-withdraw-1")).toBeInTheDocument())
     expect(controller.calls("GET", "/v1/audit").length).toBeGreaterThan(auditReads)
-    expect(steps(timeline)).toEqual(["Created", "Lifetime extended", "Withdrawn"])
+    expect(steps(timeline)).toEqual(["Rule added", "Rule extended", "Rule withdrawn"])
     const step = within(within(timeline).getAllByRole("listitem")[2])
     expect(step.getByText("alice")).toBeInTheDocument()
     expect(step.getByText("attack resolved")).toBeInTheDocument()
@@ -260,6 +256,6 @@ describe("Mitigation timeline", () => {
     await waitFor(() => expect(within(timeline).getByText(/needs the operator role/)).toBeInTheDocument())
     expect(controller.calls("GET", "/v1/audit")).toHaveLength(0)
     expect(within(timeline).queryByRole("alert")).not.toBeInTheDocument()
-    expect(within(timeline).getAllByRole("listitem").map((step) => step.querySelector("p")?.textContent)).toEqual(["Created", "Expires"])
+    expect(within(timeline).getAllByRole("listitem").map((step) => step.querySelector("p > span")?.textContent)).toEqual(["Rule added", "Ends"])
   })
 })

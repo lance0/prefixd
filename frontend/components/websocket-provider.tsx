@@ -7,6 +7,9 @@ import { toast } from "@/components/ui/toast"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
 import { getNotificationPreferences, invalidateMitigationRequestCache, type NotificationPreferences } from "@/lib/api"
 import { useHealth } from "@/hooks/use-api"
+import type { LiveRules } from "@/hooks/use-now"
+import { actionName } from "@/lib/change"
+import { actionWords, vectorName } from "@/lib/rule-row"
 import { operationsCauseText } from "@/components/dashboard/status-pill"
 
 function getWsBase(): string {
@@ -78,6 +81,22 @@ export function shouldShowOperationsToast(
   )
 }
 
+/** The news about a rule in one line. A longer time is none: every further report of an attack extends its rule. */
+function ruleNews(message: WsMessage, live: Pick<LiveRules, "mitigations"> | undefined): { title: string; detail?: string } | null {
+  if (message.type === "mitigation_created" && message.mitigation) {
+    const { victim_ip: address, vector } = message.mitigation
+
+    return { title: `${actionName("create")}: ${address}`, detail: `${vectorName(vector)}, ${actionWords(message.mitigation)}` }
+  }
+
+  if (message.type !== "mitigation_withdrawn" && message.type !== "mitigation_expired") return null
+  // The feed has only the ID of a rule that ended.
+  const address = live?.mitigations.find((rule) => rule.mitigation_id === message.mitigation_id)?.victim_ip
+  const what = actionName(message.type === "mitigation_withdrawn" ? "withdraw" : "expire")
+
+  return { title: address ? `${what}: ${address}` : what }
+}
+
 /**
  * An open or a newly added cause raises the degraded toast, and a resolve the
  * recovered toast. A cause clearing within an open incident only refreshes the
@@ -131,7 +150,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
   const gapRef = useRef(false)
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const connectionTimeoutRef = useRef<NodeJS.Timeout | null>(null)
-  const { mutate } = useSWRConfig()
+  const { mutate, cache } = useSWRConfig()
 
   // Preferences belong to a signed-in session: `none` mode and mTLS clients get 403, so they
   // use the defaults instead of an error and its retries.
@@ -245,7 +264,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
           if (message.type === "resync_required") {
             refresh(isLiveKey)
 
-            if (showToast) toast.info("Refreshing live data after missed updates")
+            if (showToast) toast.info("Some live updates were missed, so all is read again")
           }
 
           // Invalidate relevant caches based on message type
@@ -256,31 +275,13 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
             message.type === "mitigation_expired" ||
             message.type === "mitigation_withdrawn"
           ) {
-            // The main page shows these changes itself, and the toasts would cover them.
+            // The overview and the list of rules show these changes themselves.
             if (showToast && !document.querySelector("[data-shows-rules]")) {
-              if (message.type === "mitigation_created" && message.mitigation) {
-                toast.error(`Mitigation Created: ${message.mitigation.victim_ip}`, {
-                  description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`,
-                  subject: message.mitigation.mitigation_id,
-                  brief: true,
-                })
-              } else if (message.type === "mitigation_updated" && message.mitigation) {
-                toast.warning(`Mitigation Updated: ${message.mitigation.victim_ip}`, {
-                  description: `${message.mitigation.vector} • Action: ${message.mitigation.action_type}`,
-                  subject: message.mitigation.mitigation_id,
-                  brief: true,
-                })
-              } else if (message.type === "mitigation_withdrawn" && message.mitigation_id) {
-                toast.success(`Mitigation Withdrawn`, {
-                  description: `ID: ${message.mitigation_id.split("-")[0]}...`,
-                  subject: message.mitigation_id,
-                })
-              } else if (message.type === "mitigation_expired" && message.mitigation_id) {
-                toast.info(`Mitigation Expired`, {
-                  description: `ID: ${message.mitigation_id.split("-")[0]}...`,
-                  subject: message.mitigation_id,
-                })
-              }
+              // SAFETY: only `useNow` writes under this key.
+              const news = ruleNews(message, cache.get("live-rules")?.data as LiveRules | undefined)
+
+              // One line for all rules, so that many at once stay one line.
+              if (news) toast.info(news.title, { description: news.detail, subject: "rules", brief: true })
             }
 
             // Invalidate all mitigation-related keys (including those with params)
@@ -302,9 +303,9 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
 
             if (raise && !quiet && shouldShowOperationsToast(incident.status, prefs)) {
               if (incident.status === "resolved") {
-                toast.success("Operations incident resolved", { subject: "operations", description: `POP ${incident.pop}` })
+                toast.success("Incident resolved", { subject: "operations", description: `Location ${incident.pop}` })
               } else {
-                toast.warning("Operations incident opened or changed", { subject: "operations", brief: true, description: `${incident.pop}: ${operationsCauseText(incident.causes)}` })
+                toast.warning("Incident open", { subject: "operations", brief: true, description: `${incident.pop}: ${operationsCauseText(incident.causes)}` })
               }
             }
           }
@@ -320,7 +321,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
       setConnectionState("polling")
       scheduleReconnect()
     }
-  }, [mutate, quiet])
+  }, [mutate, cache, quiet])
 
   const connect = useCallback(() => {
     stoppedRef.current = false

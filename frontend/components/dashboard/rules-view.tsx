@@ -4,7 +4,7 @@ import { useEffect, useMemo } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
 import { ChevronDown } from "lucide-react"
 import { useBulkWithdraw } from "@/components/dashboard/bulk-withdraw"
-import { detailsOrTitle, UnloadedPanel, WithDetails } from "@/components/dashboard/details"
+import { UnloadedPanel, WithDetails } from "@/components/dashboard/details"
 import { DiversionsUnknownNotice, DivertedIndicator } from "@/components/dashboard/diverted-indicator"
 import { ExportButton, Filters, List, Name, SelectFilter, TextFilter, type Column, type Option } from "@/components/dashboard/list"
 import { useNowView } from "@/components/dashboard/now-provider"
@@ -26,7 +26,9 @@ import { openAddRule } from "@/lib/add-rule"
 import { apiErrorMessage, formatRoutingScope, getAllMitigations, getMitigations, isNotFound, type Mitigation } from "@/lib/api"
 import { attackKey } from "@/lib/attack-rates"
 import { controllerNow } from "@/lib/controller-clock"
+import { STALE_AFTER_MS } from "@/lib/freshness"
 import { matchWords, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
+import { forRecord } from "@/lib/rule-state"
 
 const FILTERS = ["q", "status", "customer", "pop"] as const
 const DEFAULTS = { status: "active" }
@@ -36,7 +38,7 @@ const STATUS = new Map([
   ["active", { label: "Active", statuses: ["active", "escalated", "withdrawing"] }],
   ["withdrawing", { label: "Being removed", statuses: ["withdrawing"] }],
   ["ended", { label: "Ended", statuses: ["expired", "withdrawn"] }],
-  ["expired", { label: "Time ran out", statuses: ["expired"] }],
+  ["expired", { label: "Expired", statuses: ["expired"] }],
   ["withdrawn", { label: "Withdrawn", statuses: ["withdrawn"] }],
 ])
 
@@ -76,7 +78,7 @@ function State({ row }: { row: RuleRow }) {
 function End({ row }: { row: RuleRow }) {
   if (row.state.group !== "ended") return <RuleEnd row={row} ring />
 
-  return <span className="text-muted-foreground">{row.mitigation.status === "withdrawn" ? "Withdrawn" : "Time ran out"}</span>
+  return <span className="text-muted-foreground">{row.mitigation.status === "withdrawn" ? "Withdrawn" : "Expired"}</span>
 }
 
 const COLUMNS: Column<RuleRow>[] = [
@@ -127,13 +129,13 @@ function Rules() {
   const list = useList(sourceOf(values), refusal === null ? values : null)
   const bulk = useBulkWithdraw(list.isOld ? undefined : list.rows)
   // Of these rows, not of the live rules that the rest of the page reads. A longer list is read less often, which alone does not make it old.
-  const rowsAgeMs = list.readAt === null ? null : controllerNow() - Date.parse(list.readAt) - (list.interval - refreshInterval(0))
-  const rowOf = (rule: Mitigation) => ruleRow(rule, steadyState(rule, { ...context, freshness: { ...context.freshness, rowsAgeMs } }), names)
-  const rows = useSteady((list.rows ?? NOTHING).map(rowOf))
+  const rowsAreOld = list.readAt === null || controllerNow() - Date.parse(list.readAt) - (list.interval - refreshInterval(0)) > STALE_AFTER_MS
+  const rowOf = (rule: Mitigation, isOld: boolean) => ruleRow(rule, steadyState(rule, forRecord(context, isOld)), names)
+  const rows = useSteady((list.rows ?? NOTHING).map((rule) => rowOf(rule, rowsAreOld)))
 
   const listed = rows.find(({ id }) => id === selected)
   const linked = useMitigation((list.rows || list.error || refusal !== null) && !listed ? selected : null)
-  const open = listed ?? (linked.data && rowOf(linked.data))
+  const open = listed ?? (linked.data && rowOf(linked.data, linked.isOld))
   const onRuleKey = useRuleKeys(open)
   const isMissing = linked.error !== undefined && isNotFound(linked.error)
 
@@ -170,7 +172,7 @@ function Rules() {
         {pops.length > 1 || values.pop || popsError ? <SelectFilter label="Location" value={values.pop} options={[{ value: "", label: "All locations" }, ...pops.map((value) => ({ value, label: value }))]} rest={popsError ? "The locations could not be read" : undefined} onChange={(pop) => change({ pop })} /> : null}
       </Filters>
       {canWithdraw ? bulk.above : null}
-      <DiversionsUnknownNotice className="text-warning" />
+      {rows.length > 0 ? <DiversionsUnknownNotice className="text-warning" /> : null}
       <List
         name={values.status === "active" ? "active rules" : "rules"} list={{ ...list, rows: list.rows && rows }} columns={COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
         picking={canWithdraw ? picking : undefined}
@@ -201,5 +203,5 @@ export function RulesView() {
 
   if (ip !== null) return <PageHeader title="Rules" />
 
-  return <WithdrawProvider fallback={detailsOrTitle}><Rules /></WithdrawProvider>
+  return <WithdrawProvider><Rules /></WithdrawProvider>
 }

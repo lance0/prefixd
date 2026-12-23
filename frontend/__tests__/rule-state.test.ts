@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
-import type { SpeakerInventoryEvidence } from "@/components/dashboard/evidence-ladder"
+import type { SpeakerInventoryEvidence } from "@/hooks/use-speaker-evidence"
 import type { BlackholeExportEvidence, HealthResponse, LocalFlowSpecRule, Mitigation, WithdrawalPending } from "@/lib/api"
-import { heldNote, ruleSections, ruleState, ruleStates, rowsAreStale, type RuleState, type RuleStateContext, type RuleStateId } from "@/lib/rule-state"
+import { heldNote, ruleState, ruleStates, rowsAreStale, type RuleState, type RuleStateContext, type RuleStateId } from "@/lib/rule-state"
 
 const NOW = Date.parse("2026-12-01T12:00:00Z")
 const at = (seconds: number) => new Date(NOW + seconds * 1000).toISOString()
@@ -108,7 +108,7 @@ const ROWS: Row[] = [
   ["3 at exactly 120 s", { withdrawal_pending: pending(120) }, { speaker: empty }, "removal_overdue", "needs_you", "none", `Removal not confirmed for 2 minutes. ${MAY}`],
   ["3 unreadable request time", { withdrawal_pending: pending(0, { requested_at: "never" }) }, {}, "removal_overdue", "needs_you", "none", `Removal not confirmed. ${MAY}`],
   ["4 new removal by a person", { withdrawal_pending: pending(119) }, {}, "withdrawing", "withdrawing", "none", `Removal not confirmed. Removal requested by oncall. ${MAY}`],
-  ["4 new removal at the end", { withdrawal_pending: pending(10, { actor: "scheduler" }), expires_at: at(-11) }, {}, "withdrawing", "withdrawing", "none", `Removal not confirmed. Its time ran out. ${MAY}`],
+  ["4 new removal at the end", { withdrawal_pending: pending(10, { actor: "scheduler" }), expires_at: at(-11) }, {}, "withdrawing", "withdrawing", "none", `Removal not confirmed. It expired. ${MAY}`],
   ["4 new removal seen by a viewer", { withdrawal_pending: { requested_at: at(-10), operation_id: "op-1" } }, {}, "withdrawing", "withdrawing", "none", `Removal not confirmed. Removal requested at 11:59:50. ${MAY}`],
   ["5 withdrawal state absent", { withdrawal_pending: undefined }, {}, "withdrawal_unknown", "not_confirmed", "quiet", "Withdrawal state unknown. The controller did not report it."],
   ["6 dry run", { origin_mode: "dry-run" }, { speaker: empty }, "simulated", "simulated", "quiet", ""],
@@ -188,7 +188,11 @@ const PAIRS: Pair[] = [
   ["stale + not exported", {}, { freshness: staleFreshness, health: health({ unexported }) }, ["stale"]],
   ["stale + pending", { withdrawal_pending: pending(500) }, { freshness: staleFreshness }, ["stale"]],
   ["stale + dry run", { origin_mode: "dry-run" }, { freshness: staleFreshness }, ["stale"]],
-  ["stale + ended", { status: "expired" }, { freshness: staleFreshness }, ["stale"]],
+  ["stale + ended", { status: "expired" }, { freshness: staleFreshness }, ["ended"]],
+  ["stale + withdrawn", { status: "withdrawn" }, { freshness: staleFreshness }, ["ended"]],
+  ["stale + ended with a removal that is pending", { status: "expired", withdrawal_pending: pending(10) }, { freshness: staleFreshness }, ["stale"]],
+  ["stale + ended with an unknown withdrawal state", { status: "expired", withdrawal_pending: undefined }, { freshness: staleFreshness }, ["stale"]],
+  ["stale + rejected", { status: "rejected" }, { freshness: staleFreshness }, ["stale"]],
 ]
 
 describe("states that occur together", () => {
@@ -285,37 +289,5 @@ describe("the note of the held group", () => {
     ["a speaker that cannot report exports", health({}, { speaker: { backend: "gobgp", capabilities: { rule_reader: true, peer_observer: true, flowspec_export: false } } }), true, "This speaker does not report exports. Routers do not report whether they apply a rule.", false],
   ])("for %s", (_name, detail, current, text, uncertain) => {
     expect(heldNote(detail, current)).toEqual({ text, uncertain })
-  })
-})
-
-describe("a problem on many rows", () => {
-  const rows = (count: number, situation: Situation, overrides: Partial<Mitigation> = {}) =>
-    Array.from({ length: count }, (_, index) => ({ id: index, state: state(overrides, situation) }))
-
-  const notExported = { health: health({ unexported }) }
-
-  it("stays on the rows up to three times", () => {
-    expect(ruleSections(rows(3, notExported))).toEqual([{ id: null, heading: null, note: null, rows: rows(3, notExported) }])
-  })
-
-  it("moves to the heading from four on, and other problems keep their own line", () => {
-    const missing = rows(1, { speaker: empty })
-    const many = rows(24, notExported)
-    const sections = ruleSections([...many.slice(0, 3), ...missing, ...many.slice(3)])
-    expect(sections.map(({ heading, note, rows: found }) => [heading, note, found.length])).toEqual([
-      [null, null, 1],
-      ["24 rules are not exported to any peer", "Assume the traffic still arrives.", 24],
-    ])
-  })
-
-  it("has a heading for every state with a second line", () => {
-    for (const [name, overrides, situation] of ROWS) {
-      const [section] = ruleSections(rows(4, situation, overrides))
-      expect(section.heading !== null, name).toBe(words(section.rows[0].state) !== "")
-    }
-  })
-
-  it("never folds held rules under a problem heading", () => {
-    expect(ruleSections(rows(5, {}))).toEqual([{ id: null, heading: null, note: null, rows: rows(5, {}) }])
   })
 })

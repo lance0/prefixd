@@ -101,7 +101,7 @@ export function PlaybooksView({ header, playbooks, keys, loaded, test, aside, no
           {aside}
         </div>
         {playbooks.length === 0
-          ? <div className="px-4"><EmptyState title="No playbooks" description="Without one, reports are recorded and no rule is made." /></div>
+          ? <EmptyState title="No playbooks" description="Without one, reports are recorded and no rule is made." />
           : <PlaybookRows playbooks={playbooks} keys={keys ?? ids} ids={ids} selected={openFrom ? null : selected} editing={editing} onSelect={(id) => { test?.setOpenFrom(null); select(id) }} below={below} />}
         <p className="border-t px-4 py-3 text-pretty text-muted-foreground">A report that matches none of them gets no rule. Loaded <time dateTime={loaded.loaded_at}>{formatMoment(loaded.loaded_at)}</time>.</p>
       </Card>

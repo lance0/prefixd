@@ -1,391 +1,236 @@
 "use client"
 
-import { useState } from "react"
+import type { ReactNode } from "react"
 import Link from "next/link"
-import { AlertTriangle, Check, CheckCircle2, Copy, Terminal } from "lucide-react"
-import { ActionBadge } from "@/components/dashboard/action-badge"
+import { CornerDownRight, Crosshair, FileClock, Fingerprint, Gauge, Hash, ListTree, Radar, Route, ScrollText, Tags, UserRound, UsersRound } from "lucide-react"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
-import { DecisionCard } from "@/components/dashboard/decision-card"
-import { EvidenceLadder, useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
-import { ExportEvidenceCard } from "@/components/dashboard/export-evidence"
-import { Field, FieldList } from "@/components/dashboard/field"
-import { describeMatch, FlowSpecPreview, formatFlowSpecRule, tcpFlagsLabel } from "@/components/dashboard/flowspec-preview"
-import { MitigationTimeline } from "@/components/dashboard/mitigation-timeline"
-import { ErrorState } from "@/components/dashboard/states"
-import { StatusBadge } from "@/components/dashboard/status-badge"
-import { StatusPill, Tag } from "@/components/dashboard/status-pill"
-import { WithdrawalPendingCard, WithdrawalPendingPill } from "@/components/dashboard/withdrawal-pending"
-import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import { Skeleton } from "@/components/ui/skeleton"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { toast } from "@/components/ui/toast"
-import { useConfigInventory, useMitigations, useSignalGroupDetail } from "@/hooks/use-api"
-import { formatRoutingScope, type Mitigation } from "@/lib/api"
-import { copyText } from "@/lib/clipboard"
+import { CopyButton, Fact, Heading, Id, MoreLink, Statement } from "@/components/dashboard/details"
+import { ExportEvidence } from "@/components/dashboard/export-evidence"
+import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
+import { useNowView } from "@/components/dashboard/now-provider"
+import { Proof } from "@/components/dashboard/proof"
+import { RuleAction, RuleEnd, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
+import { RuleTimeline } from "@/components/dashboard/rule-timeline"
+import { ErrorState, StaleState } from "@/components/dashboard/states"
+import { useTimeFormat } from "@/components/time-zone-provider"
+import { useMitigations } from "@/hooks/use-api"
+import { steadyState } from "@/hooks/use-now"
+import { useNames } from "@/hooks/use-overview"
+import type { Mitigation } from "@/lib/api"
 import { formatConfidence } from "@/lib/confidence"
-import { formatBps } from "@/lib/format"
-import { cn } from "@/lib/utils"
+import { decisionReason } from "@/lib/decision"
+import { ruleRow } from "@/lib/rule-row"
+import { forRecord } from "@/lib/rule-state"
 
-function protocolName(proto: number | null): string {
-  if (proto === null) return "any"
-
-  switch (proto) {
-    case 1: return "ICMP"
-    case 6: return "TCP"
-    case 17: return "UDP"
-    default: return `${proto}`
-  }
+interface PartProps {
+  mitigation: Mitigation
+  level: "h2" | undefined
 }
 
-/** The saved blackhole route (ADR 027): the frozen next hop and communities, not router state. */
-function BlackholeRouteCard({ mitigation }: { mitigation: Mitigation }) {
-  const route = mitigation.blackhole
+/** The request that is still open, as it was first recorded. Nobody can change it. */
+function Removal({ mitigation: { withdrawal_pending: pending }, level }: PartProps) {
+  const { formatTime } = useTimeFormat()
+
+  if (!pending) return null
 
   return (
-    <Card data-testid="blackhole-card">
-      <CardHeader>
-        <CardTitle>Blackhole route</CardTitle>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <p role="note" className="flex items-start gap-2 rounded-md border border-destructive/30 bg-destructive/10 p-3 text-sm text-destructive">
-          <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <span>
-            All traffic to <span className="font-mono">{mitigation.victim_ip}</span> is dropped, including legitimate traffic.
-            This is the route prefixd saved; router enforcement depends on the router&apos;s blackhole policy and is not verified here.
-          </span>
-        </p>
-        <FieldList className="grid-cols-1 sm:grid-cols-3">
-          <Field label="Host prefix"><span className="font-mono">{mitigation.dst_prefix}</span></Field>
-          <Field label="Next hop"><span className="font-mono">{route?.next_hop ?? "unknown"}</span></Field>
-          <Field label="Communities"><span className="font-mono">{route?.communities.join(" ") || "unknown"}</span></Field>
-          {route && route.large_communities.length > 0 && (
-            <Field label="Large communities" className="sm:col-span-3"><span className="font-mono">{route.large_communities.join(" ")}</span></Field>
-          )}
-        </FieldList>
-      </CardContent>
-    </Card>
+    <section aria-label="Removal">
+      <Heading level={level}>Removal</Heading>
+      <p className="text-pretty text-muted-foreground">
+        Requested <time dateTime={pending.requested_at} className="tabular-nums">{formatTime(pending.requested_at)}</time>. The rule may still be active on the router until the deletion is confirmed.
+      </p>
+      <dl>
+        {pending.actor ? <Fact icon={UserRound} label="By">{pending.actor}</Fact> : null}
+        {pending.reason ? <Fact icon={ScrollText} label="Reason">{pending.reason}</Fact> : null}
+        <Fact icon={Fingerprint} label="Operation"><Id name="the operation ID">{pending.operation_id}</Id></Fact>
+      </dl>
+      {!pending.actor || !pending.reason ? <p className="text-muted-foreground">Who asked for it and why needs the operator role.</p> : null}
+    </section>
   )
 }
 
-export function RefreshFailureNotice({ message = "Could not refresh. This information may be out of date." }: { message?: string }) {
-  return <p role="alert" className="text-destructive">{message}</p>
-}
+const FALLBACK = { no_reflector_ports: "No reflector source ports", no_matching_playbook: "No playbook for the reported attack" }
 
-/** The rule as routers get it, to read and to copy. */
-function FlowSpecCard({ mitigation }: { mitigation: Mitigation }) {
-  const [copied, setCopied] = useState<string | null>(null)
-
-  const copyToClipboard = async (text: string, field: string) => {
-    if (!(await copyText(text))) {
-      toast.error("Copy failed — clipboard unavailable", { subject: "copy" })
-
-      return
-    }
-
-    setCopied(field)
-    setTimeout(() => setCopied(null), 2000)
-  }
+/** Why the rule was added, from what was recorded then. What the attack looks like now is on its own page. */
+function Decision({ mitigation, level }: PartProps) {
+  const decision = mitigation.policy_decision
+  const recorded = decision?.status === "recorded" ? decision : null
+  const selection = recorded?.selection
+  const gate = recorded?.correlation
+  const evidence = gate?.status === "recorded" ? gate : null
+  const others = evidence ? evidence.source_count - evidence.contributing_sources.length : 0
+  const group = evidence?.signal_group_id ?? (decision ? null : mitigation.correlation?.signal_group_id)
 
   return (
-    <Card>
-      <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-        <CardTitle>FlowSpec rule</CardTitle>
-        <div className="flex items-center gap-1">
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-8 px-2"
-            onClick={() => copyToClipboard(formatFlowSpecRule(mitigation), "flowspec")}
-          >
-            {copied === "flowspec" ? <Check className="size-3.5 text-success" aria-hidden="true" /> : <Terminal className="size-3.5" aria-hidden="true" />}
-            Copy rule
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-8 px-2"
-            onClick={() => copyToClipboard(JSON.stringify(mitigation, null, 2), "rule")}
-          >
-            {copied === "rule" ? <Check className="size-3.5 text-success" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
-            Copy JSON
-          </Button>
-        </div>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        <FlowSpecPreview {...mitigation} />
-        <p className="text-sm">
-          <span className="text-muted-foreground">Matches </span>
-          <span className="font-medium">{describeMatch(mitigation)}</span>
-          <span className="text-muted-foreground"> → </span>
-          <span className="font-mono">{mitigation.victim_ip}</span>
-        </p>
-        {mitigation.victim_ip.includes("/") && (
-          <p className="text-xs text-muted-foreground">
-            This mitigation and its report use the exact destination. Events and mitigations for individual addresses inside it are not aggregated.
-          </p>
-        )}
-        <FieldList className="grid-cols-2 sm:grid-cols-4">
-          <Field label="Routing scope"><span className="break-words font-mono">{formatRoutingScope(mitigation.vpn_scope)}</span></Field>
-          <Field label="Destination prefix"><span className="font-mono">{mitigation.dst_prefix || "any"}</span></Field>
-          <Field label="Protocol">{protocolName(mitigation.protocol)}</Field>
-          <Field label="Destination ports"><span className="font-mono">{mitigation.dst_ports.length > 0 ? mitigation.dst_ports.join(", ") : "any"}</span></Field>
-          {mitigation.src_prefix ? (
-            <Field label="Source prefix"><span className="font-mono break-all">{mitigation.src_prefix}</span></Field>
+    <section aria-label="Why it was added" className="space-y-2">
+      <Heading level={level}>Why it was added</Heading>
+      <p className="wrap-anywhere">{decisionReason(mitigation)}</p>
+      {selection ? (
+        <dl>
+          <Fact icon={ListTree} label="Step">{selection.step_index + 1}{selection.rule_index === null ? null : `, rule ${selection.rule_index + 1}`}<span className="block text-muted-foreground">Of the playbook <span className="font-mono text-[13px]">{selection.playbook}</span></span></Fact>
+          {selection.fallback_reason ? <Fact icon={CornerDownRight} label="Fallback">{FALLBACK[selection.fallback_reason]}</Fact> : null}
+          {evidence ? (
+            <>
+              <Fact icon={UsersRound} label="Needed">
+                {evidence.min_sources === 1 ? "One detector" : `${evidence.min_sources} detectors`} and {formatConfidence(evidence.confidence_threshold)} confidence
+                <span className="block text-muted-foreground">{evidence.gate_playbook === null ? "As set for all detectors" : <>Set for <span className="font-mono text-[13px]">{evidence.gate_playbook}</span></>}</span>
+              </Fact>
+              <Fact icon={Radar} label="Detectors">{evidence.contributing_sources.join(", ")}{others > 0 ? <span className="whitespace-nowrap text-muted-foreground"> and {others} more</span> : null}</Fact>
+              <Fact icon={Gauge} label="Confidence"><ConfidenceBar value={evidence.derived_confidence} /></Fact>
+            </>
           ) : null}
-          {mitigation.src_ports?.length ? (
-            <Field label="Source ports"><span className="font-mono">{mitigation.src_ports.join(", ")}</span></Field>
-          ) : null}
-          {mitigation.tcp_flags ? (
-            <Field label="TCP flags"><span className="font-mono">{tcpFlagsLabel(mitigation.tcp_flags)}</span></Field>
-          ) : null}
-          {mitigation.fragment === "non_first" ? (
-            <Field label="Fragments">non-first fragments only</Field>
-          ) : null}
-          {mitigation.packet_length ? (
-            <Field label="Packet length">
-              <span className="tabular-nums">{mitigation.packet_length.min}–{mitigation.packet_length.max} bytes</span>
-            </Field>
-          ) : null}
-          <Field label="Action applied">
-            <span className="font-medium">{mitigation.action_type === "discard" ? "discard" : mitigation.action_type === "mark" ? `mark DSCP ${mitigation.dscp ?? "unavailable"}` : `rate-limit ${formatBps(mitigation.rate_bps)}`}</span>
-          </Field>
-        </FieldList>
-      </CardContent>
-    </Card>
+        </dl>
+      ) : null}
+      {selection ? <p className="text-pretty text-muted-foreground wrap-anywhere">{evidence ? evidence.explanation : gate?.status === "disabled" ? "Correlation was off, so no second detector was needed." : "What the detectors had reported by then is not recorded."}</p> : null}
+      {group ? <MoreLink icon={Crosshair} href={`/correlation/groups/${group}`}>The attack, with its reports</MoreLink> : null}
+    </section>
+  )
+}
+
+/** The saved blackhole route (ADR 027): the frozen next hop and communities, not router state. */
+function BlackholeRoute({ mitigation, level }: PartProps) {
+  const route = mitigation.blackhole
+
+  return (
+    <section aria-label="Blackhole route">
+      <Heading level={level}>Blackhole route</Heading>
+      <Statement
+        icon={<StatusIcon tone="bad" className="mt-0.5" />}
+        lead={<>All traffic to <span className="font-mono">{mitigation.victim_ip}</span> is dropped, including legitimate traffic.</>}
+        rest="This is the route that prefixd saved. Whether a router drops the traffic depends on its blackhole policy, and nobody checks that here."
+      />
+      <dl className="mt-2">
+        <Fact icon={Crosshair} label="Prefix"><span className="font-mono text-[13px]">{mitigation.dst_prefix}</span></Fact>
+        <Fact icon={Route} label="Next hop"><span className="font-mono text-[13px]">{route?.next_hop ?? "Not known"}</span></Fact>
+        <Fact icon={Tags} label="Communities"><span className="font-mono text-[13px]">{route ? [...route.communities, ...route.large_communities].join(" ") || "None" : "Not known"}</span></Fact>
+      </dl>
+    </section>
+  )
+}
+
+/** The rule with every condition, as routers get it. */
+function FlowSpecText({ mitigation, level }: PartProps) {
+  const text = formatFlowSpecRule(mitigation)
+
+  return (
+    <section aria-label="The rule in full">
+      <Heading level={level}>The rule in full</Heading>
+      <p className="mb-2 text-pretty wrap-anywhere">{describeMatch(mitigation)} to <span className="font-mono text-[13px]">{mitigation.victim_ip}</span></p>
+      <p className="flex items-start gap-1 rounded-lg bg-muted/50 p-3">
+        <code className="min-w-0 flex-1 font-mono text-xs leading-5 wrap-anywhere">{text}</code>
+        <CopyButton text={text} label="Copy the rule" />
+      </p>
+      {mitigation.victim_ip.includes("/") ? <p className="mt-2 text-pretty text-muted-foreground">The rule and its report are about the whole network. Reports and rules for single addresses in it are not part of them.</p> : null}
+    </section>
   )
 }
 
 /** Rules that one event produced share its ID (ADR 028). */
-function SiblingRules({ mitigation, now }: { mitigation: Mitigation; now: number }) {
-  const { data: victimMitigations, error: victimMitigationsError } = useMitigations({ victim_ip: mitigation.victim_ip, limit: 100 })
+function SiblingRules({ mitigation, level }: PartProps) {
+  const { data, error, isOld, mutate } = useMitigations({ victim_ip: mitigation.victim_ip, limit: 100 })
+  const { context } = useNowView()
+  const names = useNames()
+  const siblings = (data?.mitigations ?? []).filter((other) => other.triggering_event_id === mitigation.triggering_event_id && other.mitigation_id !== mitigation.mitigation_id)
+  const retry = () => { void mutate() }
 
-  const siblings = (victimMitigations?.mitigations ?? []).filter(
-    (other) => other.triggering_event_id === mitigation.triggering_event_id && other.mitigation_id !== mitigation.mitigation_id,
-  )
-
-  if (siblings.length === 0 && !victimMitigationsError) return null
+  if (siblings.length === 0 && !error) return null
 
   return (
-    <Card data-testid="sibling-rules">
-      <CardHeader>
-        <CardTitle>Other rules from this event</CardTitle>
-      </CardHeader>
-      <CardContent>
-        {victimMitigationsError && (
-          <div className={siblings.length > 0 ? "mb-3" : undefined}>
-            <RefreshFailureNotice
-              message={victimMitigations ? undefined : "Could not load the other rules from this event."}
-            />
-          </div>
-        )}
-        {siblings.length > 0 && (
-          <>
-            <ul className="space-y-2">
-              {siblings.map((sibling) => (
-                <li key={sibling.mitigation_id} className="flex flex-wrap items-center gap-2 text-sm">
-                  <StatusBadge status={sibling.status} />
-                  <WithdrawalPendingPill pending={sibling.withdrawal_pending} now={now} />
-                  <ActionBadge actionType={sibling.action_type} rateBps={sibling.rate_bps} dscp={sibling.dscp} />
-                  <Link href={`/mitigations/${sibling.mitigation_id}`} className="min-w-0 break-words rounded-sm hover:underline">
-                    {describeMatch(sibling)}
-                  </Link>
+    <section aria-label="Other rules from the same report">
+      <Heading level={level}>Other rules from the same report</Heading>
+      {error ? data ? <StaleState title="The other rules could not be read again." readAt={null} onRetry={retry} /> : <ErrorState title="The other rules could not be loaded" onRetry={retry} /> : null}
+      {siblings.length > 0 ? (
+        <>
+          <ul className="divide-y">
+            {siblings.map((sibling) => {
+              const row = ruleRow(sibling, steadyState(sibling, forRecord(context, isOld)), names)
+
+              return (
+                <li key={sibling.mitigation_id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
+                  <span className="flex items-center gap-2"><StatusDot tone={row.tone} /><StatusWord row={row} /></span>
+                  <RuleAction rule={sibling} />
+                  <Link href={`/mitigations/${sibling.mitigation_id}`} className="min-w-0 rounded-sm wrap-anywhere hover:underline">{describeMatch(sibling)}</Link>
+                  <span className="ml-auto text-muted-foreground"><RuleEnd row={row} /></span>
                 </li>
-              ))}
-            </ul>
-            <p className="mt-3 text-xs text-muted-foreground">Each rule is withdrawn on its own.</p>
-          </>
-        )}
-      </CardContent>
-    </Card>
+              )
+            })}
+          </ul>
+          <p className="mt-1 text-pretty text-muted-foreground">Each rule is withdrawn on its own.{data?.has_more ? " Only the newest 100 rules of this address were searched." : null}</p>
+        </>
+      ) : null}
+    </section>
   )
 }
 
-/** The attack that several detectors reported together, as it is now. */
-function SignalGroupCard({ mitigation }: { mitigation: Mitigation }) {
-  const decision = mitigation.policy_decision
-  const legacyGroup = decision ? null : mitigation.correlation
-  const snapshot = decision?.status === "recorded" ? decision.correlation : null
-  const groupId = snapshot?.status === "recorded" ? snapshot.signal_group_id : legacyGroup?.signal_group_id
-  const { data: signalGroupDetail, error: signalGroupError, isLoading: isSignalGroupLoading, mutate: mutateSignalGroup } = useSignalGroupDetail(groupId ?? null)
+const REPORT = "rounded-sm font-mono text-xs leading-5 underline underline-offset-4"
 
-  if (!groupId) return null
+function Records({ mitigation, level }: PartProps) {
+  const report = (id: string) => <Link href={`/events?id=${encodeURIComponent(id)}`} className={REPORT}>{id}</Link>
 
   return (
-    <Card data-testid="correlation-card">
-      <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-        <CardTitle>Current signal group</CardTitle>
-        {legacyGroup && (legacyGroup.corroboration_met ? (
-          <StatusPill tone="success" icon={<CheckCircle2 aria-hidden="true" />}>Corroborated</StatusPill>
-        ) : (
-          <StatusPill tone="warning" icon={<AlertTriangle aria-hidden="true" />}>Pending</StatusPill>
-        ))}
-      </CardHeader>
-      <CardContent className="space-y-4">
-        {legacyGroup && <FieldList>
-          <Field label="Signal group">
-            <Link
-              href={`/correlation/groups/${groupId}`}
-              className="break-all rounded-sm font-mono hover:underline"
-            >
-              {groupId}
-            </Link>
-          </Field>
-          <Field label="Derived confidence">
-            <ConfidenceBar value={legacyGroup.derived_confidence} />
-          </Field>
-          <Field label="Sources" className="sm:col-span-2">
-            <span className="flex flex-wrap items-center gap-2">
-              <span className="tabular-nums">{legacyGroup.source_count} source{legacyGroup.source_count !== 1 ? "s" : ""}</span>
-              {legacyGroup.contributing_sources?.map((source) => (
-                <Tag key={source}>{source}</Tag>
-              ))}
-            </span>
-          </Field>
-        </FieldList>}
-
-        {isSignalGroupLoading && !signalGroupError ? (
-          <div className="space-y-2">
-            <p className="text-xs text-muted-foreground">Contributing sources</p>
-            <Skeleton className="h-4 w-full" />
-            <Skeleton className="h-4 w-3/4" />
-          </div>
-        ) : signalGroupError && !signalGroupDetail ? (
-          <div className="rounded-md border">
-            <ErrorState
-              title="Unable to load contributing sources"
-              detail="Retry, or open the signal group."
-              onRetry={() => { void mutateSignalGroup() }}
-            />
-          </div>
-        ) : signalGroupDetail?.events && signalGroupDetail.events.length > 0 ? (
-          <div>
-            <p className="mb-2 text-xs text-muted-foreground">Contributing sources</p>
-            <div className="overflow-hidden rounded-md border">
-              <Table>
-                <TableHeader>
-                  <TableRow className="hover:bg-transparent">
-                    <TableHead>Source</TableHead>
-                    <TableHead className="text-right">Confidence</TableHead>
-                    <TableHead className="text-right">Weight</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {signalGroupDetail.events.map((event) => (
-                    <TableRow key={event.event_id}>
-                      <TableCell>{event.source}</TableCell>
-                      <TableCell numeric>{formatConfidence(event.confidence)}</TableCell>
-                      <TableCell numeric>{event.source_weight.toFixed(1)}</TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-          </div>
-        ) : <p className="text-sm text-muted-foreground">No group events available.</p>}
-      </CardContent>
-    </Card>
-  )
-}
-
-function CustomerCard({ mitigation }: { mitigation: Mitigation }) {
-  const { data: inventory } = useConfigInventory()
-  const customer = inventory?.customers.find(({ customer_id }) => customer_id === mitigation.customer_id)
-  const service = customer?.services.find(({ service_id }) => service_id === mitigation.service_id)
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Customer</CardTitle>
-      </CardHeader>
-      <CardContent>
-        {customer ? (
-          <FieldList className="sm:grid-cols-1">
-            <Field label="Customer">
-              <span className="font-medium">{customer.name}</span>
-              <span className="block font-mono text-xs text-muted-foreground">{customer.customer_id}</span>
-            </Field>
-            {service && (
-              <Field label="Service affected">
-                <span className="font-medium">{service.name}</span>
-                <span className="block font-mono text-xs text-muted-foreground">{service.service_id}</span>
-              </Field>
-            )}
-          </FieldList>
-        ) : (
-          <p className="text-sm text-muted-foreground">No customer context found in inventory.</p>
-        )}
-      </CardContent>
-    </Card>
-  )
-}
-
-function MetadataCard({ mitigation }: { mitigation: Mitigation }) {
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>Metadata</CardTitle>
-      </CardHeader>
-      <CardContent>
-        <FieldList className="sm:grid-cols-1">
-          <Field label="Mitigation ID"><span className="break-all font-mono text-xs">{mitigation.mitigation_id}</span></Field>
-          <Field label="Scope hash"><span className="break-all font-mono text-xs">{mitigation.scope_hash}</span></Field>
-          <Field label="Triggering event">
-            <Link
-              href={`/events?id=${encodeURIComponent(String(mitigation.triggering_event_id))}`}
-              className="break-all rounded-sm font-mono text-xs hover:underline"
-            >
-              {mitigation.triggering_event_id}
-            </Link>
-          </Field>
-          {mitigation.last_event_id !== mitigation.triggering_event_id && (
-            <Field label="Last event (TTL extension)">
-              <Link
-                href={`/events?id=${encodeURIComponent(String(mitigation.last_event_id))}`}
-                className="break-all rounded-sm font-mono text-xs hover:underline"
-              >
-                {mitigation.last_event_id}
-              </Link>
-            </Field>
-          )}
-          {mitigation.reason && (
-            <Field label="Lifecycle reason"><span className="text-pretty">{mitigation.reason}</span></Field>
-          )}
-        </FieldList>
-      </CardContent>
-    </Card>
+    <section aria-label="Records">
+      <Heading level={level} aside={<CopyButton text={JSON.stringify(mitigation, null, 2)} label="Copy the whole record as JSON" />}>Records</Heading>
+      <dl>
+        {mitigation.reason ? <Fact icon={ScrollText} label="Reason">{mitigation.reason}</Fact> : null}
+        <Fact icon={Radar} label="First report">{report(mitigation.triggering_event_id)}</Fact>
+        {mitigation.last_event_id === mitigation.triggering_event_id ? null : <Fact icon={FileClock} label="Last report">{report(mitigation.last_event_id)}</Fact>}
+        <Fact icon={Fingerprint} label="Rule ID"><Id name="the rule ID">{mitigation.mitigation_id}</Id></Fact>
+        <Fact icon={Hash} label="Scope hash"><Id name="the scope hash">{mitigation.scope_hash}</Id></Fact>
+      </dl>
+    </section>
   )
 }
 
 interface RuleRecordProps {
   mitigation: Mitigation
   now: number
-  /** The rule on screen is from before the last failed read. */
-  refreshFailed: boolean
+  /** The read that the rule on screen comes from says nothing about now. */
+  isOld: boolean
   /** Two columns on the page of a rule, one in the panel. */
   isPage: boolean
 }
 
-/** Everything that is stored about one rule. It loads its parts when it is shown. */
-export function RuleRecord({ mitigation, now, refreshFailed, isPage }: RuleRecordProps) {
-  const { speaker, controllerPop } = useLadderSpeakerEvidence([mitigation])
+/** What is proven about a rule. A record that could not be read again proves nothing about now. */
+export function RuleProof({ mitigation, isOld, level }: PartProps & { isOld: boolean }) {
+  const { context } = useNowView()
 
   return (
-    <div className={cn("grid gap-6", isPage && "lg:grid-cols-3")}>
-      <div className={cn("min-w-0 space-y-6", isPage && "lg:col-span-2")}>
-        <DecisionCard mitigation={mitigation} />
-        <EvidenceLadder mitigation={mitigation} speaker={speaker} controllerPop={controllerPop} refreshFailed={refreshFailed} />
-        {mitigation.export_evidence ? <ExportEvidenceCard evidence={mitigation.export_evidence} now={now} kind={mitigation.action_type === "blackhole" ? "blackhole" : "flowspec"} /> : null}
-        {mitigation.action_type === "blackhole" ? <BlackholeRouteCard mitigation={mitigation} /> : <FlowSpecCard mitigation={mitigation} />}
-        <SiblingRules mitigation={mitigation} now={now} />
-        <SignalGroupCard mitigation={mitigation} />
-      </div>
-      <div className="min-w-0 space-y-6">
-        <WithdrawalPendingCard pending={mitigation.withdrawal_pending} now={now} />
-        <MitigationTimeline mitigation={mitigation} now={now} />
-        <CustomerCard mitigation={mitigation} />
-        <MetadataCard mitigation={mitigation} />
-      </div>
+    <section aria-label="What is proven">
+      <Heading level={level}>What is proven</Heading>
+      <Proof mitigation={mitigation} context={forRecord(context, isOld)} />
+    </section>
+  )
+}
+
+/** Everything that is stored about one rule. It loads its parts when it is shown. */
+export function RuleRecord({ mitigation, now, isOld, isPage }: RuleRecordProps) {
+  const level = isPage ? "h2" : undefined
+  const part: PartProps = { mitigation, level }
+
+  const why: ReactNode = (
+    <>
+      <Decision {...part} />
+      {mitigation.action_type === "blackhole" ? <BlackholeRoute {...part} /> : <FlowSpecText {...part} />}
+      <SiblingRules {...part} />
+      <Records {...part} />
+    </>
+  )
+
+  const course: ReactNode = (
+    <>
+      <Removal {...part} />
+      {isPage ? <RuleProof {...part} isOld={isOld} /> : null}
+      {mitigation.export_evidence ? <ExportEvidence evidence={isOld ? { ...mitigation.export_evidence, historical: true } : mitigation.export_evidence} now={now} kind={mitigation.action_type === "blackhole" ? "blackhole" : "flowspec"} level={level} /> : null}
+      <RuleTimeline mitigation={mitigation} now={now} level={level} />
+    </>
+  )
+
+  if (!isPage) return <div className="space-y-6">{course}{why}</div>
+
+  return (
+    <div className="grid gap-x-10 gap-y-6 rounded-xl bg-card p-5 ring-1 ring-foreground/10 lg:grid-cols-2">
+      <div className="min-w-0 space-y-6">{course}</div>
+      <div className="min-w-0 space-y-6">{why}</div>
     </div>
   )
 }
