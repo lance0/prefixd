@@ -3,13 +3,14 @@
 import { Suspense, useState, useEffect } from "react"
 import Link from "next/link"
 import { useRouter, useSearchParams } from "next/navigation"
+import { Bat } from "@/components/bat"
 import { useAuth } from "@/hooks/use-auth"
 import { useHealth } from "@/hooks/use-api"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
-import { AlertCircle, Loader2, Shield } from "lucide-react"
+import { AlertCircle, Loader2 } from "lucide-react"
 
 /** The controller's fixed SSO error codes. The query value only selects one of these and is never shown. */
 const SSO_ERRORS = new Map([
@@ -74,7 +75,7 @@ function LoginForm() {
       <Card className="w-full max-w-sm">
         <CardHeader>
           <div className="mb-2 flex items-center gap-2.5">
-            <span className="flex size-8 items-center justify-center rounded-lg bg-primary text-primary-foreground"><Shield className="size-4" aria-hidden="true" /></span>
+            <Bat />
             <span className="font-semibold">prefixd</span>
           </div>
           <CardTitle>

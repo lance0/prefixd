@@ -144,6 +144,12 @@ ambiguous delete into a fresh announcement, and a caller re-checks its epoch
 after each call ([src/fence.rs](../../src/fence.rs),
 [docs/reference/speaker-backends.md](../reference/speaker-backends.md#interactive-speaker-deadline)).
 
+**Correction, 2026-12-22:** Only guarded scrubber deletes name the exact rule
+and admission revision. Ordinary rustbgpd FlowSpec and blackhole deletes name
+the key and injection owner, so an earlier attempt can land after a successful
+retry and remove a replacement under the same owner. The next successful
+repair restores the active rule.
+
 ### Relationship to the in-process lifecycle mutex
 
 The two locks have different scopes and both remain required. The in-process
