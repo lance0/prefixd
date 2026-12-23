@@ -160,8 +160,8 @@ impl BoundedSessionStore {
 }
 
 fn write_failed(error: PrefixdError) -> session_store::Error {
-    // A driver message can include the record and its ID, a credential.
     tracing::warn!(
+        error = %error,
         sqlstate = error.sqlstate().as_deref(),
         "session write failed"
     );

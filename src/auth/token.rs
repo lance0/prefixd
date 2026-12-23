@@ -245,8 +245,8 @@ pub async fn rotate(
         .await
         .map_err(|error| {
             if super::sessions::is_outage(&error) {
-                // Constraint details can contain the entire row, including its hash.
                 tracing::error!(
+                    error = %error,
                     sqlstate = error.sqlstate().as_deref(),
                     "token rotation storage unavailable"
                 );
@@ -438,6 +438,7 @@ pub async fn record_use(repo: &dyn RepositoryTrait, token_id: Uuid, name: &str, 
     {
         tracing::warn!(
             token = %name,
+            error = %error,
             sqlstate = error.sqlstate().as_deref(),
             "failed to record API token use"
         );

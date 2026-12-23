@@ -559,7 +559,11 @@ impl Repository {
             .map_err(|error| match error {
                 // Not a ban's own data: a resend can succeed after a repair.
                 error @ (sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. }) => {
-                    tracing::error!(%pop, %error, "automation control row could not be decoded");
+                    tracing::error!(
+                        %pop,
+                        error = %crate::error::database_error_text(&error),
+                        "automation control row could not be decoded"
+                    );
                     PrefixdError::AutomationStateUnavailable(
                         "the automation pause state could not be read; see controller logs",
                     )
@@ -1035,7 +1039,11 @@ impl Repository {
             return Ok(AutomationControl::never_paused(pop));
         }
         AutomationControl::from_row(&row).map_err(|error| {
-            tracing::error!(%pop, %error, "automation control row could not be decoded");
+            tracing::error!(
+                %pop,
+                error = %crate::error::database_error_text(&error),
+                "automation control row could not be decoded"
+            );
             PrefixdError::AutomationStateUnavailable(
                 "the automation pause state could not be read; see controller logs",
             )

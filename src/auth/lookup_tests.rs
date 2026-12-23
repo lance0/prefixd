@@ -650,8 +650,8 @@ async fn write_bound_black_holed_release_ends_at_the_deadline() {
     assert_eq!(pool.size(), 0);
 }
 
-/// Constraint details carry the failing row, so its ID. Failed sign-in saves,
-/// refreshes and stamps log only their SQLSTATE.
+/// Constraint errors name the table and constraint, never the failing row or
+/// its ID. Failed sign-in saves, refreshes and stamps log their SQLSTATE.
 #[tokio::test]
 async fn write_bound_failures_log_sqlstate_without_credentials() {
     use crate::test_support::{CapturedLogs, capture};
@@ -694,14 +694,13 @@ async fn write_bound_failures_log_sqlstate_without_credentials() {
     drop(subscriber);
 
     let output = logs.text();
-    for canary in [
-        "seeded_store_detail",
-        "Failing row",
-        &id.to_string(),
-        &secret,
-    ] {
+    for canary in ["Failing row", &id.to_string(), &secret] {
         assert!(!output.contains(canary), "log named {canary}: {output}");
     }
+    assert!(
+        output.contains("constraint seeded_store_detail"),
+        "constraint name was lost: {output}"
+    );
     for message in [
         "session write failed",
         "failed to update last login time",
@@ -715,6 +714,180 @@ async fn write_bound_failures_log_sqlstate_without_credentials() {
                 line["fields"]["message"] == message && line["fields"]["sqlstate"] == "23514"
             });
         assert!(warned, "no {message} with its SQLSTATE: {output}");
+    }
+}
+
+async fn send_request(
+    app: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (StatusCode, String) {
+    let mut builder = Request::builder().method(method).uri(path);
+    let mut has_content_type = false;
+    for (name, value) in headers {
+        has_content_type |= name.eq_ignore_ascii_case("content-type");
+        builder = builder.header(*name, *value);
+    }
+    let body = match body {
+        Some(body) => {
+            if !has_content_type {
+                builder = builder.header("content-type", "application/json");
+            }
+            Body::from(body.to_owned())
+        }
+        None => Body::empty(),
+    };
+    let answer = app
+        .clone()
+        .oneshot(builder.body(body).unwrap())
+        .await
+        .unwrap();
+    let status = answer.status();
+    let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn database_error_text_hides_seeded_values_from_logs_and_answers() {
+    use crate::test_support::{CapturedLogs, capture};
+    let (_container, observer) = postgres().await;
+    let pool = small_pool(&observer, 4).await;
+    let app = router(&pool, AuthMode::Credentials);
+    let admin_hash = "admin-fixture";
+    let admin = Repository::new(observer.clone())
+        .create_operator(
+            "admin-fixture",
+            admin_hash,
+            OperatorRole::Admin,
+            None,
+            &AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap();
+    let session_id = Id::default();
+    PostgresStore::new(observer.clone())
+        .save(&Record {
+            id: session_id,
+            data: [(
+                "axum-login.data".into(),
+                serde_json::json!({
+                    "user_id": admin.operator_id,
+                    "auth_hash": admin_hash.as_bytes(),
+                }),
+            )]
+            .into(),
+            expiry_date: OffsetDateTime::now_utc() + CookieDuration::hours(1),
+        })
+        .await
+        .unwrap();
+    let cookie = format!("id={session_id}");
+    Repository::new(observer.clone())
+        .create_operator(
+            "seeded-hash-operator",
+            "seeded_password_hash_canary",
+            OperatorRole::Viewer,
+            None,
+            &AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap();
+    Repository::new(observer.clone())
+        .create_operator(
+            "seeded_decode_canary",
+            "seeded-decode-password",
+            OperatorRole::Viewer,
+            None,
+            &AccessWriter::LocalCli,
+        )
+        .await
+        .unwrap();
+
+    let logs = CapturedLogs::default();
+    let subscriber = capture(
+        tracing_subscriber::fmt()
+            .json()
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+
+    sqlx::raw_sql(
+        "CREATE FUNCTION seeded_token_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN \
+           RAISE EXCEPTION 'seeded_token_insert_canary' USING \
+             ERRCODE = '23514', TABLE = 'api_tokens', COLUMN = 'name', \
+             CONSTRAINT = 'api_tokens_name_check'; \
+         END $$;
+         CREATE TRIGGER seeded_token_insert BEFORE INSERT ON api_tokens \
+         FOR EACH ROW EXECUTE FUNCTION seeded_token_insert()",
+    )
+    .execute(&observer)
+    .await
+    .unwrap();
+    let (status, answer) = send_request(
+        &app,
+        "POST",
+        "/v1/tokens",
+        &[("cookie", &cookie)],
+        Some(r#"{"name":"new-token","scope":"operator"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!answer.contains("seeded_token_insert_canary"), "{answer}");
+
+    sqlx::raw_sql(
+        "DROP TRIGGER seeded_token_insert ON api_tokens;
+         DROP FUNCTION seeded_token_insert();
+         UPDATE operators SET created_at = 'infinity' \
+         WHERE username = 'seeded_decode_canary'",
+    )
+    .execute(&observer)
+    .await
+    .unwrap();
+    let (status, answer) = send_request(
+        &app,
+        "POST",
+        "/v1/auth/login",
+        &[],
+        Some(r#"{"username":"seeded_decode_canary","password":"seeded-decode-password"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!answer.contains("seeded_decode_canary"), "{answer}");
+
+    let (status, answer) = send_request(
+        &app,
+        "POST",
+        "/v1/auth/login",
+        &[],
+        Some(r#"{"username":"seeded-hash-operator","password":"password123"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(!answer.contains("seeded_password_hash_canary"), "{answer}");
+
+    drop(subscriber);
+    let output = logs.text();
+    for canary in [
+        "seeded_token_insert_canary",
+        "seeded_decode_canary",
+        "seeded_password_hash_canary",
+    ] {
+        assert!(!output.contains(canary), "log named {canary}: {output}");
+    }
+    for expected in [
+        "SQLSTATE 23514",
+        "table api_tokens",
+        "column name",
+        "constraint api_tokens_name_check",
+        "undecodable column created_at",
+        "invalid password hash format",
+    ] {
+        assert!(output.contains(expected), "log lacks {expected}: {output}");
     }
 }
 

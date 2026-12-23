@@ -5855,10 +5855,12 @@ pub async fn require_active_controller(
 
 // Error handling
 
-/// Logs a database driver failure once, where its public text replaces it in
-/// an answer. The display text stays in the log for diagnosis. A budget timeout
-/// was already logged with its operation, phase and cause. Only a lifecycle
-/// phase logs it; a caller outside a phase must log it itself.
+/// Logs a database failure once, where its public text replaces it in an
+/// answer. The display text stays in the log for diagnosis; value-bearing
+/// driver messages are reduced to SQLSTATE and table, column and constraint
+/// names. A budget timeout was already logged with its operation, phase and
+/// cause. Only a lifecycle phase logs it; a caller outside a phase must log it
+/// itself.
 pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
     match error {
         PrefixdError::Database(_) | PrefixdError::SafelistCommitUnknown(_) => {
