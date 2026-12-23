@@ -348,6 +348,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
+  `prefixdctl inventory import netbox` previews tagged customers, prefixes,
+  services and assets. `--output` publishes the file. Timers can reload
+  additions, but removals require review and exit 13 until approved.
 - **Download the systemd units with the binaries.** The `prefixd-linux-*.tar.gz`
   tarballs now carry `systemd/` with `prefixd.service` and the GoBGP and
   rustbgpd drop-ins. Releases through v0.30.0 do not include the units. The

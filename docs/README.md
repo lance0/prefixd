@@ -68,6 +68,7 @@ Follow a procedure for a specific task.
 | Page | Scope |
 |------|-------|
 | [Deployment](how-to/deployment.md) | Configure authentication, peers, TLS, databases and deployment. |
+| [NetBox import](how-to/netbox.md) | Preview tagged inventory, schedule additions and review removals. |
 | [Directory sign-in](how-to/oidc.md) | Optional. Set up an OIDC issuer and role mappings, remove access, and match audit IDs to people. |
 | [Scrubber diversion](how-to/scrubber-diversion.md) | Configure disabled-by-default profiles, symmetric return legs, readiness, re-arm and guarded withdrawal. |
 | [VPN FlowSpec](how-to/vpn-flowspec.md) | Configure scopes, automatic defaults and guarded VPN diversion. |

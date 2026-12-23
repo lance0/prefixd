@@ -381,6 +381,31 @@ BGP session row and shows `unknown` for a peer missing from the map; an older
 controller keeps the previous rows. Status JSON includes the map unchanged
 under `router_sessions`, while `bgp_sessions` stays the raw FSM state map.
 
+### Inventory import from NetBox
+
+```bash
+prefixdctl inventory import netbox [FILE] [--source LABEL] [--base FILE]
+prefixdctl inventory import netbox [FILE] --output [--init | --additions-only [--reload] | --reload]
+```
+
+Compare with `FILE` (default `inventory.yaml`) without writing. Use table
+output. Set `NETBOX_URL` to the HTTPS origin, `NETBOX_SOURCE` or `--source`
+to a stable label (lowercase letters and digits only), and exactly one of
+`NETBOX_TOKEN_FILE` (private file) and `NETBOX_TOKEN` (v2 token). These settings
+are separate from controller authentication. NetBox 4.7 must allow two matching
+reads in five minutes. Each request has 30 seconds and 16 MiB; each scan has
+4,000 collection pages, 250,000 rows and 256 MiB.
+
+`--base` merges a separate manual inventory. `--output` replaces the whole file
+after validation. `--init` permits creation only. `--reload` checks the running
+baseline, requests reload after replacement and verifies the result.
+`--additions-only` holds edits as well as losses. Without `--reload`, publication
+needs no controller credential. For verification and reload use an Admin
+credential, not the bootstrap Operator token.
+For reviewed losses, add `--accept-removals DIGEST` to `--output`, optionally
+with `--reload`, never with `--init` or `--additions-only`. This does not
+confirm controller protection loss. See [setup and recovery](../how-to/netbox.md).
+
 ### Inventory coverage
 
 ```bash
@@ -1694,7 +1719,8 @@ prefixdctl -f json mitigations list
 | 9 | `safelist add` saved the entry, but the response carried `withdrawal_error`; stderr has the warning and stdout has any withdrawn mitigation IDs |
 | 10 | `doctor`: at least one check failed |
 | 11 | `doctor`: no check failed, but at least one was unobserved |
-| 12 | `reload` or `safelist add` was refused with `409 protection_loss_unconfirmed`; nothing changed, and stderr names the impact and the exact confirming command |
+| 12 | `reload`, `safelist add` or an import reload received `409 protection_loss_unconfirmed`; stderr names the impact and confirming command. Import restores the previous file first. |
+| 13 | `inventory import netbox` held removals or a timer batch with edits; no file changed |
 
 [Doctor](#doctor) uses the report verdict even on HTTP 200. Otherwise the
 codes come from the command's own failure, the HTTP response status, or the
@@ -1720,7 +1746,7 @@ distinguishes the pending answer from an unknown `503` and from other failures.
 carries the warning, stdout lists withdrawn mitigation IDs, and `-f json`
 prints the response body.
 
-`safelist add` and `reload` exit 12 only for a `409` whose body carries the
+`safelist add`, `reload` and import reloads exit 12 only for a `409` whose body carries the
 documented `protection_loss_unconfirmed` code with a complete digest, reason and
 impact. A different conflict keeps exit 1, and a malformed refusal keeps the
 ordinary failure code without printing a confirming command.

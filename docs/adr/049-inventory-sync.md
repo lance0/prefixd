@@ -1,12 +1,13 @@
 # ADR 049: Import inventory from NetBox
 
-**Proposed, 2026-12-23. Not implemented.**
+**Accepted for slice 1, 2026-12-23.** Later slices remain proposals.
 
 ## Decision
 
-Run `prefixdctl inventory import netbox --output inventory.yaml` outside the controller.
-Write additions and changes, hold removals for review. `--dry-run` shows the same diff
-without writing. The controller needs no NetBox credential, poller or new write API.
+Run `prefixdctl inventory import netbox` outside the controller. Preview by default
+against `inventory.yaml` or a positional path. `--output` writes additions and
+changes, holding removals for review. The controller needs no NetBox credential,
+poller or new write API.
 
 ## Which records count
 
@@ -28,8 +29,11 @@ roles or inferred tiers. Reject broken selected relationships.
   within one tenant. A selected child can stand alone. Selecting a parent
   covers every address beneath it, including untagged children. Inspect the
   global lists of child prefixes, addresses and ranges (`/api/ipam/ip-ranges/`),
-  including untagged rows. Reject any child or intersecting address or range
-  with missing or different tenant. Untagging a child cannot carve a hole.
+  including untagged rows. Reject a different tenant. A null tenant on an
+  untagged child, address (tagged or not) or range inherits the selected
+  prefix's tenant within that prefix. Report counts by object type. Each
+  selected prefix still needs an explicit tenant. A missing field is not
+  null. Untagging a child cannot carve a hole.
 * `/api/ipam/services/`: use `nb-<source>-s<id>` and `name`. Require explicit
   `ipaddresses`, never all addresses on the parent. Resolve each ID through
   `/api/ipam/ip-addresses/`. Require a tagged active global address inside a
@@ -94,7 +98,9 @@ Compare old and new address unions per customer and family. List old minus
 new as CIDRs: replacing a `/24` with its lower `/25` loses the upper `/25`.
 Also compare customer IDs, service IDs within customers and asset IPs within
 services. Show renames and port changes. Count lost eligible ports as removals
-(absent list means all ports). Include manual rows so dropping the base cannot erase them.
+(absent list means all ports). A new binding can restrict an address previously
+covered only by an unrestricted prefix. Hold that loss too. Include manual rows
+so dropping the base cannot erase them.
 
 List missing generated entries under **no longer in NetBox** (possibly hidden).
 Show manual losses separately. On any loss, print the full diff and its digest,
@@ -119,12 +125,19 @@ never produces two claims. Never pass approval or initialization from a timer.
 Use one writer per target. On a timer use `--additions-only`: hold losses as
 above and skip batches with edits to existing rows. Log actor, source, diff
 and outcome. Alert on failure or held changes. For a permitted change, save
-the old file, sync a private temporary file beside the target, rename it over
-the target and sync the directory. Use a writable view of the Compose volume
+the old file as `<file>.bak`, sync a temporary file beside the target, rename
+it over the target and sync the directory. Preserve owner, group and permissions
+on both files or stop before replacement. Initialize with mode 0644.
+Use a writable view of the Compose volume
 or a directory mounted read-only by the controller. A [single-file bind](../tutorials/quickstart.md#host-managed-inventory)
 can retain the old inode. A database fence does not copy files to a standby.
 
-Only after a write, verify controller visibility and run `prefixdctl reload`. Exclude other edits and restarts:
+`--additions-only` restricts changes, not credentials. Keep publication offline
+unless `--reload` explicitly opts into controller checks and an Admin reload.
+Before either reload workflow, require the running inventory to match the previous
+file. After publication, request an unconfirmed reload and check the running
+inventory against the candidate. The API cannot inspect a pending disk file.
+Keep initialization offline. Exclude other edits and restarts:
 reload covers other files and startup only warns. Restore on definitive rejection.
 Propagate [ADR 046](046-protection-loss.md) refusal with impact and exit **12**.
 Never confirm from a timer. After a crash or ambiguous reply reconcile disk and running state.
