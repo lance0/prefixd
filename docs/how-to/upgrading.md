@@ -6,9 +6,9 @@
 
 1. Move `guardrails` TTL limits to `timers`; run the new binary's `prefixd --check` and fix refusals. [FlowSpec TTL bounds](#flowspec-ttl-bounds)
 2. Remove `policy_profile` from every customer in `inventory.yaml`. [Customer policy profiles](#customer-policy-profiles)
-3. Record the active rules on every receiver. **Check that their lease and lifetime outlast a rehearsed restart**; the default lease leaves about 40 seconds, then rustbgpd removes the rules until the new controller restores them. [Controller restart](#controller-restart)
-4. Stop detector inputs, queued retries and every controller sharing the database. [PostgreSQL migrations 029 to 036](#postgresql-migrations-029-to-036)
-5. Take and verify a final database backup off the database volume. [PostgreSQL migrations 029 to 036](#postgresql-migrations-029-to-036)
+3. Stop detector inputs, queued retries and changes by operators, and let pending withdrawals finish. [Controller restart](#controller-restart)
+4. Record the active rules on every receiver. **Check that their lease and lifetime outlast a rehearsed restart**; the default lease leaves about 40 seconds, then rustbgpd removes the rules until the new controller restores them. [Controller restart](#controller-restart)
+5. Stop every controller that shares the database, then take a final backup off the database volume and verify it. [PostgreSQL migrations 029 to 036](#postgresql-migrations-029-to-036)
 6. Start the new controller; it applies migrations 029 to 036 itself. [PostgreSQL migrations 029 to 036](#postgresql-migrations-029-to-036)
 7. Confirm schema 36/36, health, rules and lease renewal. [Check the running schema version](#check-the-running-schema-version)
 8. Compare rules, deadlines and speaker routes on every receiver. [Lease re-adds and repairs](#lease-re-adds-and-repairs)
@@ -36,7 +36,7 @@
 
 ### Good to know
 
-- Destination port 0 never becomes a rule; only 0 behaves like no reported ports and can match a broader playbook.
+- Destination port 0 in a detector report never becomes a rule; a report with only port 0 counts as one without ports and can match a broader playbook. Manual rules can still use port 0.
 - Existing port 0 rules stay until expiry or withdrawal; new rules store destination ports once, ascending, and split long lists.
 - Audit searches cover the whole log and wait up to five seconds, then return `503`.
 - A paused ban is recorded and answered `paused`; after resume a resend is a duplicate, and older dashboards show "Outcome not recorded".
