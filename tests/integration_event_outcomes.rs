@@ -697,6 +697,42 @@ async fn corroboration_uses_group_not_input_and_preserves_near_misses() {
 }
 
 #[tokio::test]
+async fn outgoing_only_cannot_confirm_in_either_order() {
+    for first in [true, false] {
+        let (state, _) = correlated(Some(PlaybookCorrelationOverride {
+            min_sources: Some(2),
+            ..Default::default()
+        }));
+        let mut outgoing = event("out", "203.0.113.10", "udp_flood");
+        outgoing["source"] = json!("second");
+        outgoing["direction"] = json!("outgoing");
+        outgoing["pps"] = json!(300);
+        outgoing["bps"] = json!(240000);
+        outgoing["outgoing_pps"] = json!(200000);
+        outgoing["outgoing_bps"] = json!(160000000);
+        let incoming = event("in", "203.0.113.10", "udp_flood");
+        for skip in [first, !first] {
+            let body = if skip {
+                outgoing.clone()
+            } else {
+                incoming.clone()
+            };
+            let (status, answer) = post(&state, body).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(
+                answer["status"],
+                if skip {
+                    "outgoing_only"
+                } else {
+                    "awaiting_corroboration"
+                }
+            );
+        }
+        assert_eq!(state.repo.count_active_global().await.unwrap(), 0);
+    }
+}
+
+#[tokio::test]
 async fn corroboration_source_shortfall_uses_playbook_minimum() {
     let (state, _) = correlated(Some(PlaybookCorrelationOverride {
         min_sources: Some(2),
