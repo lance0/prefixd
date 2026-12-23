@@ -9,7 +9,7 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { useAuditLog } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { apiErrorMessage, type AuditEntry, type Mitigation } from "@/lib/api"
-import { actionName, reasonOf } from "@/lib/change"
+import { actionName, changeName, cleanupNote, reasonOf } from "@/lib/change"
 import { cn } from "@/lib/utils"
 
 // ponytail: one page at the API maximum; a rule with more history shows its latest entries and says so.
@@ -46,12 +46,20 @@ function EntryDetails({ entry, now }: { entry: AuditEntry; now: number }) {
   const { formatTime } = useTimeFormat()
   const { operation_id: operation, previous_expires_at: previous } = entry.details
   const next = entry.details.expires_at ?? entry.details.ended_at
-  const reason = reasonOf(entry)
+  const reason = cleanupNote(entry) ?? reasonOf(entry)
+  const requested = entry.details.requested_at
+  const delayed = (entry.action === "withdraw" || entry.action === "expire") && requested &&
+    Date.parse(entry.details.ended_at ?? entry.timestamp) - Date.parse(requested) >= 5_000
+  const actor = <ActorBadge type={entry.actor_type} name={entry.actor_id || "prefixd"} />
   const times = [previous, next].filter((value) => value !== undefined && value !== null)
 
   return (
     <div className="space-y-0.5 text-muted-foreground wrap-anywhere">
-      <ActorBadge type={entry.actor_type} name={entry.actor_id || "prefixd"} />
+      {delayed ? (
+        <p className="flex flex-wrap items-center gap-x-1">
+          Requested <time dateTime={requested} className="tabular-nums">{formatTime(requested, now)}</time> by {actor}
+        </p>
+      ) : actor}
       {reason ? <p className="text-pretty text-foreground">{reason}</p> : null}
       {times.length > 0 ? (
         <p>End {times.map((value, index) => <Fragment key={value}>{index > 0 ? <><span aria-hidden="true"> → </span><span className="sr-only"> moved to </span></> : null}<time dateTime={value} className="whitespace-nowrap tabular-nums">{formatTime(value, now)}</time></Fragment>)}</p>
@@ -93,7 +101,7 @@ export function RuleTimeline({ mitigation, now, level }: { mitigation: Mitigatio
       <ol className="relative ml-1 space-y-4 border-l pl-4">
         {hasCreate ? null : <Step label={actionName("create")} at={mitigation.created_at} now={now}><Report mitigation={mitigation} /></Step>}
         {entries.map((entry) => (
-          <Step key={entry.audit_id} label={actionName(entry.action)} at={entry.timestamp} now={now}>
+          <Step key={entry.audit_id} label={changeName(entry)} at={entry.timestamp} now={now}>
             <EntryDetails entry={entry} now={now} />
             {entry.action === "create" ? <Report mitigation={mitigation} /> : null}
           </Step>
