@@ -907,6 +907,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- IP history and incident reports name the customer of an address from its
+  configured prefix as well as from listed service assets. A report by
+  mitigation ID follows the saved customer and names a service only when the
+  rule recorded one and the inventory confirms it under that customer.
 - FastNetMon Community retries bans and unbans through controller restarts
   and gateway failures. An unban cancels matching waiting bans, except
   that outgoing unbans preserve incoming bans.
