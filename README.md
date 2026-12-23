@@ -18,7 +18,7 @@
   <img src="docs/images/dashboard.webp" width="100%" alt="The prefixd dashboard during a simulated attack. Reported traffic rises on the Live page, prefixd adds a rule that limits it, the rule's details open, and the Overview lists the attack with the time the rule has left.">
 </picture>
 
-<p align="center"><em>A simulated attack in a lab, shown faster than it ran.</em></p>
+<p align="center"><em>A simulated attack in a lab, shown faster than it ran. This dashboard is on main and comes with the next release.</em></p>
 
 Detectors post attack events over HTTP. prefixd maps the target to your
 inventory, picks a playbook, checks guardrails, and asks a separate BGP speaker
