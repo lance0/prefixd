@@ -206,6 +206,37 @@ describe("API tokens", { timeout: 10_000 }, () => {
     expect(dialog.getByLabelText("Name")).toHaveValue("old-fnm")
   })
 
+  it.each(["503", "gateway", "lost reply", "missing secret"] as const)("names the token to revoke after %s, and takes another name", async (fault) => {
+    controller.route("POST", "/v1/tokens", ({ body }) => {
+      const { name } = JSON.parse(body ?? "")
+
+      if (name === "ci-two") return json({ ...token(name, { scope: "operator", source: null }), token: SECRET }, 201)
+      tokens = [...tokens, token(name, { scope: "operator", source: null })]
+
+      if (fault === "lost reply") throw new TypeError(SECRET)
+
+      return fault === "missing secret" ? json(token(name), 201) : failure(fault === "gateway" ? 502 : 503, SECRET)
+    })
+    await renderAdmin("credentials", "admin")
+    fireEvent.click(await screen.findByRole("button", { name: "Create token" }))
+    const dialog = within(await screen.findByRole("dialog", { name: "Create API token" }))
+    fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "ci-one" } })
+    await choose(dialog.getByRole("combobox", { name: "Scope" }), "operator")
+    fireEvent.click(dialog.getByRole("button", { name: "Create token" }))
+    const alert = await dialog.findByRole("alert")
+    expect(alert).toHaveTextContent("The outcome for ci-one is unknown: the token may exist and work, but its secret is lost.")
+    expect(alert).toHaveTextContent("Look for ci-one in the token list, and revoke it")
+    await waitFor(() => expect(names()).toContain("ci-one"))
+    expect(dialog.queryByRole("button", { name: "Retry same request" })).not.toBeInTheDocument()
+    expect(dialog.getByRole("button", { name: "Create token" })).toBeDisabled()
+
+    fireEvent.change(dialog.getByLabelText("Name"), { target: { value: "ci-two" } })
+    fireEvent.click(dialog.getByRole("button", { name: "Create token" }))
+    await screen.findByLabelText("Token")
+    expect(screen.getByRole("alert")).toHaveTextContent("The outcome for ci-one is unknown")
+    expect(controller.calls("POST", "/v1/tokens")).toHaveLength(2)
+  })
+
   it("refuses an ingest token without a source before asking the controller", async () => {
     await renderAdmin("credentials", "admin")
     fireEvent.click(await screen.findByRole("button", { name: "Create token" }))

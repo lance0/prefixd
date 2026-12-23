@@ -76,7 +76,8 @@ describe("Administration operations incident status", () => {
   ] as const)("shows %s as %s in its own color", async (status, words, color) => {
     const shown = await check({ status, incident: null })
     expect(shown).toHaveTextContent(words)
-    expect(shown.querySelector(`.${color}`)).not.toBeNull()
+    // The label above is always muted, so only the dot counts.
+    expect(shown.querySelector("dd [aria-hidden]")).toHaveClass(color)
   })
 
   it("never shows a missing operations field as healthy", async () => {

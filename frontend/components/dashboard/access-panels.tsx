@@ -7,6 +7,7 @@ import { Fact, Heading, Id, MoreLink, PanelFrame, Statement, type PanelProps } f
 import { Ago, StatusDot, StatusIcon } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
+import { Skeleton } from "@/components/ui/skeleton"
 import { isIdle, roleOf, stateOf, works } from "@/lib/access"
 import type { OperatorInfo, SsoAccount } from "@/lib/api"
 import { isUrgent, type TokenRow } from "@/lib/tokens"
@@ -17,6 +18,7 @@ const LINK = "rounded-sm py-0.5 text-left underline underline-offset-4"
 export interface Tokens {
   /** Undefined while they are not known. */
   rows: TokenRow[] | undefined
+  isLoading: boolean
   isOld: boolean
   now: number
 }
@@ -30,16 +32,20 @@ function Moment({ at }: { at: string }) {
 const Quiet = ({ children }: { children: ReactNode }) => <span className="text-muted-foreground">{children}</span>
 
 /** What still works after an account is gone. */
-function OwnTokens({ name, tokens: { rows, isOld, now }, onSelect }: { name: string; tokens: Tokens; onSelect: (id: string) => void }) {
-  const own = rows?.filter((row) => row.token.created_by === name && works(row)) ?? []
+function OwnTokens({ name, tokens: { rows, isLoading, isOld, now }, onSelect }: { name: string; tokens: Tokens; onSelect: (id: string) => void }) {
+  const made = rows?.filter((row) => row.token.created_by === name) ?? []
+  const own = made.filter(works)
+  const ended = made.length - own.length
 
-  if (rows && own.length === 0) return null
+  if (rows && made.length === 0) return null
 
   return (
-    <section aria-label="Tokens made with this account">
-      <Heading aside={own.length > 1 ? own.length : null}>Tokens made with this account</Heading>
-      {rows ? <p className="mb-1.5 text-pretty text-muted-foreground">{own.length === 1 ? "It keeps" : "They keep"} working when the account is deleted. Revoke {own.length === 1 ? "it" : "them"} too if nobody should use {own.length === 1 ? "it" : "them"} any more.</p>
-        : <p className="text-pretty text-warning">They could not be read. Tokens keep working when the account that made them is deleted.</p>}
+    <section aria-label="Working tokens made with this account">
+      <Heading aside={own.length > 1 ? own.length : null}>Working tokens made with this account</Heading>
+      {own.length > 0 ? <p className="mb-1.5 text-pretty text-muted-foreground">{own.length === 1 ? "It keeps" : "They keep"} working when the account is deleted. Revoke {own.length === 1 ? "it" : "them"} too if nobody should use {own.length === 1 ? "it" : "them"} any more.</p>
+        : rows ? <p>None</p>
+          : isLoading ? <div role="status" aria-label="Loading the tokens"><Skeleton className="h-10" /></div>
+            : <p className="text-pretty text-warning">They could not be read. Tokens keep working when the account that made them is deleted.</p>}
       <ul className="max-h-60 overflow-y-auto">
         {own.map((row) => {
           const { tone, words } = stateOf(row, now, isOld)
@@ -52,6 +58,7 @@ function OwnTokens({ name, tokens: { rows, isOld, now }, onSelect }: { name: str
           )
         })}
       </ul>
+      {ended > 0 ? <p className="mt-1 text-pretty text-muted-foreground">{ended}{own.length > 0 ? " more" : ""} made with it {ended === 1 ? "is" : "are"} revoked or expired. A search for <bdi className="wrap-anywhere">{name}</bdi> finds {ended === 1 ? "it" : "them"}.</p> : null}
     </section>
   )
 }
@@ -138,13 +145,13 @@ export function DirectoryPanel({ account, isMe, tokens, error, onDelete, onSelec
         accounts they created are not affected.
       </ConfirmRemoval>
     )}>
-      {error ? <p role="alert" className="text-pretty text-destructive">{error}</p> : null}
+      {error && !deleted ? <p role="alert" className="text-pretty text-destructive">{error}</p> : null}
       {deleted ? <Statement icon={<StatusIcon tone="muted" className="mt-0.5" />} lead={<>Deleted <Ago at={deleted} /></>} rest="It stays here, so that its audit ID can be matched. It is no ban: with a mapped group the person can sign in again." />
         : <Statement icon={<StatusIcon tone="muted" className="mt-0.5" />} lead="The directory gives the role" rest="It comes with each sign-in, so it is not known here." />}
       <dl>
         <Fact icon={History} label="Last sign-in"><Moment at={last} /></Fact>
         <Fact icon={CalendarPlus} label="First sign-in"><Moment at={first} /></Fact>
-        <Fact icon={Fingerprint} label="Audit ID"><Id name="the audit ID">{actor}</Id></Fact>
+        <Fact icon={Fingerprint} label="Audit ID"><Id name="the audit ID">{actor}</Id>{name ? <span className="block text-pretty text-muted-foreground">Go by this and not by the name: it comes from the identity provider, and people may be able to choose it.</span> : null}</Fact>
         <Fact icon={Building2} label="Issuer">{issuer}</Fact>
         <Fact icon={KeyRound} label="Subject"><bdi className="font-mono text-xs">{subject}</bdi></Fact>
       </dl>
@@ -164,7 +171,7 @@ function verdictOf(row: TokenRow, now: number, isOld: boolean): { lead: string; 
 
   if (!works(row)) return { lead: words, rest: "Requests with it are refused." }
 
-  if (isIdle(token.last_used_at, token.created_at, now)) return { lead: `${words}, but unused for 30 days`, rest: "The last use is approximate, so ask before you revoke it." }
+  if (isIdle(token.last_used_at, token.created_at, now)) return { lead: `${words}, but no use recorded for 30 days`, rest: "The record can miss a use, so ask before you revoke it." }
 
   if (row.state === "soon") return { lead: words, rest: "Rotate it before then: the new one gets the same rights, and both work until this one ends." }
 

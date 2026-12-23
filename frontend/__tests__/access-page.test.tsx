@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import type { ApiToken, OperatorInfo, SsoAccount } from "@/lib/api"
-import { failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 import { itemButton, itemIds, typeAndEnter, windowWidth } from "./support/list-page"
 
 const controller = useFakeController()
@@ -67,7 +67,7 @@ describe("who has access", () => {
     expect(itemButton("alice-id").closest("li")).toHaveTextContent("This is you")
     expect(itemButton("newbie-id").closest("li")).toHaveTextContent("Last sign-in: None recorded")
     // A revoked token is no access any more.
-    expect(itemButton("omar-id").closest("li")).toHaveTextContent("Tokens made: 2")
+    expect(itemButton("omar-id").closest("li")).toHaveTextContent("Working tokens: 2")
   })
 
   it("answers who can change rules, and keeps the question in the address", async () => {
@@ -91,12 +91,51 @@ describe("who has access", () => {
     await waitFor(() => expect(itemIds()).toEqual(["omar-id", "scripts-token"]))
   })
 
+  it("never calls something unused, only without a recorded use", async () => {
+    tokens = [token("quiet", { last_used_at: null })]
+    await renderAccess("/admin?tab=users&show=idle&id=quiet-token")
+    expect(screen.getByRole("combobox", { name: "Show" })).toHaveDisplayValue("No use recorded for 30 days")
+    expect(details().getByText("Active, but no use recorded for 30 days")).toBeInTheDocument()
+    expect(details().getByText("The record can miss a use, so ask before you revoke it.")).toBeInTheDocument()
+  })
+
+  it("says what an empty answer about unused access proves", async () => {
+    people = [person("alice", "admin")]
+    tokens = [token("fnm")]
+    renderApp(<AdminPage />, { url: "/admin?tab=users&show=idle" })
+    expect(await screen.findByText("Each account has a sign-in recorded in the last 30 days, or is newer than that.")).toBeInTheDocument()
+    expect(await screen.findByText("Each working token has a use recorded in the last 30 days, or is newer than that.")).toBeInTheDocument()
+  })
+
   it("does not call the number of tokens zero when their list could not be read", async () => {
     controller.route("GET", "/v1/tokens", () => failure(503))
     renderApp(<AdminPage />, { url: "/admin?tab=users" })
     await waitFor(() => itemButton("omar-id"))
-    await waitFor(() => expect(itemButton("omar-id").closest("li")).toHaveTextContent("Tokens made: Not known"))
+    await waitFor(() => expect(itemButton("omar-id").closest("li")).toHaveTextContent("Working tokens: Not known"))
     expect((await openPerson("omar")).getByText(/They could not be read/)).toBeInTheDocument()
+    controller.route("DELETE", "/v1/operators/omar-id", () => new Response(null, { status: 204 }))
+    await deletePerson("omar")
+    expect(await screen.findByText(/Whether tokens that omar made still work is not known/)).toBeInTheDocument()
+  })
+
+  it("does not call tokens unreadable while they are loading", async () => {
+    const pending = deferred<Response>()
+    controller.route("GET", "/v1/tokens", () => pending.promise)
+    renderApp(<AdminPage />, { url: "/admin?tab=users&id=omar-id" })
+    expect(await screen.findByRole("status", { name: "Loading the tokens" })).toBeInTheDocument()
+    expect(details().queryByText(/could not be read/)).not.toBeInTheDocument()
+    await act(async () => pending.resolve(json({ tokens, count: tokens.length })))
+    expect(await details().findByRole("button", { name: "terraform" })).toBeInTheDocument()
+  })
+
+  it("does not look as if there never was a token when all of them have ended", async () => {
+    tokens = [token("gone", { created_by: "omar", revoked_at: ago(3), revoked_by: "alice" }), token("late", { created_by: "omar", expires_at: ago(40) })]
+    await renderAccess()
+    expect(itemButton("omar-id").closest("li")).toHaveTextContent("Working tokens: None, 2 ended")
+    expect(itemButton("vera-id").closest("li")).toHaveTextContent(/Working tokens: None(?!,)/)
+    const own = (await openPerson("omar")).getByRole("region", { name: "Working tokens made with this account" })
+    expect(own).toHaveTextContent("None2 made with it are revoked or expired. A search for omar finds them.")
+    expect((await openPerson("vera")).queryByRole("region", { name: "Working tokens made with this account" })).not.toBeInTheDocument()
   })
 
   it("shows the first 25 people, and more on request with the focus on the first new one", async () => {
@@ -144,8 +183,9 @@ describe("taking the access away", () => {
     })
     await renderAccess()
     const panel = await openPerson("omar")
-    const own = within(panel.getByRole("region", { name: "Tokens made with this account" }))
+    const own = within(panel.getByRole("region", { name: "Working tokens made with this account" }))
     expect(own.getAllByRole("button").map((button) => button.textContent)).toEqual(["scripts", "terraform"])
+    expect(own.getByText(/^1 more made with it is revoked or expired/)).toBeInTheDocument()
 
     await deletePerson("omar")
     const said = await screen.findByText("omar is deleted and signed out everywhere.")
@@ -164,6 +204,43 @@ describe("taking the access away", () => {
     await deletePerson("omar")
     expect(await details().findByRole("alert")).toHaveTextContent("Whether omar was deleted is not known.")
     expect(screen.queryByText(/is deleted and signed out/)).not.toBeInTheDocument()
+  })
+
+  describe("a directory account", () => {
+    const dora = (deleted_at: string | null): SsoAccount => ({ account_id: "dir", actor: "oidc:dir", issuer: "https://sso.example.org", subject: "sub", display_name: "dora", first_login_at: ago(9), last_login_at: ago(1), deleted_at })
+
+    async function deleteDora(answer: () => Response) {
+      accounts = [dora(null)]
+      controller.route("DELETE", "/v1/sso-accounts/dir", answer)
+      await renderAccess("/admin?tab=users&id=dir")
+      fireEvent.click(await details().findByRole("button", { name: "Delete directory account oidc:dir" }))
+      fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }))
+      await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    }
+
+    it("is deleted when the list says so, also after a lost answer", async () => {
+      await deleteDora(() => {
+        accounts = [dora(ago(0))]
+
+        return failure(504)
+      })
+      expect(await details().findByText(/^Deleted/)).toBeInTheDocument()
+      expect(details().queryByRole("alert")).not.toBeInTheDocument()
+    })
+
+    it.each([
+      [504, "Whether the account was deleted is not known"],
+      [500, "The account could not be deleted."],
+    ])("that is still there after a %i: %s", async (status, words) => {
+      await deleteDora(() => failure(status))
+      expect(await details().findByRole("alert")).toHaveTextContent(words)
+    })
+
+    it("warns that people may choose the name", async () => {
+      accounts = [dora(null)]
+      await renderAccess("/admin?tab=users&id=dir")
+      expect(await details().findByText(/it comes from the identity provider, and people may be able to choose it/)).toBeInTheDocument()
+    })
   })
 
   it("does not say that a creator has no account while the accounts are not read", async () => {

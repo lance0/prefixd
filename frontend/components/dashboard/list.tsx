@@ -105,12 +105,12 @@ export interface Option {
   label: string
 }
 
-/** `options` begins with the one that filters nothing. A value from a link that is not among them is added. `rest` says why others are not there. */
-export function SelectFilter({ label, value, options, rest, onChange }: { label: string; value: string; options: Option[]; rest?: string; onChange: (value: string) => void }) {
+/** `options` begins with the one that filters nothing. A value from a link that is not among them is added. `rest` says why others are not there, and `isWide` makes room for long ones. */
+export function SelectFilter({ label, value, options, rest, isWide = false, onChange }: { label: string; value: string; options: Option[]; rest?: string; isWide?: boolean; onChange: (value: string) => void }) {
   const all = options.some((option) => option.value === value) ? options : [...options, { value, label: value }]
 
   return (
-    <NativeSelect aria-label={label} value={value} onChange={(event) => onChange(event.target.value)} className="w-full sm:w-35 @5xl:w-42">
+    <NativeSelect aria-label={label} value={value} onChange={(event) => onChange(event.target.value)} className={cn("w-full", isWide ? "max-sm:col-span-2 sm:w-64" : "sm:w-35 @5xl:w-42")}>
       {all.map((option) => <NativeSelectOption key={option.value} value={option.value}>{option.label}</NativeSelectOption>)}
       {rest ? <NativeSelectOption disabled>{rest}</NativeSelectOption> : null}
     </NativeSelect>

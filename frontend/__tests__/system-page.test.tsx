@@ -83,8 +83,14 @@ describe("what it is allowed to do", () => {
     delete served.automation
     served.auth_mode = "future"
     await renderSystem()
-    expect(await region("This controller")).toHaveTextContent("AutomationNot known")
+    expect(await region("This controller")).toHaveTextContent("AutomationNot knownThe controller did not say.")
     expect(await region("This controller")).toHaveTextContent("Sign-inNot known")
+  })
+
+  it("tells an automation that could not be read from one that the controller did not name", async () => {
+    served.automation = { state: "unknown" }
+    await renderSystem()
+    expect(await region("This controller")).toHaveTextContent("AutomationNot knownThe controller could not read it. Detectors may be adding nothing.")
   })
 
   it.each([

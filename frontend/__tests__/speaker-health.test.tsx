@@ -478,7 +478,7 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     expect(routers().getByRole("listitem")).toHaveTextContent("192.0.2.1")
   })
 
-  it("keeps one polite status mounted across empty, observed and failed reads", async () => {
+  it("keeps one polite status mounted across empty, observed, failed and unsupported reads", async () => {
     const snapshot = health("connected", {})
     snapshot.router_sessions = { status: "no_peers", configured: 0, disabled: 0, established: 0, down: [], admin_state: {} }
     served = snapshot
@@ -501,6 +501,15 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     expect(routers().getByRole("status")).toBe(status)
     expect(status).toHaveTextContent("The routers could not be read")
     expect(routers().queryByRole("listitem")).not.toBeInTheDocument()
+
+    snapshot.router_sessions = { status: "unknown" }
+    snapshot.gobgp = { status: "unsupported" }
+    servePeers({ status: "unsupported" })
+    await act(() => view.mutate()("health-peers"))
+    await act(() => view.mutate()("health-detail"))
+    await settle()
+    expect(routers().getByRole("status")).toBe(status)
+    expect(status).toHaveTextContent("This speaker can't tell which routers are connected")
   })
 
   const peer = { peer: "router", address: "192.0.2.1", state: "established", admin_state: "enabled" }
@@ -535,11 +544,14 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     expect(router("edge router")).not.toHaveTextContent("192.0.2.1")
   })
 
-  it("expires the read of the sessions 15 seconds after its own receipt, not on the next poll tick", async () => {
+  it.each([
+    ["idle", "established", "The router is connected", "No router is connected"],
+    ["established", "idle", "No router is connected", "The router is connected"],
+  ])("expires the read of the sessions 15 seconds after its own receipt, not on the next poll tick: %s in health detail", async (detail, state, before, after) => {
     vi.useFakeTimers()
     let monotonic = 0
     vi.spyOn(performance, "now").mockImplementation(() => monotonic)
-    oneRouter("idle")
+    oneRouter(detail)
     const pending = deferred<Response>()
     let reads = 0
     controller.route("GET", "/v1/health/peers", () => {
@@ -552,9 +564,9 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
 
     monotonic = 1
     act(() => { vi.advanceTimersByTime(1) })
-    pending.resolve(json({ status: "observed", observed_at: "2000-01-01T00:00:00Z", peers: [peer] }))
+    pending.resolve(json({ status: "observed", observed_at: "2000-01-01T00:00:00Z", peers: [{ ...peer, state }] }))
     await act(() => vi.advanceTimersByTimeAsync(0))
-    expect(card("Routers")).toHaveTextContent("The router is connected")
+    expect(card("Routers")).toHaveTextContent(before)
 
     monotonic = 5_000
     await act(() => vi.advanceTimersByTimeAsync(4_999))
@@ -562,13 +574,13 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     await act(() => vi.advanceTimersByTimeAsync(5_000))
     monotonic = 15_000
     await act(() => vi.advanceTimersByTimeAsync(5_000))
-    expect(card("Routers")).toHaveTextContent("The router is connected")
+    expect(card("Routers")).toHaveTextContent(before)
     expect(routers().queryByText(FALLBACK)).not.toBeInTheDocument()
 
     monotonic = 15_001
     act(() => { vi.advanceTimersByTime(1) })
     await act(() => vi.advanceTimersByTimeAsync(0))
     expect(routers().getByText(FALLBACK)).toBeInTheDocument()
-    expect(card("Routers")).toHaveTextContent("No router is connected")
+    expect(card("Routers")).toHaveTextContent(after)
   })
 })

@@ -193,7 +193,7 @@ Usernames match `^[A-Za-z0-9_-]{1,64}$`.
 
 An Admin signed in to the dashboard can also create and delete accounts and set
 passwords under **Settings → Access**. The details of a person say what the role
-may do and which tokens the person made that still work; those keep working when
+may do and which tokens made with the account still work; those keep working when
 the account is deleted. In `none` mode that page is read-only.
 In `mtls` mode the dashboard is unavailable. Use `prefixdctl operators` to
 manage accounts in either mode.
@@ -220,8 +220,9 @@ An Admin signed in to the dashboard can manage tokens under
 bound source and POP, its creator, its last use and its state. The details add
 the exact times, in the display timezone, and the buttons to rotate and to
 revoke it. The search finds a token by its name, source, POP or creator.
-**Show** lists only who can change rules, or what was unused for 30 days. Each
-state has its words:
+**Show** lists only who can change rules, or what has no use
+recorded for 30 days. That does not prove that a token is unused. Each state has
+its words:
 
 | State | Meaning |
 |-------|---------|
@@ -273,7 +274,11 @@ client and confirm delivery. Then **Revoke** the original separately. Until
 then, its original expiry still applies. Last use cannot prove that every
 client switched.
 
-If the outcome is unknown, check the proposed name, creator and
+If the answer to **Create token** is lost, the token may exist and work, but
+nobody has its secret. The dialog names it: look for it in the list, revoke it if
+it is there and yours, and create the new one under another name.
+
+If the outcome of a rotation is unknown, check the proposed name, creator and
 `api_token.create` audit entry (`rotated_from`). A missing row might still
 be in flight. **Retry same request** resends the same name and deadline.
 A definite refusal — controller standby, lost fence, shutting down, rate

@@ -30,7 +30,7 @@ import { cn } from "@/lib/utils"
 
 const TITLE = { title: "Access", note: "Who can sign in, and which programs have a token." }
 const FILTERS = ["q", "show"] as const
-const SHOW_OPTIONS: Option[] = [{ value: "", label: "All access" }, { value: "change", label: "Can change rules" }, { value: "idle", label: "Unused 30 days" }]
+const SHOW_OPTIONS: Option[] = [{ value: "", label: "All access" }, { value: "change", label: "Can change rules" }, { value: "idle", label: "No use recorded for 30 days" }]
 const PEOPLE_COLUMNS = "@2xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1.3fr)_minmax(0,.8fr)_minmax(0,1fr)]"
 const TOKEN_COLUMNS = "@2xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1.3fr)_minmax(0,.8fr)_minmax(0,1fr)]"
 const PAGE = 25
@@ -85,7 +85,7 @@ function Access() {
   const [deleted, setDeleted] = useState<string>()
 
   const rows = useMemo(() => list.tokens?.map((token): TokenRow => ({ token, ...tokenExpiry(token, now) })).toSorted(compareRows), [list.tokens, now])
-  const tokens: Tokens = { rows, isOld, now }
+  const tokens: Tokens = { rows, isLoading: list.isLoading, isOld, now }
   const sorted = useMemo(() => (people.data ?? NO_PEOPLE).toSorted(comparePeople), [people.data])
   const accounts = useMemo(() => (directory.data ?? NO_ACCOUNTS).toSorted((a, b) => Number(a.deleted_at !== null) - Number(b.deleted_at !== null)), [directory.data])
   const { bearerAdapters, sourceSuggestions, signed } = detectorSources(correlation?.config)
@@ -122,6 +122,7 @@ function Access() {
     setDone(<>
       <p className="font-medium">{username} is deleted and signed out everywhere.</p>
       {left.length > 0 ? <p>{several(left.length, "token")} that {username} made still {left.length === 1 ? "works" : "work"}: <TokenNames rows={left} onSelect={select} /></p> : null}
+      {rows ? null : <p>Whether tokens that {username} made still work is not known. Look at the list of tokens below.</p>}
     </>)
     select(null)
     // The row and the details are gone, and the next step stands in the notice. The sheet of a phone finds it by the ID.
@@ -135,8 +136,10 @@ function Access() {
 
     try {
       await deleteSsoAccount(id)
-    } catch {
-      setFailure({ id, text: "The account could not be deleted. Check its state below, then try again." })
+    } catch (error) {
+      // Shown only while the account that is read again is still there.
+      setFailure({ id, text: error instanceof Error && requestOutcomeUnknown(error) ? "Whether the account was deleted is not known, because the answer got lost. It is not marked as deleted yet. If that stays so, try again."
+        : "The account could not be deleted. Try again." })
     }
 
     await directory.mutate()
@@ -197,7 +200,7 @@ function Access() {
       {canManageIdentity ? <TokenNews rows={rows} hidden={rows?.filter((row) => row.warns && !shownTokens?.includes(row)).length ?? 0} receivedAt={list.receivedAt} now={now} isOld={isOld} onRetry={() => { void list.mutate() }} onSelect={select} /> : null}
       <Filters onClear={isFiltered ? clear : null}>
         <TextFilter key={cleared} isWide label="Search people and tokens" placeholder="Name, role, source or creator" value={q} onChange={(value, isStep) => change({ q: value }, isStep)} />
-        <SelectFilter label="Show" value={show} options={SHOW_OPTIONS} onChange={(value) => change({ show: value })} />
+        <SelectFilter isWide label="Show" value={show} options={SHOW_OPTIONS} onChange={(value) => change({ show: value })} />
       </Filters>
 
       <Block
@@ -209,21 +212,23 @@ function Access() {
         {people.data && people.error ? <Stale what="accounts" onRetry={() => { void people.mutate() }} /> : null}
         {!people.data ? (people.error ? <ErrorState title="Unable to load operators" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void people.mutate() }} /> : <LoadingRows label="Loading operators" />)
           : sorted.length === 0 ? <EmptyState title="No operators configured" description="Create an operator account to give someone access to this dashboard." />
-            : shownPeople.length === 0 ? <EmptyState title={show === "idle" && q === "" ? "No account was unused for 30 days" : "No person matches"} />
+            : shownPeople.length === 0 ? <EmptyState title="No person matches" description={show === "idle" && q === "" ? "Each account has a sign-in recorded in the last 30 days, or is newer than that." : undefined} />
               : (
                 <Paged key={`${q} ${show}`} what="people" ids={shownPeople.map((one) => one.operator_id)}>
                   {(limit) => (
                     <>
-                      <ColumnNames columns={PEOPLE_COLUMNS} names={["Name", "Role", canManageIdentity ? "Tokens made" : "", "Last sign-in"]} />
+                      <ColumnNames columns={PEOPLE_COLUMNS} names={["Name", "Role", canManageIdentity ? "Working tokens" : "", "Last sign-in"]} />
                       <ul aria-label="People">
                         {shownPeople.slice(0, limit).map(({ operator_id: id, username, role, last_login_at: last }) => {
-                          const own = rows?.filter((row) => row.token.created_by === username && works(row)).length
+                          const made = rows?.filter((row) => row.token.created_by === username)
+                          const own = made?.filter(works).length
+                          const ended = (made?.length ?? 0) - (own ?? 0)
                           const signIn = last ? <Ago at={last} /> : "None recorded"
 
                           return (
                             <ItemRow key={id} id={id} columns={PEOPLE_COLUMNS} isSelected={selected === id} onSelect={select} name={<Name>{username}</Name>} below={<span className="contents">{operator?.id === id ? "This is you" : null}</span>}>
                               <span><span className="sr-only">Role: </span>{roleOf(role).label}</span>
-                              <span className="text-muted-foreground tabular-nums @max-2xl:hidden">{canManageIdentity ? <><span className="sr-only">Tokens made: </span>{own === undefined ? list.isLoading ? "…" : "Not known" : own === 0 ? "None" : number(own)}</> : null}</span>
+                              <span className="text-muted-foreground tabular-nums @max-2xl:hidden">{canManageIdentity ? <><span className="sr-only">Working tokens: </span>{own === undefined ? list.isLoading ? "…" : "Not known" : own === 0 ? ended > 0 ? `None, ${number(ended)} ended` : "None" : number(own)}</> : null}</span>
                               <span className="text-muted-foreground @max-2xl:col-span-2 @max-2xl:text-[13px]"><span className="@2xl:sr-only">Last sign-in: </span>{signIn}</span>
                             </ItemRow>
                           )
@@ -385,7 +390,7 @@ function TokenRows({ rows: all, isSearch, isIdleList, tokens: { now, isOld }, se
 
   return (
     <>
-      {all.length === 0 ? <EmptyState title={isIdleList ? "No working token was unused for 30 days" : "No token matches"} /> : rows.length === 0 ? <EmptyState title="No token works any more" description="All of them are revoked." /> : (
+      {all.length === 0 ? <EmptyState title="No token matches" description={isIdleList ? "Each working token has a use recorded in the last 30 days, or is newer than that." : undefined} /> : rows.length === 0 ? <EmptyState title="No token works any more" description="All of them are revoked." /> : (
         <Paged what="tokens" ids={rows.map(({ token }) => token.token_id)}>
           {(limit) => (
             <>

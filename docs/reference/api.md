@@ -3971,6 +3971,11 @@ only time the secret appears.
 | 403 | Not an Admin session |
 | 409 | Name already used, by a revoked token too |
 
+**Lost reply or uncertain commit:** the token may exist and work although its
+secret was never received, and it can still appear in the [list](#list-api-tokens)
+a little later. If it is there and yours, revoke it. Create the new token under
+another name: a stored name answers `409` and never returns the secret again.
+
 ### List API Tokens
 
 ```http

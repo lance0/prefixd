@@ -62,7 +62,7 @@ interface UnresolvedAttempt {
 }
 
 /** A coded refusal before any write from this request; an unknown outcome is not one. */
-function isDefiniteRotationRefusal(error: Error): error is ApiError {
+function isDefiniteRefusal(error: Error): error is ApiError {
   return error instanceof ApiError && (
     (error.status >= 400 && error.status < 500)
     || error.code === "standby"
@@ -168,14 +168,23 @@ export function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus,
       const failure = error_ instanceof Error ? error_ : new Error("Failed to update the token")
 
       if (!original) {
-        setError(apiErrorMessage(failure))
+        if (isDefiniteRefusal(failure)) {
+          setError(apiErrorMessage(failure))
+
+          return
+        }
+
+        // The same name again is refused if the token was stored, so only another name brings a secret.
+        setUnresolved((attempts) => [...attempts, { name, conflict: false }])
+        setCollision(true)
+        refresh()
 
         return
       }
 
       const prior = uncertain
 
-      if (isDefiniteRotationRefusal(failure)) {
+      if (isDefiniteRefusal(failure)) {
         const conflict = failure.status === 409
 
         if (prior) {
@@ -216,7 +225,13 @@ export function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus,
     <div role="alert" className="space-y-1 rounded-lg border border-warning/40 bg-warning/10 p-3 [overflow-wrap:anywhere]">
       {unresolved.map((attempt, index) => (
         <p key={`${attempt.name}-${index}`}>
-          {attempt.conflict ? (
+          {!original ? (
+            <>
+              The outcome for <strong>{attempt.name}</strong> is unknown: the token may exist and work, but its secret is lost.
+              Look for <strong>{attempt.name}</strong> in the token list, and revoke it if it is there and yours. It can still appear a little later.
+              Take another name for the new token.
+            </>
+          ) : attempt.conflict ? (
             <>
               The earlier request for <strong>{attempt.name}</strong> probably succeeded: its name is already used and its secret is lost.
               Confirm the token&apos;s creator and rotation audit, then revoke it if it is yours before issuing under a new name.

@@ -157,7 +157,7 @@ function Controller({ health }: { health: HealthResponse }) {
         <Fact icon={ToggleRight} label="Mode">{mode}<More>{modeRest}</More></Fact>
         <Fact icon={Zap} label="Automation">
           {automation?.state === "active" ? "On" : automation?.state === "paused" ? "Paused" : "Not known"}
-          <More>{automation?.state === "active" ? "Reports of the detectors can make rules." : automation?.state === "paused" ? "Only people make rules now." : "The controller did not say."}</More>
+          <More>{automation?.state === "active" ? "Reports of the detectors can make rules." : automation?.state === "paused" ? "Only people make rules now." : automation ? "The controller could not read it. Detectors may be adding nothing." : "The controller did not say."}</More>
         </Fact>
         <Fact icon={MapPin} label="Location"><span className={MONO}>{pop}</span></Fact>
         <Fact icon={KeyRound} label="Sign-in">{signIn}{signInRest ? <More>{signInRest}</More> : null}</Fact>
