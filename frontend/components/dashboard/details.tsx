@@ -25,6 +25,9 @@ export function elementOf(id: string): HTMLElement | null {
   return all.find((element) => element.getClientRects().length > 0) ?? all[0] ?? null
 }
 
+/** For the focus when what opened a dialog is gone: the open details, or the page. */
+export const detailsOrTitle = () => document.querySelector<HTMLElement>("[data-panel] [aria-label='Close details']") ?? document.querySelector<HTMLElement>("h1")
+
 export const mainContent = () => document.getElementById("main-content")
 
 /** Dialogs and menus that are open, other than the details. */
@@ -276,4 +279,18 @@ export function Path({ label, children }: { label: string; children: string }) {
 /** An identifier in full, with a button that copies it. */
 export function Id({ children, name }: { children: string; name: string }) {
   return <span className="flex items-start gap-1"><span className="min-w-0 font-mono text-xs leading-5 wrap-anywhere">{children}</span><CopyButton text={children} label={`Copy ${name}`} /></span>
+}
+
+const FIRST = 5
+
+/** The first ones, and the rest when somebody asks for them. */
+export function Several<T>({ all, first = FIRST, what, children }: { all: T[]; first?: number; what: string; children: (one: T, index: number) => ReactNode }) {
+  const [isOpen, setIsOpen] = useState(false)
+
+  return (
+    <>
+      <ul className="-mt-1">{(isOpen ? all : all.slice(0, first)).map(children)}</ul>
+      {all.length > first ? <button type="button" aria-expanded={isOpen} onClick={() => setIsOpen(!isOpen)} className="rounded-sm py-0.5 text-muted-foreground underline underline-offset-4 hover:text-foreground">{isOpen ? `Only the first ${first}` : `All ${all.length.toLocaleString("en-US")} ${what}`}</button> : null}
+    </>
+  )
 }
