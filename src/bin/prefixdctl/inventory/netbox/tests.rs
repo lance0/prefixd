@@ -1,0 +1,298 @@
+use super::*;
+use axum::{
+    Json, Router,
+    http::StatusCode,
+    routing::{get, post},
+};
+use clap::Parser;
+use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
+fn customer(id: u8, prefixes: &[&str]) -> Customer {
+    Customer {
+        customer_id: format!("nb-lab-t{id}"),
+        name: "Example".into(),
+        prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
+        services: vec![],
+    }
+}
+fn args(dir: &Path) -> Args {
+    Args {
+        source: "lab".into(),
+        file: dir.join("inventory.yaml"),
+        base: None,
+        output: true,
+        init: false,
+        accept_removals: None,
+        reload: false,
+        additions_only: false,
+    }
+}
+fn offline() -> Client {
+    Client::new("http://127.0.0.1:0".into(), None).unwrap()
+}
+fn yaml(c: &Customer) -> String {
+    serde_saphyr::to_string(&Inventory::new(vec![c.clone()])).unwrap()
+}
+const URL: &str = "https://example.org";
+const SECRET: &str = "nbt_key.secret";
+const P: &str = "192.0.2.0/24";
+
+#[test]
+fn timer_cannot_initialize_or_confirm() {
+    for flag in ["--init", "--accept-removals=abc"] {
+        let mut cmd = vec![
+            "prefixdctl",
+            "inventory",
+            "import",
+            "netbox",
+            "--source",
+            "lab",
+            "--output",
+            flag,
+        ];
+        assert!(crate::Cli::try_parse_from(&cmd).is_ok());
+        cmd.push("--additions-only");
+        assert!(crate::Cli::try_parse_from(cmd).is_err());
+    }
+}
+
+#[tokio::test]
+async fn missing_baseline_preview_init_repeat_rename_split_and_untagged_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = args(dir.path());
+    let client = offline();
+    let mut c = customer(1, &[P]);
+    let run = |a: Args, c: Customer| {
+        let cl = &client;
+        async move { apply(cl, &a, URL, vec![c], SECRET).await }
+    };
+    a.output = false;
+    apply(&client, &a, URL, vec![c.clone()], SECRET)
+        .await
+        .unwrap();
+    assert!(!a.file.exists());
+    a.output = true;
+    assert!(
+        apply(&client, &a, URL, vec![c.clone()], SECRET)
+            .await
+            .unwrap_err()
+            .message
+            .contains("missing inventory")
+    );
+    a.init = true;
+    apply(&client, &a, URL, vec![c.clone()], SECRET)
+        .await
+        .unwrap();
+    assert!(
+        apply(&client, &a, URL, vec![c.clone()], SECRET)
+            .await
+            .is_err()
+    );
+    a.init = false;
+    apply(&client, &a, URL, vec![c.clone()], SECRET)
+        .await
+        .unwrap();
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    c.name = "New".into();
+    a.additions_only = true;
+    assert_eq!(
+        apply(&client, &a, URL, vec![c.clone()], SECRET)
+            .await
+            .unwrap_err()
+            .code(),
+        13
+    );
+    assert!(fs::read_to_string(&a.file).unwrap().contains("Example"));
+    a.additions_only = false;
+    c.prefixes = vec!["192.0.2.128/25".into(), "192.0.2.0/25".into()];
+    apply(&client, &a, URL, vec![c.clone()], SECRET)
+        .await
+        .unwrap();
+    let split = fs::read_to_string(&a.file).unwrap();
+    assert!(split.contains("New") && split.contains("192.0.2.128/25"));
+    c.prefixes.remove(0);
+    let change = diff::compare(&[customer(1, &[P])], &[c.clone()], "nb-lab-");
+    assert!(
+        change
+            .lines
+            .iter()
+            .any(|l| l.contains("coverage 192.0.2.128/25"))
+    );
+    assert_eq!(run(a, c).await.unwrap_err().code(), 13);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("inventory.yaml")).unwrap(),
+        split
+    );
+}
+
+#[tokio::test]
+async fn hidden_rows_and_transfer_need_exact_fresh_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = args(dir.path());
+    let cl = offline();
+    let old = yaml(&customer(1, &[P]));
+    fs::write(&a.file, &old).unwrap();
+    let held = apply(&cl, &a, URL, vec![], SECRET).await.unwrap_err();
+    assert_eq!(held.code(), 13);
+    a.accept_removals = Some(held.message.split_whitespace().last().unwrap().into());
+    let moved = vec![customer(2, &[P])];
+    let held = apply(&cl, &a, URL, moved.clone(), SECRET)
+        .await
+        .unwrap_err();
+    assert_eq!(held.code(), 13);
+    a.accept_removals = Some(held.message.split_whitespace().last().unwrap().into());
+    assert_eq!(
+        apply(&cl, &a, "https://other.example.org", moved.clone(), SECRET)
+            .await
+            .unwrap_err()
+            .code(),
+        13
+    );
+    let base = dir.path().join("manual.yaml");
+    fs::write(&base, "customers: []").unwrap();
+    a.base = Some(base);
+    assert_eq!(
+        apply(&cl, &a, URL, moved.clone(), SECRET)
+            .await
+            .unwrap_err()
+            .code(),
+        13
+    );
+    a.base = None;
+    assert_eq!(fs::read_to_string(&a.file).unwrap(), old);
+    fs::write(&a.file, format!("{old}\n")).unwrap();
+    assert_eq!(
+        apply(&cl, &a, URL, moved.clone(), SECRET)
+            .await
+            .unwrap_err()
+            .code(),
+        13
+    );
+    fs::write(&a.file, &old).unwrap();
+    apply(&cl, &a, URL, moved, SECRET).await.unwrap();
+    assert_eq!(
+        fs::read_to_string(&a.file).unwrap(),
+        yaml(&customer(2, &[P]))
+    );
+}
+
+#[tokio::test]
+async fn manual_base_cannot_disappear_or_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = args(dir.path());
+    let cl = offline();
+    let base = dir.path().join("manual");
+    a.base = Some(base.clone());
+    a.init = true;
+    let mut manual = customer(1, &[P]);
+    for (id, net, why) in [
+        ("nb-lab-t8", "198.51.100.0/24", "rename"),
+        ("manual", "192.0.2.0/25", "overlapping"),
+        ("manual", P, "duplicate"),
+    ] {
+        manual.customer_id = id.into();
+        manual.prefixes = vec![net.into()];
+        fs::write(&base, yaml(&manual)).unwrap();
+        assert!(
+            apply(&cl, &a, URL, vec![customer(1, &[P])], SECRET)
+                .await
+                .unwrap_err()
+                .message
+                .contains(why)
+        );
+        assert!(!a.file.exists());
+    }
+    apply(&cl, &a, URL, vec![], SECRET).await.unwrap();
+    a.init = false;
+    a.base = None;
+    assert_eq!(
+        apply(&cl, &a, URL, vec![], SECRET)
+            .await
+            .unwrap_err()
+            .code(),
+        13
+    );
+    assert_eq!(fs::read_to_string(&a.file).unwrap(), yaml(&manual));
+}
+
+#[test]
+fn service_asset_and_port_losses_are_independent() {
+    let mut c = customer(1, &[P]);
+    c.services.push(
+        serde_json::from_value(
+            json!({"service_id":"dns","name":"DNS","assets":[{"ip":"192.0.2.53"}]}),
+        )
+        .unwrap(),
+    );
+    let loss = |from: &Customer, to: &Customer| {
+        diff::compare(
+            std::slice::from_ref(from),
+            std::slice::from_ref(to),
+            "nb-lab-",
+        )
+        .loss
+    };
+    let mut changed = c.clone();
+    changed.services[0].allowed_ports.tcp = vec![53];
+    assert!(loss(&c, &changed));
+    assert!(!loss(&changed, &c));
+    let mut more = changed.clone();
+    more.services[0].allowed_ports.tcp.push(443);
+    assert!(loss(&more, &changed));
+    assert!(!loss(&changed, &more));
+    changed = c.clone();
+    changed.services[0].assets.clear();
+    assert!(loss(&c, &changed));
+    assert!(loss(&changed, &customer(1, &[P])));
+}
+
+#[tokio::test]
+async fn timer_reloads_only_additions_and_restores_on_protection_refusal() {
+    for status in [
+        StatusCode::OK,
+        StatusCode::CONFLICT,
+        StatusCode::BAD_GATEWAY,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = args(dir.path());
+        a.additions_only = true;
+        let old = "customers: []\n";
+        fs::write(&a.file, old).unwrap();
+        let p = a.file.clone();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let calls = posts.clone();
+        let app=Router::new().route("/v1/config/inventory",get(move || async move {Json(Inventory::load(p).unwrap())}))
+            .route("/v1/config/reload",post(move |Json(body):Json<Value>| async move {
+                assert_eq!(body,json!({})); calls.fetch_add(1,Ordering::Relaxed);
+                let family=json!({"addresses_added":"0","addresses_removed":"256","customers_added":0,"customers_removed":1});
+                (status,Json(json!({"reloaded":["inventory"],"code":"protection_loss_unconfirmed","details":{"digest":"review","reason":"customer_loss","impact":{"ipv4":family,"ipv6":family,"customers":[],"omitted":0}}})))
+            }));
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cl = Client::new(format!("http://{}", sock.local_addr().unwrap()), None).unwrap();
+        let server = tokio::spawn(async move { axum::serve(sock, app).await.unwrap() });
+        let out = apply(&cl, &a, URL, vec![customer(1, &[P])], SECRET).await;
+        let disk = fs::read_to_string(&a.file).unwrap();
+        match status {
+            StatusCode::OK => {
+                out.unwrap();
+                assert!(disk.contains(P));
+            }
+            StatusCode::CONFLICT => {
+                let err = out.unwrap_err();
+                assert_eq!(err.code(), 12);
+                assert!(err.message.contains("256"));
+                assert_eq!(disk, old);
+            }
+            _ => {
+                assert!(out.unwrap_err().message.contains("uncertain"));
+                assert!(disk.contains(P));
+            }
+        }
+        assert_eq!(posts.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
+}

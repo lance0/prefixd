@@ -117,7 +117,7 @@ enum Commands {
     #[command(subcommand)]
     Tokens(TokenCommands),
 
-    /// Check customer inventory against announced prefixes
+    /// Check prefix coverage or import customer inventory
     #[command(subcommand)]
     Inventory(inventory::Command),
 
@@ -1518,6 +1518,7 @@ enum ExitCategory {
     DoctorFail,
     DoctorUnobserved,
     ProtectionLossUnconfirmed,
+    InventoryHeld,
 }
 
 impl ExitCategory {
@@ -1532,6 +1533,7 @@ impl ExitCategory {
             Self::DoctorFail => 10,
             Self::DoctorUnobserved => 11,
             Self::ProtectionLossUnconfirmed => 12,
+            Self::InventoryHeld => 13,
         }
     }
 }
@@ -1982,7 +1984,11 @@ async fn main() -> ExitCode {
     }
     let (command, format) = (cli.command, cli.format.unwrap_or_default());
     // Only commands that call the API build the client.
-    let verifying = matches!(command, Commands::Update(UpdateCommands::Verify(_)));
+    let verifying = matches!(
+        command,
+        Commands::Update(UpdateCommands::Verify(_))
+            | Commands::Inventory(inventory::Command::Import(_))
+    );
     let client = |api| {
         let mut client = if verifying {
             Client::with_builder(api, token, || {
