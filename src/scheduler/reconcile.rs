@@ -2738,6 +2738,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_pending_withdrawal_is_queued_once_and_keeps_its_intent() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = CountingSpeaker::new(true);
+        let mitigation = expired_mitigation("192.0.2.1");
+        repo.insert_mitigation(&mitigation).await.unwrap();
+        let request = request_withdrawal(
+            repo.as_ref(),
+            &mitigation,
+            false,
+            "operator",
+            "alice",
+            "investigated".into(),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+        let reconciler = ReconciliationLoop::new(
+            repo.clone(),
+            speaker.clone(),
+            30,
+            false,
+            crate::fence::fixture::fence(),
+        );
+        assert!(reconciler.expire_mitigations().await.is_err());
+        assert_eq!(
+            speaker.deletes.load(SeqCst),
+            1,
+            "an expired rule with its own pending withdrawal is retried once per pass"
+        );
+        let pending = repo.pending_withdrawals(None).await.unwrap();
+        let [retained] = pending.as_slice() else {
+            panic!("one pending withdrawal")
+        };
+        assert_eq!(retained.operation_id, request.operation_id);
+        assert_eq!(retained.reason, "investigated");
+        assert_eq!(retained.actor, "alice");
+    }
+
+    #[tokio::test]
     async fn supported_reader_failure_is_an_error_without_repairs_and_cleanup_continues() {
         let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
         let repo = Arc::new(MockRepository::new());
