@@ -6,14 +6,14 @@ export function EventPortCoverage({ event, detail = false }: { event: Event; det
 
   if (!coverage) return null
 
-  const { omitted, refused, unknown, fragments_reported: fragments = false } = coverage
+  const { omitted, refused, unknown, port_zero_reported = false } = coverage
 
-  if (!omitted.length && !refused.length && !unknown.length && !fragments) return null
+  if (!omitted.length && !refused.length && !unknown.length && !port_zero_reported) return null
 
   if (!detail) {
     const partial = event.outcome === "mitigated" || event.outcome === "extended" || event.outcome === "dry_run"
 
-    if (!partial && !unknown.length && !fragments) return null
+    if (!partial && !unknown.length) return null
 
     return (
       <span className="mt-1 block">
@@ -28,7 +28,7 @@ export function EventPortCoverage({ event, detail = false }: { event: Event; det
       {omitted.length > 0 && <span className="block">Omitted by policy: {omitted.join(", ")}</span>}
       {refused.length > 0 && <span className="block">Refused: {refused.join(", ")}</span>}
       {unknown.length > 0 && <span className="block">Unknown (server error): {unknown.join(", ")}</span>}
-      {fragments && <span className="block">Fragments reported as port 0: destination-port rules do not cover non-first fragments</span>}
+      {port_zero_reported && <span className="block">Port 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments</span>}
     </span>
   )
 }

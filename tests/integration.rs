@@ -13551,7 +13551,7 @@ mod manual_protocol {
                     (serde_json::json!("53"), None, None),
                 ]
             } else {
-                // Port 0 in a detector report means fragments or unknown, so
+                // Port 0 in a detector report means fragments or unknown ports, so
                 // the rule is portless while the event keeps the report.
                 vec![
                     (serde_json::json!(0), Some(0), Some(vec![])),
@@ -14973,12 +14973,12 @@ mod port_zero_reports {
         .unwrap()
     }
 
-    async fn assert_fragment_gap(repo: &MockRepository, event_id: &str, ports: &[u16]) {
+    async fn assert_port_zero_gap(repo: &MockRepository, event_id: &str, ports: &[u16]) {
         let event = stored(repo, event_id).await;
         assert_eq!(event.top_dst_ports(), ports);
         let reason = event.outcome.outcome_reason.as_deref().unwrap_or_default();
         assert!(
-            reason.contains("fragments were reported as port 0"),
+            reason.contains("Port 0 was reported (fragments or unknown ports)"),
             "{reason}"
         );
         assert!(
@@ -14986,7 +14986,7 @@ mod port_zero_reports {
             "{reason}"
         );
         let coverage = event.outcome.port_coverage.as_ref().unwrap();
-        assert!(coverage.fragments_reported);
+        assert!(coverage.port_zero_reported);
         assert!(
             coverage.omitted.is_empty()
                 && coverage.refused.is_empty()
@@ -15064,11 +15064,11 @@ mod port_zero_reports {
                 result["warning"]
                     .as_str()
                     .unwrap()
-                    .contains("fragments were reported as port 0"),
+                    .contains("Port 0 was reported (fragments or unknown ports)"),
                 "{name}: {result}"
             );
             let event_id = result["event_id"].as_str().unwrap();
-            assert_fragment_gap(&repo, event_id, &[0, 4500]).await;
+            assert_port_zero_gap(&repo, event_id, &[0, 4500]).await;
         }
     }
 
@@ -15188,16 +15188,107 @@ mod port_zero_reports {
             fragments["policy"]["rules"][0]["match_criteria"]["dst_ports"],
             json!([4500])
         );
-        assert_eq!(fragments["policy"]["fragments_reported"], json!(true));
+        assert_eq!(fragments["policy"]["port_zero_reported"], json!(true));
         assert_eq!(fragments["policy"]["observed"][0]["status"], "selected");
         assert_eq!(
             fragments["policy"]["observed"][0]["rules"][0]["match_criteria"]["dst_ports"],
             json!([4500])
         );
         assert_eq!(
-            fragments["policy"]["observed"][0]["fragments_reported"],
+            fragments["policy"]["observed"][0]["port_zero_reported"],
             json!(true)
         );
+    }
+
+    #[tokio::test]
+    async fn port_only_zero_skips_port_requiring_police_for_authorized_blackhole() {
+        const BOOKS: &str = "playbooks:
+  - name: ported_police
+    match: {vector: udp_flood, require_top_ports: true}
+    steps:
+      - action: police
+        rate_bps: 5000000
+        ttl_seconds: 60
+  - name: fallback_blackhole
+    match: {vector: udp_flood}
+    steps:
+      - action: blackhole
+        ttl_seconds: 60
+";
+        let mut settings = app_settings();
+        settings.blackhole.enabled = true;
+        settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
+        settings.blackhole.detector_sources = vec!["fastnetmon".into()];
+        let mut report_scopes = Vec::new();
+        for (id, ports) in [("choice-zero", vec![0u16]), ("choice-none", vec![])] {
+            let (app, _repo, _speaker) = app_with(
+                settings.clone(),
+                Playbooks::from_yaml(BOOKS).unwrap(),
+                test_inventory(),
+            );
+            let (status, answer) = call(
+                &app,
+                "POST",
+                "/v1/events",
+                Some(ban(id, "203.0.113.12", &ports)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+            let rules = answer["rules"].as_array().unwrap();
+            assert_eq!(rules.len(), 1, "{answer}");
+            assert_eq!(rules[0]["outcome"], "created", "{answer}");
+            assert_eq!(rules[0]["action_type"], "blackhole", "{answer}");
+            assert_eq!(rules[0]["scope"]["dst_prefix"], "203.0.113.12/32");
+            assert_eq!(rules[0]["scope"]["dst_ports"], json!([]));
+            report_scopes.push(json!({
+                "action_type": rules[0]["action_type"],
+                "scope": rules[0]["scope"],
+            }));
+        }
+        assert_eq!(report_scopes[0], report_scopes[1]);
+
+        let (app, _repo, _speaker) = app_with(
+            settings,
+            Playbooks::from_yaml(BOOKS).unwrap(),
+            test_inventory(),
+        );
+        let preview = async |ports: &[u16]| {
+            call(
+                &app,
+                "POST",
+                "/v1/events/preview",
+                Some(json!({
+                    "event": {
+                        "source": "fastnetmon", "victim_ip": "203.0.113.12",
+                        "vector": "udp_flood", "top_dst_ports": ports, "confidence": 0.9
+                    },
+                    "policy": {"kind": "loaded"}
+                })),
+            )
+            .await
+        };
+        let mut preview_rules = Vec::new();
+        for ports in [vec![0u16], vec![]] {
+            let (status, answer) = preview(&ports).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(answer["policy"]["status"], "selected", "{answer}");
+            let rules = answer["policy"]["rules"].as_array().unwrap();
+            assert_eq!(rules.len(), 1, "{answer}");
+            assert_eq!(rules[0]["selection"]["playbook"], "fallback_blackhole");
+            assert_eq!(rules[0]["action_type"], "blackhole", "{answer}");
+            assert_eq!(rules[0]["check"], "passed", "{answer}");
+            assert_eq!(rules[0]["match_criteria"]["dst_ports"], json!([]));
+            preview_rules.push(rules[0].clone());
+        }
+        assert_eq!(preview_rules[0], preview_rules[1]);
+
+        let (status, ported) = preview(&[53]).await;
+        assert_eq!(status, StatusCode::OK, "{ported}");
+        assert_eq!(
+            ported["policy"]["rules"][0]["selection"]["playbook"],
+            "ported_police"
+        );
+        assert_eq!(ported["policy"]["rules"][0]["action_type"], "police");
     }
 }
 

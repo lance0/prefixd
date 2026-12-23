@@ -10,8 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **[Destination port 0 means fragments or unknown](docs/how-to/upgrading.md#destination-port-0).**
-  Detector reports no longer create a rule for port 0; existing port 0 rules
-  expire or withdraw unchanged, and manual port 0 rules stay allowed.
+  Detector reports no longer create a rule for port 0. A report with only port
+  0 now skips playbooks with `require_top_ports: true` and can match a later,
+  broader playbook, including a blackhole; preview `[0]` for every source and
+  size limit before upgrading. Existing rules stay unchanged, and manual port 0
+  rules remain allowed.
 - **[Check scripts for protection loss refusals](docs/how-to/upgrading.md#review-protection-loss).**
   Broad safelist additions and large inventory losses now need confirmation.
   Handle HTTP 409 or `prefixdctl` exit 12. A refusal leaves all sections running
@@ -915,8 +918,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   component never matches. Policy removes 0 before allowed-port filtering,
   the eight-port limit and rule splitting, so a report of only 0 behaves like
   no ports. The event keeps the reported list, and `port_coverage` records
-  `fragments_reported` when destination-port rules cannot cover non-first
-  fragments. Manual rules on port 0 are unchanged. See
+  `port_zero_reported` when a destination-port outcome is stored and cannot
+  cover non-first fragments. Manual rules on port 0 are unchanged. See
   [upgrade notes](docs/how-to/upgrading.md#destination-port-0).
 - FastNetMon Community retries bans and unbans through controller restarts
   and gateway failures. An unban cancels matching waiting bans, except

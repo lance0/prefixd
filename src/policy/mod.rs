@@ -58,18 +58,19 @@ pub struct PolicyDecision {
     pub intents: Vec<SelectedIntent>,
     /// Eligible destinations beyond the detector selection limit, in report order.
     pub omitted_dst_ports: Vec<u16>,
-    /// Port 0 was reported and the selected rules match destination ports,
-    /// which cannot cover non-first fragments.
-    pub fragments_reported: bool,
+    /// Port 0 was reported (fragments or unknown ports) and the selected rules
+    /// match destination ports, which cannot cover non-first fragments.
+    pub port_zero_reported: bool,
 }
 
-/// Destination ports reported by the detector, without port 0. Port 0 means
-/// fragments or unknown, never a port a FlowSpec rule can match.
+/// Destination ports reported by the detector, without port 0. Port 0 is the
+/// detector convention for fragments or unknown ports, never a port a FlowSpec
+/// rule can match.
 fn reported_destination_ports(event: &AttackEvent) -> (Vec<u16>, bool) {
     let mut ports = event.top_dst_ports();
-    let fragments_reported = ports.contains(&0);
+    let port_zero_reported = ports.contains(&0);
     ports.retain(|port| *port != 0);
-    (ports, fragments_reported)
+    (ports, port_zero_reported)
 }
 
 pub(crate) const MAX_DETECTOR_DESTINATIONS: usize = 8;
@@ -209,7 +210,7 @@ impl PolicyEngine {
         mut trace: Option<&mut Vec<Attempt>>,
     ) -> Result<Option<PolicyDecision>> {
         let dst_prefix = destination.to_string();
-        let (ports, reported_fragments) = reported_destination_ports(event);
+        let (ports, reported_port_zero) = reported_destination_ports(event);
         let has_ports = !ports.is_empty();
 
         let query = PlaybookQuery {
@@ -302,7 +303,7 @@ impl PolicyEngine {
                 vector,
                 intents,
                 omitted_dst_ports: Vec::new(),
-                fragments_reported: false,
+                port_zero_reported: false,
             }));
         }
         let action = step.flowspec_action().ok_or_else(|| {
@@ -343,7 +344,7 @@ impl PolicyEngine {
                 vector,
                 intents: vec![SelectedIntent { intent, selection }],
                 omitted_dst_ports: Vec::new(),
-                fragments_reported: false,
+                port_zero_reported: false,
             }));
         }
 
@@ -367,7 +368,7 @@ impl PolicyEngine {
                 },
             ));
         }
-        let fragments_reported = reported_fragments && !dst_ports.is_empty();
+        let port_zero_reported = reported_port_zero && !dst_ports.is_empty();
         let criteria = MatchCriteria {
             dst_prefix,
             protocol: vector.to_protocol_for(destination.addr()),
@@ -401,7 +402,7 @@ impl PolicyEngine {
             vector,
             intents,
             omitted_dst_ports,
-            fragments_reported,
+            port_zero_reported,
         }))
     }
 
@@ -1220,7 +1221,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_port_zero_is_fragments_not_a_destination_port() {
+    fn reported_port_zero_is_not_a_destination_port() {
         let engine = PolicyEngine::new(test_playbooks(), "test".into(), 120);
         for ip in ["203.0.113.10", "2001:db8::10"] {
             let none = make_event(ip, "udp_flood", &[]);
@@ -1239,7 +1240,7 @@ mod tests {
                     &decision.intents[0].intent,
                     &none_decision.intents[0].intent,
                 );
-                assert!(!decision.fragments_reported);
+                assert!(!decision.port_zero_reported);
             }
         }
         let mut discard = test_playbooks();
@@ -1255,31 +1256,58 @@ mod tests {
                 ))
             ));
         }
-        for action in [PlaybookAction::Police, PlaybookAction::Discard] {
-            let mut books = test_playbooks();
-            let playbook = &mut books.playbooks[0];
-            playbook.match_criteria.scope = crate::config::EventScope::Prefix;
-            playbook.match_criteria.require_top_ports = false;
-            playbook.steps[0].action = Some(action);
-            playbook.steps[0].rate_bps = (action == PlaybookAction::Police).then_some(5_000_000);
-            let engine = PolicyEngine::new(books, "test".into(), 120);
-            let none = make_event("203.0.113.0/24", "udp_flood", &[]);
-            let zero = make_event("203.0.113.0/24", "udp_flood", &[0]);
-            match (engine.evaluate(&none, None), engine.evaluate(&zero, None)) {
-                (Ok(none), Ok(zero)) => {
-                    assert_eq!(none.intents.len(), zero.intents.len());
-                    for (none, zero) in none.intents.iter().zip(&zero.intents) {
-                        assert_same_intent(&zero.intent, &none.intent);
-                        assert_eq!(zero.selection, none.selection);
-                    }
-                }
-                (Err(none), Err(zero)) => {
-                    assert_eq!(zero.status_code(), none.status_code(), "{action:?}");
-                    assert_eq!(zero.public_message(), none.public_message(), "{action:?}");
-                }
-                (none, zero) => panic!("{action:?}: {none:?} != {zero:?}"),
-            }
+        let prefix_police = Playbooks::from_yaml(
+            "playbooks:
+  - name: prefix_police
+    match: {vector: udp_flood, scope: prefix}
+    steps:
+      - action: police
+        rate_bps: 5000000
+        ttl_seconds: 60
+",
+        )
+        .unwrap();
+        let engine = PolicyEngine::new(prefix_police, "test".into(), 120);
+        for ports in [vec![], vec![0], vec![0, 0]] {
+            let event = make_event("203.0.113.0/24", "udp_flood", &ports);
+            let decision = engine.evaluate(&event, None).unwrap();
+            let intent = &decision.intents[0].intent;
+            assert_eq!(intent.match_criteria.dst_prefix, "203.0.113.0/24");
+            assert_eq!(intent.match_criteria.protocol, Some(17));
+            assert_eq!(intent.match_criteria.dst_ports, Vec::<u16>::new());
+            assert_eq!(intent.action_type, ActionType::Police);
+            assert!(!decision.port_zero_reported);
         }
+    }
+
+    #[test]
+    fn port_zero_skips_a_prefix_discard_that_requires_ports() {
+        let books = Playbooks::from_yaml(
+            "playbooks:
+  - name: prefix_discard
+    match: {vector: udp_flood, scope: prefix, require_top_ports: true}
+    steps:
+      - action: discard
+        ttl_seconds: 60
+",
+        )
+        .unwrap();
+        let engine = PolicyEngine::new(books, "test".into(), 120);
+        for ports in [vec![], vec![0], vec![0, 0]] {
+            let event = make_event("203.0.113.0/24", "udp_flood", &ports);
+            let result = engine.evaluate(&event, None);
+            assert!(
+                matches!(&result, Err(PrefixdError::NoPlaybookFound(vector)) if vector == "udp_flood"),
+                "{ports:?}: {result:?}"
+            );
+        }
+        let event = make_event("203.0.113.0/24", "udp_flood", &[53]);
+        let decision = engine.evaluate(&event, None).unwrap();
+        assert_eq!(decision.intents.len(), 1);
+        assert_eq!(decision.intents[0].intent.action_type, ActionType::Discard);
+        assert_eq!(decision.intents[0].intent.match_criteria.dst_ports, [53]);
+        assert_eq!(decision.intents[0].selection.playbook, "prefix_discard");
+        assert!(!decision.port_zero_reported);
     }
 
     #[test]
@@ -1295,14 +1323,14 @@ mod tests {
             &zero_decision.intents[0].intent,
             &none_decision.intents[0].intent,
         );
-        assert!(!zero_decision.fragments_reported);
+        assert!(!zero_decision.port_zero_reported);
         let mixed = make_event("203.0.113.10", "udp_flood", &[0, 53, 0]);
         let mixed_decision = engine.evaluate(&mixed, Some(&allowed)).unwrap();
         assert_eq!(
             mixed_decision.intents[0].intent.match_criteria.dst_ports,
             [53]
         );
-        assert!(mixed_decision.fragments_reported);
+        assert!(mixed_decision.port_zero_reported);
         let denied = make_event("203.0.113.10", "udp_flood", &[0, 80]);
         assert!(matches!(
             engine.evaluate(&denied, Some(&allowed)),
@@ -1319,7 +1347,7 @@ mod tests {
             .map(|selected| selected.intent.match_criteria.dst_ports.clone())
             .collect();
         assert_eq!(chunks, [vec![1, 2, 3], vec![4, 5, 6], vec![7, 8]]);
-        assert!(decision.fragments_reported);
+        assert!(decision.port_zero_reported);
     }
 
     #[test]
@@ -1361,7 +1389,7 @@ mod tests {
             decision.intents[0].intent.match_criteria.src_ports,
             [53, 123]
         );
-        assert!(!decision.fragments_reported);
+        assert!(!decision.port_zero_reported);
         let mut fallback = make_event(
             "203.0.113.10",
             "udp_amplification",
@@ -1377,7 +1405,7 @@ mod tests {
             .map(|selected| selected.intent.match_criteria.dst_ports.clone())
             .collect();
         assert_eq!(chunks, [vec![1, 2], vec![3, 4], vec![5, 6], vec![7, 8]]);
-        assert!(decision.fragments_reported);
+        assert!(decision.port_zero_reported);
 
         let requires_ports = Playbooks::from_yaml(
             "playbooks:

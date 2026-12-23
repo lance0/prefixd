@@ -40,7 +40,7 @@ struct Policy {
     disallowed_dst_ports: Vec<u16>,
     disallowed_protocol: Option<String>,
     #[serde(default)]
-    fragments_reported: bool,
+    port_zero_reported: bool,
     correlation_enabled: bool,
     corroborating_only: bool,
     thresholds: Option<Value>,
@@ -301,10 +301,10 @@ impl Report {
                 list(&policy.disallowed_dst_ports)
             );
         }
-        if policy.fragments_reported {
+        if policy.port_zero_reported {
             let _ = writeln!(
                 out,
-                "\nFragments were reported as port 0; destination-port rules do not cover non-first fragments."
+                "\nPort 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments."
             );
         }
         if policy.code.as_deref() == Some("no_allowed_ports") {

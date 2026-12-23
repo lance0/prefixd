@@ -729,7 +729,7 @@ mod tests {
             );
         }
         assert_eq!(
-            schemas["PortCoverage"]["properties"]["fragments_reported"]["type"],
+            schemas["PortCoverage"]["properties"]["port_zero_reported"]["type"],
             "boolean"
         );
     }

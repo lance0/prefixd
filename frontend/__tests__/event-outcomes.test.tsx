@@ -69,10 +69,10 @@ describe("event outcomes", () => {
     expect(dialog.getAllByText(/^(Omitted by policy|Refused|Unknown \(server error\)):/).map(el => el.textContent)).toEqual(labels)
   })
 
-  it("shows reported fragments as a destination coverage gap", async () => {
+  it("shows a reported port zero as a destination coverage gap", async () => {
     const events = [{
       ...rows[0], outcome: "mitigated",
-      port_coverage: { omitted: [], refused: [], unknown: [], fragments_reported: true },
+      port_coverage: { omitted: [], refused: [], unknown: [], port_zero_reported: true },
       outcome_reason: "Controller explanation",
     }]
     controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))
@@ -82,17 +82,19 @@ describe("event outcomes", () => {
     expect(within(affected).getByText("Partial port coverage")).toBeVisible()
     fireEvent.click(within(affected).getByRole("button", { name: "View event details" }))
     const dialog = within(await screen.findByRole("dialog"))
-    expect(dialog.getByText("Fragments reported as port 0: destination-port rules do not cover non-first fragments")).toBeVisible()
+    expect(dialog.getByText("Port 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments")).toBeVisible()
   })
 
   it.each(["safelisted", "guardrail_rejected", "conflict"] as const)("keeps %s port refusals in the detail only", async outcome => {
-    const events = [{ ...rows[1], outcome, port_coverage: { omitted: [], refused: [53], unknown: [] } }]
+    const events = [{ ...rows[1], outcome, port_coverage: { omitted: [], refused: [53], unknown: [], port_zero_reported: true } }]
     controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))
     renderEvents()
     const details = await screen.findByRole("button", { name: "View event details" })
     expect(screen.queryByText(/port gaps|port coverage/i)).not.toBeInTheDocument()
     fireEvent.click(details)
-    expect(within(await screen.findByRole("dialog")).getByText("Refused: 53")).toBeVisible()
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.getByText("Refused: 53")).toBeVisible()
+    expect(dialog.getByText("Port 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments")).toBeVisible()
   })
 
   it("shows why each event did or did not mitigate", async () => {

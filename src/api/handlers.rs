@@ -2329,10 +2329,10 @@ fn destination_coverage(
     }
     let mut gaps = Box::new(PortCoverage {
         omitted,
-        fragments_reported: reported.contains(&0),
+        port_zero_reported: reported.contains(&0),
         ..Default::default()
     });
-    if errors.is_empty() && gaps.omitted.is_empty() && !gaps.fragments_reported {
+    if errors.is_empty() && gaps.omitted.is_empty() && !gaps.port_zero_reported {
         return (Some(gaps), None);
     }
     let mut notice = admitted.then(|| String::from("destination ports: "));
@@ -2365,13 +2365,13 @@ fn destination_coverage(
             write!(text, "{status} {ports:?}").expect("writing to a String cannot fail");
         }
     }
-    if gaps.fragments_reported
+    if gaps.port_zero_reported
         && let Some(text) = &mut notice
     {
         if !text.ends_with(": ") {
             text.push_str("; ");
         }
-        text.push_str(FRAGMENT_GAP_NOTICE);
+        text.push_str(PORT_ZERO_NOTICE);
     }
     // Chunks contain distinct ports, at most eight across both lists. Move
     // each first report into place without changing the canonical warning.
@@ -2390,14 +2390,14 @@ fn destination_coverage(
     (Some(gaps), notice)
 }
 
-const FRAGMENT_GAP_NOTICE: &str = "fragments were reported as port 0; rules with destination ports do not cover non-first fragments";
+const PORT_ZERO_NOTICE: &str = "Port 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments";
 
-fn append_fragment_gap(reason: &mut String, fragments_reported: bool) {
-    if fragments_reported {
+fn append_port_zero_gap(reason: &mut String, port_zero_reported: bool) {
+    if port_zero_reported {
         if !reason.is_empty() {
             reason.push_str("; ");
         }
-        reason.push_str(FRAGMENT_GAP_NOTICE);
+        reason.push_str(PORT_ZERO_NOTICE);
     }
 }
 
@@ -3668,9 +3668,9 @@ async fn admit_ban(
         if let Some(gaps) = port_coverage {
             let mut record = EventOutcomeRecord::from_error(&error, Vec::new());
             append_omitted_ports(record.outcome_reason.get_or_insert_default(), &gaps.omitted);
-            append_fragment_gap(
+            append_port_zero_gap(
                 record.outcome_reason.get_or_insert_default(),
-                gaps.fragments_reported,
+                gaps.port_zero_reported,
             );
             record.port_coverage = Some(gaps);
             trace.outcome = Some(record);
@@ -4178,11 +4178,6 @@ fn finish_renewed_ban(
         append_omitted_ports(&mut notice, &gaps.omitted);
         record.outcome_reason = Some(format!("{reason} {notice}"));
         response.warning = Some(notice);
-    } else if let Some(gaps) = &coverage {
-        append_fragment_gap(
-            record.outcome_reason.get_or_insert_default(),
-            gaps.fragments_reported,
-        );
     }
     record.port_coverage = coverage;
     trace.outcome = Some(record);

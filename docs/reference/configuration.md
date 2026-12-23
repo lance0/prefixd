@@ -2206,8 +2206,13 @@ never matches a port component against them. prefixd does not add a second
 rule for fragments. Where a detector reports port `0` for fragments or unknown
 ports, policy removes it before service allowed-port filtering, the eight-port
 limit and rule splitting, so `[0]` behaves like no reported destination ports.
-The [API reference](api.md#destination-ports-and-splitting) describes the
-stored `fragments_reported` flag.
+Playbook selection sees the same no-ports sample: `[0]` skips playbooks with
+`require_top_ports: true` and can select a later, broader playbook, including a
+blackhole; `allowed_ports` filters reported ports and does not limit that
+portless sample. Set `require_top_ports: true` where a portless report must not
+select the playbook, and preview `[0]` for each source and size limit. The
+[API reference](api.md#destination-ports-and-splitting) describes the stored
+`port_zero_reported` flag.
 
 ### Prefix playbooks
 
