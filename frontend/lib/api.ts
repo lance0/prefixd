@@ -2463,6 +2463,11 @@ export async function getSafelist(): Promise<SafelistEntry[]> {
   return fetchApi<SafelistEntry[]>("/v1/safelist")
 }
 
+/** For a read after a change: a shared request may have started before it. */
+export async function getSafelistFresh(): Promise<SafelistEntry[]> {
+  return fetchApi<SafelistEntry[]>("/v1/safelist", { cache: "no-store" })
+}
+
 export interface AddSafelistOptions {
   /** The digest from a `409 protection_loss_unconfirmed` preview. */
   confirmProtectionLoss?: string

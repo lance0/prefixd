@@ -702,6 +702,11 @@ pub enum PrefixdError {
     #[error("extension commit outcome unknown for mitigation {0}")]
     ExtensionCommitUnknown(Uuid),
 
+    /// The COMMIT reply of a safelist add or delete was lost. The fence was
+    /// checked before dispatch, so the entry may or may not be stored.
+    #[error("safelist commit outcome unknown")]
+    SafelistCommitUnknown(#[source] sqlx::Error),
+
     /// Automatic mitigations are paused at this POP (ADR 039), so this detector
     /// rule was not created or extended. Not a failure: the ban path records the
     /// event as `paused`, or as partial when an earlier rule was admitted.
@@ -947,7 +952,9 @@ impl PrefixdError {
     /// could carry a credential, such as a row in a constraint detail.
     pub fn sqlstate(&self) -> Option<String> {
         match self {
-            Self::Database(error) | Self::ReadStatementLimit(error) => error
+            Self::Database(error)
+            | Self::ReadStatementLimit(error)
+            | Self::SafelistCommitUnknown(error) => error
                 .as_database_error()
                 .and_then(|error| error.code())
                 .map(Into::into),
@@ -964,6 +971,7 @@ impl PrefixdError {
             | Self::ReadStatementLimit(_)
             | Self::WithdrawalCommitUnknown(_)
             | Self::ExtensionCommitUnknown(_)
+            | Self::SafelistCommitUnknown(_)
             | Self::DatabaseBudgetExceeded
             | Self::StorageUnavailable => {
                 "The database could not complete the request; check the current state before retrying."
@@ -1041,6 +1049,7 @@ impl PrefixdError {
             | Self::InvalidStoredSafelist
             | Self::ExtensionCommitUnknown(_) => ApiErrorCode::StorageUnavailable,
             Self::WithdrawalCommitUnknown(_) => ApiErrorCode::WithdrawalUnknown,
+            Self::SafelistCommitUnknown(_) => ApiErrorCode::MutationOutcomeUnknown,
             Self::AutomationPaused => ApiErrorCode::AutomationPaused,
             Self::AutomationChanged => ApiErrorCode::AutomationChanged,
             Self::AutomationStateUnavailable(_) => ApiErrorCode::AutomationStateUnavailable,
@@ -1256,6 +1265,7 @@ mod tests {
             PrefixdError::Internal("bug".into()),
             PrefixdError::Config("the speaker cannot carry it".into()),
             PrefixdError::ExtensionCommitUnknown(uuid::Uuid::nil()),
+            PrefixdError::SafelistCommitUnknown(sqlx::Error::Protocol("lost".into())),
         ] {
             assert!(!error.spares_smaller_rule(), "{error}");
         }

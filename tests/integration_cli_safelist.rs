@@ -278,7 +278,7 @@ async fn cli_safelist_add_says_a_cut_off_body_may_follow_a_saved_entry() {
         assert!(stdout.is_empty(), "{format}: {stdout}");
         assert!(stderr.contains("request failed"), "{format}: {stderr}");
         assert!(
-            stderr.contains("The safelist entry may be saved; check `prefixdctl safelist list`."),
+            stderr.contains("The safelist entry may be saved; check `prefixdctl safelist list` and `prefixdctl mitigations list --status active --all`."),
             "{format}: {stderr}"
         );
     }
