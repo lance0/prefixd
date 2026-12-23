@@ -197,6 +197,7 @@ async fn idle_limit_respects_the_phase_and_a_stricter_server_without_canceling_a
                 let active: bool = sqlx::query_scalar(
                     "SELECT EXISTS (SELECT FROM pg_stat_activity a JOIN pg_locks l USING(pid)
                  WHERE pid=$1 AND state='active' AND locktype='advisory' AND NOT granted
+                 AND a.datname = current_database()
                  AND clock_timestamp()-query_start > $2::int * interval '1 millisecond')",
                 )
                 .bind(pid)
@@ -315,7 +316,8 @@ async fn concurrent_registration_under_repeatable_read_snapshots_after_the_lock(
                     "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
                      WHERE l.relation = 'speaker_pop_bindings'::regclass AND NOT l.granted
                        AND a.wait_event_type = 'Lock'
-                       AND a.query LIKE 'LOCK TABLE speaker_pop_bindings%'",
+                       AND a.query LIKE 'LOCK TABLE speaker_pop_bindings%'
+                       AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())",
                 )
                 .fetch_one(&pool)
                 .await
@@ -362,7 +364,9 @@ async fn pool_replaces_a_connection_the_idle_limit_ended() {
     let ended = async {
         loop {
             let alive: bool =
-                sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1)")
+                sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = $1 AND datname = current_database())",
+                )
                     .bind(pid)
                     .fetch_one(&pool)
                     .await

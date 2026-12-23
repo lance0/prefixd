@@ -40,7 +40,7 @@ async fn post(state: &Arc<AppState>, path: &str, body: Value, expected: StatusCo
 }
 
 pub async fn run(bgp: BgpConfig, speaker: Arc<dyn FlowSpecAnnouncer>) {
-    let (_postgres, url) = common::start_postgres().await;
+    let (_postgres, url) = common::start_postgres_own().await;
     let mut settings = common::test_settings();
     settings.bgp = bgp;
     settings.mode = OperationMode::Enforced;

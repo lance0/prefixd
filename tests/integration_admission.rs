@@ -73,7 +73,7 @@ async fn assert_preview_pool_recovers(server_timeout_ms: u32) {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND application_name = 'prefixd-admission-preview-test' AND query LIKE '%FROM mitigations WHERE%status IN%')",
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND application_name = 'prefixd-admission-preview-test' AND query LIKE '%FROM mitigations WHERE%status IN%' AND datname = current_database())",
                 )
                 .bind(blocker)
                 .fetch_one(&ctx.pool)
@@ -101,7 +101,7 @@ async fn assert_preview_pool_recovers(server_timeout_ms: u32) {
         .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let blocked: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND application_name = 'prefixd-admission-preview-test'",
+            "SELECT COUNT(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND application_name = 'prefixd-admission-preview-test' AND datname = current_database()",
         )
         .bind(blocker)
         .fetch_one(&ctx.pool)
@@ -540,11 +540,13 @@ impl Delayed {
                 .fetch_one(&mut *connection)
                 .await
                 .unwrap();
-        let state = sqlx::query_scalar("SELECT state FROM pg_stat_activity WHERE pid = $1")
-            .bind(pid)
-            .fetch_one(database)
-            .await
-            .unwrap();
+        let state = sqlx::query_scalar(
+            "SELECT state FROM pg_stat_activity WHERE pid = $1 AND datname = current_database()",
+        )
+        .bind(pid)
+        .fetch_one(database)
+        .await
+        .unwrap();
         (state, limit)
     }
 }
