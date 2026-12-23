@@ -99,8 +99,8 @@ export function ScrubbersContent() {
   const isOff = scrubbers?.enabled === false
   // Stale data after a failed refresh is unknown, not current.
   const staleRefresh = (profiles.error && scrubbers) || (diversions.error && diversions.data)
-  // Without a scrubber only a diversion from before, or not knowing about one, is worth a list.
-  const hasList = !isOff || diversions.error !== undefined || (diversions.data ?? []).length > 0
+  // Without a scrubber there is a list until it is known that nothing from before is diverted.
+  const hasList = !isOff || diversions.error !== undefined || diversions.data?.length !== 0
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">

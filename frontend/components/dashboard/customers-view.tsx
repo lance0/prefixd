@@ -96,9 +96,9 @@ function Loaded({ data, header, canReload, onRetry }: LoadedProps) {
 
   const rows = useMemo(() => {
     const word = q.toLowerCase()
-    const named = owner?.kind === "one" ? new Set([owner.customer, ...owner.others]) : owner?.kind === "parts" ? new Set(owner.customers) : null
+    const named = owner?.kind === "one" ? new Set([owner.customer, ...owner.others].map((one) => one.customer_id)) : owner?.kind === "parts" ? new Set(owner.customers.map((one) => one.customer_id)) : null
 
-    return byName.filter((entry, index) => (named ? named.has(entry) : texts[index].includes(word))
+    return byName.filter((entry, index) => (named ? named.has(entry.customer_id) : texts[index].includes(word))
       && (wanted === null || wanted.has(entry.customer_id)) && (show !== "gaps" || entry.prefixes.length === 0))
   }, [byName, texts, q, owner, show, wanted])
 
@@ -197,7 +197,7 @@ function OwnerAnswer({ isOld, text, asked, owner, onSelect }: { isOld: boolean; 
       )}
       {isOld ? <OldAnswer /> : null}
       {protection && protection.kind !== "none" ? (
-        <p className="pl-6.5 text-pretty">{protection.kind === "all" ? "It is a protected address" : "A part of it is protected"} (<Link href={`/admin?tab=safelist&q=${encodeURIComponent(text)}`} className={cn("font-mono text-[13px] whitespace-nowrap", LINK)}>{protection.entries[0].prefix}</Link>), so {protection.kind === "all" ? "it gets no new rule at all" : "there is no new rule for all of it"}.</p>
+        <p className="pl-6.5 text-pretty">{protection.kind === "all" ? "It is a protected address" : "A part of it is protected"} (<Link href={`/admin?tab=safelist&q=${encodeURIComponent(text)}`} className={cn("font-mono text-[13px] whitespace-nowrap", LINK)}>{protection.entries[0].prefix}</Link>{protection.entries.length > 1 ? ` and ${number(protection.entries.length - 1)} more` : ""}), so {protection.kind === "all" ? "it gets no new rule at all" : "there is no new rule for all of it"}.</p>
       ) : protection ? null : <p className="pl-6.5 text-muted-foreground">Whether it is a protected address is not known{safelist.isLoading ? " yet" : ""}.</p>}
       {isHost ? <AnswerLinks><Link href={addressHref(text.split("/")[0]) ?? ""} className={LINK}>History of this address</Link></AnswerLinks> : null}
     </>

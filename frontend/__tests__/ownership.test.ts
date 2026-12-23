@@ -50,6 +50,18 @@ describe("whose an address is", () => {
     expect(owner([acme, wide], "203.0.113.21")).toMatchObject({ customer: acme, others: [wide] })
   })
 
+  it("takes two entries with one ID for one customer, which the first one describes", () => {
+    const more = customer("acme", ["203.0.113.0/25"], [service("mail", ["203.0.113.30"])])
+    expect(owner([acme, more], "203.0.113.0/24")).toMatchObject({ kind: "one", customer: acme })
+    expect(owner([acme, more], "203.0.113.30")).toMatchObject({ kind: "one", customer: acme, service: null, others: [] })
+  })
+
+  it("counts an address of a network for each customer that lists it", () => {
+    const early = customer("early", [], [service("vpn", ["203.0.113.20"])])
+    expect(owner([early, acme], "203.0.113.20")).toMatchObject({ customer: acme })
+    expect(owner([early, acme], "203.0.113.0/24")).toEqual({ kind: "parts", customers: [acme, early] })
+  })
+
   it("gives a network to a customer only when no one else has a part of it", () => {
     expect(owner([acme, borealis], "203.0.113.0/25")).toMatchObject({ kind: "one", customer: acme })
     // An address of acme is inside.
@@ -64,9 +76,17 @@ describe("protected addresses", () => {
   const entries = [entry("10.0.0.0/8"), entry("192.0.2.1/32")]
 
   it("tells all of a network, a part of it and none of it apart", () => {
-    expect(protectionOf(entries, net("10.1.2.3"))).toEqual({ kind: "all", entries: [entries[0]] })
-    expect(protectionOf(entries, net("192.0.2.0/24"))).toEqual({ kind: "part", entries: [entries[1]] })
-    expect(protectionOf(entries, net("203.0.113.1"))).toEqual({ kind: "none", entries: [] })
+    expect(protectionOf(entries, net("10.1.2.3"))).toEqual({ kind: "all", entries: [entries[0]], isTogether: false })
+    expect(protectionOf(entries, net("192.0.2.0/24"))).toEqual({ kind: "part", entries: [entries[1]], isTogether: false })
+    expect(protectionOf(entries, net("203.0.113.1"))).toEqual({ kind: "none", entries: [], isTogether: false })
+  })
+
+  it("adds entries up, and finds the gap between them", () => {
+    const [a, b, c] = [entry("192.0.2.128/25"), entry("192.0.2.0/26"), entry("192.0.2.64/26")]
+    expect(protectionOf([a, b, c], net("192.0.2.0/24"))).toEqual({ kind: "all", entries: [a, b, c], isTogether: true })
+    expect(protectionOf([a, b], net("192.0.2.0/24"))).toMatchObject({ kind: "part", isTogether: false })
+    expect(protectionOf([a, c], net("192.0.2.0/24"))).toMatchObject({ kind: "part" })
+    expect(protectionOf([entry("::/1"), entry("8000::/1")], net("::/0"))).toMatchObject({ kind: "all", isTogether: true })
   })
 
   it("withdraws blackholes and rules for networks here, and nothing else", () => {

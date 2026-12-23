@@ -8,6 +8,24 @@ export interface Protection {
   kind: "all" | "part" | "none"
   /** The entries that do it. For all of it, the ones around it. */
   entries: SafelistEntry[]
+  /** No entry has all of it alone, but all of them together do. */
+  isTogether: boolean
+}
+
+/** Whether networks inside of another one leave no address of it out. */
+function fill(outer: Network, inner: Network[]): boolean {
+  const width = widthOf(outer)
+  const startOf = ({ bits, length }: Network) => bits << BigInt(width - length)
+  const endOf = ({ bits, length }: Network) => (bits + BigInt(1)) << BigInt(width - length)
+  let next = startOf(outer)
+
+  for (const network of inner.toSorted((a, b) => (startOf(a) < startOf(b) ? -1 : 1))) {
+    if (startOf(network) > next) return false
+
+    if (endOf(network) > next) next = endOf(network)
+  }
+
+  return next >= endOf(outer)
 }
 
 /** Which entries protect an address or a network. An entry that this page can't read is left out. */
@@ -16,12 +34,13 @@ export function protectionOf(entries: SafelistEntry[], asked: Network): Protecti
   const related = entries.flatMap((entry) => {
     const own = parseNetwork(entry.prefix)
 
-    return own && overlap(own, network) ? [{ entry, isAround: containsNetwork(own, network) }] : []
+    return own && overlap(own, network) ? [{ entry, own, isAround: containsNetwork(own, network) }] : []
   })
   const around = related.filter(({ isAround }) => isAround)
   const found = around.length > 0 ? around : related
+  const isTogether = around.length === 0 && fill(network, related.map(({ own }) => own))
 
-  return { kind: around.length > 0 ? "all" : related.length > 0 ? "part" : "none", entries: found.map(({ entry }) => entry) }
+  return { kind: around.length > 0 || isTogether ? "all" : related.length > 0 ? "part" : "none", entries: found.map(({ entry }) => entry), isTogether }
 }
 
 export interface Effects {

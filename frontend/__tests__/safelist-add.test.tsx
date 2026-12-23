@@ -52,7 +52,7 @@ describe("safelist additions", () => {
     const status = await notice()
     expect(status).toHaveTextContent("203.0.113.10/32 is protected now.")
     expect(status).toHaveTextContent(`This rule was withdrawn: ${id}`)
-    expect(status).toHaveTextContent("Rules for a single address are not withdrawn.")
+    expect(status).toHaveTextContent("Only blackholes and rules for networks are withdrawn. Other rules for a single address stay until they end.")
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })
 
@@ -66,7 +66,7 @@ describe("safelist additions", () => {
     expect(alert).toHaveTextContent("203.0.113.10/32 is protected now, but some rules for it can still be there.")
     expect(alert).toHaveTextContent(error)
     expect(alert).toHaveTextContent(`This rule was withdrawn: ${id}`)
-    expect(alert).toHaveTextContent("Rules for a single address are not withdrawn.")
+    expect(alert).toHaveTextContent("Only blackholes and rules for networks are withdrawn. Other rules for a single address stay until they end.")
     // An ip filter would hide covering rules such as 203.0.113.0/24.
     // All statuses: withdrawal also covers legacy escalated rows, which the active filter hides.
     const review = within(alert).getByRole("link", { name: "Look at all rules" })
@@ -93,7 +93,7 @@ describe("safelist additions", () => {
     await addSafelist("203.0.113.30/32")
     const status = await notice()
     expect(status).toHaveTextContent("203.0.113.30/32 is protected now.")
-    expect(status).toHaveTextContent("Rules for a single address are not withdrawn.")
+    expect(status).toHaveTextContent("Only blackholes and rules for networks are withdrawn. Other rules for a single address stay until they end.")
     expect(status).not.toHaveTextContent("withdrawn:")
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })

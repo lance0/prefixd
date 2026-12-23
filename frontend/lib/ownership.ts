@@ -16,7 +16,10 @@ export interface Ownership {
   /** By the bits of the prefix; two customers can list the same one. */
   prefixes: Map<string, Listed[]>
   lengths: { ipv4: number[]; ipv6: number[] }
-  assets: Map<string, { customer: ConfigCustomer; service: ConfigService; asset: ConfigAsset }>
+  /** Whose a single address is. The last one in the file counts. */
+  assets: Map<string, { customer: ConfigCustomer; service: ConfigService | null; asset: ConfigAsset }>
+  /** Every address in the file, also one that another customer lists again. */
+  listed: { customer: ConfigCustomer; network: Network }[]
 }
 
 /** An address that nobody owns has no customer. A service has single addresses, so a network has none. */
@@ -32,34 +35,43 @@ const unique = (customers: ConfigCustomer[]) => [...new Set(customers)]
 export function ownershipOf(customers: ConfigCustomer[]): Ownership {
   const prefixes: Ownership["prefixes"] = new Map()
   const assets: Ownership["assets"] = new Map()
+  const listed: Ownership["listed"] = []
   const lengths = { ipv4: new Set<number>(), ipv6: new Set<number>() }
+  const byId = new Map<string, ConfigCustomer>()
 
-  for (const [place, customer] of customers.entries()) {
-    for (const text of customer.prefixes) {
+  for (const [place, entry] of customers.entries()) {
+    // Two entries with one ID are one customer, and the first one describes it.
+    const customer = byId.get(entry.customer_id) ?? entry
+    byId.set(entry.customer_id, customer)
+
+    for (const text of entry.prefixes) {
       const network = parseNetwork(text)
 
       if (!network) continue
       const key = keyOf(network.ipv6, network.bits, network.length)
-      const listed = prefixes.get(key)
+      const same = prefixes.get(key)
       lengths[network.ipv6 ? "ipv6" : "ipv4"].add(network.length)
 
-      if (listed) listed.push({ customer, place, text, network })
+      if (same) same.push({ customer, place, text, network })
       else prefixes.set(key, [{ customer, place, text, network }])
     }
 
-    for (const service of customer.services) {
-      for (const asset of service.assets) {
+    for (const { service_id: id, assets: own } of entry.services) {
+      const service = customer.services.find(({ service_id }) => service_id === id) ?? null
+
+      for (const asset of own) {
         const network = parseNetwork(asset.ip)
 
-        // The last one in the file counts.
-        if (network) assets.set(keyOf(network.ipv6, network.bits, network.length), { customer, service, asset })
+        if (!network) continue
+        assets.set(keyOf(network.ipv6, network.bits, network.length), { customer, service, asset })
+        listed.push({ customer, network })
       }
     }
   }
 
   const longestFirst = (all: Set<number>) => [...all].toSorted((a, b) => b - a)
 
-  return { prefixes, assets, lengths: { ipv4: longestFirst(lengths.ipv4), ipv6: longestFirst(lengths.ipv6) } }
+  return { prefixes, assets, listed, lengths: { ipv4: longestFirst(lengths.ipv4), ipv6: longestFirst(lengths.ipv6) } }
 }
 
 /** The listed prefixes around a network, in the order of the file. */
@@ -89,12 +101,7 @@ export function ownerOf(ownership: Ownership, asked: Network): Owner {
   // A network has an owner only when one customer lists all of it and no other one any of it.
   const partOf = [...ownership.prefixes.values()].flat().filter((entry) => overlap(entry.network, network)).toSorted((a, b) => a.place - b.place)
 
-  const withAddress = [...ownership.assets.values()].filter(({ asset }) => {
-    const address = parseNetwork(asset.ip)
-
-    return address !== null && containsNetwork(network, address)
-  })
-
+  const withAddress = ownership.listed.filter((entry) => containsNetwork(network, entry.network))
   const customers = unique([...partOf.map((entry) => entry.customer), ...withAddress.map((entry) => entry.customer)])
 
   if (customers.length === 0) return { kind: "none" }

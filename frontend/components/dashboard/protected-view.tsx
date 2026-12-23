@@ -49,7 +49,7 @@ function SavedNotice({ saved: { prefix, withdrawn, warning } }: { saved: Saved }
       <p className="font-medium">{isWarning ? <><span className={MONO}>{prefix}</span> is protected now, but some rules for it can still be there.</> : <><span className={MONO}>{prefix}</span> is protected now.</>}</p>
       {isWarning ? <p className="wrap-anywhere">{warning}</p> : null}
       {withdrawn.length > 0 ? <p>{withdrawn.length === 1 ? "This rule was" : "These rules were"} withdrawn: {withdrawn.map((id, index) => <span key={id}>{index > 0 ? ", " : ""}<Link href={`/mitigations/${id}`} className={`font-mono text-xs wrap-anywhere ${LINK}`}>{id}</Link></span>)}</p> : null}
-      <p className="text-muted-foreground">Rules for a single address are not withdrawn. They stay until they end.</p>
+      <p className="text-muted-foreground">Only blackholes and rules for networks are withdrawn. Other rules for a single address stay until they end.</p>
       {isWarning ? <p><Link href="/mitigations?status=all" className={LINK}>Look at all rules</Link></p> : null}
     </div>
   )
@@ -75,10 +75,10 @@ function Consequences({ network, existing }: { network: Network; existing: Safel
       <p className="font-medium">When you save this</p>
       {existing ? <p>It is protected already. Who, when and the reason are replaced.</p> : null}
       <p>From then on there is no new rule for it, at every location that shares this database.</p>
-      {!isKnown ? <p className="text-warning">How many live rules are withdrawn is not known, because the rules could not be read. Any rule for a network that overlaps it is.</p> : ended.length === 0 ? <p>No live rule here is withdrawn.</p> : (
+      {!isKnown ? <p className="text-warning">How many live rules are withdrawn is not known, because the rules could not be read. Blackholes and rules for networks that overlap it are.</p> : ended.length === 0 ? <p>No live rule here is withdrawn.</p> : (
         <div><p className="font-medium text-warning">{rulesWords(ended.length)} here {ended.length === 1 ? "is" : "are"} withdrawn:</p><RuleLinks rules={ended} /></div>
       )}
-      {staying.length > 0 ? <div><p>{rulesWords(staying.length)} {staying.length === 1 ? "stays" : "stay"} until {staying.length === 1 ? "it ends" : "they end"}, because {staying.length === 1 ? "it is" : "they are"} for a single address or for any address. Withdraw {staying.length === 1 ? "it" : "them"} by hand if {staying.length === 1 ? "it" : "they"} must go now:</p><RuleLinks rules={staying} /></div> : null}
+      {staying.length > 0 ? <div><p>{rulesWords(staying.length)} {staying.length === 1 ? "stays" : "stay"} until {staying.length === 1 ? "it ends" : "they end"}, because only blackholes and rules for networks are withdrawn. Withdraw {staying.length === 1 ? "it" : "them"} by hand if {staying.length === 1 ? "it" : "they"} must go now:</p><RuleLinks rules={staying} /></div> : null}
       {elsewhere.length > 0 ? <p className="text-muted-foreground">{rulesWords(elsewhere.length)} for it {elsewhere.length === 1 ? "is" : "are"} at other locations. Their own controllers look after them.</p> : null}
     </div>
   )
@@ -142,7 +142,7 @@ function RemoveButton({ entry, entries, onRemove }: { entry: SafelistEntry; entr
       action="Stop protecting"
       onConfirm={() => onRemove(entry.prefix)}
     >
-      {rest?.kind === "all" ? <>It stays protected, because <span className={MONO}>{rest.entries[0].prefix}</span> has it too.</>
+      {rest?.kind === "all" ? <>It stays protected, because <span className={MONO}>{rest.entries[0].prefix}</span> {rest.isTogether ? `and ${number(rest.entries.length - 1)} more together have` : "has"} it too.</>
         : <>The next report about {network && network.length === widthOf(network) ? "it" : "an address in it"} can make a rule again, and people can add one{rest?.kind === "part" ? <>. Only <span className={MONO}>{rest.entries[0].prefix}</span>{rest.entries.length > 1 ? ` and ${number(rest.entries.length - 1)} more` : ""} in it {rest.entries.length > 1 ? "stay" : "stays"} protected</> : null}. Nothing else changes now.</>}
       {entry.added_by === "config" ? <> It came from <span className={MONO}>prefixd.yaml</span>. Remove it there too, or the next start of the controller can add it again.</> : null}
     </ConfirmRemoval>
@@ -159,12 +159,12 @@ function RemovalNotice({ prefix, error }: { prefix: string; error: Error | null 
 
 /** Whether what was asked for is protected, and by which entry. */
 function ProtectionAnswer({ isOld, text, asked, entries, onAdd }: { isOld: boolean; text: string; asked: Network; entries: SafelistEntry[]; onAdd: ReactNode }) {
-  const { kind, entries: found } = protectionOf(entries, asked)
+  const { kind, entries: found, isTogether } = protectionOf(entries, asked)
   const address = <span className={`${MONO} wrap-anywhere`}>{text}</span>
 
   return (
     <>
-      {kind === "all" ? <Statement icon={<StatusIcon tone="ok" className="mt-0.5" />} lead={<>{address} is a protected address</>} rest={<>By <span className={`${MONO} whitespace-nowrap`}>{found[0].prefix}</span>{found[0].reason ? `, ${found[0].reason}` : ""}{found.length > 1 ? `, and ${number(found.length - 1)} more` : ""}. It gets no new rule.</>} />
+      {kind === "all" ? <Statement icon={<StatusIcon tone="ok" className="mt-0.5" />} lead={<>{address} is a protected address</>} rest={<>By <span className={`${MONO} whitespace-nowrap`}>{found[0].prefix}</span>{found[0].reason && !isTogether ? `, ${found[0].reason}` : ""}{found.length > 1 ? `${isTogether ? "" : ","} and ${number(found.length - 1)} more${isTogether ? " together" : ""}` : ""}. It gets no new rule.</>} />
         : kind === "part" ? <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={<>Only a part of {address} is protected</>} rest={`There is no new rule for all of it. The addresses outside of ${found.length === 1 ? "this entry" : `these ${number(found.length)} entries`} can get rules.`} />
           : <Statement icon={<StatusIcon tone="muted" className="mt-0.5" />} lead={<>{address} is not a protected address</>} rest="If it belongs to a customer, a report about it can make a rule." />}
       {isOld ? <OldAnswer /> : null}

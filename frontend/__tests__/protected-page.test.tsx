@@ -155,6 +155,13 @@ describe("removing an entry", () => {
     expect(await removal("10.1.0.0/16")).toHaveTextContent("It stays protected, because 10.0.0.0/8 has it too.")
   })
 
+  it("says that several others together still protect it", async () => {
+    serveInventory(controller, { safelist: [entry("192.0.2.0/24"), entry("192.0.2.0/25"), entry("192.0.2.128/25")] })
+    await open("&q=192.0.2.0/24")
+    expect(answer()).toHaveTextContent("By 192.0.2.0/24, Router. It gets no new rule.")
+    expect(await removal("192.0.2.0/24")).toHaveTextContent("It stays protected, because 192.0.2.0/25 and 1 more together have it too.")
+  })
+
   it("says what stays protected in it, and that the file brings it back", async () => {
     await open()
     const dialog = await removal("10.0.0.0/8")

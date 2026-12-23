@@ -389,6 +389,18 @@ describe("the page of the scrubbers", () => {
     expect(await screen.findByRole("button", { name: "Withdraw 203.0.113.20/32" })).toBeInTheDocument()
   })
 
+  it("keeps loading the diversions without a scrubber until it is known that there are none", async () => {
+    const rows = deferred<Response>()
+    signIn(controller, "credentials", operatorResponse("admin"))
+    controller.route("GET", "/v1/scrubbers", off)
+    controller.route("GET", "/v1/diversions", () => rows.promise)
+    renderApp(<ScrubbersContent />, { url: "/scrubbers" })
+    await screen.findByText("No scrubber is set up")
+    expect(screen.getByRole("status", { name: "Loading diversions" })).toBeInTheDocument()
+    await act(async () => { rows.resolve(json([])) })
+    await waitFor(() => expect(screen.queryByText("Diverted now")).not.toBeInTheDocument())
+  })
+
   it("does not say that nothing is diverted when the diversions could not be read without a scrubber", async () => {
     signIn(controller, "credentials", operatorResponse("admin"))
     controller.route("GET", "/v1/scrubbers", off)
