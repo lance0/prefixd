@@ -306,7 +306,22 @@ sudo install -m 0400 -o fastnetmon fnm-pop1.token /etc/prefixd/fastnetmon.token 
    only as `fastnetmon`. See [API tokens](../../reference/cli.md#api-tokens)
    for rotation and revocation.
 
-3. Configure the script in `/etc/default/prefixd`:
+3. Prepare the runtime directory and log. The upstream Community 1.2.9
+   unit runs as `fastnetmon`, which cannot create a directory directly in
+   `/run`. Check `systemctl show fastnetmon -p User -p Group` and substitute
+   the actual account and group below. The tmpfiles rule takes effect now
+   and at each boot without restarting FastNetMon.
+
+```bash
+echo 'd /run/prefixd-fastnetmon 0700 fastnetmon fastnetmon -' |
+  sudo tee /etc/tmpfiles.d/prefixd-fastnetmon.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/prefixd-fastnetmon.conf
+sudo touch /var/log/prefixd-fastnetmon.log
+sudo chown fastnetmon:fastnetmon /var/log/prefixd-fastnetmon.log
+sudo chmod 0600 /var/log/prefixd-fastnetmon.log
+```
+
+4. Configure the script in `/etc/default/prefixd`:
 
 ```bash
 # prefixd API endpoint, required: the HTTPS ingress in front of the controller
@@ -321,9 +336,9 @@ PREFIXD_TOKEN_FILE="/etc/prefixd/fastnetmon.token"
 # Log file location (optional)
 PREFIXD_LOG="/var/log/prefixd-fastnetmon.log"
 
-# Delivery attempts for a ban or unban on a connection error or retryable
-# typed error code (optional)
-EVENT_POST_ATTEMPTS="3"
+# Elapsed seconds per ban or unban, concurrent ban limit and initial delay
+EVENT_RETRY_SECONDS="600"
+EVENT_MAX_BANS="64"
 EVENT_POST_DELAY_SECONDS="1"
 
 # Upper bound in seconds for a rate_limited retry_after_seconds (optional)
@@ -359,10 +374,10 @@ to resend: `request_body_timeout` (`408`), `rate_limited` (`429`), and the
 `503` codes `storage_unavailable`, `unavailable`, `lookup_unavailable`,
 `standby`, `fence_lost`, `shutting_down`, `ban_admission_changed`,
 `automation_changed`, `automation_state_unavailable`, `withdrawal_incomplete`
-and `withdrawal_unknown`. A missing, unrecognized or status-inconsistent code is
-final, as is every other error code, including `internal_error` (`500`) and the
-conflict codes. Reinstall the script with the controller that emits these
-codes: an older controller's status-only error body is not retried.
+and `withdrawal_unknown`. A gateway `502` or `504`, or a `503` without a
+code, also retries, even with an HTML body. A present but malformed, unknown
+or status-inconsistent `503` code is final. So are `401`, `403`, `422`,
+`internal_error` (`500`) and conflict codes.
 `request_body_timeout` means the request body took longer than 30 seconds to
 arrive, so prefixd accepted nothing. A `503` includes a ban that failed on the
 database, a standby or draining controller, and a mitigation that changed
@@ -370,11 +385,69 @@ during admission.
 A `rate_limited` response waits `retry_after_seconds` when that field is a
 whole nonnegative number, clamped to `EVENT_RETRY_AFTER_MAX_SECONDS` (default
 15) so a server value cannot hold the notify call open for minutes. A
-missing or invalid `retry_after_seconds` falls back to
-`EVENT_POST_DELAY_SECONDS`, as do the other retried codes. By default, the
-script gives up on an attempt after 15 seconds, so it normally never sees a
-`request_body_timeout`. It stops after `EVENT_POST_ATTEMPTS` attempts in total,
-each bounded by the two timeouts.
+missing or invalid `retry_after_seconds` uses the normal backoff. A rate
+limit always waits at least one second, even with a zero hint or cap.
+
+The script reads the full attack dump to determine the vector, rates and
+source port shares. It sends the request body through a file descriptor,
+not on curl's command line. `raw_details.raw` keeps the first 65,536
+characters and appends `[truncated by prefixd-fastnetmon]` for longer
+dumps. This keeps the request below the controller and nginx limits of
+1 MiB even after JSON escaping. A local failure to execute curl (exit
+126 or 127) is final. Check the executable and service environment.
+
+### Delivery during a restart
+
+Community starts a separate thread for each notification. The script keeps
+trying for `EVENT_RETRY_SECONDS` (600 seconds by default) from the first
+send attempt, after reading the attack dump,
+including time spent on requests. An unban gets the same window because a
+lost unban can drop clean traffic until the rule expires. Allow time for the
+last wait and request: with the defaults, budget **nine minutes** for the
+outage, not the full ten. There is no replay after the deadline. Monitor
+`prefixd-fastnetmon` at `user.err` for `retry budget exhausted` and check
+the detector's ban list against active rules.
+
+The delay starts at `EVENT_POST_DELAY_SECONDS` (1), doubles to 15 seconds,
+and adds zero to two seconds of jitter after the first wait. Each request
+gets at most `EVENT_MAX_TIME_SECONDS` (15) or the remaining budget. A
+positive legacy `EVENT_POST_ATTEMPTS` still cuts retries short. Remove it
+to use the whole window. Use whole seconds, with positive timeouts and
+budget. A zero initial delay allows one immediate retry.
+
+Use a single service user and consistent `PREFIXD_API` spelling per target.
+The script separates controllers by a hash of the URL. It stores transient
+tickets and locks, not credentials or request bodies, in the [private runtime
+directory](#installation). An exported `XDG_RUNTIME_DIR` overrides `/run`;
+it must belong to the service user and have mode 0700. Dead tickets are
+reclaimed on the next call. Missing `flock` or `sha256sum`, unsafe storage
+or a lock error logs `short delivery` and limits delivery to three attempts.
+Missing `logger` affects only syslog reporting, not delivery.
+
+Each endpoint allows long waits for `EVENT_MAX_BANS` bans (64 by default)
+and 16 unbans. Additional calls log `long retry pool full` and still send
+up to three times, without a waiting ticket. An overflow unban still
+cancels older registered bans. If short retries fail, check `user.err` and
+compare the ban list with active rules. Short delivery does not guarantee
+ordering or the restart window.
+Raising the limit costs processes and detector threads. The shipped nginx
+does not rate-limit `/v1/events`; the shipped controller allows a burst of
+500 events, but rule quotas still apply and `422` is final.
+
+For one address, registration before reading the attack dump determines
+order. Incoming and undirected unbans cancel all older waiting bans.
+An outgoing unban cancels only waiting outgoing bans. This is narrower
+than withdrawal of already stored rules without a direction. A new ban
+cancels only waiting unbans of the same direction: an outgoing report
+might create no rule at all. A busy send lock waits one request timeout plus three
+seconds within the remaining budget. After that the script warns and sends
+without serialization, keeping the long retry budget.
+A request already sent cannot be recalled: even after curl
+times out the controller can still commit it. Check active rules if requests
+overlap or time out. Stopping FastNetMon through systemd also stops waiting
+scripts; they do not resume when the service starts. Keep the detector
+running through a controller restart. The [Wanguard recipe](wanguard.md)
+does not retry.
 
 A retried ban counts as recorded intent only when curl completes with `409`,
 the JSON code is `duplicate_event`, `event_outcome.outcome` is `mitigated`, `extended` or
@@ -399,7 +472,7 @@ authorizing a new event ID. Check `GET /v1/mitigations`, not just the event. Poi
 controller, or at a load balancer that routes by `GET /v1/ready`; see
 [controller fence and rolling deploys](../upgrading.md#controller-fence-and-rolling-deploys).
 
-4. Configure FastNetMon to use the script. Edit `/etc/fastnetmon.conf`:
+5. Configure FastNetMon to use the script. Edit `/etc/fastnetmon.conf`:
 
 ```ini
 notify_script_path = /usr/local/bin/prefixd-fastnetmon.sh
@@ -407,7 +480,7 @@ notify_script_path = /usr/local/bin/prefixd-fastnetmon.sh
 
 `notify_script_path` is the only notify-script setting in FastNetMon Community. The script file must exist when FastNetMon starts, or notifications are disabled.
 
-5. Restart FastNetMon:
+6. Restart FastNetMon:
 
 ```bash
 sudo systemctl restart fastnetmon
@@ -431,9 +504,8 @@ sudo systemctl restart fastnetmon
    script sends `bps: 0` instead of `999999`.
 4. Sends `POST /v1/events` with `action: "ban"`, `pps` and `bps` as the
    incoming pair, `outgoing_pps` and `outgoing_bps` as the outgoing pair, and
-   numeric `confidence: 0.9`, retrying a connection
-   error or a retryable error code (`request_body_timeout`, `rate_limited` or the retryable `503`
-   codes) up to `EVENT_POST_ATTEMPTS` times with the same `event_id`
+   numeric `confidence: 0.9`, keeping the same `event_id` throughout the
+   [retry window](#delivery-during-a-restart)
 5. prefixd stores the event, applies ownership, correlation and playbook gates,
    then admits a mitigation and attempts the announcement; any gate can stop the
    ban without a mitigation
@@ -572,7 +644,9 @@ can receive the script's events is upgraded.
    `no_active_mitigation`, which the script logs as `NO_MITIGATION` and treats
    as done. If a delete fails or its outcome is unknown, prefixd answers
    `503` with the withdrawal intent recorded; the script resends the same
-   event, and prefixd reuses the pending intent. An outgoing unban leaves a
+   event, and prefixd reuses the pending intent. If a gateway loses a
+   successful withdrawal response, resending the same ID returns `202
+   withdrawn` with the original targets. An outgoing unban leaves a
    live rule alone only when that rule's latest same-source event is
    explicitly `incoming`; if another source extended the rule, the triggering
    event decides. Rows from before the upgrade or without a direction
@@ -582,7 +656,8 @@ can receive the script's events is upgraded.
    or absent unban direction withdraws as before.
 
 Other sources' mitigations for the same victim and manual mitigations are
-never touched. The script keeps no state: a re-ban that extended a mitigation,
+never touched. The controller pairs by victim, not by the script's tickets:
+a re-ban that extended a mitigation,
 an unban after a lost earlier unban, and a ban sent before an upgrade all pair
 by victim. The withdrawal is audited as the token, `token:<name>`, with the
 reason `Detector unban: fastnetmon`.
@@ -590,6 +665,34 @@ reason `Detector unban: fastnetmon`.
 ### Idempotency
 
 Each ban uses a unique `event_id`, which prevents permanent duplicate collisions after a ban→withdraw→re-ban cycle and allows ongoing attacks to extend TTL through scope matching.
+
+### Cover the Community ban window
+
+FastNetMon Community reports a ban once. The shipped `udp_flood` rule
+expires after 120 seconds, not when FastNetMon clears the ban. For a
+`ban_time` of 1900 seconds, budget another 200 seconds for the periodic
+unban check and delivery: set `ttl_seconds: 2100` on each FlowSpec step
+Community can select, including fallbacks. This margin is not a guarantee.
+FastNetMon can keep an IPv4 ban while the attack continues. After the TTL
+there is no rule unless another report or an operator creates one. If the
+unban is lost, legitimate traffic can instead be limited or dropped for
+the full TTL.
+
+Raise `timers.max_ttl_seconds` from 1800 to at least 2100 in `prefixd.yaml`.
+If set, `guardrails.max_ttl_seconds` overrides that limit and
+`guardrails.max_lifetime_seconds` limits the total time from creation.
+Both must allow 2100. Restart with the new settings before saving longer
+steps. Run `prefixd --check --config /etc/prefixd` on the complete files.
+
+Longer rules occupy quota longer. Size `quotas.max_active_per_customer`
+(default 20) for simultaneous victims times the rules per ban, plus other
+active rules. With `guardrails.max_ports: 5`, eight eligible destination
+ports can take two rules, so 20 such victims need 40 slots. Amplification
+rules can split source ports separately and add a fragment rule. Check
+`max_active_per_pop` (200), `max_active_global` (500) and the router's
+filter capacity before raising limits. `max_new_per_minute` (30) counts
+new rules at the POP, not reports: 40 new rules in one minute need at
+least 40, plus room for other admissions, including blackholes.
 
 ### Blackholes (RTBH)
 
@@ -601,6 +704,8 @@ playbook's step is `action: blackhole` and the event's `source` is listed in
 traffic to the victim, so it is opt-in at every layer. In `prefixd.yaml`:
 
 ```yaml
+timers:
+  max_ttl_seconds: 2100          # FlowSpec police step below
 blackhole:
   enabled: true
   next_hop_ipv4: 192.0.2.66        # the routers' discard next hop
@@ -627,14 +732,14 @@ playbooks:
       min_bps: 10000000000
     steps:
       - action: blackhole
-        ttl_seconds: 1900   # at or above FastNetMon's ban_time
+        ttl_seconds: 1900   # separate blackhole cap; drops all traffic
   - name: udp_flood_police
     match:
       vector: udp_flood
     steps:
       - action: police
         rate_bps: 5000000
-        ttl_seconds: 1900
+        ttl_seconds: 2100
 ```
 
 Without `min_bps`, every FastNetMon UDP ban becomes a blackhole. A ban that
@@ -883,7 +988,8 @@ tail -f /var/log/prefixd-fastnetmon.log
    mitigation (`ban_admission_changed`, `automation_changed`,
    `automation_state_unavailable`) or a pending withdrawal
    (`withdrawal_incomplete`, `withdrawal_unknown`) can return `503`. The script
-   retries the same event ID only for these codes. Use `GET /v1/ready`
+   retries the same event ID for these codes and for a `503` without a code.
+   Use `GET /v1/ready`
    to route delivery to a ready controller on the original POP; recovery of
    storage or pending withdrawal may still be needed there.
 2. **401 Unauthorized**: the token is not a valid API token, or it was

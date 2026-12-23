@@ -72,6 +72,8 @@ pub struct HealthResponse {
     router_sessions: RouterSessionsHealth,
     /// Playbooks that only observe and install no rules (ADR 044).
     observing_playbooks: Vec<String>,
+    /// Playbooks whose FlowSpec first step is outside the running TTL limits.
+    playbook_ttl_warnings: Vec<String>,
     /// Operations incident state for this POP: ok, degraded, unknown or
     /// not_evaluated (standby, dry run, or before the first reconciliation pass).
     operations: OperationsHealth,
@@ -841,6 +843,7 @@ pub async fn health_detail(
         "degraded"
     };
 
+    let playbooks = state.playbooks.read().await;
     Ok(Json(HealthResponse {
         status: status.into(),
         mode: state.settings.mode.as_str(),
@@ -877,7 +880,13 @@ pub async fn health_detail(
         withdrawal_backlog,
         automation,
         router_sessions: peers.router_sessions,
-        observing_playbooks: (state.playbooks.read().await.observing())
+        playbook_ttl_warnings: playbooks
+            .ttl_issues(&state.settings)
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect(),
+        observing_playbooks: playbooks
+            .observing()
             .map(|book| book.name.clone())
             .collect(),
         operations,

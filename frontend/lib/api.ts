@@ -984,6 +984,7 @@ export interface HealthResponse {
   router_sessions?: RouterSessionsHealth
   /** Loaded playbooks that only observe and install no rules. */
   observing_playbooks?: string[]
+  playbook_ttl_warnings?: string[]
   /** Whether detectors add and extend rules; additive, absent from older controllers. */
   automation?: {
     state: "active" | "paused" | "unknown"

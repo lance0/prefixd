@@ -6,6 +6,10 @@ dry-run. It covers no prefixes or subnets, no outgoing anomalies, no end-of-atta
 messages and no unbans. The published sample has no port array or decoder field, so
 the adapter maps vector `unknown` and the shipped `unknown_conservative` playbook applies.
 
+Wanguard does not retry a missed webhook. After a controller restart, compare
+active anomalies with prefixd rules. The FastNetMon script's retry window
+does not cover Wanguard.
+
 **Evidence limit:** I tested the adapter against the vendor's published JSON object
 sample, not a running Wanguard system; Wanguard-side configuration and delivery were not
 exercised. The vendor sample uses `192.0.2.10`; the fixture and examples use the sample

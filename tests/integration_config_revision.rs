@@ -46,11 +46,19 @@ fn settings(mode: AuthMode) -> Settings {
 }
 
 fn fixture_at(_mode: AuthMode, config_dir: &Path, settings: Settings) -> Fixture {
+    fixture_with_books(config_dir, settings, common::test_playbooks())
+}
+
+fn fixture_with_books(
+    config_dir: &Path,
+    settings: Settings,
+    books: prefixd::config::Playbooks,
+) -> Fixture {
     let repo = Arc::new(MockRepository::new());
     let state = AppState::new(
         settings,
         common::test_inventory(),
-        common::test_playbooks(),
+        books,
         repo.clone(),
         Arc::new(MockAnnouncer::new()),
         config_dir.to_path_buf(),
@@ -171,6 +179,224 @@ fn put_value(path: &str, value: Value, revision: &str) -> Value {
         value["revision"] = Value::String(revision.to_owned());
         value
     }
+}
+
+async fn udp_ban(app: &Router) -> (StatusCode, Value) {
+    let event = json!({
+        "timestamp": chrono::Utc::now(), "source": "fastnetmon",
+        "victim_ip": "203.0.113.10", "vector": "udp_flood",
+        "bps": 1_000_000_000, "pps": 100_000, "confidence": 0.95
+    });
+    let (status, body, _, _) = send(app, "POST", "/v1/events", &[], Some(event)).await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn incompatible_startup_ttls_leave_admission_guarded_and_show_in_health() {
+    let mut warnings = Vec::new();
+    for (ttl, lifetime, code, setting) in [
+        (1900, None, "ttl_out_of_bounds", "timers.max_ttl_seconds"),
+        (
+            120,
+            Some(100),
+            "lifetime_cap_exceeded",
+            "guardrails.max_lifetime_seconds",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings(AuthMode::None);
+        settings.mode = prefixd::config::OperationMode::Enforced;
+        settings.guardrails.max_ttl_seconds = None;
+        settings.guardrails.max_lifetime_seconds = lifetime;
+        let mut books =
+            prefixd::config::Playbooks::from_yaml(include_str!("../configs/playbooks.yaml"))
+                .unwrap();
+        books.playbooks[0].steps[0].ttl_seconds = ttl;
+        let fixture = fixture_with_books(dir.path(), settings, books);
+        let (status, body) = udp_ban(&fixture.app).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["code"], code, "{body}");
+        assert_eq!(fixture.repo.count_active_global().await.unwrap(), 0);
+        let (status, detail, _) = get(&fixture.app, "/v1/health/detail", &[]).await;
+        assert_eq!(status, StatusCode::OK);
+        warnings.push((setting, detail["playbook_ttl_warnings"].to_string()));
+    }
+    for (setting, messages) in warnings {
+        assert!(messages.contains(setting), "{messages}");
+    }
+}
+
+#[tokio::test]
+async fn incompatible_ttl_never_replaces_running_playbooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("playbooks.yaml");
+    let original = serde_saphyr::to_string(&common::test_playbooks()).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    let mut settings = settings(AuthMode::None);
+    common::reload::complete(dir.path(), &settings);
+    let fixture = fixture_at(AuthMode::None, dir.path(), settings.clone());
+    let rev = revision(&fixture.app, PLAYBOOKS, &[]).await;
+    let mut draft = base_value(PLAYBOOKS);
+    draft["playbooks"][0]["steps"][0]["ttl_seconds"] = json!(1900);
+    for check in [false, true] {
+        let mut body = put_value(PLAYBOOKS, draft.clone(), &rev);
+        body["check_only"] = json!(check);
+        let (status, _, text, _) = send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("guardrails.max_ttl_seconds 1800 (running limit; a change in prefixd.yaml needs a restart)"), "{text}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);
+    }
+    for (cap, books, source) in [
+        (
+            2100,
+            draft,
+            "1800 (running limit; a change in prefixd.yaml needs a restart)",
+        ),
+        (
+            100,
+            base_value(PLAYBOOKS),
+            "with limits from prefixd.yaml on disk",
+        ),
+    ] {
+        settings.guardrails.max_ttl_seconds = Some(cap);
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&path, serde_saphyr::to_string(&books).unwrap()).unwrap();
+        let (status, _, text, _) = send(&fixture.app, "POST", "/v1/config/reload", &[], None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        assert!(text.contains("guardrails.max_ttl_seconds"), "{text}");
+        assert!(text.contains(source), "{text}");
+        assert_eq!(text.contains("running limit;"), cap == 2100, "{text}");
+        assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);
+        assert_eq!(
+            fixture.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
+            120
+        );
+    }
+    let mut books = common::test_playbooks();
+    books.playbooks[0].steps[0].ttl_seconds = 100;
+    std::fs::write(&path, serde_saphyr::to_string(&books).unwrap()).unwrap();
+    let (status, _, text, _) = send(&fixture.app, "POST", "/v1/config/reload", &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(
+        fixture.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
+        100
+    );
+}
+
+#[tokio::test]
+async fn an_unused_step_ttl_blocks_neither_save_nor_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("playbooks.yaml");
+    let mut books = common::test_playbooks();
+    std::fs::write(&path, serde_saphyr::to_string(&books).unwrap()).unwrap();
+    let settings = settings(AuthMode::None);
+    common::reload::complete(dir.path(), &settings);
+    let fixture = fixture_at(AuthMode::None, dir.path(), settings);
+    let mut later = books.playbooks[0].steps[0].clone();
+    later.ttl_seconds = 3600;
+    books.playbooks[0].steps.push(later);
+    let rev = revision(&fixture.app, PLAYBOOKS, &[]).await;
+    let mut draft = base_value(PLAYBOOKS);
+    draft["playbooks"] = serde_json::to_value(&books.playbooks).unwrap();
+    for (method, uri, body) in [
+        ("PUT", PLAYBOOKS, Some(put_value(PLAYBOOKS, draft, &rev))),
+        ("POST", "/v1/config/reload", None),
+    ] {
+        let (status, _, text, _) = send(&fixture.app, method, uri, &[], body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+        let running = fixture.state.playbooks.read().await.playbooks[0].clone();
+        assert_eq!(running.steps[1].ttl_seconds, 3600, "{uri}");
+        let (_, detail, _) = get(&fixture.app, "/v1/health/detail", &[]).await;
+        assert_eq!(detail["playbook_ttl_warnings"], json!([]), "{uri}");
+    }
+}
+
+#[cfg(feature = "bgp-rustbgpd")]
+#[tokio::test]
+async fn detector_guide_playbooks_pass_with_their_settings() {
+    use prefixd::config::AppConfig;
+    let dir = tempfile::tempdir().unwrap();
+    let mut tested_police = false;
+    for entry in std::fs::read_dir("docs/how-to/detectors").unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|ext| ext != "md") {
+            continue;
+        }
+        let guide = std::fs::read_to_string(&path).unwrap();
+        if !guide.contains("```yaml\nplaybooks:") {
+            continue;
+        }
+        let shipped: Value =
+            serde_saphyr::from_str(include_str!("../configs/prefixd.yaml")).unwrap();
+        let mut settings = shipped.clone();
+        for block in guide.split("```yaml\n").skip(1) {
+            let yaml = block.split_once("```").unwrap().0;
+            if !yaml.starts_with("playbooks:") {
+                let patch: Value = serde_saphyr::from_str(yaml).unwrap();
+                for section in ["guardrails", "timers", "blackhole"] {
+                    let Some(fields) = patch.get(section) else {
+                        continue;
+                    };
+                    for (key, value) in fields.as_object().unwrap() {
+                        settings[section][key] = value.clone();
+                    }
+                }
+                continue;
+            }
+            std::fs::write(
+                dir.path().join("prefixd.yaml"),
+                serde_saphyr::to_string(&settings).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.path().join("inventory.yaml"),
+                include_str!("../configs/inventory.yaml"),
+            )
+            .unwrap();
+            std::fs::write(dir.path().join("playbooks.yaml"), yaml).unwrap();
+            let check = AppConfig::check(dir.path());
+            assert!(check.errors.is_empty(), "{path:?}: {:?}", check.errors);
+            settings = shipped.clone();
+            if !yaml.contains("udp_flood_police") {
+                continue;
+            }
+            let mut config = AppConfig::load(dir.path()).unwrap();
+            let mut old = config.settings.clone();
+            config.settings.http.auth.mode = AuthMode::None;
+            config.settings.bgp = common::test_settings().bgp;
+            let fixture = fixture_with_books(dir.path(), config.settings, config.playbooks);
+            let (status, body) = udp_ban(&fixture.app).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let rules = fixture
+                .repo
+                .active_mitigations_for_pop(&fixture.state.settings.pop)
+                .await
+                .unwrap();
+            assert_eq!(rules.len(), 1);
+            assert_eq!(
+                (rules[0].expires_at - rules[0].created_at).num_seconds(),
+                2100
+            );
+            old.timers.max_ttl_seconds = 1800;
+            std::fs::write(
+                dir.path().join("prefixd.yaml"),
+                serde_saphyr::to_string(&old).unwrap(),
+            )
+            .unwrap();
+            let errors = AppConfig::check(dir.path()).errors.join(" ");
+            assert!(
+                errors.contains("udp_flood_police") && errors.contains("1800"),
+                "{errors}"
+            );
+            tested_police = true;
+        }
+    }
+    assert!(tested_police);
 }
 
 async fn audit_count(repo: &MockRepository) -> usize {
