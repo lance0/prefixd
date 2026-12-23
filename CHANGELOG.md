@@ -11,6 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **[Upgrade controllers before the FastNetMon script](docs/how-to/upgrading.md#fastnetmon-outgoing-reports).**
   Add `event.outgoing_only` to explicit alert filters.
+- **Compose keeps existing PostgreSQL 16 data.** Fresh bootstrap installs use
+  18. Stage `docker-compose.postgres.yml` and `scripts/postgres-guard.sh` with
+  the base file. The first full `up` recreates the database container. The move
+  lists extra databases, roles, settings, extensions and schemas and stops
+  before the dump; [the guide](docs/how-to/upgrading.md#postgresql-16-to-18)
+  shows how to carry roles and settings before the restore. Changing the
+  selector alone does not migrate data.
 - **[Upgrade the controller before filtering audit exports](docs/how-to/upgrading.md#update-the-api-clients).**
   Older controllers ignore new filters.
   Allow two extra PostgreSQL connections per controller for searches.
