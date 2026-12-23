@@ -108,6 +108,8 @@ describe("time left", () => {
 })
 
 describe("proof", () => {
+  const HELD = "Yes, a matching ruleWho added it is not checked, so the same rule from another program counts too. Seen in: Accepted local FlowSpec RIB."
+
   const values = (mitigation: Mitigation, given = context()) => {
     const { container } = render(<Proof mitigation={mitigation} context={given} peerName={(address) => address === "192.0.2.1" ? "edge1" : address} />)
 
@@ -118,15 +120,34 @@ describe("proof", () => {
     expect(values({ ...rule, export_evidence: exported })).toEqual({
       "Saved by prefixd": "Yes",
       "Accepted by the speaker": "Not recorded",
-      "Held by the speaker": "Yes, a matching rule",
+      "Held by the speaker": HELD,
       "Exported to peers": "1 of 2, edge1",
       "Applied by routers": "Unknown. Routers do not report it.",
     })
   })
 
+  it.each([
+    ["retained_local_flow_spec_intent", "Retained local FlowSpec intent"], ["accepted_local_flow_spec_rib", "Accepted local FlowSpec RIB"], ["adapter_local_flow_spec", "Adapter-local FlowSpec"],
+  ] as const)("says that the same rule from another program counts, and which list it is in (%s)", (observation_scope, name) => {
+    const given = context()
+    const { speaker } = given.speakerEvidence
+
+    if (speaker.state === "ready") speaker.observation_scope = observation_scope
+    expect(values(rule, given)["Held by the speaker"]).toBe(`Yes, a matching ruleWho added it is not checked, so the same rule from another program counts too. Seen in: ${name}.`)
+  })
+
+  it("names no list for a blackhole, which is in none", () => {
+    const held = values({ ...rule, action_type: "blackhole", export_evidence: exported })["Held by the speaker"]
+    expect(held).toBe("Yes, a matching ruleWho added it is not checked, so the same rule from another program counts too.")
+  })
+
+  it("adds no such line where nothing was found", () => {
+    for (const given of [context([]), context([inSpeaker], "stale")]) expect(values(rule, given)["Held by the speaker"]).not.toContain("another program")
+  })
+
   it("does not infer one line from another", () => {
     expect(values(rule, context([]))).toMatchObject({ "Saved by prefixd": "Yes", "Held by the speaker": "No", "Exported to peers": "Not known" })
-    expect(values(rule)).toMatchObject({ "Held by the speaker": "Yes, a matching rule", "Exported to peers": "Not known" })
+    expect(values(rule)).toMatchObject({ "Held by the speaker": HELD, "Exported to peers": "Not known" })
   })
 
   it("sent nothing in dry run, whatever the speaker list holds", () => {

@@ -104,7 +104,7 @@ export function ScrubbersContent() {
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
-      <PageHeader {...TITLE} actions={canMutate && scrubbers?.enabled ? <Button ref={divertTrigger} aria-expanded={isDiverting} disabled={isDiverting} onClick={() => { setMessage(""); setIsDiverting(true) }}>Divert traffic</Button> : null} />
+      <PageHeader {...TITLE} actions={canMutate && scrubbers?.enabled ? <Button ref={divertTrigger} variant="outline" aria-expanded={isDiverting} disabled={isDiverting} onClick={() => { setMessage(""); setIsDiverting(true) }}>Divert traffic</Button> : null} />
       {error ? <p role="alert" className="text-destructive">{error}</p> : null}
       {staleRefresh ? <StaleState title="The scrubbers could not be read again, so their state now is not known." readAt={null} onRetry={retry} /> : null}
       {message ? <p role="status">{message}</p> : null}
@@ -133,7 +133,7 @@ export function ScrubbersContent() {
       {hasList ? (
         <Card className="gap-0 py-0">
           <div className="flex min-h-12 items-center gap-1.5 border-b px-4 py-2"><h2 ref={listTitle} tabIndex={-1} className="font-medium outline-none">Diverted now</h2></div>
-          {!diversions.data ? (diversions.error ? <ErrorState title="Unable to load diversions" detail="Traffic can be diverted. This page doesn't know." onRetry={() => { void diversions.mutate() }} /> : <LoadingRows label="Loading diversions" />)
+          {!diversions.data ? (diversions.error ? <ErrorState title="The diversions could not be loaded" detail="Traffic can be diverted. This page doesn't know." onRetry={() => { void diversions.mutate() }} /> : <LoadingRows label="Loading diversions" />)
             : diversions.data.length === 0 ? (diversions.error ? <EmptyState title="Nothing was diverted when it was last read" description="That can have changed." /> : <EmptyState title="Nothing is diverted" description="No diversion of this controller is starting, running or ending." />)
               : <DiversionRows rows={diversions.data} isOld={Boolean(diversions.error)} now={now} busy={busy} onWithdraw={canMutate ? (row, from) => { withdrawTrigger.current = from; setWithdrawError(""); setWithdrawTarget(row) } : null} />}
           {(diversions.data ?? []).length > 0 ? <p className="border-t px-4 py-3 text-pretty text-muted-foreground">The speaker says what it has and what it sent. Neither proves that a router or the scrubber uses it.</p> : null}
@@ -167,7 +167,7 @@ export function ScrubbersContent() {
                 )
               })}
             </ul>
-          ) : profiles.error ? <ErrorState title="Unable to load the scrubbers" detail="Whether they are ready or armed is not known." onRetry={() => { void profiles.mutate() }} /> : <LoadingRows label="Loading the scrubbers" rows={2} />}
+          ) : profiles.error ? <ErrorState title="The scrubbers could not be loaded" detail="Whether they are ready or armed is not known." onRetry={() => { void profiles.mutate() }} /> : <LoadingRows label="Loading the scrubbers" rows={2} />}
           <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-1 border-t px-4 py-3 text-muted-foreground"><p className="text-pretty">{canMutate ? "A scrubber that was not ready has to be armed again before it takes a new diversion." : "Only an admin can arm a scrubber, or start and withdraw a diversion."}</p><Guide>Guide for scrubbers</Guide></div>
         </Card>
       )}

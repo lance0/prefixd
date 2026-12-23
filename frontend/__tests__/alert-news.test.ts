@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import { alertingText, destSummary, envOf } from "@/lib/alert-destinations"
-import { NEVER_SENT, NEWS, newsLabel, newsWords, OPERATIONS_NEWS, otherNews, TEST_EVENT } from "@/lib/alert-news"
+import { NEVER_SENT, NEWS, newsLabel, newsWords, OPERATIONS_NEWS, otherNews } from "@/lib/alert-news"
 
 const choices = NEWS.flatMap(({ news }) => news.map(({ event }) => event))
 
@@ -13,14 +13,14 @@ describe("the words for the news", () => {
     const type = /pub enum AlertEventType \{([\s\S]*?)\n\}/.exec(source)?.[1] ?? ""
     const events = [...type.matchAll(/rename = "([^"]+)"/g)].map(([, name]) => name)
     expect(events).toContain("event.not_owned")
-    expect([...choices, ...OPERATIONS_NEWS.map(({ event }) => event), ...NEVER_SENT, TEST_EVENT].sort()).toEqual([...events].sort())
+    expect([...choices, ...OPERATIONS_NEWS.map(({ event }) => event), ...NEVER_SENT, "test"].sort()).toEqual([...events].sort())
   })
 
   it("show an event without words by its name", () => {
     expect(newsLabel("mitigation.created")).toBe("New rule")
     expect(newsLabel("attack.started")).toBe("attack.started")
     expect(otherNews(["mitigation.created", "attack.started", "config.reloaded"])).toEqual(["attack.started", "config.reloaded"])
-    expect(newsWords(["attack.started", "mitigation.expired"])).toBe("Rule ran out, attack.started")
+    expect(newsWords(["attack.started", "mitigation.expired"])).toBe("Rule expired, attack.started")
   })
 
   it("say what no choice, every choice and a choice of nothing mean", () => {

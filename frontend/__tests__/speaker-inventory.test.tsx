@@ -39,10 +39,10 @@ describe("local FlowSpec inventory", () => {
     controller.route("GET", "/v1/speaker/routes", () => json(inventory(backend, scope)))
     renderApp(<LocalFlowSpecInventory />, { withoutAuth: true })
 
-    const table = await screen.findByRole("table", { name: "Observed local FlowSpec routes" })
+    const table = await screen.findByRole("table", { name: "Rules of the speaker" })
     expect(screen.getByText(backend)).toBeInTheDocument()
     expect(screen.getByText(label)).toBeInTheDocument()
-    expect(screen.getByText("2 local routes")).toBeInTheDocument()
+    expect(screen.getByText("2 rules")).toBeInTheDocument()
     const rows = within(table).getAllByRole("row").slice(1)
     expect(rows[0]).toHaveTextContent("203.0.113.10/32")
     expect(rows[0]).toHaveTextContent("UDP from 198.51.100.0/24 src 123, 389 dst 53, 443 length 468–1500 B")
@@ -55,8 +55,8 @@ describe("local FlowSpec inventory", () => {
     const details = rows[0].querySelector("details")
     expect(details?.querySelector("pre")?.textContent).toBe(JSON.stringify(routes[0], null, 2))
     expect(details?.querySelector("summary")).toHaveTextContent("Full rule for 203.0.113.10/32")
-    expect(screen.getByText(/does not prove export, router receipt or enforcement/)).toBeInTheDocument()
-    expect(screen.getByText(/Excludes blackholes/)).toBeInTheDocument()
+    expect(screen.getByText(/does not prove that a router got a rule or applies it/)).toBeInTheDocument()
+    expect(screen.getByText(/Blackholes are left out/)).toBeInTheDocument()
     expect(screen.getByText(/does not establish this controller's ownership or a lease deadline/)).toBeInTheDocument()
     expect(controller.requests.map(({ method, path }) => `${method} ${path}`)).toEqual(["GET /v1/speaker/routes"])
     expect(screen.queryByRole("button", { name: /withdraw/i })).not.toBeInTheDocument()
@@ -66,36 +66,36 @@ describe("local FlowSpec inventory", () => {
     const pending = deferred<Response>()
     controller.route("GET", "/v1/speaker/routes", () => pending.promise)
     renderApp(<LocalFlowSpecInventory />, { withoutAuth: true })
-    expect(screen.getByRole("status", { name: "Loading local FlowSpec routes" })).toBeInTheDocument()
-    expect(screen.queryByText("No local FlowSpec routes observed")).not.toBeInTheDocument()
+    expect(screen.getByRole("status", { name: "Loading the rules of the speaker" })).toBeInTheDocument()
+    expect(screen.queryByText("The speaker holds no rules")).not.toBeInTheDocument()
     await act(async () => { pending.resolve(json({ ...inventory(), routes: [] })) })
-    expect(await screen.findByText("No local FlowSpec routes observed")).toBeInTheDocument()
-    expect(screen.getByText("0 local routes")).toBeInTheDocument()
-    expect(screen.getByText(/complete empty FlowSpec inventory/)).toBeInTheDocument()
+    expect(await screen.findByText("The speaker holds no rules")).toBeInTheDocument()
+    expect(screen.getByText("0 rules")).toBeInTheDocument()
+    expect(screen.getByText(/a complete, empty list/)).toBeInTheDocument()
   })
 
   it("does not infer ownership or a lease from an empty injection owner", async () => {
     controller.route("GET", "/v1/speaker/routes", () => json({ ...inventory(), routes: [{ ...routes[0], owner: "" }] }))
     renderApp(<LocalFlowSpecInventory />, { withoutAuth: true })
     expect(await screen.findByRole("table")).toHaveTextContent("No injection owner")
-    expect(screen.getByText("1 local route")).toBeInTheDocument()
+    expect(screen.getByText("1 rule")).toBeInTheDocument()
     expect(screen.queryByText("external-injection-owner")).not.toBeInTheDocument()
   })
 
   it.each([
-    [501, "speaker_observation_unsupported", "Local FlowSpec observation unsupported"],
-    [502, "speaker_observation_failed", "Unable to observe local FlowSpec routes"],
+    [501, "speaker_observation_unsupported", "This speaker cannot report its rules"],
+    [502, "speaker_observation_failed", "The rules of the speaker could not be loaded"],
   ])("keeps HTTP %s (%s) distinct from an empty inventory and retries", async (status, code, title) => {
     let recovered = false
     controller.route("GET", "/v1/speaker/routes", () => recovered ? json(inventory()) : json({ code, error: "observation failed" }, status))
     renderApp(<LocalFlowSpecInventory />, { withoutAuth: true })
     expect(await screen.findByRole("alert")).toHaveTextContent(title)
-    expect(screen.getByRole("alert")).toHaveTextContent("Route state is unknown")
-    expect(screen.queryByText("No local FlowSpec routes observed")).not.toBeInTheDocument()
-    expect(screen.queryByText("0 local routes")).not.toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent(/unknown/)
+    expect(screen.queryByText("The speaker holds no rules")).not.toBeInTheDocument()
+    expect(screen.queryByText("0 rules")).not.toBeInTheDocument()
     expect(screen.queryByRole("table")).not.toBeInTheDocument()
     recovered = true
-    fireEvent.click(screen.getByRole("button", { name: "Retry speaker observation" }))
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
     expect(await screen.findByRole("table")).toBeInTheDocument()
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
     expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(2)
@@ -108,8 +108,8 @@ describe("local FlowSpec inventory", () => {
     controller.route("GET", "/v1/speaker/routes", () => json(body, 501))
     renderApp(<LocalFlowSpecInventory />, { withoutAuth: true })
     const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("Unable to observe local FlowSpec routes")
-    expect(alert).not.toHaveTextContent("Local FlowSpec observation unsupported")
+    expect(alert).toHaveTextContent("The rules of the speaker could not be loaded")
+    expect(alert).not.toHaveTextContent("This speaker cannot report its rules")
   })
 
   it("hides a previous successful snapshot when its refresh fails and recovers on retry", async () => {
@@ -118,13 +118,13 @@ describe("local FlowSpec inventory", () => {
     renderApp(<LocalFlowSpecInventory />, { withoutAuth: true })
     await screen.findByRole("table")
     failed = true
-    fireEvent.click(screen.getByRole("button", { name: "Refresh routes" }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("rules may still be present")
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("Rules may still be there.")
     expect(screen.queryByRole("table")).not.toBeInTheDocument()
-    expect(screen.queryByText("2 local routes")).not.toBeInTheDocument()
+    expect(screen.queryByText("2 rules")).not.toBeInTheDocument()
     expect(screen.queryByText("Retained local FlowSpec intent")).not.toBeInTheDocument()
     failed = false
-    fireEvent.click(screen.getByRole("button", { name: "Retry speaker observation" }))
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }))
     expect(await screen.findByRole("table")).toBeInTheDocument()
     expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(3)
   })
@@ -138,7 +138,7 @@ describe("local FlowSpec inventory", () => {
     fireEvent.click(summary)
     expect(summary.closest("details")).toHaveAttribute("open")
     reversed = true
-    fireEvent.click(screen.getByRole("button", { name: "Refresh routes" }))
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }))
     await waitFor(() => expect(within(table).getAllByRole("row")[1]).toHaveTextContent("2001:db8::10/128"))
     expect(screen.getByText("Full rule for 203.0.113.10/32").closest("details")).toHaveAttribute("open")
     expect(screen.getByText("Full rule for 2001:db8::10/128").closest("details")).not.toHaveAttribute("open")
@@ -166,7 +166,7 @@ describe("local FlowSpec inventory", () => {
     controller.route("GET", "/v1/health/detail", () => failure(500))
     renderApp(<AdminPage />, { url: "/admin" })
     fireEvent.click(await screen.findByRole("button", { name: "Show speaker rules" }))
-    expect(await screen.findByRole("table", { name: "Observed local FlowSpec routes" })).toBeInTheDocument()
-    expect(screen.getByText("2 local routes")).toBeInTheDocument()
+    expect(await screen.findByRole("table", { name: "Rules of the speaker" })).toBeInTheDocument()
+    expect(screen.getByText("2 rules")).toBeInTheDocument()
   })
 })

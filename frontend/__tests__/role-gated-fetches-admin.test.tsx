@@ -19,6 +19,6 @@ describe("administration page", () => {
     await renderAs("admin", <AdminPage />, "/admin?tab=users")
 
     await waitFor(() => expect(controller.calls("GET", OPERATORS)).toHaveLength(1))
-    expect(await screen.findByText("No operators configured")).toBeInTheDocument()
+    expect(await screen.findByText("No accounts")).toBeInTheDocument()
   })
 })

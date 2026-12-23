@@ -7,11 +7,9 @@ export function decisionReason({ policy_decision: decision, correlation }: Mitig
 
   if (decision) return "The stored decision can’t be read."
 
-  const missing = "Decision not recorded at admission."
+  const missing = "The decision was not recorded when it was added."
 
   if (!correlation) return missing
 
-  const summary = `${correlation.corroboration_met ? "Corroborated" : "Pending"} · ${correlation.source_count} source${correlation.source_count === 1 ? "" : "s"} · ${formatConfidence(correlation.derived_confidence)} confidence`
-
-  return `${missing} Current group: ${summary}`
+  return `${missing} The attack now: ${correlation.source_count} detector${correlation.source_count === 1 ? "" : "s"}, ${formatConfidence(correlation.derived_confidence)} confidence, ${correlation.corroboration_met ? "which is enough" : "which is not enough"}.`
 }

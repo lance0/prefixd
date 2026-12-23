@@ -49,7 +49,7 @@ function leaseWarning(health: HealthResponse, receiptAge: number): Warning | nul
       id: "lease",
       serious: true,
       lead: <>{label} <Ticking>(about {Math.max(0, Math.floor(remaining - receiptAge / 1000))} s left)</Ticking>.</>,
-      rest: "Leased mitigations may lapse.",
+      rest: "Leased rules may lapse.",
     }
   }
 
@@ -58,15 +58,15 @@ function leaseWarning(health: HealthResponse, receiptAge: number): Warning | nul
     case "live":
       return null
     case "estimate_lapsed":
-      return warning("Injection lease estimate elapsed.", "Waiting for the speaker to confirm the lease; leased mitigations may lapse.")
+      return warning("Injection lease estimate elapsed.", "Waiting for the speaker to confirm the lease; leased rules may lapse.")
     case "expired":
-      return warning("Injection lease expired.", "Leased mitigations may no longer be active.")
+      return warning("Injection lease expired.", "Leased rules may no longer be active.")
     case "standby":
       return warning("Lease state unknown in standby.", "Another controller may be renewing it.")
     case "not_renewing":
-      return warning("Injection lease is not renewing.", "Leased mitigations may lapse.")
+      return warning("Injection lease is not renewing.", "Leased rules may lapse.")
     case "unknown":
-      return warning("Injection lease state is unknown.", "Leased mitigations may not be active. Refresh health before acting.")
+      return warning("Injection lease state is unknown.", "Leased rules may not be active. Refresh health before acting.")
     default:
       return warning("Injection lease state is unknown.", "Refresh health before acting.")
   }
@@ -129,7 +129,7 @@ function automationWarning(health: HealthResponse, formatMoment: (value: string)
 }
 
 const DEGRADED_TEXT = new Map([
-  ["database_unavailable", "Active mitigation count could not be read."],
+  ["database_unavailable", "The number of active rules could not be read."],
   ["scrubbers_unavailable", "Enabled scrubber profiles could not be read."],
   ["peer_observation_failed", "Router peer observation failed."],
   ["daemon_observation_failed", "Speaker daemon metadata could not be read."],

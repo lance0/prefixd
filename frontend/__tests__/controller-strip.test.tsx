@@ -228,9 +228,9 @@ describe("controller strip", () => {
 
   it("shows other degraded reasons without API field paths", async () => {
     served!.status = "degraded"
-    served!.reasons = [{ code: "database_unavailable", message: "Active mitigation count could not be read; see database and the controller log." }]
+    served!.reasons = [{ code: "database_unavailable", message: "The number of active rules could not be read; see database and the controller log." }]
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent("Active mitigation count could not be read")
+    expect(screen.getByRole("status")).toHaveTextContent("The number of active rules could not be read")
     expect(screen.getByRole("status")).not.toHaveTextContent("see database")
   })
 
@@ -286,8 +286,8 @@ describe("controller strip", () => {
   })
 
   it.each([
-    ["estimate_lapsed", "Injection lease estimate elapsed. Waiting for the speaker to confirm the lease; leased mitigations may lapse."],
-    ["unknown", "Injection lease state is unknown. Leased mitigations may not be active. Refresh health before acting."],
+    ["estimate_lapsed", "Injection lease estimate elapsed. Waiting for the speaker to confirm the lease; leased rules may lapse."],
+    ["unknown", "Injection lease state is unknown. Leased rules may not be active. Refresh health before acting."],
   ] as const)("warns on %s with a null remainder instead of showing a countdown or green", async (state, message) => {
     lease(state, null)
     await show()
@@ -300,7 +300,7 @@ describe("controller strip", () => {
     lease("unknown", null)
     served!.speaker!.lease!.has_leased_intent = intent
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent("Injection lease state is unknown. Leased mitigations may not be active. Refresh health before acting.")
+    expect(screen.getByRole("status")).toHaveTextContent("Injection lease state is unknown. Leased rules may not be active. Refresh health before acting.")
   })
 
   it.each([
@@ -436,7 +436,7 @@ describe("controller strip", () => {
     served!.reasons = [{ code: "database_unavailable", message: "" }]
     served!.automation = { state: "paused" }
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent("Active mitigation count could not be read.")
+    expect(screen.getByRole("status")).toHaveTextContent("The number of active rules could not be read.")
     expect(screen.getByRole("button", { name: "1 more warning" })).toBeInTheDocument()
   })
 
@@ -454,7 +454,7 @@ describe("controller strip", () => {
     const texts = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem").map((item) => item.textContent)
     expect(texts).toEqual([
       "Controller operation mode is unknown. Refresh health before acting.",
-      "Injection lease expired. Leased mitigations may no longer be active.",
+      "Injection lease expired. Leased rules may no longer be active.",
       "Operations incident state is unavailable.",
       "Whether automation is paused is unknown. Detectors may be adding nothing.",
       "Authentication disabled. Anyone who can reach this page has full access.",
@@ -471,7 +471,7 @@ describe("controller strip", () => {
     const texts = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem").map((item) => item.textContent)
     expect(texts).toEqual([
       "Router 192.0.2.1 is not connected. Active rules are not applied there.",
-      "Active mitigation count could not be read.",
+      "The number of active rules could not be read.",
       "The speaker daemon reported not ready.",
       "Controller health is degraded.",
     ])
@@ -567,7 +567,7 @@ describe("controller strip", () => {
     served!.reasons = [{ code: "database_unavailable", message: "" }]
     served!.protection_warnings = ["inventory is empty: no customer addresses are eligible for new bans"]
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent("Active mitigation count could not be read.")
+    expect(screen.getByRole("status")).toHaveTextContent("The number of active rules could not be read.")
     expect(screen.getByRole("button", { name: "1 more warning" })).toBeInTheDocument()
   })
 

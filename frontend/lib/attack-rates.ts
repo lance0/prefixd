@@ -1,5 +1,5 @@
 import type { Event } from "./api"
-import { openReports, reportsCover, type ReportPage } from "./attacks"
+import { attackKey, openReports, reportsCover, type ReportPage } from "./attacks"
 
 export const MINUTE = 60_000
 
@@ -41,7 +41,7 @@ export interface AttackRates {
   attacks: Attack[]
 }
 
-export const attackKey = (item: { victim_ip: string; vector: string }) => `${item.victim_ip} ${item.vector}`
+export { attackKey }
 
 /** A point for every whole minute, and one for each end. */
 function timesOf(start: number, end: number): number[] {

@@ -26,7 +26,7 @@ import { cn } from "@/lib/utils"
 /** One row; on a phone the search is above the others. `onClear` is given while a filter is set. */
 export function Filters({ onClear, children }: { onClear: (() => void) | null; children: ReactNode }) {
   return (
-    <div role="search" aria-label="Filters" className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+    <div role="search" aria-label="Filters" className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-start">
       {children}
       {onClear ? <Button variant="ghost" onClick={onClear} className="justify-self-start text-muted-foreground"><X aria-hidden="true" />Clear filters</Button> : null}
     </div>
@@ -51,7 +51,8 @@ export function TextFilter({ label, placeholder, value, onChange, isWide = false
   const [last, setLast] = useState({ value, sent: value })
   const isTyping = useRef(false)
   const note = useId()
-  const wanted = text.trim()
+  // As it is in the address until it is edited, because that is what the list was asked for.
+  const wanted = text === value ? value : text.trim()
   const problem = searchProblem(wanted)
   const isValid = problem === null
 
@@ -312,7 +313,7 @@ function Message({ icon: Icon, isFailure = false, title, children, action }: { i
     <div role={isFailure ? "alert" : undefined} className="flex min-h-72 flex-col items-center justify-center px-6 py-10 text-center text-balance">
       <Icon aria-hidden="true" className={cn("size-5", isFailure ? "text-destructive" : "text-muted-foreground")} />
       <p className="mt-3 font-medium">{title}</p>
-      {children ? <p className="mt-1 max-w-[56ch] text-muted-foreground">{children}</p> : null}
+      {children ? <p className="mt-1 max-w-[56ch] text-muted-foreground first-letter:uppercase">{children}</p> : null}
       {action ? <div className="mt-4">{action}</div> : null}
     </div>
   )

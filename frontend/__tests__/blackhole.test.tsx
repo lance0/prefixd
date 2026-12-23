@@ -1,8 +1,7 @@
 import { Suspense } from "react"
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
-import { ActionBadge } from "@/components/dashboard/action-badge"
 import { AddRuleForms } from "@/components/dashboard/add-rule"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
 import { RulesView } from "@/components/dashboard/rules-view"
@@ -58,15 +57,6 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe("blackhole action badge", () => {
-  it("uses the danger tone like discard, and police stays neutral", () => {
-    render(<><ActionBadge actionType="blackhole" /><ActionBadge actionType="discard" /><ActionBadge actionType="police" rateBps={1_000_000} /></>)
-    expect(screen.getByText("blackhole")).toHaveAttribute("data-tone", "danger")
-    expect(screen.getByText("discard")).toHaveAttribute("data-tone", "danger")
-    expect(screen.getByText(/police/)).not.toHaveAttribute("data-tone")
-  })
-})
-
 describe("blackhole detail", () => {
   it("shows the saved route and that all traffic is dropped, not a FlowSpec rule", async () => {
     signIn(controller, "credentials", operatorResponse("operator"))
@@ -78,14 +68,12 @@ describe("blackhole detail", () => {
         { url: `/mitigations/${blackhole.mitigation_id}` },
       )
     })
-    const card = await screen.findByTestId("blackhole-card")
-    expect(within(card).getByText("Blackhole route")).toBeInTheDocument()
-    expect(within(card).getByRole("note")).toHaveTextContent("All traffic to 203.0.113.10 is dropped")
-    expect(within(card).getByRole("note")).toHaveTextContent("not verified here")
+    const card = await screen.findByRole("region", { name: "Blackhole route" })
+    expect(card).toHaveTextContent("All traffic to 203.0.113.10 is dropped, including legitimate traffic.")
+    expect(card).toHaveTextContent("nobody checks that here")
     expect(within(card).getByText("192.0.2.66")).toBeInTheDocument()
-    expect(within(card).getByText("64512:7 65535:666")).toBeInTheDocument()
-    expect(within(card).getByText("64512:1:2")).toBeInTheDocument()
-    expect(screen.queryByText("FlowSpec rule")).not.toBeInTheDocument()
+    expect(within(card).getByText("64512:7 65535:666 64512:1:2")).toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "The rule in full" })).not.toBeInTheDocument()
     // Withdrawal keeps the existing confirmation.
     expect(screen.getByRole("button", { name: "Withdraw" })).toBeInTheDocument()
   })

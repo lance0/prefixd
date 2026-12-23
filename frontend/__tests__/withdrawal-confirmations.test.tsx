@@ -279,7 +279,7 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
       expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toHaveLength(1)
 
       await act(async () => freshRead.resolve())
-      await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("The mitigation is still active and no withdrawal is pending."))
+      await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("The rule is still active and no withdrawal is pending."))
       expect(submit).toBeEnabled()
       fireEvent.click(submit)
       await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
@@ -435,7 +435,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
 
       expect(within(other).getByRole("checkbox")).toBeEnabled()
     } else {
-      const card = screen.getByTestId("withdrawal-pending-card")
+      const card = screen.getByRole("region", { name: "Removal" })
       expect(within(card).getByText(pendingMeta.operation_id)).toBeInTheDocument()
       expect(within(card).getByText("alice")).toBeInTheDocument()
       expect(within(card).getByText("alice: false positive")).toBeInTheDocument()
@@ -526,7 +526,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
       expect(panel().getByText(/Withdrawal pending since/)).toBeInTheDocument()
       expect(panel().queryByRole("button", { name: "Withdraw" })).not.toBeInTheDocument()
     } else {
-      expect(screen.getByTestId("withdrawal-pending-card")).toBeInTheDocument()
+      expect(screen.getByRole("region", { name: "Removal" })).toBeInTheDocument()
       expect(screen.queryByRole("button", { name: "Withdraw" })).not.toBeInTheDocument()
     }
   })
@@ -742,7 +742,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
     expect(submit).toBeEnabled()
 
     await act(() => vi.advanceTimersByTimeAsync(5000))
-    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("A withdrawal is already pending for this mitigation."))
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("A withdrawal is already pending for this rule."))
     expect(submit).toBeDisabled()
     fireEvent.click(submit)
     expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toHaveLength(1)
@@ -771,7 +771,7 @@ describe("withdrawal recovery by ID", { timeout: 10_000 }, () => {
 
     failRead = false
     await act(() => vi.advanceTimersByTimeAsync(5000))
-    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("The mitigation is still active and no withdrawal is pending."))
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("The rule is still active and no withdrawal is pending."))
     expect(reason).toHaveValue("false positive")
     const retry = within(dialog).getByRole("button", { name: "Withdraw rule" })
     expect(retry).toBeEnabled()
@@ -800,7 +800,7 @@ describe("withdrawal recovery by ID", { timeout: 10_000 }, () => {
     expect(within(dialog).getByRole("button", { name: "Withdraw rule" })).toBeDisabled()
 
     await act(async () => freshRead.resolve())
-    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("The mitigation is still active and no withdrawal is pending."))
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("The rule is still active and no withdrawal is pending."))
     expect(dialog).toBeVisible()
     expect(within(dialog).getByRole("button", { name: "Withdraw rule" })).toBeEnabled()
   })
@@ -815,7 +815,7 @@ describe("withdrawal recovery by ID", { timeout: 10_000 }, () => {
     await act(() => vi.advanceTimersByTimeAsync(5000))
     await waitFor(() => expect(itemIds()).toEqual([targets[1].mitigation_id]))
 
-    expect(within(dialog).queryByText("This mitigation is no longer active.")).not.toBeInTheDocument()
+    expect(within(dialog).queryByText("This rule is no longer active.")).not.toBeInTheDocument()
     const submit = within(dialog).getByRole("button", { name: "Withdraw rule" })
     expect(submit).toBeEnabled()
     fireEvent.click(submit)

@@ -167,7 +167,7 @@ describe("no numbers", () => {
     vi.spyOn(console, "error").mockImplementation(() => {})
     controller.route("GET", TOTALS, () => failure(503))
     await open()
-    expect(within(section()).getByRole("alert")).toHaveTextContent("The records could not be read")
+    expect(within(section()).getByRole("alert")).toHaveTextContent("The records could not be loaded")
     expect(section()).not.toHaveTextContent("No records")
     controller.route("GET", TOTALS, () => json(answer))
     await act(async () => { fireEvent.click(within(section()).getByRole("button", { name: "Retry" })) })
@@ -181,7 +181,7 @@ describe("no numbers", () => {
     await open()
     expect(section()).toHaveTextContent("It would have answered 7 of 12 reports.")
     expect(line("Addresses")).toHaveTextContent("Not known")
-    expect(within(section()).getByRole("alert")).toHaveTextContent("The rules could not be read")
+    expect(within(section()).getByRole("alert")).toHaveTextContent("The rules could not be loaded")
   })
 })
 
