@@ -1208,22 +1208,24 @@ cause `500`, including the lookahead row used for
 Search and exact filters combine before pagination; `%`, `_` and `\` in `q`
 are ordinary characters, not wildcard syntax. Invalid filters return `400`.
 
-The dashboard renders 20 rows per page in newest-ingested order and displays
-page counts, not a total. Source and vector use exact text inputs because there
-is no complete historical catalog; a blank input omits that filter. The outcome
-column shows each event's outcome and reason, and the outcome filter offers each
-outcome plus "Any refusal or failure" (`guardrail_rejected`, `safelisted`,
-`conflict` and `failed`). A note under the filters points to the audit log for
-refusals before storage. An event
-UUID deep link starts a server search, so older events can open their detail
-panel. Invalid filter drafts retain the last valid results and disable export.
+The dashboard shows these events under **History → Reports**, newest first and
+100 at a time, and says when there are older ones. The search and the filters
+for result, attack, detector and time are sent to this endpoint and stay in the
+address of the page. The result shows the `outcome`, and the details show its
+reason. The filter offers each outcome plus "Any refusal or failure"
+(`guardrail_rejected`, `safelisted`, `conflict` and `failed`). For an
+[outgoing report](#outgoing-reports) the list shows the rate that the address
+sends. A note under the list points to **Changes** for refusals before storage.
+A link with an event UUID as `id` opens the details of that event, however old.
+A search text over 256 bytes is not sent, and the last valid results stay.
 
 Event CSV export walks all matching pages and downloads only after the traversal
 succeeds. Failed pages, repeated cursors, duplicate rows and nonadvancing tuples
-abort without a partial file. This is a live traversal, not a snapshot: new rows
+abort without a partial file. The columns `action`, `direction`, `outgoing_bps`
+and `outgoing_pps` stand after `outcome_reason`. This is a live traversal, not a snapshot: new rows
 above a visited cursor need a fresh listing and retention may remove rows during
 the walk. Export retains matching rows in browser memory; normal SWR caching
-also retains visited pages for the app lifetime. Large-history memory and
+also retains loaded rows for the app lifetime. Large-history memory and
 100,000-row qualification remain open.
 
 **Response:**
