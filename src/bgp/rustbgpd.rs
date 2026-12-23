@@ -108,7 +108,14 @@ fn error_reason(status: &tonic::Status) -> Option<String> {
 
 impl RustBgpdAnnouncer {
     pub async fn connect(config: &RustBgpdConfig) -> anyhow::Result<Self> {
-        let speaker = Self::connect_with_token(config, &bearer_token(config)?).await?;
+        Self::connect_for_lease(config, None).await
+    }
+
+    pub(super) async fn connect_for_lease(
+        config: &RustBgpdConfig,
+        lease_seconds: Option<u32>,
+    ) -> anyhow::Result<Self> {
+        let speaker = Self::dial(config, &bearer_token(config)?, lease_seconds).await?;
         speaker.require_minimum_version().await?;
         Ok(speaker)
     }
@@ -151,7 +158,16 @@ impl RustBgpdAnnouncer {
         }
     }
 
+    #[cfg(test)]
     async fn connect_with_token(config: &RustBgpdConfig, token: &str) -> anyhow::Result<Self> {
+        Self::dial(config, token, None).await
+    }
+
+    async fn dial(
+        config: &RustBgpdConfig,
+        token: &str,
+        lease_seconds: Option<u32>,
+    ) -> anyhow::Result<Self> {
         let (transport, token) = prepare(config, token)?;
         let channel = match transport {
             // The connector bounds each connection itself; see `CONNECT_BUDGET`.
@@ -178,12 +194,38 @@ impl RustBgpdAnnouncer {
             }
             Transport::Tls(endpoint, tls) => {
                 let target = host_port(&tls.uri);
-                bounded_connect(
-                    &target,
-                    endpoint
-                        .connect_with_connector(tower::service_fn(move |_| tls.clone().connect())),
-                )
-                .await?
+                // tonic applies HTTP/2 settings above the custom connector, with
+                // its own Tokio timer. The reply timeout covers a distant peer or a
+                // short stall and still leaves a third of a renewal period for
+                // redial and the RPC at the minimum five-second lease.
+                let interval =
+                    Duration::from_millis(u64::from(lease_seconds.unwrap_or(100).min(100)) * 100);
+                let endpoint = endpoint
+                    .http2_keep_alive_interval(interval)
+                    .keep_alive_timeout((interval / 2).max(Duration::from_millis(500)))
+                    .keep_alive_while_idle(true);
+                // tonic redials on demand. A new dial after a successful one is
+                // the first signal it exposes that the previous connection died.
+                let mut initial = true;
+                let connected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let connector = tower::service_fn(move |_| {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let reconnect = !std::mem::take(&mut initial);
+                    let connected = connected.clone();
+                    let tls = tls.clone();
+                    async move {
+                        if connected.swap(false, Relaxed) {
+                            tracing::warn!("rustbgpd TLS connection lost");
+                        }
+                        let stream = tls.connect().await?;
+                        connected.store(true, Relaxed);
+                        if reconnect {
+                            tracing::info!("rustbgpd TLS connection restored");
+                        }
+                        Ok::<_, std::io::Error>(stream)
+                    }
+                });
+                bounded_connect(&target, endpoint.connect_with_connector(connector)).await?
             }
         };
         Ok(Self::new(channel, token))
