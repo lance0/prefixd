@@ -163,6 +163,7 @@ uptime_seconds() {
     NOW=${uptime%%.*}
 }
 TICKET=""
+OLDER=()
 SHORT=0
 
 delivery_error() {
@@ -223,33 +224,36 @@ register_call() {
         incoming|outgoing) current=$DIRECTION ;;
     esac
     [[ $API_ACTION == unban ]] && limit=16
-    flock -w 3 9 || return 1
+    # A busy registry may hide a waiting unban. Do not bypass it on timeout.
+    flock -E 3 -w 3 9 || return $?
     for file in "$STATE"/ticket.*; do
         [[ -f $file ]] || continue
         IFS=. read -r _ pid tick action key direction _ <<< "${file##*/}"
         if ! start_tick "$pid" || [[ $TICK != "$tick" ]]; then
             rm -f -- "$file" || return 1
-        elif [[ $action == "$API_ACTION" ]]; then
+            continue
+        fi
+        if [[ $action == "$API_ACTION" ]]; then
             count=$((count + 1))
-        elif [[ $key == "$KEY" ]]; then
-            # An outgoing report can be advisory only. Never use it to
-            # cancel an incoming withdrawal or a pending incoming attack.
-            if [[ $current != "$direction" && ( $API_ACTION == ban || $current == outgoing ) ]]; then
-                continue
-            fi
+        fi
+        [[ $key == "$KEY" && -s $file ]] || continue
+        if [[ $API_ACTION == unban && $action == ban &&
+              ( $current != outgoing || $direction == outgoing ) ]]; then
             # Keep cancelled sleepers charged to their own pool until exit.
             : > "$file" || return 1
+        else
+            # A newer ban may be advisory. Never cancel an unban for it.
+            OLDER+=("$file")
         fi
     done
-    if (( count >= limit )); then
-        # The limit is on long waits, not first attempts. Even an overflow
-        # unban has already cancelled older waiting bans.
-        return 2
-    fi
     start_tick "$$" || return 1
     TICKET="$STATE/ticket.$$.$TICK.$API_ACTION.$KEY.$current.$EVENT_ID"
-    printf '%s\n' "$EVENT_ID" > "$TICKET" || { TICKET=""; return 1; }
+    exec 7>"$TICKET" || { TICKET=""; return 1; }
     trap 'rm -f -- "$TICKET"' EXIT
+    flock -n 7 || return 3
+    printf '%s\n' "$EVENT_ID" >&7 || return 3
+    # Short deliveries also need to be visible to later calls.
+    if (( count >= limit )); then return 2; fi
 }
 
 private_directory() {
@@ -287,6 +291,7 @@ exec 9>&-
 case $SETUP_STATUS in
     0) ;;
     2) short_delivery "long retry pool full" ;;
+    3) delivery_error "cannot reserve delivery order" ;;
     *) short_delivery "retry state or lock unavailable" ;;
 esac
 if ! command -v logger >/dev/null; then
@@ -344,7 +349,7 @@ total_rates() {
 if [[ "$API_ACTION" == "ban" ]]; then
     # Attack details come on stdin for a ban only; an unban gets none.
     if [[ ! -t 0 ]]; then
-        RAW_DETAILS=$(cat)
+        RAW_DETAILS=$(cat 7>&-)
     fi
 
     # Infer attack vector from raw details
@@ -468,6 +473,29 @@ log "Sending $API_ACTION for $IP ($VECTOR, ${PPS} pps, event_id=$EVENT_ID)"
 # Registration orders notifications, but a slow dump is not a failed send.
 uptime_seconds
 DEADLINE=$((NOW + EVENT_RETRY_SECONDS))
+# Only the original sender retries its payload. Wait for every predecessor,
+# not just the last: a cancelled or killed middle sender can disappear first.
+# Never wait under the registry or a send lock shared with other addresses.
+QUEUE_DEADLINE=$DEADLINE
+if (( SHORT && NOW + EVENT_MAX_TIME_SECONDS < DEADLINE )); then
+    QUEUE_DEADLINE=$((NOW + EVENT_MAX_TIME_SECONDS))
+fi
+for file in "${OLDER[@]}"; do
+    check_ticket
+    if ! { exec 6<"$file"; } 2>/dev/null; then
+        [[ ! -e $file ]] || delivery_error "cannot read earlier ticket"
+        continue
+    fi
+    while [[ -s $file ]]; do
+        uptime_seconds
+        (( NOW < QUEUE_DEADLINE )) || delivery_error "retry budget exhausted waiting for earlier report"
+        # Recheck cancellations even if the older call is still reading stdin.
+        flock -s -E 75 -w 1 6 7>&- && break
+        [[ $? == 75 ]] || delivery_error "cannot wait for earlier report"
+        check_ticket
+    done
+    exec 6<&-
+done
 ATTEMPT=1
 DELAY=$EVENT_POST_DELAY_SECONDS
 while true; do
@@ -481,8 +509,10 @@ while true; do
         if flock -E 75 -w "$WAIT" 8; then
             LOCKED=1
         elif [[ $? == 75 ]]; then
-            log "WARNING: send lock still busy for $IP; sending without serialization"
+            (( ! SHORT )) || delivery_error "send lock still busy"
+            continue
         else
+            [[ -z $TICKET ]] || delivery_error "send lock unavailable"
             short_delivery "send lock unavailable"
         fi
     fi
@@ -626,7 +656,7 @@ while true; do
     (( REMAINING > 0 )) || delivery_error "retry budget exhausted"
     (( RETRY_DELAY <= REMAINING )) || RETRY_DELAY=$REMAINING
     log "${API_ACTION^} for $IP not accepted (curl=$CURL_STATUS, http=$HTTP_CODE, code=${CODE:-none}), attempt $ATTEMPT; retrying in ${RETRY_DELAY}s"
-    sleep "$RETRY_DELAY"
+    sleep "$RETRY_DELAY" 7>&-
     ATTEMPT=$((ATTEMPT + 1))
     if (( ! SHORT )); then
         DELAY=$((DELAY ? DELAY * 2 : 1))
