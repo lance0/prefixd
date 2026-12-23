@@ -26,13 +26,14 @@ fn refused(reason: impl Into<String>) -> PrefixdError {
     })
 }
 
-/// Startup refusals that need the selected speaker and the stored safelist. They
+/// Startup refusals that need the selected speaker and the safelist. They
 /// apply in dry-run and enforced modes alike; a disabled feature checks nothing.
 pub async fn check_blackhole_startup(
-    config: &BlackholeConfig,
+    settings: &Settings,
     speaker: &dyn FlowSpecAnnouncer,
     repo: &dyn RepositoryTrait,
 ) -> Result<()> {
+    let config = &settings.blackhole;
     if !config.enabled {
         return Ok(());
     }
@@ -42,8 +43,8 @@ pub async fn check_blackhole_startup(
             speaker.backend()
         )));
     }
-    // Infrastructure addresses belong in the safelist; without one nothing protects them.
-    if repo.list_safelist().await?.is_empty() {
+    // A standby defers its configured entries until it owns the fence.
+    if settings.safelist.prefixes.is_empty() && repo.list_safelist().await?.is_empty() {
         return Err(PrefixdError::Config(
             "blackhole.enabled requires a nonempty safelist".into(),
         ));
@@ -1663,7 +1664,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_refuses_without_capability_or_safelist() {
-        let config = settings().blackhole;
+        let mut config = settings();
         let mock = crate::bgp::MockAnnouncer::new();
         let gobgp = crate::bgp::GoBgpAnnouncer::new("http://127.0.0.1:1".into());
         let empty = MockRepository::new();
@@ -1689,14 +1690,13 @@ mod tests {
             .to_string();
         assert!(error.contains("nonempty safelist"), "{error}");
         // Disabled checks nothing, so FlowSpec-only deployments are unaffected.
-        check_blackhole_startup(&BlackholeConfig::default(), &gobgp, &empty)
+        config.blackhole.enabled = false;
+        check_blackhole_startup(&config, &gobgp, &empty)
             .await
             .unwrap();
         // A speaker with the lease RPCs supports leased blackholes.
-        let leased = BlackholeConfig {
-            leased: true,
-            ..config
-        };
+        let mut leased = settings();
+        leased.blackhole.leased = true;
         check_blackhole_startup(&leased, &mock, &safelisted)
             .await
             .unwrap();

@@ -259,7 +259,8 @@ describe.each(views)("the %s", (view) => {
   })
 
   it("says when a part of the rates is missing", async () => {
-    events = [report("203.0.113.1", { bps: null }), report("203.0.113.1", { event_id: "older", ingested_at: at(-600) })]
+    // The chart ends at the last full 10 seconds, so a report must be older than that to be on it.
+    events = [report("203.0.113.1", { bps: null, ingested_at: at(-20) }), report("203.0.113.1", { event_id: "older", ingested_at: at(-600) })]
     await open(view)
     expect(await screen.findByText(/1 attack was reported without a rate for a time, so the chart is too low there\./)).toBeInTheDocument()
   })
@@ -464,4 +465,68 @@ it("the Live view shows at most eight attacks as cards and names the rest", asyn
   const attacks = await screen.findByRole("region", { name: "Attacks" })
   await waitFor(() => expect(within(attacks).getAllByRole("listitem")).toHaveLength(8))
   expect(attacks).toHaveTextContent("And 32 smaller or later.")
+})
+
+describe.each(views)("an address that sends an attack, on the %s", (view) => {
+  const title = () => screen.getByRole("heading", { level: 1 })
+
+  it("is not called attacked", async () => {
+    live = []
+    events = [report("203.0.113.1", { outcome: "outgoing_only", bps: 2e6 })]
+    await open(view)
+    await waitFor(() => expect(title()).toHaveTextContent("An attack is reported from 1 address."))
+    expect(title()).not.toHaveTextContent(/reported on|no rule/)
+    expect(document.body).not.toHaveTextContent(/1 without/)
+  })
+
+  it("is named beside the attacked ones", async () => {
+    live = [rule("two", "203.0.113.2")]
+    events = [report("203.0.113.1", { outcome: "outgoing_only" }), report("203.0.113.2")]
+    await open(view)
+    await waitFor(() => expect(title()).toHaveTextContent("An attack is reported on 1 address. An attack is reported from 1 address."))
+  })
+
+  it("is still attacked when only its outgoing attack ends", async () => {
+    live = [rule("one", "203.0.113.1")]
+    const said = (direction: string) => ({ raw_details: { _prefixd: { direction } } })
+    events = [report("203.0.113.1", { event_id: "end", action: "unban", outcome: "no_active_mitigation", ...said("outgoing") }), report("203.0.113.1", { ingested_at: at(-30), ...said("incoming") })]
+    await open(view)
+    await waitFor(() => expect(title()).toHaveTextContent("An attack is reported on 1 address."))
+    await waitFor(() => expect(screen.getByText("Attacks", { selector: "dt" }).nextElementSibling).toHaveTextContent(/^1/))
+  })
+})
+
+describe.each(views)("a report that is newer than the rules, on the %s", (view) => {
+  const title = () => screen.getByRole("heading", { level: 1 })
+
+  it("does not say that its rule has ended or that it has none", async () => {
+    live = []
+    events = [report("203.0.113.1", { ingested_at: at(-1) })]
+    await open(view)
+    await waitFor(() => expect(title()).toHaveTextContent("An attack is reported on 1 address. Its rule is not known yet."))
+    expect(document.body).not.toHaveTextContent(/Its rule has ended|has no rule|1 without/)
+
+    if (view === "live") {
+      fireEvent.click(await item("203.0.113.1"))
+      expect(await details()).toHaveTextContent("Its rule is not known yet.The report is newer")
+      expect(screen.getByText("Its rule is not known yet")).toBeInTheDocument()
+    }
+  })
+
+  it("says that the rule has ended once the rules were read after it", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+
+    try {
+      live = []
+      events = [report("203.0.113.1", { ingested_at: at(-1) })]
+      await open(view)
+      await waitFor(() => expect(title()).toHaveTextContent("Its rule is not known yet."))
+      await act(() => vi.advanceTimersByTimeAsync(11_000))
+      await waitFor(() => expect(title()).toHaveTextContent("An attack is reported on 1 address. It has no rule."))
+
+      if (view === "live") expect(await screen.findByText("Its rule has ended")).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

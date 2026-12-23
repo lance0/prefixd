@@ -1312,13 +1312,9 @@ async fn live_rustbgpd_blackhole_enforced_lifecycle_restart_repair_and_expiry() 
     repo.insert_safelist("198.18.0.0/15", "config", None)
         .await
         .unwrap();
-    prefixd::guardrails::check_blackhole_startup(
-        &settings.blackhole,
-        speaker.as_ref(),
-        repo.as_ref(),
-    )
-    .await
-    .unwrap();
+    prefixd::guardrails::check_blackhole_startup(&settings, speaker.as_ref(), repo.as_ref())
+        .await
+        .unwrap();
     let inventory = Inventory::new(vec![Customer {
         customer_id: "blackhole-live".into(),
         name: "Blackhole live test".into(),
@@ -1468,7 +1464,7 @@ impl LeasedHarness {
         ));
         keeper.recover(self.speaker.as_ref()).await.unwrap();
         prefixd::guardrails::check_blackhole_startup(
-            &self.settings.blackhole,
+            &self.settings,
             self.speaker.as_ref(),
             self.repo.as_ref(),
         )

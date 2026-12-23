@@ -11,6 +11,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useAttackRates } from "@/hooks/use-attack-rates"
 import type { OverviewData } from "@/hooks/use-overview"
+import { isOutgoing } from "@/lib/attacks"
 import { MINUTE, rateNow, slotColor, type Attack } from "@/lib/attack-rates"
 import { seriesOf } from "@/lib/rates-chart"
 import { matchWords, vectorName, type RuleRow } from "@/lib/rule-row"
@@ -30,10 +31,14 @@ function Stat({ label, value, note, aside }: { label: string; value: ReactNode; 
 }
 
 function Stats({ data }: { data: OverviewData }) {
-  const { attacks, rates, rules, ended, endedIs, ruleOf, health, status, total } = data
+  const { attacks, rates, rules, ended, endedIs, ruleOf, due, health, status, total } = data
   const open = attacks.filter((attack) => attack.open)
   const silent = open.filter(({ isUnrated }) => isUnrated).length
-  const covered = open.filter((attack) => ruleOf(attack)).length
+  // An address that sends an attack gets no rule.
+  const incoming = open.filter(({ last }) => !isOutgoing(last))
+  const covered = incoming.filter((attack) => ruleOf(attack)).length
+  const late = incoming.filter(({ key }) => due.has(key)).length
+  const without = incoming.length - covered - late
   const troubled = rules.filter(({ tone }) => tone === "bad" || tone === "warn").length
   const routers = routersOf(health)
   const unknown = (isLoading: boolean) => (isLoading ? <Skeleton className="h-7 w-20" /> : <span className="text-muted-foreground">Unknown</span>)
@@ -45,7 +50,8 @@ function Stats({ data }: { data: OverviewData }) {
 
   const covering = open.length === 0
     ? "None reported now"
-    : covered === open.length ? "All have a rule" : `${covered} with a rule, ${open.length - covered} without`
+    : incoming.length === 0 ? "Outgoing only"
+      : covered === incoming.length ? "All have a rule" : without === 0 ? `${covered} with a rule, ${late} not known yet` : `${covered} with a rule, ${without} without`
 
   return (
     <dl className="grid grid-cols-2 gap-3 md:gap-4 @2xl:grid-cols-4">

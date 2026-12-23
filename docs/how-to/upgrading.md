@@ -80,6 +80,17 @@ Monitor `short delivery` and budget errors. Overflow still gets up to three
 attempts. `logger` is optional for delivery. Wanguard does not
 retry: check active anomalies after the restart.
 
+## Safelist on takeover
+
+Keep `safelist.prefixes` consistent across controllers. A standby now imports
+its startup list on first takeover, skipping entries deleted since it started.
+Keep the audit history intact while a standby waits. To keep an entry out
+after a restart, remove it from every configuration file as well.
+
+A failed import stops initial startup or leaves a standby unready until a
+retry succeeds. Check the stored safelist for entries added by older standbys:
+upgrading never removes them.
+
 ## Check FlowSpec playbook TTLs
 
 Before upgrading, run the new binary's `prefixd --check --config /etc/prefixd`

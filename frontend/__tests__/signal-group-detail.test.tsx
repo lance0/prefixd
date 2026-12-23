@@ -3,7 +3,7 @@ import { screen, act, within, waitFor, fireEvent } from "@testing-library/react"
 import { Suspense } from "react"
 import SignalGroupDetailPage from "@/app/(dashboard)/correlation/groups/[id]/page"
 import type { ConfigPlaybook, CorrelationConfig, SignalGroupDetailResponse, SignalGroupEvent } from "@/lib/api"
-import { deferred, failure, json, renderApp, settle, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -97,6 +97,7 @@ const guardPlaybook: ConfigPlaybook = {
 // ─── Setup ──────────────────────────────────────────────
 
 beforeEach(() => {
+  signIn(controller, "credentials", operatorResponse("viewer"))
   serveConfig(sampleConfig)
   servePlaybooks([])
 })
@@ -110,13 +111,13 @@ function servePlaybooks(playbooks: ConfigPlaybook[]) {
     json({ playbooks, total_playbooks: playbooks.length, loaded_at: new Date().toISOString(), revision: "rev-1" }))
 }
 
+/** What stands beside a label in the facts. */
+const fact = (label: string) => screen.getByText(label, { selector: "dt" }).nextElementSibling!
+
 function expectUnknownRequirement() {
-  const card = screen.getByText("Corroboration").closest<HTMLElement>('[data-slot="card"]')!
-  expect(within(card).getByText("Pending corroboration")).toBeInTheDocument()
-  expect(within(card).getByText("The corroboration requirement is not known.")).toBeInTheDocument()
-  expect(within(card).queryByText(/[0-9]/)).not.toBeInTheDocument()
-  expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("Unknown")
-  expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("Unknown")
+  expect(screen.getByText("What it needs is not known.")).toBeInTheDocument()
+  expect(fact("Confidence")).toHaveTextContent("Needed: Unknown")
+  expect(fact("Detectors")).toHaveTextContent("Needed: Unknown")
 }
 
 /** Serves one signal group: its detail, a pending request, or a failure. */
@@ -135,7 +136,7 @@ async function renderPage(id: string) {
       <Suspense fallback={<div>Loading suspense...</div>}>
         <SignalGroupDetailPage params={Promise.resolve({ id })} />
       </Suspense>,
-      { url: `/correlation/groups/${id}`, withoutAuth: true },
+      { url: `/correlation/groups/${id}` },
     )
   })
   await waitFor(() => expect(controller.calls("GET", `/v1/signal-groups/${id}`)).toHaveLength(1))
@@ -152,8 +153,8 @@ describe("SignalGroupDetailPage", () => {
     await renderPage("grp-1")
 
     // A structural skeleton inside the page, not a full-page spinner
-    expect(screen.getByRole("status", { name: "Loading signal group" })).toBeInTheDocument()
-    expect(screen.getByRole("heading", { level: 1, name: "Signal group" })).toBeInTheDocument()
+    expect(screen.getByRole("status", { name: "Loading the attack" })).toBeInTheDocument()
+    expect(screen.getByRole("heading", { level: 1, name: "Attack" })).toBeInTheDocument()
   })
 
   it("renders not-found state for a coded unknown group ID", async () => {
@@ -161,13 +162,11 @@ describe("SignalGroupDetailPage", () => {
 
     await renderPage("unknown-id")
 
-    expect(screen.getByText("Signal group not found")).toBeInTheDocument()
+    expect(screen.getByText("This attack is not known")).toBeInTheDocument()
     expect(
-      screen.getByText(
-        "The requested signal group ID does not exist or has been removed.",
-      ),
+      screen.getByText("It may be older than what is kept."),
     ).toBeInTheDocument()
-    expect(screen.getByRole("link", { name: "Signal groups" })).toHaveAttribute("href", "/correlation/groups")
+    expect(screen.getByRole("link", { name: "Attacks" })).toHaveAttribute("href", "/correlation/groups")
   })
 
   it.each([
@@ -178,8 +177,8 @@ describe("SignalGroupDetailPage", () => {
 
     await renderPage("unknown-id")
 
-    expect(screen.getByRole("alert")).toHaveTextContent("Unable to load this signal group")
-    expect(screen.queryByText("Signal group not found")).not.toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent("This attack could not be loaded")
+    expect(screen.queryByText("This attack is not known")).not.toBeInTheDocument()
   })
 
   it("renders a retryable error, not not-found, when the request fails", async () => {
@@ -187,8 +186,8 @@ describe("SignalGroupDetailPage", () => {
 
     await renderPage("some-id")
 
-    expect(screen.getByRole("alert")).toHaveTextContent("Unable to load this signal group")
-    expect(screen.queryByText("Signal group not found")).not.toBeInTheDocument()
+    expect(screen.getByRole("alert")).toHaveTextContent("This attack could not be loaded")
+    expect(screen.queryByText("This attack is not known")).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: "Retry" }))
     await waitFor(() => expect(controller.calls("GET", "/v1/signal-groups/some-id")).toHaveLength(2))
   })
@@ -198,42 +197,20 @@ describe("SignalGroupDetailPage", () => {
 
     await renderPage("grp-1")
 
-    // Header: victim IP
-    expect(screen.getByText("203.0.113.10")).toBeInTheDocument()
-
-    // Vector badge
-    expect(screen.getByText("udp flood")).toBeInTheDocument()
-
-    // Status badge
+    expect(screen.getByRole("heading", { level: 1, name: "203.0.113.10" })).toBeInTheDocument()
+    expect(fact("Attack")).toHaveTextContent("UDP flood")
     expect(screen.getByText("Resolved")).toBeInTheDocument()
+    expect(fact("Detectors")).toHaveTextContent("2")
+    expect(screen.getByText("Enough detectors agree")).toBeInTheDocument()
 
-    // Source count
-    expect(screen.getByText("2 sources")).toBeInTheDocument()
+    const reports = within(screen.getByRole("region", { name: "Reports" }))
+    expect(reports.getByText("2 reports")).toBeInTheDocument()
+    expect(reports.getAllByRole("columnheader").map(({ textContent }) => textContent)).toEqual(["Detector", "Reported", "Weight", "Adds"])
+    expect(reports.getByRole("link", { name: "fastnetmon" })).toBeInTheDocument()
+    expect(reports.getByRole("link", { name: "alertmanager" })).toBeInTheDocument()
+    expect(reports.getByRole("rowheader", { name: "Confidence" })).toBeInTheDocument()
 
-    // Contributing events section
-    expect(screen.getByText("Contributing events")).toBeInTheDocument()
-    expect(screen.getByText("2 events")).toBeInTheDocument()
-
-    // Events in timeline with source badges (appear in both timeline and confidence table)
-    expect(screen.getAllByText("fastnetmon").length).toBeGreaterThanOrEqual(1)
-    expect(screen.getAllByText("alertmanager").length).toBeGreaterThanOrEqual(1)
-
-    // Confidence breakdown section
-    expect(screen.getByText("Confidence breakdown")).toBeInTheDocument()
-    expect(screen.getByText("Raw confidence")).toBeInTheDocument()
-    expect(screen.getByText("Weighted contribution")).toBeInTheDocument()
-    expect(screen.getByText("Derived total")).toBeInTheDocument()
-
-    // Corroboration section — should show "Corroborated"
-    expect(screen.getByText("Corroborated")).toBeInTheDocument()
-
-    // Linked mitigation card
-    expect(screen.getByText("Linked mitigation")).toBeInTheDocument()
-    const mitigationLink = screen.getByText("mit-001-…")
-    expect(mitigationLink.closest("a")).toHaveAttribute(
-      "href",
-      "/mitigations/mit-001-aaaa-bbbb-cccc",
-    )
+    expect(within(fact("Rule") as HTMLElement).getByRole("link")).toHaveAttribute("href", "/mitigations/mit-001-aaaa-bbbb-cccc")
   })
 
   it("renders open group with pending corroboration", async () => {
@@ -243,17 +220,14 @@ describe("SignalGroupDetailPage", () => {
 
     // Header
     expect(screen.getByText("198.51.100.25")).toBeInTheDocument()
-    expect(screen.getByText("syn flood")).toBeInTheDocument()
+    expect(fact("Attack")).toHaveTextContent("SYN flood")
     expect(screen.getByText("Open")).toBeInTheDocument()
 
     // A group without a recorded playbook has no known requirement
     expectUnknownRequirement()
 
     // No mitigation - open status explanation
-    expect(screen.getByText("No mitigation created")).toBeInTheDocument()
-    expect(
-      screen.getByText(/Corroboration threshold has not been met yet/),
-    ).toBeInTheDocument()
+    expect(fact("Rule")).toHaveTextContent("No linked ruleLimits and the rules that are there decide too, also when enough detectors agree.")
   })
 
   it("renders expired group with appropriate explanation", async () => {
@@ -268,10 +242,14 @@ describe("SignalGroupDetailPage", () => {
     expectUnknownRequirement()
 
     // No mitigation - expired explanation
-    expect(screen.getByText("No mitigation created")).toBeInTheDocument()
-    expect(
-      screen.getByText(/correlation window expired/),
-    ).toBeInTheDocument()
+    expect(fact("Rule")).toHaveTextContent("No linked ruleThe time for more reports ended before enough detectors agreed.")
+  })
+
+  it("does not say that detectors disagreed when an expired group was corroborated", async () => {
+    serveGroup("grp-3", { ...expiredGroup, corroboration_met: true })
+    await renderPage("grp-3")
+    expect(fact("Rule")).toHaveTextContent("None is linked to this attack.")
+    expect(screen.queryByText(/before enough detectors agreed/)).not.toBeInTheDocument()
   })
 
   it("renders confidence breakdown with correct math", async () => {
@@ -306,7 +284,7 @@ describe("SignalGroupDetailPage", () => {
     expect(cells[1]).toHaveTextContent(label)
     expect(cells[3]).toHaveTextContent(label)
     expect(screen.getByRole("meter", { name: "Confidence" })).toHaveAttribute("aria-valuenow", "0")
-    expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("0%")
+    expect(fact("Confidence")).toHaveTextContent("Needed: 0%")
   })
 
   it("matches the backend's zero contribution for valid signals with zero total weight", async () => {
@@ -351,14 +329,14 @@ describe("SignalGroupDetailPage", () => {
 
     expect(screen.queryByText("0 more distinct sources needed")).not.toBeInTheDocument()
     expect(screen.queryByText("Pending corroboration 1/1")).not.toBeInTheDocument()
-    expect(screen.getByText("Waiting for 1 more detector")).toBeInTheDocument()
+    expect(screen.getByText(/Waiting for 1 more detector\./)).toBeInTheDocument()
     expect(
-      screen.getByText("Confidence 0.45 is below the 0.60 this playbook needs"),
+      screen.getByText(/Confidence 0\.45 is below the 0\.60 this playbook needs\.$/),
     ).toBeInTheDocument()
     expect(screen.queryByText(/0 more/)).not.toBeInTheDocument()
     expect(screen.queryByText("Pending corroboration 1/1")).not.toBeInTheDocument()
-    expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("60%")
-    expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("2")
+    expect(fact("Confidence")).toHaveTextContent("Needed: 60%")
+    expect(fact("Detectors")).toHaveTextContent("Needed: 2")
   })
 
   it("falls back to the global confidence threshold when the playbook sets only sources", async () => {
@@ -374,10 +352,10 @@ describe("SignalGroupDetailPage", () => {
 
     await renderPage("grp-fallback-sources")
 
-    expect(screen.getByText("Waiting for 1 more detector")).toBeInTheDocument()
+    expect(screen.getByText(/Waiting for 1 more detector\./)).toBeInTheDocument()
     expect(screen.queryByText(/is below/)).not.toBeInTheDocument()
-    expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("70%")
-    expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("3")
+    expect(fact("Confidence")).toHaveTextContent("Needed: 70%")
+    expect(fact("Detectors")).toHaveTextContent("Needed: 3")
   })
 
   it("falls back to the global source minimum when the playbook sets only confidence", async () => {
@@ -394,11 +372,11 @@ describe("SignalGroupDetailPage", () => {
     await renderPage("grp-fallback-confidence")
 
     expect(
-      screen.getByText("Confidence 0.45 is below the 0.60 this playbook needs"),
+      screen.getByText(/Confidence 0\.45 is below the 0\.60 this playbook needs\.$/),
     ).toBeInTheDocument()
     expect(screen.queryByText(/Waiting for/)).not.toBeInTheDocument()
-    expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("60%")
-    expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("2")
+    expect(fact("Confidence")).toHaveTextContent("Needed: 60%")
+    expect(fact("Detectors")).toHaveTextContent("Needed: 2")
   })
 
   it("shows enough precision to tell a near miss from the threshold", async () => {
@@ -415,7 +393,7 @@ describe("SignalGroupDetailPage", () => {
 
     expect(screen.queryByText("Confidence 0.60 is below the 0.60 this playbook needs")).not.toBeInTheDocument()
     expect(
-      screen.getByText("Confidence 0.598 is below the 0.600 this playbook needs"),
+      screen.getByText("Confidence 0.598 is below the 0.600 this playbook needs."),
     ).toBeInTheDocument()
   })
 
@@ -431,7 +409,7 @@ describe("SignalGroupDetailPage", () => {
 
     await renderPage("grp-plural")
 
-    expect(screen.getByText("Waiting for 2 more detectors")).toBeInTheDocument()
+    expect(screen.getByText("Waiting for 2 more detectors.")).toBeInTheDocument()
     expect(screen.queryByText(/is below/)).not.toBeInTheDocument()
   })
 
@@ -470,7 +448,7 @@ describe("SignalGroupDetailPage", () => {
 
     expect(screen.queryByText(/judged again/)).not.toBeInTheDocument()
     expect(
-      screen.getByText("It closed with 2 sources and confidence 0.80, meeting what this playbook needs now"),
+      screen.getByText("It closed with 2 detectors and confidence 0.80, meeting what this playbook needs now."),
     ).toBeInTheDocument()
   })
 
@@ -488,7 +466,7 @@ describe("SignalGroupDetailPage", () => {
 
     expect(screen.queryByText(/Waiting for/)).not.toBeInTheDocument()
     expect(
-      screen.getByText("It closed with 1 of the 2 detectors and confidence 0.45 below the 0.60 this playbook needs now"),
+      screen.getByText("It closed with 1 of the 2 detectors and confidence 0.45 below the 0.60 this playbook needs now."),
     ).toBeInTheDocument()
   })
 
@@ -506,8 +484,8 @@ describe("SignalGroupDetailPage", () => {
     expect(screen.queryByText(/Waiting for/)).not.toBeInTheDocument()
     expect(screen.queryByText(/is below/)).not.toBeInTheDocument()
     expect(screen.getByText("Correlation is off, so reports are not held for a second detector.")).toBeInTheDocument()
-    expect(screen.getByText("Confidence threshold").nextElementSibling).toHaveTextContent("Not applied")
-    expect(screen.getByText("Min sources required").nextElementSibling).toHaveTextContent("Not applied")
+    expect(fact("Confidence")).toHaveTextContent("Needed: Not applied")
+    expect(fact("Detectors")).toHaveTextContent("Needed: Not applied")
   })
 
   it("says the group is judged again with the next report when requirements look met", async () => {
@@ -524,7 +502,7 @@ describe("SignalGroupDetailPage", () => {
     await renderPage("grp-changed")
 
     expect(
-      screen.getByText("Both requirements look met. This group is judged again with the next report."),
+      screen.getByText("Both requirements look met. It is judged again with the next report."),
     ).toBeInTheDocument()
     expect(screen.queryByText(/Waiting for/)).not.toBeInTheDocument()
     expect(screen.queryByText(/is below/)).not.toBeInTheDocument()
@@ -536,27 +514,19 @@ describe("SignalGroupDetailPage", () => {
     await renderPage("grp-1")
 
     // Back link
-    expect(screen.getByRole("link", { name: "Signal groups" })).toHaveAttribute("href", "/correlation/groups")
+    expect(screen.getByRole("link", { name: "Attacks" })).toHaveAttribute("href", "/correlation/groups")
 
-    // Mitigation link
-    const mitigationLink = screen.getByText("mit-001-…").closest("a")
-    expect(mitigationLink).toHaveAttribute(
-      "href",
-      "/mitigations/mit-001-aaaa-bbbb-cccc",
-    )
+    expect(screen.getByRole("link", { name: "mit-001-aaaa-bbbb-cccc" })).toHaveAttribute("href", "/mitigations/mit-001-aaaa-bbbb-cccc")
+    expect(screen.getByRole("link", { name: "203.0.113.10" })).toHaveAttribute("href", "/ip-history?ip=203.0.113.10")
+    expect(screen.getByRole("link", { name: "fastnetmon" })).toHaveAttribute("href", "/events?id=evt-001-aaaa-bbbb-cccc")
+  })
 
-    // IP history link
-    const ipLink = screen.getByText("203.0.113.10").closest("a")
-    expect(ipLink).toHaveAttribute(
-      "href",
-      "/ip-history?ip=203.0.113.10",
-    )
-
-    // Event links
-    const eventLink = screen.getByText("evt-001-")
-    expect(eventLink.closest("a")).toHaveAttribute(
-      "href",
-      "/events?id=evt-001-aaaa-bbbb-cccc",
-    )
+  it("keeps the attack when it cannot be read again, and says so", async () => {
+    serveGroup("grp-1", resolvedGroup)
+    const { mutate } = await renderPage("grp-1")
+    serveGroup("grp-1", failure(502))
+    await act(async () => { await mutate()(["signal-group", "grp-1"]).catch(() => {}) })
+    expect(await screen.findByText("This attack could not be read again.")).toBeInTheDocument()
+    expect(screen.getByRole("region", { name: "Reports" })).toBeInTheDocument()
   })
 })

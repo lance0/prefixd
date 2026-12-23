@@ -7603,13 +7603,9 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
         .insert_safelist("10.0.0.0/8", "config", None)
         .await
         .unwrap();
-    prefixd::guardrails::check_blackhole_startup(
-        &settings.blackhole,
-        &speaker,
-        context.repo.as_ref(),
-    )
-    .await
-    .unwrap();
+    prefixd::guardrails::check_blackhole_startup(&settings, &speaker, context.repo.as_ref())
+        .await
+        .unwrap();
     let inventory = context.state.inventory.read().await.clone();
     let pop = settings.pop.clone();
     let intent = |prefix: &str| prefixd::domain::MitigationIntent {
