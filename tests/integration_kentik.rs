@@ -288,6 +288,33 @@ async fn kentik_published_fixture_builds_a_dry_run_rule_and_filters_cleared() {
             .len(),
         2
     );
+
+    // A controlled template label maps through the page's vector_map.
+    let mut vectored: Value = serde_json::from_str(FIXTURE).unwrap();
+    vectored["Events"][0]["AlarmID"] = json!("vector-syn");
+    vectored["Events"][0]["Dimensions"]["IP_dst"] = json!("203.0.113.20");
+    vectored["Events"][0]["vector"] = json!("SYN_FLOOD");
+    let vectored_body = serde_json::to_vec(&vectored).unwrap();
+    let (status, body) = post(&app, &vectored_body, Some(&format!("Bearer {TOKEN}"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["processed"], 1, "{body}");
+    assert_eq!(body["results"][0]["status"], "accepted", "{body}");
+    let events = repo.list_events(&list_events()).await.unwrap();
+    let syn_event = events
+        .iter()
+        .find(|event| event.external_event_id.as_deref() == Some("kentik-vector-syn"))
+        .expect("the vectored alarm");
+    assert_eq!(syn_event.vector, "syn_flood");
+    let mitigations = repo
+        .list_mitigations(None, None, None, None, &list_params)
+        .await
+        .unwrap();
+    let syn_rule = mitigations
+        .iter()
+        .find(|row| row.victim_ip == "203.0.113.20")
+        .expect("the syn_flood mitigation");
+    assert_eq!(syn_rule.vector, AttackVector::SynFlood);
+    assert_eq!(syn_rule.action_params.rate_bps, Some(10_000_000));
 }
 
 #[tokio::test]
