@@ -5721,6 +5721,9 @@ impl IntoResponse for AppError {
 }
 
 #[cfg(test)]
+mod timestamp_tests;
+
+#[cfg(test)]
 mod error_response_tests {
     use super::{AppError, ban_storage_error};
     use crate::error::PrefixdError;

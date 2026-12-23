@@ -6,6 +6,8 @@ mod pagerduty;
 mod slack;
 mod teams;
 mod telegram;
+#[cfg(test)]
+mod timestamp_tests;
 mod unprotected;
 
 pub(crate) use unprotected::UnprotectedWindow;
