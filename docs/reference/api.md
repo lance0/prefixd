@@ -5982,6 +5982,11 @@ unwrapped correlation config sent without the `config` field; `details.errors`
 names the field, never its value.
 
 Validation rules (rejected with 400 on failure):
+- A source with `reports_end: true` must meet the
+  [playbook TTL limits for open attacks](../how-to/upgrading.md#check-playbook-ttls-for-open-attacks),
+  even with `enabled: false`. Playbook saves and checks apply the same rule.
+  A new conflict with next-start limits also fails; correlation saves log
+  warnings for existing next-start conflicts.
 - `window_seconds` must be > 0
 - `min_sources` must be >= 1
 - `confidence_threshold` must be between 0.0 and 1.0

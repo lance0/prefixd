@@ -58,6 +58,26 @@ disk. Restart to apply changed limits. Startup still serves other playbooks:
 `prefixdctl status` and the log warn about conflicts, and admission still
 refuses an affected rule. Observing steps warn without blocking a save.
 
+### Check playbook TTLs for open attacks
+
+Before starting the new binary, run `prefixd --check --config /etc/prefixd`.
+With `reports_end: true`, a source must not be able to select an enforced
+first step longer than `timers.open_attack_max_age_seconds` for its action.
+Unlike a general FlowSpec TTL warning, this blocks startup, even in dry-run
+and with correlation disabled. For example:
+
+```text
+playbook "udp" (enforce) step[0]: ttl_seconds 3601 exceeds timers.open_attack_max_age_seconds.discard 3600 for a source with reports_end; lower ttl_seconds to 3600 or less
+```
+
+Check each action in a step with multiple rules. A playbook without a source
+constraint counts unless an earlier enforced match handles every matching
+report from each opted-in source. The check does not depend on today's
+inventory. Observing playbooks, later steps, blackholes and sources with
+`reports_end` off have no new limit. Equality fits. To raise an age instead,
+review how long the attack can stay open and restart to apply the timer
+before saving a longer TTL.
+
 ### FlowSpec TTL bounds
 
 In `prefixd.yaml`, move `guardrails.min_ttl_seconds` and

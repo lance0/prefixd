@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Check playbook TTLs for sources that report ends](docs/how-to/upgrading.md#check-playbook-ttls-for-open-attacks).**
+  Startup now refuses a reachable first `police` or `discard` step longer
+  than the maximum attack age for that action, even with correlation off.
 - **[Compare times as times, not as text](docs/how-to/upgrading.md#time-text-and-input).**
   Some JSON fields now leave out trailing zeros of a fraction, for example
   `10:00:00.12Z` instead of `10:00:00.120Z`. Times after 9999-12-30 22:00 UTC

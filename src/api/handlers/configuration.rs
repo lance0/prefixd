@@ -518,6 +518,15 @@ pub(super) async fn check_playbooks(
     );
     errors.extend(checks.errors);
     warnings.extend(checks.warnings);
+    let sources = state.correlation_config.read().await;
+    let ages = books.check_attack_ages(
+        &sources,
+        (&running, &sources),
+        &state.settings,
+        next.as_ref(),
+    );
+    errors.extend(ages.errors);
+    warnings.extend(ages.warnings);
     (errors, warnings)
 }
 
@@ -590,7 +599,7 @@ pub async fn update_playbooks(
     let playbooks_path = state.playbooks_path();
 
     // Check and report on a snapshot. Every ban's playbook read waits for the
-    // write lock, so only the revision check and the write happen under it.
+    // write lock, so leave the live-rule lookup outside it.
     let (running, loaded_at) = {
         let guard = state.playbooks.read().await;
         if let Err(error) =
@@ -602,7 +611,7 @@ pub async fn update_playbooks(
         let loaded_at = *state.playbooks_loaded_at.read().await;
         (guard.value.clone(), loaded_at)
     };
-    let (mut errors, warnings) = check_playbooks(&state, &new_playbooks).await;
+    let (mut errors, mut warnings) = check_playbooks(&state, &new_playbooks).await;
     errors.extend(new_playbooks.missing_mode_errors(&running));
     if running.mixes_a_switch(&new_playbooks) {
         errors.push(
@@ -657,6 +666,28 @@ pub async fn update_playbooks(
     {
         return Ok(config_revision_refused("playbooks", error));
     }
+    if let Err(error) = turn.ensure_request() {
+        return Ok(AppError(error).into_response());
+    }
+
+    // Correlation has its own revision and may have changed during review.
+    // Both saves take playbooks before correlation, as reload does.
+    let sources = state.correlation_config.read().await;
+    let ages = new_playbooks.check_attack_ages(
+        &sources,
+        (&playbooks_guard, &sources),
+        &state.settings,
+        state.next_start_limits().ok().as_ref(),
+    );
+    if !ages.errors.is_empty() {
+        return Ok(validation_failed(ages.errors));
+    }
+    for warning in ages.warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+    drop(sources);
     if let Err(error) = turn.ensure_request() {
         return Ok(AppError(error).into_response());
     }
@@ -1043,6 +1074,7 @@ pub async fn update_correlation_config(
     let correlation_path = state.correlation_path();
     let mut ended = None;
     let mut correlation_guard = loop {
+        let books = state.playbooks.read().await;
         let guard = state.correlation_config.write().await;
         if let Err(error) =
             state.check_config_revision("correlation", &revision, &guard, &correlation_path)
@@ -1056,6 +1088,29 @@ pub async fn update_correlation_config(
             return Ok(validation_failed(errors));
         }
 
+        if let Err(error) = turn.ensure_request() {
+            return Ok(AppError(error).into_response());
+        }
+        if new_config
+            .sources
+            .values()
+            .any(|source| source.reports_end == Some(true))
+        {
+            let next = state.next_start_limits();
+            let ages = books.check_attack_ages(
+                &new_config,
+                (&books, &guard),
+                &state.settings,
+                next.as_ref().ok(),
+            );
+            if !ages.errors.is_empty() {
+                return Ok(validation_failed(ages.errors));
+            }
+            for warning in ages.warnings.into_iter().chain(next.err()) {
+                tracing::warn!(%warning, "correlation playbook limits");
+            }
+        }
+        drop(books);
         if let Err(error) = turn.ensure_request() {
             return Ok(AppError(error).into_response());
         }

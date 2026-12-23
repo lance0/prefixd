@@ -2274,6 +2274,13 @@ dry-run mode. An observing playbook only warns. Startup warns about these
 FlowSpec conflicts instead of disabling other playbooks. For a detector
 that reports only once, [cover its ban window](../how-to/detectors/fastnetmon.md#cover-the-community-ban-window).
 
+For each source with `reports_end: true`, the first matching enforced
+playbook's first step must fit the maximum attack age for each `police` or
+`discard` action, including actions in `rules`. This applies even without
+correlation and in dry-run. Startup, `--check`, reload and saves of either
+playbooks or correlation refuse a longer TTL.
+See [Check playbook TTLs for open attacks](../how-to/upgrading.md#check-playbook-ttls-for-open-attacks).
+
 Reload, checks and playbook saves also check the limits the next start will use in
 `prefixd.yaml` (`timers`, `guardrails` and `blackhole`), and refuse a playbook
 the next start would refuse. Failures say whether the running limits or
