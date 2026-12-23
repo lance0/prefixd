@@ -121,12 +121,16 @@ revoking prefix authority never touches host mitigation
 `set -C` keeps an existing file, which may hold a working token. If the command
 fails, remove the file only if it is empty, then retry.
 
+Install `fnm-hostgroup-pop1.token` as `/etc/prefixd/hostgroup.token` on the
+FastNetMon host, readable only by the script user.
+
 FastNetMon Advanced runs `notify_script_hostgroup_path` with the alert JSON on
 stdin. Its web callback cannot carry a credential, so use a script that adds
-the token and posts the JSON unchanged. This sketch has not been qualified
-against a running FastNetMon Advanced. In particular, FastNetMon's two
-published total-hostgroup examples carry different `attack_uuid` values, and
-its documentation does not say whether an unban repeats its ban's
+the token and posts the JSON unchanged. **Fixture-qualified:** this sketch has
+not been qualified against a running FastNetMon Advanced; its JSON mapping and
+script were tested only with FastNetMon's published total-hostgroup examples.
+In particular, those two published examples carry different `attack_uuid`
+values, and its documentation does not say whether an unban repeats its ban's
 `attack_uuid`. prefixd assumes it does. If it does not, every hostgroup unban
 answers `no_active_mitigation` and nothing is withdrawn early: each rule runs
 until its TTL expires and the controller withdraws it.
@@ -140,8 +144,11 @@ printf 'header = "Authorization: Bearer %s"\n' "$(cat /etc/prefixd/hostgroup.tok
     -H "Content-Type: application/json" --data-binary "$payload"
 ```
 
-Treat `400`, `403` and `422` as final, and never resend a refused prefix as a
-host event. Resend on `503`, which also covers a ban that failed on the database.
+This sketch sends once. In a retrying sender, keep the same `attack_uuid`
+and action on transport failures, `408 request_body_timeout`, `429 rate_limited`
+(wait `retry_after_seconds`), gateway `502`/`504` and transient `503` responses.
+Other `4xx` responses and `internal_error` are final. Never resend a refused
+prefix as a host event.
 
 ### Prefix events from a shim
 
@@ -542,6 +549,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 202 | `awaiting_corroboration` without `mitigation_id` | Group below the effective source count or confidence threshold; `reason` names the failed comparisons | Check `correlation.yaml`, confidence sent by the detector and the group window |
 | 202 | `accepted_no_mitigation` | victim not in the effective inventory | `/etc/prefixd/inventory.yaml` in the controller |
 | 202 | `outgoing_only` without `mitigation_id` | Explicit outgoing report with incoming below one tenth of outgoing in both packets and bits. The event is stored with both rate pairs and `reason`; no rule, group or speaker call was made, and an `event.outgoing_only` alert is sent | [outgoing reports](#outgoing-reports); check the host and its egress. A resend returns `202` and sends no second alert |
+| 202 | `attack_already_ended` without `mitigation_id` | A matching detector end was already stored; no rule was created or extended. A success | check the audit entry naming the ban and, for a matching ID, the unban. Use a fresh event ID for each attack; a resend returns the same answer |
 | 202 | `paused` | automatic mitigations are paused at this POP; the attack ID stays used up after resume | [paused automation](../troubleshooting.md#automatic-mitigations-are-paused) |
 | 202 | `accepted_no_playbook` | policy produced no rule: no playbook matched, or its initial step has no action | effective `playbooks.yaml` |
 | 400 | `validation_failed`, `malformed_json` | invalid event | error text; final |
@@ -550,7 +558,7 @@ instead of `SUCCESS (<code>, status=...)`. Read the response body:
 | 422 | `invalid_body` or a guardrail code such as `safelisted`, `quota_exceeded` | guardrail or VPN scope refused; the event may still be recorded. `details.renewed` names a smaller rule that was renewed instead | the code and error text: safelist, quota, `l3vpn` capability |
 | 429 | `rate_limited`, `retry_after_seconds` | event rate limit | `http.rate_limit`; the script retries after the bounded wait |
 | 409 | `duplicate_event` with `event_outcome`; or a `conflict_*` code | completed duplicate; historical unknown outcome, speaker binding, owner or POP conflict | only a retried ban's `duplicate_event` is interpreted; other conflicts are final |
-| 500 | `internal_error`, `mutation_outcome_unknown` | an unexpected server error, such as a stored row that cannot be decoded | the script does not retry; read the controller log |
+| 500 | `internal_error` | an unexpected server error, such as a stored row that cannot be decoded | the script does not retry; read the controller log |
 | 503 | `storage_unavailable`, `unavailable`, `lookup_unavailable`, `standby`, `fence_lost`, `shutting_down`, `ban_admission_changed`, `automation_changed`, `automation_state_unavailable`, `withdrawal_incomplete`, `withdrawal_unknown` | the database failed or was too slow, controller unavailable, withdrawal incomplete, or a mitigation changed during admission | the script retries the same event ID; inspect the final response if retries exhaust |
 
 `SUCCESS` means prefixd committed mitigation intent (created or extended) and
@@ -561,8 +569,9 @@ installed it. Check `announcement_outcome` and the speaker export state.
 produce `confidence not sent, counts as 0.0;`. A repeat with the same source
 and event ID gets `409` if prefixd saved the outcome, except a stored
 `outgoing_only` report, which answers `202` again with the same status and
-sends no second alert. If the outcome write failed, the ban can be evaluated
-again. Down peers do not prevent prefixd from recording intent; check the
+sends no second alert. An `attack_already_ended` resend also answers `202`
+with the same status and creates no rule. If the outcome write failed, the
+ban can be evaluated again. Down peers do not prevent prefixd from recording intent; check the
 announcement and export separately.
 
 The shipped safelist covers `10.0.0.0/8` and `192.168.0.0/16`; an owned victim
@@ -583,6 +592,10 @@ It picks the reported direction from the larger total pps, or when the two
 pps values differ by less than 1000, from the larger bytes per second; a tie
 is outgoing. `$2` is that direction and `$3` is the chosen side's pps, so on an
 outgoing ban `$3` is outbound and is never sent as incoming `pps`.
+
+The native endpoint applies the same test to `attack_detection_threshold_direction`,
+`total_incoming_pps`, `total_incoming_traffic_bits`, `total_outgoing_pps` and
+`total_outgoing_traffic_bits` on host and total-hostgroup alerts.
 
 An explicit outgoing ban creates no rule only when both:
 `incoming_pps < outgoing_pps / 10` and `incoming_bps < outgoing_bps / 10`.
@@ -674,9 +687,25 @@ FastNetMon reports an attack once and stays silent until its unban, so a rule
 ends at its TTL while the attack may go on. With
 [`reports_end: true`](../../reference/configuration.md#open-attacks) for
 `fastnetmon`, prefixd shows the attack as open until the unban and sends
-`attack.unprotected` when it has no rule. New installs have the setting. It does
-not keep the rule alive, so a playbook TTL should
-[cover `ban_time`](#cover-the-community-ban-window).
+`attack.unprotected` when it has no rule. New installs have the setting; existing
+installs add it to the source in `correlation.yaml`:
+
+```yaml
+sources:
+  fastnetmon:
+    weight: 1.0
+    type: detector
+    confidence_mapping: {}
+    reports_end: true
+```
+
+`reports_end` is per source, works with correlation off, and applies to both the
+script's `POST /v1/events` and the native endpoint's ban. `prefixd --check` prints
+the effective setting and maximum ages. It does not keep the rule alive, so a
+playbook TTL should [cover `ban_time`](#cover-the-community-ban-window). An
+attack without an end closes at the longer of the two
+`timers.open_attack_max_age_seconds` values: six hours from receipt by default
+for both police and discard. The rule still ends at its TTL.
 
 The script can deliver a report up to ten minutes late. prefixd counts the age
 from the time it receives the ban, and an unban ends every attack that is stored
@@ -686,9 +715,9 @@ script cancels a waiting ban when the unban arrives, so this needs a request tha
 was already on its way.
 
 A FastNetMon restart loses its bans without sending unbans. Such an attack stays
-open until the next unban for the same victim or its maximum age.
-`fastnetmon-hostgroup` cannot have the setting yet: an unban without a known ban
-is not stored.
+open until the next unban for the same victim or its maximum age; the rule is not
+extended. `fastnetmon-hostgroup` cannot have the setting yet: an unban without a
+known ban is not stored, and its configuration is refused.
 
 ### Idempotency
 
@@ -991,8 +1020,11 @@ receive `403`, and a legacy shared bearer to receive `401`. All three must leave
 no event, mitigation or FRR rule behind. Each run records the installed
 FastNetMon, `curl` and `jq` package versions.
 
-FastNetMon Advanced is not qualified; the receipt lists the open items and
-the manual procedure.
+**Fixture-qualified:** FastNetMon Advanced is not qualified against a live
+system; the native host JSON mapping is tested with locally built payloads
+following FastNetMon's published field names, and the total-hostgroup mapping
+with the published JSON examples. The receipt lists the open items and the
+manual procedure.
 
 ## Troubleshooting
 
@@ -1033,8 +1065,10 @@ tail -f /var/log/prefixd-fastnetmon.log
    script log and map its `status` with the table under [Ban Flow](#ban-flow).
    `awaiting_corroboration` means the group is below its thresholds and its
    `reason` names which comparison failed; update older scripts that omit
-   confidence. `accepted_no_mitigation` means the victim is unowned and
-   `accepted_no_playbook` means no playbook matched.
+   confidence. `accepted_no_mitigation` means the victim is unowned,
+   `accepted_no_playbook` means no playbook matched, and
+   `attack_already_ended` means a matching detector end was already stored;
+   use a fresh event ID for each attack.
 5. **Unban says `NO_MITIGATION`**: nothing that `fastnetmon` created for the
    victim is live on this POP; it may have expired, been withdrawn, or been
    created by another source.
