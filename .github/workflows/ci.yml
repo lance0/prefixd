@@ -67,6 +67,7 @@ jobs:
   # arm64; pull requests stay amd64 only.
   test-suite:
     name: Test (${{ matrix.suite.name }}, ${{ matrix.arch }})
+    timeout-minutes: 45
     needs: scope
     if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
