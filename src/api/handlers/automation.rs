@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::api::auth::{AuthPrincipal, require_role};
-use crate::domain::{AutomationControl, Mitigation, OperatorRole, PausedEvent};
+use crate::domain::{AttackPolicy, AutomationControl, Mitigation, OperatorRole, PausedEvent};
 use crate::error::{ApiErrorCode, PrefixdError};
 use crate::fence::Turn;
 
@@ -150,8 +150,47 @@ pub struct AutomationReview {
     pub expiring_soon: Vec<ReviewMitigation>,
     /// Active mitigations whose detector unban waits for the end of its hold.
     pub deferred_unbans: Vec<ReviewMitigation>,
+    /// How many rules of open attacks ended during this pause.
+    pub unprotected_attacks_total: u64,
+    /// The 100 that ended last. A rule past its deadline counts as ended.
+    pub unprotected_attacks: Vec<UnprotectedAttack>,
     /// What resume does not do.
     pub notice: String,
+}
+
+/// An open attack (ADR 045) and one rule that it lost, with what a manual
+/// mitigation needs.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct UnprotectedAttack {
+    pub event_id: Uuid,
+    pub source: String,
+    pub victim_ip: String,
+    pub vector: String,
+    pub opened_at: DateTime<Utc>,
+    pub mitigation_id: Uuid,
+    pub rule_ended_at: DateTime<Utc>,
+    #[serde(rename = "match")]
+    pub match_criteria: crate::domain::MatchCriteria,
+    pub action_type: crate::domain::ActionType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rate_bps: Option<u64>,
+}
+
+impl From<crate::domain::LostRule> for UnprotectedAttack {
+    fn from(lost: crate::domain::LostRule) -> Self {
+        Self {
+            event_id: lost.event_id,
+            source: lost.source,
+            victim_ip: lost.rule.victim_ip,
+            vector: lost.vector,
+            opened_at: lost.opened_at,
+            mitigation_id: lost.rule.mitigation_id,
+            rule_ended_at: lost.rule_ended_at,
+            match_criteria: lost.rule.match_criteria,
+            action_type: lost.rule.action_type,
+            rate_bps: lost.rule.action_params.rate_bps,
+        }
+    }
 }
 
 /// This POP's state, read within `deadline`.
@@ -408,12 +447,22 @@ pub async fn review_automation(
         } else {
             Default::default()
         };
-        Ok::<_, PrefixdError>((control, events, repo.active_mitigations_for_pop(pop).await?))
+        let lost = match control.paused_at.filter(|_| control.paused) {
+            Some(paused_at) => {
+                let policy =
+                    AttackPolicy::new(&state.settings, &*state.correlation_config.read().await);
+                repo.lost_rules(pop, &policy, paused_at, state.clock.now(), REVIEW_EVENTS)
+                    .await?
+            }
+            None => Default::default(),
+        };
+        let active = repo.active_mitigations_for_pop(pop).await?;
+        Ok::<_, PrefixdError>((control, events, lost, active))
     };
     let result = tokio::time::timeout_at(deadline, reads)
         .await
         .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded));
-    let (control, (total, events), active) = match result {
+    let (control, (total, events), (lost_total, lost), active) = match result {
         Ok(read) => read,
         Err(error) => {
             // A partial review would hide events that resume does not bring back.
@@ -443,6 +492,8 @@ pub async fn review_automation(
         active_mitigations: active.len(),
         expiring_soon: select(&|mitigation| mitigation.expires_at <= soon),
         deferred_unbans: select(&|mitigation| mitigation.deferred_by.is_some()),
+        unprotected_attacks_total: lost_total,
+        unprotected_attacks: lost.into_iter().map(Into::into).collect(),
         notice: RESUME_NOTICE.into(),
     })
     .into_response())

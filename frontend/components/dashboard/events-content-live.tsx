@@ -6,7 +6,7 @@ import { WithDetails } from "@/components/dashboard/details"
 import { EventDetailPanel, EventPanelById } from "@/components/dashboard/event-detail-panel"
 import { ExportButton, Filters, List, Name, SelectFilter, SINCE_OPTIONS, SinceFilter, sinceTime, TextFilter, type Column, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
-import { Confidence, ReportRate, ReportResult } from "@/components/dashboard/report-parts"
+import { AttackNow, Confidence, ReportRate, ReportResult } from "@/components/dashboard/report-parts"
 import { Address } from "@/components/dashboard/rule-parts"
 import { useCorrelationConfig } from "@/hooks/use-api"
 import { useList, type ListSource } from "@/hooks/use-list"
@@ -18,8 +18,12 @@ import { detectorSources } from "@/lib/detector-sources"
 import { OUTCOMES, REFUSED_OUTCOMES, REPORT_CSV, reportCsvRow } from "@/lib/report"
 import { VECTOR_OPTIONS, vectorName, type Names } from "@/lib/rule-row"
 
-const FILTERS = ["q", "outcome", "vector", "source", "since"] as const
+const FILTERS = ["q", "outcome", "attack", "vector", "source", "since"] as const
 const CHOICES = { since: SINCE_OPTIONS }
+
+const OPEN_ATTACK_OPTIONS: Option[] = [
+  { value: "", label: "All reports" }, { value: "all,some,none,unknown", label: "Open attacks" }, { value: "none,unknown", label: "Open without a rule" },
+]
 
 const OUTCOME_OPTIONS: Option[] = [
   { value: "", label: "All results" }, { value: REFUSED_OUTCOMES, label: "Any refusal or failure" },
@@ -40,16 +44,16 @@ function sourceOf({ since, ...query }: Record<(typeof FILTERS)[number], string>)
   }
 }
 
-const queryOf = (query: Pick<EventQuery, "q" | "outcome" | "vector" | "source">): EventQuery => ({
-  q: query.q || undefined, outcome: query.outcome || undefined, vector: query.vector || undefined, source: query.source || undefined,
+const queryOf = (query: Pick<EventQuery, "q" | "outcome" | "attack" | "vector" | "source">): EventQuery => ({
+  q: query.q || undefined, outcome: query.outcome || undefined, attack: query.attack || undefined, vector: query.vector || undefined, source: query.source || undefined,
 })
 
 const columnsOf = (names: Names): Column<Event>[] => [
-  { label: "Result", className: "w-60", cell: (event) => <ReportResult event={event} /> },
+  { label: "Result", className: "w-60", cell: (event) => <><ReportResult event={event} /><AttackNow event={event} /></> },
   {
     label: "Address", isMain: true, cell: (event) => <Address>{event.victim_ip}</Address>, says: (event) => `${vectorName(event.vector)}, ${event.source}`,
     after: (event) => <span className="truncate text-muted-foreground @max-2xl:hidden">{names.byAddress.get(event.victim_ip)?.service}</span>,
-    below: (event) => <><ReportResult event={event} /><span className="shrink-0"><ReportRate event={event} /></span></>,
+    below: (event) => <>{event.attack && event.attack.state !== "ended" ? <AttackNow event={event} /> : <ReportResult event={event} />}<span className="shrink-0"><ReportRate event={event} /></span></>,
   },
   { label: "Attack", className: "w-40 max-w-40 @max-3xl:hidden", cell: (event) => <Name>{vectorName(event.vector)}</Name> },
   { label: "Detector", className: "w-36 max-w-36 @max-4xl:hidden", cell: (event) => <Name>{event.source}</Name> },
@@ -79,6 +83,7 @@ export function EventsContentLive() {
       <Filters onClear={isFiltered ? clear : null}>
         <TextFilter key={cleared} label="Search reports" placeholder="Address or ID" value={values.q} onChange={(q, isStep) => change({ q }, isStep)} />
         <SelectFilter label="Result" value={values.outcome} options={OUTCOME_OPTIONS} onChange={(outcome) => change({ outcome })} />
+        <SelectFilter label="Open attacks" value={values.attack} options={OPEN_ATTACK_OPTIONS} onChange={(attack) => change({ attack })} />
         <SelectFilter label="Attack" value={values.vector} options={VECTOR_OPTIONS} onChange={(vector) => change({ vector })} />
         <SelectFilter label="Detector" value={values.source} options={[{ value: "", label: "All detectors" }, ...detectors.map((value) => ({ value, label: value }))]} onChange={(source) => change({ source })} />
         <SinceFilter value={values.since} onChange={(since) => change({ since })} />

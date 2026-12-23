@@ -228,7 +228,9 @@ call or router rule is made; the dashboard shows the same records.
   `error: "required field 'victim_ip' missing from payload"`, storing nothing.
 - **Cleared alarm:** set `IsActive: false`; the template omits it and `root_path`
   selects nothing, so HTTP 400 `code: "validation_failed"`, `error: "invalid request:
-  no events extracted from payload"`, storing nothing. Keep both guards.
+  no events extracted from payload"`, storing nothing. Keep both guards. The recipe
+  sends no unban, so leave
+  [`reports_end`](../../reference/configuration.md#open-attacks) out for this source.
 - **Subnet:** set `IP_dst` to `203.0.113.0/24`; HTTP 200 `processed: 0`, `failed: 1`,
   per-event `code: "validation_failed"`, `error: "invalid IP address in victim_ip"`,
   storing nothing.
