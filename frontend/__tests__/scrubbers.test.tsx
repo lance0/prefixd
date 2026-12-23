@@ -553,14 +553,14 @@ describe("scrubber re-arm and access", () => {
     expect(screen.getByText("Active")).toHaveAttribute("data-tone", "ok")
   })
 
-  it("does not show the raw code for a peer without a session and does not count it as a router", async () => {
+  it("names a router without a session in plain words and still counts it", async () => {
     const peers = [committed("192.0.2.2"), notEstablished("192.0.2.3")]
 
     await render({ rows: [{ ...active, export_observation: { observed_at: "2030-01-01T00:00:00Z", peers } }] })
 
     const table = await screen.findByRole("list", { name: "What was sent to the routers" })
 
-    expect(table.closest("li")?.querySelector("summary")).toHaveTextContent("Sent to: 1 of 1 router")
+    expect(table.closest("li")?.querySelector("summary")).toHaveTextContent("Sent to: 1 of 2 routers")
 
     expect(within(table).getByText("192.0.2.2")).toBeInTheDocument()
     expect(within(table).getByText("192.0.2.3")).toBeInTheDocument()

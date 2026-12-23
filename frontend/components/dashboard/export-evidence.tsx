@@ -23,7 +23,6 @@ interface Answer {
 /** What the last read says. An old or failed one says nothing about now. */
 function answerOf(evidence: BlackholeExportEvidence, noun: string): Answer {
   const { status, historical, warning, peers, counts } = evidence
-  const established = peers.filter(({ disposition }) => disposition !== "not_established")
 
   if (status === "error") return { tone: "warn", lead: "Export unknown", rest: `The last read failed${evidence.error ? `: ${evidence.error}` : ""}. Export is unknown, not empty.` }
 
@@ -33,7 +32,7 @@ function answerOf(evidence: BlackholeExportEvidence, noun: string): Answer {
     case "observed":
       return warning
         ? { tone: "bad", lead: "Exported to no peer", rest: `No Established peer has this ${noun} in its Adj-RIB-Out, so no router is sent it. ${warning.message} (${warning.reason})` }
-        : { tone: counts.committed > 0 ? "ok" : "warn", lead: `Committed to ${counts.committed} of ${established.length} Established peer${established.length === 1 ? "" : "s"}`, rest: null }
+        : { tone: counts.committed > 0 ? "ok" : "warn", lead: `Committed to ${counts.committed} of ${peers.length} Established peer${peers.length === 1 ? "" : "s"}`, rest: null }
     case "no_local_route":
       return { tone: "warn", lead: "No local route on the speaker", rest: `The speaker holds no local route for this ${noun}, so it is exported to no peer. Reconciliation adds it again; check the repair errors if this stays.` }
     case "unsupported":
@@ -77,7 +76,7 @@ export function ExportEvidence({ evidence, now, kind = "blackhole", level }: {
                   <span className="font-mono text-[13px] wrap-anywhere">{peer.peer_address}</span>
                   <span className="flex items-center gap-2"><StatusDot tone={isPast ? "muted" : state.tone} />{state.label}</span>
                 </p>
-                {peer.disposition !== "committed" && peer.disposition !== "not_established" && (peer.reason || peer.explain_code || peer.detail) ? (
+                {peer.disposition !== "committed" && (peer.reason || peer.explain_code || peer.detail) ? (
                   <p className="text-muted-foreground wrap-anywhere">{peer.detail ? `${peer.detail} ` : ""}<span className="font-mono text-xs">{[peer.reason, peer.explain_code].filter(Boolean).join(" · ")}</span></p>
                 ) : null}
               </li>

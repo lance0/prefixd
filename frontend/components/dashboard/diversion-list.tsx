@@ -22,10 +22,9 @@ function exportWords(observation: DiversionExportObservation | null | undefined,
   if (!observation) return { text: "not known yet", isKnown: false }
 
   if (isOld || observation.error) return { text: "not known now", isKnown: false }
-  const established = observation.peers.filter(({ disposition }) => disposition !== "not_established")
-  const sent = established.filter(({ disposition }) => disposition === "committed").length
+  const sent = observation.peers.filter(({ disposition }) => disposition === "committed").length
 
-  return established.length === 0 ? { text: "no router", isKnown: false } : { text: `${sent} of ${established.length} ${established.length === 1 ? "router" : "routers"}`, isKnown: sent > 0 }
+  return observation.peers.length === 0 ? { text: "no router", isKnown: false } : { text: `${sent} of ${observation.peers.length} ${observation.peers.length === 1 ? "router" : "routers"}`, isKnown: sent > 0 }
 }
 
 /** Each leg keeps its own evidence. After a failed read it is about the past, never empty or current. */

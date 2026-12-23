@@ -136,15 +136,6 @@ describe("proof", () => {
     expect(values(rule, given)["Held by the speaker"]).toBe(`Yes, a matching ruleWho added it is not checked, so the same rule from another program counts too. Seen in: ${name}.`)
   })
 
-  it("does not count a peer without a session as one that can have the rule", () => {
-    const peers: BlackholeExportEvidence["peers"] = [
-      ...exported.peers,
-      { peer_address: "192.0.2.3", disposition: "not_established", reason: "not_established", explain_code: "", detail: "", advertised_path_id: 0 },
-    ]
-
-    expect(values({ ...rule, export_evidence: { ...exported, peers } })["Exported to peers"]).toBe("1 of 2, edge1")
-  })
-
   it("names no list for a blackhole, which is in none", () => {
     const held = values({ ...rule, action_type: "blackhole", export_evidence: exported })["Held by the speaker"]
     expect(held).toBe("Yes, a matching ruleWho added it is not checked, so the same rule from another program counts too.")
