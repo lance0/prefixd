@@ -63,10 +63,10 @@ async function setup(dryRun = false, routingScope?: string) {
   controller.route("POST", "/v1/diversions/preview", () => json(result(dryRun)))
   controller.route("POST", "/v1/diversions", () => json({ ...result(dryRun).candidate, status: dryRun ? "simulated" : "active" }, 202))
   renderApp(<ScrubbersContent />, { url: "/scrubbers" })
-  await screen.findByText("New diversion")
-  await choose(screen.getByRole("combobox", { name: "Profile" }), "a")
-  fireEvent.change(screen.getByLabelText("Victim host CIDR"), { target: { value: "203.0.113.20/32" } })
-  fireEvent.change(screen.getByLabelText("Source prefix (optional)"), { target: { value: "198.51.100.0/24" } })
+  fireEvent.click(await screen.findByRole("button", { name: "Divert traffic" }))
+  await choose(screen.getByRole("combobox", { name: "Scrubber" }), "a")
+  fireEvent.change(screen.getByLabelText("Address"), { target: { value: "203.0.113.20/32" } })
+  fireEvent.change(screen.getByLabelText("Only from (optional)"), { target: { value: "198.51.100.0/24" } })
   fireEvent.change(screen.getByLabelText("Destination ports (optional)"), { target: { value: "443" } })
   fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Investigated attack" } })
 }
@@ -78,10 +78,10 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
     const confirm = await screen.findByRole("checkbox", { name: "I confirm this traffic match and scrubber target." })
 
-    expect(screen.getByRole("button", { name: "Create diversion" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "Start diversion" })).toBeDisabled()
     expect(controller.calls("POST", "/v1/diversions")).toHaveLength(0)
     fireEvent.click(confirm)
-    fireEvent.click(screen.getByRole("button", { name: "Create diversion" }))
+    fireEvent.click(screen.getByRole("button", { name: "Start diversion" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/diversions")).toHaveLength(1))
     const sent = JSON.parse(controller.calls("POST", "/v1/diversions")[0].body ?? "{}")
 
@@ -97,10 +97,20 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
     controller.route("POST", "/v1/diversions/preview", () => pending.promise)
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/diversions/preview")).toHaveLength(1))
-    fireEvent.change(screen.getByLabelText("Victim host CIDR"), { target: { value: "203.0.113.21/32" } })
+    fireEvent.change(screen.getByLabelText("Address"), { target: { value: "203.0.113.21/32" } })
     await act(async () => { pending.resolve(json(result())) })
     await settle()
     expect(screen.queryByRole("checkbox", { name: "I confirm this traffic match and scrubber target." })).not.toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/diversions")).toHaveLength(0)
+  })
+
+  it.each([[false, true], [true, false]])("does not start when armed=%s and ready=%s, also after the confirmation", async (armed, ready) => {
+    await setup()
+    controller.route("GET", "/v1/scrubbers", () => json(profiles(armed, ready)))
+    fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
+    fireEvent.click(await screen.findByRole("checkbox", { name: "I confirm this traffic match and scrubber target." }))
+    expect(await screen.findByText("The scrubber is not ready and armed, so it can't start now.")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Start diversion" })).toBeDisabled()
     expect(controller.calls("POST", "/v1/diversions")).toHaveLength(0)
   })
 
@@ -110,7 +120,7 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
     fireEvent.click(await screen.findByRole("checkbox", { name: "I confirm this traffic match and scrubber target." }))
     expect(screen.getByRole("button", { name: "Record simulation" })).toBeEnabled()
     fireEvent.click(screen.getByRole("button", { name: "Record simulation" }))
-    await screen.findByText("Simulation recorded; no speaker mutation sent.")
+    await screen.findByText("Simulation recorded. Nothing was sent to the speaker.")
     expect(controller.calls("POST", "/v1/scrubbers/a/arm")).toHaveLength(0)
   })
 
@@ -131,16 +141,16 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
   })
 
   it.each([
-    ["Victim host CIDR", "203.0.113.20", "Diversion needs one host. Use 203.0.113.20/32."],
-    ["Victim host CIDR", "203.0.113.0/24", "Diversion needs one host. Use 203.0.113.0/32."],
-    ["Victim host CIDR", "203.0.113.20/24", "Diversion needs one host. Use 203.0.113.20/32."],
-    ["Victim host CIDR", "2001:db8::20/64", "Diversion needs one host. Use 2001:db8::20/128."],
-    ["Source prefix (optional)", "198.51.100.1/24", "Host bits are set. Use 198.51.100.0/24 to match that network."],
-    ["Source prefix (optional)", "2001:db8::/64", "Source prefix must match the victim's address family."],
+    ["Address", "203.0.113.20", "Diversion needs one host. Use 203.0.113.20/32."],
+    ["Address", "203.0.113.0/24", "Diversion needs one host. Use 203.0.113.0/32."],
+    ["Address", "203.0.113.20/24", "Diversion needs one host. Use 203.0.113.20/32."],
+    ["Address", "2001:db8::20/64", "Diversion needs one host. Use 2001:db8::20/128."],
+    ["Only from (optional)", "198.51.100.1/24", "Host bits are set. Use 198.51.100.0/24 to match that network."],
+    ["Only from (optional)", "2001:db8::/64", "It must be of the same kind as the address, IPv4 or IPv6."],
     ["Destination ports (optional)", "80, http", "Comma-separated ports, 0-65535."],
-    ["Lifetime in seconds", "3601", "Lifetime must be a whole number from 1 to 3600 seconds. The profile may allow less."],
-    ["Lifetime in seconds", "0", "Lifetime must be a whole number from 1 to 3600 seconds. The profile may allow less."],
-    ["Reason", "   ", "A reason is required for the audit log."],
+    ["Ends after, in seconds", "3601", "Enter a whole number from 1 to 3600. The scrubber can allow less."],
+    ["Ends after, in seconds", "0", "Enter a whole number from 1 to 3600. The scrubber can allow less."],
+    ["Reason", "   ", "Enter a reason. It is kept in the log of changes."],
   ])("refuses %s %j before any preview request", async (label, value, message) => {
     await setup()
     const input = screen.getByLabelText(label)
@@ -159,16 +169,17 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/scrubbers", () => json(profiles(true, true)))
     controller.route("GET", "/v1/diversions", () => json([]))
     renderApp(<ScrubbersContent />, { url: "/scrubbers" })
-    fireEvent.click(await screen.findByRole("button", { name: "Preview diversion" }))
-    expect(await screen.findByText("Select a scrubber profile.")).toBeInTheDocument()
-    expect(screen.getByRole("combobox", { name: "Profile" })).toHaveAttribute("aria-invalid", "true")
+    fireEvent.click(await screen.findByRole("button", { name: "Divert traffic" }))
+    fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
+    expect(await screen.findByText("Choose a scrubber.")).toBeInTheDocument()
+    expect(screen.getByRole("combobox", { name: "Scrubber" })).toHaveAttribute("aria-invalid", "true")
     await settle()
     expect(controller.calls("POST", "/v1/diversions/preview")).toHaveLength(0)
   })
 
   it("accepts a one-second lifetime, as the controller does", async () => {
     await setup()
-    fireEvent.change(screen.getByLabelText("Lifetime in seconds"), { target: { value: "1" } })
+    fireEvent.change(screen.getByLabelText("Ends after, in seconds"), { target: { value: "1" } })
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/diversions/preview")).toHaveLength(1))
     expect(JSON.parse(controller.calls("POST", "/v1/diversions/preview")[0].body ?? "{}").ttl_seconds).toBe(1)
@@ -177,20 +188,20 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
   it("focuses the first invalid field on an invalid submit", async () => {
     await setup()
     fireEvent.change(screen.getByLabelText("Destination ports (optional)"), { target: { value: "http" } })
-    fireEvent.change(screen.getByLabelText("Victim host CIDR"), { target: { value: "203.0.113.20" } })
+    fireEvent.change(screen.getByLabelText("Address"), { target: { value: "203.0.113.20" } })
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
-    await waitFor(() => expect(screen.getByLabelText("Victim host CIDR")).toHaveFocus())
+    await waitFor(() => expect(screen.getByLabelText("Address")).toHaveFocus())
   })
 
   it("shows a field's error after it loses focus, not while typing", async () => {
     await setup()
-    const victim = screen.getByLabelText("Victim host CIDR")
+    const victim = screen.getByLabelText("Address")
 
     fireEvent.change(victim, { target: { value: "203.0" } })
-    expect(screen.queryByText(/Enter a host CIDR/)).not.toBeInTheDocument()
+    expect(screen.queryByText(/Enter one address with its length/)).not.toBeInTheDocument()
     expect(victim).toHaveAttribute("aria-invalid", "false")
     fireEvent.blur(victim)
-    expect(await screen.findByText(/Enter a host CIDR/)).toBeInTheDocument()
+    expect(await screen.findByText(/Enter one address with its length/)).toBeInTheDocument()
     expect(victim).toHaveAttribute("aria-invalid", "true")
   })
 
@@ -220,16 +231,16 @@ describe("manual scrubber workflow", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/scrubbers", () => json(configured))
     controller.route("GET", "/v1/diversions", () => json([]))
     renderApp(<ScrubbersContent />, { url: "/scrubbers" })
-    await screen.findByText("New diversion")
-    await choose(screen.getByRole("combobox", { name: "Profile" }), "a")
-    fireEvent.change(screen.getByLabelText("Victim host CIDR"), { target: { value: "203.0.113.20/32" } })
-    fireEvent.change(screen.getByLabelText("Source prefix (optional)"), { target: { value: "198.51.100.0/24" } })
+    fireEvent.click(await screen.findByRole("button", { name: "Divert traffic" }))
+    await choose(screen.getByRole("combobox", { name: "Scrubber" }), "a")
+    fireEvent.change(screen.getByLabelText("Address"), { target: { value: "203.0.113.20/32" } })
+    fireEvent.change(screen.getByLabelText("Only from (optional)"), { target: { value: "198.51.100.0/24" } })
     fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Investigated attack" } })
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
-    expect(await screen.findByText("A TCP diversion through this profile cannot select a source prefix.")).toBeInTheDocument()
-    fireEvent.change(screen.getByLabelText("Source prefix (optional)"), { target: { value: "" } })
+    expect(await screen.findByText("This scrubber takes no TCP diversion for only one source.")).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText("Only from (optional)"), { target: { value: "" } })
     await choose(screen.getByRole("combobox", { name: "Protocol" }), "Any")
-    expect(await screen.findByText("This profile's return leg needs a protocol. Choose TCP or UDP.")).toBeInTheDocument()
+    expect(await screen.findByText("The return leg of this scrubber needs a protocol. Choose TCP or UDP.")).toBeInTheDocument()
     await settle()
     expect(controller.calls("POST", "/v1/diversions/preview")).toHaveLength(0)
   })
@@ -282,7 +293,7 @@ describe("diversion withdrawal", () => {
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "Attack subsided" } })
     fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw diversion" }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
-    await waitFor(() => expect(screen.getByText("Outstanding diversions")).toHaveFocus())
+    await waitFor(() => expect(screen.getByText("Diverted now")).toHaveFocus())
   })
 
   it("sends the typed reason once on confirm", async () => {
@@ -292,7 +303,7 @@ describe("diversion withdrawal", () => {
 
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "  Attack subsided  " } })
     fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw diversion" }))
-    await screen.findByText("Withdrawal requested. Victim exclusion remains until local absence is confirmed.")
+    await screen.findByText("The diversion is being withdrawn. Traffic can still be diverted until the speaker confirms that the rule is gone.")
     expect(mutations()).toHaveLength(1)
     expect(controller.calls("POST", "/v1/diversions/operation-1/withdraw")).toHaveLength(1)
     expect(JSON.parse(controller.calls("POST", "/v1/diversions/operation-1/withdraw")[0].body ?? "")).toEqual({ reason: "Attack subsided" })
@@ -320,7 +331,7 @@ describe("diversion withdrawal", () => {
     controller.route("GET", "/v1/diversions", () => refresh.promise)
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "Attack subsided" } })
     fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw diversion" }))
-    await screen.findByText("Withdrawal requested. Victim exclusion remains until local absence is confirmed.")
+    await screen.findByText("The diversion is being withdrawn. Traffic can still be diverted until the speaker confirms that the rule is gone.")
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     refresh.resolve(json([{ ...active, status: "withdrawing" }]))
     await settle()
@@ -357,7 +368,68 @@ describe("diversion withdrawal", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw diversion" }))
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(shown)
     expect(screen.getByText("203.0.113.20/32 → 192.0.2.99 · a@v1")).toBeInTheDocument()
-    expect(screen.queryByText("Withdrawal requested. Victim exclusion remains until local absence is confirmed.")).not.toBeInTheDocument()
+    expect(screen.queryByText("The diversion is being withdrawn. Traffic can still be diverted until the speaker confirms that the rule is gone.")).not.toBeInTheDocument()
+  })
+})
+
+describe("the page of the scrubbers", () => {
+  const off = () => json({ enabled: false, profiles: {}, configuration: [] })
+
+  it("says what a scrubber is when none is set up, without an empty list", async () => {
+    await render({ scrubbers: off, rows: [] })
+    expect(await screen.findByText("No scrubber is set up")).toBeVisible()
+    expect(screen.getByRole("link", { name: /^How to set up a scrubber/ })).toHaveAttribute("href", expect.stringContaining("scrubber-diversion.md"))
+    expect(screen.queryByRole("button", { name: "Divert traffic" })).not.toBeInTheDocument()
+    expect(screen.queryByText("Diverted now")).not.toBeInTheDocument()
+    expect(screen.queryByText("Scrubbers", { selector: "h2" })).not.toBeInTheDocument()
+  })
+
+  it("still shows a diversion from before the scrubbers were turned off", async () => {
+    await render({ scrubbers: off })
+    expect(await screen.findByRole("button", { name: "Withdraw 203.0.113.20/32" })).toBeInTheDocument()
+  })
+
+  it("does not say that nothing is diverted when the diversions could not be read without a scrubber", async () => {
+    signIn(controller, "credentials", operatorResponse("admin"))
+    controller.route("GET", "/v1/scrubbers", off)
+    controller.route("GET", "/v1/diversions", () => failure(500))
+    renderApp(<ScrubbersContent />, { url: "/scrubbers" })
+    expect(await screen.findByText("Unable to load diversions")).toBeVisible()
+  })
+
+  it("names the customer, who started it and why", async () => {
+    controller.route("GET", "/v1/config/inventory", () => json({ customers: [{ customer_id: "acme", name: "Acme Hosting", prefixes: [], services: [] }], total_customers: 1, total_services: 0, total_assets: 0, loaded_at: "2026-12-23T08:00:00Z" }))
+    await render({ rows: [{ ...active, customer_id: "acme", actor: "alice", reason: "Large flood", created_at: new Date(Date.now() - 300_000).toISOString() }] })
+    await waitFor(() => expect(document.getElementById("diversion-operation-1")).toHaveTextContent(/Acme Hosting.*started [45]m ago by alice: Large flood/))
+  })
+
+  it("shows a state that it does not know as unknown", async () => {
+    // SAFETY: a newer controller can send a state that this version does not know.
+    await render({ rows: [{ ...active, status: "partially_returned" as ScrubberDiversion["status"] }] })
+    expect(await screen.findByText("Unknown state: partially_returned")).toHaveAttribute("data-tone", "warn")
+  })
+
+  it("closes the form without sending anything, and gives the focus back", async () => {
+    await setup()
+    fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
+    await screen.findByRole("checkbox", { name: "I confirm this traffic match and scrubber target." })
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+    expect(screen.queryByLabelText("Address")).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole("button", { name: "Divert traffic" })).toHaveFocus())
+    fireEvent.click(screen.getByRole("button", { name: "Divert traffic" }))
+    expect(screen.getByLabelText("Address")).toHaveValue("")
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
+    expect(controller.calls("POST", "/v1/diversions")).toHaveLength(0)
+  })
+
+  it("closes the form after the diversion was saved", async () => {
+    await setup()
+    fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
+    fireEvent.click(await screen.findByRole("checkbox", { name: "I confirm this traffic match and scrubber target." }))
+    fireEvent.click(screen.getByRole("button", { name: "Start diversion" }))
+    expect(await screen.findByText("The diversion of 203.0.113.20/32 is saved. Its state is below.")).toBeVisible()
+    expect(screen.queryByLabelText("Address")).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByText("Diverted now")).toHaveFocus())
   })
 })
 
@@ -369,7 +441,7 @@ describe("scrubber re-arm and access", () => {
 
     await waitFor(() => expect(rearm).toBeEnabled())
     fireEvent.click(rearm)
-    await screen.findByText("Profile a re-armed. New intent requires a separate confirmation.")
+    await screen.findByText("a is armed again. Nothing is diverted by that.")
     expect(controller.calls("POST", "/v1/scrubbers/a/arm")).toHaveLength(1)
     expect(JSON.parse(controller.calls("POST", "/v1/scrubbers/a/arm")[0].body ?? "")).toEqual({ revision: "v1" })
   })
@@ -388,11 +460,9 @@ describe("scrubber re-arm and access", () => {
   it.each(["viewer", "operator"] as const)("shows the %s role profiles and diversions read-only and offers no mutation", async role => {
     await render({ role, armed: false })
     expect(await screen.findByText("203.0.113.20/32 → 192.0.2.99 · a@v1")).toBeInTheDocument()
-    expect(screen.getByText("Fresh readiness")).toBeInTheDocument()
-    expect(screen.getByText("Read-only")).toBeInTheDocument()
-    expect(screen.getByText("Re-arm, preview, creation and withdrawal require an administrator.")).toBeInTheDocument()
-    expect(screen.queryByText("New diversion")).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: /Withdraw|Re-arm|Preview/ })).not.toBeInTheDocument()
+    expect(screen.getByText("Ready, not armed")).toBeInTheDocument()
+    expect(screen.getByText("Only an admin can arm a scrubber, or start and withdraw a diversion.")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /Withdraw|Re-arm|Preview|Divert/ })).not.toBeInTheDocument()
     await settle()
     expect(mutations()).toHaveLength(0)
   })
@@ -401,8 +471,9 @@ describe("scrubber re-arm and access", () => {
     await render({ armed: false })
     expect(await screen.findByRole("button", { name: "Withdraw 203.0.113.20/32" })).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Re-arm a" })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "Divert traffic" }))
     expect(screen.getByRole("button", { name: "Preview diversion" })).toBeInTheDocument()
-    expect(screen.queryByText("Read-only")).not.toBeInTheDocument()
+    expect(screen.queryByText(/^Only an admin can arm/)).not.toBeInTheDocument()
   })
 
   it("anchors each diversion row for links from Mitigations and IP history", async () => {
@@ -415,8 +486,8 @@ describe("scrubber re-arm and access", () => {
     await render({ scrubbers: () => failure(500) })
     const alert = await screen.findByRole("alert")
 
-    expect(alert).toHaveTextContent("Unable to load scrubber profiles")
-    expect(alert).toHaveTextContent("Profile readiness and arm state are unknown.")
+    expect(alert).toHaveTextContent("Unable to load the scrubbers")
+    expect(alert).toHaveTextContent("Whether they are ready or armed is not known.")
     expect(screen.queryByRole("button", { name: /Re-arm/ })).not.toBeInTheDocument()
   })
 
@@ -426,7 +497,7 @@ describe("scrubber re-arm and access", () => {
     controller.route("GET", "/v1/diversions", () => failure(500))
     renderApp(<ScrubbersContent />, { url: "/scrubbers" })
     expect(await screen.findByRole("alert")).toHaveTextContent("Unable to load diversions")
-    expect(screen.queryByText("No outstanding diversion intent.")).not.toBeInTheDocument()
+    expect(screen.queryByText("Nothing is diverted")).not.toBeInTheDocument()
   })
 
   it("shows loading rows until profiles and diversions arrive", async () => {
@@ -437,30 +508,30 @@ describe("scrubber re-arm and access", () => {
     controller.route("GET", "/v1/scrubbers", () => scrubbers.promise)
     controller.route("GET", "/v1/diversions", () => rows.promise)
     renderApp(<ScrubbersContent />, { url: "/scrubbers" })
-    expect(await screen.findByRole("status", { name: "Loading scrubber profiles" })).toBeInTheDocument()
+    expect(await screen.findByRole("status", { name: "Loading the scrubbers" })).toBeInTheDocument()
     expect(screen.getByRole("status", { name: "Loading diversions" })).toBeInTheDocument()
     expect(screen.getByRole("heading", { level: 1, name: "Scrubbers" })).toBeInTheDocument()
-    expect(screen.queryByText("No outstanding diversion intent.")).not.toBeInTheDocument()
+    expect(screen.queryByText("Nothing is diverted")).not.toBeInTheDocument()
     await act(async () => { scrubbers.resolve(json(profiles(true, true))); rows.resolve(json([])) })
-    expect(await screen.findByText("No outstanding diversion intent.")).toBeInTheDocument()
+    expect(await screen.findByText("Nothing is diverted")).toBeInTheDocument()
     expect(screen.queryByRole("status", { name: "Loading diversions" })).not.toBeInTheDocument()
   })
 
-  it("shows readiness and arm state as status pills", async () => {
+  it("says in words whether a scrubber is ready and armed", async () => {
     await render({ armed: false, ready: true, rows: [] })
-    expect(await screen.findByText("Fresh readiness")).toHaveAttribute("data-tone", "success")
-    expect(screen.getByText("Unarmed")).toHaveAttribute("data-tone", "warning")
+    expect(await screen.findByText("Ready, not armed")).toHaveAttribute("data-tone", "warn")
+    expect(screen.getByText(/^Until an admin arms it again/)).toBeInTheDocument()
   })
 
   it("counts down to expiry in the display time zone instead of a raw timestamp", async () => {
     const expiresAt = new Date(Date.now() + 10 * 60_000 + 30_000).toISOString()
 
     await render({ rows: [{ ...active, expires_at: expiresAt }] })
-    const line = await screen.findByText(/Local intent observed/)
+    const line = await screen.findByText(/The speaker has the rule/)
 
-    expect(line).toHaveTextContent(/Expires in 10m · \d{2} \w{3} \d{2}:\d{2}:\d{2} UTC/)
+    expect(line).toHaveTextContent(/It ends by itself in 10m, at \d{2} \w{3} \d{2}:\d{2}:\d{2} UTC/)
     expect(line).not.toHaveTextContent(expiresAt)
-    expect(screen.getByText("Active")).toHaveAttribute("data-tone", "success")
+    expect(screen.getByText("Active")).toHaveAttribute("data-tone", "ok")
   })
 
   it("shows retained rows as historical after a failed diversions refresh", async () => {
@@ -470,37 +541,35 @@ describe("scrubber re-arm and access", () => {
     controller.route("GET", "/v1/scrubbers", () => json(profiles(true, true)))
     controller.route("GET", "/v1/diversions", () => json([{ ...active, export_observation: { observed_at: "2030-01-01T00:00:00Z", peers } }]))
     const view = renderApp(<ScrubbersContent />, { url: "/scrubbers" })
-    const table = await screen.findByRole("table", { name: "Peer export" })
+    const table = await screen.findByRole("list", { name: "What was sent to the routers" })
 
     expect(within(table).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "success")
     controller.route("GET", "/v1/diversions", () => failure(500))
     await act(async () => { await view.mutate()("scrubber-diversions").catch(() => {}) })
-    expect(await screen.findByText("Scrubber observations could not be refreshed. Current state is unknown.")).toBeInTheDocument()
-    const stale = screen.getByRole("table", { name: "Peer export" })
+    expect(await screen.findByText("The scrubbers could not be read again, so their state now is not known.")).toBeInTheDocument()
+    const stale = screen.getByRole("list", { name: "What was sent to the routers, when last read" })
 
-    expect(within(stale).getByRole("columnheader", { name: "Export at observation" })).toBeInTheDocument()
     expect(within(stale).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "neutral")
-    expect(screen.getByText(/Historical observation from/)).toHaveTextContent("Current export is unknown: the diversions refresh failed")
-    expect(screen.getByText("Active")).toHaveAttribute("data-tone", "neutral")
-    expect(screen.getByText(/At the last read: Local intent observed/)).toBeInTheDocument()
+    expect(screen.getByText(/This is what was seen at/)).toHaveTextContent("Now it is not known: the diversions could not be read again")
+    expect(screen.getByText("Active when last read")).toHaveAttribute("data-tone", "muted")
+    expect(screen.getByText(/At the last read: The speaker has the rule/)).toBeInTheDocument()
     expect(screen.getByRole("button", { name: "Withdraw 203.0.113.20/32" })).toBeEnabled()
   })
 
   it("never presents a failed first export read as a successful empty observation", async () => {
     await render({ rows: [{ ...active, export_observation: { observed_at: "2030-01-01T00:00:00Z", peers: [], error: "export inventory unsupported" } }] })
-    expect(await screen.findByText("No peers from a successful export observation are retained.")).toBeInTheDocument()
-    expect(screen.queryByText("The last complete observation listed no peers.")).not.toBeInTheDocument()
-    expect(screen.getByText("Export unknown")).toHaveAttribute("data-tone", "warning")
+    expect(await screen.findByText("No router from an earlier, complete read is kept.")).toBeInTheDocument()
+    expect(screen.queryByText("The last complete read listed no router.")).not.toBeInTheDocument()
+    expect(screen.getByText("Not known now")).toHaveAttribute("data-tone", "warning")
   })
 
   it("labels export evidence from a failed read as historical in a per-peer table", async () => {
     const peers = [committed("192.0.2.2")]
 
     await render({ rows: [{ ...active, export_observation: { observed_at: "2030-01-01T00:00:00Z", peers, error: "scrubber export observation timed out" } }] })
-    expect(await screen.findByText(/Historical observation from .*Current export is unknown: scrubber export observation timed out/)).not.toHaveTextContent("2030-01-01T00:00:00Z")
-    const table = screen.getByRole("table", { name: "Peer export" })
+    expect(await screen.findByText(/This is what was seen at .*Now it is not known: scrubber export observation timed out/)).not.toHaveTextContent("2030-01-01T00:00:00Z")
+    const table = screen.getByRole("list", { name: "What was sent to the routers, when last read" })
 
-    expect(within(table).getByRole("columnheader", { name: "Export at observation" })).toBeInTheDocument()
     expect(within(table).getByText("192.0.2.2")).toBeInTheDocument()
     expect(within(table).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "neutral")
   })
@@ -512,16 +581,16 @@ describe("scrubber re-arm and access", () => {
 
     await render({ rows: [{ ...row, status: "active", export_observation: { observed_at: "2030-01-01T00:00:00Z", peers: inbound }, return_export_observation: { observed_at: "2030-01-01T00:00:05Z", peers: returned, error: "scrubber export observation timed out" } }] })
     expect(await screen.findByText("Return leg: destination any · src 203.0.113.20/32 · protocol 6 · src ports 443 · flags SYN+ACK → 192.0.2.99 · community 64496:100")).toBeInTheDocument()
-    expect(screen.getByText(/Both legs observed locally/)).toHaveTextContent(/Expires in .* · 01 Jan 2030 00:00:00 UTC/)
-    const inboundTable = screen.getByRole("table", { name: "Inbound leg peer export" })
-    const returnTable = screen.getByRole("table", { name: "Return leg peer export" })
+    expect(screen.getByText(/The speaker has the rules for both directions/)).toHaveTextContent(/It ends by itself in .*, at 01 Jan 2030 00:00:00 UTC/)
+    const inboundTable = screen.getByRole("list", { name: "Way in, to the scrubber" })
+    const returnTable = screen.getByRole("list", { name: "Way back, the answers of the address, when last read" })
 
     expect(within(inboundTable).getByText("192.0.2.2")).toBeInTheDocument()
     expect(within(inboundTable).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "success")
     expect(within(inboundTable).queryByText("192.0.2.3")).not.toBeInTheDocument()
     expect(within(returnTable).getByText("192.0.2.3")).toBeInTheDocument()
     expect(within(returnTable).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "neutral")
-    expect(screen.getByText(/Historical observation from/)).toHaveTextContent("Historical observation from 01 Jan 2030 00:00:05 UTC. Current export is unknown: scrubber export observation timed out")
+    expect(screen.getByText(/This is what was seen at/)).toHaveTextContent("This is what was seen at 01 Jan 2030 00:00:05 UTC. Now it is not known: scrubber export observation timed out")
     const dialog = await openWithdraw()
 
     expect(dialog).toHaveTextContent("and its return leg destination any · src 203.0.113.20/32")
@@ -536,7 +605,7 @@ describe("scrubber re-arm and access", () => {
 
     expect(screen.getByText("Return leg: destination any · src 203.0.113.20/32 · protocol 6 · src ports 443 · flags SYN+ACK → 192.0.2.99 · community 64496:100 · peers 192.0.2.3")).toBeInTheDocument()
     fireEvent.click(confirm)
-    fireEvent.click(screen.getByRole("button", { name: "Create diversion" }))
+    fireEvent.click(screen.getByRole("button", { name: "Start diversion" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/diversions")).toHaveLength(1))
     const sent = JSON.parse(controller.calls("POST", "/v1/diversions")[0].body ?? "{}")
 
@@ -550,8 +619,8 @@ describe("scrubber re-arm and access", () => {
 
     configured.configuration.push({ id: "b", revision: "v2", ipv4_target: "192.0.2.99", ipv6_target: null, return_leg: { router_peers: ["192.0.2.3"], policy_binding: "client-side-v1", export_community: "64496:100", tcp_flags: "syn_ack" } })
     await render({ rows: [], scrubbers: () => json(configured) })
-    expect(await screen.findByText("Return leg for TCP: peers 192.0.2.3 · community 64496:100 · SYN+ACK only")).toBeInTheDocument()
-    expect(screen.getByText("Inbound direction only")).toBeInTheDocument()
+    expect(await screen.findByText("peers 192.0.2.3 · community 64496:100 · SYN+ACK only")).toBeInTheDocument()
+    expect(screen.getByText("Only the traffic to the address goes through it")).toBeInTheDocument()
   })
 })
 
@@ -641,13 +710,13 @@ describe("VPN diversion boundary", { timeout: 10_000 }, () => {
     const preview = vpnResult("ipv4")
     controller.route("POST", "/v1/vpn/diversions/preview", () => json(preview))
     controller.route("POST", "/v1/vpn/diversions", () => json({ ...preview.candidate, status: "active" }, 202))
-    expect(screen.getByText("Requested routing scope: TRANSIT")).toBeInTheDocument()
+    expect(screen.getByText("In the routing table TRANSIT.")).toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: "Preview diversion" }))
     const confirm = await screen.findByRole("checkbox", { name: "I confirm this traffic match and scrubber target." })
 
-    expect(screen.getByText("Confirmed routing scope: TRANSIT")).toBeInTheDocument()
+    expect(screen.getByText("In the routing table TRANSIT, as confirmed by the controller.")).toBeInTheDocument()
     fireEvent.click(confirm)
-    fireEvent.click(screen.getByRole("button", { name: "Create diversion" }))
+    fireEvent.click(screen.getByRole("button", { name: "Start diversion" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/vpn/diversions")).toHaveLength(1))
     expect(JSON.parse(controller.calls("POST", "/v1/vpn/diversions")[0].body ?? "{}").scope).toBe("TRANSIT")
     expect(controller.calls("POST", "/v1/diversions/preview")).toHaveLength(0)
