@@ -4,8 +4,8 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { mitigationTargetHref } from "@/lib/destination"
 import { decisionReason } from "@/lib/decision"
-import { usePathname, useRouter, useSearchParams } from "next/navigation"
-import { Ban, Eye, Search, ShieldPlus, Filter, RefreshCw, XCircle, Plus, Download, Trash2 } from "lucide-react"
+import { useRouter, useSearchParams } from "next/navigation"
+import { Ban, Eye, Search, ShieldPlus, Filter, RefreshCw, XCircle, Download, Trash2 } from "lucide-react"
 import { Checkbox } from "@/components/ui/checkbox"
 import { StatusBadge } from "@/components/dashboard/status-badge"
 import { OriginTag } from "@/components/dashboard/status-pill"
@@ -40,15 +40,13 @@ import {
 } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { downloadCsv } from "@/lib/csv"
-import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
-import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-dialog"
-import { FlowSpecRuleDialog } from "@/components/dashboard/flowspec-rule-dialog"
+import { WithdrawConfirmDialog, WithdrawnRule, withdrawTitle } from "@/components/dashboard/withdraw-confirm-dialog"
 import { describeMatch, destinationPortTitle } from "@/components/dashboard/flowspec-preview"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { formatBps, formatRelative, formatTimeRemaining } from "@/lib/format"
 import { useTimeFormat } from "@/components/time-zone-provider"
-import { subscribeMitigateNow } from "@/lib/mitigate-now"
+import { openAddRule } from "@/lib/add-rule"
 
 // Offer only statuses new admissions produce, plus withdrawing for rows whose
 // durable withdrawal is still pending. Live rows are active and legacy escalated;
@@ -226,9 +224,7 @@ interface MitigationsContentLiveProps {
 export function MitigationsContentLive({ initialSearch }: MitigationsContentLiveProps = {}) {
   const { formatTime } = useTimeFormat()
   const router = useRouter()
-  const pathname = usePathname()
   const searchParams = useSearchParams()
-  const mitigateRequested = searchParams.get("mitigate") === "true"
   // `?status=all` opens with no status filter, like a deep-link search.
   const allStatuses = searchParams.get("status") === "all" || (initialSearch && validSearch(initialSearch))
   const [statusFilters, setStatusFilters] = useState<string[]>(allStatuses ? [] : ["active"])
@@ -242,10 +238,6 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
   const [withdrawTarget, setWithdrawTarget] = useState<Mitigation | null>(null)
   const withdrawTrigger = useRef<HTMLButtonElement | null>(null)
   const searchInput = useRef<HTMLInputElement | null>(null)
-  const mitigateNowButton = useRef<HTMLButtonElement | null>(null)
-  const [mitigateNowOpen, setMitigateNowOpen] = useState(mitigateRequested)
-  const [blackholeOpen, setBlackholeOpen] = useState(false)
-  const [ruleOpen, setRuleOpen] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [bulkWithdrawOpen, setBulkWithdrawOpen] = useState(false)
   const [bulkWithdrawError, setBulkWithdrawError] = useState<string | null>(null)
@@ -391,20 +383,6 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
       return retained.length === previous.size ? previous : new Set(retained)
     })
   }, [bulkWithdrawOpen, mitigations, selectableIds])
-
-  useEffect(() => subscribeMitigateNow(() => setMitigateNowOpen(true)), [])
-
-  // Consume a deep link once, so Back doesn't reopen a dismissed form.
-  useEffect(() => {
-    if (!mitigateRequested) return
-
-    setMitigateNowOpen(true)
-
-    const remaining = new URLSearchParams(searchParams)
-    remaining.delete("mitigate")
-    const query = remaining.toString()
-    router.replace(`${pathname}${query ? `?${query}` : ""}${window.location.hash}`, { scroll: false })
-  }, [mitigateRequested, pathname, router, searchParams])
 
   const toggleSelectAll = () => {
     if (allSelected) {
@@ -785,8 +763,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
       )}
 
       <section aria-label="Mitigations" className="overflow-hidden rounded-md border bg-card">
-        <div className="flex items-center gap-2 border-b p-3">
-          <div className="relative min-w-0 flex-1">
+        <div className="flex items-center gap-2 border-b p-3 max-md:flex-wrap">
+          <div className="relative min-w-0 flex-1 max-md:basis-full">
             <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
             <Input
               ref={searchInput}
@@ -811,26 +789,14 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
           </div>
           {permissions.canWithdraw && (
             <Button
-              ref={mitigateNowButton}
-              size="sm"
-              className="h-9 shrink-0"
-              onClick={() => setMitigateNowOpen(true)}
-              aria-label="Mitigate now"
-            >
-              <Plus className="size-4" aria-hidden="true" />
-              <span className="hidden sm:inline">Mitigate now</span>
-            </Button>
-          )}
-          {permissions.canWithdraw && (
-            <Button
               variant="outline"
               size="sm"
               className="h-9 shrink-0"
-              onClick={() => setRuleOpen(true)}
-              aria-label="Create FlowSpec rule"
+              onClick={() => openAddRule("rule")}
+              aria-label="Add a custom rule"
             >
               <ShieldPlus className="size-4" aria-hidden="true" />
-              <span className="hidden sm:inline">Rule</span>
+              <span className="hidden sm:inline">Custom rule</span>
             </Button>
           )}
           {permissions.isAdmin && (
@@ -838,8 +804,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
               variant="outline"
               size="sm"
               className="h-9 shrink-0 text-destructive"
-              onClick={() => setBlackholeOpen(true)}
-              aria-label="Blackhole a host"
+              onClick={() => openAddRule("blackhole")}
+              aria-label="Blackhole an address"
             >
               <Ban className="size-4" aria-hidden="true" />
               <span className="hidden sm:inline">Blackhole</span>
@@ -1035,7 +1001,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                         <Link
                           href={mitigationTargetHref(mitigation)}
                           onClick={(e) => e.stopPropagation()}
-                          className="break-all rounded-sm font-mono font-medium hover:underline"
+                          className="inline-block min-w-32 break-all rounded-sm font-mono font-medium hover:underline"
                         >
                           {mitigation.victim_ip}
                         </Link>
@@ -1174,14 +1140,8 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
       <WithdrawConfirmDialog
         open={!!withdrawTarget}
         onClose={resetSingleDialog}
-        title="Withdraw mitigation"
-        description={<>
-          Request withdrawal for <span className="font-mono font-semibold">{withdrawTarget?.dst_prefix || withdrawTarget?.victim_ip}</span>
-          {withdrawTarget?.vpn_scope ? <> in <span className="font-mono">{formatRoutingScope(withdrawTarget.vpn_scope)}</span></> : null}
-          {withdrawTarget?.src_prefix ? <> from source <span className="font-mono">{withdrawTarget.src_prefix}</span></> : null}
-          {" "}({withdrawTarget?.action_type}).
-          Local completion is recorded in the audit log. Router convergence and traffic filtering are not verified here.
-        </>}
+        title={withdrawTitle(withdrawTarget)}
+        description={withdrawTarget && <WithdrawnRule rule={withdrawTarget} />}
         reasonPlaceholder="e.g., False positive, attack subsided"
         pendingStatus="Waiting for local withdrawal completion..."
         confirmDisabled={withdrawal.confirmDisabled}
@@ -1195,12 +1155,14 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
       <WithdrawConfirmDialog
         open={bulkWithdrawOpen}
         onClose={() => closeBulkDialog()}
-        title="Withdraw selected mitigations"
-        description={<>
-          Request withdrawal of <span className="font-semibold">{bulkActionableCount}</span> FlowSpec
-          {bulkActionableCount === 1 ? " rule" : " rules"}. Local completion is recorded in the audit log.
-          Router convergence and traffic filtering are not verified here.
-        </>}
+        title={bulkTargets.length === 1 ? "Withdraw the selected rule?" : `Withdraw ${bulkTargets.length} rules?`}
+        keepLabel={bulkOutcomes.size > 0 ? "Close" : "Keep rules"}
+        description={
+          <p>
+            prefixd stops asking routers to apply {bulkActionableCount === 1 ? "one rule" : `${bulkActionableCount} rules`}.
+            Rules may still be active on the router until each deletion is confirmed. Router convergence and traffic filtering are not verified here.
+          </p>
+        }
         reasonPlaceholder="e.g., False positive wave, incident resolved"
         submitLabel={bulkSubmitLabel}
         pendingStatus="Waiting for local withdrawal completion..."
@@ -1253,7 +1215,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         {bulkTargets.length > 0 && (
           <section className="mt-4">
             <div className="mb-1 flex items-center justify-between gap-2">
-              <h3 className="text-sm font-medium">Selected mitigations</h3>
+              <h3 className="font-semibold">Selected rules</h3>
               <span className="text-xs tabular-nums text-muted-foreground">{bulkTargets.length} selected</span>
             </div>
             <ul
@@ -1303,9 +1265,6 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
         )}
       </WithdrawConfirmDialog>
 
-      {permissions.canWithdraw && <FlowSpecRuleDialog open={mitigateNowOpen} onOpenChange={setMitigateNowOpen} canSourceOnly={permissions.isAdmin} fromPlaybook fallbackFocus={mitigateNowButton} />}
-      {permissions.canWithdraw && <FlowSpecRuleDialog open={ruleOpen} onOpenChange={setRuleOpen} canSourceOnly={permissions.isAdmin} />}
-      {permissions.isAdmin && <BlackholeDialog open={blackholeOpen} onOpenChange={setBlackholeOpen} />}
     </div>
   )
 }

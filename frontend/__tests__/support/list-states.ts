@@ -18,7 +18,7 @@ export const loaded = (mitigations: Mitigation[]) => ({ query }: { query: URLSea
 }
 
 export const paginationEvents: Event[] = Array.from({ length: 41 }, (_, index) => ({
-  event_id: `event-${index + 1}`, external_event_id: null,
+  event_id: `event-${index + 1}`, external_event_id: null, action: "ban",
   source: index === 0 ? "suricata" : "fastnetmon",
   event_timestamp: new Date(Date.UTC(2026, 9, 22, 12) - index * 1000).toISOString(),
   ingested_at: new Date(Date.UTC(2026, 9, 22, 12) - index * 1000).toISOString(),

@@ -4,7 +4,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { FlowSpecRuleDialog, validateRule, toRequest, type RuleForm } from "@/components/dashboard/flowspec-rule-dialog"
 import { createSourceOnlyVpn, createVpnFlowSpec, DEFAULT_REQUEST_TIMEOUT_MS, parseFlowSpecAdmissionPreview, type JsonValue, type VpnScopeSnapshot } from "@/lib/api"
 import { compactDestinationPorts, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
-import { deferred, json, renderApp, settle, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
+import { inToast, deferred, json, renderApp, settle, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 const scope: VpnScopeSnapshot = { name: "TRANSIT", identity: { family: "ipv4", rd: "64500:40" }, route_targets: ["64500:777"] }
@@ -118,7 +118,7 @@ describe("VPN admission boundary", () => {
     await waitFor(() => expect(router.push).toHaveBeenCalledWith("/mitigations/vpn-warning"))
     expect(controller.calls("POST", "/v1/vpn/mitigations")).toHaveLength(1)
     expect(controller.calls("POST", "/v1/vpn/mitigations/preview")).toHaveLength(1)
-    expect(await screen.findByText("Destination belongs to no customer; rule saved")).toBeInTheDocument()
+    expect(await screen.findByText("Destination belongs to no customer; rule saved", inToast)).toBeInTheDocument()
   })
 
   it("shows a refused VPN admission reason and sends no create", async () => {

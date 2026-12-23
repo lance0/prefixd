@@ -1,9 +1,9 @@
 "use client"
 
-import { useRef, useState, type FormEvent, type RefObject } from "react"
+import { useRef, useState, type FormEvent } from "react"
 import { useRouter } from "next/navigation"
-import { RefreshCw, ShieldPlus } from "lucide-react"
-import { toast } from "sonner"
+import { ChevronRight, RefreshCw } from "lucide-react"
+import { toast } from "@/components/ui/toast"
 import {
   Dialog,
   DialogContent,
@@ -18,11 +18,15 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { useConfigPlaybooks, useConfigSettings } from "@/hooks/use-api"
+import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { apiErrorMessage, createMitigation, createVpnFlowSpec, createSourceOnlyVpn, previewVpnFlowSpec, previewSourceOnlyVpn, readVpnScopes, formatRoutingScope, previewFlowSpecAdmission, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type SourceOnlyVpnRequest, type VpnScopePolicy, type CreateFlowSpecRequest, type FlowSpecAdmissionPreview, type JsonValue, type ConfigPlaybook } from "@/lib/api"
 import { parseDestination } from "@/lib/destination"
 import { playbookMode } from "@/lib/playbook-mode"
+import { durationWords, ruleWords } from "@/lib/rule-words"
+import { cn } from "@/lib/utils"
 import { formatFlowSpecRule } from "./flowspec-preview"
+import { Field, FieldError, Section, Submitting } from "./form-parts"
 import { StatusPill } from "./status-pill"
 
 const PROTOCOLS = ["udp", "tcp", "icmp", "icmpv6", "any"] as const
@@ -447,10 +451,10 @@ interface FlowSpecRuleDialogProps {
   onOpenChange: (open: boolean) => void
   /** Source-only rules deny every destination in a VRF and require an administrator. */
   canSourceOnly?: boolean
-  /** Mitigate now: start from the first general playbook for a chosen attack vector. */
+  /** Start from the first general playbook for a chosen attack vector. */
   fromPlaybook?: boolean
-  /** Opened without a trigger (shortcut, palette, deep link): focus here on close. */
-  fallbackFocus?: RefObject<HTMLElement | null>
+  /** Opened without a trigger (shortcut, search, link): focus here on close. */
+  fallbackFocus?: () => HTMLElement | null
 }
 
 /**
@@ -482,6 +486,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   // undefined = no confirmation; null = confirmation without a preview (global unchecked error).
   const [pendingPreview, setPendingPreview] = useState<FlowSpecAdmissionPreview | null | undefined>(undefined)
   const [isChecking, setIsChecking] = useState(false)
+  const [moreOpen, setMoreOpen] = useState(false)
   const admissionGeneration = useRef(0)
 
   const scopes = readVpnScopes(settings?.settings)
@@ -514,7 +519,9 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     return request
   }
 
-  const preview = (form.sourceOnly || destination?.networkAligned) && matchValid ? formatFlowSpecRule({
+  const ttl = Number(form.ttl)
+
+  const rule = (form.sourceOnly || destination?.networkAligned) && matchValid && form.action !== "" ? {
     vpn_scope: selectedSnapshot,
     dst_prefix: form.sourceOnly ? "" : destination?.prefix ?? "",
     src_prefix: request.src_prefix ? parseDestination(request.src_prefix)?.prefix : undefined,
@@ -526,7 +533,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     action_type: form.action,
     rate_bps: form.action === "police" ? Number(form.rateBps) : null,
     dscp: form.action === "mark" ? Number(form.dscp) : undefined,
-  }) : null
+  } : null
 
   const shown = (field: keyof RuleForm) => (submitted || touched.has(field) ? errors[field] : undefined)
 
@@ -664,7 +671,10 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
       reset()
       navigating.current = true
       onOpenChange(false)
-      router.push(`/mitigations/${mitigation.mitigation_id}`)
+      const href = `/mitigations/${mitigation.mitigation_id}`
+
+      // The form can be open over a page with unsaved changes.
+      if (confirmLeave(href)) router.push(href)
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Failed to create rule")
       // The controller's reason, verbatim: it names the guardrail that refused the rule.
@@ -784,13 +794,31 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     await createRule(pendingPreview)
   }
 
-  const fieldError = (field: keyof RuleForm, id: string) => {
-    const message = shown(field)
-
-    return message ? <p id={`${id}-error`} className="text-xs text-destructive">{message}</p> : null
-  }
-
   const describedBy = (field: keyof RuleForm, id: string) => (shown(field) ? `${id}-error` : undefined)
+
+  // A field that is set or refused must be in view.
+  const hasMoreMatches = form.srcPrefix !== "" || form.srcPorts !== "" || form.lengthMin !== "" || form.lengthMax !== "" || form.nonFirstFragments
+
+  const sourcePrefix = (
+    <Field
+      id="fs-src-prefix"
+      label={`Source prefix${form.sourceOnly ? " (required)" : " (optional)"}`}
+      error={shown("srcPrefix")}
+      help={`${form.sourceOnly ? `Requires /${scopePolicy?.min_source_prefix_length} or narrower; TTL ≤ ${scopePolicy?.max_source_only_ttl_seconds}s. ` : ""}Requires source prefix matching to be enabled.`}
+    >
+      <Input
+        id="fs-src-prefix"
+        placeholder="198.51.100.0/24"
+        value={form.srcPrefix}
+        onChange={(e) => update("srcPrefix", e.target.value)}
+        aria-invalid={Boolean(shown("srcPrefix"))}
+        aria-describedby={["fs-src-prefix-help", describedBy("srcPrefix", "fs-src-prefix")].filter(Boolean).join(" ")}
+        className="font-mono"
+        spellCheck={false}
+        autoComplete="off"
+      />
+    </Field>
+  )
 
   return (
     <Dialog
@@ -803,7 +831,6 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
       }}
     >
       <DialogContent
-        className="max-h-[90dvh] overflow-y-auto bg-card sm:max-w-lg"
         initialFocus={() => {
           const active = document.activeElement
           navigating.current = false
@@ -817,373 +844,340 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
           if (navigating.current) return false
 
           const opener = returnFocus.current
-          const target = opener?.isConnected && !opener.matches(":disabled") ? opener : fallbackFocus?.current
+          const target = opener?.isConnected && !opener.matches(":disabled") ? opener : fallbackFocus?.()
 
           return target ?? null
         }}
+        className="max-w-4xl"
       >
-        <form onSubmit={handleSubmit} noValidate className="grid gap-4">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-balance text-sm">
-              <ShieldPlus className="size-4 text-muted-foreground" aria-hidden="true" />
-              {fromPlaybook ? "Mitigate now" : "Create FlowSpec rule"}
-            </DialogTitle>
-            <DialogDescription className="text-pretty text-xs">
-              {fromPlaybook ? "Start from the first general enforced playbook for the attack vector, then adjust the rule. It is created as a manual mitigation, audited under your account. " : ""}
-              Define the traffic match and action. The controller checks ownership, safelists
-              and deployment guardrails before saving intent.
+        <form onSubmit={handleSubmit} noValidate className="grid gap-5">
+          <DialogHeader className="pr-8">
+            <DialogTitle>{fromPlaybook ? "Add rule" : "Add a custom rule"}</DialogTitle>
+            <DialogDescription>
+              Added as a manual rule, audited under your account. The controller checks ownership, safelists and limits before it saves the rule.
             </DialogDescription>
           </DialogHeader>
 
-          {fromPlaybook ? <div className="space-y-1.5">
-            <Label htmlFor="fs-vector">Attack vector</Label>
-            <NativeSelect
-              id="fs-vector"
-              disabled={!playbooks}
-              value={vector}
-              aria-describedby="fs-vector-help"
-              onChange={(event) => chooseVector(event.target.value)}
-            >
-              <NativeSelectOption value="" disabled>
-                {playbooks ? "Select vector…" : playbooksError ? "Playbooks unavailable" : "Loading playbooks…"}
-              </NativeSelectOption>
-              {MITIGATE_NOW_VECTORS.map((entry) => <NativeSelectOption key={entry.value} value={entry.value}>{entry.label}</NativeSelectOption>)}
-            </NativeSelect>
-            <p id="fs-vector-help" className="text-xs text-muted-foreground" aria-live="polite">
-              {playbooksError ? "Playbooks could not be loaded. Set the rule fields directly."
-                : appliedPrefill && !appliedCurrent
-                  ? "The playbook match changed after fields were filled; those fields were not updated. Choose the vector again to update them."
-                  : appliedCurrent && prefill?.playbook ? `Protocol, action, rate and TTL from playbook ${prefill.playbook}, unless you change them. Destination ports stay as entered.`
-                    : "Sets protocol, action, rate and TTL from the first general enforced playbook for this vector. Observing playbooks and those limited to a source, customer, service or attack size are skipped."}
-            </p>
-            {prefill?.note ? <p className="text-xs text-warning">{prefill.note}</p> : null}
-          </div> : null}
+          <div className="grid items-start gap-6 md:grid-cols-[minmax(0,1fr)_19rem]">
+            <div className="grid gap-6">
+              {fromPlaybook ? (
+                <Field
+                  id="fs-vector"
+                  label="Attack vector"
+                  help={playbooksError ? "Playbooks could not be loaded. Set the rule fields directly."
+                    : appliedPrefill && !appliedCurrent
+                      ? "The playbook match changed after fields were filled; those fields were not updated. Choose the vector again to update them."
+                      : appliedCurrent && prefill?.playbook ? `Protocol, action, rate and TTL from playbook ${prefill.playbook}, unless you change them. Destination ports stay as entered.`
+                        : "Fills in protocol, action, rate and TTL from the first general enforcing playbook for this vector."}
+                >
+                  <NativeSelect
+                    id="fs-vector"
+                    className="w-full"
+                    disabled={!playbooks}
+                    value={vector}
+                    aria-describedby="fs-vector-help"
+                    onChange={(event) => chooseVector(event.target.value)}
+                  >
+                    <NativeSelectOption value="" disabled>
+                      {playbooks ? "Select vector…" : playbooksError ? "Playbooks unavailable" : "Loading playbooks…"}
+                    </NativeSelectOption>
+                    {MITIGATE_NOW_VECTORS.map((entry) => <NativeSelectOption key={entry.value} value={entry.value}>{entry.label}</NativeSelectOption>)}
+                  </NativeSelect>
+                  {prefill?.note ? <p className="text-xs text-warning">{prefill.note}</p> : null}
+                </Field>
+              ) : null}
 
-          {Object.keys(scopes).length > 0 || scopeName !== "global" ? <div className="space-y-1.5">
-            <Label htmlFor="fs-scope">Routing scope</Label>
-            <NativeSelect
-              id="fs-scope"
-              value={scopeName}
-              aria-invalid={Boolean(shown("routingScope"))}
-              aria-describedby={describedBy("routingScope", "fs-scope")}
-              onChange={(event) => {
-                const value = event.target.value
-                invalidateAdmission()
-                setForm((prev) => ({ ...prev, routingScope: value, action: value === "global" && prev.action === "mark" ? "discard" : prev.action, sourceOnly: false, confirmDestinationAny: false }))
-              }}
-            >
-              <NativeSelectOption value="global">Global</NativeSelectOption>
-              {Object.entries(scopes).map(([name, policy]) => <NativeSelectOption key={name} value={name}>{name} (VPN{policy.family === "ipv4" ? "v4" : "v6"})</NativeSelectOption>)}
-            </NativeSelect>
-            {selectedSnapshot ? <p className="break-words font-mono text-xs">{formatRoutingScope(selectedSnapshot)}</p> : null}
-            {fieldError("routingScope", "fs-scope")}
-            {scopePolicy && canSourceOnly ? <div className="flex items-center gap-2">
-              <Checkbox id="fs-source-only" checked={form.sourceOnly === true} disabled={!scopePolicy.allow_source_only} onCheckedChange={(checked) => {
-                invalidateAdmission()
-                setForm((prev) => ({ ...prev, action: checked === true && prev.action === "mark" ? "discard" : prev.action, sourceOnly: checked === true, confirmDestinationAny: false, victimIp: "", dstPorts: "", srcPorts: "", nonFirstFragments: false, lengthMin: "", lengthMax: "", ttl: String(scopePolicy.max_source_only_ttl_seconds) }))
-              }} />
-              <Label htmlFor="fs-source-only">Source-only rule (destination: any)</Label>
-            </div> : null}
-            {scopePolicy && !canSourceOnly ? <p className="text-xs text-muted-foreground">Source-only rules require an administrator.</p> : null}
-            {scopePolicy && canSourceOnly && !scopePolicy.allow_source_only ? <p className="text-xs text-muted-foreground">Source-only rules are disabled for this scope.</p> : null}
-          </div> : null}
+              <Section title="Traffic to match">
+                {Object.keys(scopes).length > 0 || scopeName !== "global" ? (
+                  <Field id="fs-scope" label="Routing scope" error={shown("routingScope")}>
+                    <NativeSelect
+                      id="fs-scope"
+                      className="w-full"
+                      value={scopeName}
+                      aria-invalid={Boolean(shown("routingScope"))}
+                      aria-describedby={describedBy("routingScope", "fs-scope")}
+                      onChange={(event) => {
+                        const value = event.target.value
+                        invalidateAdmission()
+                        setForm((prev) => ({ ...prev, routingScope: value, action: value === "global" && prev.action === "mark" ? "discard" : prev.action, sourceOnly: false, confirmDestinationAny: false }))
+                      }}
+                    >
+                      <NativeSelectOption value="global">Global</NativeSelectOption>
+                      {Object.entries(scopes).map(([name, policy]) => <NativeSelectOption key={name} value={name}>{name} (VPN{policy.family === "ipv4" ? "v4" : "v6"})</NativeSelectOption>)}
+                    </NativeSelect>
+                    {selectedSnapshot ? <p className="font-mono text-xs wrap-anywhere">{formatRoutingScope(selectedSnapshot)}</p> : null}
+                    {scopePolicy && canSourceOnly ? (
+                      <div className="flex items-center gap-2">
+                        <Checkbox id="fs-source-only" checked={form.sourceOnly === true} disabled={!scopePolicy.allow_source_only} onCheckedChange={(checked) => {
+                          invalidateAdmission()
+                          setForm((prev) => ({ ...prev, action: checked === true && prev.action === "mark" ? "discard" : prev.action, sourceOnly: checked === true, confirmDestinationAny: false, victimIp: "", dstPorts: "", srcPorts: "", nonFirstFragments: false, lengthMin: "", lengthMax: "", ttl: String(scopePolicy.max_source_only_ttl_seconds) }))
+                        }} />
+                        <Label htmlFor="fs-source-only">Source-only rule (destination: any)</Label>
+                      </div>
+                    ) : null}
+                    {scopePolicy && !canSourceOnly ? <p className="text-xs text-muted-foreground">Source-only rules require an administrator.</p> : null}
+                    {scopePolicy && canSourceOnly && !scopePolicy.allow_source_only ? <p className="text-xs text-muted-foreground">Source-only rules are disabled for this scope.</p> : null}
+                  </Field>
+                ) : null}
 
-          {!form.sourceOnly ? <div className="space-y-1.5">
-            <Label htmlFor="fs-ip">Destination IP or CIDR</Label>
-            <Input
-              id="fs-ip"
-              placeholder="203.0.113.10 or 203.0.112.0/22"
-              value={form.victimIp}
-              onChange={(e) => update("victimIp", e.target.value)}
-              aria-invalid={Boolean(shown("victimIp"))}
-              aria-describedby={["fs-ip-help", describedBy("victimIp", "fs-ip")].filter(Boolean).join(" ")}
-              className="h-9 font-mono"
-              spellCheck={false}
-              autoComplete="off"
-            />
-            <p id="fs-ip-help" className="text-xs text-muted-foreground">
-              Subnets require explicitly relaxed prefix bounds and one configured customer prefix covering the entire range.
-            </p>
-            {fieldError("victimIp", "fs-ip")}
-          </div> : <div className="space-y-2 rounded-md border border-warning/50 p-3 text-xs">
-            <p>Destination: any. This rule affects traffic from the selected source to every destination in this VRF, including safelisted destinations.</p>
-            <p>The controller protects safelisted and infrastructure source ranges. Receiver acceptance and enforcement require platform qualification.</p>
-            <div className="flex items-start gap-2">
-              <Checkbox id="fs-confirm-any" checked={form.confirmDestinationAny === true} onCheckedChange={(checked) => update("confirmDestinationAny", checked === true)} />
-              <Label htmlFor="fs-confirm-any">I confirm that this source-only rule may affect every destination in this VPN.</Label>
+                {form.sourceOnly ? (
+                  <div className="grid gap-2 rounded-lg border border-warning/50 p-3 text-xs">
+                    <p>Destination: any. This rule affects traffic from the selected source to every destination in this VRF, including safelisted destinations.</p>
+                    <p>The controller protects safelisted and infrastructure source ranges. Receiver acceptance and enforcement require platform qualification.</p>
+                    <div className="flex items-start gap-2">
+                      <Checkbox id="fs-confirm-any" checked={form.confirmDestinationAny === true} onCheckedChange={(checked) => update("confirmDestinationAny", checked === true)} />
+                      <Label htmlFor="fs-confirm-any">I confirm that this source-only rule may affect every destination in this VPN.</Label>
+                    </div>
+                  </div>
+                ) : (
+                  <Field id="fs-ip" label="Destination IP or CIDR" error={shown("victimIp")} help="A network needs relaxed prefix limits and one customer prefix that covers all of it.">
+                    <Input
+                      id="fs-ip"
+                      placeholder="203.0.113.10 or 203.0.112.0/22"
+                      value={form.victimIp}
+                      onChange={(e) => update("victimIp", e.target.value)}
+                      aria-invalid={Boolean(shown("victimIp"))}
+                      aria-describedby={["fs-ip-help", describedBy("victimIp", "fs-ip")].filter(Boolean).join(" ")}
+                      className="font-mono"
+                      spellCheck={false}
+                      autoComplete="off"
+                    />
+                  </Field>
+                )}
+
+                {form.sourceOnly ? sourcePrefix : null}
+
+                <div className={cn("grid gap-4", !form.sourceOnly && "grid-cols-2")}>
+                  <Field id="fs-protocol" label="Protocol" error={shown("protocol")}>
+                    <NativeSelect
+                      id="fs-protocol"
+                      className="w-full"
+                      value={form.protocol}
+                      aria-describedby={describedBy("protocol", "fs-protocol")}
+                      onChange={(event) => update("protocol", event.target.value)}
+                    >
+                      {PROTOCOLS.map((protocol) => (
+                        <NativeSelectOption key={protocol} value={protocol}>{protocol}</NativeSelectOption>
+                      ))}
+                    </NativeSelect>
+                  </Field>
+                  {!form.sourceOnly ? (
+                    <Field id="fs-dst" label="Destination ports" error={shown("dstPorts")}>
+                      <Input
+                        id="fs-dst"
+                        placeholder="any"
+                        value={form.dstPorts}
+                        onChange={(e) => update("dstPorts", e.target.value)}
+                        aria-invalid={Boolean(shown("dstPorts"))}
+                        aria-describedby={describedBy("dstPorts", "fs-dst")}
+                        className="font-mono"
+                      />
+                    </Field>
+                  ) : null}
+                </div>
+
+                {!form.sourceOnly ? (
+                  <details open={moreOpen || hasMoreMatches} onToggle={(event) => setMoreOpen(event.currentTarget.open)} className="group">
+                    <summary className="flex w-fit cursor-pointer list-none items-center gap-1.5 rounded-md text-sm text-muted-foreground hover:text-foreground [&::-webkit-details-marker]:hidden">
+                      <ChevronRight className="size-4 group-open:rotate-90" aria-hidden="true" />
+                      Source, fragments and packet length
+                    </summary>
+                    <div className="mt-4 grid gap-4">
+                      {sourcePrefix}
+                      <Field id="fs-src" label="Source ports" error={shown("srcPorts")}>
+                        <Input
+                          id="fs-src"
+                          placeholder="123, 389"
+                          value={form.srcPorts}
+                          onChange={(e) => update("srcPorts", e.target.value)}
+                          aria-invalid={Boolean(shown("srcPorts"))}
+                          aria-describedby={describedBy("srcPorts", "fs-src")}
+                          className="font-mono"
+                        />
+                      </Field>
+                      <fieldset className="grid gap-1.5">
+                        <legend className="mb-1.5 text-sm font-medium">Packet length (bytes, with source ports)</legend>
+                        <div className="grid grid-cols-2 gap-4">
+                          <Input
+                            id="fs-length-min"
+                            aria-label="Minimum packet length"
+                            placeholder="min"
+                            inputMode="numeric"
+                            value={form.lengthMin}
+                            onChange={(e) => update("lengthMin", e.target.value)}
+                            aria-invalid={Boolean(shown("lengthMin"))}
+                            aria-describedby={describedBy("lengthMin", "fs-length")}
+                            className="font-mono"
+                          />
+                          <Input
+                            id="fs-length-max"
+                            aria-label="Maximum packet length"
+                            placeholder="max"
+                            inputMode="numeric"
+                            value={form.lengthMax}
+                            onChange={(e) => update("lengthMax", e.target.value)}
+                            aria-invalid={Boolean(shown("lengthMin"))}
+                            aria-describedby={describedBy("lengthMin", "fs-length")}
+                            className="font-mono"
+                          />
+                        </div>
+                        <FieldError id="fs-length" message={shown("lengthMin")} />
+                      </fieldset>
+                      <div className="grid gap-1.5">
+                        <div className="flex items-center gap-2">
+                          <Checkbox
+                            id="fs-fragment"
+                            checked={form.nonFirstFragments}
+                            onCheckedChange={(checked) => update("nonFirstFragments", checked === true)}
+                            aria-describedby={describedBy("nonFirstFragments", "fs-fragment")}
+                          />
+                          <Label htmlFor="fs-fragment">Match non-first fragments only</Label>
+                        </div>
+                        <FieldError id="fs-fragment" message={shown("nonFirstFragments")} />
+                      </div>
+                    </div>
+                  </details>
+                ) : null}
+              </Section>
+
+              <Section title="What to do with it">
+                <div className={cn("grid gap-4", form.action === "police" || form.action === "mark" ? "grid-cols-2 sm:grid-cols-3" : "grid-cols-2")}>
+                  <Field id="fs-action" label="Action" error={shown("action")}>
+                    <NativeSelect
+                      id="fs-action"
+                      className="w-full"
+                      value={form.action}
+                      aria-invalid={Boolean(shown("action"))}
+                      aria-describedby={describedBy("action", "fs-action")}
+                      onChange={(event) => {
+                        const value = event.target.value
+
+                        if (value === "discard" || value === "police" || value === "mark") update("action", value)
+                      }}
+                    >
+                      <NativeSelectOption value="" disabled>Choose action…</NativeSelectOption>
+                      <NativeSelectOption value="discard">Drop (discard)</NativeSelectOption>
+                      <NativeSelectOption value="police">Limit (police)</NativeSelectOption>
+                      {scopePolicy && !form.sourceOnly ? <NativeSelectOption value="mark">mark DSCP</NativeSelectOption> : null}
+                    </NativeSelect>
+                  </Field>
+                  {form.action === "mark" ? (
+                    <Field id="fs-dscp" label="DSCP (0–63)" error={shown("dscp")}>
+                      <Input id="fs-dscp" inputMode="numeric" value={form.dscp ?? ""} onChange={(event) => update("dscp", event.target.value)} aria-invalid={Boolean(shown("dscp"))} aria-describedby={describedBy("dscp", "fs-dscp")} className="font-mono" />
+                    </Field>
+                  ) : null}
+                  {form.action === "police" ? (
+                    <Field id="fs-rate" label="Rate (bps)" error={shown("rateBps")}>
+                      <Input
+                        id="fs-rate"
+                        inputMode="numeric"
+                        value={form.rateBps}
+                        onChange={(e) => update("rateBps", e.target.value)}
+                        aria-invalid={Boolean(shown("rateBps"))}
+                        aria-describedby={describedBy("rateBps", "fs-rate")}
+                        className="font-mono"
+                      />
+                    </Field>
+                  ) : null}
+                  <Field id="fs-ttl" label="TTL (seconds)" error={shown("ttl")}>
+                    <Input
+                      id="fs-ttl"
+                      inputMode="numeric"
+                      value={form.ttl}
+                      onChange={(e) => update("ttl", e.target.value)}
+                      aria-invalid={Boolean(shown("ttl"))}
+                      aria-describedby={describedBy("ttl", "fs-ttl")}
+                      className="font-mono"
+                    />
+                  </Field>
+                </div>
+                <Field id="fs-reason" label="Reason" error={shown("reason")}>
+                  <Input
+                    id="fs-reason"
+                    placeholder="For example: NTP reflection toward the customer"
+                    value={form.reason}
+                    onChange={(e) => update("reason", e.target.value)}
+                    aria-invalid={Boolean(shown("reason"))}
+                    aria-describedby={describedBy("reason", "fs-reason")}
+                  />
+                </Field>
+              </Section>
             </div>
-          </div>}
 
-          <div className="space-y-1.5">
-            <Label htmlFor="fs-src-prefix">Source prefix{form.sourceOnly ? " (required)" : " (optional)"}</Label>
-            <Input
-              id="fs-src-prefix"
-              placeholder="e.g. 198.51.100.0/24"
-              value={form.srcPrefix}
-              onChange={(e) => update("srcPrefix", e.target.value)}
-              aria-invalid={Boolean(shown("srcPrefix"))}
-              aria-describedby={["fs-src-prefix-help", describedBy("srcPrefix", "fs-src-prefix")].filter(Boolean).join(" ")}
-              className="h-9 font-mono"
-              spellCheck={false}
-              autoComplete="off"
-            />
-            <p id="fs-src-prefix-help" className="text-xs text-muted-foreground">
-              {form.sourceOnly ? `Requires /${scopePolicy?.min_source_prefix_length} or narrower; TTL ≤ ${scopePolicy?.max_source_only_ttl_seconds}s. ` : "Limits which sources match this destination. "}Requires source prefix matching to be enabled.
-            </p>
-            {fieldError("srcPrefix", "fs-src-prefix")}
-          </div>
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <div className="space-y-1.5">
-              <Label htmlFor="fs-protocol">Protocol</Label>
-              <NativeSelect
-                id="fs-protocol"
-                value={form.protocol}
-                aria-describedby={describedBy("protocol", "fs-protocol")}
-                onChange={(event) => update("protocol", event.target.value)}
-              >
-                {PROTOCOLS.map((protocol) => (
-                  <NativeSelectOption key={protocol} value={protocol}>{protocol}</NativeSelectOption>
-                ))}
-              </NativeSelect>
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="fs-action">Action</Label>
-            <NativeSelect
-              id="fs-action"
-              value={form.action}
-              aria-invalid={Boolean(shown("action"))}
-              aria-describedby={describedBy("action", "fs-action")}
-              onChange={(event) => {
-                const value = event.target.value
-
-                if (value === "discard" || value === "police" || value === "mark") update("action", value)
-              }}
-            >
-              <NativeSelectOption value="" disabled>Choose action…</NativeSelectOption>
-              <NativeSelectOption value="discard">discard</NativeSelectOption>
-              <NativeSelectOption value="police">police</NativeSelectOption>
-              {scopePolicy && !form.sourceOnly && <NativeSelectOption value="mark">mark DSCP</NativeSelectOption>}
-            </NativeSelect>
-            </div>
-            {form.action === "mark" && <div className="space-y-1.5">
-              <Label htmlFor="fs-dscp">DSCP (0–63)</Label>
-              <Input id="fs-dscp" inputMode="numeric" value={form.dscp ?? ""} onChange={(event) => update("dscp", event.target.value)} aria-invalid={Boolean(shown("dscp"))} aria-describedby={describedBy("dscp", "fs-dscp")} className="h-9 font-mono tabular-nums" />
-            </div>}
-            {form.action === "police" && (
-              <div className="space-y-1.5">
-                <Label htmlFor="fs-rate">Rate (bps)</Label>
-                <Input
-                  id="fs-rate"
-                  inputMode="numeric"
-                  value={form.rateBps}
-                  onChange={(e) => update("rateBps", e.target.value)}
-                  aria-invalid={Boolean(shown("rateBps"))}
-                  aria-describedby={describedBy("rateBps", "fs-rate")}
-                  className="h-9 font-mono tabular-nums"
-                />
-              </div>
-            )}
-          </div>
-          {fieldError("protocol", "fs-protocol")}
-          {fieldError("rateBps", "fs-rate")}
-          {fieldError("action", "fs-action")}
-          {fieldError("dscp", "fs-dscp")}
-
-          {!form.sourceOnly ? <>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="fs-dst">Destination ports</Label>
-              <Input
-                id="fs-dst"
-                placeholder="any"
-                value={form.dstPorts}
-                onChange={(e) => update("dstPorts", e.target.value)}
-                aria-invalid={Boolean(shown("dstPorts"))}
-                aria-describedby={describedBy("dstPorts", "fs-dst")}
-                className="h-9 font-mono"
-              />
-              {fieldError("dstPorts", "fs-dst")}
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="fs-src">Source ports</Label>
-              <Input
-                id="fs-src"
-                placeholder="e.g. 123, 389"
-                value={form.srcPorts}
-                onChange={(e) => update("srcPorts", e.target.value)}
-                aria-invalid={Boolean(shown("srcPorts"))}
-                aria-describedby={describedBy("srcPorts", "fs-src")}
-                className="h-9 font-mono"
-              />
-              {fieldError("srcPorts", "fs-src")}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center gap-2">
-              <Checkbox
-                id="fs-fragment"
-                checked={form.nonFirstFragments}
-                onCheckedChange={(checked) => update("nonFirstFragments", checked === true)}
-                aria-describedby={describedBy("nonFirstFragments", "fs-fragment")}
-              />
-              <Label htmlFor="fs-fragment">Match non-first fragments only</Label>
-            </div>
-            {fieldError("nonFirstFragments", "fs-fragment")}
-          </div>
-
-          <fieldset className="space-y-1.5">
-            <legend className="text-sm font-medium">Packet length (bytes, with source ports)</legend>
-            <div className="grid grid-cols-2 gap-3">
-              <Input
-                id="fs-length-min"
-                aria-label="Minimum packet length"
-                placeholder="min"
-                inputMode="numeric"
-                value={form.lengthMin}
-                onChange={(e) => update("lengthMin", e.target.value)}
-                aria-invalid={Boolean(shown("lengthMin"))}
-                aria-describedby={describedBy("lengthMin", "fs-length")}
-                className="h-9 font-mono tabular-nums"
-              />
-              <Input
-                id="fs-length-max"
-                aria-label="Maximum packet length"
-                placeholder="max"
-                inputMode="numeric"
-                value={form.lengthMax}
-                onChange={(e) => update("lengthMax", e.target.value)}
-                aria-invalid={Boolean(shown("lengthMin"))}
-                aria-describedby={describedBy("lengthMin", "fs-length")}
-                className="h-9 font-mono tabular-nums"
-              />
-            </div>
-            {fieldError("lengthMin", "fs-length")}
-          </fieldset>
-          </> : null}
-
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-[8rem_1fr]">
-            <div className="space-y-1.5">
-              <Label htmlFor="fs-ttl">TTL (seconds)</Label>
-              <Input
-                id="fs-ttl"
-                inputMode="numeric"
-                value={form.ttl}
-                onChange={(e) => update("ttl", e.target.value)}
-                aria-invalid={Boolean(shown("ttl"))}
-                aria-describedby={describedBy("ttl", "fs-ttl")}
-                className="h-9 font-mono tabular-nums"
-              />
-              {fieldError("ttl", "fs-ttl")}
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="fs-reason">Reason</Label>
-              <Input
-                id="fs-reason"
-                placeholder="e.g., NTP reflection toward the victim"
-                value={form.reason}
-                onChange={(e) => update("reason", e.target.value)}
-                aria-invalid={Boolean(shown("reason"))}
-                aria-describedby={describedBy("reason", "fs-reason")}
-                className="h-9"
-              />
-              {fieldError("reason", "fs-reason")}
-            </div>
-          </div>
-
-          <section aria-labelledby="fs-preview-title" className="rounded-md border bg-muted/30 p-3">
-            <h3 id="fs-preview-title" className="text-xs font-semibold">Rule preview</h3>
-            <p className="mt-2 break-words font-mono text-xs" aria-live="polite">
-              {preview ?? "Complete the match fields to preview the rule."}
-            </p>
-            <p className="mt-2 text-xs text-muted-foreground">
-              {Number.isInteger(Number(form.ttl)) && Number(form.ttl) > 0
-                ? `Requested lifetime: ${Number(form.ttl)} seconds. ` : "Set a valid TTL. "}
-              {form.action === "police" ? "The rate applies to the matching flow, across the whole destination. " : ""}
-              Router enforcement is unobserved. Expiry needs the running controller.
-            </p>
-          </section>
-
-          <section aria-labelledby="fs-admission-title" className="space-y-3 rounded-md border p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h3 id="fs-admission-title" className="text-xs font-semibold">Controller admission</h3>
-              <Button type="button" variant="outline" size="sm" onClick={handleCheckAdmission} disabled={isChecking || isSubmitting || stalePickerFields}>
-                {isChecking && <RefreshCw className="size-3.5 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
-                {isChecking ? "Checking…" : "Check admission"}
-              </Button>
-            </div>
-            <div role="status" aria-live="polite" className="space-y-2 text-xs">
-              {admission ? (
-                <>
-                  <StatusPill tone={admission.outcome === "admissible" ? "success" : admission.outcome === "refused" ? "danger" : "warning"}>
-                    {admission.outcome === "admissible" ? "Controller checks passed" : admission.outcome === "refused" ? "Admission refused" : "Checks unavailable"}
-                  </StatusPill>
-                  {admission.warning && <div role="alert" className="break-words rounded-md border border-warning/50 bg-warning/10 p-2 text-xs text-warning">{admission.warning}</div>}
-                  {admission.reason && <p className="break-words">{admission.reason}</p>}
-                  {admission.candidate && (
+            <div className="grid gap-4 rounded-xl bg-muted/50 p-4 ring-1 ring-foreground/10 md:sticky md:top-0">
+              <section aria-labelledby="fs-preview-title" className="grid gap-2">
+                <h3 id="fs-preview-title" className="text-xs text-muted-foreground">What will be added</h3>
+                <div aria-live="polite" className="grid gap-2">
+                  {rule ? (
                     <>
-                      <p className="break-words font-mono">{formatFlowSpecRule({ ...admission.candidate.scope, vpn_scope: admission.candidate.vpn_scope, action_type: admission.candidate.action.action_type, dscp: admission.candidate.action.dscp, rate_bps: admission.candidate.action.rate_bps ?? null })}</p>
-                      {admission.candidate.action.action_type === "police" && <p className="font-mono">Police rate: {admission.candidate.action.rate_bps} bps</p>}
-                      <p className="text-muted-foreground">
-                        {admission.candidate.customer_id ? `Customer ${admission.candidate.customer_id}` : "No customer attribution"}
-                        {` · POP ${admission.candidate.pop} · ${admission.candidate.ttl_seconds}s requested · ${admission.mode}`}
-                      </p>
-                      {admission.candidate.expires_at_cap && <p className="text-muted-foreground">Lifetime cap <time dateTime={admission.candidate.expires_at_cap}>{formatTime(admission.candidate.expires_at_cap)}</time>.</p>}
+                      <p className="font-medium text-balance wrap-anywhere">{ruleWords(rule)}</p>
+                      {rule.dst_prefix ? <p className="font-mono wrap-anywhere">{rule.dst_prefix}</p> : null}
+                      <p className="font-mono text-xs text-muted-foreground wrap-anywhere">{formatFlowSpecRule(rule)}</p>
                     </>
-                  )}
-                  <p className="text-muted-foreground">Checked <time dateTime={admission.checked_at}>{formatTime(admission.checked_at)}</time>.</p>
-                </>
-              ) : admissionError ? <p className="break-words text-warning">{admissionError}</p>
-                : <p className="text-muted-foreground">Optionally check current ownership, safelists, limits and adapter support before creating.</p>}
-              {ownershipUnchecked && (
-                <p className="break-words text-warning">
-                  {admission?.candidate ? ADMISSION_UNCHECKED : OWNERSHIP_UNCHECKED}
+                  ) : <p className="text-muted-foreground">{form.sourceOnly ? "Enter a source" : "Enter a destination"} and an action to see the rule.</p>}
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {ttl > 0 && Number.isInteger(ttl) ? `Ends after ${durationWords(ttl * 1000)}, while the controller runs. ` : "Set a valid TTL. "}
+                  {form.action === "police" ? "The rate applies to the matching flow, across the whole destination. " : ""}
+                  Routers do not report whether they apply it.
                 </p>
-              )}
-              {knownWarning && admission?.warning !== knownWarning && (
-                <div role="alert" className="break-words rounded-md border border-warning/50 bg-warning/10 p-2 text-xs text-warning">{knownWarning}</div>
-              )}
-            </div>
-            <p className="text-xs text-muted-foreground">
-              No intent is saved and no capacity is reserved. Creation rechecks. Speaker availability and route ownership at the speaker, acceptance, export and router enforcement are unobserved.
-            </p>
-          </section>
+              </section>
 
-          {error && (
-            <div role="alert" className="break-words rounded-md border border-destructive/50 bg-destructive/10 p-2 text-xs text-destructive">
-              {error}
+              <section aria-labelledby="fs-admission-title" className="grid gap-3 border-t pt-4 text-xs">
+                <h3 id="fs-admission-title" className="text-xs text-muted-foreground">Controller admission</h3>
+                <div role="status" aria-live="polite" className="grid gap-2 wrap-anywhere">
+                  {admission ? (
+                    <>
+                      <StatusPill tone={admission.outcome === "admissible" ? "success" : admission.outcome === "refused" ? "danger" : "warning"}>
+                        {admission.outcome === "admissible" ? "Controller checks passed" : admission.outcome === "refused" ? "Admission refused" : "Checks unavailable"}
+                      </StatusPill>
+                      {admission.warning ? <div role="alert" className="rounded-lg bg-warning/10 p-2 text-warning">{admission.warning}</div> : null}
+                      {admission.reason ? <p>{admission.reason}</p> : null}
+                      {admission.candidate ? (
+                        <>
+                          <p className="font-mono">{formatFlowSpecRule({ ...admission.candidate.scope, vpn_scope: admission.candidate.vpn_scope, action_type: admission.candidate.action.action_type, dscp: admission.candidate.action.dscp, rate_bps: admission.candidate.action.rate_bps ?? null })}</p>
+                          {admission.candidate.action.action_type === "police" ? <p className="font-mono">Police rate: {admission.candidate.action.rate_bps} bps</p> : null}
+                          <p className="text-muted-foreground">
+                            {admission.candidate.customer_id ? `Customer ${admission.candidate.customer_id}` : "No customer attribution"}
+                            {` · POP ${admission.candidate.pop} · ${admission.candidate.ttl_seconds}s requested · ${admission.mode}`}
+                          </p>
+                          {admission.candidate.expires_at_cap ? <p className="text-muted-foreground">Lifetime cap <time dateTime={admission.candidate.expires_at_cap}>{formatTime(admission.candidate.expires_at_cap)}</time>.</p> : null}
+                        </>
+                      ) : null}
+                      <p className="text-muted-foreground">Checked <time dateTime={admission.checked_at}>{formatTime(admission.checked_at)}</time>.</p>
+                    </>
+                  ) : admissionError ? <p className="text-warning">{admissionError}</p>
+                    : <p className="text-muted-foreground">Optional: check ownership, safelists, limits and adapter support first.</p>}
+                  {ownershipUnchecked ? <p className="text-warning">{admission?.candidate ? ADMISSION_UNCHECKED : OWNERSHIP_UNCHECKED}</p> : null}
+                  {knownWarning && admission?.warning !== knownWarning ? <div role="alert" className="rounded-lg bg-warning/10 p-2 text-warning">{knownWarning}</div> : null}
+                </div>
+                <Button type="button" variant="outline" size="sm" className="w-fit" onClick={handleCheckAdmission} disabled={isChecking || isSubmitting || stalePickerFields}>
+                  {isChecking ? <RefreshCw className="animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}
+                  {isChecking ? "Checking…" : "Check admission"}
+                </Button>
+                <p className="text-muted-foreground">
+                  Nothing is saved and no capacity is reserved. Creation rechecks. The speaker and the routers are unobserved.
+                </p>
+              </section>
             </div>
-          )}
+          </div>
+
+          {error ? <div role="alert" className="rounded-lg bg-destructive/10 p-3 text-destructive wrap-anywhere">{error}</div> : null}
 
           <DialogFooter>
-            <Button type="button" variant="outline" size="sm" onClick={() => {
+            <Button type="button" variant="outline" onClick={() => {
               invalidateAdmission()
               onOpenChange(false)
             }} disabled={isSubmitting}>
               Cancel
             </Button>
             {pendingConfirmation ? (
-              <Button type="button" size="sm" onClick={handleCreateAnyway} disabled={isSubmitting}>
-                {isSubmitting ? (
-                  <>
-                    <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />
-                    Submitting…
-                  </>
-                ) : (
-                  "Create anyway"
-                )}
+              <Button type="button" onClick={handleCreateAnyway} disabled={isSubmitting}>
+                {isSubmitting ? <Submitting /> : "Create anyway"}
               </Button>
             ) : (
-              <Button type="submit" size="sm" disabled={isSubmitting || stalePickerFields || (form.sourceOnly === true && form.confirmDestinationAny !== true)}>
-                {isSubmitting ? (
-                  <>
-                    <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />
-                    Submitting…
-                  </>
-                ) : (
-                  "Create rule"
-                )}
+              <Button type="submit" disabled={isSubmitting || stalePickerFields || (form.sourceOnly === true && form.confirmDestinationAny !== true)}>
+                {isSubmitting ? <Submitting /> : "Create rule"}
               </Button>
             )}
           </DialogFooter>

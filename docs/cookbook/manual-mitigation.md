@@ -54,7 +54,7 @@ same way. See [guardrails](../reference/configuration.md#guardrails).
 
 ### Optional: check admission without saving intent
 
-In **Create FlowSpec rule**, choose **Check admission** after entering the
+In the **Add rule** form, choose **Check admission** after entering the
 complete rule. It shows the server's exact match/action, customer attribution,
 lifetime and mode, or the check that refused it. Editing any input clears that
 result. This optional check neither creates a mitigation nor calls the speaker.
@@ -103,7 +103,7 @@ Expect one of these outcomes:
 - **`409`:** an active mitigation already owns this rule. Find it with
   `GET /v1/mitigations?victim_ip=203.0.113.10`.
 
-The dashboard's **Mitigations** page shows the same rule with its expiry.
+In the dashboard, **Rules** shows the same rule with its expiry.
 
 ### Subnet destination
 

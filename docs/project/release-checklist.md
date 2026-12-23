@@ -409,10 +409,10 @@ Check these on the release candidate before opening the release PR:
       scoped-token bootstrap and readiness. Record the profile, image identities
       and results; `just gate` does not run these stacks.
 - [ ] Browser smoke passes against the candidate controller and dashboard.
-      In **Administration → API tokens**, create and revoke a scoped token as
-      an Admin. Open **Mitigate now**, submit the manual FlowSpec
-      form, and confirm the mitigation records the signed-in operator as actor.
-      Withdraw it through the confirmation flow and inspect the audit record.
+      In **Settings → Access → API tokens**, create and revoke a scoped token as
+      an Admin. Open **Add rule**, submit the form, and confirm the mitigation
+      records the signed-in operator as actor. Withdraw it through the
+      confirmation flow and inspect the audit record.
       Record these browser results separately from the dashboard unit tests
       and build in `just gate`.
 - [ ] The upgrade proof passes. Upgrade from the previous release tag to the

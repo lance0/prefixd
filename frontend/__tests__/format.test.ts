@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { MISSING, displayDateKey, formatBps, formatClock, formatPps, formatRelative, formatTimeRemaining, formatTimestamp, formatTimestampTick, isDisplayTimeZone } from "@/lib/format"
+import { MISSING, displayDateKey, formatBps, formatClock, formatMoment, formatPps, formatRelative, formatTimeRemaining, formatTimestamp, formatTimestampTick, isDisplayTimeZone } from "@/lib/format"
 
 const nbsp = "\u00a0"
 
@@ -140,6 +140,17 @@ describe("selected display timezone", () => {
     expect(formatRelative(value, now)).toBe("in 1h")
     expect(formatTimeRemaining(value, now)).toBe("1h 5m")
     expect(Date.parse(value)).toBe(instant)
+  })
+})
+
+describe("formatMoment", () => {
+  it("drops the date only for a moment on the same day in the chosen zone", () => {
+    const now = Date.parse("2026-12-22T02:00:00Z")
+
+    expect(formatMoment("2026-12-22T01:30:00Z", "UTC", now)).toBe("01:30:00 UTC")
+    expect(formatMoment("2026-12-21T23:30:00Z", "UTC", now)).toBe(formatTimestamp("2026-12-21T23:30:00Z", "UTC", now))
+    expect(formatMoment("2026-12-21T23:30:00Z", "America/New_York", now)).toBe("18:30:00 UTC-05:00")
+    expect(formatMoment("", "UTC", now)).toBe(MISSING)
   })
 })
 

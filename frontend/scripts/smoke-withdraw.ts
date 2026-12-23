@@ -151,7 +151,7 @@ async function run() {
   })
   await page.screenshot({ path: resolve(outputDir, "active.png"), fullPage: true })
   await withdraw.click()
-  const dialog = page.getByRole("alertdialog", { name: "Withdraw mitigation", exact: true })
+  const dialog = page.getByRole("alertdialog", { name: `Withdraw the rule for ${fixture.victim_ip}?`, exact: true })
   await dialog.waitFor()
   await dialog.getByLabel("Withdrawal reason", { exact: true }).fill(reason)
   await activeFixture()
@@ -179,7 +179,7 @@ async function run() {
   }, { times: 1 })
   const responsePromise = page.waitForResponse((response) => response.url() === withdrawUrl && response.request().method() === "POST")
   void responsePromise.catch(() => {})
-  await dialog.getByRole("button", { name: "Withdraw", exact: true }).click()
+  await dialog.getByRole("button", { name: "Withdraw rule", exact: true }).click()
   await arrived.promise
   // Base UI keeps the popup visible with data-closed during its exit animation.
   const openDialog = dialog.and(page.locator("[data-open]:not([data-closed])"))
@@ -187,7 +187,7 @@ async function run() {
   const pending = dialog.getByRole("button", { name: "Withdrawing…", exact: true })
   await pending.waitFor()
   assert(await pending.isDisabled(), "pending confirmation must be disabled")
-  assert(await dialog.getByRole("button", { name: "Cancel", exact: true }).isDisabled())
+  assert(await dialog.getByRole("button", { name: "Keep rule", exact: true }).isDisabled())
   await page.screenshot({ path: resolve(outputDir, "pending.png"), fullPage: true })
   receipt.pending_dialog_verified = true
   releaseResponse()

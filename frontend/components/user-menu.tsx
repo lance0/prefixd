@@ -2,10 +2,11 @@
 
 import { useEffect, useRef, useState } from "react"
 import { useRouter } from "next/navigation"
-import { toast } from "sonner"
+import { useTheme } from "next-themes"
+import { ChevronsUpDown, CircleUser, Keyboard, LogOut, SlidersHorizontal } from "lucide-react"
+import { toast } from "@/components/ui/toast"
 import { useAuth } from "@/hooks/use-auth"
 import { useHealth } from "@/hooks/use-api"
-import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import {
   DropdownMenu,
@@ -13,6 +14,8 @@ import {
   DropdownMenuGroup,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu"
@@ -23,20 +26,28 @@ import {
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog"
-import { User, LogOut, Shield, Loader2, Settings } from "lucide-react"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { NotificationPreferencesPanel } from "@/components/dashboard/notification-preferences"
 import { DisplayPreferencesPanel } from "@/components/dashboard/display-preferences"
+import { cn } from "@/lib/utils"
 
 const LOGOUT_FAILED_TOAST = "logout-failed"
 
-export function UserMenu() {
+interface UserMenuProps {
+  /** Shows only the initials. */
+  collapsed?: boolean
+  onShortcuts: () => void
+}
+
+/** Theme, preferences and shortcuts for everyone; name, role and Sign out for a signed-in operator. */
+export function UserMenu({ collapsed = false, onShortcuts }: UserMenuProps) {
   const { operator, logout, isLoading: authLoading } = useAuth()
   const { data: health, isLoading: healthLoading, error: healthError } = useHealth()
   const router = useRouter()
   const [isLoggingOut, setIsLoggingOut] = useState(false)
   const [showPrefs, setShowPrefs] = useState(false)
-  const preferencesTrigger = useRef<HTMLButtonElement | null>(null)
+  const { theme, setTheme } = useTheme()
+  const trigger = useRef<HTMLButtonElement | null>(null)
   // One sign-out at a time, so a late failure cannot raise the error after a success.
   const loggingOut = useRef(false)
   // Bumped when the operator changes or the menu unmounts. A sign-out failure or Retry from an
@@ -65,19 +76,16 @@ export function UserMenu() {
       if (attempt !== generation.current) return
       // The server session may still be valid, so stay signed in on screen.
       toast.error("Sign-out did not finish", {
-        id: LOGOUT_FAILED_TOAST,
+        subject: LOGOUT_FAILED_TOAST,
         description: "You are still signed in. Retry before you leave this console.",
-        duration: Infinity,
         action: {
           label: "Retry",
-          onClick: (event) => {
-            // Sonner removes the toast after an action unless prevented; a fast failure reuses this id.
-            event.preventDefault()
-
+          // A fast second failure reports in the same message.
+          stays: true,
+          onClick: () => {
             if (attempt === generation.current) void handleLogout()
           },
         },
-        cancel: { label: "Dismiss", onClick: () => {} },
       })
     } finally {
       loggingOut.current = false
@@ -86,54 +94,53 @@ export function UserMenu() {
   }
 
   if (authLoading || (healthLoading && !healthError)) {
-    return <Skeleton role="status" aria-label="Loading operator menu" className="size-11 sm:size-9" />
+    return <Skeleton role="status" aria-label="Loading operator menu" className={cn("h-11 rounded-lg", collapsed ? "w-9" : "w-full")} />
   }
+
+  const name = namedOperator ? namedOperator.displayName ?? namedOperator.username : null
 
   return (
     <>
-      {namedOperator ? <DropdownMenu>
+      <DropdownMenu>
         <DropdownMenuTrigger
-          render={
-            <Button ref={preferencesTrigger} variant="ghost" size="sm" className="h-11 gap-2 sm:h-8" aria-label={`Operator menu for ${namedOperator.displayName ?? namedOperator.username}`} />
-          }
+          ref={trigger}
+          className={cn("flex h-11 w-full items-center gap-2.5 rounded-lg px-1 text-left hover:bg-sidebar-accent data-popup-open:bg-sidebar-accent", !collapsed && "px-1.5")}
         >
-          <User className="h-4 w-4" />
-          <span className="hidden max-w-32 truncate sm:inline"><bdi>{namedOperator.displayName ?? namedOperator.username}</bdi></span>
+          <span aria-hidden="true" className="flex size-7 shrink-0 items-center justify-center rounded-md bg-foreground/10 text-xs font-medium uppercase">{name ? name.slice(0, 2) : <CircleUser className="size-4" />}</span>
+          <span className={cn("grid min-w-0 flex-1 leading-tight", collapsed && "sr-only")}>
+            {name ? <span className="sr-only">{`Operator menu for ${name}`}</span> : null}
+            <span aria-hidden={name ? true : undefined} className="truncate">{name ? <bdi>{name}</bdi> : "Menu"}</span>
+            {name ? <span aria-hidden="true" className="text-xs text-muted-foreground capitalize">{namedOperator?.role}</span> : null}
+          </span>
+          {collapsed ? null : <ChevronsUpDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />}
         </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-56">
-          <DropdownMenuGroup>
-            <DropdownMenuLabel className="font-normal">
-              <div className="flex flex-col space-y-1">
-                {namedOperator.displayName && <p className="text-sm font-medium"><bdi>{namedOperator.displayName}</bdi></p>}
-                <p className={namedOperator.displayName ? "break-all font-mono text-xs text-muted-foreground" : "text-sm font-medium"}>{namedOperator.username}</p>
-                <p className="text-xs text-muted-foreground flex items-center gap-1">
-                  <Shield className="h-3 w-3" />
-                  {namedOperator.role}
-                </p>
-              </div>
-            </DropdownMenuLabel>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={() => setShowPrefs(true)}>
-              <Settings className="mr-2 h-4 w-4" />
-              Preferences
-            </DropdownMenuItem>
-            <DropdownMenuItem onClick={handleLogout} disabled={isLoggingOut}>
-              {isLoggingOut ? (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              ) : (
-                <LogOut className="mr-2 h-4 w-4" />
-              )}
-              Sign out
-            </DropdownMenuItem>
-          </DropdownMenuGroup>
+        <DropdownMenuContent align="start" side="top" className="w-54">
+          {namedOperator ? (
+            <DropdownMenuGroup>
+              <DropdownMenuLabel className="font-normal wrap-anywhere">
+                {namedOperator.displayName ? <p className="font-medium text-foreground"><bdi>{namedOperator.displayName}</bdi></p> : null}
+                <p className={namedOperator.displayName ? "text-xs text-muted-foreground" : "font-medium text-foreground"}>{namedOperator.username}</p>
+                <p className="text-xs text-muted-foreground capitalize">{namedOperator.role}</p>
+              </DropdownMenuLabel>
+              <DropdownMenuSeparator />
+            </DropdownMenuGroup>
+          ) : null}
+          <DropdownMenuRadioGroup value={theme} onValueChange={setTheme}>
+            <DropdownMenuLabel >Theme</DropdownMenuLabel>
+            <DropdownMenuRadioItem value="system">System</DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="light">Light</DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="dark">Dark</DropdownMenuRadioItem>
+          </DropdownMenuRadioGroup>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={() => setShowPrefs(true)}><SlidersHorizontal />Preferences</DropdownMenuItem>
+          <DropdownMenuItem onClick={onShortcuts}><Keyboard />Keyboard shortcuts</DropdownMenuItem>
+          {namedOperator ? <DropdownMenuItem onClick={handleLogout} disabled={isLoggingOut}><LogOut />{isLoggingOut ? "Signing out…" : "Sign out"}</DropdownMenuItem> : null}
         </DropdownMenuContent>
-      </DropdownMenu> : <Button ref={preferencesTrigger} variant="ghost" className="size-11 p-0 sm:size-9" aria-label="Preferences" onClick={() => setShowPrefs(true)}>
-        <Settings className="size-4" aria-hidden="true" />
-      </Button>}
+      </DropdownMenu>
       <Dialog open={showPrefs} onOpenChange={setShowPrefs}>
-        <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-lg" finalFocus={preferencesTrigger}>
+        <DialogContent finalFocus={trigger}>
           <DialogHeader>
-            <DialogTitle className="text-sm">Preferences</DialogTitle>
+            <DialogTitle>Preferences</DialogTitle>
             <DialogDescription>
               Display settings stay in this browser.{namedOperator ? " Notifications are saved to your account." : ""}
             </DialogDescription>

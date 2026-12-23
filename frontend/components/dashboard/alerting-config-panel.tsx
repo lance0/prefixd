@@ -19,7 +19,7 @@ import { alertingReview, configSignature } from "@/lib/config-change-review"
 import { ConfigAlerts, HIDDEN_SECRET, type DraftText } from "@/components/dashboard/config-alerts"
 import { useConfigSaveReview } from "@/components/dashboard/config-save-review"
 import { apiErrorMessage, getAlertingConfig, serverErrors, testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { cn } from "@/lib/utils"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
 
@@ -512,7 +512,7 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
           // Results name positions in the configuration that was just replaced.
           setTestResults(null)
           discardDraft()
-          toast.success("Alerting config saved and reloaded")
+          toast.success("Alerting config saved and reloaded", { subject: "alerting" })
 
           return { saved: true }
         },
@@ -520,7 +520,7 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Failed to save alerting config")
 
-      toast.error(serverErrors(error).join("; "))
+      toast.error(serverErrors(error).join("; "), { subject: "alerting" })
     }
   }
 

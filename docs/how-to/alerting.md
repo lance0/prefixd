@@ -123,7 +123,7 @@ Read the running file back with
 `docker compose exec -T prefixd-rustbgpd cat /etc/prefixd/alerting.yaml`.
 
 If you changed only the file and every variable it names is already set, apply
-it with **Config** > **Reload** in the dashboard or `prefixdctl reload`. If you
+it with **Playbooks** > **Reload** in the dashboard or `prefixdctl reload`. If you
 added a variable, recreate the controller instead.
 
 ### Pass variables with Compose
@@ -380,7 +380,7 @@ when the signature can do the job.
 
 ## Use the dashboard editor
 
-Open **Config** > **Alerting**. Anyone signed in can see the destinations with
+Open **Settings** > **Alerts**. Anyone signed in can see the destinations with
 secrets shown as `***`. Editing and sending a test alert need the admin role.
 
 1. Select **Edit**, then **Add destination** and the platform.
@@ -549,7 +549,7 @@ alert destinations receive.
 
 ## Send a test alert
 
-Sign in as an administrator, open **Config** > **Alerting** and select **Test**.
+Sign in as an administrator, open **Settings** > **Alerts** and select **Test**.
 From a shell, with the shipped `credentials` authentication:
 
 ```bash

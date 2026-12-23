@@ -68,7 +68,7 @@ selects each family explicitly. Omitting the default retains global automatic
 mitigation. Detectors cannot supply routing scope, RD or RT selectors; keep
 unrelated detector metadata in `raw_details`.
 
-BGP settings require a controller restart; Config → Reload does not change
+BGP settings require a controller restart; a configuration reload does not change
 these settings. New admissions snapshot the name, family, exact RD encoding and
 RTs. Existing rules, expiry and pending withdrawals use their saved snapshot.
 Drain outstanding intent before removing a scope or changing its RD/RTs.

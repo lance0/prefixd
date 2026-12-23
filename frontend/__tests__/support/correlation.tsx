@@ -50,7 +50,7 @@ export const samplePlaybooks: ConfigPlaybooksResponse = {
 
 // fastnetmon reported recently; alertmanager is configured but has not been seen.
 export const recentEvent: Event = {
-  event_id: "event-1", external_event_id: null, source: "fastnetmon",
+  event_id: "event-1", external_event_id: null, action: "ban", source: "fastnetmon",
   event_timestamp: new Date().toISOString(), ingested_at: new Date().toISOString(),
   victim_ip: "203.0.113.10", vector: "udp_flood", protocol: 17,
   bps: null, pps: null, top_dst_ports_json: "[]", confidence: 0.95,

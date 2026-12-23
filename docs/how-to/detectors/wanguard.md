@@ -94,7 +94,7 @@ openssl rand -hex 32
 Merge `sources.wanguard` and `webhook_adapters` into the live `correlation.yaml`; the block
 is a complete minimal file for a lab. Do not wrap it in `correlation:` or overwrite other
 sources and adapters. In Compose the live file is `/etc/prefixd/correlation.yaml` in the
-`prefixd-config` volume; apply changes through Config → Correlation,
+`prefixd-config` volume; apply changes through **Settings → Detectors → Configuration**,
 `PUT /v1/config/correlation` with the complete JSON configuration and the `revision` from a
 fresh `GET`, or `POST
 /v1/config/reload` after editing the volume. See [generic webhook configuration](../../reference/configuration.md#generic-webhook-adapters).

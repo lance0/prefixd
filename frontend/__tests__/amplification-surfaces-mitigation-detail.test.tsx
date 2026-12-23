@@ -3,6 +3,7 @@ import { Suspense } from "react"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
+import { AddRuleForms } from "@/components/dashboard/add-rule"
 import { FlowSpecRuleDialog, toRequest, validateRule, type RuleForm } from "@/components/dashboard/flowspec-rule-dialog"
 import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
@@ -268,17 +269,17 @@ describe("manual rule dialog", () => {
     signIn(controller, "credentials", operatorResponse("operator"))
     let router: ReturnType<typeof renderApp>["router"] | undefined
     await act(async () => {
-      router = renderApp(<MitigationsContentLive />, { url: "/mitigations" }).router
+      router = renderApp(<><MitigationsContentLive /><AddRuleForms /></>, { url: "/mitigations" }).router
     })
-    const trigger = await screen.findByRole("button", { name: "Create FlowSpec rule" })
+    const trigger = await screen.findByRole("button", { name: "Add a custom rule" })
     act(() => trigger.focus())
     fireEvent.click(trigger)
-    const dialog = await screen.findByRole("dialog", { name: "Create FlowSpec rule" })
+    const dialog = await screen.findByRole("dialog", { name: "Add a custom rule" })
     // Focus moves into the dialog, and every control is reachable in reading order.
     await waitFor(() => expect(within(dialog).getByLabelText(/^Destination IP or CIDR/)).toHaveFocus())
     const order = Array.from(dialog.querySelectorAll<HTMLElement>("input, button, select")).filter((element) => element.tabIndex >= 0)
     expect(order.map((element) => element.getAttribute("id") ?? element.textContent?.trim())).toEqual([
-      "fs-ip", "fs-src-prefix", "fs-protocol", "fs-action", "fs-dst", "fs-src", "fs-fragment", "fs-length-min", "fs-length-max",
+      "fs-ip", "fs-protocol", "fs-dst", "fs-src-prefix", "fs-src", "fs-length-min", "fs-length-max", "fs-fragment", "fs-action",
       "fs-ttl", "fs-reason", "Check admission", "Cancel", "Create rule", "Close",
     ])
     fill(/^Destination IP or CIDR/, "203.0.113.10")
@@ -314,14 +315,15 @@ describe("manual rule dialog", () => {
     fill(/^Destination IP or CIDR/, "203.0.112.0/22")
     fill(/^Destination ports/, "443")
     fill(/^Reason/, "UDP port 443 subnet attack")
-    await choose(screen.getByRole("combobox", { name: "Action" }), "police")
+    await choose(screen.getByRole("combobox", { name: "Action" }), "Limit (police)")
     fill(/^Rate/, "8000000")
-    const preview = screen.getByRole("region", { name: "Rule preview" })
+    const preview = screen.getByRole("region", { name: "What will be added" })
     expect(preview).toHaveTextContent("match destination 203.0.112.0/22 protocol udp destination-port 443 then rate-limit 8.0 Mbps")
-    expect(preview).toHaveTextContent("Requested lifetime: 300 seconds")
+    expect(preview).toHaveTextContent("Limit UDP port 443 to 8 Mbps")
+    expect(preview).toHaveTextContent("Ends after 5 minutes")
     expect(preview).toHaveTextContent("across the whole destination")
     fill(/^Destination ports/, "invalid")
-    expect(preview).toHaveTextContent("Complete the match fields to preview the rule")
+    expect(preview).toHaveTextContent("Enter a destination and an action to see the rule.")
     expect(preview).not.toHaveTextContent("then rate-limit")
     fill(/^Destination ports/, "443")
     fireEvent.submit(screen.getByLabelText(/^Reason/).closest("form")!)

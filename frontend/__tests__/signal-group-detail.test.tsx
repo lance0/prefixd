@@ -167,7 +167,7 @@ describe("SignalGroupDetailPage", () => {
         "The requested signal group ID does not exist or has been removed.",
       ),
     ).toBeInTheDocument()
-    expect(screen.getByText("Correlation")).toBeInTheDocument()
+    expect(screen.getByRole("link", { name: "Signal groups" })).toHaveAttribute("href", "/correlation/groups")
   })
 
   it.each([
@@ -536,7 +536,7 @@ describe("SignalGroupDetailPage", () => {
     await renderPage("grp-1")
 
     // Back link
-    expect(screen.getByText("Correlation")).toBeInTheDocument()
+    expect(screen.getByRole("link", { name: "Signal groups" })).toHaveAttribute("href", "/correlation/groups")
 
     // Mitigation link
     const mitigationLink = screen.getByText("mit-001-…").closest("a")

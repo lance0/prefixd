@@ -1,0 +1,258 @@
+import { act, renderHook, waitFor } from "@testing-library/react"
+import type { ReactNode } from "react"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import { WebSocketProvider } from "@/components/websocket-provider"
+import { addressesInNeed, useNow } from "@/hooks/use-now"
+import type { Event, LocalFlowSpecRule, Mitigation, SignalGroup } from "@/lib/api"
+import { appWrapper, failure, json, useFakeController, type ApiRequest } from "./support/fake-controller"
+
+const controller = useFakeController()
+const at = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString()
+
+function rule(id: string, victim_ip: string, overrides: Partial<Mitigation> = {}): Mitigation {
+  return {
+    mitigation_id: id, scope_hash: id, status: "active", customer_id: null, service_id: null, pop: "iad1", victim_ip, vector: "udp_flood",
+    action_type: "discard", rate_bps: null, dst_prefix: `${victim_ip}/32`, protocol: 17, dst_ports: [53], created_at: at(-600), updated_at: at(-600),
+    expires_at: at(900), withdrawn_at: null, withdrawal_pending: null, triggering_event_id: id, last_event_id: id, reason: "", acknowledged_at: null,
+    acknowledged_by: null, origin_mode: "enforced", ...overrides,
+  }
+}
+
+const route = (victim_ip: string): LocalFlowSpecRule => ({ nlri: { dst_prefix: `${victim_ip}/32`, src_prefix: null, protocol: 17, dst_ports: [53] }, actions: [{ action_type: "discard" }] })
+
+const group = (victim_ip: string, overrides: Partial<SignalGroup> = {}): SignalGroup => ({
+  group_id: `group-${victim_ip}`, victim_ip, vector: "udp_flood", created_at: at(-60), window_expires_at: at(240), derived_confidence: 0.8,
+  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large", ...overrides,
+})
+
+const report = (victim_ip: string, outcome: Event["outcome"]): Event => ({
+  event_id: `event-${victim_ip}`, external_event_id: null, source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
+  action: "ban", protocol: 17, bps: 1, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome,
+})
+
+let mitigations: Mitigation[]
+let groups: SignalGroup[]
+let events: Event[]
+
+function show() {
+  const app = appWrapper({ withoutAuth: true })
+  const wrapper = ({ children }: { children: ReactNode }) => <app.wrapper><WebSocketProvider>{children}</WebSocketProvider></app.wrapper>
+
+  return { ...renderHook(() => useNow(), { wrapper }), handles: app.handles }
+}
+
+beforeEach(() => {
+  mitigations = [rule("held", "203.0.113.1"), rule("missing", "203.0.113.2")]
+  groups = []
+  events = []
+  vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })
+  controller.route("GET", "/v1/preferences", () => json({ muted_events: [], quiet_hours_start: null, quiet_hours_end: null }))
+  controller.route("GET", "/v1/health", () => json({ status: "ok", version: "test", auth_mode: "none" }))
+  controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 2, database: "connected", gobgp: { status: "connected" }, auth_mode: "none" }))
+  controller.route("GET", "/v1/speaker/routes", () => json({ backend: "mock", read_at: at(0), observation_scope: "adapter_local_flow_spec", routes: [route("203.0.113.1")] }))
+  controller.route("GET", "/v1/mitigations", () => json({ mitigations, count: mitigations.length, next_cursor: null, has_more: false }))
+  controller.route("GET", "/v1/signal-groups", () => json({ groups, count: groups.length, next_cursor: null, has_more: false }))
+  controller.route("GET", "/v1/events", () => json({ events, count: events.length, next_cursor: null, has_more: false }))
+  controller.route("GET", "/v1/config/correlation", () => json({ config: { enabled: true, window_seconds: 300, min_sources: 2, confidence_threshold: 0.5, default_weight: 1, sources: {} }, revision: "1" }))
+  controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: [{ name: "udp_flood_large", match: { vector: "udp_flood" }, steps: [] }], total_playbooks: 1, loaded_at: at(0) }))
+})
+
+describe("what is going on now", () => {
+  it("reads live rules and unfinished removals, and counts the addresses that need a person", async () => {
+    groups = [group("198.51.100.40"), group("198.51.100.41"), group("203.0.113.1")]
+    events = [report("198.51.100.40", "awaiting_corroboration"), report("198.51.100.41", "safelisted")]
+    const { result } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["198.51.100.40", "203.0.113.2"]))
+    expect(controller.calls("GET", "/v1/mitigations")[0].query.get("status")).toBe("active,escalated,withdrawing")
+    expect(result.current.rules.map(({ state }) => state.id)).toEqual(["held", "missing"])
+    expect(result.current.waiting.map(({ attack }) => attack.problem)).toEqual(["Waiting for a second detector."])
+  })
+
+  it("reads the latest reports only when an attack may have no rule", async () => {
+    const { result } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))
+    expect(controller.calls("GET", "/v1/events").filter(({ query }) => !query.has("outcome"))).toHaveLength(0)
+  })
+
+  it.each(["failed", "guardrail_rejected", "conflict", "paused"] as const)("counts an attack without a rule whose report was %s", async (outcome) => {
+    events = [report("198.51.100.40", outcome)]
+    const { result } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["198.51.100.40", "203.0.113.2"]))
+  })
+
+  it("leaves out what is meant to have no rule, what is over, and what a later report settled", async () => {
+    events = [
+      { ...report("198.51.100.43", "safelisted"), event_id: "later", ingested_at: at(-3) },
+      { ...report("198.51.100.42", "no_active_mitigation"), event_id: "over", action: "unban", vector: "unknown", ingested_at: at(-3) },
+      report("198.51.100.40", "no_playbook"), report("198.51.100.42", "failed"), report("198.51.100.43", "failed"),
+      report("203.0.113.1", "failed"), { ...report("203.0.113.1", "conflict"), event_id: "other", vector: "syn_flood" },
+      { ...report("198.51.100.44", "failed"), ingested_at: at(-1000) },
+    ]
+    const { result } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    expect(result.current.refused).toEqual([])
+  })
+
+  it("ends an attack when only the other answer has the call-off", async () => {
+    controller.route("GET", "/v1/events", ({ query }) => {
+      const found = query.has("outcome") ? [report("198.51.100.40", "failed")] : [{ ...report("198.51.100.40", "no_active_mitigation"), event_id: "over", action: "unban" as const, ingested_at: at(-3) }]
+
+      return json({ events: found, count: 1, next_cursor: null, has_more: false })
+    })
+    const { result } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    expect(result.current.refused).toEqual([])
+  })
+
+  it("does not call the list complete when the latest reports or the settings cannot be read again", async () => {
+    groups = [group("198.51.100.40")]
+    events = [report("198.51.100.40", "awaiting_corroboration")]
+    const { result, handles } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") ? json({ events: [], count: 0, next_cursor: null, has_more: false }) : failure(500)))
+    await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
+    await waitFor(() => expect(result.current.attacks).toBe("unknown"))
+
+    controller.route("GET", "/v1/events", () => json({ events, count: 1, next_cursor: null, has_more: false }))
+    await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    controller.route("GET", "/v1/config/correlation", () => failure(500))
+    await act(() => handles.mutate()(() => true))
+    await waitFor(() => expect(result.current.attacks).toBe("unknown"))
+  })
+
+  it("takes the later report when the two answers disagree", async () => {
+    controller.route("GET", "/v1/events", ({ query }) => {
+      const found = query.has("outcome") ? [report("198.51.100.40", "failed")] : [{ ...report("198.51.100.40", "safelisted"), event_id: "later", ingested_at: at(-3) }]
+
+      return json({ events: found, count: 1, next_cursor: null, has_more: false })
+    })
+    const { result } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    expect(result.current.refused).toEqual([])
+  })
+
+  it("does not show an old outcome as the last one when later reports are not loaded", async () => {
+    controller.route("GET", "/v1/events", ({ query }) => {
+      const later = { ...report("203.0.113.9", "mitigated"), event_id: "later", ingested_at: at(-3) }
+
+      return query.has("outcome")
+        ? json({ events: [report("198.51.100.40", "failed")], count: 1, next_cursor: null, has_more: false })
+        : json({ events: [later], count: 1, next_cursor: null, has_more: true })
+    })
+    const { result } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("unknown"))
+    expect(result.current.refused.map(({ victim_ip, outcome }) => [victim_ip, outcome])).toEqual([["198.51.100.40", undefined]])
+    expect(addressesInNeed(result.current)).toBeNull()
+  })
+
+  it("does not give an outcome before the later reports are read", async () => {
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome")
+      ? json({ events: [report("198.51.100.40", "failed")], count: 1, next_cursor: null, has_more: false })
+      : new Promise<Response>(() => {})))
+    const { result } = show()
+    await waitFor(() => expect(result.current.refused).toHaveLength(1))
+    expect(result.current).toMatchObject({ attacks: "loading", refused: [{ victim_ip: "198.51.100.40", outcome: undefined }] })
+  })
+
+  it("takes the newer of two answers about the same report", async () => {
+    events = [report("198.51.100.40", "failed"), report("198.51.100.41", "failed")].map((event) => ({ ...event, ingested_at: at(-60) }))
+    let refusals: Event[] | null = events
+    controller.route("GET", "/v1/events", ({ query }) => {
+      if (query.has("outcome") && !refusals) return failure(503)
+      const start = query.get("start")
+      const found = refusals && query.has("outcome") ? refusals : events.filter(({ ingested_at }) => !start || ingested_at >= start)
+
+      return json({ events: found, count: found.length, next_cursor: null, has_more: false })
+    })
+    const { result, handles } = show()
+    const refused = () => result.current.refused.map(({ victim_ip }) => victim_ip).toSorted()
+    const refresh = () => act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
+    await waitFor(() => expect(refused()).toEqual(["198.51.100.40", "198.51.100.41"]))
+
+    // The refusals cannot be read, and the reports say what came of the first one since.
+    refusals = null
+    events = [{ ...events[0], outcome: "safelisted" }, events[1]]
+    await refresh()
+    await waitFor(() => expect(refused()).toEqual(["198.51.100.41"]))
+
+    // The second one is too old to be read again with the reports, but it is no refusal any more.
+    events = [{ ...report("203.0.113.9", "mitigated"), ingested_at: at(-1) }, ...events]
+    await refresh()
+    refusals = [{ ...report("198.51.100.42", "failed"), ingested_at: at(-30) }]
+    await refresh()
+    await waitFor(() => expect(refused()).toEqual(["198.51.100.42"]))
+  })
+
+  it("finds the later outcome of an attack behind hundreds of other reports", async () => {
+    const others = Array.from({ length: 400 }, (_, index) => ({ ...report("203.0.113.9", "mitigated"), event_id: `other-${index}`, ingested_at: at(-2) }))
+    events = [...others, { ...report("198.51.100.40", "safelisted"), event_id: "later", ingested_at: at(-3) }, report("198.51.100.40", "failed")]
+    controller.route("GET", "/v1/events", ({ query }) => {
+      const limit = Number(query.get("limit"))
+      const found = query.has("outcome") ? events.filter(({ outcome }) => outcome === "failed") : events
+
+      return json({ events: found.slice(0, limit), count: 1, next_cursor: null, has_more: found.length > limit })
+    })
+    const { result } = show()
+    await waitFor(() => expect(result.current.attacks).toBe("known"))
+    expect(result.current.refused).toEqual([])
+  })
+
+  it("does not say that an attack has no rule when the rules could not be read", async () => {
+    groups = [group("198.51.100.40")]
+    events = [report("198.51.100.40", "awaiting_corroboration"), report("198.51.100.41", "failed")]
+    controller.route("GET", "/v1/mitigations", () => failure(503))
+    const { result } = show()
+    await waitFor(() => expect(result.current).toMatchObject({ status: "failed", attacks: "known" }))
+    expect(result.current).toMatchObject({ waiting: [], refused: [] })
+  })
+
+  it("does not count from old reports when they cannot be read again", async () => {
+    const { result, handles } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))
+    controller.route("GET", "/v1/events", () => failure(500))
+    await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
+    await waitFor(() => expect(addressesInNeed(result.current)).toBeNull())
+  })
+
+  it("says that health is old when it cannot be read again, and that an export problem is from then", async () => {
+    const problem = { mitigation_id: "held", prefix: "203.0.113.1/32", kind: "no_matching_family" }
+    const exports = { historical: false, observed_at: at(-9), rules: 2, counts: { committed: 1, withheld: 1, pending: 0 }, errors: 0, no_local_route: 0, unexported: [problem] }
+    controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 2, database: "connected", gobgp: { status: "connected" }, auth_mode: "none", speaker: { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true, flowspec_export: true }, flowspec_exports: exports } }))
+    const { result, handles } = show()
+    const state = () => result.current.rules.find(({ mitigation }) => mitigation.mitigation_id === "held")?.state
+    await waitFor(() => expect(state()?.id).toBe("not_exported"))
+    expect(state()?.detail).not.toMatch(/earlier read/)
+    expect(result.current.healthIsCurrent).toBe(true)
+    controller.route("GET", "/v1/health/detail", () => failure(500))
+    await act(() => handles.mutate()("health-detail"))
+    await waitFor(() => expect(result.current.healthIsCurrent).toBe(false))
+    // A problem that was known does not turn into "active".
+    expect(state()).toMatchObject({ id: "not_exported", detail: expect.stringMatching(/from an earlier read/) })
+  })
+
+  it.each(["/v1/mitigations", "/v1/signal-groups", "/v1/config/correlation", "/v1/events"])("never counts zero when %s cannot be read", async (path) => {
+    mitigations = []
+    const seen: ApiRequest[] = []
+    controller.route("GET", path, (request) => {
+      seen.push(request)
+
+      return failure(503)
+    })
+
+    const { result } = show()
+    await waitFor(() => expect(seen).not.toHaveLength(0))
+    await waitFor(() => expect(addressesInNeed(result.current)).toBeNull())
+  })
+
+  it("keeps the objects of a rule that did not change, so its row is not drawn again", async () => {
+    const { result, handles } = show()
+    await waitFor(() => expect(result.current.rules.map(({ state }) => state.id)).toEqual(["held", "missing"]))
+    const [before] = result.current.rules
+    mitigations = [mitigations[0], { ...mitigations[1], expires_at: at(1200) }]
+    await act(() => handles.mutate()("live-rules"))
+    await waitFor(() => expect(result.current.rules[1].mitigation.expires_at).toBe(mitigations[1].expires_at))
+    expect(result.current.rules[0].mitigation).toBe(before.mitigation)
+    expect(result.current.rules[0].state).toBe(before.state)
+  })
+})
