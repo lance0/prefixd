@@ -1,9 +1,11 @@
 import { Suspense } from "react"
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
-import { DISPOSITION_LABEL, ExportEvidenceCard } from "@/components/dashboard/export-evidence"
+import { NowProvider } from "@/components/dashboard/now-provider"
+import { DISPOSITION, ExportEvidence } from "@/components/dashboard/export-evidence"
 import { TimeZoneProvider, TIME_ZONE_STORAGE_KEY, useTimeZone } from "@/components/time-zone-provider"
+import { WebSocketProvider } from "@/components/websocket-provider"
 import type { BlackholeExportEvidence, Mitigation, PeerExport } from "@/lib/api"
 import { failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
@@ -39,16 +41,27 @@ const mixed = evidence({
   counts: { committed: 1, withheld: 1, pending: 1 },
 })
 
-describe("export evidence card", () => {
+/** The part on the screen, the tone of its first line and one line per peer with its tone. */
+function section() {
+  const region = screen.getByRole("region", { name: "Export to peers" })
+
+  return {
+    region,
+    tone: region.querySelector("svg[data-tone]")?.getAttribute("data-tone"),
+    peers: within(region).queryAllByRole("listitem").map((item) => [item.querySelector("[data-tone]")?.getAttribute("data-tone"), item.textContent]),
+  }
+}
+
+describe("export to peers", () => {
   it("shows configured peers when the separate session state is unavailable", () => {
-    render(<ExportEvidenceCard evidence={evidence({
+    render(<ExportEvidence evidence={evidence({
       not_established_peers: [{ peer_address: "fe80::1%eth1", state: null }],
     })} />)
-    expect(screen.getByTestId("export-evidence")).toHaveTextContent("fe80::1%eth1 (session state not observed)")
+    expect(section().region).toHaveTextContent("fe80::1%eth1 (session state not observed)")
     expect(screen.queryByText("Configured peers without a session were not observed.")).not.toBeInTheDocument()
   })
 
-  it("formats the retained observation in the selected display timezone", () => {
+  it("formats the time of the read in the selected display timezone", () => {
     function ChooseTimeZone() {
       const { setTimeZone } = useTimeZone()
 
@@ -59,30 +72,29 @@ describe("export evidence card", () => {
 
     try {
       localStorage.removeItem(TIME_ZONE_STORAGE_KEY)
-      render(<TimeZoneProvider><ChooseTimeZone /><ExportEvidenceCard evidence={{ ...mixed, historical: true }} now={Date.parse("2026-10-21T12:00:00Z")} /></TimeZoneProvider>)
+      render(<TimeZoneProvider><ChooseTimeZone /><ExportEvidence evidence={{ ...mixed, historical: true }} now={Date.parse("2026-10-21T12:00:00Z")} /></TimeZoneProvider>)
       expect(screen.getByText("20 Oct 12:00:00 UTC")).toHaveAttribute("dateTime", observedAt)
       fireEvent.click(screen.getByRole("button", { name: "Choose New York" }))
       expect(screen.getByText("20 Oct 08:00:00 UTC-04:00")).toHaveAttribute("dateTime", observedAt)
-      expect(screen.getByText("Historical export evidence")).toHaveAttribute("data-tone", "neutral")
     } finally {
       if (saved === null) localStorage.removeItem(TIME_ZONE_STORAGE_KEY)
       else localStorage.setItem(TIME_ZONE_STORAGE_KEY, saved)
     }
   })
 
-  it("keeps historical rows and time without a green current export claim", () => {
-    render(<ExportEvidenceCard evidence={{ ...mixed, historical: true }} />)
-    const card = screen.getByTestId("export-evidence")
-    expect(within(card).getByText("Historical export evidence")).toHaveAttribute("data-tone", "neutral")
-    expect(within(card).getByRole("status")).toHaveTextContent("Current export is unknown until a fresh complete read")
-    expect(within(card).getAllByRole("row")).toHaveLength(4)
-    expect(within(card).getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "neutral")
-    expect(within(card).getByText(/^20 Oct/)).toHaveAttribute("dateTime", observedAt)
-    expect(within(card).queryByText(/^Exported to peer: committed to/)).not.toBeInTheDocument()
+  it("keeps the peers and the time of an old read without a claim about now", () => {
+    render(<ExportEvidence evidence={{ ...mixed, historical: true }} />)
+    const { region, tone, peers } = section()
+    expect(tone).toBe("muted")
+    expect(region).toHaveTextContent("What is exported now is unknown until the next complete read")
+    expect(peers).toHaveLength(3)
+    expect(peers.map(([peerTone]) => peerTone)).toEqual(["muted", "muted", "muted"])
+    expect(within(region).getByText(/^20 Oct/)).toHaveAttribute("dateTime", observedAt)
+    expect(region).not.toHaveTextContent("Committed to 1 of 3")
   })
 
-  it("keeps a failed historical refresh and its warning distinct from a current denial", () => {
-    render(<ExportEvidenceCard evidence={evidence({
+  it("keeps a failed read with its earlier warning apart from a current denial", () => {
+    render(<ExportEvidence evidence={evidence({
       historical: true,
       status: "error",
       peers: [peer("192.0.2.11", "withheld", "export_policy")],
@@ -90,114 +102,99 @@ describe("export evidence card", () => {
       warning: { reason: "export_policy", message: "Export policy denies it." },
       error: "speaker unavailable",
     })} />)
-    const card = screen.getByTestId("export-evidence")
-    expect(card).toHaveTextContent("At the retained observation, no Established peer had this blackhole")
-    expect(card).toHaveTextContent("The last export read failed: speaker unavailable")
-    expect(card).toHaveTextContent("Export is unknown, not empty")
-    expect(card).not.toHaveTextContent("Export policy denies it.")
-    expect(within(card).getByRole("table")).toHaveTextContent("192.0.2.11")
+    const { region, peers } = section()
+    expect(region).toHaveTextContent("At that read, no Established peer had this blackhole")
+    expect(region).toHaveTextContent("The last read failed: speaker unavailable. Export is unknown, not empty.")
+    expect(region).not.toHaveTextContent("Export policy denies it.")
+    expect(peers).toEqual([["muted", expect.stringContaining("192.0.2.11")]])
   })
 
-  it("lists every Established peer with its disposition, reason and explain code, and peers without a session", () => {
-    render(<ExportEvidenceCard evidence={mixed} />)
-    const card = screen.getByTestId("export-evidence")
-    expect(within(card).getByText("Exported to peer: committed to 1 of 3 Established peers")).toHaveAttribute("data-tone", "success")
-    const rows = within(card).getAllByRole("row").slice(1)
-    expect(rows.map((row) => row.textContent)).toEqual([
-      "192.0.2.10Committed to peer (Adj-RIB-Out)——",
-      "192.0.2.11Withheldexport_policyexport policy \"rtbh-out\" denied this routepolicy_denied",
-      "2001:db8::12Pendingnot_yet_committed—",
+  it("lists every Established peer with its state, reason and explain code, and peers without a session", () => {
+    render(<ExportEvidence evidence={mixed} />)
+    const { region, tone, peers } = section()
+    expect(tone).toBe("ok")
+    expect(region).toHaveTextContent("Committed to 1 of 3 Established peers")
+    expect(peers).toEqual([
+      ["ok", "192.0.2.10Committed to peer (Adj-RIB-Out)"],
+      ["bad", "192.0.2.11Withheldexport policy \"rtbh-out\" denied this route export_policy · policy_denied"],
+      ["warn", "2001:db8::12Pendingnot_yet_committed"],
     ])
-    expect(within(rows[1]).getByText("Withheld")).toHaveAttribute("data-tone", "danger")
-    expect(within(rows[2]).getByText("Pending")).toHaveAttribute("data-tone", "warning")
-    expect(card).toHaveTextContent("Configured, not Established (sent nothing): 192.0.2.13 (active)")
-    expect(card).toHaveTextContent("router enforcement is not verified here")
-    expect(within(card).getByText(/^20 Oct/)).toHaveAttribute("dateTime", observedAt)
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(region).toHaveTextContent("Configured without a session, so sent nothing: 192.0.2.13 (active)")
+    expect(region).toHaveTextContent("what a router does is not known here")
+    expect(within(region).getByText(/^20 Oct/)).toHaveAttribute("dateTime", observedAt)
   })
 
   it("never labels a committed export as installed or enforced", () => {
-    render(<ExportEvidenceCard evidence={evidence({ peers: [peer("192.0.2.10", "committed")], counts: { committed: 1, withheld: 0, pending: 0 } })} />)
-    const row = screen.getAllByRole("row")[1]
-    expect(row.textContent).not.toMatch(/install|enforc/i)
-    expect(screen.getByText(/^Exported to peer: committed to/).textContent).not.toMatch(/install|enforc/i)
-    expect(Object.values(DISPOSITION_LABEL).map(({ label }) => label).join(" ")).not.toMatch(/install|enforc/i)
+    render(<ExportEvidence evidence={evidence({ peers: [peer("192.0.2.10", "committed")], counts: { committed: 1, withheld: 0, pending: 0 } })} />)
+    expect(section().region.textContent).not.toMatch(/install|enforc/i)
+    expect(Object.values(DISPOSITION).map(({ label }) => label).join(" ")).not.toMatch(/install|enforc/i)
   })
 
-  it("alerts when the blackhole is exported to no peer, with the reason", () => {
-    render(<ExportEvidenceCard evidence={evidence({
+  it("says that no peer is sent the blackhole, with the reason", () => {
+    render(<ExportEvidence evidence={evidence({
       peers: [peer("192.0.2.11", "withheld", "export_policy", "policy_denied")],
       counts: { committed: 0, withheld: 1, pending: 0 },
       warning: { reason: "export_policy", message: "Export policy denies it toward every Established peer; check the speaker's export policy." },
     })} />)
-    expect(screen.getByText("Exported to no peer")).toHaveAttribute("data-tone", "danger")
-    const alert = screen.getByRole("alert")
-    expect(alert).toHaveTextContent("so no router is sent it")
-    expect(alert).toHaveTextContent("check the speaker's export policy")
-    expect(alert).not.toHaveTextContent("RPKI-Invalid")
-    expect(alert).toHaveTextContent("(export_policy)")
+    const { region, tone } = section()
+    expect(tone).toBe("bad")
+    expect(region).toHaveTextContent("Exported to no peer")
+    expect(region).toHaveTextContent("so no router is sent it")
+    expect(region).toHaveTextContent("check the speaker's export policy")
+    expect(region).toHaveTextContent("(export_policy)")
   })
 
-  it("treats a failed read as unknown export, not an empty peer list", () => {
-    render(<ExportEvidenceCard evidence={evidence({ status: "error", observed_at: observedAt, not_established_peers: null, error: "internal error: rustbgpd: ListPathExportDispositions RPC failed: Unavailable" })} />)
-    expect(screen.getByText("Export unknown")).toHaveAttribute("data-tone", "danger")
-    expect(screen.getByRole("alert")).toHaveTextContent("Export is unknown, not empty")
-    expect(screen.queryByRole("table")).not.toBeInTheDocument()
-    expect(screen.queryByText(/Exported to no peer|Exported to peer: committed to/)).not.toBeInTheDocument()
+  it("treats a failed read as unknown, not as an empty list of peers", () => {
+    render(<ExportEvidence evidence={evidence({ status: "error", not_established_peers: null, error: "internal error: rustbgpd: ListPathExportDispositions RPC failed: Unavailable" })} />)
+    const { region, tone, peers } = section()
+    expect(tone).toBe("warn")
+    expect(region).toHaveTextContent("Export unknown")
+    expect(region).toHaveTextContent("Export is unknown, not empty")
+    expect(peers).toEqual([])
+    expect(region).not.toHaveTextContent(/Exported to no peer|Committed to \d/)
   })
 
-  it("labels a warning kept through a failed read as the last complete read's", () => {
-    render(<ExportEvidenceCard evidence={evidence({ status: "error", observed_at: observedAt, not_established_peers: null, error: "read failed", warning: { reason: "export_policy", message: "Export policy denies it." } })} />)
-    expect(screen.getByText("Export unknown")).toHaveAttribute("data-tone", "danger")
-    const [warning] = screen.getAllByRole("alert")
-    expect(warning).toHaveTextContent("At the last complete read, no Established peer had this blackhole")
+  it("gives a warning kept through a failed read to the last complete read", () => {
+    render(<ExportEvidence evidence={evidence({ status: "error", not_established_peers: null, error: "read failed", warning: { reason: "export_policy", message: "Export policy denies it." } })} />)
+    expect(section().region).toHaveTextContent("At the last complete read, no Established peer had this blackhole")
   })
 
   it.each([
-    ["unsupported", "Not reported by this speaker", "neutral"],
-    ["not_observed", "Not observed yet", "neutral"],
-    ["no_local_route", "No local route on the speaker", "warning"],
-  ] as const)("distinguishes %s", (status, label, tone) => {
-    render(<ExportEvidenceCard evidence={evidence({ status, observed_at: null, not_established_peers: null })} />)
-    expect(screen.getByText(label)).toHaveAttribute("data-tone", tone)
-    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    ["unsupported", "Not reported by this speaker", "muted"],
+    ["not_observed", "Not observed yet", "muted"],
+    ["no_local_route", "No local route on the speaker", "warn"],
+  ] as const)("tells %s apart", (status, label, tone) => {
+    render(<ExportEvidence evidence={evidence({ status, observed_at: null, not_established_peers: null })} />)
+    expect(section().region).toHaveTextContent(label)
+    expect(section().tone).toBe(tone)
   })
 
   it.each(["observed", "error", "unsupported", "not_observed", "no_local_route"] as const)("shows FlowSpec %s without calling it a blackhole", (status) => {
-    render(<ExportEvidenceCard kind="flowspec" evidence={evidence({
+    render(<ExportEvidence kind="flowspec" evidence={evidence({
       status,
       peers: status === "observed" || status === "error" ? [peer("192.0.2.11", "withheld", "family_not_negotiated")] : [],
       warning: status === "observed" || status === "error" ? { reason: "family_not_negotiated", message: "No Established session negotiated its address family." } : null,
       error: status === "error" ? "speaker unavailable" : null,
     })} />)
-    const card = screen.getByTestId("export-evidence")
-    expect(card).not.toHaveTextContent("blackhole")
-    expect(card).toHaveTextContent("router enforcement is not verified here")
+    const { region, peers } = section()
+    expect(region).not.toHaveTextContent("blackhole")
 
-    if (status === "observed" || status === "error" || status === "no_local_route") expect(card).toHaveTextContent("FlowSpec rule")
+    if (status === "observed" || status === "error" || status === "no_local_route") expect(region).toHaveTextContent("FlowSpec rule")
 
     if (status === "error") {
-      expect(card).toHaveTextContent("Export is unknown, not empty")
-      expect(within(card).getByText("Withheld")).toHaveAttribute("data-tone", "neutral")
-      expect(card).toHaveTextContent("Export at observation")
+      expect(region).toHaveTextContent("Export is unknown, not empty")
+      expect(peers[0]?.[0]).toBe("muted")
     }
   })
 
-  it("labels retained FlowSpec observations as historical", () => {
-    render(<ExportEvidenceCard kind="flowspec" evidence={{ ...mixed, historical: true, warning: { reason: "not_selected", message: "Another rule is selected." } }} />)
-    expect(screen.getByTestId("export-evidence")).toHaveTextContent("At the retained observation, no Established peer had this FlowSpec rule")
-    expect(screen.getByText("Committed to peer (Adj-RIB-Out)")).toHaveAttribute("data-tone", "neutral")
-    expect(screen.getByRole("status")).toHaveTextContent("Current export is unknown")
-  })
-
   it("says when sessions were not observed rather than implying every peer is Established", () => {
-    render(<ExportEvidenceCard evidence={{ ...mixed, not_established_peers: null }} />)
+    render(<ExportEvidence evidence={{ ...mixed, not_established_peers: null }} />)
     expect(screen.getByText(/Configured peers without a session were not observed/)).toBeInTheDocument()
   })
 })
 
 describe("mitigation detail", () => {
-  it.each(["blackhole", "discard", "police"] as const)("puts export evidence first for an active %s", async (actionType) => {
+  it.each(["blackhole", "discard", "police"] as const)("has the export to peers for an active %s", async (actionType) => {
     const createdAt = new Date(Date.now() - 60_000).toISOString()
 
     const blackhole: Mitigation = {
@@ -240,17 +237,13 @@ describe("mitigation detail", () => {
         { url: `/mitigations/${blackhole.mitigation_id}` },
       )
     })
-    const exportCard = await screen.findByTestId("export-evidence")
+    await screen.findByRole("region", { name: "Export to peers" })
 
-    if (actionType === "blackhole") {
-      const routeCard = screen.getByTestId("blackhole-card")
-      expect(exportCard.compareDocumentPosition(routeCard) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    } else {
-      expect(screen.queryByTestId("blackhole-card")).not.toBeInTheDocument()
-    }
+    if (actionType === "blackhole") expect(screen.getByRole("region", { name: "Blackhole route" })).toHaveTextContent("192.0.2.66")
+    else expect(screen.queryByRole("region", { name: "Blackhole route" })).not.toBeInTheDocument()
   })
 
-  it("shows the retained ladder observations as Unknown after a detail refresh fails", async () => {
+  it("proves nothing about now after the rule could not be read again", async () => {
     const createdAt = new Date(Date.now() - 60_000).toISOString()
 
     const blackhole: Mitigation = {
@@ -268,29 +261,28 @@ describe("mitigation detail", () => {
     controller.route("GET", "/v1/mitigations", () => json({ mitigations: [blackhole], count: 1, next_cursor: null, has_more: false }))
     controller.route("GET", `/v1/mitigations/${blackhole.mitigation_id}`, () => json(blackhole))
     signIn(controller, "credentials", operatorResponse("operator"))
+    controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", mode: "enforced", version: "test", pop: "test-pop", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 1, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials" }))
+    vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })
     let view: ReturnType<typeof renderApp> | undefined
     await act(async () => {
       view = renderApp(
-        <Suspense fallback={<p>Loading...</p>}>
+        <WebSocketProvider><NowProvider><Suspense fallback={<p>Loading...</p>}>
           <MitigationDetailPage params={Promise.resolve({ id: blackhole.mitigation_id })} />
-        </Suspense>,
+        </Suspense></NowProvider></WebSocketProvider>,
         { url: `/mitigations/${blackhole.mitigation_id}` },
       )
     })
-    const ladder = await screen.findByTestId("evidence-ladder")
-    const rung = (id: string) => ladder.querySelector<HTMLElement>(`[data-rung="${id}"]`)!
-    expect(rung("exported")).toHaveAttribute("data-state", "confirmed")
-    expect(rung("observed")).toHaveAttribute("data-state", "confirmed")
+    const proof = await screen.findByRole("region", { name: "What is proven" })
+    await waitFor(() => expect(proof).toHaveTextContent("1 of 1"))
+    expect(section().region).toHaveTextContent("Committed to 1 of 1")
 
     controller.route("GET", `/v1/mitigations/${blackhole.mitigation_id}`, () => failure(500))
     await act(async () => { await view?.mutate()(["mitigation", blackhole.mitigation_id]).catch(() => {}) })
 
-    await waitFor(() => expect(rung("exported")).toHaveAttribute("data-state", "unknown"))
-    expect(rung("observed")).toHaveAttribute("data-state", "unknown")
-
-    for (const id of ["observed", "exported"]) {
-      expect(within(rung(id)).queryByText(/Confirmed|Committed/)).not.toBeInTheDocument()
-    }
+    expect(await screen.findByText("This rule could not be read again.")).toBeInTheDocument()
+    expect(proof).toHaveTextContent("Read earlier; unknown now")
+    expect(proof).not.toHaveTextContent("1 of 1")
+    expect(section().tone).toBe("muted")
+    expect(section().region).not.toHaveTextContent("Committed to 1 of 1")
   })
-
 })

@@ -4,7 +4,7 @@ import { useEffect, useMemo } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
 import { ChevronDown } from "lucide-react"
 import { useBulkWithdraw } from "@/components/dashboard/bulk-withdraw"
-import { detailsOrTitle, UnloadedPanel, WithDetails } from "@/components/dashboard/details"
+import { UnloadedPanel, WithDetails } from "@/components/dashboard/details"
 import { DiversionsUnknownNotice, DivertedIndicator } from "@/components/dashboard/diverted-indicator"
 import { ExportButton, Filters, List, Name, SelectFilter, TextFilter, type Column, type Option } from "@/components/dashboard/list"
 import { useNowView } from "@/components/dashboard/now-provider"
@@ -36,7 +36,7 @@ const STATUS = new Map([
   ["active", { label: "Active", statuses: ["active", "escalated", "withdrawing"] }],
   ["withdrawing", { label: "Being removed", statuses: ["withdrawing"] }],
   ["ended", { label: "Ended", statuses: ["expired", "withdrawn"] }],
-  ["expired", { label: "Time ran out", statuses: ["expired"] }],
+  ["expired", { label: "Expired", statuses: ["expired"] }],
   ["withdrawn", { label: "Withdrawn", statuses: ["withdrawn"] }],
 ])
 
@@ -77,7 +77,7 @@ function State({ row }: { row: RuleRow }) {
 function End({ row }: { row: RuleRow }) {
   if (row.state.group !== "ended") return <RuleEnd row={row} ring />
 
-  return <span className="text-muted-foreground">{row.mitigation.status === "withdrawn" ? "Withdrawn" : "Time ran out"}</span>
+  return <span className="text-muted-foreground">{row.mitigation.status === "withdrawn" ? "Withdrawn" : "Expired"}</span>
 }
 
 const COLUMNS: Column<RuleRow>[] = [
@@ -200,5 +200,5 @@ export function RulesView() {
 
   if (ip !== null) return <PageHeader title="Rules" />
 
-  return <WithdrawProvider fallback={detailsOrTitle}><Rules /></WithdrawProvider>
+  return <WithdrawProvider><Rules /></WithdrawProvider>
 }

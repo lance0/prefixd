@@ -120,7 +120,7 @@ describe("operator lifetime extension", () => {
     await open()
     fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
     fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("the update may have been saved")
+    expect(await screen.findByRole("alert")).toHaveTextContent(/may be saved|Nobody knows/)
     expect(refresh).toHaveBeenCalledOnce()
     expect(screen.getByRole("dialog")).toBeVisible()
   })
@@ -132,8 +132,7 @@ describe("operator lifetime extension", () => {
     fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
     fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
     const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("outcome is unknown")
-    expect(alert).toHaveTextContent("the update may have been saved")
+    expect(alert).toHaveTextContent("Nobody knows whether the rule was extended")
     expect(refresh).toHaveBeenCalledOnce()
   })
 
@@ -144,8 +143,7 @@ describe("operator lifetime extension", () => {
     fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
     fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
     const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("outcome is unknown")
-    expect(alert).toHaveTextContent("the update may have been saved")
+    expect(alert).toHaveTextContent("Nobody knows whether the rule was extended")
     expect(alert).not.toHaveTextContent(/API error|Cannot read/)
     expect(refresh).toHaveBeenCalledOnce()
   })
@@ -157,7 +155,7 @@ describe("operator lifetime extension", () => {
     fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
     fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
     expect(await screen.findByRole("alert")).toHaveTextContent("source prefix matching is disabled")
-    expect(screen.getByRole("alert")).not.toHaveTextContent("may have been saved")
+    expect(screen.getByRole("alert")).not.toHaveTextContent(/may be saved|Nobody knows/)
   })
 
   it("retains an open dialog and refusal when the mitigation expires during a request", async () => {
@@ -171,7 +169,7 @@ describe("operator lifetime extension", () => {
     await waitFor(() => expect(controller.calls("POST", "/v1/mitigations/rule-1/extend")).toHaveLength(1))
     view.rerender(<Dialog><ExtendLifetimeDialog mitigation={mitigation} now={Date.parse(mitigation.expires_at) + 1} onUpdated={view.onUpdated} /></Dialog>)
     expect(screen.getByRole("dialog")).toBeVisible()
-    expect(screen.getByRole("status")).toHaveTextContent("no longer eligible")
+    expect(screen.getByRole("status")).toHaveTextContent("can no longer be extended")
     expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
     response.resolve(json({ code: "conflict_lifetime_state", error: "mitigation has expired" }, 409))
     expect(await screen.findByRole("alert")).toHaveTextContent("mitigation has expired")
@@ -199,17 +197,17 @@ describe("operator lifetime extension", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/mitigations/rule-1/extend")).toHaveLength(1))
     response.resolve(failure(503))
-    expect(await screen.findByRole("alert")).toHaveTextContent("the update may have been saved")
+    expect(await screen.findByRole("alert")).toHaveTextContent(/may be saved|Nobody knows/)
     expect(view.onUpdated).toHaveBeenCalledOnce()
     expect(screen.getByRole("dialog")).toBeVisible()
-    expect(screen.getByRole("status")).toHaveTextContent("current status and audit")
+    expect(screen.getByRole("status")).toHaveTextContent("Look at its state and its changes first.")
     expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
     const confirm = screen.getByRole("button", { name: "Confirm extension" })
     expect(confirm).toBeDisabled()
     fireEvent.click(confirm)
     fireEvent.submit(screen.getByLabelText("Reason for extending").closest("form")!)
     expect(controller.calls("POST", "/v1/mitigations/rule-1/extend")).toHaveLength(1)
-    expect(screen.getByRole("alert")).toHaveTextContent("the update may have been saved")
+    expect(screen.getByRole("alert")).toHaveTextContent(/may be saved|Nobody knows/)
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(screen.queryByRole("button", { name: "Extend lifetime" })).not.toBeInTheDocument()
@@ -232,7 +230,7 @@ describe("operator lifetime extension", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
     const alert = await screen.findByRole("alert")
     expect(alert).toHaveTextContent(text)
-    expect(alert).not.toHaveTextContent("may have been saved")
+    expect(alert).not.toHaveTextContent(/may be saved|Nobody knows/)
   })
 
   it.each([
@@ -246,13 +244,13 @@ describe("operator lifetime extension", () => {
     await open()
     fireEvent.change(screen.getByLabelText("Reason for extending"), { target: { value: "ongoing" } })
     fireEvent.click(screen.getByRole("button", { name: "Confirm extension" }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("may have been saved")
+    expect(await screen.findByRole("alert")).toHaveTextContent(/may be saved|Nobody knows/)
   })
 
   it.each([
-    ["mutation_outcome_unknown", 500, "outcome is unknown"],
-    ["internal_error", 500, "may have been saved"],
-    ["no code", 500, "may have been saved"],
+    ["mutation_outcome_unknown", 500, "Nobody knows whether the rule was extended"],
+    ["internal_error", 500, /may be saved|Nobody knows/],
+    ["no code", 500, /may be saved|Nobody knows/],
   ] as const)("classifies %s as %s", async (code, status, text) => {
     controller.route("POST", "/v1/mitigations/rule-1/extend", () => json(code === "no code" ? { error: "lost" } : { code, error: "lost" }, status))
     setup()

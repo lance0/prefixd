@@ -116,7 +116,7 @@ export async function fetchSpeakerRoutesSnapshot(): Promise<SpeakerRoutesSnapsho
   return { ...routes, requestedAt }
 }
 
-/** The evidence ladder passes a slower interval; the inventory view keeps the default. */
+/** The evidence for rules passes a slower interval; the inventory view keeps the default. */
 export function useSpeakerRoutes(refreshInterval = REFRESH_INTERVAL) {
   return useSWR("speaker-routes", fetchSpeakerRoutesSnapshot, {
     refreshInterval,

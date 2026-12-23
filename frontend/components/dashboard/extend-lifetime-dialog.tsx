@@ -85,14 +85,14 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
       setOpen(false)
     } catch (error_) {
       await refresh()
-      const error = error_ instanceof Error ? error_ : new Error("Failed to update lifetime")
+      const error = error_ instanceof Error ? error_ : new Error("The rule could not be extended")
 
       if (requestOutcomeUnknown(error)) {
-        setError("Could not confirm the lifetime update; the outcome is unknown. Refresh the mitigation and audit before retrying; the update may have been saved.")
+        setError("Nobody knows whether the rule was extended, because the controller did not confirm it. Look at the end of the rule before you try again.")
       } else if (apiErrorRefused(error)) {
         setError(apiErrorMessage(error))
       } else {
-        setError("Could not confirm the lifetime update. Refresh the mitigation and audit before retrying; the update may have been saved.")
+        setError("The controller did not confirm the longer time, but it may be saved. Look at the end of the rule before you try again.")
       }
     } finally {
       setBusy(false)
@@ -131,7 +131,7 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
           <div><dt className="text-muted-foreground">{unchanged ? "Estimated expiry (unchanged)" : "Estimated new expiry"}</dt><dd>{formatTime(unchanged ? mitigation.expires_at : proposed, now)}</dd></div>
         </dl>
         <p className="text-xs text-muted-foreground">The saved expiry is never shortened. The database clock determines the result; a horizon already covered at the update writes no revision or audit entry.</p>
-        {!eligible && <p role="status" className="text-sm text-warning">This mitigation is no longer eligible for a lifetime extension. Review its current status and audit before taking further action.</p>}
+        {!eligible && <p role="status" className="text-sm text-warning">This rule can no longer be extended. Look at its state and its changes first.</p>}
         <div className="space-y-2">
           <Label htmlFor="extension-reason">Reason for extending</Label>
           <Textarea id="extension-reason" required value={reason} disabled={busy} onChange={(event) => setReason(event.target.value)} placeholder="Why does this mitigation need more time?" aria-describedby="extension-reason-help" />

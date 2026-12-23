@@ -3,7 +3,7 @@
 import { useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react"
 import { useRouter } from "next/navigation"
 import { FileText, Radar, Search, Zap } from "lucide-react"
-import { elementOf, mainContent, UnloadedPanel, WithDetails } from "@/components/dashboard/details"
+import { elementOf, UnloadedPanel, WithDetails } from "@/components/dashboard/details"
 import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
 import { AddressLinks, EventPanelById, isSameAddress, OtherAddressPanel } from "@/components/dashboard/event-detail-panel"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
@@ -263,5 +263,5 @@ function History() {
 
 /** Everything that happened to one address. */
 export function AddressHistory() {
-  return <WithdrawProvider fallback={mainContent}><History /></WithdrawProvider>
+  return <WithdrawProvider><History /></WithdrawProvider>
 }

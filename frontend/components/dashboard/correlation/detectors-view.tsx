@@ -51,7 +51,7 @@ export function DetectorsView() {
       <div className="grid gap-4">
         <PageHeader {...TITLE} />
         <Card className="gap-0 py-0">
-          {error ? <ErrorState title="Unable to load the detectors" detail={apiErrorMessage(error, "The settings that the controller uses are unchanged.")} onRetry={retry} /> : <LoadingRows label="Loading the detectors" rows={5} />}
+          {error ? <ErrorState title="The detectors could not be loaded" detail={apiErrorMessage(error, "The settings that the controller uses are unchanged.")} onRetry={retry} /> : <LoadingRows label="Loading the detectors" rows={5} />}
         </Card>
       </div>
     )

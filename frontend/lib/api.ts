@@ -136,7 +136,9 @@ function parseTakeover(value: JsonValue | undefined): ObserveSwitchTakeover | nu
 }
 
 function parseSwitchedRule(value: JsonValue | undefined): SwitchedRule | null {
-  if (!isRecord(value) || !isText(value.mitigation_id) || !isText(value.victim_ip) || !isText(value.action_type) || !isText(value.expires_at)) return null
+  if (!isRecord(value) || !isText(value.mitigation_id) || !isText(value.victim_ip) || !isText(value.expires_at)) return null
+
+  if (value.action_type !== "police" && value.action_type !== "discard" && value.action_type !== "mark" && value.action_type !== "blackhole") return null
 
   if (value.rate_bps !== null && !isWholeNumber(value.rate_bps)) return null
 
@@ -320,7 +322,7 @@ export class ApiError extends Error {
 }
 
 export const STANDBY_MESSAGE =
-  "Controller standby. This controller cannot change mitigations; retry against the active controller."
+  "Controller standby. This controller cannot change rules; retry against the active controller."
 
 export const FENCE_LOST_MESSAGE =
   "Controller lost the fence for this request; retry against the active controller."
@@ -832,13 +834,6 @@ export async function checkWithdrawalById(id: string): Promise<WithdrawalRead> {
   } catch {
     return { kind: "unreadable" }
   }
-}
-
-export interface PaginatedResponse<T> {
-  count: number
-  next_cursor: string | null
-  has_more: boolean
-  items: T[]
 }
 
 export interface Event {
@@ -1432,7 +1427,7 @@ export interface SpeakerRoutesResponse {
 }
 
 /**
- * Never shares an in-flight read: the evidence ladder stamps each read with its
+ * Never shares an in-flight read: the evidence for rules stamps each read with its
  * start time, and a shared older request would carry a later stamp.
  */
 export async function getSpeakerRoutes(): Promise<SpeakerRoutesResponse> {
@@ -2182,25 +2177,6 @@ export async function bulkWithdrawMitigations(ids: string[], reason: string): Pr
   return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(ids.length) }
 }
 
-export interface BulkAcknowledgeResult {
-  mitigation_id: string
-  status: string
-  error?: string
-}
-
-export interface BulkAcknowledgeResponse {
-  acknowledged: number
-  failed: number
-  results: BulkAcknowledgeResult[]
-}
-
-export async function bulkAcknowledgeMitigations(ids: string[]): Promise<BulkAcknowledgeResponse> {
-  return fetchApi<BulkAcknowledgeResponse>("/v1/mitigations/acknowledge", {
-    method: "POST",
-    body: JSON.stringify({ mitigation_ids: ids }),
-  })
-}
-
 export interface EventsResponse {
   events: Event[]
   count: number
@@ -2875,7 +2851,7 @@ export interface ObserveSwitchTakeover {
 export interface SwitchedRule {
   mitigation_id: string
   victim_ip: string
-  action_type: string
+  action_type: Mitigation["action_type"]
   rate_bps: number | null
   expires_at: string
 }
@@ -3334,12 +3310,6 @@ export interface CorrelationConfigResponse {
 
 export async function getCorrelationConfigResponse(): Promise<CorrelationConfigResponse> {
   return fetchApi<CorrelationConfigResponse>("/v1/config/correlation", UNSHARED)
-}
-
-export async function getCorrelationConfig(): Promise<CorrelationConfig> {
-  const resp = await getCorrelationConfigResponse()
-
-  return resp.config
 }
 
 export async function updateCorrelationConfig(config: CorrelationConfig, revision: string): Promise<CorrelationConfigResponse> {

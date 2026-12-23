@@ -28,7 +28,7 @@ export function EmptyState({ title, description, action }: EmptyStateProps) {
 }
 
 interface ErrorStateProps {
-  /** What failed, e.g. "Unable to load mitigations". */
+  /** What failed, e.g. "The rules could not be loaded". */
   title: string
   /** What it means and what to do; never imply that no data exists. */
   detail?: string
@@ -52,7 +52,7 @@ export function ErrorState({ title, detail, onRetry, retryLabel = "Retry" }: Err
 }
 
 interface StaleStateProps {
-  /** What could not be read again, e.g. "The reports could not be refreshed." */
+  /** What could not be read again, e.g. "The reports could not be read again." */
   title: string
   /** When the content below was read; null when that is not known. */
   readAt: string | null

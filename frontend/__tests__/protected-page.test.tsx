@@ -75,7 +75,7 @@ describe("the protected addresses", () => {
   it("does not answer from a list that it does not have", async () => {
     controller.route("GET", "/v1/safelist", () => failure(503))
     await open("&q=203.0.113.20")
-    expect(await screen.findByText("Unable to load the protected addresses")).toBeVisible()
+    expect(await screen.findByText("The protected addresses could not be loaded")).toBeVisible()
     expect(screen.queryByText(/is not a protected address/)).not.toBeInTheDocument()
   })
 })

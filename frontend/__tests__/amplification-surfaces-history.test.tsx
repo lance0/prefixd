@@ -32,7 +32,7 @@ describe("amplification match display", () => {
     expect(screen.getByText("UDP 5 ports")).toHaveAttribute("title", "UDP dst 53, 80, 123, 443, 5353")
     fireEvent.click(itemButton("first"))
     fireEvent.click(await screen.findByRole("button", { name: "Decision, history and full record" }))
-    expect((await screen.findAllByText(/53, 80, 123, 443, 5353/)).length).toBeGreaterThan(0)
+    expect((await screen.findAllByText(/dst 53, 80, 123, 443, 5353/)).length).toBeGreaterThan(0)
   })
 
   it("shows source ports, fragments and packet length in the mitigation list", async () => {

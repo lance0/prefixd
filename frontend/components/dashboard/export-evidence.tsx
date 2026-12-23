@@ -1,152 +1,96 @@
 "use client"
 
-import { AlertTriangle } from "lucide-react"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { StatusPill, type StatusTone } from "@/components/dashboard/status-pill"
+import { Heading, Statement } from "@/components/dashboard/details"
+import { StatusDot, StatusIcon } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import type { BlackholeExportEvidence, ExportDisposition } from "@/lib/api"
-
-/** A labelled status pill. */
-interface Pill {
-  label: string
-  tone: StatusTone
-}
+import type { Tone } from "@/lib/rule-row"
 
 /** Committed is the speaker's Adj-RIB-Out for that peer, never router state. */
-export const DISPOSITION_LABEL: Record<ExportDisposition, Pill> = {
-  committed: { label: "Committed to peer (Adj-RIB-Out)", tone: "success" },
-  withheld: { label: "Withheld", tone: "danger" },
-  pending: { label: "Pending", tone: "warning" },
+export const DISPOSITION: Record<ExportDisposition, { label: string; tone: Tone }> = {
+  committed: { label: "Committed to peer (Adj-RIB-Out)", tone: "ok" },
+  withheld: { label: "Withheld", tone: "bad" },
+  pending: { label: "Pending", tone: "warn" },
 }
 
-function summary(evidence: BlackholeExportEvidence): Pill {
-  if (evidence.historical) return { label: "Historical export evidence", tone: "neutral" }
-  const listed = evidence.peers.length
+interface Answer {
+  tone: Tone
+  lead: string
+  rest: string | null
+}
 
-  switch (evidence.status) {
+/** What the last read says. An old or failed one says nothing about now. */
+function answerOf(evidence: BlackholeExportEvidence, noun: string): Answer {
+  const { status, historical, warning, peers, counts } = evidence
+
+  if (status === "error") return { tone: "warn", lead: "Export unknown", rest: `The last read failed${evidence.error ? `: ${evidence.error}` : ""}. Export is unknown, not empty.` }
+
+  if (historical) return { tone: "muted", lead: "This is from before", rest: "What is exported now is unknown until the next complete read." }
+
+  switch (status) {
     case "observed":
-      return evidence.warning
-        ? { label: "Exported to no peer", tone: "danger" }
-        : { label: `Exported to peer: committed to ${evidence.counts.committed} of ${listed} Established peer${listed === 1 ? "" : "s"}`, tone: "success" }
+      return warning
+        ? { tone: "bad", lead: "Exported to no peer", rest: `No Established peer has this ${noun} in its Adj-RIB-Out, so no router is sent it. ${warning.message} (${warning.reason})` }
+        : { tone: counts.committed > 0 ? "ok" : "warn", lead: `Committed to ${counts.committed} of ${peers.length} Established peer${peers.length === 1 ? "" : "s"}`, rest: null }
     case "no_local_route":
-      return { label: "No local route on the speaker", tone: "warning" }
-    case "error":
-      return { label: "Export unknown", tone: "danger" }
+      return { tone: "warn", lead: "No local route on the speaker", rest: `The speaker holds no local route for this ${noun}, so it is exported to no peer. Reconciliation adds it again; check the repair errors if this stays.` }
     case "unsupported":
-      return { label: "Not reported by this speaker", tone: "neutral" }
-    default:
-      return { label: "Not observed yet", tone: "neutral" }
+      return { tone: "muted", lead: "Not reported by this speaker", rest: "rustbgpd reports the export to each peer; GoBGP does not." }
+    case "not_observed":
+      return { tone: "muted", lead: "Not observed yet", rest: "The next reconciliation pass reads it." }
   }
 }
 
-/** Per-peer export from the last reconciliation pass; this never establishes router enforcement. */
-export function ExportEvidenceCard({ evidence, now, kind = "blackhole" }: {
+/** What each peer is sent, from the last reconciliation pass. This never says what a router does. */
+export function ExportEvidence({ evidence, now, kind = "blackhole", level }: {
   evidence: BlackholeExportEvidence
   now?: number
   kind?: "blackhole" | "flowspec"
+  level?: "h2"
 }) {
   const { formatTime } = useTimeFormat()
-  const overall = summary(evidence)
-  const notEstablished = evidence.not_established_peers
+  const { historical, status, warning, peers, observed_at: at, not_established_peers: others } = evidence
   const noun = kind === "flowspec" ? "FlowSpec rule" : "blackhole"
-  const retained = evidence.historical || evidence.status === "error"
+  const isPast = historical || status === "error"
+  const { tone, lead, rest } = answerOf(evidence, noun)
 
   return (
-    <Card data-testid="export-evidence">
-      <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-        <CardTitle>Export to peers</CardTitle>
-        <StatusPill tone={overall.tone}>{overall.label}</StatusPill>
-      </CardHeader>
-      <CardContent className="space-y-4">
-        {evidence.historical && (
-          <p role="status" className="text-sm text-muted-foreground">
-            Controller ownership was lost after this observation. Current export is unknown until a fresh complete read.
-          </p>
-        )}
-        {evidence.warning && (
-          <div role="alert" className={`flex items-start gap-2 rounded-md border p-3 text-sm ${evidence.historical ? "text-muted-foreground" : "border-destructive/30 bg-destructive/10 text-destructive"}`}>
-            <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-            <span>
-              {retained
-                ? `At ${evidence.historical ? "the retained observation" : "the last complete read"}, no Established peer had this ${noun} in its Adj-RIB-Out.`
-                : <>No Established peer has this {noun} in its Adj-RIB-Out, so no router is sent it. {evidence.warning.message}</>}{" "}
-              <span className="font-mono">({evidence.warning.reason})</span>
-            </span>
-          </div>
-        )}
-        {evidence.status === "error" && (
-          <p role="alert" className="text-sm text-destructive">
-            The last export read failed{evidence.error ? `: ${evidence.error}` : ""}. Export is unknown, not empty.
-          </p>
-        )}
-        {evidence.status === "no_local_route" && (
-          <p className="text-sm text-muted-foreground">
-            {evidence.historical
-              ? `At the retained observation, the speaker held no local route for this ${noun}.`
-              : `The speaker holds no local route for this ${noun}, so it is exported to no peer. Reconciliation re-adds it; check repair errors if this persists.`}
-          </p>
-        )}
-        {evidence.status === "unsupported" && (
-          <p className="text-sm text-muted-foreground">This speaker does not report per-peer export. rustbgpd does; GoBGP does not.</p>
-        )}
-        {evidence.status === "not_observed" && (
-          <p className="text-sm text-muted-foreground">The next reconciliation pass reads per-peer export.</p>
-        )}
-
-        {evidence.peers.length > 0 && (
-          <div className="overflow-x-auto rounded-md border">
-            <Table>
-              <TableHeader>
-                <TableRow className="hover:bg-transparent">
-                  <TableHead>Peer</TableHead>
-                  <TableHead>{retained ? "Export at observation" : "Export"}</TableHead>
-                  <TableHead>Reason</TableHead>
-                  <TableHead>Explain code</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {evidence.peers.map((peer) => {
-                  const disposition = DISPOSITION_LABEL[peer.disposition] ?? ({ label: peer.disposition, tone: "neutral" } satisfies Pill)
-
-                  return (
-                    <TableRow key={peer.peer_address}>
-                      <TableCell className="font-mono">{peer.peer_address}</TableCell>
-                      <TableCell><StatusPill tone={retained ? "neutral" : disposition.tone}>{disposition.label}</StatusPill></TableCell>
-                      <TableCell>
-                        <span className="font-mono">{peer.reason || "—"}</span>
-                        {peer.detail && peer.disposition !== "committed" && <span className="block text-xs text-muted-foreground">{peer.detail}</span>}
-                      </TableCell>
-                      <TableCell className="font-mono">{peer.explain_code || "—"}</TableCell>
-                    </TableRow>
-                  )
-                })}
-              </TableBody>
-            </Table>
-          </div>
-        )}
-
-        {(evidence.historical || evidence.status === "observed" || evidence.status === "no_local_route") && (
-          notEstablished === null ? (
-            <p className="text-sm text-muted-foreground">Configured peers without a session were not observed.</p>
-          ) : notEstablished.length > 0 ? (
-            <p className="text-sm">
-              <span className="text-muted-foreground">{evidence.historical && "At the retained observation: "}Configured, not Established (sent nothing): </span>
-              {notEstablished.map((peer, index) => (
-                <span key={peer.peer_address}>
-                  {index > 0 && ", "}
-                  <span className="font-mono">{peer.peer_address}</span> <span className="text-muted-foreground">({peer.state ?? "session state not observed"})</span>
-                </span>
-              ))}
-            </p>
-          ) : null
-        )}
-
-        <p className="text-xs text-muted-foreground">
-          Committed means the speaker placed the route in that peer&apos;s Adj-RIB-Out. The peer can be a route reflector. BGP reports no receipt, so router enforcement is not verified here.
-          {evidence.observed_at && <> Observed <time dateTime={evidence.observed_at} className="tabular-nums">{formatTime(evidence.observed_at, now)}</time>.</>}
+    <section aria-label="Export to peers" className="space-y-3">
+      <Heading level={level} aside={at ? <time dateTime={at}>{formatTime(at, now)}</time> : null}>Export to peers</Heading>
+      <Statement icon={<StatusIcon tone={tone} className="mt-0.5" />} lead={lead} rest={rest} />
+      {isPast && (warning || status === "no_local_route" || peers.length > 0) ? (
+        <p className="text-pretty text-muted-foreground">
+          {historical ? "At that read" : "At the last complete read"}{warning ? <>, no Established peer had this {noun} in its Adj-RIB-Out <span className="font-mono text-xs">({warning.reason})</span>.</> : status === "no_local_route" ? `, the speaker held no local route for this ${noun}.` : ":"}
         </p>
-      </CardContent>
-    </Card>
+      ) : null}
+      {peers.length > 0 ? (
+        <ul className="divide-y">
+          {peers.map((peer) => {
+            const state = DISPOSITION[peer.disposition] ?? { label: peer.disposition, tone: "muted" }
+
+            return (
+              <li key={peer.peer_address} className="py-2 first:pt-0">
+                <p className="flex flex-wrap items-center justify-between gap-x-4">
+                  <span className="font-mono text-[13px] wrap-anywhere">{peer.peer_address}</span>
+                  <span className="flex items-center gap-2"><StatusDot tone={isPast ? "muted" : state.tone} />{state.label}</span>
+                </p>
+                {peer.disposition !== "committed" && (peer.reason || peer.explain_code || peer.detail) ? (
+                  <p className="text-muted-foreground wrap-anywhere">{peer.detail ? `${peer.detail} ` : ""}<span className="font-mono text-xs">{[peer.reason, peer.explain_code].filter(Boolean).join(" · ")}</span></p>
+                ) : null}
+              </li>
+            )
+          })}
+        </ul>
+      ) : null}
+      {others === null
+        ? (status === "observed" || status === "no_local_route" || historical ? <p className="text-pretty text-muted-foreground">Configured peers without a session were not observed.</p> : null)
+        : others.length > 0 ? (
+          <p className="text-pretty">
+            <span className="text-muted-foreground">{historical ? "At that read, configured" : "Configured"} without a session, so sent nothing: </span>
+            {others.map(({ peer_address, state }, index) => <span key={peer_address}>{index > 0 ? ", " : ""}<span className="font-mono text-[13px]">{peer_address}</span> <span className="text-muted-foreground">({state ?? "session state not observed"})</span></span>)}
+          </p>
+        ) : null}
+      {peers.length > 0 ? <p className="text-xs text-pretty text-muted-foreground">Committed means that the speaker put the route in the Adj-RIB-Out of that peer, which can be a route reflector. BGP has no receipt, so what a router does is not known here.</p> : null}
+    </section>
   )
 }

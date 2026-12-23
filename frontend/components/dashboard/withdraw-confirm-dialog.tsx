@@ -10,6 +10,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
+import { detailsOrTitle } from "@/components/dashboard/details"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -40,8 +41,8 @@ interface WithdrawConfirmDialogProps {
   errorDetail?: string
   /** The control that opened the dialog; focus returns here after Cancel or Escape. */
   trigger: RefObject<HTMLElement | null>
-  /** A control that outlives the row; focus lands here after completion or when the trigger is gone. */
-  fallback: RefObject<HTMLElement | null>
+  /** Gets the focus when the trigger is gone, instead of the details or the title of the page. */
+  fallback?: RefObject<HTMLElement | null>
   children?: ReactNode
 }
 
@@ -101,7 +102,7 @@ export function WithdrawConfirmDialog({
         finalFocus={() => {
           const opener = trigger.current
           const usable = !completed.current && opener?.isConnected && !(opener instanceof HTMLButtonElement && opener.disabled)
-          const target = usable ? opener : fallback.current
+          const target = usable ? opener : fallback?.current ?? detailsOrTitle()
           completed.current = false
 
           return target

@@ -2,104 +2,68 @@
 
 import { use } from "react"
 import Link from "next/link"
-import { ActionBadge } from "@/components/dashboard/action-badge"
-import { mitigationRouterNote } from "@/components/dashboard/evidence-ladder"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { RuleActions, RuleSummary, RuleTags, useRefreshRule, useRuleRow } from "@/components/dashboard/rule-details"
-import { RefreshFailureNotice, RuleRecord } from "@/components/dashboard/rule-record"
-import { ErrorState, LoadingRows } from "@/components/dashboard/states"
-import { StatusBadge } from "@/components/dashboard/status-badge"
-import { Tag } from "@/components/dashboard/status-pill"
+import { StatusDot, StatusWord } from "@/components/dashboard/rule-parts"
+import { RuleRecord } from "@/components/dashboard/rule-record"
+import { EmptyState, ErrorState, StaleState } from "@/components/dashboard/states"
 import { WithdrawProvider } from "@/components/dashboard/withdraw-provider"
-import { useTimeFormat } from "@/components/time-zone-provider"
+import { Button } from "@/components/ui/button"
+import { Card } from "@/components/ui/card"
+import { Skeleton } from "@/components/ui/skeleton"
 import { useMitigation } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { apiErrorMessage, isNotFound, type Mitigation } from "@/lib/api"
 import { attackKey } from "@/lib/attack-rates"
 import { mitigationTargetHref } from "@/lib/destination"
-import { formatTimeRemaining } from "@/lib/format"
+import { vectorName } from "@/lib/rule-row"
 
-/** The address in the title, which is there for any rule. */
-const title = () => document.querySelector<HTMLElement>("h1 a")
+const back = { href: "/mitigations", label: "Rules" }
 
-function Rule({ mitigation, refreshFailed }: { mitigation: Mitigation; refreshFailed: boolean }) {
-  const { formatTime } = useTimeFormat()
+function Rule({ mitigation, onRetry }: { mitigation: Mitigation; onRetry: (() => void) | null }) {
   const now = useEverySecond((time) => Math.floor(time / 15_000) * 15_000)
   const row = useRuleRow(mitigation)
   const refresh = useRefreshRule(mitigation.mitigation_id)
   const attack = useAttackRates(HOUR).attacks.find(({ key }) => key === attackKey(mitigation)) ?? null
-  const expired = Date.parse(mitigation.expires_at) <= now
-  const routerNote = mitigationRouterNote(mitigation)
 
   return (
-    <div className="space-y-6">
+    <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
       <PageHeader
-        back={{ href: "/mitigations", label: "Rules" }}
+        back={back}
         title={<Link href={mitigationTargetHref(mitigation)} className="rounded-sm font-mono break-all hover:underline">{mitigation.victim_ip}</Link>}
         meta={
           <>
-            <StatusBadge status={mitigation.status} />
-            {routerNote ? <span className="text-xs text-muted-foreground">{routerNote}</span> : null}
+            <span className="flex items-center gap-2"><StatusDot tone={row.tone} /><StatusWord row={row} /></span>
+            <span className="text-muted-foreground">{[vectorName(mitigation.vector), row.service, row.customer, `Location ${mitigation.pop}`].filter(Boolean).join(" · ")}</span>
             <RuleTags mitigation={mitigation} />
-            <ActionBadge actionType={mitigation.action_type} rateBps={mitigation.rate_bps} dscp={mitigation.dscp} />
-            <Tag>{mitigation.vector.replaceAll("_", " ")}</Tag>
-            <span className="text-muted-foreground">POP <span className="font-mono text-foreground">{mitigation.pop}</span></span>
-            <span className="text-muted-foreground tabular-nums">
-              {mitigation.withdrawn_at
-                ? <>Withdrawn <time dateTime={mitigation.withdrawn_at}>{formatTime(mitigation.withdrawn_at, now)}</time></>
-                : expired
-                  ? <>Expired <time dateTime={mitigation.expires_at}>{formatTime(mitigation.expires_at, now)}</time></>
-                  : <>Expires in <span className="font-medium text-foreground">{formatTimeRemaining(mitigation.expires_at, now)}</span> · <time dateTime={mitigation.expires_at}>{formatTime(mitigation.expires_at, now)}</time></>}
-            </span>
           </>
         }
         actions={<RuleActions row={row} onChanged={refresh} />}
       />
-      {refreshFailed ? <RefreshFailureNotice /> : null}
+      {onRetry ? <Card className="py-0"><div className="px-4"><StaleState title="This rule could not be read again." readAt={null} onRetry={onRetry} /></div></Card> : null}
       <RuleSummary row={row} attack={attack} isPage />
-      <RuleRecord mitigation={mitigation} now={now} refreshFailed={refreshFailed} isPage />
+      <RuleRecord mitigation={mitigation} now={now} refreshFailed={onRetry !== null} isPage />
     </div>
   )
 }
 
-export default function MitigationDetailPage({ params }: { params: Promise<{ id: string }> }) {
+/** One rule, with all that is stored about it. */
+export default function RulePage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params)
-  const { data: mitigation, error: mitigationError, isLoading, mutate } = useMitigation(id)
-
-  if (isLoading && !mitigationError) {
-    return (
-      <div className="space-y-6">
-        <PageHeader back={{ href: "/mitigations", label: "Rules" }} title="Mitigation" />
-        <div className="rounded-md border bg-card"><LoadingRows label="Loading mitigation" /></div>
-      </div>
-    )
-  }
-
-  if (!mitigation && mitigationError && !isNotFound(mitigationError)) {
-    return (
-      <div className="space-y-6">
-        <PageHeader back={{ href: "/mitigations", label: "Rules" }} title="Mitigation" />
-        <div className="rounded-md border bg-card">
-          <ErrorState
-            title="Unable to load this mitigation"
-            detail={apiErrorMessage(mitigationError, "The rule may still be active; retry, or check that the controller is reachable.")}
-            onRetry={() => { void mutate() }}
-          />
-        </div>
-      </div>
-    )
-  }
+  const { data: mitigation, error, mutate } = useMitigation(id)
+  const retry = () => { void mutate() }
 
   if (!mitigation) {
     return (
-      <PageHeader
-        back={{ href: "/mitigations", label: "Rules" }}
-        title="Mitigation not found"
-        description="This mitigation ID does not exist or is no longer retained."
-      />
+      <div className="grid gap-4">
+        <PageHeader back={back} title="Rule" />
+        {error && isNotFound(error) ? <Card className="py-0"><EmptyState title="This rule is not known" description="It may be older than what is kept." action={<Button variant="outline" size="sm" nativeButton={false} role="link" render={<Link href="/mitigations?status=all" />}>Show all rules</Button>} /></Card>
+          : error ? <Card className="py-0"><ErrorState title="This rule could not be loaded" detail={apiErrorMessage(error, "It may still be active.")} onRetry={retry} /></Card>
+            : <div role="status" aria-label="Loading the rule"><Skeleton className="h-96" /></div>}
+      </div>
     )
   }
 
-  return <WithdrawProvider fallback={title} rule={mitigation}><Rule mitigation={mitigation} refreshFailed={Boolean(mitigationError)} /></WithdrawProvider>
+  return <WithdrawProvider rule={mitigation}><Rule mitigation={mitigation} onRetry={error ? retry : null} /></WithdrawProvider>
 }

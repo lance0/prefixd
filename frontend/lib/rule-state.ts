@@ -1,4 +1,4 @@
-import { observedRung, type LadderSpeakerEvidence, type SpeakerInventoryEvidence } from "@/components/dashboard/evidence-ladder"
+import { speakerEvidence, type SpeakerEvidence, type SpeakerInventoryEvidence } from "@/hooks/use-speaker-evidence"
 import { liveMitigationStatus, type HealthResponse, type Mitigation, type WithdrawalPending } from "./api"
 import { STALE_AFTER_MS, type FreshnessState } from "./freshness"
 import { durationWords } from "./rule-words"
@@ -30,7 +30,7 @@ export interface RuleState {
 }
 
 export interface RuleStateContext {
-  speakerEvidence: LadderSpeakerEvidence
+  speakerEvidence: SpeakerEvidence
   /** The last health detail, also when its refresh failed; undefined before the first. */
   health: HealthResponse | undefined
   /** `health` could not be read again. A problem it named stays, because no news is not good news, but it says that it is old. */
@@ -76,7 +76,7 @@ function pendingState(mitigation: Mitigation, pending: WithdrawalPending, contex
 
   if (age < REMOVAL_OVERDUE_MS) {
     // The expiry pass records itself as the actor; no person withdrew that rule.
-    const who = pending.actor === "scheduler" ? "Its time ran out." : pending.actor ? `Removal requested by ${pending.actor}.` : requested
+    const who = pending.actor === "scheduler" ? "It expired." : pending.actor ? `Removal requested by ${pending.actor}.` : requested
 
     return { id: "withdrawing", group: "withdrawing", line: "none", problem: "Removal not confirmed.", detail: sentences(who, risk) }
   }
@@ -113,7 +113,7 @@ function speakerReadIsOld({ speakerEvidence: { speaker }, now }: RuleStateContex
   return speaker.state === "ready" && !(now - Date.parse(speaker.read_at) <= SPEAKER_READ_MAX_AGE_MS)
 }
 
-/** The speaker read for the ladder, which then says "not yet" for a rule that the read cannot speak for. */
+/** The speaker read as evidence, which then says "not yet" for a rule that the read cannot speak for. */
 export function currentSpeaker(context: RuleStateContext): SpeakerInventoryEvidence {
   const { speaker, coversRule } = context.speakerEvidence
 
@@ -122,9 +122,9 @@ export function currentSpeaker(context: RuleStateContext): SpeakerInventoryEvide
   return { ...speaker, covers: speakerReadIsOld(context) ? () => false : coversRule }
 }
 
-/** The state of the ladder's "Seen" rung. */
+/** Whether the speaker holds the rule. */
 export function seenInSpeaker(mitigation: Mitigation, context: RuleStateContext) {
-  return observedRung(mitigation, currentSpeaker(context), context.speakerEvidence.controllerPop).state
+  return speakerEvidence(mitigation, currentSpeaker(context), context.speakerEvidence.controllerPop)
 }
 
 type NotChecked = { id: "unsupported" | "other_location" | "blackhole"; why: string }
@@ -143,7 +143,7 @@ export function notChecked(mitigation: Mitigation, { speakerEvidence: { speaker,
   return { id: "blackhole", why: "The speaker list does not include blackholes." }
 }
 
-/** When the read behind the ladder's "Seen" rung was made. A blackhole has its own, on the rule page only. */
+/** When the read behind it was made. A blackhole has its own, on the rule page only. */
 export function evidenceReadAt(mitigation: Mitigation, { speakerEvidence: { speaker, lastReadAt } }: RuleStateContext): string | null {
   if (mitigation.action_type === "blackhole") return mitigation.export_evidence?.observed_at ?? null
 
@@ -220,7 +220,7 @@ function evidenceStates(mitigation: Mitigation, context: RuleStateContext): Rule
     seen satisfies "confirmed"
   }
 
-  // Confirmed is the only evidence for this group. A new ladder state must fail
+  // Confirmed is the only evidence for this group. A new state must fail
   // the type check here until it has its own branch above.
   if (found.length === 0) found.push({ id: "held", group: "held", line: "held", problem: null, detail: null })
 
@@ -282,7 +282,7 @@ function liveStates(mitigation: Mitigation, context: RuleStateContext): RuleStat
   return found.length > 0 ? [...found, ...evidence.filter((state) => state.id !== "held")] : evidence
 }
 
-/** Every state that applies, most important first. The rule page shows them all. */
+/** Every state that applies, most important first. */
 export function ruleStates(mitigation: Mitigation, context: RuleStateContext): RuleState[] {
   const pending = mitigation.withdrawal_pending
 
@@ -338,60 +338,4 @@ export function heldNote(health: HealthResponse | undefined, healthIsCurrent: bo
   }
 
   return { text: "No export problem reported. Routers do not report whether they apply a rule.", uncertain: false }
-}
-
-/** Said once above the rows when at least this many rows share a problem. */
-const SHARED_PROBLEM_ROWS = 4
-
-const SHARED_PROBLEM = new Map<RuleStateId, { heading: string; note: string | null }>([
-  ["still_in_speaker", { heading: "are still in the speaker after their removal was requested", note: null }],
-  ["removal_overdue", { heading: "have waited 2 minutes or more for a confirmed removal", note: "The rules may still be active on the router until the deletion is confirmed." }],
-  ["withdrawing", { heading: "have a removal that is not confirmed", note: "The rules may still be active on the router until the deletion is confirmed." }],
-  ["not_acknowledged", { heading: "are saved, but the speaker did not confirm that it accepted them", note: "This is not proof of success or failure." }],
-  ["withdrawal_unknown", { heading: "have an unknown withdrawal state", note: "The controller did not report it." }],
-  ["origin_unknown", { heading: "have an unknown origin", note: "These rules may have been simulations." }],
-  ["end_unreadable", { heading: "have an end time that cannot be read", note: "These rules may not end by themselves." }],
-  ["time_up", { heading: "have reached their end", note: "Removal is not confirmed yet." }],
-  ["not_removed", { heading: "have reached their end, but nothing is removing them", note: "The rules may still be active." }],
-  ["missing", { heading: "are missing from the speaker", note: ASSUME_ARRIVING }],
-  ["not_exported", { heading: "are not exported to any peer", note: ASSUME_ARRIVING }],
-  ["checking", { heading: "are being checked against the speaker", note: null }],
-  ["speaker_unreadable", { heading: "are not confirmed: the speaker could not be read", note: "The rules may still be active." }],
-  ["unsupported", { heading: "are not checked", note: "This speaker does not list its rules." }],
-  ["other_location", { heading: "are not checked: they belong to another or an unknown location", note: null }],
-  ["blackhole", { heading: "are blackholes and are not checked here", note: "The speaker list does not include blackholes. Open a rule for details." }],
-])
-
-export interface RuleSection<T> {
-  id: RuleStateId | null
-  /** Set when the rows share one problem; they then leave out their own second line. */
-  heading: string | null
-  note: string | null
-  rows: T[]
-}
-
-/** Split one group's rows, in their given order, so a problem on many rows is said once. */
-export function ruleSections<T extends { state: RuleState }>(rows: T[]): RuleSection<T>[] {
-  const byState = new Map<RuleStateId, T[]>()
-
-  for (const row of rows) {
-    const same = byState.get(row.state.id)
-
-    if (same) same.push(row)
-    else byState.set(row.state.id, [row])
-  }
-
-  const sharedProblem = (id: RuleStateId) => (byState.get(id)?.length ?? 0) >= SHARED_PROBLEM_ROWS ? SHARED_PROBLEM.get(id) : undefined
-  const single = rows.filter((row) => !sharedProblem(row.state.id))
-  const sections: RuleSection<T>[] = single.length > 0 ? [{ id: null, heading: null, note: null, rows: single }] : []
-
-  for (const [id, shared] of byState) {
-    const problem = sharedProblem(id)
-
-    if (!problem) continue
-    const { heading, note } = problem
-    sections.push({ id, heading: `${shared.length} rules ${heading}`, note, rows: shared })
-  }
-
-  return sections
 }

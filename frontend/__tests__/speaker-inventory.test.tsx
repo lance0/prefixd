@@ -84,13 +84,13 @@ describe("local FlowSpec inventory", () => {
 
   it.each([
     [501, "speaker_observation_unsupported", "Local FlowSpec observation unsupported"],
-    [502, "speaker_observation_failed", "Unable to observe local FlowSpec routes"],
+    [502, "speaker_observation_failed", "The rules of the speaker could not be loaded"],
   ])("keeps HTTP %s (%s) distinct from an empty inventory and retries", async (status, code, title) => {
     let recovered = false
     controller.route("GET", "/v1/speaker/routes", () => recovered ? json(inventory()) : json({ code, error: "observation failed" }, status))
     renderApp(<LocalFlowSpecInventory />, { withoutAuth: true })
     expect(await screen.findByRole("alert")).toHaveTextContent(title)
-    expect(screen.getByRole("alert")).toHaveTextContent("Route state is unknown")
+    expect(screen.getByRole("alert")).toHaveTextContent(/unknown/)
     expect(screen.queryByText("No local FlowSpec routes observed")).not.toBeInTheDocument()
     expect(screen.queryByText("0 local routes")).not.toBeInTheDocument()
     expect(screen.queryByRole("table")).not.toBeInTheDocument()
@@ -108,7 +108,7 @@ describe("local FlowSpec inventory", () => {
     controller.route("GET", "/v1/speaker/routes", () => json(body, 501))
     renderApp(<LocalFlowSpecInventory />, { withoutAuth: true })
     const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("Unable to observe local FlowSpec routes")
+    expect(alert).toHaveTextContent("The rules of the speaker could not be loaded")
     expect(alert).not.toHaveTextContent("Local FlowSpec observation unsupported")
   })
 
@@ -119,7 +119,7 @@ describe("local FlowSpec inventory", () => {
     await screen.findByRole("table")
     failed = true
     fireEvent.click(screen.getByRole("button", { name: "Refresh routes" }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("rules may still be present")
+    expect(await screen.findByRole("alert")).toHaveTextContent("Rules may still be there.")
     expect(screen.queryByRole("table")).not.toBeInTheDocument()
     expect(screen.queryByText("2 local routes")).not.toBeInTheDocument()
     expect(screen.queryByText("Retained local FlowSpec intent")).not.toBeInTheDocument()

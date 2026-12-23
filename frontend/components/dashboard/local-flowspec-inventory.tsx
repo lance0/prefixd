@@ -31,10 +31,10 @@ export function LocalFlowSpecInventory() {
       </div>
       {error ? (
         <ErrorState
-          title={unsupported ? "Local FlowSpec observation unsupported" : "Unable to observe local FlowSpec routes"}
+          title={unsupported ? "Local FlowSpec observation unsupported" : "The rules of the speaker could not be loaded"}
           detail={unsupported
-            ? "This speaker cannot report its local FlowSpec inventory. Route state is unknown."
-            : "The speaker inventory could not be refreshed. Route state is unknown; rules may still be present."}
+            ? "This speaker cannot report its local FlowSpec inventory. What it holds is unknown."
+            : "What the speaker holds is unknown. Rules may still be there."}
           onRetry={() => { void mutate() }}
           retryLabel="Retry speaker observation"
         />

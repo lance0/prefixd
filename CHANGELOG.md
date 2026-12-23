@@ -751,6 +751,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The CSV files have new columns after the old ones: `action`, `direction`,
     `outgoing_bps` and `outgoing_pps` for reports, `victim_ip` and `reason` for
     changes.
+- **The page of a rule looks like the other pages**, and says the same as the
+  details beside the list. State, facts and rate come first, then what is
+  proven, the export to each peer, what happened, why the rule was added, and
+  the rule in full. After a failed refresh, what was read before no longer
+  counts as proof of now.
+- **The dashboard has one word for each thing.** A mitigation is a rule, a
+  signal group an attack, an event a report and a source a detector on every
+  page. What could not be loaded, could not be read again, is not known or is
+  empty reads the same everywhere.
+- **Messages about rules are one low line** that goes away after 5 seconds, one
+  for all rules at a time, with the address of a rule that ended. A rule that
+  is only extended, as each further report does, raises none.
 - **Rules is one list like the others**, with the details beside it.
   - The filters for status, customer and location are in the address of the page.
     Without a filter the list shows every rule that can still be in effect, so

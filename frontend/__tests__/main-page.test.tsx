@@ -201,7 +201,25 @@ describe.each(views)("the %s", (view) => {
     expect(within(panel).getByRole("button", { name: /^Withdraw/ })).toBeInTheDocument()
     expect(await within(panel).findByRole("button", { name: "Extend lifetime" })).toBeInTheDocument()
     fireEvent.click(within(panel).getByRole("button", { name: "Decision, history and full record" }))
-    expect(await within(panel).findByTestId("evidence-ladder")).toBeInTheDocument()
+    expect(await within(panel).findByRole("region", { name: "Why it was added" })).toBeInTheDocument()
+  })
+
+  it.each(["beside the page", "over the page"])("keeps the focus in details %s after a withdrawal", async (where) => {
+    isWide = where === "beside the page"
+    controller.route("POST", "/v1/mitigations/one/withdraw", () => {
+      live = live.map((row) => (row.mitigation_id === "one" ? { ...row, status: "withdrawn", withdrawn_at: at(0) } : row))
+
+      return json(live[0])
+    })
+    await open(view)
+    fireEvent.click(await item("203.0.113.1"))
+    const panel = isWide ? await details() : await screen.findByRole("dialog", { name: "203.0.113.1" })
+    fireEvent.click(within(panel).getByRole("button", { name: /^Withdraw/ }))
+    const dialog = await screen.findByRole("alertdialog")
+    fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "over" } })
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.getByRole("button", { name: "Close details" })).toHaveFocus())
   })
 
   it("opens the details over the page on a narrow screen, where J still moves", async () => {

@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { X } from "lucide-react"
-import { detailsOrTitle, elementOf, mainContent } from "@/components/dashboard/details"
+import { elementOf, mainContent } from "@/components/dashboard/details"
 import type { Picking } from "@/components/dashboard/list"
 import { RuleAction } from "@/components/dashboard/rule-parts"
 import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-dialog"
@@ -191,8 +191,6 @@ export function useBulkWithdraw(rows: Mitigation[] | undefined): { picking: Pick
   const bulkRecheckAttempt = useRef(0)
   const bulkRecoveryTimer = useRef<number | null>(null)
   const bulkWithdrawTrigger = useRef<HTMLButtonElement | null>(null)
-  /** Gets the focus once the rules, and the button, are gone. */
-  const after = useRef<HTMLElement | null>(null)
   const patchCachedMitigations = useWithdrawalCache()
 
   const applyBulkOutcomes = (next: Map<string, BulkWithdrawOutcome>) => {
@@ -551,7 +549,6 @@ export function useBulkWithdraw(rows: Mitigation[] | undefined): { picking: Pick
             variant="outline" size="sm" className="text-destructive hover:text-destructive" disabled={!rows}
             onClick={(event) => {
               bulkWithdrawTrigger.current = event.currentTarget
-              after.current = detailsOrTitle()
               bulkSession.current++
               bulkRecheckAttempt.current++
               clearBulkRecoveryTimer()
@@ -587,7 +584,6 @@ export function useBulkWithdraw(rows: Mitigation[] | undefined): { picking: Pick
         error={bulkWithdrawError}
         errorDetail={bulkChecking ? "Checking the current withdrawal state before allowing a retry." : WITHDRAWAL_PENDING_NOTE}
         trigger={bulkWithdrawTrigger}
-        fallback={after}
       >
         <div className={bulkOutcomeRows.length > 0 ? "mt-3" : undefined} aria-live="polite" aria-atomic="true">
           {bulkOutcomeRows.length > 0 && (

@@ -35,7 +35,7 @@ export function useSingleWithdrawal({ target, live, onAuditRefresh, onRecovered 
     if (attempt !== session.current) return
 
     if (kind === "retryable") {
-      setFailure({ kind, message: "The mitigation is still active and no withdrawal is pending. Retry the withdrawal if needed." })
+      setFailure({ kind, message: "The rule is still active and no withdrawal is pending. Retry the withdrawal if needed." })
     } else {
       reset()
       onRecovered(row)
@@ -107,8 +107,8 @@ export function useSingleWithdrawal({ target, live, onAuditRefresh, onRecovered 
   const blocked = !checking && targetState !== "actionable"
 
   const stateError = targetState === "pending"
-    ? "A withdrawal is already pending for this mitigation."
-    : targetState === "unknown" ? "Withdrawal state unknown; refresh before withdrawing." : "This mitigation is no longer active."
+    ? "A withdrawal is already pending for this rule."
+    : targetState === "unknown" ? "Withdrawal state unknown; refresh before withdrawing." : "This rule is no longer active."
 
   const errorDetail = blocked ? WITHDRAWAL_PENDING_NOTE
     : failure?.kind === "not_saved" ? "This attempt saved no withdrawal and sent no delete. An earlier request may still be pending."

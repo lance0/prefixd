@@ -6,7 +6,7 @@ import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { Fact, Heading, Id, PanelFrame, Statement, UnloadedPanel, type PanelProps } from "@/components/dashboard/details"
 import { AddressLinks } from "@/components/dashboard/event-detail-panel"
 import { StatusIcon } from "@/components/dashboard/rule-parts"
-import { ErrorState } from "@/components/dashboard/states"
+import { ErrorState, StaleState } from "@/components/dashboard/states"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useConfigPlaybooks, useCorrelationConfig, useSignalGroupDetail } from "@/hooks/use-api"
@@ -200,9 +200,9 @@ export function GroupPanel({ group, id, ...props }: PanelProps & { group: Signal
 
   return (
     <PanelFrame {...props} title={known.victim_ip} href={`/correlation/groups/${known.group_id}`} note={[vectorName(known.vector), names.byAddress.get(known.victim_ip)?.service].filter(Boolean).join(" on ")}>
+      {data && error ? <StaleState title="This attack could not be read again." readAt={null} onRetry={() => { void mutate() }} /> : null}
       {data ? <GroupSummary group={data} /> : error ? <ErrorState title="The reports of this attack could not be loaded" detail={apiErrorMessage(error)} onRetry={() => { void mutate() }} />
         : <div role="status" aria-label="Loading the attack" className="space-y-3"><Skeleton className="h-10" /><Skeleton className="h-40" /></div>}
-      {data && error ? <p role="status" className="text-warning">This could not be read again, so it can be out of date.</p> : null}
       <AddressLinks address={known.victim_ip} />
     </PanelFrame>
   )

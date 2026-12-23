@@ -342,7 +342,7 @@ export function ProtectedView() {
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
-      <PageHeader {...TITLE} actions={canManageSafelist ? <Button onClick={add("")}><Plus aria-hidden="true" />Protect an address</Button> : null} />
+      <PageHeader {...TITLE} actions={canManageSafelist ? <Button variant="outline" onClick={add("")}><Plus aria-hidden="true" />Protect an address</Button> : null} />
       {adding === null ? null : <AddDialog prefix={adding} entries={error ? NO_ENTRIES : entries} busy={isSaving || protection.busy} refused={refused} onSave={save} onChange={() => setRefused(null)} onClose={() => setAdding(null)} finalFocus={() => (from.current?.isConnected ? from.current : mainContent())} />}
       {protection.dialog}
       {saved ? <SavedNotice saved={saved} /> : null}
@@ -359,7 +359,7 @@ export function ProtectedView() {
       ) : null}
       {asked && data && shown.length === 0 ? null : (
         <Card className="gap-0 py-0">
-          {!data ? (error ? <ErrorState title="Unable to load the protected addresses" detail={apiErrorMessage(error, "They stay in force. This page just can't show them.")} onRetry={retry} /> : <LoadingRows label="Loading the protected addresses" />) : (
+          {!data ? (error ? <ErrorState title="The protected addresses could not be loaded" detail={apiErrorMessage(error, "They stay in force. This page just can't show them.")} onRetry={retry} /> : <LoadingRows label="Loading the protected addresses" />) : (
             <>
               <div className="flex min-h-12 items-center border-b px-4 py-2"><p>{isFiltered ? `${number(shown.length)} of ` : ""}{number(entries.length)} {entries.length === 1 ? "entry" : "entries"}</p></div>
               {entries.length === 0 ? <EmptyState title="No address is protected" description="Every address of a customer can get a rule. Add at least the loopbacks and link addresses of the routers." />

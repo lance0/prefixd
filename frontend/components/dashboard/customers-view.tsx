@@ -53,7 +53,7 @@ export function CustomersView() {
         <div className="grid gap-4">
           {header}
           <Card className="gap-0 py-0">
-            {error ? <ErrorState title="Unable to load the customers" detail={apiErrorMessage(error, "The controller still uses the ones it has.")} onRetry={retry} /> : <LoadingRows label="Loading the customers" rows={5} />}
+            {error ? <ErrorState title="The customers could not be loaded" detail={apiErrorMessage(error, "The controller still uses the ones it has.")} onRetry={retry} /> : <LoadingRows label="Loading the customers" rows={5} />}
           </Card>
         </div>
       )}

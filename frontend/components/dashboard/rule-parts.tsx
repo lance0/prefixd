@@ -7,10 +7,9 @@ import { TimeLeft } from "@/components/dashboard/time-left"
 import { Badge } from "@/components/ui/badge"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useEverySecond } from "@/hooks/use-controller-now"
-import type { Mitigation } from "@/lib/api"
 import { rateNow, type Attack } from "@/lib/attack-rates"
 import { formatBps, formatRelative } from "@/lib/format"
-import { actionWords, type RuleRow, type Tone } from "@/lib/rule-row"
+import { actionWords, type RuleActionFields, type RuleRow, type Tone } from "@/lib/rule-row"
 import { durationWords } from "@/lib/rule-words"
 import { cn } from "@/lib/utils"
 
@@ -24,13 +23,13 @@ const TONE_ICON = { ok: CircleCheck, busy: LoaderCircle, warn: CircleAlert, bad:
 
 /** Decoration: a word always stands beside it. */
 export function StatusDot({ tone, className }: { tone: Tone; className?: string }) {
-  return <span aria-hidden="true" className={cn("size-2 shrink-0 rounded-full", TONE_TEXT[tone], tone === "muted" || tone === "busy" ? "border-[1.5px] border-current" : "bg-current", className)} />
+  return <span aria-hidden="true" data-tone={tone} className={cn("size-2 shrink-0 rounded-full", TONE_TEXT[tone], tone === "muted" || tone === "busy" ? "border-[1.5px] border-current" : "bg-current", className)} />
 }
 
 export function StatusIcon({ tone, className }: { tone: Tone; className?: string }) {
   const Icon = TONE_ICON[tone]
 
-  return <Icon aria-hidden="true" className={cn("size-4 shrink-0", TONE_TEXT[tone], className)} />
+  return <Icon aria-hidden="true" data-tone={tone} className={cn("size-4 shrink-0", TONE_TEXT[tone], className)} />
 }
 
 export function StatusWord({ row, className }: { row: Pick<RuleRow, "tone" | "label">; className?: string }) {
@@ -39,7 +38,7 @@ export function StatusWord({ row, className }: { row: Pick<RuleRow, "tone" | "la
 
 const ACTION_ICON = { police: Gauge, discard: Ban, mark: Tag, blackhole: CircleSlash }
 
-export function RuleAction({ rule }: { rule: Mitigation }) {
+export function RuleAction({ rule }: { rule: RuleActionFields }) {
   const Icon = ACTION_ICON[rule.action_type]
 
   return <Badge variant="outline" className="text-foreground"><Icon aria-hidden="true" className="text-muted-foreground" />{actionWords(rule)}</Badge>
