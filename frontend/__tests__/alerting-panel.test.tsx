@@ -1,14 +1,16 @@
-import { choose } from "./support/native-select"
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import type { AlertingDestination } from "@/lib/api"
-import { confirmSaveReview, deferred, inToast, settle, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, deferred, settle, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { editCommonNews, editDestination, openDestination } from "./support/detectors"
+import { itemButton, windowWidth } from "./support/list-page"
 
 const controller = useFakeController()
 
 beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("admin"))
+  windowWidth(1440)
 })
 
 afterEach(() => {
@@ -20,9 +22,12 @@ const destinations: AlertingDestination[] = [
   { type: "slack", webhook_url: "***", channel: "#alerts" },
 ]
 
-/** The row that holds a destination's name, summary and test result. */
-function destinationRow(label: string) {
-  return screen.getByText(label, { selector: ":not(option)" }).parentElement!.parentElement!
+/** The row of a destination: its name, what it gets, and its test result. */
+const destinationRow = (id: string) => itemButton(id).closest("li")!
+
+/** The button is above the list and in the details. */
+async function sendTest(name: string | RegExp) {
+  fireEvent.click((await screen.findAllByRole("button", { name }))[0])
 }
 
 describe("alerting panel test results", () => {
@@ -35,12 +40,17 @@ describe("alerting panel test results", () => {
     )
     renderApp(<AlertingConfigPanel />)
 
-    fireEvent.click(await screen.findByRole("button", { name: "Test" }))
+    await sendTest(/^Send a test message/)
 
     await waitFor(() => expect(controller.calls("POST", "/v1/config/alerting/test")).toHaveLength(1))
-    expect(await within(destinationRow("Slack")).findByText("slack returned 404")).toBeVisible()
+    expect(await within(destinationRow("slack-2")).findByText("Test failed")).toBeVisible()
     // Negative control: the old position-based match showed it on the first card.
-    expect(within(destinationRow("PagerDuty")).queryByText("slack returned 404")).toBeNull()
+    expect(within(destinationRow("pagerduty-1")).queryByText(/^Test/)).toBeNull()
+    await openDestination("slack-2")
+    expect(screen.getByText("slack returned 404")).toBeVisible()
+    await openDestination("pagerduty-1")
+    expect(screen.queryByText("slack returned 404")).toBeNull()
+    expect(screen.getByText("Not known whether the last alert arrived")).toBeVisible()
   })
 })
 
@@ -56,20 +66,24 @@ it("matches edit-mode results to the saved destination each card came from", asy
     }),
   )
   renderApp(<AlertingConfigPanel />)
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+  await openDestination("pagerduty-1")
   fireEvent.click(screen.getByRole("button", { name: "Remove PagerDuty destination 1" }))
-  await choose(screen.getByRole("combobox"), "Discord")
+  fireEvent.click(screen.getByRole("button", { name: "Add destination" }))
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Discord" }))
   fireEvent.click(screen.getByRole("button", { name: "Done" }))
 
-  fireEvent.click(screen.getByRole("button", { name: "Test" }))
+  await sendTest(/^Send a test message/)
 
   // Slack is now draft card 0 and still saved destination 1.
-  expect(await within(destinationRow("Slack")).findByText("slack test failure")).toBeVisible()
+  expect(await within(destinationRow("slack-1")).findByText("Test failed")).toBeVisible()
+  await openDestination("slack-1")
+  expect(screen.getByText("slack test failure")).toBeVisible()
   // Negative controls: draft-position matching put saved destination 0's
   // result on Slack and saved destination 1's on the added Discord card.
   expect(screen.queryByText("pagerduty test failure")).toBeNull()
-  expect(within(destinationRow("Discord")).queryByText("slack test failure")).toBeNull()
-  expect(within(destinationRow("Discord")).queryByText(/test failure/)).toBeNull()
+  expect(within(destinationRow("discord-2")).queryByText(/^Test/)).toBeNull()
+  await openDestination("discord-2")
+  expect(screen.queryByText(/test failure/)).toBeNull()
 })
 
 it("shows no result on draft cards after the saved configuration changes under the draft", async () => {
@@ -80,7 +94,8 @@ it("shows no result on draft cards after the saved configuration changes under t
     json({ results: [{ index: 0, destination: "slack", status: "error", error: "slack test failure" }] }),
   )
   const app = renderApp(<AlertingConfigPanel />)
-  fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+  // A change keeps the draft from following the controller.
+  fireEvent.click((await editCommonNews()).getByRole("checkbox", { name: /mitigation\.created/ }))
   // Another operator removes PagerDuty while this draft is open.
   saved = [destinations[1]]
   await act(async () => {
@@ -88,14 +103,14 @@ it("shows no result on draft cards after the saved configuration changes under t
   })
   await waitFor(() => expect(controller.calls("GET", "/v1/config/alerting")).toHaveLength(2))
 
-  fireEvent.click(screen.getByRole("button", { name: "Test" }))
+  await sendTest(/^Send a test message/)
   await waitFor(() => expect(controller.calls("POST", "/v1/config/alerting/test")).toHaveLength(1))
   await settle()
 
   // The draft still holds both cards, and neither saved position is trusted:
   // the PagerDuty card's old index 0 now names Slack.
-  expect(within(destinationRow("PagerDuty")).queryByText("slack test failure")).toBeNull()
-  expect(screen.queryByText("slack test failure")).toBeNull()
+  expect(within(destinationRow("pagerduty-1")).queryByText(/^Test/)).toBeNull()
+  expect(within(destinationRow("slack-2")).queryByText(/^Test/)).toBeNull()
 })
 
 it("discards an in-flight test result when configuration is saved", async () => {
@@ -104,16 +119,15 @@ it("discards an in-flight test result when configuration is saved", async () => 
   controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-2" }))
   controller.route("POST", "/v1/config/alerting/test", () => pending.promise)
   renderApp(<AlertingConfigPanel />)
-  fireEvent.click(await screen.findByRole("button", { name: "Test" }))
+  await sendTest(/^Send a test message/)
   await waitFor(() => expect(controller.calls("POST", "/v1/config/alerting/test")).toHaveLength(1))
-  fireEvent.click(screen.getByRole("button", { name: "Edit" }))
-  fireEvent.click(screen.getByRole("checkbox", { name: "mitigation.created" }))
-  fireEvent.click(screen.getByRole("button", { name: "Save" }))
+  fireEvent.click((await editCommonNews()).getByRole("checkbox", { name: /mitigation\.created/ }))
+  fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
   confirmSaveReview()
-  await screen.findByRole("button", { name: "Edit" })
+  await screen.findByRole("button", { name: "Change the news for all destinations" })
   pending.resolve(json({ results: [{ index: 1, destination: "slack", status: "error", error: "obsolete test failure" }] }))
   await settle()
-  expect(screen.queryByText("obsolete test failure")).toBeNull()
+  expect(within(destinationRow("slack-2")).queryByText(/^Test/)).toBeNull()
 })
 
 describe("alerting panel options", () => {
@@ -122,14 +136,13 @@ describe("alerting panel options", () => {
     controller.route("GET", "/v1/config/alerting", () => json({ destinations: saved, events: ["mitigation.created"], revision: "alerting-rev-1" }))
     controller.route("PUT", "/v1/config/alerting", () => json({ destinations: saved, events: [], revision: "alerting-rev-2" }))
     renderApp(<AlertingConfigPanel />)
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("checkbox", { name: event }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit PagerDuty destination 1" }))
-    const filters = within(screen.getByRole("group", { name: "Per-Destination Events" }))
-    const toggle = filters.getByRole("checkbox", { name: event })
+    fireEvent.click((await editCommonNews()).getByRole("checkbox", { name: new RegExp(event) }))
+    await editDestination("pagerduty-1")
+    const filters = within(screen.getByRole("group", { name: "Its own choice of news" }))
+    const toggle = filters.getByRole("checkbox", { name: new RegExp(event) })
     expect(toggle).toBeChecked()
     fireEvent.click(toggle)
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
     const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0].body))
@@ -141,14 +154,8 @@ describe("alerting panel options", () => {
     controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
     renderApp(<AlertingConfigPanel />)
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-
-    expect(screen.getByRole("checkbox", { name: "mitigation.created" })).toBeVisible()
-    expect(screen.getByRole("checkbox", { name: "mitigation.withdrawn" })).toBeVisible()
-    expect(screen.getByRole("checkbox", { name: "mitigation.expired" })).toBeVisible()
-    expect(screen.queryByRole("checkbox", { name: "mitigation.escalated" })).toBeNull()
-    expect(screen.queryByRole("checkbox", { name: "config.reloaded" })).toBeNull()
-    expect(screen.queryByRole("checkbox", { name: "guardrail.rejected" })).toBeNull()
+    const news = await editCommonNews()
+    expect(news.getAllByRole("checkbox").map((box) => box.getAttribute("aria-label") ?? document.querySelector(`label[for="${box.id}"] .font-mono`)?.textContent)).toEqual(["mitigation.created", "mitigation.withdrawn", "mitigation.expired", "event.not_owned", "event.outgoing_only", "attack.unprotected"])
   })
 
   it("shows the controller's guidance when a save is refused", async () => {
@@ -157,20 +164,18 @@ describe("alerting panel options", () => {
     controller.route("PUT", "/v1/config/alerting", () => json({ code: "validation_failed", error: "invalid alerting config", details: { errors: [guidance] } }, 400))
     renderApp(<AlertingConfigPanel />)
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("checkbox", { name: "mitigation.created" }))
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click((await editCommonNews()).getByRole("checkbox", { name: /mitigation\.created/ }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     confirmSaveReview()
 
-    expect(await screen.findByText(guidance, inToast)).toBeVisible()
+    expect(await screen.findByText(guidance)).toBeVisible()
   })
 
   it("labels the Slack channel as legacy-only with an explanation", async () => {
     controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
     renderApp(<AlertingConfigPanel />)
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit Slack destination 2" }))
+    await editDestination("slack-2")
 
     const channel = screen.getByLabelText("Channel (legacy only)", { exact: true })
     expect(channel).toHaveValue("#alerts")
@@ -186,12 +191,11 @@ describe("alerting panel operational incidents", () => {
     controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-2" }))
     renderApp(<AlertingConfigPanel />)
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit PagerDuty destination 1" }))
+    await editDestination("pagerduty-1")
 
-    const toggle = screen.getByRole("checkbox", { name: "Operational incidents" })
+    const toggle = screen.getByRole("checkbox", { name: "Problems in prefixd itself" })
     expect(toggle).not.toBeChecked()
-    expect(toggle).toHaveAccessibleDescription(/operations\.degraded.*operations\.recovered.*Event filters do not apply/)
+    expect(toggle).toHaveAccessibleDescription(/The choice above does not matter for them\..*operations\.degraded.*operations\.recovered/)
     // A native button: in the tab order, and Space or Enter activates it.
     expect(toggle.tagName).toBe("BUTTON")
     expect(toggle).not.toHaveAttribute("tabindex", "-1")
@@ -200,7 +204,7 @@ describe("alerting panel operational incidents", () => {
     fireEvent.click(toggle)
     expect(toggle).toBeChecked()
 
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
     const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0].body))
@@ -216,20 +220,18 @@ describe("alerting panel operational incidents", () => {
     controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-2" }))
     renderApp(<AlertingConfigPanel />)
 
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit PagerDuty destination 1" }))
-    const toggle = screen.getByRole("checkbox", { name: "Operational incidents" })
+    await editDestination("pagerduty-1")
+    const toggle = screen.getByRole("checkbox", { name: "Problems in prefixd itself" })
     expect(toggle).toBeChecked()
 
     // Unchecking and checking again leaves nothing to save, whatever the key order.
     fireEvent.click(toggle)
-    expect(screen.getByText("Unsaved changes")).toBeVisible()
+    expect(screen.getByRole("region", { name: "Unsaved changes" })).toBeVisible()
     fireEvent.click(toggle)
-    expect(screen.queryByText("Unsaved changes")).toBeNull()
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled()
+    expect(screen.queryByRole("region", { name: "Unsaved changes" })).toBeNull()
 
     fireEvent.click(toggle)
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
     const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0].body))
@@ -241,9 +243,11 @@ describe("alerting panel operational incidents", () => {
     const opted: AlertingDestination[] = [{ ...destinations[0], operations: true }, destinations[1]]
     controller.route("GET", "/v1/config/alerting", () => json({ destinations: opted, events: [], revision: "alerting-rev-1" }))
     renderApp(<AlertingConfigPanel />)
-    await screen.findByText("PagerDuty")
+    await openDestination("pagerduty-1")
 
-    expect(within(destinationRow("PagerDuty").parentElement!).getByText("operational incidents")).toBeVisible()
-    expect(within(destinationRow("Slack").parentElement!).queryByText("operational incidents")).toBeNull()
+    expect(within(destinationRow("pagerduty-1")).getByText(/problems in prefixd$/)).toBeVisible()
+    expect(within(destinationRow("slack-2")).queryByText(/problems in prefixd/)).toBeNull()
+    expect(screen.getByText("Problems, and when they are over")).toBeVisible()
+    expect(screen.queryByRole("button", { name: /^(Edit|Remove|Add|Change|Send)/ })).toBeNull()
   })
 })

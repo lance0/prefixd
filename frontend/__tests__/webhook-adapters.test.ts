@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, it, expect } from "vitest"
-import { validateAdapter } from "@/components/dashboard/correlation/webhook-adapters"
+import { validateAdapter } from "@/components/dashboard/correlation/webhook-dialog"
 import type { WebhookAdapter } from "@/lib/api"
 
 function base(): WebhookAdapter {

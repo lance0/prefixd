@@ -5,7 +5,7 @@ import { useSWRConfig, type ScopedMutator } from "swr"
 import { useSWR } from "@/hooks/use-swr"
 import { refreshInterval } from "@/hooks/use-list"
 import * as api from "@/lib/api"
-import { recordControllerTime } from "@/lib/controller-clock"
+import { controllerNow, recordControllerTime } from "@/lib/controller-clock"
 
 const REFRESH_INTERVAL = 5000 // 5 seconds
 
@@ -394,15 +394,28 @@ export function useSignalGroupDetail(id: string | null) {
   )
 }
 
-export function useSignalSources() {
-  return useSWR(
-    "signal-sources",
-    api.getSignalSources,
-    {
-      refreshInterval: 30000,
-      revalidateOnFocus: true,
-    }
-  )
+const DETECTOR_READS = { refreshInterval: 30_000, revalidateOnFocus: true }
+
+/** The newest reports of the last 24 hours, at most 1,000, and when that time began. */
+export function useDayOfReports() {
+  return useSWR("detector-day", async () => {
+    const start = controllerNow() - 86_400_000
+
+    return { start, ...await api.getEvents({ start: new Date(start).toISOString(), limit: 1000 }) }
+  }, DETECTOR_READS)
+}
+
+/** The newest stored report of each of these detectors, however old, or null. */
+export function useNewestReports(names: string[] | null) {
+  return useSWR(names && ["detector-newest", ...names], async () => {
+    const found = await Promise.all((names ?? []).map(async (source) => [source, (await api.getEvents({ source, limit: 1 })).events.at(0) ?? null] as const))
+
+    return new Map(found)
+  }, { ...DETECTOR_READS, keepPreviousData: true })
+}
+
+export function useCorroboratorActivity() {
+  return useSWR("corroborator-activity", api.getCorroboratorActivity, DETECTOR_READS)
 }
 
 export function useCorrelationConfig() {

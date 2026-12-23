@@ -3,10 +3,11 @@ import { SearchParamsContext } from "next/dist/shared/lib/hooks-client-context.s
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi, type MockInstance } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
-import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
+import CorrelationPage from "@/app/(dashboard)/correlation/page"
 import type { AlertingDestination, ConfigPlaybook, CorrelationConfig, WebhookAdapter } from "@/lib/api"
 import { confirmSaveReview, deferred, failure, type FakeController, json, operatorResponse, renderApp, settle, signIn } from "./fake-controller"
-import { itemIds, windowWidth } from "./list-page"
+import { editDestination, serveDetectorReads } from "./detectors"
+import { itemButton, itemIds, windowWidth } from "./list-page"
 import { editPlaybook, findPlaybooks } from "./playbook-editor"
 
 export const PLAYBOOKS = "/v1/config/playbooks"
@@ -108,6 +109,7 @@ export function installConfigDrafts(controller: FakeController, onSetup: (state:
     signIn(controller, "credentials", operatorResponse("admin"))
     controller.route("GET", "/v1/config/settings", () => json({ settings: {}, loaded_at: "2026-12-21T08:00:00Z" }))
     controller.route("GET", "/v1/config/inventory", () => json({ customers: [] }))
+    serveDetectorReads(controller)
     onSetup({
       documents: createDocuments(controller),
       confirm: vi.spyOn(window, "confirm").mockReturnValue(true),
@@ -134,7 +136,6 @@ export interface Editor {
 export function configDraftTools(controller: FakeController) {
   const button = (name: string | RegExp) => screen.getByRole("button", { name })
   const saves = (path: string) => controller.calls("PUT", path).map((request) => JSON.parse(request.body ?? ""))
-  const configTab = () => renderApp(<ConfigTab />, { url: "/correlation?tab=config" })
   const inDialog = () => within(screen.getByRole("dialog"))
   const type = (editor: Editor, value: string) => fireEvent.change(editor.field(), { target: { value } })
 
@@ -162,10 +163,28 @@ export function configDraftTools(controller: FakeController) {
     return app
   }
 
-  return { button, saves, configTab, inDialog, type, refetch, openReview, draftIn }
+  return { button, saves, inDialog, type, refetch, openReview, draftIn }
 }
 
 export type DraftTools = ReturnType<typeof configDraftTools>
+
+/** The page of the detectors, wide enough for the details beside the list. */
+export function detectorsPage() {
+  windowWidth(1440)
+
+  return renderApp(<CorrelationPage />, { url: "/correlation" })
+}
+
+/** Opens the details of a detector and presses a button there. */
+export async function inDetails(id: string, name: string) {
+  await waitFor(() => expect(itemIds()).toContain(id))
+
+  if (itemButton(id).getAttribute("aria-current") !== "true") fireEvent.click(itemButton(id))
+  const button = screen.getByRole("button", { name })
+  fireEvent.click(button)
+
+  return button
+}
 
 export const editors: Editor[] = [
   {
@@ -190,11 +209,11 @@ export const editors: Editor[] = [
     key: "alerting-config",
     render: () => renderApp(<ConfigPage />, { url: "/config?tab=alerting" }),
     open: async () => {
-      if (!screen.queryByRole("button", { name: "Edit Slack destination 1" })) fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-      fireEvent.click(screen.getByRole("button", { name: "Edit Slack destination 1" }))
+      windowWidth(1440)
+      await editDestination("slack-1")
     },
     field: () => screen.getByLabelText("Channel (legacy only)"),
-    save: () => screen.getByRole("button", { name: /^(Save|Saving…)$/ }),
+    save: () => screen.getByRole("button", { name: /Save all|Saving/ }),
     body: (value) => ({ destinations: [slack(value)] }),
     saved: (body) => body.destinations[0].channel,
     values: { old: "#old", mine: "#mine", theirs: "#theirs" },
@@ -203,10 +222,10 @@ export const editors: Editor[] = [
     name: "correlation settings",
     path: CORRELATION,
     key: "correlation-config",
-    render: () => renderApp(<ConfigTab />, { url: "/correlation?tab=config" }),
-    open: async () => { await screen.findByLabelText("Window (seconds)") },
-    field: () => screen.getByLabelText("Window (seconds)"),
-    save: () => screen.getByRole("button", { name: "Save" }),
+    render: detectorsPage,
+    open: async () => { if (!screen.queryByRole("dialog")) fireEvent.click(await screen.findByRole("button", { name: "Change when detectors agree" })) },
+    field: () => screen.getByLabelText("Time (seconds)"),
+    save: () => within(screen.getByRole("dialog")).getByRole("button", { name: "Save" }),
     body: (value) => ({ config: correlation(Number(value)) }),
     saved: (body) => String(body.config.window_seconds),
     values: { old: "300", mine: "111", theirs: "222" },
@@ -215,8 +234,8 @@ export const editors: Editor[] = [
     name: "signal source",
     path: CORRELATION,
     key: "correlation-config",
-    render: () => renderApp(<ConfigTab />, { url: "/correlation?tab=config" }),
-    open: async () => { if (!screen.queryByRole("dialog")) fireEvent.click(await screen.findByRole("button", { name: "Edit" })) },
+    render: detectorsPage,
+    open: async () => { if (!screen.queryByRole("dialog")) await inDetails("fastnetmon", "Edit") },
     field: () => within(screen.getByRole("dialog")).getByLabelText("Weight"),
     save: () => within(screen.getByRole("dialog")).getByRole("button", { name: "Save" }),
     body: (value) => ({ config: correlation(300, Number(value)) }),
@@ -227,8 +246,8 @@ export const editors: Editor[] = [
     name: "webhook adapter",
     path: CORRELATION,
     key: "correlation-config",
-    render: () => renderApp(<ConfigTab />, { url: "/correlation?tab=config" }),
-    open: async () => { if (!screen.queryByRole("dialog")) fireEvent.click(await screen.findByRole("button", { name: "Edit adapter" })) },
+    render: detectorsPage,
+    open: async () => { if (!screen.queryByRole("dialog")) await inDetails("radware", "Edit webhook") },
     field: () => within(screen.getByRole("dialog")).getByLabelText("Description"),
     save: () => within(screen.getByRole("dialog")).getByRole("button", { name: "Save" }),
     body: (value) => ({ config: correlation(300, 1, value) }),
@@ -291,10 +310,8 @@ export function registerDraftEditorSuite(controller: FakeController, subset: Edi
       await waitFor(() => expect(saves(path)).toHaveLength(1))
       expect(lockedNow()).toBe(true)
 
-      if (screen.queryByRole("dialog")) {
-        fireEvent.keyDown(field, { key: "Escape" })
-        expect(screen.getByRole("dialog")).toBeInTheDocument()
-      }
+      fireEvent.keyDown(field, { key: "Escape" })
+      expect(field).toBeVisible()
 
       reply.resolve(failure(500, "disk full"))
       await waitFor(() => expect(lockedNow()).toBe(false))

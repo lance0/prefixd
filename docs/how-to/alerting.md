@@ -387,15 +387,22 @@ when the signature can do the job.
 
 ## Use the dashboard editor
 
-Open **Settings** > **Alerts**. Anyone signed in can see the destinations with
-secrets shown as `***`. Editing and sending a test alert need the admin role.
+Open **Settings** > **Alerts**. Anyone signed in can see one line per
+destination with the news it gets. Select a line for its details. Secrets never
+appear: the details say **Set**, or name the variable that holds the secret.
+The controller does not tell whether a generic webhook has a signing secret, so
+the page says that too. It also keeps no record of deliveries, so only a
+[test](#send-a-test-alert) shows whether a destination works. Editing and
+testing need the admin role.
 
-1. Select **Edit**, then **Add destination** and the platform.
+1. Select **Add destination** and the platform, or open a destination and
+   select **Edit**.
 2. Fill in the fields. A secret you type is saved inline in `alerting.yaml`.
-3. Choose events per destination, or leave them unset to use the global list.
-   Check **Operational incidents** on each destination that should receive
+3. Under **Its own choice of news**, choose events for this destination. With
+   nothing chosen it gets what **News for all destinations** says.
+   Check **Problems in prefixd itself** on each destination that should receive
    [operational incidents](#send-operational-incidents).
-4. Select **Save**, review the masked changes in the dialog, and confirm. The
+4. Select **Save all**, review the masked changes in the dialog, and confirm. The
    controller merges `***` secrets with the running
    destinations, validates the whole configuration, writes `alerting.yaml` at
    mode `0600` (or preserves the existing file's mode), keeps the previous
@@ -405,7 +412,12 @@ secrets shown as `***`. Editing and sending a test alert need the admin role.
    [keeping configuration file access](upgrading.md#keep-configuration-file-access-after-upgrading).
    The audit log records the change and who made it.
 
-An existing secret stays `***` in the form; leave it to keep the stored value.
+The field of an existing secret is empty; leave it empty to keep the stored
+value. **Remove** beside an HMAC secret takes it away. An event in the file that
+prefixd never sends, or that the dashboard does not know, stands under
+**Others** and can be cleared.
+If the controller refuses a save, each reason stands at its destination and
+field.
 The editor cannot add a `*_env` key or point one at a new destination, because
 that would let an administrator send any controller variable, such as
 `DATABASE_URL`, to a URL of their choosing. Write `*_env` keys in
@@ -597,7 +609,9 @@ alert destinations receive.
 
 ## Send a test alert
 
-Sign in as an administrator, open **Settings** > **Alerts** and select **Test**.
+Sign in as an administrator, open **Settings** > **Alerts** and select **Send a
+test message**. It sends real messages to all destinations together, as they are
+saved and not as in an open draft. The answer then stands at each destination.
 From a shell, with the shipped `credentials` authentication:
 
 ```bash
@@ -626,8 +640,8 @@ The test is sent as a `test` event titled **Test Alert** at `info` severity, for
 It reaches every configured destination, whatever its event filter or
 `operations` setting, and
 `results` lists one entry per destination: `index` is the destination's position
-in the running configuration, counted from 0, which identifies its card in the
-editor. The dashboard keys each result by `index`, not by the entry's position
+in the running configuration, counted from 0, which identifies its line in the
+dashboard. The dashboard keys each result by `index`, not by the entry's position
 in the `results` array. The request waits for every delivery,
 including [retries](#current-limits), so a failing destination can hold it for
 up to about 36 seconds (66 seconds for two-action PagerDuty/Opsgenie tests).
