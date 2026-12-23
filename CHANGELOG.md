@@ -1115,6 +1115,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Remote rustbgpd connections recover after a silent network drop.**
+  HTTP/2 keepalive lets the next lease renewal open a fresh HTTPS connection.
+  Check [proxy ping limits](docs/reference/speaker-backends.md#remote-mtls).
 - **Audit records keep the request's time and identify orphan cleanup.**
   A completed withdrawal's `withdraw` or `expire` entry now adds `requested_at`
   and always keeps the request's actor, reason and operation ID when a retry
