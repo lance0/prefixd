@@ -20,13 +20,14 @@ ends in a timeout, a parse error or another failure.
 These rules in the ADR come from this model or its review, and its results rest on
 them. The switch in parentheses removes one.
 
-1. **A ban can miss its own end (`id lock`).** A resolve arrives before its ban.
-   Its COMMIT takes too long, so the request ends and frees the lifecycle lock.
-   The ban arrives, finds no stored end, creates its rule and opens. Then the
-   resolve commits. It saw no ban, so it ended nothing, and a resend is only a
-   replay. The rule is renewed up to the maximum age. The insert of a ban
-   therefore takes the lock that an unban with the same ID already takes, and
-   looks for the end after that (section 3).
+1. **An end counts as soon as it is committed (`added end`, `paired end`).** A
+   resolve arrives before its ban, and its COMMIT is slow. The ban arrives, creates
+   its rule and opens. Then the resolve commits. It saw no ban, so it ended nothing,
+   and a resend is only a replay. A check that reads the event alone renews the rule
+   up to the maximum age. Every check therefore uses the same effective end: the one
+   in the event, a row that a decision added for the event, or a stored unban with the
+   same source, ID and POP. The two can then commit in either order (`SeeEndLast`,
+   `SeeBanLast`), and a ban waits for no lock of an unban.
 2. **Every end also ends a stored ban without an answer (`unknown end`,
    section 3).** Without this rule, a ban stores its event. A safelist entry from
    another POP is added and removed. The ban goes on, opens, and is renewed. The
@@ -41,13 +42,18 @@ them. The switch in parentheses removes one.
 4. **An unban reads its rules again when it has all locks (`read again`, section
    6).** A ban links a new rule, its COMMIT is slow, and its caller gives up. The
    unban reads no rule and then waits for the event of that ban. The COMMIT lands.
-   An unban that decides on its first set ends the attack and leaves the rule. A
-   rule must be locked before an event, so the unban starts over when the set grew.
-5. **A renewal keeps its locks until its COMMIT lands (`rule lock`, `event lock`,
-   section 5).** The renewal is judged when it decides. A COMMIT that lands later
-   writes that decision (`LandsAsDecided`), even after the old deadline, if expiry
-   did not have the row first. `SeeLateRenewal` shows this, and `RulesEnd` that the
-   rule still ends. Expiry compares `updated_at`, so a renewal must write it.
+   An unban that decides on its first set ends the attack and leaves the rule. Rules
+   are locked in the order of their IDs, so the unban starts over when the set grew.
+5. **A renewal is judged when it decides (`rule lock`, section 5).** Its COMMIT can
+   land later and then writes that decision (`LandsAsDecided`), even after the old
+   deadline, if expiry did not have the row first. `SeeLateRenewal` shows this, and
+   `RulesEnd` that the rule still ends. The rule stays locked until then. Expiry
+   compares `updated_at`, so a renewal must write it.
+
+An added end moves into its event later. The model has no step for that, so it relies
+on two facts: a reader never sees neither copy, because one transaction writes the
+event and deletes the row; and the row holds the ID of its event, so the set of ended
+attacks cannot grow when it moves.
 
 ### Limits that no guard removes
 
@@ -57,14 +63,23 @@ The runner requires a trace for each, so this list cannot go stale unnoticed.
   later stop of B, and B ends. The deadline stays, so the rule can outlive the
   stop of A, by less than one TTL. It never outlives the latest stop that any of
   its attacks gave it (`EndsByStop`).
+- **`EndStopsLate`.** The COMMIT of a renewal is sent, then an end is committed, then
+  the renewal lands. No end waits for a renewal. The deadline is at most one TTL after
+  the decision of the renewal (`RightDeadline`, `LandsAsDecided`), so at most one TTL
+  after the end. Every later renewal sees the end (`NotAfterEnd`). An unban that
+  selects the rule waits for its lock. The end is therefore one that does not touch the
+  rule: here a safelist entry, or the unban of another source.
+- **`UnbanFindsAll`.** The COMMIT that creates the rule of a ban is still in flight when
+  the unban of that ban decides. The rule appears afterward and ends at its deadline.
+  Its attack has ended, so it is never renewed.
 - **`EntryEndsStored`, `EntryEndsAll`.** A safelist entry from another POP ends the
   attacks that its statement can see. A ban whose event is stored after that
   statement started is missed, also if its event commits before the entry. The attack
   opens. No rule is renewed while the entry exists. If the entry is removed before
   the deadline, renewal goes on.
-- **`OffEndsAll`.** The insert of a ban can still be in flight when its setting is
-  turned off. The row lands later, a retry recovers the ban, and it opens. No rule
-  is renewed while the setting is off. After it is on again, renewal goes on.
+- **`OffEndsAll`.** The insert of a ban can still be in flight while its setting is
+  turned off and on again. The row lands later, a retry recovers the ban, and it
+  opens. It is then renewed.
 - **`WithdrawalsEndAll`.** An attack has two rules. The COMMIT of one withdrawal is
   slow, and a second one withdraws the other rule. Each saw one live rule left, so
   neither ends the attack. It stays shown as open without a rule, and nothing is
@@ -77,12 +92,14 @@ The runner requires a trace for each, so this list cannot go stale unnoticed.
 | No renewal after the attacks ended | `NotAfterEnd`: at the decision, an attack that lists the rule is open and no decision has ended it |
 | No renewal past the stop or the deadline, or while paused, deferred or withdrawing | `NotPastStop`, `WithinLifetime`, `NotPastDeadline`, `NotPaused`, `NotDeferred`, `NotWithdrawing` |
 | No renewal while safelisted, with the setting off, for a changed customer or playbook, or of a blackhole or a person's rule | `NotSafelisted`, `NotOff`, `NotChanged`, `NotManual` |
+| A renewal writes the smallest of three deadlines: one TTL from now, the stop, the lifetime | `RightDeadline`. It works out the stop from the ghost, not from the guards |
+| An unban ends its own ban and, if its source names only the victim, the other ban of the same source. It changes no other attack, also when it lands late | `UnbanEndsIts`. It works out this set from the layout, not from the selection of the action |
 | No unban shortens or withdraws a rule that another open or `unknown` attack lists | `UnbanSpares` |
 | An unban leaves no renewable rule of its source behind when no other attack lists it | `NoneLeft` |
 | Only the process with the turn renews | `NotWithoutTurn` |
-| A renewal whose COMMIT lands late writes what it decided, on a live rule with an attack that has not ended | `LandsAsDecided` |
+| A renewal whose COMMIT lands late writes what it decided, on a live rule, at most one TTL after the decision. An attack that held the rule can have ended meanwhile | `LandsAsDecided` |
 | An ended attack never becomes open again | `NeverReopens` |
-| A replayed unban gives the same answer | `SameAnswer` for the status and the three sets of rule IDs, `NoNewWork` for the rules and attacks. Deletes that are still pending, an error and a later success are not fixed |
+| A replayed unban gives the same answer | `SameAnswer` for the three sets of rule IDs, `ReplayIdle` for no change of a rule, an attack or the record. The model has no status; the ADR takes it from the sets. Deletes that are still pending, an error and a later success are not fixed |
 | Every rule ends | `EndsByStop` bounds each deadline. `RulesEnd`: when time goes on and the expiry check runs, every rule ends for good |
 | The result table of section 6 | `ResultTable` when the unban decides, `AsDecided` when its COMMIT lands |
 | The report that wrote a rule last keeps its TTL when an exact end of another report comes | `LastKeepsTTL`. An earlier report with a longer TTL can lose it |
@@ -99,7 +116,8 @@ reached:
 | `SeeRenewalWaits`, `SeeUnbanWaits` | A renewal waits for the COMMIT of an unban, and an unban for that of a renewal |
 | `SeeUnbanAgain` | An unban starts over |
 | `SeeTwoStores`, `SeeTwoLinks` | A second ban stores its event, or creates another rule, while that COMMIT of the first ban is in flight |
-| `SeeEarlyEnd` | The end of host JSON ban B comes before B, while A is open: A ends, and B is stored as ended |
+| `SeeEarlyEnd` | The end of host JSON ban B comes before B, while A is open: A ends, and B has ended when it is stored |
+| `SeeEndLast`, `SeeBanLast` | A ban and its own end overlap, and either commits last |
 | `SeeSameFirst`, `SeeSameLast`, `SeeOwnerLast`, `SeeOwnerFirst` | Each order in the result table |
 | `SeeMixed`, `SeeAllThree` | One unban keeps one rule and ends another; one keeps, holds and withdraws |
 
@@ -116,14 +134,17 @@ decision ended the attack, also when a control loses the write.
 | `deferral` | `NotDeferred`, only after an upgrade |
 | `safelist`, `setting`, `policy`, `kind` | `NotSafelisted`, `NotOff`, `NotChanged`, `NotManual` |
 | `turn`: a process that lost its turn, and has the old playbook, writes | `NotWithoutTurn`, `NotChanged` |
-| `rule lock`, `event lock`: a COMMIT that takes too long does not lock the rule or its events | `LandsAsDecided` |
+| `step`: write the stop instead of one TTL | `RightDeadline` |
+| `rule lock`: a COMMIT that takes too long does not lock the rule | `LandsAsDecided` |
 | `check again`: trust the first read and skip every check after the lock | `NotAfterEnd`, `NotPastDeadline`, `NotPaused`, `NotDeferred`, `NotWithdrawing`, `NotSafelisted` |
 | `later`, `half`, `minimum` | `NeverShorter`, `Paced`, `Paced` |
 | `unknown lease`: raise the bound after an unknown commit | `LeaseRaisesStored` |
-| `unban end`, `safelist end`, `setting end`, `startup end`, `unknown end`: do not store that end | `NotAfterEnd`; for an unban also `NoneLeft` |
+| `unban end`, `safelist end`, `setting end`, `unknown end`: do not store that end | `NotAfterEnd`; for an unban also `NoneLeft` |
 | `withdraw end` | `NeverReopens` |
 | `late answer`: a recovered ban clears its end | `NotAfterEnd` |
-| `early end`, `id lock`: do not look for an earlier end, or look without the lock | `NotAfterEnd` |
+| `added end`: ignore an end that has not moved into its event | `NotAfterEnd` |
+| `paired end`: ignore a stored unban with the ID of the ban | `NotAfterEnd` |
+| `own source`, `one ban`: an unban also ends attacks of another source, or every ban when it names one | `UnbanEndsIts` |
 | `late retry`: recover a ban whose TTL passes its age | `EndsByStop` |
 | `keep`, `unknown keeps`, `decide locked`: withdraw a listed rule, ignore `unknown`, or decide before the rule is locked | `UnbanSpares` |
 | `old keeps`: keep a rule for an attack past its age | `ResultTable` |
@@ -131,7 +152,7 @@ decision ended the attack, also when a control loses the write.
 | `own rules`: decide only on the selection of today | `ResultTable` |
 | `last writer`: ignore a last writer without a stored end | `LastKeepsTTL` |
 | `kept ids`, `replay sets`: do not store the kept rules, or read the held ones from the present rules | `SameAnswer` |
-| `replay plans`: decide a replay again | `SameAnswer`, `NoNewWork` |
+| `replay plans`, `replay ends`: decide a replay again, or end the attacks of today | `ReplayIdle`; for the first also `SameAnswer` |
 | `expiry` | `RulesEnd` |
 
 Some guards protect less than their names suggest:
@@ -159,14 +180,14 @@ Some guards protect less than their names suggest:
 | Step | What it represents |
 |---|---|
 | `BanCheck`, `BanStore`, `BanLink`, `BanAnswer` | [`admit_ban`](../../src/api/handlers.rs) reads the pause and the safelist, stores the event, commits each rule with its ID in `outcome_mitigation_ids`, and records the answer. A missing and a `failed` answer are one state. `BanCheck` also starts the retry of a ban without a rule. `refused` is any other final answer, also one that renewed an earlier rule |
-| `UnbanRead`, `UnbanAgain`, `UnbanCommit` | `plan_unban` and [`begin_unban_plan`](../../src/db/repository.rs) with the order of section 6: read, lock the ID, rules and events, read again, then start over or decide |
+| `UnbanRead`, `UnbanAgain`, `UnbanCommit` | `plan_unban` and [`begin_unban_plan`](../../src/db/repository.rs) with the order of section 6: read, lock the ID and the rules, read again, then start over or decide |
 | `Replay` | `read_unban_replay` with the three sets of the ADR |
 | `PersonWithdraws`, `SafelistRead`, `SafelistAdd`, `SafelistRemove`, `Pause`, `Resume` | Requests of a person. A withdrawal decides once which attacks it ends. A safelist entry starts with what its statement can see and commits later. The entry and a pause do not wait for this controller's lifecycle lock |
-| `SettingOff`, `SettingOn`, `PolicyChange` | A saved setting, and a change of inventory or playbook. They take the lifecycle lock |
+| `SettingOff`, `SettingOn`, `PolicyChange` | A saved setting, without the lifecycle lock, and a change of inventory or playbook, with it. A source that is off has no open attack, so only turning it on adds ends |
 | `RenewRead`, `RenewCommit` | Renewal in section 5: select a rule, wait for its locks, check everything again, write. Its COMMIT is known, or lands late or never |
 | `Restart`, `StaleRenewal` | The process stops at any step and starts with the same or edited files. A waiting renewal can survive in a process that lost its [turn](../../docs/adr/042-controller-fence.md) |
 | `Upgraded` | The release with renewal replaces the one without it |
-| `Land`, `Vanish` | A COMMIT that outlived its caller takes effect later, or never. It keeps its row locks until then |
+| `Land`, `Vanish` | A COMMIT that outlived its caller takes effect later, or never. It keeps its rules locked until then |
 | `Expire`, `LeaseRead`, `Tick` | The expiry check saves a withdrawal, a read sets the lease bound, and time passes |
 
 ## Bounds and what is left out
@@ -197,7 +218,8 @@ Not modeled:
 
 - the code, SQL, and isolation inside one statement; a transaction takes effect at
   once, or later as a whole while it keeps its locks;
-- time between the last check of a renewal and its COMMIT, and differences between
+- time between the last check of a renewal and the moment its COMMIT is sent (it can
+  take any time to land), and differences between
   the clocks of the controller and the database;
 - the lease itself, and a bound that a deferral lowers: see the
   [lease model](../leases/README.md); the speaker, and a late add or delete. `Expire`
@@ -205,7 +227,8 @@ Not modeled:
   the rest;
 - fence loss, except for one stale renewal; other POPs, except for their safelist
   entries; and the change between dry-run and enforced, which startup treats like
-  an edited setting;
+  an edited setting; and a setting or mode that is changed and changed back over two
+  starts before one pass has finished;
 - the identity of a second POP, and the check of the mode of an attack;
 - the revision of a pause: a pause and a resume between the check of a ban and its
   write look like no pause;
@@ -221,6 +244,26 @@ Three rules are checked only without operator changes and for one source. With m
 than two attacks, or more than one COMMIT in flight next to a safelist entry, nothing
 is claimed. Three attacks can show what two cannot: a report without the setting asks
 for a long TTL, a shorter one writes last, and an unban then ends the rule early.
+
+## What the code of renewal must still show
+
+The model cannot check these. They add to the bars of slice 2 in the ADR.
+
+- The effective end is the same before, during and after its move into the event, also
+  after a lost reply, a restart, an edited file and a changed mode. A read that fails or
+  is incomplete renews nothing.
+- Every query checks POP, source, victim, vector, direction and the event itself. Every
+  writer checks its turn, also when two full controllers change places.
+- After the last wait, one statement checks the database clock and every condition of
+  section 5.
+- A rule and its link commit together. A link of an attack with a missing or `refused`
+  answer protects the rule from another unban and never renews it.
+- A replay keeps the status, the three sets and the pending operation IDs after expiry,
+  a reclaimed or replaced rule and a retry, with real hold times, three writers and
+  different TTLs and ages.
+- A renewal writes the deadline and `updated_at` together, without a speaker call or an
+  audit entry. Tests cover a late COMMIT against a waiting expiry, and an unknown lease
+  bound.
 
 ### Measured runs
 

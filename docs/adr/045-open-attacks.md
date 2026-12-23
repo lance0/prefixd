@@ -109,29 +109,22 @@ moment later cannot revive the attack.
 
 | End | Stored with |
 | --- | --- |
-| Unban or resolve | The unban event. It uses the selection of today: source, victim, vector family and direction, or the exact ID for Alertmanager. It also ends attacks without a rule. A replayed unban ends nothing new |
+| Unban or resolve | The unban event. It uses the selection of today: source, victim, vector family and direction, or the exact ID for Alertmanager. It also ends attacks without a rule and those shown as `unknown`. A replayed unban ends nothing new |
 | A person withdraws a rule | The withdrawal request, for each attack that has no other live rule |
 | Safelist entry | The entry. The safelist has no POP, so this ends attacks at all POPs |
 | Setting turned off | The change, before it takes effect: a save must take the lifecycle lock, as reload does. If the end cannot be stored, the change is refused. Startup does the same for a file edited while prefixd was down |
 | Maximum age | Nothing to store: age counts from `ingested_at`, the controller's own receipt time. The next pass writes the end for display |
-
-Each stored end covers the bans in its scope that its statement can see and that have
-no end yet, whatever their answer, also while the answer is missing. Otherwise a ban
-that is answered or recovered after the undo would open. Section 5 lists what a
-statement can miss. An end locks its rules by ID, if it has any, then its events by ID.
 
 An inventory change, a changed playbook or a pause does not end an attack. The rule
 is not renewed while that lasts, and an expired rule never comes back.
 
 **An end before its ban.** Alertmanager and host JSON store the end under the same
 ID. A ban that arrives later still creates its rule, as today, but its attack is
-stored as ended and is never renewed. The end can still be committing after its
-request timed out. The insert of a ban therefore takes the lock that an unban with
-the same ID takes for its replay record, and looks for a stored end after it has the
-lock. The script uses two IDs, so prefixd cannot order them; the attack then runs
-until the next unban for that victim or its maximum age. A hostgroup unban without a
-known ban is not stored at all. `fastnetmon-hostgroup` therefore cannot have the
-setting until that is fixed and a live pair shows one `attack_uuid`.
+stored as ended and is never renewed. The script uses two IDs, so prefixd cannot
+order them; the attack then runs until the next unban for that victim or its maximum
+age. A hostgroup unban without a known ban is not stored at all.
+`fastnetmon-hostgroup` therefore cannot have the setting until that is fixed and a
+live pair shows one `attack_uuid`.
 
 ### 4. Maximum age and settings
 
@@ -173,27 +166,35 @@ earlier. It is written only if it is later than the present one and leaves at le
 the minimum TTL. Otherwise the rule keeps its deadline.
 
 **Order.** Controller turn, lifecycle lock, `automation_controls` row shared, rules
-by ID for update, events by ID shared. After the last wait, one statement reads the
-database clock and checks everything again: turn held, automation not paused,
-deadline not passed, no pending withdrawal, no deferral, a holder still open,
-setting on, not safelisted. The lifecycle lock also covers inventory and policy: the
-rule must have the same customer, and the enforced playbook must select the same
-match, action and rate for a holder. The signal gate is not asked again.
+by ID for update. After the last wait, one statement reads the database clock and
+checks everything again: turn held, automation not paused, deadline not passed, no
+pending withdrawal, no deferral, a holder still open, setting on, not safelisted. The
+lifecycle lock also covers inventory and policy: the rule must have the same customer,
+and the enforced playbook must select the same match, action and rate for a holder.
+The signal gate is not asked again.
 
-**A late COMMIT.** These promises hold for the moment of that statement. Its COMMIT
-can land later, also after the old deadline or a lost turn, but it cannot set a
-deadline that the statement would not have allowed at its own time. The rule and its
-events stay locked until then, so no end is overtaken. A renewal also writes
-`updated_at`. An expiry that waited for the row then finds it changed and leaves the
-rule until its new deadline.
+**A late COMMIT.** These promises hold for the moment of that statement. An end that
+was committed before it always wins, and every later renewal sees the end. The COMMIT
+can land later, also after the old deadline or a lost turn. It cannot set a deadline
+that the statement would not have allowed at its own time. The rule stays locked until
+then. The events do not, so an end does not wait for a renewal, and the COMMIT can land
+after it. A renewal also writes `updated_at`. An expiry that waited for the row then
+finds it changed and leaves the rule until its new deadline.
 
-**What remains.** None of these renews a rule while the decision stands:
+**What remains:**
 
+- A renewal whose COMMIT was sent before an end was committed can land after it. The
+  deadline is at most one TTL step after the last check, so the rule ends at most one
+  step after the end. An unban that selects the rule waits for its lock and is not
+  affected.
+- A ban whose COMMIT of a new rule is still in flight when its unban decides creates
+  that rule afterward. The attack has ended, so the rule is never renewed.
 - A safelist entry from another POP does not wait for this controller's lifecycle
   lock. It misses a ban whose event is not yet visible when its statement starts, also
   if that event commits before the entry. The attack can open, but no rule is renewed
   while the entry exists. If it is removed before the deadline, renewal goes on.
-- The same holds for a ban insert still in flight when its setting is turned off.
+- The same holds for a ban insert that is in flight while its setting is turned off
+  and on again.
 - Two withdrawals by people, the first with its COMMIT still in flight, can each see
   the rule of the other as live. The attack then stays shown as open without a rule.
 
@@ -219,13 +220,12 @@ leaves about 20 and 10 seconds of slack for a slow pass. Slice 2 must prove it.
 
 ### 6. Two attacks on one rule
 
-An unban reads its rules, then takes the lock of its ID, the rules by ID and the events
-of its attacks by ID. While it waits, a COMMIT can link one more rule or record an
-answer. With all locks held, a new statement therefore reads the selection and the
-linked rules again. If there is a rule that is not locked, the unban rolls back and
-starts over, because a rule is locked before an event. All attempts share the time
-limit of today. If it runs out before the COMMIT is sent, nothing is stored. The answer
-is then a retryable `503`.
+An unban reads its rules, then takes the lock of its ID and the rules by ID. While it
+waits, a COMMIT can link one more rule. With all locks held, a new statement therefore
+reads the selection and the linked rules again. If there is a rule that is not locked,
+the unban rolls back and starts over, because rules are locked in the order of their
+IDs. All attempts share the time limit of today. If it runs out before the COMMIT is
+sent, nothing is stored. The answer is then a retryable `503`.
 
 The unban then ends its attacks. In the same transaction it decides on each rule it
 selects today, and on each other rule those attacks hold that the same source created:
@@ -245,10 +245,11 @@ selects today, and on each other rule those attacks hold that the same source cr
 A source without the setting holds nothing, as today. One unban can keep, hold and
 withdraw different rules. It stores the kept ones in a new `unban_kept_ids`, beside
 the two sets of today, so a replay gives the same answer whatever holds the rules by
-then. The status of a replay comes from the three stored sets, not from the present
-state of the rules. Under ADR 036 a replay of `unban_deferred` answers `withdrawn`
-once the rule has ended or a new ban has reclaimed it. A replay starts no new work. It
-retries the deletes that are pending, so an error can be followed by a success.
+then. The status of a replay comes from the three stored sets and is fixed. Today it
+can change while a withdrawal finishes: under ADR 036 a replay of `unban_deferred`
+answers `withdrawn` once the rule has ended or a new ban has reclaimed it. A replay
+changes no attack and starts no new work. It retries the deletes that are pending, so
+an error can be followed by a success.
 `rule_kept` is the answer only if nothing was held or withdrawn.
 
 ### 7. What an operator sees
@@ -310,11 +311,7 @@ retry and a playbook TTL above it. The age only closes attacks for display. Bars
   ban, a hostgroup end without one and the recovery of a failed ban.
 - Each ingest route opens an attack once. A duplicate of a final answer writes
   nothing. A report without an ID opens none, on every route.
-- Each end in section 3 survives its own undo before the next pass, also for a ban
-  whose answer is missing or `failed` and is recorded after the undo. A safelist entry
-  of another POP may miss only a ban that its statement could not see.
-- A ban that arrives while the COMMIT of its own resolve is in flight is stored as
-  ended.
+- Each end in section 3 survives its own undo before the next pass.
 - A missing or failed answer, with and without a link, is `unknown`, before and after
   a restart. A lost commit reply gives the state of the stored row. A partly refused
   ban is open with `some`. A running ban and an old row are neither.
@@ -340,9 +337,9 @@ fail the model. Bars:
 - An unban, withdrawal, pause, safelist entry, setting or inventory change, or lost
   turn that commits while a renewal waits for a lock wins.
 - A renewal whose COMMIT lands after the old deadline, before the expiry check has the
-  row, keeps its rule until the new deadline, and the rule then ends.
-- An unban that waits for a COMMIT that adds a rule or an answer decides on the new
-  set. When its time runs out before the COMMIT is sent, it stores nothing and
+  row, keeps its rule until the new deadline, and the rule then ends. If an end commits
+  while that COMMIT is in flight, the rule ends within one TTL step of the end.
+- An unban that waits for a COMMIT that adds a rule decides on the new set. When its time runs out before the COMMIT is sent, it stores nothing and
   answers `503`.
 - Each row of section 6 gives its result, also with a hold, a source without the
   setting and a restart in between.

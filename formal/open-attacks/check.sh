@@ -59,7 +59,7 @@ run() {
         if [[ $fault != none ]]; then echo "$fault" >> "$work/caught"; fi
         grep -E 'states generated, .*distinct states found|Finished in' run.log | tail -2
         if [[ ! -f $work/covered ]]; then rm -rf "$dir"; return; fi
-        awk '/^<.* line .* of module OpenAttacks>:/ && $NF ~ /:[1-9][0-9]*$/ {print substr($1,2)}' run.log >> "$work/covered"
+        awk '/^<.* line .* of module OpenAttacks[^>]*>:/ && $NF ~ /:[1-9][0-9]*$/ {print substr($1,2)}' run.log >> "$work/covered"
     else
         echo "$fault" >> "$work/caught"
         echo "caught: $1"
@@ -102,6 +102,7 @@ none||Rules={1}
 none||Budget=0 Shapes=OneShape Kind="manual"
 none||Budget=0 Shapes=OneShape Kind="blackhole"
 none||Budget=0 Shapes=OneShape Life=3
+none||Budget=0 Rules={1} Age=5 Life=4 Horizon=6
 none||Shapes=OneShape Rules={1} Lease=TRUE
 none||Shapes=OneShape Rules={1} Upgrade=TRUE
 old holder||Budget=0 Rules={1}
@@ -130,7 +131,7 @@ pause|NotPaused|Rules={1}
 withdrawal|NotWithdrawing|
 deferral|NotDeferred|Shapes=OneShape Rules={1} Upgrade=TRUE
 safelist|NotSafelisted|Rules={1}
-setting|NotOff|Budget=2 Shapes=OneShape Rules={1}
+setting|NotOff|Rules={1}
 policy|NotChanged|Rules={1}
 turn|NotChanged|Rules={1}
 turn|NotWithoutTurn|Rules={1}
@@ -141,7 +142,7 @@ half|Paced|Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8
 minimum|Paced|Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8 MinTTL=3
 unknown lease|LeaseRaisesStored|Rules={1} Lease=TRUE
 rule lock|LandsAsDecided|Rules={1}
-event lock|LandsAsDecided|Rules={1}
+step|RightDeadline|Budget=0 Rules={1} Age=5 Horizon=6
 check again|NotAfterEnd|Rules={1}
 check again|NotPastDeadline|Budget=0 Rules={1}
 check again|NotPaused|Rules={1}
@@ -153,13 +154,13 @@ unban end|NoneLeft|Rules={1}
 withdraw end|NeverReopens|Rules={1}
 safelist end|NotAfterEnd|Rules={1}
 setting end|NotAfterEnd|Rules={1}
-startup end|NotAfterEnd|Rules={1}
 unknown end|NotAfterEnd|Budget=2 Shapes=OneShape Rules={1}
 late answer|NotAfterEnd|Budget=2 Shapes=OneShape Rules={1}
-early end|NotAfterEnd|Budget=0 Rules={1}
-early end|NotAfterEnd|Budget=0 Shapes=JsonShape Rules={1}
-id lock|NotAfterEnd|Rules={1}
-id lock|NotAfterEnd|Shapes=JsonShape Rules={1}
+added end|NotAfterEnd|Budget=0 Rules={1}
+paired end|NotAfterEnd|Budget=0 Rules={1}
+paired end|NotAfterEnd|Budget=0 Shapes=JsonShape Rules={1}
+own source|UnbanEndsIts|Budget=0 Rules={1}
+one ban|UnbanEndsIts|Budget=0 Rules={1}
 late retry|EndsByStop|Rules={1}
 expiry|RulesEnd|Budget=0 Shapes=OneShape Rules={1}
 keep|UnbanSpares|Budget=0 Rules={1}
@@ -172,7 +173,8 @@ last writer|LastKeepsTTL|Rules={1}
 kept ids|SameAnswer|Budget=0 Rules={1}
 replay sets|SameAnswer|Budget=0 Rules={1}
 replay plans|SameAnswer|Budget=0 Rules={1}
-replay plans|NoNewWork|Budget=0 Rules={1}
+replay plans|ReplayIdle|Budget=0 Rules={1}
+replay ends|ReplayIdle|Budget=0 Rules={1}
 none|SeeSameFirst|Budget=0 Rules={1} Witness=TRUE
 none|SeeSameLast|Budget=0 Rules={1} Witness=TRUE
 none|SeeOwnerLast|Budget=0 Rules={1} Witness=TRUE
@@ -182,6 +184,8 @@ none|SeeAllThree|Budget=0 Shapes=OneShape Rules={1,2,3}
 none|SeeLater|Budget=0 Rules={1} Witness=TRUE
 none|SeeAgain|Budget=0 Rules={1} Witness=TRUE
 none|SeeEarlyEnd|Budget=0 Shapes=JsonShape Rules={1}
+none|SeeEndLast|Rules={1}
+none|SeeBanLast|Rules={1}
 none|SeeRenewalWaits|Rules={1}
 none|SeeUnbanWaits|Rules={1}
 none|SeeUnbanAgain|Rules={1}
@@ -192,6 +196,8 @@ none|StopStays|Budget=0 Rules={1}
 none|EntryEndsAll|Rules={1}
 none|EntryEndsStored|Rules={1}
 none|OffEndsAll|Budget=2 Rules={1}
+none|EndStopsLate|Budget=2 Rules={1}
+none|UnbanFindsAll|Rules={1}
 none|WithdrawalsEndAll|Budget=2 Shapes=OneShape
 END
 
