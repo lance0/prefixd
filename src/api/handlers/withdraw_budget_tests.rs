@@ -1172,7 +1172,7 @@ async fn cancelled_commit_logs_unknown_outcome_not_preparation_timeout() {
     hold_withdrawal_commits(&pool).await;
     let (m, _) = seed(&f, 1).await;
     let barrier = advisory_barrier(&pool).await;
-    let repo = withdrawal_repo(&f.state, None).unwrap();
+    let repo = withdrawal_repo(&f.state).unwrap();
     let request =
         WithdrawalRequest::new(&m, false, "operator", "alice", REASON.into(), true).unwrap();
     let (logs, _guard) = capture_withdrawals();

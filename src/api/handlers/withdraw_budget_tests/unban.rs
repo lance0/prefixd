@@ -381,3 +381,293 @@ async fn refusal_audit_is_bounded_and_does_not_block_other_writers() {
     );
     barrier.rollback().await.unwrap();
 }
+
+async fn stored_unban_event(f: &Fixture, external_id: &str) -> Uuid {
+    let input: AttackEventInput = serde_json::from_value(json!({
+        "event_id": external_id, "timestamp": Utc::now(), "source": SOURCE,
+        "victim_ip": VICTIM, "vector": "unknown", "action": "unban"
+    }))
+    .unwrap();
+    let event = AttackEvent::from_input(input);
+    f.repo.insert_event(&event).await.unwrap();
+    event.event_id
+}
+
+async fn unban_outcome(pool: &PgPool, external_id: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT outcome FROM events WHERE action = 'unban' AND external_event_id = $1",
+    )
+    .bind(external_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn wait_pending_count(f: &Fixture, expected: usize) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if f.repo.pending_withdrawals(None).await.unwrap().len() == expected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("pending withdrawal count");
+}
+
+async fn saved_withdrawal(f: &Fixture, id: Uuid) -> crate::domain::WithdrawalRequest {
+    let mitigation = f.repo.get_mitigation(id).await.unwrap().unwrap();
+    let request = crate::domain::WithdrawalRequest::new(
+        &mitigation,
+        false,
+        "detector",
+        "test",
+        format!("Detector unban: {SOURCE}"),
+        true,
+    )
+    .unwrap();
+    f.repo.begin_withdrawal(&request, None).await.unwrap()
+}
+
+#[tokio::test]
+async fn last_delete_finishing_after_deadline_is_success_with_outcome() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let f = detector(&pool).await;
+    let ids = ban(&f, "start", VICTIM, &[123]).await;
+    let request = saved_withdrawal(&f, ids[0]).await;
+    let event_id = stored_unban_event(&f, "end").await;
+    f.speaker.block_deletes.store(true, SeqCst);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+    let turn = f.state.fence.begin_turn().unwrap();
+    let mut call = std::pin::pin!(complete_unban_targets(
+        &f.state,
+        event_id,
+        UnbanTargets {
+            ids: ids.clone(),
+            requests: vec![request],
+            deferred: false,
+        },
+        None,
+        &turn,
+        deadline,
+    ));
+    tokio::select! {
+        done = &mut call => panic!("no delete entered: {done:?}"),
+        _ = f.speaker.delete_entered.notified() => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(2900)).await;
+    tokio::time::resume();
+    f.speaker.release_delete.notify_one();
+    let guard = timeout(Duration::from_secs(1), f.state.mitigation_lock.lock())
+        .await
+        .unwrap();
+    drop(guard);
+    let (completed, failure) = timeout(Duration::from_secs(1), &mut call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed, ids);
+    assert!(failure.is_none(), "{failure:?}");
+    assert!(f.repo.pending_withdrawals(None).await.unwrap().is_empty());
+    let row = f.repo.get_mitigation(ids[0]).await.unwrap().unwrap();
+    assert!(!row.is_active());
+    assert_eq!(
+        unban_outcome(&pool, "end").await.as_deref(),
+        Some("withdrawn")
+    );
+}
+
+#[tokio::test]
+async fn deadline_with_one_target_open_records_outcome_and_reconciles_once() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let f = detector(&pool).await;
+    let ids = ban(&f, "start", VICTIM, &[123, 389]).await;
+    f.speaker.block_deletes.store(true, SeqCst);
+    let mut call = std::pin::pin!(unban(&f));
+    tokio::select! {
+        done = &mut call => panic!("no first delete: {done:?}"),
+        _ = f.speaker.delete_entered.notified() => {}
+    }
+    f.speaker.release_delete.notify_one();
+    wait_pending_count(&f, 1).await;
+    let guard = timeout(Duration::from_secs(1), f.state.mitigation_lock.lock())
+        .await
+        .unwrap();
+    let open = f.repo.pending_withdrawals(None).await.unwrap();
+    assert_eq!(open.len(), 1);
+    let completed_id = ids
+        .iter()
+        .copied()
+        .find(|id| *id != open[0].mitigation_id)
+        .unwrap();
+    assert_eq!(audit_withdrawals(&pool, completed_id).await, 1);
+    let end = attack_end(&pool).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(13)).await;
+    tokio::time::resume();
+    let result = timeout(Duration::from_secs(1), &mut call).await.unwrap();
+    assert!(
+        matches!(result, Err(PrefixdError::WithdrawalIncomplete(_))),
+        "{result:?}"
+    );
+    drop(guard);
+    assert_eq!(unban_outcome(&pool, "end").await.as_deref(), Some("failed"));
+    let still_open = f.repo.pending_withdrawals(None).await.unwrap();
+    assert_eq!(still_open.len(), 1);
+    assert_eq!(still_open[0].operation_id, open[0].operation_id);
+    reconcile(&f).await;
+    reconcile(&f).await;
+    assert!(f.repo.pending_withdrawals(None).await.unwrap().is_empty());
+    assert_eq!(audit_withdrawals(&pool, completed_id).await, 1);
+    assert_eq!(audit_withdrawals(&pool, open[0].mitigation_id).await, 1);
+    assert_eq!(f.speaker.all_deletes(), 2);
+    assert_eq!(attack_end(&pool).await, end);
+    assert!(
+        !f.repo
+            .get_mitigation(open[0].mitigation_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_active()
+    );
+}
+
+#[tokio::test]
+async fn second_target_starts_under_five_seconds_and_finishes_after_deadline() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let f = detector(&pool).await;
+    let ids = ban(&f, "start", VICTIM, &[123, 389]).await;
+    let mut requests = Vec::new();
+    for id in &ids {
+        requests.push(saved_withdrawal(&f, *id).await);
+    }
+    let event_id = stored_unban_event(&f, "end").await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let turn = f.state.fence.begin_turn().unwrap();
+    f.speaker.block_deletes.store(true, SeqCst);
+    let mut call = std::pin::pin!(complete_unban_targets(
+        &f.state,
+        event_id,
+        UnbanTargets {
+            ids: ids.clone(),
+            requests,
+            deferred: false,
+        },
+        None,
+        &turn,
+        deadline,
+    ));
+    tokio::select! {
+        done = &mut call => panic!("no first delete: {done:?}"),
+        _ = f.speaker.delete_entered.notified() => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    f.speaker.release_delete.notify_one();
+    wait_pending_count(&f, 1).await;
+    let guard = timeout(Duration::from_secs(1), f.state.mitigation_lock.lock())
+        .await
+        .unwrap();
+    drop(guard);
+    assert!(
+        deadline.saturating_duration_since(tokio::time::Instant::now()) < Duration::from_secs(5)
+    );
+    let mut blocker = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE withdrawal_requests IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    f.speaker.block_deletes.store(true, SeqCst);
+    tokio::select! {
+        done = &mut call => panic!("second target skipped: {done:?}"),
+        _ = lock_waiter(&pool, "%FROM withdrawal_requests WHERE operation_id%") => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(2500)).await;
+    tokio::time::resume();
+    blocker.rollback().await.unwrap();
+    tokio::select! {
+        done = &mut call => panic!("second delete skipped: {done:?}"),
+        _ = f.speaker.delete_entered.notified() => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::time::resume();
+    f.speaker.release_delete.notify_one();
+    let guard = timeout(Duration::from_secs(1), f.state.mitigation_lock.lock())
+        .await
+        .unwrap();
+    drop(guard);
+    let result = timeout(Duration::from_secs(1), &mut call).await.unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    let (_, failure) = result.unwrap();
+    assert!(failure.is_none(), "{failure:?}");
+    assert!(f.repo.pending_withdrawals(None).await.unwrap().is_empty());
+    assert_eq!(f.speaker.all_deletes(), 2);
+    for id in &ids {
+        let row = f.repo.get_mitigation(*id).await.unwrap().unwrap();
+        let rule = crate::domain::mitigation_rule(&row).unwrap();
+        assert!(!row.is_active());
+        assert!(!speaker_has_rule(&f, &rule).await);
+    }
+}
+
+#[tokio::test]
+async fn refusal_stays_answer_when_last_delete_finishes_after_deadline() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_container, pool) = postgres().await;
+    let f = detector(&pool).await;
+    let ids = ban(&f, "start", VICTIM, &[123]).await;
+    let request = saved_withdrawal(&f, ids[0]).await;
+    let event_id = stored_unban_event(&f, "end").await;
+    let refusal = PrefixdError::conflict(
+        crate::error::ConflictCause::ActiveMitigation,
+        "another live mitigation owns the rule",
+    );
+    f.speaker.block_deletes.store(true, SeqCst);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+    let turn = f.state.fence.begin_turn().unwrap();
+    let mut call = std::pin::pin!(complete_unban_targets(
+        &f.state,
+        event_id,
+        UnbanTargets {
+            ids: ids.clone(),
+            requests: vec![request],
+            deferred: false,
+        },
+        Some(refusal),
+        &turn,
+        deadline,
+    ));
+    tokio::select! {
+        done = &mut call => panic!("no delete entered: {done:?}"),
+        _ = f.speaker.delete_entered.notified() => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(2900)).await;
+    tokio::time::resume();
+    f.speaker.release_delete.notify_one();
+    let guard = timeout(Duration::from_secs(1), f.state.mitigation_lock.lock())
+        .await
+        .unwrap();
+    drop(guard);
+    let (completed, failure) = timeout(Duration::from_secs(1), &mut call)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(completed, ids);
+    assert!(
+        matches!(failure, Some(PrefixdError::Conflict { .. })),
+        "{failure:?}"
+    );
+    assert_eq!(
+        unban_outcome(&pool, "end").await.as_deref(),
+        Some("conflict")
+    );
+}
