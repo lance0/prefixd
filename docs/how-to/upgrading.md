@@ -67,16 +67,21 @@ Unlike a general FlowSpec TTL warning, this blocks startup, even in dry-run
 and with correlation disabled. For example:
 
 ```text
-playbook "udp" (enforce) step[0]: ttl_seconds 3601 exceeds timers.open_attack_max_age_seconds.discard 3600 for a source with reports_end; lower ttl_seconds to 3600 or less
+playbook "udp" (enforce) step[0]: ttl_seconds 3601 exceeds timers.open_attack_max_age_seconds.discard 3600 for a source with reports_end; lower ttl_seconds to at most 3600
 ```
 
 Check each action in a step with multiple rules. A playbook without a source
 constraint counts unless an earlier enforced match handles every matching
 report from each opted-in source. The check does not depend on today's
 inventory. Observing playbooks, later steps, blackholes and sources with
-`reports_end` off have no new limit. Equality fits. To raise an age instead,
-review how long the attack can stay open and restart to apply the timer
-before saving a longer TTL.
+`reports_end` off have no new limit.
+
+Equality fits the first request but leaves no time to retry an interrupted
+ban. Even an ordinary restart can interrupt admission: the controller stores
+a ban received during shutdown and returns `503`. A later retry must fit the
+full TTL from the retry time, so leave at least the detector's resend interval
+between the TTL and the maximum age. To raise an age instead, review how long
+the attack can stay open and restart to apply the timer before saving a longer TTL.
 
 ### FlowSpec TTL bounds
 

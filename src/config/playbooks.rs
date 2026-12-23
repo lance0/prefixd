@@ -685,6 +685,12 @@ impl Playbooks {
             // satisfies every earlier matcher that could hide it completely.
             // Leave inventory unconstrained: customers and services can change.
             let reachable = |source: &str| {
+                if matcher.scope == EventScope::Prefix
+                    && crate::guardrails::check_detector_prefix(&settings.guardrails, source)
+                        .is_err()
+                {
+                    return false;
+                }
                 let query = PlaybookQuery {
                     source,
                     vector: matcher.vector,
@@ -717,7 +723,7 @@ impl Playbooks {
                         || step.rules.iter().any(|rule| rule.action == action))
                 {
                     limits.refused.push(format!(
-                        "playbook {:?} (enforce) step[0]: ttl_seconds {} exceeds timers.open_attack_max_age_seconds.{name} {max} for a source with reports_end; lower ttl_seconds to {max} or less",
+                        "playbook {:?} (enforce) step[0]: ttl_seconds {} exceeds timers.open_attack_max_age_seconds.{name} {max} for a source with reports_end; lower ttl_seconds to at most {max}",
                         book.name, step.ttl_seconds
                     ));
                 }
@@ -1281,6 +1287,37 @@ mod tests {
             flowspec_export: true,
             flowspec_match: FlowSpecMatchSupport::ALL,
         }
+    }
+
+    #[test]
+    fn attack_limits_require_prefix_permission_for_the_reporting_source() {
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.timers.open_attack_max_age_seconds.discard = 3600;
+        let books = Playbooks::from_yaml(
+            "
+playbooks:
+  - name: net
+    match: {vector: udp_flood, scope: prefix, require_top_ports: true}
+    steps: [{action: discard, ttl_seconds: 7200}]
+",
+        )
+        .unwrap();
+        let sources: CorrelationConfig =
+            crate::config::parse_yaml("sources: {alpha: {reports_end: true}}").unwrap();
+        settings.guardrails.allow_detector_prefix = false;
+        settings.guardrails.detector_prefix_sources = vec!["alpha".into()];
+        assert!(books.attack_limits(&sources, &settings).refused.is_empty());
+        settings.guardrails.allow_detector_prefix = true;
+        settings.guardrails.detector_prefix_sources = vec!["beta".into()];
+        assert!(books.attack_limits(&sources, &settings).refused.is_empty());
+        settings
+            .guardrails
+            .detector_prefix_sources
+            .push("alpha".into());
+        let errors = books.attack_limits(&sources, &settings).refused;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("net") && errors[0].contains("discard 3600"));
     }
 
     #[test]

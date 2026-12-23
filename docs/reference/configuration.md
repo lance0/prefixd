@@ -2281,7 +2281,14 @@ playbook's first step must fit the maximum attack age for each `police` or
 `discard` action, including actions in `rules`. This applies even without
 correlation and in dry-run. Startup, `--check`, reload and saves of either
 playbooks or correlation refuse a longer TTL.
+Equality fits the first request but leaves no time to retry an interrupted
+ban, even after a restart. Leave at least the detector's resend interval
+between the TTL and the maximum age.
 See [Check playbook TTLs for open attacks](../how-to/upgrading.md#check-playbook-ttls-for-open-attacks).
+
+A dashboard save checks the other section's running configuration, so reload
+hand-edited files before saving in the dashboard and run `prefixd --check`
+before restarting.
 
 Reload, checks and playbook saves also check the limits the next start will use in
 `prefixd.yaml` (`timers`, `guardrails` and `blackhole`), and refuse a playbook
