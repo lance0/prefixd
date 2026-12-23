@@ -6,7 +6,7 @@ JDK (tested with OpenJDK 21). [The launcher](../tlc.sh) uses curl on the first
 run and checks the SHA-256 of TLA+ tools 1.7.4 on every run. For offline use,
 set `TLA2TOOLS_JAR` to a copy of that jar.
 
-TLC starts with an empty database and speaker. It tries every ordering of the
+TLC starts empty or with a retained legacy rule. It tries every ordering of the
 steps in [the model](Ownership.tla), remembering states it has already seen.
 A safety failure gives a sequence of steps that ends in a bad state. A progress
 failure shows how the system can stay wrong forever. Set `SHOW_TRACES=1` to
@@ -57,19 +57,50 @@ These are experiments, not a claim that ordinary routes use the
   be delayed, and both route kinds converge exactly. This assumes the
   [pending-mutation barrier](../../docs/project/scrubber-diversion-contract.md#finalize-withdrawal-behind-a-pending-mutation-barrier)
   survives restart. A client timeout is not that barrier.
-- [ADR 048](../../docs/adr/048-guarded-rule-calls.md) (`epoch`) lets the delete
-  run with an add outstanding. `Rotate` marks that request stale in the
-  same step as a matching or absent delete. `Restart` preserves the mark;
-  `LandAdd` consumes the call without installing it. With one key and one
-  outstanding add, current versus stale suffices. The model assumes fresh
-  authorization after sampling a token and no token reuse. It does not check
-  the token allocator, cache, or interference between keys.
+- [ADR 048](../../docs/adr/048-guarded-rule-calls.md) (`number`) projects
+  the ordering onto one key for the progress check. `FenceAdd` marks a
+  delayed add stale when a delete covers its admission, including on absence.
+  An older delete cannot remove a newer admission or fence its add.
   Two more starting states represent cutover after the speaker blocks legacy
   writers. `Adopt` stamps a live exact match in one commit. A withdrawal can
   instead delete that exact legacy row without first adding it. A same-owner
   payload conflict stays untouched until `Leave` models outside resolution.
-  The model assumes the activation latch and abstracts adoption at commit;
+  The model assumes legacy calls are blocked and abstracts adoption at commit;
   it does not simulate the old writer or lease handoff.
+
+### Ordering check
+
+[Numbers.tla](Numbers.tla) checks safety separately for the shared commit
+algorithm. Two controllers alternate authority arbitrarily. Each can hold
+one authorized call across takeover. TLC explores four calls, two admissions,
+one daemon restart and one allocator rollback in any order. `Authorize`
+combines allocation with the final check: a lost turn before the check can
+waste a number but cannot send. The fault switches split those steps.
+`Land` may leave a duplicate delete in flight after a successful retry.
+A second key contributes deletes to the same floor. By symmetry the main
+key's add can be the unrelated add. Repairs use the same frozen content.
+
+`Restart` clears the RIB and floor but leaves calls in flight. `Restore`
+keeps validated intent, resets the allocator above visible state and requires
+no outstanding calls. This models a proven drain, not a timeout. The
+`undrained` control permits delivery after rollback, with gaps in the old
+sequence. ADR 048 avoids this rollback by taking numbers from the database
+clock; the runs without `Restore` cover that case, because numbers then never
+fall. `Restore` stands for a clock that went back as well. Neither check reconstructs lost business intent, models PostgreSQL
+replication or proves an unbounded protocol. The progress check below does
+not model allocator rollback or repeated cross-key starvation.
+
+| Fault | Required counterexample |
+|---|---|
+| `no incarnation` | `NoReturn`: a previous process's add lands after restart. |
+| `late add` | `NoReturn`: a checked add takes its number after withdrawal. |
+| `early delete` | `CanWithdraw`: a repair outranks the reserved delete. |
+| `fall` | `FloorMonotone`: an older delete lowers the floor. |
+| `overwrite` | `RowMonotone`: an older add replaces a higher stamp. |
+| `no reseed` | `CanWithdraw`: a restored counter cannot delete a retained row. |
+| `skip absent` | `NoReturn`: an absent delete leaves an outstanding add valid. |
+| `undrained` | `NoReturn` and `KeepsReplacement`: unseen calls outrank post-restore decisions. |
+| `late delete` | `KeepsReplacement`: an old authorized delete takes a fresh number after reuse. |
 
 ## Steps and their counterparts
 
@@ -100,8 +131,6 @@ These are experiments, not a claim that ordinary routes use the
 | `ignore owner`, `rewrite` | `KeepsForeign`, `KeepsRequest`: delete another writer's rule, or replace the original withdrawal on retry. |
 | `failed`, `partial`, `blind cleanup` | `CompleteRead`: act on an unsuccessful inventory. |
 | `no repair` | `Converges`: disable recovery specifically after a delayed delete undid a repair. |
-| `skip absent` | `NoReturn`: a delete that finds nothing leaves an outstanding add valid. |
-| `skip revision` | `KeepsReplacement`: a delayed delete rotates the epoch but removes the next admission. |
 | `ignore payload` | `ExactAdoption`: stamp a same-owner legacy rule with different attributes. |
 
 The first three controls correspond to `9582c2a4`, the next two to `98d7da63`
