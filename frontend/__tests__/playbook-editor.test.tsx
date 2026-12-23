@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { PlaybookEditor } from "@/components/dashboard/playbook-editor"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
 import type { ConfigPlaybook } from "@/lib/api"
+import { operatorResponse, signIn, useFakeController } from "./support/fake-controller"
+import { itemButton } from "./support/list-page"
+import { editPlaybook, openPlaybook, renderEditor } from "./support/playbook-editor"
 
 // Shaped like GET /v1/config/playbooks: every optional field is present as null.
 const fromApi = [
@@ -25,6 +27,10 @@ const fromApi = [
   },
 ] satisfies ConfigPlaybook[]
 
+const controller = useFakeController()
+
+beforeEach(() => signIn(controller, "credentials", operatorResponse("admin")))
+
 afterEach(cleanup)
 
 /** The YAML editor's textarea, checked rather than asserted. */
@@ -38,15 +44,17 @@ function yamlText(): string {
 
 describe("playbook form editor", () => {
   it("is clean on load when the API sends null optional fields and a correlation key", () => {
-    render(<PlaybookEditor playbooks={fromApi} onSave={vi.fn()} saving={false} />)
+    renderEditor({ playbooks: fromApi, onSave: vi.fn() })
     expect(screen.queryByText("Unsaved changes")).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
-    expect(screen.getByRole("button", { name: /Discard/ })).toBeDisabled()
+    // No buttons that can do nothing.
+    expect(screen.queryByRole("button", { name: /Save all/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: /Discard/ })).not.toBeInTheDocument()
   })
 
   it("marks a real edit dirty and saves without dropping correlation overrides", async () => {
     const onSave = vi.fn().mockResolvedValue(undefined)
-    render(<PlaybookEditor playbooks={fromApi} onSave={onSave} saving={false} />)
+    renderEditor({ playbooks: fromApi, onSave })
+    openPlaybook("udp_flood_police_first")
     fireEvent.click(screen.getByRole("button", { name: "Remove playbook udp_flood_police_first" }))
     expect(screen.getByText("Unsaved changes")).toBeInTheDocument()
 
@@ -82,8 +90,8 @@ describe("match fields", () => {
 
   it("survive a form edit of the same playbook", async () => {
     const onSave = vi.fn().mockResolvedValue(undefined)
-    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
+    renderEditor({ playbooks: matched, onSave })
+    editPlaybook("udp_flood_police_first")
     fireEvent.click(screen.getByRole("checkbox"))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))
@@ -93,9 +101,9 @@ describe("match fields", () => {
 
   it("omits cleared keys and keeps zero as a real floor", async () => {
     const onSave = vi.fn()
-    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "" } })
+    renderEditor({ playbooks: matched, onSave })
+    editPlaybook("udp_flood_police_first")
+    fireEvent.change(screen.getByLabelText("Detector"), { target: { value: "" } })
     fireEvent.change(screen.getByLabelText(/Minimum packets/), { target: { value: "0" } })
     const bits = screen.getByLabelText(/Minimum bits/)
     fireEvent.change(bits, { target: { value: "5000000000" } })
@@ -115,14 +123,14 @@ describe("match fields", () => {
 
   it("keeps an unknown customer and service through a source edit", async () => {
     const onSave = vi.fn()
-    render(<PlaybookEditor playbooks={matched} customers={[]} onSave={onSave} saving={false} />)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
+    renderEditor({ playbooks: matched, customers: [], onSave })
+    editPlaybook("udp_flood_police_first")
     expect(screen.getByLabelText("Customer")).toHaveTextContent("cust_example")
     expect(screen.getByLabelText("Service")).toHaveTextContent("svc_dns")
     expect(screen.getByLabelText("Customer")).toHaveAccessibleDescription(/matches nothing/)
-    fireEvent.change(screen.getByLabelText("Source"), { target: { value: "CaseSensitive" } })
+    fireEvent.change(screen.getByLabelText("Detector"), { target: { value: "CaseSensitive" } })
     fireEvent.click(screen.getByRole("button", { name: "Done" }))
-    expect(screen.getByText(/matches nothing/)).toBeVisible()
+    expect(screen.getByText(/so this playbook matches nothing/)).toBeVisible()
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await waitFor(() => expect(onSave).toHaveBeenCalledOnce())
     expect(onSave.mock.calls[0][0][0].match).toEqual({ ...match, source: "CaseSensitive" })
@@ -130,11 +138,11 @@ describe("match fields", () => {
 
   it("blocks invalid floor text instead of widening the playbook", () => {
     const onSave = vi.fn()
-    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
+    renderEditor({ playbooks: matched, onSave })
+    editPlaybook("udp_flood_police_first")
     fireEvent.click(screen.getByRole("checkbox"))
 
-    for (const field of screen.getAllByLabelText(/^Minimum/)) {
+    for (const field of screen.getAllByLabelText(/^Minimum (bits|packets)/)) {
       for (const value of ["-1", "1.0", "1e3", "9007199254740992", "9007199254740991.1", "  "]) {
         fireEvent.change(field, { target: { value } })
         expect(field).toHaveAttribute("aria-invalid", "true")
@@ -152,22 +160,23 @@ describe("match fields", () => {
   it("places the controller refusal on the reordered playbook and clears it on correction", async () => {
     const message = 'playbook[1] ("udp_flood_police_first") can never be selected: playbook[0] comes first'
     const onSave = vi.fn().mockRejectedValue(new Error(message))
-    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
+    renderEditor({ playbooks: matched, onSave })
+    openPlaybook("udp_flood_police_first")
     fireEvent.click(screen.getByRole("button", { name: "Move udp_flood_police_first down" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     expect(onSave.mock.calls[0][0]).toEqual([matched[1], matched[0]])
     const error = await screen.findByText(message)
-    expect(screen.getByText("udp_flood_police_first").closest('[data-slot="card"]')).toContainElement(error)
+    expect(itemButton("udp_flood_police_first").closest("li")).toContainElement(error)
     fireEvent.click(screen.getByRole("button", { name: "Move udp_flood_police_first up" }))
     expect(screen.queryByText(message)).toBeNull()
-    expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
+    expect(screen.queryByRole("button", { name: /Save all/ })).not.toBeInTheDocument()
   })
 
   it("retains a noncoverage refusal on edit until discard", async () => {
     const onSave = vi.fn().mockRejectedValue(new Error("Playbook storage unavailable"))
-    render(<PlaybookEditor playbooks={matched} onSave={onSave} saving={false} />)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
-    const source = screen.getByLabelText("Source")
+    renderEditor({ playbooks: matched, onSave })
+    editPlaybook("udp_flood_police_first")
+    const source = screen.getByLabelText("Detector")
     fireEvent.change(source, { target: { value: "first" } })
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     expect(await screen.findByText("Playbook storage unavailable")).toBeVisible()
@@ -230,23 +239,26 @@ describe("match fields", () => {
 })
 
 describe("unexecuted steps", () => {
-  it("marks only steps after the first as not executed in the card view", () => {
-    render(<PlaybookEditor playbooks={fromApi} onSave={vi.fn()} saving={false} />)
-    // Only udp_flood_police_first has two steps, so one badge total.
-    expect(screen.getAllByText("not executed")).toHaveLength(1)
+  it("marks only steps after the first as not used in the details", () => {
+    renderEditor({ playbooks: fromApi, onSave: vi.fn() })
+    openPlaybook("udp_flood_police_first")
+    const steps = within(screen.getByRole("region", { name: "What it does" })).getAllByRole("listitem")
+    expect(steps.map((step) => step.textContent)).toEqual([
+      expect.not.stringContaining("Not used today"), expect.stringMatching(/Drop for 30.min.*Needs confidence of 70% or more and 2.min of attack.*Not used today/),
+    ])
   })
 
   it("explains in the edit view that later steps are never selected", () => {
-    render(<PlaybookEditor playbooks={fromApi} onSave={vi.fn()} saving={false} />)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook udp_flood_police_first" }))
-    expect(screen.getAllByText("Not executed:")).toHaveLength(1)
-    expect(screen.getByText(/prefixd runs only the first step of a playbook today/)).toBeInTheDocument()
+    renderEditor({ playbooks: fromApi, onSave: vi.fn() })
+    editPlaybook("udp_flood_police_first")
+    expect(screen.getAllByText("Not used today.")).toHaveLength(1)
+    expect(screen.getByText(/prefixd runs only the first step of a playbook/)).toBeVisible()
 
     // The thresholds belong to the step that never runs, so their inputs point
     // assistive technology at the explanation.
-    for (const label of ["Min confidence", "Min persist (s)"]) {
+    for (const label of ["Minimum confidence (0–1)", "After an attack of (seconds)"]) {
       expect(screen.getByLabelText(label)).toHaveAccessibleDescription(
-        /prefixd runs only the first step of a playbook today/,
+        /prefixd runs only the first step of a playbook/,
       )
     }
   })
@@ -265,10 +277,11 @@ describe("prefix playbooks", () => {
 
   it("keeps scope through the form editor and labels the playbook", async () => {
     const onSave = vi.fn().mockResolvedValue(undefined)
-    render(<PlaybookEditor playbooks={[...fromApi, ...prefix]} onSave={onSave} saving={false} />)
-    expect(screen.getAllByText("prefix").length).toBeGreaterThan(0)
-    fireEvent.click(screen.getByRole("button", { name: "Edit playbook carpet_udp" }))
+    renderEditor({ playbooks: [...fromApi, ...prefix], onSave })
+    expect(itemButton("carpet_udp")).toHaveAccessibleName(/^UDP flood on a network\./)
+    editPlaybook("carpet_udp")
     expect(screen.getByLabelText("Service")).toBeDisabled()
+    openPlaybook("udp_flood_police_first")
     fireEvent.click(screen.getByRole("button", { name: "Remove playbook udp_flood_police_first" }))
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await waitFor(() => expect(onSave).toHaveBeenCalledTimes(1))

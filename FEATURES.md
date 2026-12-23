@@ -601,7 +601,7 @@ Real-time visibility into mitigation state:
 - **Scrubbers** - Profile readiness and arm state, re-arm, manual diversion preview, creation and withdrawal with a required reason (Admin for changes)
 - **Changes** - The audit log in plain words, filtered by the server, with every recorded detail and CSV export (Operator)
 - **Incident Reports** - Generate markdown reports from the pages of a rule or of one address (`GET /v1/reports/incident`). Summary, timeline, peak traffic, audit trail. Copy to clipboard or download .md
-- **Config** - Settings viewer, playbook editor (form + YAML), alerting editor, hot-reload controls. The YAML view edits `rules` steps losslessly; the form shows them read-only and keeps them unchanged. A save is refused if someone else changed the configuration since you opened it; the newer version is shown beside your draft, which you can copy before loading it. Test a sample attack against the draft or the loaded playbooks before saving
+- **Config** - Settings viewer, playbook editor (form + YAML), alerting editor, hot-reload controls. The YAML view edits `rules` steps losslessly; the form shows them read-only and keeps them unchanged. A save is refused if someone else changed the configuration since you opened it; the newer version is shown beside your draft, which you can copy before loading it. Test a report against the draft or the loaded playbooks before saving. An observing playbook shows what it would have done with stored reports
 - **Inventory** - Searchable customer/service/IP browser
 - **Admin** - User management, safelist CRUD, system health (tabbed layout)
 - **Embedded Charts** - 24h area chart on overview (PostgreSQL-backed timeseries with gap-filling)

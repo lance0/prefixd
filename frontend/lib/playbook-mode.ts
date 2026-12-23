@@ -1,5 +1,16 @@
 import type { ConfigPlaybook, JsonValue } from "./api"
 
+export const VECTORS = ["udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown"] as const
+
+export const PLAYBOOK_ACTIONS = ["police", "discard", "blackhole"] as const
+
+export const PLAYBOOK_MODES = ["observe", "enforce"] as const
+
+export const MODE_SENTENCES = {
+  observe: "Observe skips this playbook for real decisions; it creates, extends and renews no rules.",
+  enforce: "Enforce applies this playbook to new reports; an attack already running gets no rule if its detector keeps sending the same event ID.",
+} as const
+
 /** A playbook without a mode is enforced; this is also what older controllers send. */
 export function playbookMode(playbook: ConfigPlaybook): "enforce" | "observe" {
   return playbook.mode === "observe" ? "observe" : "enforce"

@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import type { SWRResponse } from "swr"
 import { toast } from "@/components/ui/toast"
-import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigInventory, useCorrelationConfig } from "@/hooks/use-api"
 import { detectorSources } from "@/lib/detector-sources"
 import { useConfigDraft, useReloadBoundary } from "@/hooks/use-config-draft"
@@ -11,10 +10,10 @@ import { toYaml } from "@/lib/config-revision"
 import { playbookReview } from "@/lib/config-change-review"
 import { playbooksSwitchingToObserve, withExplicitModes } from "@/lib/playbook-mode"
 import { ConfigAlerts } from "./config-alerts"
-import { ObservingPlaybooksSummary } from "./playbook-observe-summary"
+import { TestButton } from "./playbook-list"
 import { PlaybookEditor, type EditorDraft } from "./playbook-editor"
 import { useConfigSaveReview } from "./config-save-review"
-import { PlaybookTest, type PlaybookTestHandle } from "./playbook-test"
+import { usePlaybookTest } from "./playbook-test"
 import { PlaybookYamlEditor } from "./playbook-yaml-editor"
 
 type View = "form" | "yaml"
@@ -26,10 +25,14 @@ interface WorkspaceProps {
   view: View
   onViewChange: (view: View) => void
   onDirtyChange?: (dirty: boolean) => void
+  /** The page shows it. It stays while another page is open and a draft is not saved. */
+  isShown: boolean
+  /** The title of the page with these buttons. */
+  header: (actions: ReactNode) => ReactNode
 }
 
-export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyChange }: WorkspaceProps) {
-  const { formatTime } = useTimeFormat()
+/** For those who can change playbooks: a draft of them, as a form or as YAML. */
+export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyChange, isShown, header }: WorkspaceProps) {
   const doc = useConfigDraft("playbooks", response, getConfigPlaybooks)
   const { base, start, end } = doc
   // Bumped by a save or a load, which replace the editor even when the revision did not change.
@@ -48,10 +51,8 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
 
   const [handoff, setHandoff] = useState<{ version: string; seed: ConfigPlaybook[] }>()
   const current = useRef<EditorDraft | null>(null)
-  const test = useRef<PlaybookTestHandle>(null)
   const [blocked, setBlocked] = useState(false)
   const [checking, setChecking] = useState(false)
-  const [saveError, setSaveError] = useState<string[] | null>(null)
   const selected = useRef<HTMLButtonElement>(null)
   const saveButton = useRef<HTMLButtonElement>(null)
   const checkGeneration = useRef(0)
@@ -71,6 +72,8 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
   })
 
   const { close: closeReview } = review
+  const test = usePlaybookTest({ draft: () => current.current, loaded: data, busy: doc.busy || checking || review.busy })
+  const { invalidate: invalidateTest } = test
 
   const invalidateCheck = useCallback(() => {
     checkGeneration.current += 1
@@ -86,13 +89,13 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
   const receive = useCallback((draft: EditorDraft) => {
     current.current = draft
     setBlocked(draft.transfer === null)
-    test.current?.invalidate()
+    invalidateTest()
     checkGeneration.current += 1
     setChecking(false)
 
     // An edit supersedes a save review and its confirmation.
     closeReview()
-  }, [closeReview])
+  }, [closeReview, invalidateTest])
 
   useEffect(() => {
     // A reload or another writer supersedes a running check and its confirmation.
@@ -107,15 +110,39 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
     onViewChange(target)
   }
 
-  const previousVersion = useRef(version)
+  const shownEditor = `${version} ${view}`
+  const previousEditor = useRef(shownEditor)
 
   useLayoutEffect(() => {
-    // A successful save remounts only the editor. Don't steal focus from a user who moved on.
-    if (previousVersion.current !== version && document.activeElement === document.body) selected.current?.focus()
-    previousVersion.current = version
-  }, [version])
+    // A save and a change of the view remount the editor. Don't steal focus from a user who moved on.
+    if (previousEditor.current !== shownEditor && document.activeElement === document.body) selected.current?.focus()
+    previousEditor.current = shownEditor
+  }, [shownEditor])
+
+  const shownTest = isShown ? test : { ...test, openFrom: null }
+
+  const viewSwitch = (
+    <div role="group" aria-label="Playbook editor view" className="flex rounded-lg bg-muted p-[3px]">
+      {(["form", "yaml"] as const).map((target) => (
+        <button
+          key={target}
+          ref={view === target ? selected : undefined}
+          type="button"
+          aria-pressed={view === target}
+          disabled={target !== view && (doc.busy || blocked || checking || review.busy || review.open)}
+          onClick={() => switchView(target)}
+          className="h-7 rounded-md px-3 font-medium text-muted-foreground hover:text-foreground disabled:opacity-50 aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs max-md:h-9 dark:aria-pressed:bg-foreground/12"
+        >
+          {target === "form" ? "Form" : "YAML"}
+        </button>
+      ))}
+    </div>
+  )
 
   const props = {
+    header: (add?: ReactNode) => header(<><TestButton test={shownTest} from="test:page">Test a report</TestButton>{add}</>),
+    viewSwitch,
+    test: shownTest,
     playbooks: shown.playbooks,
     saving: doc.busy || checking || review.busy,
     saveButtonRef: saveButton,
@@ -124,8 +151,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
     discardBlocked: doc.conflict === "version_changed",
     onDirtyChange: track,
     onSave: async (playbooks: ConfigPlaybook[]) => {
-      test.current?.invalidate()
-      setSaveError(null)
+      invalidateTest()
       const loaded = withExplicitModes(doc.base?.playbooks ?? shown.playbooks)
       const switching = playbooksSwitchingToObserve(loaded, playbooks)
       const reviewData = playbookReview(loaded, playbooks)
@@ -215,59 +241,30 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
       })
     },
     alerts: (draft: () => string) => (
-      <ConfigAlerts
-        draft={doc}
-        toText={(saved) => toYaml({ playbooks: saved.playbooks })}
-        mine={() => ({ text: draft() })}
-        note="You can paste your draft into the YAML view."
-        onLoad={() => { end(); setRound((previous) => previous + 1) }}
-      />
+      <>
+        <ConfigAlerts
+          draft={doc}
+          toText={(saved) => toYaml({ playbooks: saved.playbooks })}
+          mine={() => ({ text: draft() })}
+          note="You can paste your draft into the YAML view."
+          onLoad={() => { end(); setRound((previous) => previous + 1) }}
+        />
+        {review.notice ? <p role="status" className="text-muted-foreground">{review.notice}</p> : null}
+      </>
     ),
   }
 
   const seed = handoff?.version === version ? handoff.seed : undefined
 
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="text-xs text-muted-foreground">
-          <p>First enforced match wins. Put specific playbooks first.</p>
-          <span className="tabular-nums">Loaded {formatTime(shown.loaded_at)}</span>
-          <ObservingPlaybooksSummary playbooks={shown.playbooks} />
-        </div>
-        <div role="group" aria-label="Playbook editor view" className="flex items-center gap-1 rounded-md border p-0.5">
-          {(["form", "yaml"] as const).map((target) => (
-            <button
-              key={target}
-              ref={view === target ? selected : undefined}
-              type="button"
-              aria-pressed={view === target}
-              disabled={target !== view && (doc.busy || blocked || checking || review.busy || review.open)}
-              onClick={() => switchView(target)}
-              className="min-h-8 rounded-sm px-2.5 text-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50 aria-pressed:bg-secondary aria-pressed:font-medium aria-pressed:text-foreground"
-            >
-              {target === "form" ? "Form" : "YAML"}
-            </button>
-          ))}
-        </div>
-      </div>
-      {saveError && saveError.length > 0 ? (
-        <div role="alert" className="space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-xs text-destructive">
-          <p className="font-medium">The playbook save did not complete:</p>
-          {saveError.map((message, index) => (
-            <p key={`${message}-${index}`} className={index ? "font-mono" : "font-medium"}>{message}</p>
-          ))}
-        </div>
-      ) : null}
-      {review.notice ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
+    <>
       {review.dialog}
       {doc.protectionDialog}
-      <PlaybookTest ref={test} draft={() => current.current} loaded={data} busy={doc.busy || checking || review.busy} />
       {view === "form" ? (
-        <PlaybookEditor key={version} {...props} seed={seed} onDraft={receive} customers={inventory?.customers} inventoryLoading={isLoading} sources={detectorSources(correlation?.config).matchSources} />
+        <PlaybookEditor key={version} {...props} loaded={data} seed={seed} onDraft={receive} customers={inventory?.customers} inventoryLoading={isLoading} sources={detectorSources(correlation?.config).matchSources} />
       ) : (
         <PlaybookYamlEditor key={version} {...props} seed={seed} onDraft={receive} />
       )}
-    </div>
+    </>
   )
 }

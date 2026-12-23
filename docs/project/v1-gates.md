@@ -226,17 +226,23 @@ recovery and upgrade.
   audit, against disposable PostgreSQL and pinned rustbgpd.
 - The [manual mitigation recipe](../cookbook/manual-mitigation.md) and its
   evidence in the [cookbook index](../cookbook/README.md).
+- The [attack walkthrough](../cookbook/attack-to-review.md) and the
+  [dated run on 2026-12-23](../reference/qualification/attack-to-review-2026-12-23.md):
+  one detector report on the rustbgpd profile through an FRR lab peer, with
+  extension, confirmed withdrawal, audit, address history, incident report and
+  speaker-down recovery. It records export to the peer, not router enforcement.
 - The v0.25.0 to v0.26.0 upgrade proof in the
   [v0.26.0 release PR](https://github.com/lance0/prefixd/pull/417): migrations,
   health, the first reconciliation, mitigation IDs and both RIBs unchanged.
 
 **Status:** Partial. The profile qualification marks the cold quickstart
 unqualified, and the quickstart pulls the `main` build rather than a release.
-Detector flows have no end-to-end receipt, and no attack-to-recovery run is
-recorded.
+The dated run on 2026-12-23 records one attack-to-recovery flow on the rustbgpd
+profile with a lab peer, without router enforcement or GoBGP, but a
+cold-environment install is not recorded.
 
-**Next action (2026-11-14):** record a cold-environment install and an
-attack-to-recovery run on the default speaker.
+**Next action (2026-11-14):** record a cold-environment install on the default
+speaker.
 
 ## 5. Release readiness
 
