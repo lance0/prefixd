@@ -24,6 +24,13 @@ export type SpeakerInventoryEvidence =
       covers: (mitigation: Mitigation) => boolean
     }
 
+/** Which list of the speaker a read is of. */
+export const OBSERVATION_SCOPE_LABEL: Record<SpeakerRoutesResponse["observation_scope"], string> = {
+  retained_local_flow_spec_intent: "Retained local FlowSpec intent",
+  accepted_local_flow_spec_rib: "Accepted local FlowSpec RIB",
+  adapter_local_flow_spec: "Adapter-local FlowSpec",
+}
+
 /**
  * How long after `created_at` a speaker read may still miss a new rule.
  * Admission stamps `created_at`, then commits within the five-second turn

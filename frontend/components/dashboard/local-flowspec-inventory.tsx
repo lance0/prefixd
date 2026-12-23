@@ -1,18 +1,13 @@
 "use client"
 
 import { useSpeakerRoutes } from "@/hooks/use-api"
-import { apiErrorCode, type SpeakerRoutesResponse } from "@/lib/api"
+import { OBSERVATION_SCOPE_LABEL } from "@/hooks/use-speaker-evidence"
+import { apiErrorCode } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { describeMatch } from "./flowspec-preview"
 import { EmptyState, ErrorState, LoadingRows } from "./states"
 import { Tag } from "./status-pill"
-
-const OBSERVATION_LABELS: Record<SpeakerRoutesResponse["observation_scope"], string> = {
-  retained_local_flow_spec_intent: "Retained local FlowSpec intent",
-  accepted_local_flow_spec_rib: "Accepted local FlowSpec RIB",
-  adapter_local_flow_spec: "Adapter-local FlowSpec",
-}
 
 export function LocalFlowSpecInventory() {
   const { data, error, isValidating, mutate } = useSpeakerRoutes()
@@ -43,7 +38,7 @@ export function LocalFlowSpecInventory() {
         <>
           <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-xs">
             <Tag>{data.backend}</Tag>
-            <span>{OBSERVATION_LABELS[data.observation_scope]}</span>
+            <span>{OBSERVATION_SCOPE_LABEL[data.observation_scope]}</span>
             <span className="text-muted-foreground tabular-nums">{data.routes.length} {data.routes.length === 1 ? "rule" : "rules"}</span>
           </div>
           {data.routes.length === 0 ? (
