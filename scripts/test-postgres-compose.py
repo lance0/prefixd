@@ -87,7 +87,7 @@ class PostgresCompose(unittest.TestCase):
 
         containers = docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={project}")
         if containers:
-            docker("rm", "-f", *containers)
+            docker("rm", "-fv", *containers)
         volumes = docker(
             "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}"
         )

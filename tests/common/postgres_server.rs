@@ -227,7 +227,7 @@ fn watch_container(container_id: &str) -> Option<Child> {
             String::from_utf8_lossy(&inspect.stdout).trim()
         );
     }
-    let script = "id=$1; cat >/dev/null; docker rm -f \"$id\" >/dev/null 2>&1 || true";
+    let script = "id=$1; cat >/dev/null; docker rm -fv \"$id\" >/dev/null 2>&1 || true";
     let mut command = Command::new("sh");
     command
         .args(["-c", script, "sh", container_id])
