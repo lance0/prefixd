@@ -4,7 +4,7 @@ use super::*;
 use crate::clock::Clock as _;
 use crate::domain::{ObservedEffect, ObservedResult, ObservedRule, RefusalScope};
 use crate::observability::metrics::{OBSERVATION_QUEUE, OBSERVATIONS_DROPPED};
-use chrono::Duration;
+use jiff::SignedDuration;
 use serde_json::{Value, json};
 use std::time::Duration as Wait;
 
@@ -72,7 +72,7 @@ async fn real_result(f: &Fixture, answer: &EventResponse) -> Value {
         .map(|rule| {
             json!({"scope": rule.scope_hash, "status": rule.status, "reason": rule.reason,
                 "decision": rule.policy_record().unwrap().selection,
-                "ttl": (rule.expires_at - rule.created_at).num_seconds()})
+                "ttl": (rule.expires_at - rule.created_at).as_secs()})
         })
         .collect();
     let pop = &f.state.settings.pop;
@@ -144,7 +144,7 @@ async fn an_observe_only_match_creates_no_rule_on_any_ingest_route() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let f = loaded(&books(&[LOOSE]));
     f.state.correlation_config.write().await.value.enabled = false;
-    let single = json!({"event_id": "r1", "timestamp": chrono::Utc::now(), "source": "a",
+    let single = json!({"event_id": "r1", "timestamp": jiff::Timestamp::now(), "source": "a",
         "victim_ip": VICTIM, "vector": "udp_flood", "bps": 5});
     let mut batched = single.clone();
     batched["event_id"] = json!("r2");
@@ -499,7 +499,7 @@ fn many(route: &str, id: &str) -> Value {
     let items = victims.iter().enumerate();
     match route {
         "/v1/events/batch" => json!({"events": items.map(|(i, ip)| {
-            json!({"event_id": format!("{id}{i}"), "timestamp": chrono::Utc::now(), "source": "a",
+            json!({"event_id": format!("{id}{i}"), "timestamp": jiff::Timestamp::now(), "source": "a",
                 "victim_ip": ip, "vector": "udp_flood", "bps": 5, "confidence": 0.9})
         }).collect::<Vec<_>>()}),
         "/v1/signals/alertmanager" => {
@@ -556,7 +556,7 @@ async fn a_blocked_worker_and_a_full_queue_hold_up_no_item() {
                 vector: AttackVector::UdpFlood,
                 episode: None,
                 outgoing: false,
-                at: chrono::Utc::now(),
+                at: jiff::Timestamp::now(),
             };
             f.state.observer.queue_unban(turn.clone(), unban);
         }
@@ -752,14 +752,14 @@ async fn a_slow_real_rule_takes_no_time_from_a_trial() {
     advance(&clock, 40);
     let slow = clock.clone();
     *f.repo.before_extension_commit.lock().unwrap() =
-        Some(Box::new(move || slow.advance(Duration::seconds(2))));
+        Some(Box::new(move || slow.advance(SignedDuration::from_secs(2))));
     let answer = ban(&f, sized_event("e2", "a", Some(5))).await.unwrap();
     assert_eq!(answer.status, "extended");
-    assert_eq!(clock.now(), start + Duration::seconds(42));
+    assert_eq!(clock.now(), start + SignedDuration::from_secs(42));
     let row = seen(&f).await.pop().unwrap();
     assert_eq!(row.effect, Some(ObservedEffect::Extend), "{row:?}");
-    assert_eq!(row.observed_at, start + Duration::seconds(40));
-    let end = start + Duration::seconds(100);
+    assert_eq!(row.observed_at, start + SignedDuration::from_secs(40));
+    let end = start + SignedDuration::from_secs(100);
     assert_eq!(row.effective_expires_at, Some(end));
 }
 
@@ -776,7 +776,7 @@ async fn a_later_extension_is_not_undone() {
         advance(&clock, 10);
     }
     let ends: Vec<_> = (seen(&f).await.iter())
-        .map(|row| (row.effective_expires_at.unwrap() - start).num_seconds())
+        .map(|row| (row.effective_expires_at.unwrap() - start).as_secs())
         .collect();
     // Without any real rule, with e3's extension, and without it.
     assert_eq!(ends, [30, 70, 60]);
@@ -796,15 +796,15 @@ async fn assert_a_write_without_new_times_stands(
     correlation: {min_sources: 9}
     steps: [{action: police, rate_bps: 1000000, ttl_seconds: 900}]";
     state.correlation_config.write().await.value.enabled = renewal;
-    let start = clock.now().timestamp_micros();
-    let start = chrono::DateTime::from_timestamp_micros(start).unwrap();
+    let start = clock.now().as_microsecond();
+    let start = jiff::Timestamp::from_microsecond(start).unwrap();
     let mut writes = Vec::new();
     for (i, ttl) in [60, 120, 90, 120].into_iter().enumerate() {
         let real = with_ttl(REAL, 120, ttl);
         let text = books(&[&with_ttl(LOOSE, 100, 30), WAITS, &real]);
         state.playbooks.write().await.value = Playbooks::from_yaml(&text).unwrap();
         let bps = if renewal && i > 0 { 5_000 } else { 5 };
-        let event = json!({"event_id": format!("e{i}"), "timestamp": chrono::Utc::now(),
+        let event = json!({"event_id": format!("e{i}"), "timestamp": jiff::Timestamp::now(),
             "source": "a", "victim_ip": VICTIM, "vector": "udp_flood", "bps": bps,
             "confidence": 0.9});
         let (_, answer) = answer_of(state, "/v1/events", event).await;
@@ -819,7 +819,7 @@ async fn assert_a_write_without_new_times_stands(
             .await
             .unwrap()
             .remove(0);
-        writes.push((rule.last_event_id, (rule.expires_at - start).num_seconds()));
+        writes.push((rule.last_event_id, (rule.expires_at - start).as_secs()));
         advance(clock, 10);
         if i > 1 {
             crate::api::handlers::observe::drain(state).await;
@@ -835,7 +835,7 @@ async fn assert_a_write_without_new_times_stands(
     };
     let page = state.repo.list_observed_rules(&params).await.unwrap();
     let ends: Vec<_> = (page.rows.iter().rev())
-        .map(|row| (row.effective_expires_at.unwrap() - start).num_seconds())
+        .map(|row| (row.effective_expires_at.unwrap() - start).as_secs())
         .collect();
     assert_eq!(ends, [30, 130, 130, 130], "renewal: {renewal}");
 }
@@ -871,7 +871,7 @@ async fn a_queued_ban_keeps_only_the_gate_settings() {
     }))
     .unwrap();
     let place = f.state.observer.reserve(&*f.state.playbooks.read().await);
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let place = place.unwrap();
     let kept = crate::api::handlers::observe::Observing::begin(place, &event, None, &config, now);
     let kept = kept.unwrap().correlation;
@@ -901,7 +901,7 @@ async fn a_slow_live_read_makes_a_job_late() {
         let slow = async {
             pause.entered.notified().await;
             tokio::time::advance(Wait::from_secs(2)).await;
-            let read = chrono::Utc::now();
+            let read = jiff::Timestamp::now();
             pause.release.notify_one();
             read
         };
@@ -937,7 +937,7 @@ async fn assert_age_ignores_storage_order(repo: &dyn RepositoryTrait) {
     let mut rows = vec![base.clone(); 1_002];
     for (i, row) in rows.iter_mut().enumerate() {
         row.observation_id = Uuid::new_v4();
-        row.observed_at = now + Duration::days(if i < 1_000 { 1 } else { -1 });
+        row.observed_at = now + SignedDuration::from_hours(if i < 1_000 { 24 } else { -24 });
     }
     rows[1_001].pop = "elsewhere".into();
     for rows in [&rows[..1_001], &rows[1_001..]] {
@@ -1106,7 +1106,7 @@ async fn old_rows_go_while_idle() {
     let tick = Wait::from_secs(61);
     tokio::time::sleep(tick).await;
     assert_eq!(recorded(&f).len(), 1, "a young row stays");
-    clock.advance(Duration::days(30) + Duration::seconds(1));
+    clock.advance(SignedDuration::from_hours(24 * 30) + SignedDuration::from_secs(1));
     tokio::time::sleep(tick).await;
     assert!(recorded(&f).is_empty());
     f.state.trigger_shutdown();
@@ -1173,24 +1173,24 @@ async fn an_unban_marks_exactly_the_rules_it_would_have_ended() {
         let (f, clock) = waiting(&books(&[LOOSE]), |s| s.correlation.enabled = false);
         let start = clock.now();
         for (i, at) in bans.iter().enumerate() {
-            clock.set(start + Duration::seconds(*at));
+            clock.set(start + SignedDuration::from_secs(*at));
             let answer = ban(&f, sized_event(&format!("b{i}"), "a", Some(5))).await;
             assert_eq!(answer.unwrap().status, "accepted_no_playbook", "{name}");
         }
-        clock.set(start + Duration::seconds(end));
+        clock.set(start + SignedDuration::from_secs(end));
         let answer = unban(&f, "u1", change).await;
         assert_eq!(answer.status, "no_active_mitigation", "{name}");
         // Queued before the unban is recorded, and with a clock behind it.
-        clock.set(start + Duration::seconds(end - 1));
+        clock.set(start + SignedDuration::from_secs(end - 1));
         ban(&f, sized_event("later", "a", Some(5))).await.unwrap();
         let rows = seen(&f).await;
         let marks: Vec<_> = rows
             .iter()
-            .map(|row| row.unban_reported_at.map(|at| (at - start).num_seconds()))
+            .map(|row| row.unban_reported_at.map(|at| (at - start).as_secs()))
             .collect();
         assert_eq!(marks.split_last(), Some((&None, expected)), "{name}");
         for (row, at) in rows.iter().zip(bans) {
-            assert_eq!((row.observed_at - start).num_seconds(), *at, "{name}");
+            assert_eq!((row.observed_at - start).as_secs(), *at, "{name}");
             assert_eq!((row.ttl_seconds, row.unban_hold_seconds), (100, 30));
         }
     }

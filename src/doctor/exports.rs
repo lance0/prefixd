@@ -12,7 +12,7 @@ use crate::{
         UNEXPORTED_REASONS, mitigation_rule,
     },
 };
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use std::collections::HashMap;
 
 pub(super) fn append(
@@ -21,11 +21,12 @@ pub(super) fn append(
     epoch: Option<u64>,
     peers: &DoctorPeers,
     rules: &[Mitigation],
-    peer_at: DateTime<Utc>,
-    now: DateTime<Utc>,
+    peer_at: Timestamp,
+    now: Timestamp,
 ) {
-    let max_age =
-        Duration::seconds(2 * i64::from(state.settings.timers.reconciliation_interval_seconds));
+    let max_age = SignedDuration::from_secs(
+        2 * i64::from(state.settings.timers.reconciliation_interval_seconds),
+    );
     let mut by_family: [Vec<&PeerStatus>; 4] = Default::default();
     let mut unknown = false;
     for peer in peers.sessions.iter().filter(|p| !p.is_admin_disabled()) {
@@ -131,7 +132,7 @@ pub(super) fn append(
                         };
                         // Same two-second rounding allowance as the health snapshot.
                         if at.is_some_and(|time| {
-                            (peer_at - time).num_milliseconds() as f64 > (age + 2.0) * 1000.0
+                            (peer_at - time).as_millis() as f64 > (age + 2.0) * 1000.0
                         }) {
                             return (Unobserved, "stale");
                         }
@@ -160,8 +161,8 @@ pub(super) fn append(
 
 fn observation(
     e: &BlackholeExportEvidence,
-    now: DateTime<Utc>,
-    max_age: Duration,
+    now: Timestamp,
+    max_age: SignedDuration,
 ) -> Option<(DoctorState, &'static str)> {
     Some(match e.status {
         ExportObservation::Error => (Fail, "read_failed"),

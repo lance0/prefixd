@@ -86,7 +86,7 @@ pub fn build_payload(alert: &Alert, routing_key: &str) -> serde_json::Value {
             "summary": summary,
             "source": alert.source,
             "severity": alert.severity.label(),
-            "timestamp": alert.timestamp.to_rfc3339(),
+            "timestamp": crate::time::rfc3339(alert.timestamp),
             "component": "prefixd",
             "custom_details": custom_details,
         }

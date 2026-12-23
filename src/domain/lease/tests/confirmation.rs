@@ -20,7 +20,7 @@ async fn positive_read_before_late_renewal_cannot_restore_long_deadline() {
         };
         let keeper = LeaseKeeper::new(OWNER.into(), 60);
         keeper.recover(&speaker).await.unwrap();
-        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+        keeper.observe_intent_expiry(Some(Timestamp::now() + jiff::SignedDuration::from_hours(1)));
         let due = Instant::now() + LEASE;
         for _ in 0..attempts {
             keeper.renew_once(&speaker).await;
@@ -49,7 +49,7 @@ async fn positive_read_inside_renewal_flight_stays_under_cap() {
     };
     let keeper = LeaseKeeper::new(OWNER.into(), 60);
     keeper.recover(&speaker).await.unwrap();
-    keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+    keeper.observe_intent_expiry(Some(Timestamp::now() + jiff::SignedDuration::from_hours(1)));
     advance(Duration::from_secs(55)).await;
     let mut renewal = std::pin::pin!(keeper.renew_once(&speaker));
     assert!(futures_util::poll!(&mut renewal).is_pending());
@@ -73,7 +73,7 @@ async fn positive_read_inside_renewal_flight_stays_under_cap() {
 
 fn active() -> LeaseKeeper {
     let keeper = LeaseKeeper::new(OWNER.into(), 60);
-    keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+    keeper.observe_intent_expiry(Some(Timestamp::now() + jiff::SignedDuration::from_hours(1)));
     keeper.observe_add(PAIR);
     keeper.take_readd();
     keeper
@@ -108,7 +108,7 @@ async fn delayed_leased_add_does_not_outlive_an_intervening_renewal() {
             .unwrap()
             .0;
         keeper.observe_add(generation);
-        keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+        keeper.observe_intent_expiry(Some(Timestamp::now() + jiff::SignedDuration::from_hours(1)));
         speaker.delay_lease_reply.store(true, SeqCst);
         let add = async {
             if blackhole {
@@ -183,7 +183,7 @@ async fn stopped_active_rechecks_a_standby_renewed_pair_without_changing_its_bou
     active.recover(&speaker).await.unwrap();
     standby.recover(&speaker).await.unwrap();
     active.seed_from_active_rows(&[]);
-    standby.observe_intent_expiry(Some(Utc::now() + chrono::Duration::minutes(10)));
+    standby.observe_intent_expiry(Some(Timestamp::now() + jiff::SignedDuration::from_mins(10)));
     let bound = active.health().renew_until;
     assert_eq!(active.health().remaining_seconds, Some(180));
     advance(Duration::from_secs(40)).await;
@@ -250,7 +250,7 @@ impl InjectionLeases for ReadGate {
 async fn pending_owner_read_hides_long_adoption_after_local_lapse() {
     let keeper = LeaseKeeper::new(OWNER.into(), 60);
     keeper.recover(&LostRenewal::new().inner).await.unwrap();
-    keeper.observe_intent_expiry(Some(Utc::now() + chrono::Duration::hours(1)));
+    keeper.observe_intent_expiry(Some(Timestamp::now() + jiff::SignedDuration::from_hours(1)));
     advance(LEASE - Duration::from_millis(1)).await;
     assert_eq!(keeper.health().remaining_seconds, Some(121));
 

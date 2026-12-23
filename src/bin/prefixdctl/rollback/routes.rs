@@ -1,7 +1,7 @@
 use prefixd::config::OperationMode;
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::Duration;
+use jiff::SignedDuration;
 use serde::Serialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -74,7 +74,9 @@ ORDER BY id
 /// latest forced deadline. It never moves a deadline later than any of its
 /// three inputs and keeps the forced result past a skewed host clock.
 pub(super) fn forced_deadline(expiry: Time, created: Time, transaction: Time) -> Time {
-    expiry.min(created).min(transaction - Duration::hours(1))
+    expiry
+        .min(created)
+        .min(transaction - SignedDuration::from_hours(1))
 }
 
 // Equality includes every stored 027 column. The two live-only projections
@@ -355,7 +357,7 @@ fn parse_diversion(row: &DiversionRow) -> Option<Diversion> {
         || diversion.profile.id != row.profile_id
         || diversion.profile.revision != row.profile_revision
         || diversion.pop != row.pop
-        || diversion.created_at.timestamp_micros() != row.created_at.timestamp_micros()
+        || diversion.created_at.as_microsecond() != row.created_at.jiff().as_microsecond()
         || diversion.status.as_str() != row.status.as_str()
     {
         return None;

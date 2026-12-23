@@ -2,10 +2,10 @@ use super::*;
 use crate::clock::ManualClock;
 use crate::domain::{AccessWriter, ObservedUnban, OperatorRole, TokenScope};
 use crate::error::ApiErrorCode;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
-fn at(seconds: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+fn at(seconds: i64) -> Timestamp {
+    jiff::Timestamp::from_second(1_800_000_000 + seconds).unwrap()
 }
 
 fn ban_row(base: &ObservedRule, start: i64, end: i64) -> ObservedRule {
@@ -83,7 +83,7 @@ async fn runs_merge_per_match_and_only_marked_reports_end() {
     insert(vec![row(180, 250)]).await;
     check(4, 90.0).await;
     let mut touching = row(130, 131);
-    touching.effective_expires_at = Some(at(131) + Duration::milliseconds(500));
+    touching.effective_expires_at = Some(at(131) + SignedDuration::from_millis(500));
     insert(vec![touching]).await;
     check(4, 91.5).await;
 }
@@ -139,11 +139,7 @@ async fn versions_distinguish_events_rows_and_current_policy() {
     another.playbook_hash = "past-hash".into();
     rows.extend([edited, another]);
     repo.insert_observed_rules(&rows, None, None).await.unwrap();
-    let window = format!(
-        "?start={}&end={}",
-        at(0).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        at(60).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    );
+    let window = format!("?start={}&end={}", at(0), at(60));
     let page = read_report(&state, &window).await;
     assert_eq!(page["http"], 200, "{page}");
     assert_eq!(page["oldest_kept"], json!(at(-1)));
@@ -181,7 +177,10 @@ async fn versions_distinguish_events_rows_and_current_policy() {
     assert_eq!(idle["observing_without_records"], json!(["copy"]));
     assert_eq!(idle["oldest_kept"], json!(at(-1)));
     assert_eq!(idle["end"], json!(at(100)));
-    assert_eq!(idle["start"], json!(at(100) - Duration::days(7)));
+    assert_eq!(
+        idle["start"],
+        json!(at(100) - SignedDuration::from_hours(24 * 7))
+    );
     let mut refused = row(58, 65);
     refused.result = ObservedResult::Refused;
     refused.effect = None;

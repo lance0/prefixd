@@ -509,7 +509,7 @@ async fn ready(state: &AppState) {
             ready: true,
             readiness: ReadinessState::Ready,
             valid_until: Some(Instant::now() + Duration::from_secs(10)),
-            observed_at: Some(Utc::now()),
+            observed_at: Some(Timestamp::now()),
             latch_reason: None,
         };
     }
@@ -1065,7 +1065,7 @@ async fn fresh_safelist_prevents_repair_and_ordinary_admission_conflicts() {
 
 #[test]
 fn readiness_rejects_stale_future_wrong_profile_and_policy_reports() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let profile = profile("a");
     for case in 0..8 {
         let mut report = Readiness {
@@ -1073,7 +1073,7 @@ fn readiness_rejects_stale_future_wrong_profile_and_policy_reports() {
             revision: profile.revision.clone(),
             policy_binding: profile.policy_binding.clone(),
             observed_at: now,
-            valid_until: now + chrono::Duration::seconds(8),
+            valid_until: now + jiff::SignedDuration::from_secs(8),
             process_ready: true,
             filters_ready: true,
             target_reachable: true,
@@ -1087,9 +1087,9 @@ fn readiness_rejects_stale_future_wrong_profile_and_policy_reports() {
             1 => report.profile = "b".into(),
             2 => report.revision = "old".into(),
             3 => report.policy_binding = "other".into(),
-            4 => report.observed_at = now + chrono::Duration::seconds(3),
+            4 => report.observed_at = now + jiff::SignedDuration::from_secs(3),
             5 => report.valid_until = now,
-            6 => report.valid_until = now + chrono::Duration::seconds(11),
+            6 => report.valid_until = now + jiff::SignedDuration::from_secs(11),
             7 => report.canary_passed = false,
             _ => unreachable!(),
         }
@@ -1289,7 +1289,7 @@ async fn authenticated_https_readiness_refuses_redirects_large_bodies_and_bad_cr
             match mode.load(SeqCst) {
                 1=>(StatusCode::FOUND,[(LOCATION,"/must-not-follow")]).into_response(),
                 2=>"x".repeat(5000).into_response(),
-                _=>axum::Json(serde_json::json!({"profile":"a","revision":"fixture-v1","policy_binding":"fixture-policy-v1","observed_at":Utc::now(),"valid_until":Utc::now()+chrono::Duration::seconds(8),"process_ready":true,"filters_ready":true,"target_reachable":true,"capacity_available":true,"canary_passed":true,"export_isolated":true})).into_response(),
+                _=>axum::Json(serde_json::json!({"profile":"a","revision":"fixture-v1","policy_binding":"fixture-policy-v1","observed_at":Timestamp::now(),"valid_until":Timestamp::now()+jiff::SignedDuration::from_secs(8),"process_ready":true,"filters_ready":true,"target_reachable":true,"capacity_available":true,"canary_passed":true,"export_isolated":true})).into_response(),
             }
         }
     })).route("/must-not-follow",get(move || { let count=redirect_count.clone();async move {count.fetch_add(1,SeqCst);StatusCode::OK} }));
@@ -2245,4 +2245,14 @@ async fn vrf_diversion_keeps_action_target_in_confirmation_audit_and_readiness_d
     assert_eq!(row.status, DiversionStatus::Withdrawn);
     assert!(fake.rows.lock().unwrap().is_empty());
     assert!(!runtime.profiles["a"].armed);
+}
+
+/// `prefixdctl rollback` writes a saved snapshot again and compares its hash.
+#[test]
+fn export_observations_keep_the_text_of_their_time() {
+    for time in ["10:00:00Z", "10:00:00.120Z", "10:00:00.123400Z"] {
+        let text = format!(r#"{{"observed_at":"2026-12-22T{time}","peers":[],"error":null}}"#);
+        let read: DiversionExportObservation = serde_json::from_str(&text).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), text);
+    }
 }

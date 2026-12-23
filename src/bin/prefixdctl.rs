@@ -284,7 +284,7 @@ enum TokenCommands {
 
         /// Expire after this long, such as 90d, 12h, 30m or 45s (default: never)
         #[arg(long, value_parser = parse_expires_in)]
-        expires_in: Option<chrono::TimeDelta>,
+        expires_in: Option<jiff::SignedDuration>,
     },
 
     /// List tokens, revoked ones included, without secrets
@@ -311,7 +311,7 @@ enum TokenCommands {
 }
 
 /// `<number><unit>`, unit one of s, m, h or d.
-fn parse_expires_in(value: &str) -> Result<chrono::TimeDelta, String> {
+fn parse_expires_in(value: &str) -> Result<jiff::SignedDuration, String> {
     let invalid =
         || format!("invalid duration {value:?}: use a number and s, m, h or d, such as 90d");
     // The unit is the last character, which may be multibyte in a typo.
@@ -331,7 +331,7 @@ fn parse_expires_in(value: &str) -> Result<chrono::TimeDelta, String> {
     }
     .filter(|seconds| *seconds > 0)
     .ok_or_else(invalid)?;
-    chrono::TimeDelta::try_seconds(seconds)
+    Some(jiff::SignedDuration::from_secs(seconds))
         .filter(|lifetime| *lifetime <= prefixd::auth::token::max_lifetime())
         .ok_or_else(|| format!("invalid duration {value:?}: at most 36525d (about 100 years)"))
 }
@@ -3829,9 +3829,11 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                 id: uuid::Uuid,
                 username: String,
                 role: String,
-                created_at: chrono::DateTime<chrono::Utc>,
+                #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+                created_at: jiff::Timestamp,
                 created_by: Option<String>,
-                last_login: Option<chrono::DateTime<chrono::Utc>>,
+                #[sqlx(try_from = "prefixd::time::NullableColumn")]
+                last_login: Option<jiff::Timestamp>,
             }
 
             let operators: Vec<OperatorRow> = sqlx::query_as(
@@ -3859,10 +3861,10 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                     println!("{}", "-".repeat(123));
 
                     for op in &operators {
-                        let created = op.created_at.format("%Y-%m-%d %H:%M:%S").to_string();
+                        let created = op.created_at.strftime("%Y-%m-%d %H:%M:%S").to_string();
                         let last_login = op
                             .last_login
-                            .map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+                            .map(|t| t.strftime("%Y-%m-%d %H:%M:%S").to_string())
                             .unwrap_or_else(|| "never".to_string());
                         println!(
                             "{:<36}  {:<20}  {:<8}  {:<20}  {:<19}  {}",
@@ -3891,9 +3893,9 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), CliE
         .await
         .map_err(|e| format!("failed to connect to database: {}", e))?;
     let repo = prefixd::db::Repository::new(pool);
-    let now = chrono::Utc::now();
-    let when = |at: Option<chrono::DateTime<chrono::Utc>>, none: &str| {
-        at.map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string())
+    let now = jiff::Timestamp::now();
+    let when = |at: Option<jiff::Timestamp>, none: &str| {
+        at.map(|t| t.strftime("%Y-%m-%d %H:%M:%S").to_string())
             .unwrap_or_else(|| none.to_string())
     };
 
@@ -3912,8 +3914,8 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), CliE
                 pop,
                 expires_at: expires_in
                     .map(|lifetime| {
-                        now.checked_add_signed(lifetime)
-                            .ok_or("--expires-in is outside the timestamp range")
+                        now.checked_add(lifetime)
+                            .map_err(|_| "--expires-in is outside the timestamp range")
                     })
                     .transpose()?,
             };
@@ -4066,7 +4068,8 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
     struct MigrationRow {
         version: i32,
         name: String,
-        applied_at: chrono::DateTime<chrono::Utc>,
+        #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+        applied_at: jiff::Timestamp,
     }
 
     let has_table: bool = sqlx::query_scalar(
@@ -4101,7 +4104,7 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
             println!("{}", "-".repeat(65));
 
             for m in &rows {
-                let applied = m.applied_at.format("%Y-%m-%d %H:%M:%S").to_string();
+                let applied = m.applied_at.strftime("%Y-%m-%d %H:%M:%S").to_string();
                 println!("{:<8}  {:<30}  {}", m.version, m.name, applied);
             }
 
@@ -4909,10 +4912,22 @@ mod tests {
 
     #[test]
     fn expires_in_parses_units_and_refuses_everything_else() {
-        assert_eq!(parse_expires_in("90d"), Ok(chrono::TimeDelta::days(90)));
-        assert_eq!(parse_expires_in("12h"), Ok(chrono::TimeDelta::hours(12)));
-        assert_eq!(parse_expires_in("30m"), Ok(chrono::TimeDelta::minutes(30)));
-        assert_eq!(parse_expires_in("45s"), Ok(chrono::TimeDelta::seconds(45)));
+        assert_eq!(
+            parse_expires_in("90d"),
+            Ok(jiff::SignedDuration::from_hours(24 * 90))
+        );
+        assert_eq!(
+            parse_expires_in("12h"),
+            Ok(jiff::SignedDuration::from_hours(12))
+        );
+        assert_eq!(
+            parse_expires_in("30m"),
+            Ok(jiff::SignedDuration::from_mins(30))
+        );
+        assert_eq!(
+            parse_expires_in("45s"),
+            Ok(jiff::SignedDuration::from_secs(45))
+        );
         // A multibyte last character is an error, not a panic.
         for invalid in [
             "",
@@ -4933,7 +4948,7 @@ mod tests {
         }
         // The cap itself is accepted and adds without overflow.
         let cap = parse_expires_in("36525d").unwrap();
-        assert!(chrono::Utc::now().checked_add_signed(cap).is_some());
+        assert!(jiff::Timestamp::now().checked_add(cap).is_ok());
     }
 
     fn diversion_cli_fixture(family: &str) -> (serde_json::Value, serde_json::Value) {

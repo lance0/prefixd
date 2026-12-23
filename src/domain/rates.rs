@@ -1,7 +1,7 @@
 //! Reported attack rates over time, for charts. What detectors said, not what
 //! routers measured.
 use super::AttackVector;
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use sqlx::FromRow;
 use std::cmp::Reverse;
@@ -20,12 +20,15 @@ pub struct StepRates {
     pub victim_ip: String,
     pub vector: AttackVector,
     /// Start of the step.
-    pub step: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub step: Timestamp,
     pub bps: Option<i64>,
     pub pps: Option<i64>,
     /// The newest report with a rate. `None` when the step has only unbans.
-    pub reported_at: Option<DateTime<Utc>>,
-    pub unban_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub reported_at: Option<Timestamp>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub unban_at: Option<Timestamp>,
 }
 
 /// One value per step. Null means that no report counts there, which is not zero.
@@ -44,7 +47,7 @@ pub struct AttackSeries {
     /// attack.
     pub vector: AttackVector,
     /// The newest report with a rate. Later values repeat an earlier report.
-    pub last_report_at: DateTime<Utc>,
+    pub last_report_at: Timestamp,
     #[serde(flatten)]
     pub rates: RateSteps,
     #[serde(skip)]
@@ -63,10 +66,10 @@ pub struct OtherAttacks {
 pub struct AttackRates {
     /// The controller that answered. Events of every POP in its database count.
     pub pop: String,
-    pub generated_at: DateTime<Utc>,
-    pub start: DateTime<Utc>,
+    pub generated_at: Timestamp,
+    pub start: Timestamp,
     /// End of the last step, which is still running at `generated_at`.
-    pub end: DateTime<Utc>,
+    pub end: Timestamp,
     pub window_seconds: i64,
     pub step_seconds: i64,
     pub hold_seconds: i64,
@@ -114,27 +117,27 @@ impl RateSteps {
 /// The steps of one answer, aligned to the clock.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RateWindow {
-    pub now: DateTime<Utc>,
-    pub step: TimeDelta,
-    start: DateTime<Utc>,
+    pub now: Timestamp,
+    pub step: SignedDuration,
+    start: Timestamp,
     hold: i32,
 }
 
 impl RateWindow {
-    pub fn new(now: DateTime<Utc>, seconds: i64) -> Self {
+    pub fn new(now: Timestamp, seconds: i64) -> Self {
         let step = seconds / RATE_STEPS as i64;
-        let into_step = TimeDelta::seconds(now.timestamp().rem_euclid(step))
-            + TimeDelta::nanoseconds(now.timestamp_subsec_nanos().into());
+        let into_step = SignedDuration::from_secs(now.as_second().rem_euclid(step))
+            + SignedDuration::from_nanos(now.subsec_nanosecond().into());
         Self {
             now,
-            step: TimeDelta::seconds(step),
-            start: now - into_step - TimeDelta::seconds(seconds - step),
+            step: SignedDuration::from_secs(step),
+            start: now - into_step - SignedDuration::from_secs(seconds - step),
             hold: (HOLD_SECONDS / step) as i32,
         }
     }
 
     /// The first step whose reports can still count at `start`.
-    pub fn first(&self) -> DateTime<Utc> {
+    pub fn first(&self) -> Timestamp {
         self.start - self.step * (self.hold - 1)
     }
 
@@ -166,8 +169,8 @@ impl RateWindow {
             generated_at: self.now,
             start: self.start,
             end: self.start + self.step * RATE_STEPS as i32,
-            window_seconds: self.step.num_seconds() * RATE_STEPS as i64,
-            step_seconds: self.step.num_seconds(),
+            window_seconds: self.step.as_secs() * RATE_STEPS as i64,
+            step_seconds: self.step.as_secs(),
             hold_seconds: HOLD_SECONDS,
             other: has_more.then(|| OtherAttacks {
                 series: series_count - NAMED,
@@ -250,8 +253,8 @@ mod tests {
     /// An hour in steps of a minute, so a report counts for 15 steps.
     const HOUR: i64 = 3_600;
 
-    fn at(seconds: i64) -> DateTime<Utc> {
-        DateTime::from_timestamp(1_800_000_000 + seconds, 0).unwrap()
+    fn at(seconds: i64) -> Timestamp {
+        jiff::Timestamp::from_second(1_800_000_000 + seconds).unwrap()
     }
 
     /// Reports of `source` in one step, the last one ten seconds into it.
@@ -575,16 +578,19 @@ mod tests {
         for (seconds, step) in [(900, 15), (1_800, 30), (HOUR, 60)] {
             for (now, last) in [
                 (at(0), 0),
-                (at(step) - TimeDelta::microseconds(1), 0),
+                (at(step) - SignedDuration::from_micros(1), 0),
                 (at(step), step),
             ] {
                 let window = RateWindow::new(now, seconds);
                 let answer = window.fold(String::new(), vec![]);
                 assert_eq!(answer.end, at(last + step), "{seconds} {now}");
-                assert_eq!(answer.end - answer.start, TimeDelta::seconds(seconds));
+                assert_eq!(
+                    answer.end - answer.start,
+                    SignedDuration::from_secs(seconds)
+                );
                 assert_eq!(
                     answer.start - window.first(),
-                    TimeDelta::seconds(900 - step)
+                    SignedDuration::from_secs(900 - step)
                 );
                 assert_eq!(answer.hold_seconds, 900);
             }

@@ -53,7 +53,7 @@ pub struct ProfileState {
     pub armed: bool,
     pub ready: bool,
     pub readiness: ReadinessState,
-    pub observed_at: Option<DateTime<Utc>>,
+    pub observed_at: Option<Timestamp>,
     pub latch_reason: Option<String>,
     #[serde(skip)]
     #[schema(ignore)]
@@ -211,14 +211,14 @@ fn observe_exports(
     let previous = evidence.take();
     let next = match result {
         Ok(peers) => DiversionExportObservation {
-            observed_at: Utc::now(),
+            observed_at: Timestamp::now(),
             peers,
             error: None,
         },
         Err(error) => DiversionExportObservation {
             error: Some(error.into()),
             ..previous.clone().unwrap_or(DiversionExportObservation {
-                observed_at: Utc::now(),
+                observed_at: Timestamp::now(),
                 peers: vec![],
                 error: None,
             })
@@ -300,8 +300,8 @@ struct Readiness {
     profile: String,
     revision: String,
     policy_binding: String,
-    observed_at: DateTime<Utc>,
-    valid_until: DateTime<Utc>,
+    observed_at: Timestamp,
+    valid_until: Timestamp,
     process_ready: bool,
     filters_ready: bool,
     target_reachable: bool,
@@ -322,7 +322,7 @@ struct ReturnReadiness {
 }
 
 impl Readiness {
-    fn state(self, profile: &ScrubberProfile, now: DateTime<Utc>) -> Result<ProfileState> {
+    fn state(self, profile: &ScrubberProfile, now: Timestamp) -> Result<ProfileState> {
         let return_ready = match (&profile.return_leg, &self.return_leg) {
             (None, None) => true,
             (Some(leg), Some(report)) if leg.policy_binding == report.policy_binding => {
@@ -337,10 +337,10 @@ impl Readiness {
         if self.profile != profile.id
             || self.revision != profile.revision
             || self.policy_binding != profile.policy_binding
-            || self.observed_at > now + chrono::Duration::seconds(2)
+            || self.observed_at > now + jiff::SignedDuration::from_secs(2)
             || self.valid_until <= now
             || self.valid_until <= self.observed_at
-            || self.valid_until - self.observed_at > chrono::Duration::seconds(10)
+            || self.valid_until - self.observed_at > jiff::SignedDuration::from_secs(10)
         {
             return Err(PrefixdError::InvalidRequest(
                 "stale or mismatched scrubber readiness".into(),
@@ -363,8 +363,7 @@ impl Readiness {
             observed_at: Some(self.observed_at),
             valid_until: Some(
                 Instant::now()
-                    + (self.valid_until - now)
-                        .to_std()
+                    + std::time::Duration::try_from(self.valid_until - now)
                         .map_err(|_| PrefixdError::InvalidRequest("expired readiness".into()))?,
             ),
             ..Default::default()
@@ -552,7 +551,7 @@ impl ScrubberController {
         }
         let report: Readiness = serde_json::from_slice(&body)
             .map_err(|_| PrefixdError::Internal("invalid scrubber readiness response".into()))?;
-        report.state(profile, Utc::now())
+        report.state(profile, Timestamp::now())
     }
 
     fn latch_all(runtime: &mut Runtime, reason: &str) {
@@ -909,7 +908,7 @@ impl ScrubberController {
             profile: profile.snapshot(),
             rule,
             created_at: now,
-            expires_at: now + chrono::Duration::seconds(req.ttl_seconds.into()),
+            expires_at: now + jiff::SignedDuration::from_secs(req.ttl_seconds.into()),
             actor: actor.into(),
             reason: req.reason.clone(),
             dry_run: state.settings.mode == OperationMode::DryRun,

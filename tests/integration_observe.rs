@@ -106,7 +106,7 @@ fn adapter() -> WebhookAdapter {
 fn scrub(value: &mut Value) {
     let varies = |word: &str| {
         let word = word.trim_end_matches(['.', ',', ':', ';']);
-        uuid::Uuid::parse_str(word).is_ok() || chrono::DateTime::parse_from_rfc3339(word).is_ok()
+        uuid::Uuid::parse_str(word).is_ok() || word.parse::<jiff::Timestamp>().is_ok()
     };
     match value {
         Value::String(text) => {

@@ -30,7 +30,7 @@ pub enum FlowSpecObservationScope {
 pub struct SpeakerRoutesResponse {
     pub backend: String,
     /// Controller time immediately before the local speaker walk began.
-    pub read_at: chrono::DateTime<chrono::Utc>,
+    pub read_at: jiff::Timestamp,
     pub observation_scope: FlowSpecObservationScope,
     /// Complete local FlowSpec inventory for both address families, not blackholes.
     pub routes: Vec<FlowSpecRule>,

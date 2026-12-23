@@ -30,7 +30,7 @@ pub(crate) struct SwitchedRule {
     victim_ip: String,
     action_type: ActionType,
     rate_bps: Option<u64>,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
 }
 
 /// One playbook that stops enforcing, for the operator to confirm.

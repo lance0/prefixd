@@ -468,7 +468,7 @@ async fn refused_unban_records_a_conflict_and_is_audited() {
     // the first a conflict.
     let mut owner = repo.get_mitigation(id).await.unwrap().unwrap();
     owner.mitigation_id = uuid::Uuid::new_v4();
-    owner.created_at += chrono::Duration::seconds(1);
+    owner.created_at += jiff::SignedDuration::from_secs(1);
     repo.insert_mitigation(&owner).await.unwrap();
 
     let mut unban = event("foreign", "203.0.113.10", "udp_flood");
@@ -650,7 +650,7 @@ async fn corroboration_explicit_zero_does_not_extend_a_live_rule() {
     let (_, created) = post(&state, event("live", "203.0.113.10", "udp_flood")).await;
     let id = created["mitigation_id"].as_str().unwrap().parse().unwrap();
     let mut live = repo.get_mitigation(id).await.unwrap().unwrap();
-    live.expires_at = chrono::Utc::now() + chrono::Duration::seconds(30);
+    live.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(30);
     repo.update_mitigation(&live).await.unwrap();
 
     state.correlation_config.write().await.enabled = true;

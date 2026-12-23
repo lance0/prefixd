@@ -4,6 +4,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use jiff_sqlx::ToSqlx;
 use prefixd::{
     AppState,
     bgp::{
@@ -98,7 +99,7 @@ fn mitigation(pop: &str, ip: &str) -> Mitigation {
     mitigation.activate();
     // PostgreSQL stores microseconds; keep the fixture's revision identical to its row.
     mitigation.updated_at =
-        chrono::DateTime::from_timestamp_micros(mitigation.updated_at.timestamp_micros()).unwrap();
+        jiff::Timestamp::from_microsecond(mitigation.updated_at.as_microsecond()).unwrap();
     mitigation
 }
 
@@ -509,7 +510,7 @@ async fn bound_lifecycle_is_scoped_to_each_pop_and_reload_does_not_retarget() {
     .unwrap();
     let mut expired_a = mitigation("pop-a", "203.0.113.10");
     let mut expired_b = mitigation("pop-b", "203.0.113.10");
-    expired_a.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    expired_a.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
     expired_b.expires_at = expired_a.expires_at;
     let active_a = mitigation("pop-a", "203.0.113.11");
     let active_b = mitigation("pop-b", "203.0.113.12");
@@ -724,7 +725,7 @@ async fn real_backend_without_matching_verified_state_never_reaches_rpc() {
     let mut row = mitigation("guard", "203.0.113.10");
     row.triggering_event_id = original.event_id;
     row.last_event_id = original.event_id;
-    row.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    row.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
     ctx.repo.insert_event(&original).await.unwrap();
     ctx.repo.insert_mitigation(&row).await.unwrap();
     request_withdrawal(
@@ -886,8 +887,8 @@ async fn fresh_queue_target_is_checked_before_rpc_and_finalization_even_during_a
     // Corrupt persisted ownership independently of the caller's correct clone.
     sqlx::query("INSERT INTO withdrawal_requests (operation_id, mitigation_id, pop, nlri_hash, rule_json, mitigation_updated_at, terminal_status, actor_type, actor, reason, requested_at, speaker_delete_required, target_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)")
         .bind(request.operation_id).bind(request.mitigation_id).bind(&request.pop).bind(&request.nlri_hash)
-        .bind(&request.rule_json).bind(request.mitigation_updated_at).bind(&request.terminal_status)
-        .bind(&request.actor_type).bind(&request.actor).bind(&request.reason).bind(request.requested_at)
+        .bind(&request.rule_json).bind(request.mitigation_updated_at.to_sqlx()).bind(&request.terminal_status)
+        .bind(&request.actor_type).bind(&request.actor).bind(&request.reason).bind(request.requested_at.to_sqlx())
         .bind(request.speaker_delete_required).bind(b.target_id()).execute(&ctx.pool).await.unwrap();
     let before = queue_snapshot(&ctx.pool, "a").await;
     let speaker = CountingSpeaker::default();
@@ -1694,7 +1695,7 @@ async fn event_top_src_ports_replay_leaves_existing_events_null() {
         ("new-ranked", Some(vec![123, 53])),
     ] {
         let input = serde_json::from_value(json!({
-            "event_id": external, "timestamp": chrono::Utc::now(), "source": "replay",
+            "event_id": external, "timestamp": jiff::Timestamp::now(), "source": "replay",
             "victim_ip": "203.0.113.31", "vector": "udp_amplification", "top_src_ports": ports,
         }))
         .unwrap();

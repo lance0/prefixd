@@ -40,7 +40,7 @@ pub struct MockAnnouncer {
     /// Test seam: advance this clock during the next peer session read.
     #[cfg(test)]
     pub peer_clock_advance:
-        std::sync::Mutex<Option<(Arc<crate::clock::ManualClock>, chrono::Duration)>>,
+        std::sync::Mutex<Option<(Arc<crate::clock::ManualClock>, jiff::SignedDuration)>>,
 }
 
 type ExportOverrides<K = ipnet::IpNet> =
@@ -1191,13 +1191,13 @@ mod tests {
         let speaker = MuteFlowSpec::default();
         let fence = std::sync::Arc::new(crate::fence::ControllerFence::new(true));
         let turn = fence.begin_turn().unwrap();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let clock = crate::clock::ManualClock::new(now);
         let expired = speaker.announce(&rule, AddAuth::new(&turn, now, &clock));
         assert!(expired.await.unwrap_err().to_string().contains("not sent"));
         fence.set(false);
         fence.set(true);
-        let expires_at = now + chrono::TimeDelta::hours(1);
+        let expires_at = now + jiff::SignedDuration::from_hours(1);
         let stale = speaker.announce(&rule, AddAuth::new(&turn, expires_at, &clock));
         assert!(matches!(
             stale.await,

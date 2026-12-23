@@ -22,6 +22,7 @@ pub mod observability;
 pub mod policy;
 pub mod scheduler;
 pub mod scrubber;
+pub mod time;
 pub mod ws;
 
 mod state;

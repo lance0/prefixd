@@ -38,7 +38,7 @@ impl InventorySpeaker {
             backend,
             mode: AtomicUsize::new(mode),
             reads: AtomicUsize::new(0),
-            clock: Arc::new(ManualClock::new(chrono::Utc::now())),
+            clock: Arc::new(ManualClock::new(jiff::Timestamp::now())),
         })
     }
 }
@@ -80,7 +80,7 @@ impl PeerObserver for InventorySpeaker {
 impl FlowSpecReader for InventorySpeaker {
     async fn list_active(&self) -> Result<Vec<FlowSpecRule>> {
         self.reads.fetch_add(1, SeqCst);
-        self.clock.advance(chrono::Duration::seconds(1));
+        self.clock.advance(jiff::SignedDuration::from_secs(1));
         match self.mode.load(SeqCst) {
             0 => Ok(vec![]),
             1 => Ok(rules()),
@@ -306,7 +306,7 @@ async fn local_inventory_scope_is_explicit_and_reads_work_unbound_in_standby_and
             let read_at = json["read_at"]
                 .as_str()
                 .expect("required read_at")
-                .parse::<chrono::DateTime<chrono::Utc>>()
+                .parse::<jiff::Timestamp>()
                 .unwrap();
             assert_eq!(read_at, started);
             assert!(read_at < clock.now(), "the read took one simulated second");

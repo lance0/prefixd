@@ -889,7 +889,7 @@ async fn malformed_local_rows_never_return_partial_success() {
 
 #[tokio::test]
 async fn peer_rows_decode_description_admin_state_and_session_age() {
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let row = |address: &str,
                conf_admin_down: bool,
                session_state: i32,
@@ -1216,12 +1216,12 @@ async fn announcements_set_recent_age_without_changing_readback_or_withdrawal() 
     ] {
         let mut wanted = rule(destination);
         wanted.nlri.src_prefix = Some(source.into());
-        let before = chrono::Utc::now().timestamp();
+        let before = jiff::Timestamp::now().as_second();
         speaker
             .announce(&wanted, crate::fence::fixture::auth())
             .await
             .unwrap();
-        let after = chrono::Utc::now().timestamp();
+        let after = jiff::Timestamp::now().as_second();
         let add = adds.lock().unwrap().pop().unwrap().path.unwrap();
         let age = add.age.as_ref().expect("announcement timestamp");
         assert!((before..=after).contains(&age.seconds));
@@ -1661,7 +1661,7 @@ struct Scene {
     fence: Arc<crate::fence::ControllerFence>,
     turn: Turn,
     clock: crate::clock::ManualClock,
-    expires_at: chrono::DateTime<chrono::Utc>,
+    expires_at: jiff::Timestamp,
 }
 
 /// How the authority for a mutation ends, and the control where it does not.
@@ -1684,13 +1684,13 @@ const ENDS: [End; 5] = [
 
 impl Scene {
     fn new() -> Self {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let fence = Arc::new(crate::fence::ControllerFence::new(true));
         Self {
             turn: fence.begin_turn().unwrap(),
             fence,
             clock: crate::clock::ManualClock::new(now),
-            expires_at: now + chrono::TimeDelta::minutes(10),
+            expires_at: now + jiff::SignedDuration::from_mins(10),
         }
     }
 
@@ -1698,11 +1698,11 @@ impl Scene {
         match end {
             End::Live => self
                 .clock
-                .set(self.expires_at - chrono::TimeDelta::seconds(20)),
+                .set(self.expires_at - jiff::SignedDuration::from_secs(20)),
             End::AtExpiry => self.clock.set(self.expires_at),
             End::PastExpiry => self
                 .clock
-                .set(self.expires_at + chrono::TimeDelta::milliseconds(1)),
+                .set(self.expires_at + jiff::SignedDuration::from_millis(1)),
             End::Lost | End::Regained => {
                 self.fence.set(false);
                 self.fence.set(end == End::Regained);

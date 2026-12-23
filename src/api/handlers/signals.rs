@@ -4,7 +4,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -577,16 +577,12 @@ async fn process_alertmanager_alert(
     let timestamp = alert
         .starts_at
         .as_deref()
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|timestamp| timestamp.with_timezone(&Utc))
+        .and_then(|value| crate::time::parse_report(value).ok())
         .ok_or_else(|| {
             AlertError::validation("startsAt is required and must be an RFC3339 timestamp")
         })?;
     // One identity for firing/resolved, independent of timestamp spelling.
-    let external_event_id = format!(
-        "{fingerprint}:{}",
-        timestamp.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
-    );
+    let external_event_id = format!("{fingerprint}:{timestamp:.9}");
 
     let input = AttackEventInput {
         event_id: Some(external_event_id),
@@ -1034,8 +1030,8 @@ async fn ingest_fastnetmon_inner(
         .attack_details
         .as_ref()
         .and_then(|d| d.attack_start.as_deref())
-        .and_then(|s| s.parse::<DateTime<Utc>>().ok())
-        .unwrap_or_else(Utc::now);
+        .and_then(|s| crate::time::parse_report(s).ok())
+        .unwrap_or_else(Timestamp::now);
 
     // Determine action for the event pipeline
     let action = match payload.action.as_str() {
@@ -1178,7 +1174,7 @@ async fn ingest_fastnetmon_hostgroup(
         .unwrap_or((None, None, None, None));
     let mut input = AttackEventInput {
         event_id: Some(attack_uuid),
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         source: grant.source().to_string(),
         victim_ip: String::new(),
         vector: AttackVector::Unknown,
@@ -1777,8 +1773,9 @@ async fn ingest_corroborator_inner(
         ))));
     }
 
-    let now = Utc::now();
-    let expires_at = now + chrono::Duration::seconds(correlation_config.window_seconds as i64);
+    let now = Timestamp::now();
+    let expires_at =
+        now + jiff::SignedDuration::from_secs(correlation_config.window_seconds as i64);
     let weight = correlation_config.source_weight(&input.source);
 
     let mut signal = CorroboratingSignal {
@@ -1895,14 +1892,14 @@ async fn ingest_corroborator_inner(
 /// primary `/v1/events` stream.
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct CorroboratorActivityResponse {
-    pub since: chrono::DateTime<chrono::Utc>,
+    pub since: jiff::Timestamp,
     pub sources: Vec<CorroboratorActivityEntry>,
 }
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct CorroboratorActivityEntry {
     pub source: String,
-    pub last_seen: Option<chrono::DateTime<chrono::Utc>>,
+    pub last_seen: Option<jiff::Timestamp>,
     pub count: u64,
 }
 
@@ -1939,7 +1936,7 @@ pub async fn get_corroborator_activity(
         )));
     }
     let minutes = query.minutes.unwrap_or(60).clamp(1, 24 * 60);
-    let since = chrono::Utc::now() - chrono::Duration::minutes(minutes as i64);
+    let since = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(minutes as i64);
     let rows = state
         .repo
         .corroborator_source_activity(since)
@@ -1975,7 +1972,7 @@ pub struct CachedCorroboratorsQuery {
 
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct CachedCorroboratorsResponse {
-    pub now: chrono::DateTime<chrono::Utc>,
+    pub now: jiff::Timestamp,
     pub total: u64,
     pub by_source: Vec<CachedCorroboratorBySource>,
     pub signals: Vec<crate::correlation::CorroboratingSignal>,
@@ -2014,7 +2011,7 @@ pub async fn list_cached_corroborators_handler(
     }
 
     let limit = query.limit.unwrap_or(100).clamp(1, 1000) as i64;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let signals = state
         .repo
         .list_cached_corroborators(now, limit, query.source.as_deref())
@@ -2106,7 +2103,7 @@ async fn recompute_group_once(state: &Arc<AppState>, group_id: Uuid) -> Result<(
             .collect();
         let derived = CorrelationEngine::compute_derived_confidence_decayed(
             &triples,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             half_life,
         );
 
@@ -2188,7 +2185,7 @@ mod tests {
     };
     use crate::config::AmplificationConfig;
     use crate::domain::{AttackVector, Direction};
-    use chrono::Utc;
+    use jiff::Timestamp;
     use serde_json::json;
 
     /// FastNetMon native JSON in the v1.2.9 shape: `packet_dump_detailed`
@@ -2492,7 +2489,7 @@ mod tests {
             1.0 + f32::EPSILON,
         ] {
             let mut input: AttackEventInput = serde_json::from_value(serde_json::json!({
-                "timestamp": Utc::now(), "source": "typed-primary",
+                "timestamp": Timestamp::now(), "source": "typed-primary",
                 "victim_ip": "203.0.113.10", "vector": "udp_flood",
             }))
             .unwrap();
@@ -2538,7 +2535,9 @@ mod tests {
         );
         assert!(repo.list_open_signal_groups().await.unwrap().is_empty());
         assert_eq!(
-            repo.count_cached_corroborators(Utc::now()).await.unwrap(),
+            repo.count_cached_corroborators(Timestamp::now())
+                .await
+                .unwrap(),
             0
         );
         assert_eq!(repo.count_active_global().await.unwrap(), 0);

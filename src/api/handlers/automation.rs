@@ -9,7 +9,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -49,7 +49,7 @@ pub struct AutomationStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub paused_at: Option<DateTime<Utc>>,
+    pub paused_at: Option<Timestamp>,
     /// Who paused; needs the operator role and is omitted below it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paused_by: Option<String>,
@@ -132,7 +132,7 @@ pub struct AutomationChangeResponse {
 pub struct ReviewMitigation {
     pub mitigation_id: Uuid,
     pub victim_ip: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -166,9 +166,9 @@ pub struct UnprotectedAttack {
     pub source: String,
     pub victim_ip: String,
     pub vector: String,
-    pub opened_at: DateTime<Utc>,
+    pub opened_at: Timestamp,
     pub mitigation_id: Uuid,
-    pub rule_ended_at: DateTime<Utc>,
+    pub rule_ended_at: Timestamp,
     #[serde(rename = "match")]
     pub match_criteria: crate::domain::MatchCriteria,
     pub action_type: crate::domain::ActionType,
@@ -473,7 +473,7 @@ pub async fn review_automation(
             .into_response());
         }
     };
-    let soon = state.clock.now() + chrono::Duration::minutes(EXPIRING_SOON_MINUTES);
+    let soon = state.clock.now() + jiff::SignedDuration::from_mins(EXPIRING_SOON_MINUTES);
     let select = |keep: &dyn Fn(&Mitigation) -> bool| -> Vec<ReviewMitigation> {
         active
             .iter()

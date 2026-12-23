@@ -195,7 +195,7 @@ issuer_test!(every_id_token_check_refuses_a_bad_token, |env| {
     let app = w.app().await;
     let mut browser = Browser::default();
     browser.sign_in(&app, &w.issuer).await;
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     for (claims, reason) in [
         (json!({"iss": "https://other.example.org"}), "wrong_issuer"),
         (json!({"aud": "another-client"}), "wrong_audience"),

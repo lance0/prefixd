@@ -365,7 +365,7 @@ pub async fn request_safelisted_withdrawal(
     binding: Option<&VerifiedSpeakerBinding>,
     turn: &Turn,
 ) -> Result<super::WithdrawalRequest> {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let request = safelisted_withdrawal_request(mitigation, dry_run, binding)?;
     super::persist_withdrawal_at(repo, request, None, binding, now, Some(turn.held())).await
 }

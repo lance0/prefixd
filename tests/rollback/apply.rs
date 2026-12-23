@@ -1,6 +1,7 @@
 //! Exercise the actual CLI and PostgreSQL commit boundary, not a simulated
 //! Result from the rollback implementation.
 use super::*;
+use jiff_sqlx::ToSqlx;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -103,17 +104,17 @@ async fn rollback_commit_boundary() {
         seed_canaries(&f).await;
         // Make the aborted transaction exercise a deadline, password copy
         // and revocation in addition to all three purges and both counters.
-        let at = chrono::Utc::now();
+        let at = jiff::Timestamp::now();
         let target = routes::live(
             Uuid::from_u128(712),
             EDGE_POP,
             "203.0.113.100/32",
             at,
-            at + chrono::Duration::hours(1),
+            at + jiff::SignedDuration::from_hours(1),
         );
         routes::insert_target(&f.t, &target).await;
         let mut source = target;
-        source.expires_at = at - chrono::Duration::seconds(1);
+        source.expires_at = at - jiff::SignedDuration::from_secs(1);
         routes::insert_source(&f.s, &source).await;
         sqlx::query("UPDATE public.operators SET password_hash='CANARY-old-verifier'")
             .execute(&f.t)
@@ -195,7 +196,7 @@ async fn rollback_first_diversion_after_restore() {
 
     tokio::time::timeout(Duration::from_secs(120), async {
         let f = Fixture::start().await;
-        let at = Utc::now();
+        let at = Timestamp::now();
         let drained = routes::diversion(
             Uuid::from_u128(608),
             EDGE_POP,
@@ -253,13 +254,13 @@ async fn rollback_first_diversion_after_restore() {
 async fn rollback_retired_pop_fences() {
     let case = async {
         let f = Fixture::start().await;
-        let at = chrono::Utc::now();
+        let at = jiff::Timestamp::now();
         let mut west = routes::live(
             Uuid::from_u128(713),
             WEST_POP,
             "203.0.113.101/32",
             at,
-            at + chrono::Duration::hours(1),
+            at + jiff::SignedDuration::from_hours(1),
         );
         let edge_key = fence_lock_key(&controller_owner(EDGE_POP, fixed_uuid(EDGE_TARGET_ID)));
         let west_key = fence_lock_key(&controller_owner(WEST_POP, fixed_uuid(WEST_TARGET_ID)));
@@ -304,7 +305,7 @@ async fn rollback_retired_pop_fences() {
         expiry.completed_at = Some(at);
         routes::insert_withdrawal(&f.t, &expiry).await;
         sqlx::query("UPDATE public.mitigations SET status='expired', withdrawn_at=$1, updated_at=$1 WHERE mitigation_id=$2")
-            .bind(at).bind(west.mitigation_id).execute(&f.t).await.unwrap();
+            .bind(at.to_sqlx()).bind(west.mitigation_id).execute(&f.t).await.unwrap();
         f.verify(0).await;
         let edge = hold_advisory_lock(&f.t_url, edge_key).await;
         let blocked = assert_blocked_output(&verify("json").await, "rollback verification pending");

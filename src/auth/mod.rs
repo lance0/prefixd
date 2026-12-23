@@ -221,7 +221,7 @@ pub async fn refresh_session(
         return response;
     };
     let max = signed_in.saturating_add(SESSION_MAX.as_secs() as i64);
-    let Some(cap) = chrono::DateTime::from_timestamp(max, 0) else {
+    let Ok(cap) = jiff::Timestamp::from_second(max) else {
         return response;
     };
     let left = match state

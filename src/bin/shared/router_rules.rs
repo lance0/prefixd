@@ -1,5 +1,5 @@
 //! Private pipe format shared by prefixdctl and the standalone router reader.
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, net::IpAddr, num::NonZeroU16};
 use uuid::Uuid;
@@ -9,7 +9,7 @@ use uuid::Uuid;
 pub struct LiveRules {
     pub schema: Schema,
     pub pop: String,
-    pub listed_at: DateTime<Utc>,
+    pub listed_at: Timestamp,
     pub rules: Vec<LiveRule>,
 }
 
@@ -23,7 +23,7 @@ pub enum Schema {
 #[serde(deny_unknown_fields)]
 pub struct LiveRule {
     pub mitigation_id: Uuid,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Timestamp,
     pub expected: Expected,
 }
 
@@ -39,7 +39,7 @@ pub fn valid_pop(pop: &str) -> bool {
 }
 
 impl LiveRules {
-    pub fn validate(&self, now: DateTime<Utc>) -> Result<(), &'static str> {
+    pub fn validate(&self, now: Timestamp) -> Result<(), &'static str> {
         if !valid_pop(&self.pop) {
             return Err("invalid controller POP");
         }
@@ -53,8 +53,9 @@ impl LiveRules {
         self.check_time(now)
     }
 
-    pub fn check_time(&self, now: DateTime<Utc>) -> Result<(), &'static str> {
-        if !(TimeDelta::zero()..TimeDelta::seconds(30)).contains(&(now - self.listed_at)) {
+    pub fn check_time(&self, now: Timestamp) -> Result<(), &'static str> {
+        if !(SignedDuration::ZERO..SignedDuration::from_secs(30)).contains(&(now - self.listed_at))
+        {
             return Err("live rule list is stale or from the future; list again");
         }
         Ok(())

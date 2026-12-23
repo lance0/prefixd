@@ -79,7 +79,7 @@ fn state(
 }
 
 fn event(id: &str, victim: &str, action: &str) -> Value {
-    json!({"event_id":id,"timestamp":chrono::Utc::now(),"source":"vpn-detector",
+    json!({"event_id":id,"timestamp":jiff::Timestamp::now(),"source":"vpn-detector",
         "victim_ip":victim,"vector":"udp_flood","action":action})
 }
 
@@ -252,13 +252,10 @@ async fn source_only_extension_keeps_short_ceiling_and_rechecks_source_safelist(
         StatusCode::OK,
     )
     .await;
-    let created =
-        chrono::DateTime::parse_from_rfc3339(admitted["created_at"].as_str().unwrap()).unwrap();
-    let expires = chrono::DateTime::parse_from_rfc3339(
-        extended["mitigation"]["expires_at"].as_str().unwrap(),
-    )
-    .unwrap();
-    assert!(expires <= created + chrono::Duration::seconds(60));
+    let time = |value: &Value| -> jiff::Timestamp { value.as_str().unwrap().parse().unwrap() };
+    let created = time(&admitted["created_at"]);
+    let expires = time(&extended["mitigation"]["expires_at"]);
+    assert!(expires <= created + jiff::SignedDuration::from_secs(60));
     post(
         &app,
         &format!("/v1/mitigations/{id}/extend"),
@@ -438,7 +435,7 @@ async fn health_detail_reports_local_vpn_family_support_without_speaker_reads() 
             .unwrap(),
         );
         let health = || async {
-            let before = chrono::Utc::now();
+            let before = jiff::Timestamp::now();
             let response = app
                 .clone()
                 .oneshot(
@@ -449,7 +446,7 @@ async fn health_detail_reports_local_vpn_family_support_without_speaker_reads() 
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            let after = chrono::Utc::now();
+            let after = jiff::Timestamp::now();
             let body: Value = serde_json::from_slice(
                 &axum::body::to_bytes(response.into_body(), usize::MAX)
                     .await
@@ -463,7 +460,7 @@ async fn health_detail_reports_local_vpn_family_support_without_speaker_reads() 
         assert_eq!(families.len(), 2);
         for family in families {
             assert_eq!(family["status"], expected);
-            let observed: chrono::DateTime<chrono::Utc> =
+            let observed: jiff::Timestamp =
                 family["observed_at"].as_str().unwrap().parse().unwrap();
             assert!(
                 observed >= before && observed <= after,
@@ -536,7 +533,7 @@ fn prefix_state(
 }
 
 fn prefix_event(id: &str, victim: &str, ports: &[u16]) -> Value {
-    json!({"event_id":id,"timestamp":chrono::Utc::now(),"source":"vpn-detector",
+    json!({"event_id":id,"timestamp":jiff::Timestamp::now(),"source":"vpn-detector",
         "victim_ip":victim,"vector":"udp_flood","action":"ban",
         "confidence":0.99,"top_dst_ports":ports})
 }

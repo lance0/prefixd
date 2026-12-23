@@ -30,7 +30,7 @@ const PARITY_BOOKS: &str = "playbooks: [\
     {name: real_dup, match: {vector: udp_amplification}, steps: [{ttl_seconds: 300, rules: [{match: {src_ports: [53]}, action: discard}, {match: {src_ports: from_event}, action: police, rate_bps: 20000000}]}]}]";
 fn event(event_id: &str, victim_ip: &str, src_ports: &[u16]) -> Value {
     json!({
-        "event_id": event_id, "timestamp": chrono::Utc::now(), "source": SOURCE,
+        "event_id": event_id, "timestamp": jiff::Timestamp::now(), "source": SOURCE,
         "victim_ip": victim_ip, "vector": "udp_amplification", "top_dst_ports": [40123],
         "top_src_ports": src_ports, "confidence": 0.9,
     })

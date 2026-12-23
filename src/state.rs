@@ -3,7 +3,7 @@ use crate::config::protection::Impact;
 pub use protection::ProtectionReview;
 pub(crate) use protection::warn_protection;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -117,17 +117,17 @@ pub struct AppState {
     /// Server start time for uptime calculation
     pub start_time: Instant,
     /// Timestamp when inventory was last loaded/reloaded
-    pub inventory_loaded_at: RwLock<DateTime<Utc>>,
+    pub inventory_loaded_at: RwLock<Timestamp>,
     /// Timestamp when playbooks were last loaded/reloaded
-    pub playbooks_loaded_at: RwLock<DateTime<Utc>>,
+    pub playbooks_loaded_at: RwLock<Timestamp>,
     /// Alerting service for webhook notifications (RwLock for hot-swap on config update)
     pub alerting: Arc<RwLock<ConfigVersion<Arc<AlertingService>>>>,
     /// Timestamp when alerting config was last loaded
-    pub alerting_loaded_at: RwLock<DateTime<Utc>>,
+    pub alerting_loaded_at: RwLock<Timestamp>,
     /// Correlation engine configuration (RwLock for hot-reload)
     pub correlation_config: RwLock<ConfigVersion<CorrelationConfig>>,
     /// Timestamp when correlation config was last loaded
-    pub correlation_loaded_at: RwLock<DateTime<Utc>>,
+    pub correlation_loaded_at: RwLock<Timestamp>,
     config_revision_key: ConfigRevisionKey,
     /// PostgreSQL pool for metrics (None in tests with MockRepository)
     pub db_pool: Option<PgPool>,
@@ -214,8 +214,8 @@ fn version_from_source<T>(
 /// Sources that a reload would turn on, and the configuration they are off in. Any
 /// change since can have opened attacks, also if it was undone.
 struct TurnedOn {
-    loaded_at: DateTime<Utc>,
-    off_at: DateTime<Utc>,
+    loaded_at: Timestamp,
+    off_at: Timestamp,
     sources: std::collections::HashSet<String>,
 }
 
@@ -404,13 +404,13 @@ impl AppState {
             event_preview_slots: tokio::sync::Semaphore::new(2),
             ws_broadcast,
             alerting: Arc::new(RwLock::new(alerting)),
-            alerting_loaded_at: RwLock::new(Utc::now()),
+            alerting_loaded_at: RwLock::new(Timestamp::now()),
             correlation_config: RwLock::new(correlation_config),
-            correlation_loaded_at: RwLock::new(Utc::now()),
+            correlation_loaded_at: RwLock::new(Timestamp::now()),
             config_revision_key,
             start_time: Instant::now(),
-            inventory_loaded_at: RwLock::new(Utc::now()),
-            playbooks_loaded_at: RwLock::new(Utc::now()),
+            inventory_loaded_at: RwLock::new(Timestamp::now()),
+            playbooks_loaded_at: RwLock::new(Timestamp::now()),
             mitigation_lock: Arc::new(tokio::sync::Mutex::new(())),
             fence: Arc::new(crate::fence::ControllerFence::new(true)),
             lease: None,
@@ -880,7 +880,7 @@ impl AppState {
         // A refused reload ends no attack, so this follows the review.
         let turned_on = TurnedOn {
             loaded_at: *self.correlation_loaded_at.read().await,
-            off_at: Utc::now(),
+            off_at: Timestamp::now(),
             sources: crate::scheduler::sources_turned_on(
                 self,
                 &correlation_guard.value,
@@ -904,7 +904,7 @@ impl AppState {
             tracing::warn!("{warning}");
         }
         warn_unknown(inventory_file, inventory_keys);
-        let now = Utc::now();
+        let now = Timestamp::now();
         *inventory_guard = inventory;
         *inventory_loaded_at = now;
         playbooks.log_warnings(&self.settings, &inventory_guard);
@@ -1198,7 +1198,7 @@ mod tests {
                 username: "admin".into(),
                 password_hash: Default::default(),
                 role: OperatorRole::Admin,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 created_by: None,
                 last_login_at: None,
             },

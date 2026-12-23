@@ -216,7 +216,8 @@ licenses and sources, rejects wildcard requirements, and keeps duplicate version
 visible as warnings. Reassess the exact certificate-data license exceptions on
 version changes. It ignores three advisories, with reasons in the file. Two are
 for unmaintained crates: `astral-tokio-tar` (RUSTSEC-2026-0440) and `chrono`
-(RUSTSEC-2026-0543). The third is for `rsa` (RUSTSEC-2023-0071), which
+(RUSTSEC-2026-0543), which only `openidconnect` and `oauth2` still use; new
+prefixd code uses `jiff`. The third is for `rsa` (RUSTSEC-2023-0071), which
 `openidconnect` compiles to check ID token signatures with public keys. A bans
 rule rejects any other crate that uses that `rsa` version. The separate full-lock
 Rust advisory audit reports unmaintained crates as warnings and has one
