@@ -46,7 +46,7 @@ function useCounts(current: string): Map<string, Count> {
   if (current !== OVERVIEW.label && addresses === null) counts.set(OVERVIEW.label, { shown: "?", said: "count unknown", urgent: true })
 
   if (current !== OVERVIEW.label && addresses && addresses.length > 0) {
-    counts.set(OVERVIEW.label, { shown: String(addresses.length), said: `${addresses.length} need${addresses.length === 1 ? "s" : ""} you`, urgent: true })
+    counts.set(OVERVIEW.label, { shown: String(addresses.length), said: `${addresses.length} address${addresses.length === 1 ? " needs" : "es need"} you`, urgent: true })
   }
 
   if (isKnown && view.rules.length > 0) counts.set("Rules", { shown: String(view.rules.length), said: `${view.rules.length} active`, urgent: false })

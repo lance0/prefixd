@@ -239,7 +239,7 @@ describe.each(views)("the %s", (view) => {
     const { router } = await open(view)
     const needs = await screen.findByRole("region", { name: "Needs you" })
     expect(needs).toHaveTextContent(/198\.51\.100\.50.*No rule\. The rule could not be added\./)
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("One needs you.")
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Attacks reported on 3 addresses. One has no rule and needs you.")
     press("j")
     expect(within(await details()).getByRole("link", { name: "Open the full page" })).toHaveAttribute("href", "/ip-history?ip=198.51.100.50")
     press("Enter")
@@ -347,11 +347,20 @@ describe.each(views)("the %s", (view) => {
     }
   })
 
+  it("has the same attacks in the title and in the number, also a waiting one whose detectors are silent and an outgoing one", async () => {
+    events.push(report("203.0.113.3", { outcome: "safelisted" }), report("203.0.113.30", { outcome: "outgoing_only" }), report("203.0.113.1", { event_id: "syn", vector: "syn_flood", outcome: "safelisted" }))
+    groups = [group("203.0.113.7")]
+    await open(view)
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("5 attacks reported on 4 addresses. Three have no rule, and one of them needs you. An attack is reported from 1 address."))
+    expect(screen.getByText("Attacks", { selector: "dt" }).nextElementSibling).toHaveTextContent(view === "overview" ? /^52 with a rule, 3 without$/ : /^5$/)
+  })
+
   it("counts at least the attacks that are loaded when the reports do not reach back far enough", async () => {
-    controller.route("GET", "/v1/events", () => list("events", [report("203.0.113.1"), report("203.0.113.2", { ingested_at: at(-400) })], true))
+    controller.route("GET", "/v1/events", ({ query }) => list("events", [report("203.0.113.1"), report("203.0.113.2", { ingested_at: at(-400) })], !query.has("outcome")))
     await open(view)
     await item("203.0.113.1")
-    await waitFor(() => expect(screen.getByText("Attacks", { selector: "dt" }).nextElementSibling).toHaveTextContent(/^1\+/))
+    await waitFor(() => expect(screen.getByText("Attacks", { selector: "dt" }).nextElementSibling).toHaveTextContent(/^2\+/))
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Attacks reported on at least 2 addresses.")
     fireEvent.click(await item("203.0.113.1"))
     const panel = await details()
     expect(await within(panel).findByText(/Older reports are not loaded, so this begins at/)).toBeInTheDocument()

@@ -1141,6 +1141,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a new attack is not known yet.
   When a detector ends an outgoing attack, an incoming one on the same address
   stays open, as its rule does.
+- **The title and the number of attacks on Overview, Live and the wall add up.**
+  Both count the same attacks: those that detectors report, that have a rule or
+  that wait for another detector. The title says how many have no rule, and how
+  many of those need a person. It left out the second group before.
 - **The dashboard shows a rule change at once.** After a withdrawal or a message
   from the live feed, it could show a list that it had asked for just before.
 - **Two rules that match the same traffic no longer make a ban partially
