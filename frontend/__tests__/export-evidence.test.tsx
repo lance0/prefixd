@@ -154,6 +154,20 @@ describe("export to peers", () => {
     expect(region).not.toHaveTextContent(/Exported to no peer|Committed to \d/)
   })
 
+  it("does not say of peers kept through a failed read that they have no session now", () => {
+    render(<ExportEvidence evidence={{ ...mixed, status: "error", error: "read failed" }} />)
+    expect(section().region).toHaveTextContent("At the last complete read, configured without a session, so sent nothing: 192.0.2.13 (active)")
+  })
+
+  it("tells a screen reader when a refresh brings a failure", () => {
+    const { rerender } = render(<ExportEvidence evidence={mixed} />)
+    const news = within(section().region).getByRole("status")
+    expect(news).toHaveTextContent("Committed to 1 of 3")
+    rerender(<ExportEvidence evidence={{ ...mixed, status: "error", error: "read failed" }} />)
+    expect(news).toBeInTheDocument()
+    expect(news).toHaveTextContent("Export unknown")
+  })
+
   it("gives a warning kept through a failed read to the last complete read", () => {
     render(<ExportEvidence evidence={evidence({ status: "error", not_established_peers: null, error: "read failed", warning: { reason: "export_policy", message: "Export policy denies it." } })} />)
     expect(section().region).toHaveTextContent("At the last complete read, no Established peer had this blackhole")
@@ -275,6 +289,7 @@ describe("mitigation detail", () => {
     const proof = await screen.findByRole("region", { name: "What is proven" })
     await waitFor(() => expect(proof).toHaveTextContent("1 of 1"))
     expect(section().region).toHaveTextContent("Committed to 1 of 1")
+    expect(screen.queryByText("Out of date")).not.toBeInTheDocument()
 
     controller.route("GET", `/v1/mitigations/${blackhole.mitigation_id}`, () => failure(500))
     await act(async () => { await view?.mutate()(["mitigation", blackhole.mitigation_id]).catch(() => {}) })
@@ -284,5 +299,6 @@ describe("mitigation detail", () => {
     expect(proof).not.toHaveTextContent("1 of 1")
     expect(section().tone).toBe("muted")
     expect(section().region).not.toHaveTextContent("Committed to 1 of 1")
+    expect(screen.getAllByText("Out of date").length).toBeGreaterThan(0)
   })
 })

@@ -23,7 +23,7 @@ const back = { href: "/mitigations", label: "Rules" }
 
 function Rule({ mitigation, onRetry }: { mitigation: Mitigation; onRetry: (() => void) | null }) {
   const now = useEverySecond((time) => Math.floor(time / 15_000) * 15_000)
-  const row = useRuleRow(mitigation)
+  const row = useRuleRow(mitigation, onRetry !== null)
   const refresh = useRefreshRule(mitigation.mitigation_id)
   const attack = useAttackRates(HOUR).attacks.find(({ key }) => key === attackKey(mitigation)) ?? null
 

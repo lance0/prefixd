@@ -57,7 +57,8 @@ export function ExportEvidence({ evidence, now, kind = "blackhole", level }: {
   return (
     <section aria-label="Export to peers" className="space-y-3">
       <Heading level={level} aside={at ? <time dateTime={at}>{formatTime(at, now)}</time> : null}>Export to peers</Heading>
-      <Statement icon={<StatusIcon tone={tone} className="mt-0.5" />} lead={lead} rest={rest} />
+      {/* A refresh can bring a failure while somebody reads something else. */}
+      <div role="status"><Statement icon={<StatusIcon tone={tone} className="mt-0.5" />} lead={lead} rest={rest} /></div>
       {isPast && (warning || status === "no_local_route" || peers.length > 0) ? (
         <p className="text-pretty text-muted-foreground">
           {historical ? "At that read" : "At the last complete read"}{warning ? <>, no Established peer had this {noun} in its Adj-RIB-Out <span className="font-mono text-xs">({warning.reason})</span>.</> : status === "no_local_route" ? `, the speaker held no local route for this ${noun}.` : ":"}
@@ -86,7 +87,7 @@ export function ExportEvidence({ evidence, now, kind = "blackhole", level }: {
         ? (status === "observed" || status === "no_local_route" || historical ? <p className="text-pretty text-muted-foreground">Configured peers without a session were not observed.</p> : null)
         : others.length > 0 ? (
           <p className="text-pretty">
-            <span className="text-muted-foreground">{historical ? "At that read, configured" : "Configured"} without a session, so sent nothing: </span>
+            <span className="text-muted-foreground">{historical ? "At that read, configured" : isPast ? "At the last complete read, configured" : "Configured"} without a session, so sent nothing: </span>
             {others.map(({ peer_address, state }, index) => <span key={peer_address}>{index > 0 ? ", " : ""}<span className="font-mono text-[13px]">{peer_address}</span> <span className="text-muted-foreground">({state ?? "session state not observed"})</span></span>)}
           </p>
         ) : null}

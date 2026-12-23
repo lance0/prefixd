@@ -44,15 +44,20 @@ const AttackChart = dynamic(() => import("@/components/dashboard/rates-chart").t
   loading: () => <Skeleton className="h-33" />,
 })
 
-function useRowOf(): (mitigation: Mitigation) => RuleRow {
+/** With `isOld`, the record is from before a read that failed. Only an ended rule is still what it was. */
+function useRowOf(): (mitigation: Mitigation, isOld?: boolean) => RuleRow {
   const { context } = useNowView()
   const names = useNames()
 
-  return (mitigation) => ruleRow(mitigation, steadyState(mitigation, context), names)
+  return (mitigation, isOld = false) => {
+    const isOver = mitigation.status === "expired" || mitigation.status === "withdrawn"
+
+    return ruleRow(mitigation, steadyState(mitigation, isOld && !isOver ? { ...context, freshness: { ...context.freshness, rowsAgeMs: null } } : context), names)
+  }
 }
 
 /** The rule as every view shows it, from its record and what is known about the speaker now. */
-export const useRuleRow = (mitigation: Mitigation): RuleRow => useRowOf()(mitigation)
+export const useRuleRow = (mitigation: Mitigation, isOld: boolean): RuleRow => useRowOf()(mitigation, isOld)
 
 /** The state in words. "Active" says what is known, and what routers leave out. */
 function StateText({ row }: { row: RuleRow }) {
@@ -236,7 +241,7 @@ export function RuleSummary({ row, attack, isPage = false }: { row: RuleRow; att
 export function RulePanel({ row: listed, attack, Title, onClose }: PanelProps & { row: RuleRow; attack: Attack | null }) {
   // The list has the rule already; its own record is newer once it is read.
   const { data, error, mutate } = useMitigation(listed.id)
-  const row = useRuleRow(data ?? listed.mitigation)
+  const row = useRuleRow(data ?? listed.mitigation, Boolean(error))
   const refresh = useRefreshRule(listed.id)
   const [isOpen, setOpen] = useState(false)
   const now = useEverySecond((time) => Math.floor(time / 15_000) * 15_000)
