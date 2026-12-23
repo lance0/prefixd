@@ -295,7 +295,10 @@ async fn release_lock(mut connection: sqlx::pool::PoolConnection<sqlx::Postgres>
         Ok(true) => {}
         Ok(false) => tracing::error!("the database migration lock was not held at release"),
         Err(error) => {
-            tracing::error!(error = %error, "failed to release the database migration lock");
+            tracing::error!(
+                error = %crate::error::database_error_text(&error),
+                "failed to release the database migration lock"
+            );
         }
     }
 }

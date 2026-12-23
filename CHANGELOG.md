@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Review log rules for database errors.** Value-bearing database errors now
+  log their SQLSTATE with table, column and constraint names instead of the
+  driver message; connection, missing object, syntax, timeout, permission,
+  P0001 and wrong-password or unknown-database errors keep their text.
 - **[Compare times as times, not as text](docs/how-to/upgrading.md#time-text-and-input).**
   Some JSON fields now leave out trailing zeros of a fraction, for example
   `10:00:00.12Z` instead of `10:00:00.120Z`. Times after 9999-12-30 22:00 UTC
@@ -1655,6 +1659,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
   covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
   [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
+- **FRR does not act on redirect rules.** The
+  [vendor matrix](docs/reference/vendors.md#support-matrix) now says so, from a
+  dated [lab run](docs/reference/qualification/redirect-frr-2026-12-23.md) with
+  FRR 10.7.1.
 
 ## [0.30.0] - 2026-12-20
 
