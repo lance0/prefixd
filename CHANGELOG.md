@@ -303,6 +303,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   incorrect low-surrogate pairing (GHSA-wp8c-jm64-5g84, high). parse5 is used
   only by jsdom for dashboard tests; the dashboard image is not affected.
   `bun audit` reports no vulnerabilities.
+- **[Check the Junos release before opening a FlowSpec session](docs/how-to/juniper.md#junos-flowspec-flaws-october-2026).**
+  On 2026-10-14 Juniper published FlowSpec flaws that let a BGP neighbor crash
+  the routing process, or run code on Junos OS (JSA112187, CVE-2026-101990,
+  CVE-2026-102178, CVE-2026-101948, CVE-2026-101949). The Juniper guide now
+  names the first fixed release in each branch instead of asking only for 21.2R1
+  or later. The tested vJunos-router 25.4R1.12 is affected. The
+  [vendor page](docs/reference/vendors.md#before-you-open-a-flowspec-session)
+  lists what to check for other routers. prefixd itself is unchanged.
 
 ### Added
 
@@ -880,6 +888,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   report another attack on the host until its ban ends.
 - **The blackhole dialog asks for the address again after Cancel.** It kept both
   entries, so the next blackhole could be sent without typing the address twice.
+- **Aborted rustbgpd reads report a changed speaker view** instead of blaming
+  local intent. `prefixd_rustbgpd_read_aborts_total` separates aborts that
+  a restart recovered from those that ended in a failed read.
 - **The dashboard shows a rule change at once.** After a withdrawal or a message
   from the live feed, it could show a list that it had asked for just before.
 - **Two rules that match the same traffic no longer make a ban partially

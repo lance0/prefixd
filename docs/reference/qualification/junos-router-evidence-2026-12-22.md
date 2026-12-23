@@ -6,6 +6,12 @@ I used a direct eBGP session with rustbgpd 0.88.0, global `inetflow.0` and
 UDP destination port 9001 with port 9100 on the same hosts. The rules matched
 one IPv4 or IPv6 host, UDP and one destination port. See [ADR 043](../../adr/043-router-evidence.md).
 
+> **Note added 2026-12-22:** vJunos-router 25.4R1.12 is affected by the
+> Junos FlowSpec flaws that Juniper published on 2026-10-14
+> ([JSA112187](https://supportportal.juniper.net/JSA112187)). See the
+> [fixed releases](../../how-to/juniper.md#junos-flowspec-flaws-october-2026).
+> The results below are unchanged. No crash was recorded, which is no sign of safety.
+
 ## First run: where the evidence diverged
 
 I used prefixd 0.30.0 to submit the rules. I also tested plain replacement
