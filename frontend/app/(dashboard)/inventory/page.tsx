@@ -24,7 +24,7 @@ function CustomerSection({ customer, defaultOpen }: { customer: ConfigCustomer; 
           aria-expanded={open}
           aria-controls={panelId}
           onClick={() => setOpen(!open)}
-          className="flex min-w-0 items-center gap-2 rounded-sm text-left"
+          className="flex min-h-6 min-w-0 items-center gap-2 rounded-sm text-left"
         >
           {open ? <ChevronDown className="size-4 text-muted-foreground" aria-hidden="true" /> : <ChevronRight className="size-4 text-muted-foreground" aria-hidden="true" />}
           <h2 className="truncate text-sm font-semibold">{customer.name}</h2>
@@ -36,7 +36,7 @@ function CustomerSection({ customer, defaultOpen }: { customer: ConfigCustomer; 
           </span>
         </div>
         <div className="flex w-full flex-wrap items-center gap-2 pl-6 text-xs">
-          <Link href={`/mitigations?ip=${customer.customer_id}`} className="rounded-sm font-mono text-muted-foreground hover:text-foreground hover:underline">
+          <Link href={`/mitigations?ip=${customer.customer_id}`} className="inline-flex min-h-6 items-center rounded-sm font-mono text-muted-foreground hover:text-foreground hover:underline">
             {customer.customer_id}
           </Link>
           {customer.prefixes.map((p) => (

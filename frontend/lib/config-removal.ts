@@ -1,4 +1,4 @@
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { requestOutcomeUnknown, serverErrors } from "./api"
 import { configConflictDescription, CONFIG_CONFLICT_COPY } from "./config-conflict"
 import { REVIEW_REVISION_CHANGED_MESSAGE, type ConflictReason } from "./config-revision"

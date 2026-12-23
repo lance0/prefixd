@@ -3,7 +3,7 @@
 import { useState } from "react"
 import { useSWRConfig } from "swr"
 import { Clock3, Loader2 } from "lucide-react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { useConfigSettings } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { apiErrorMessage, apiErrorRefused, extendMitigation, requestOutcomeUnknown, readVpnScopes, type JsonValue, type Mitigation } from "@/lib/api"
@@ -114,7 +114,7 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
     setOpen(value)
   }}>
     {eligible && <DialogTrigger render={<Button variant="outline" size="sm"><Clock3 className="size-4" aria-hidden="true" />Extend lifetime</Button>} />}
-    <DialogContent showCloseButton={!busy} className="max-h-[90dvh] overflow-y-auto">
+    <DialogContent showCloseButton={!busy}>
       <DialogHeader>
         <DialogTitle>Extend saved FlowSpec lifetime</DialogTitle>
         <DialogDescription>Keep this exact match and action for longer. The controller rechecks current ownership and safety policy. Router enforcement remains independently observed.</DialogDescription>

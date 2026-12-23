@@ -176,7 +176,7 @@ describe("complete mitigation navigation", () => {
       fireEvent.click(screen.getByRole("button", { name: "Withdraw selected (1)" }))
       served = rows.slice(0, 20)
       await act(() => vi.advanceTimersByTimeAsync(5000))
-      expect(screen.getByRole("alertdialog")).toHaveTextContent("1 FlowSpec rule")
+      expect(screen.getByRole("alertdialog")).toHaveTextContent("Withdraw the selected rule?")
       expect(screen.getByText("Page 2")).toBeInTheDocument()
       fireEvent.change(screen.getByLabelText("Withdrawal reason"), { target: { value: "incident resolved" } })
       fireEvent.click(screen.getByRole("button", { name: "Withdraw 1" }))

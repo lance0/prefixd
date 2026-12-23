@@ -1,7 +1,6 @@
 "use client"
 
 import { useId, useRef, useState, type ReactNode, type RefObject } from "react"
-import { Loader2 } from "lucide-react"
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -14,6 +13,12 @@ import {
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { useEvents } from "@/hooks/use-api"
+import { formatRoutingScope, type Mitigation } from "@/lib/api"
+import { reportOf } from "@/lib/attacks"
+import { controllerNow } from "@/lib/controller-clock"
+import { formatBps, formatPps } from "@/lib/format"
+import { durationWords, ruleWords, timeLeftWords } from "@/lib/rule-words"
 
 interface WithdrawConfirmDialogProps {
   open: boolean
@@ -24,6 +29,8 @@ interface WithdrawConfirmDialogProps {
   reasonPlaceholder: string
   reasonReadOnly?: boolean
   submitLabel?: string
+  /** Leaves everything as it is. */
+  keepLabel?: string
   pendingStatus: string
   /** Disable submission while the current state is unknown and a fresh read is required. */
   confirmDisabled?: boolean
@@ -44,12 +51,13 @@ const encoder = new TextEncoder()
 
 /** The one withdrawal confirmation: a request in flight cannot be repeated or dismissed. */
 export function WithdrawConfirmDialog({
-  open, onClose, title, description, reasonPlaceholder, submitLabel = "Withdraw", pendingStatus,
+  open, onClose, title, description, reasonPlaceholder, submitLabel = "Withdraw rule", keepLabel = "Keep rule", pendingStatus,
   confirmDisabled, onConfirm, reasonReadOnly, error, errorDetail, trigger, fallback, children,
 }: WithdrawConfirmDialogProps) {
   const reasonId = useId()
   const [reason, setReason] = useState("")
   const [busy, setBusy] = useState(false)
+  const reasonInput = useRef<HTMLInputElement>(null)
   const inFlight = useRef(false)
   const completed = useRef(false)
   // Count what is sent: the trimmed reason.
@@ -89,7 +97,7 @@ export function WithdrawConfirmDialog({
       else if (!next) onClose()
     }}>
       <AlertDialogContent
-        className="flex max-h-[calc(100dvh-2rem)] flex-col overflow-hidden"
+        initialFocus={reasonInput}
         finalFocus={() => {
           const opener = trigger.current
           const usable = !completed.current && opener?.isConnected && !(opener instanceof HTMLButtonElement && opener.disabled)
@@ -99,15 +107,16 @@ export function WithdrawConfirmDialog({
           return target
         }}
       >
-        <AlertDialogHeader className="shrink-0">
+        <AlertDialogHeader>
           <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>{description}</AlertDialogDescription>
+          <AlertDialogDescription render={<div className="grid gap-4" />}>{description}</AlertDialogDescription>
         </AlertDialogHeader>
-        <div className="min-h-0 flex-1 overflow-y-auto py-4">
+        <div>
           <Label htmlFor={reasonId}>Withdrawal reason</Label>
           <Input
+            ref={reasonInput}
             id={reasonId}
-            className="mt-2"
+            className="mt-1"
             required
             aria-describedby={`${reasonId}-count`}
             aria-invalid={overLimit || undefined}
@@ -117,26 +126,57 @@ export function WithdrawConfirmDialog({
             readOnly={reasonReadOnly}
             onChange={reasonReadOnly ? undefined : (event) => setReason(event.target.value)}
           />
-          <p id={`${reasonId}-count`} className={`mt-1 text-xs tabular-nums ${overLimit ? "text-destructive" : "text-muted-foreground"}`}>
-            {reasonBytes} / {MAX_REASON_BYTES} bytes{overLimit ? " (over limit)" : ""}
+          <p id={`${reasonId}-count`} className={overLimit ? "mt-1 text-sm text-destructive" : "mt-1 text-sm text-muted-foreground"}>
+            Saved with your name. <span>{reasonBytes} / {MAX_REASON_BYTES} bytes{overLimit ? " (over limit)" : ""}</span>
           </p>
           {error && (
-            <div role="alert" className="mt-2 text-sm text-destructive">
+            <div role="alert" className="mt-2 text-destructive">
               <p>{error}</p>
               {errorDetail && <p>{errorDetail}</p>}
             </div>
           )}
-          <p role="status" className="mt-2 text-sm text-muted-foreground">{busy ? pendingStatus : ""}</p>
+          <p role="status" className="mt-2 text-muted-foreground empty:hidden">{busy ? pendingStatus : ""}</p>
           {children}
         </div>
-        <AlertDialogFooter className="shrink-0">
-          <AlertDialogCancel disabled={busy}>Cancel</AlertDialogCancel>
-          <Button type="button" variant="destructive" onClick={confirm} disabled={busy || confirmDisabled || !reason.trim() || overLimit}>
-            {busy && <Loader2 className="size-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+        <AlertDialogFooter>
+          <AlertDialogCancel disabled={busy}>{keepLabel}</AlertDialogCancel>
+          {/* Keeps the focus while the request runs. */}
+          <Button type="button" variant="destructive" focusableWhenDisabled={busy} onClick={confirm} disabled={busy || confirmDisabled || !reason.trim() || overLimit}>
             {busy ? "Withdrawing…" : submitLabel}
           </Button>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
+  )
+}
+
+export function withdrawTitle(rule: Mitigation | null | undefined): string {
+  if (!rule) return "Withdraw the rule?"
+
+  return `Withdraw the rule for ${rule.victim_ip === "any" ? `traffic from ${rule.src_prefix}` : rule.victim_ip}?`
+}
+
+/** What stops when one rule is withdrawn, and what is not known about it. */
+export function WithdrawnRule({ rule }: { rule: Mitigation }) {
+  const { data } = useEvents({ limit: 100 })
+  const now = controllerNow()
+  const report = reportOf(rule, data?.events)
+  const size = report?.bps != null ? formatBps(report.bps) : report?.pps != null ? formatPps(report.pps) : null
+  const left = Date.parse(rule.expires_at) - now
+
+  return (
+    <>
+      <p className="text-foreground">
+        prefixd stops asking routers to do this: {ruleWords(rule)}.{" "}
+        {report
+          ? `The attack was last reported ${durationWords(now - Date.parse(report.ingested_at))} ago${size ? ` at ${size}` : ""}, so expect that traffic again.`
+          : "If the attack goes on, expect that traffic again."}
+      </p>
+      {rule.vpn_scope ? <p className="wrap-anywhere">{formatRoutingScope(rule.vpn_scope)}</p> : null}
+      <p>
+        The rule may still be active on the router until the deletion is confirmed. Router convergence and traffic filtering are not verified here.
+        {left > 0 ? ` Left alone, it ends in ${timeLeftWords(rule.expires_at, now)}.` : ""}
+      </p>
+    </>
   )
 }

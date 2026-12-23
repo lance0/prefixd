@@ -1891,8 +1891,8 @@ Content-Type: application/json
 ```
 
 Directly create a mitigation with the exact parameters provided, skipping playbook
-evaluation. The dashboard's "Rule" and "Mitigate now" forms post here; "Mitigate
-now" prefills the form from the first playbook for the chosen attack vector that sets
+evaluation. The dashboard's "Add rule" and "Custom rule" forms post here; "Add
+rule" is filled in from the first playbook for the chosen attack vector that sets
 no source, customer, service or size matcher, and posts no event, so the rule is audited under the operator who submitted it.
 
 **Request:**
@@ -3889,7 +3889,7 @@ delivery before [revoking the original](#revoke-api-token). A last-use stamp
 does not prove every client switched. A failed rollout can use the old
 credential only while it is valid. Rotating an expired credential does not
 reactivate it. Revoke a compromised credential immediately instead of
-waiting for overlap. In the dashboard, use **Administration → API tokens →
+waiting for overlap. In the dashboard, use **Settings → Access → API tokens →
 Rotate**. See [dashboard cutover](../how-to/deployment.md#create-api-tokens).
 
 | Status | Meaning |

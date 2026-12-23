@@ -25,11 +25,55 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DETAIL = "/v1/health/detail"
+POSTGRES_LAYOUT = {
+    "16": ("postgres-data", "/var/lib/postgresql/data"),
+    "18": ("postgres18-data", "/var/lib/postgresql"),
+}
 
 
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def parse_postgres_model(model, major):
+    source, target = POSTGRES_LAYOUT[major]
+    service = model.get("services", {}).get("postgres", {})
+    image = service.get("image", "")
+    require(
+        re.fullmatch(rf"postgres:{major}(?:[.-][A-Za-z0-9._-]+)?@sha256:[0-9a-f]{{64}}", image)
+        is not None,
+        f"unexpected PostgreSQL {major} image",
+    )
+    writable = [
+        mount
+        for mount in service.get("volumes", [])
+        if mount.get("type") == "volume" and not mount.get("read_only", False)
+    ]
+    require(
+        len(writable) == 1
+        and writable[0].get("source") == source
+        and writable[0].get("target") == target,
+        f"unexpected PostgreSQL {major} writable mount",
+    )
+    return image, target
+
+
+def resolve_postgres(tree, major):
+    done = subprocess.run(
+        ["docker", "compose", "-f", "docker-compose.yml", "config", "--format", "json"],
+        cwd=tree,
+        env={
+            "PATH": os.environ["PATH"],
+            "HOME": os.environ["HOME"],
+            "POSTGRES_PASSWORD": "unused",
+            "PREFIXD_POSTGRES_MAJOR": major,
+        },
+        capture_output=True,
+        timeout=60,
+        check=True,
+    )
+    return parse_postgres_model(json.loads(done.stdout), major)
 
 
 def result_line(tree, pause):
@@ -69,7 +113,7 @@ class Drill:
         self.evidence = evidence
         self.name = f"pfx-drill-{uuid.uuid4().hex}"
         self.sock = work / "socket"
-        self.sock.mkdir()
+        self.sock.mkdir(mode=0o700)
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             self.port = listener.getsockname()[1]
@@ -128,12 +172,11 @@ class Drill:
             shutil.copy2(target / "debug" / binary, tree / binary)
 
     @contextlib.contextmanager
-    def postgres(self, tree):
-        compose = (tree / "docker-compose.yml").read_text()
-        pin = re.search(r"^  postgres:\n    image: (\S+@sha256:[a-f0-9]{64})$", compose, re.M)
-        require(pin, "missing pinned PostgreSQL image")
+    def postgres(self, tree, major):
+        image, target = resolve_postgres(tree, major)
+        cpus = os.environ.get("PREFIXD_TEST_CPUSET")
         label = f"prefixd.drill={self.name}"
-        self.note(f"{self.name} {pin[1]}")
+        self.note(f"{self.name} PostgreSQL {major} {image} tmpfs={target}")
         user = f"{os.getuid()}:{os.getgid()}"
         try:
             self.run(
@@ -146,6 +189,7 @@ class Drill:
                 label,
                 "--network",
                 "none",
+                *(["--cpuset-cpus", cpus] if cpus else []),
                 "--user",
                 user,
                 "-e",
@@ -155,13 +199,15 @@ class Drill:
                 "-v",
                 f"{self.sock}:/var/run/postgresql",
                 "--tmpfs",
-                f"/var/lib/postgresql/data:uid={os.getuid()},gid={os.getgid()},mode=0700",
-                pin[1],
+                f"{target}:uid={os.getuid()},gid={os.getgid()},mode=0700",
+                image,
                 "postgres",
                 "-c",
                 "listen_addresses=",
                 "-c",
                 "unix_socket_directories=/var/run/postgresql",
+                "-c",
+                "unix_socket_permissions=0700",
                 timeout=180,
             )
             wait_for(
@@ -458,8 +504,16 @@ class Drill:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="previous release tag, e.g. v0.30.0")
+    parser.add_argument(
+        "--postgres-major",
+        choices=("16", "18"),
+        default=(os.environ.get("PREFIXD_TEST_POSTGRES_TAG") or "16").split("-")[0].split(".")[0],
+        help="Use the candidate Compose pin for this major (default: test tag's major or 16)",
+    )
     args = parser.parse_args()
     require(re.fullmatch(r"v\d+\.\d+\.\d+", args.tag), "expected release tag")
+    major = args.postgres_major
+    require(major in POSTGRES_LAYOUT, "restore drill needs a PostgreSQL 16 or 18 test tag")
     evidence = Path(tempfile.mkdtemp(prefix="pfx-drill-logs-"))
     print(f"Evidence: {evidence}", flush=True)
 
@@ -475,7 +529,7 @@ def main():
         require(args.tag == f"v{old[1]}" and new[2] > old[2], "expected an older release schema")
         drill.build(old[0])
         drill.build(new[0])
-        with drill.postgres(new[0]):
+        with drill.postgres(new[0], major):
             pause = drill.drill(old, new)
         drill.note(result_line(new[0], pause))
 

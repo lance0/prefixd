@@ -1,0 +1,177 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react"
+import { Search } from "@/components/dashboard/search"
+import { useAddRuleForm, openAddRule } from "@/lib/add-rule"
+import type { Event, Mitigation } from "@/lib/api"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController, type ApiRequest } from "./support/fake-controller"
+
+const controller = useFakeController()
+
+const mitigation: Mitigation = {
+  mitigation_id: "4b8e0f62-1d3a-4c55-9a70-2f61c8d3e914", scope_hash: "scope-1", status: "active",
+  customer_id: "cust-acme", service_id: null, pop: "iad1", victim_ip: "203.0.113.10",
+  vector: "udp_flood", action_type: "discard", rate_bps: null,
+  dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53],
+  created_at: "2026-10-18T11:59:00Z", updated_at: "2026-10-18T11:59:00Z",
+  expires_at: "2026-10-18T12:09:00Z", withdrawn_at: null,
+  triggering_event_id: "event-1", last_event_id: "event-1", reason: "DNS flood detected",
+  acknowledged_at: null, acknowledged_by: null,
+}
+
+const event: Event = {
+  event_id: "7c1e2a90-35d4-4f08-b6e2-90a1d4c7f352", external_event_id: null, action: "ban", source: "fastnetmon",
+  event_timestamp: "2026-10-18T12:00:00Z", ingested_at: "2026-10-18T12:00:01Z",
+  victim_ip: "198.51.100.7", vector: "syn_flood", protocol: 6,
+  bps: null, pps: null, top_dst_ports_json: "[443]", confidence: 0.8,
+}
+
+const scrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, "scrollIntoView")
+
+beforeEach(() => {
+  // Search scrolls the marked line into view in a browser.
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
+  Object.defineProperty(Element.prototype, "scrollIntoView", { configurable: true, value: vi.fn() })
+})
+
+afterEach(() => {
+  cleanup()
+  openAddRule(null)
+
+  if (scrollIntoView) Object.defineProperty(Element.prototype, "scrollIntoView", scrollIntoView)
+  else Reflect.deleteProperty(Element.prototype, "scrollIntoView")
+})
+
+const field = () => screen.getByRole("combobox", { name: "Search" })
+const lines = () => screen.queryAllByRole("option").map((option) => option.textContent)
+
+/** Answers like the controller: `q` is a part of the address, the ID or, for a rule, the customer. */
+function serve() {
+  const has = ({ query }: ApiRequest, ...values: string[]) => values.some((value) => value.includes(query.get("q") ?? ""))
+  controller.route("GET", "/v1/mitigations", (request) => {
+    const mitigations = has(request, mitigation.mitigation_id, mitigation.victim_ip, "cust-acme") ? [mitigation] : []
+
+    return json({ mitigations, count: mitigations.length, next_cursor: null, has_more: false })
+  })
+  controller.route("GET", "/v1/events", (request) => {
+    const events = has(request, event.event_id, event.victim_ip) ? [event] : []
+
+    return json({ events, count: events.length, next_cursor: null, has_more: false })
+  })
+}
+
+function RequestedForm() {
+  return <output>{useAddRuleForm() ?? "none"}</output>
+}
+
+describe("search quick actions", () => {
+  it("opens Add rule on the page the person is on", async () => {
+    signIn(controller, "credentials", operatorResponse("operator"))
+    const onOpenChange = vi.fn()
+    const { router } = renderApp(<><Search open onOpenChange={onOpenChange} /><RequestedForm /></>, { url: "/events" })
+    await settle()
+    fireEvent.click(screen.getByRole("option", { name: /Add rule/ }))
+    expect(screen.getByText("guided")).toBeInTheDocument()
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+    expect(router.push).not.toHaveBeenCalled()
+  })
+
+  it("does not offer Add rule or pages with a refused role to a viewer", async () => {
+    signIn(controller, "credentials", operatorResponse("viewer"))
+    renderApp(<Search open onOpenChange={vi.fn()} />, { url: "/mitigations" })
+    await settle()
+    expect(screen.queryByRole("option", { name: /Add rule/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole("option", { name: /Changes|Access/ })).not.toBeInTheDocument()
+    expect(screen.getByRole("option", { name: /Reports/ })).toBeInTheDocument()
+  })
+})
+
+describe("search", () => {
+  beforeEach(() => signIn(controller, "credentials", operatorResponse("admin")))
+
+  it.each([
+    ["an event ID", event.event_id.slice(0, 13), "198.51.100.7", `/events?id=${event.event_id}`],
+    ["a mitigation ID", mitigation.mitigation_id.slice(0, 13), "203.0.113.10", `/mitigations/${mitigation.mitigation_id}`],
+    ["a customer", "cust-acme", "203.0.113.10", `/mitigations/${mitigation.mitigation_id}`],
+  ])("keeps a result matched by %s that loads after typing, and opens it from the keyboard", async (_, query, ip, route) => {
+    const mitigations = deferred<Response>()
+    const events = deferred<Response>()
+    controller.route("GET", "/v1/mitigations", () => mitigations.promise)
+    controller.route("GET", "/v1/events", () => events.promise)
+    const onOpenChange = vi.fn()
+    const { router } = renderApp(<Search open onOpenChange={onOpenChange} />)
+
+    fireEvent.change(field(), { target: { value: query } })
+    await waitFor(() => expect(controller.calls("GET", "/v1/events")).toHaveLength(1))
+    expect(controller.calls("GET", "/v1/events")[0].query.get("q")).toBe(query)
+    expect(controller.calls("GET", "/v1/mitigations")[0].query.get("q")).toBe(query)
+    expect(screen.queryByText(ip)).not.toBeInTheDocument()
+    expect(screen.getByText("Searching…")).toBeInTheDocument()
+
+    const isReport = route.startsWith("/events")
+    mitigations.resolve(json({ mitigations: isReport ? [] : [mitigation], count: 1, next_cursor: null, has_more: false }))
+    events.resolve(json({ events: isReport ? [event] : [], count: 1, next_cursor: null, has_more: false }))
+    await settle()
+
+    const row = (await screen.findByText(ip)).closest("[role='option']")
+    expect(row).not.toBeNull()
+    expect(screen.getAllByRole("option")).toEqual([row])
+
+    fireEvent.keyDown(field(), { key: "Enter" })
+    expect(onOpenChange).toHaveBeenCalledWith(false)
+    expect(router.push).toHaveBeenCalledWith(route)
+  })
+
+  it("loads nothing while it is closed or before something is typed", async () => {
+    serve()
+    const { rerender } = renderApp(<Search open={false} onOpenChange={vi.fn()} />)
+    await settle()
+    rerender(<Search open onOpenChange={vi.fn()} />)
+    await settle()
+    expect([...controller.calls("GET", "/v1/mitigations"), ...controller.calls("GET", "/v1/events")]).toHaveLength(0)
+  })
+
+  it("offers everything about a typed address, before the rules that load later", async () => {
+    serve()
+    const { router } = renderApp(<Search open onOpenChange={vi.fn()} />)
+    fireEvent.change(field(), { target: { value: "203.0.113.10" } })
+    expect(lines()).toEqual(["Everything about 203.0.113.10"])
+    await screen.findByText(/Drop UDP port 53/)
+    expect(lines()[0]).toBe("Everything about 203.0.113.10")
+    fireEvent.click(screen.getByRole("option", { name: "Everything about 203.0.113.10" }))
+    expect(router.push).toHaveBeenCalledWith("/ip-history?ip=203.0.113.10")
+  })
+
+  it.each(["203.0.113", "203.0.113.999", "udp:53"])("does not take %s for an address", (text) => {
+    serve()
+    renderApp(<Search open onOpenChange={vi.fn()} />)
+    fireEvent.change(field(), { target: { value: text } })
+    expect(screen.queryByText(/Everything about/)).not.toBeInTheDocument()
+  })
+
+  it.each([["mitigations", "Rules"], ["events", "Reports"], ["safelist", "Protected addresses"], ["audit log", "Changes"]])("finds a page by its old name %s", async (old, page) => {
+    serve()
+    renderApp(<Search open onOpenChange={vi.fn()} />)
+    await settle()
+    fireEvent.change(field(), { target: { value: old } })
+    expect(screen.getByRole("option", { name: new RegExp(`^${page}`) })).toBeInTheDocument()
+  })
+
+  it("drops the results of the last text at once when more is typed", async () => {
+    serve()
+    renderApp(<Search open onOpenChange={vi.fn()} />)
+    fireEvent.change(field(), { target: { value: "203.0.113" } })
+    await screen.findByText(/Drop UDP port 53/)
+    fireEvent.change(field(), { target: { value: "203.0.113.99" } })
+    expect(lines()).toEqual(["Everything about 203.0.113.99"])
+    expect(screen.getByText("Searching…")).toBeInTheDocument()
+  })
+
+  it("does not say that nothing was found when a list could not be searched", async () => {
+    serve()
+    controller.route("GET", "/v1/mitigations", () => failure(503))
+    renderApp(<Search open onOpenChange={vi.fn()} />)
+    fireEvent.change(field(), { target: { value: "192.0.2.77x" } })
+    expect(await screen.findByText("Rules could not be searched. There may be matches.")).toBeInTheDocument()
+    expect(screen.queryByText("Nothing found.")).not.toBeInTheDocument()
+  })
+})

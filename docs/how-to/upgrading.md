@@ -19,13 +19,14 @@ exceptions first. For [bare metal](#bare-metal-upgrade), use the service manager
 
 Read the [changes since 0.30.0](#after-0300) first. Use Bash in the deployment
 directory. Run one block at a time in the same shell. **Stop on any error.**
-Keep the old controller running through preflight. Stage the target Compose
-file in the same deployment directory without replacing your configuration.
-
-For a release, [verify the upgrade](#verify-before-upgrading) and
-[verify the signed release](#verify-a-signed-release). Set `manifest` to the
-verified target manifest you kept. Select both images by digest. Compose
-defaults to the release pinned in the checkout, which could still be 0.30.0.
+Keep the old controller running through preflight. For a release,
+[verify the upgrade](#verify-before-upgrading) and
+[verify the signed release](#verify-a-signed-release) against the installed
+Compose files before staging replacements: `update verify` compares the
+running containers with the rendered Compose files, so staged PostgreSQL
+mounts would appear as drift. Set `manifest` to the verified target manifest
+you kept. Select both images by digest. Compose defaults to the release pinned
+in the checkout, which could still be 0.30.0.
 
 ```bash
 export PREFIXD_IMAGE PREFIXD_DASHBOARD_IMAGE
@@ -43,6 +44,13 @@ export PREFIXD_IMAGE=prefixd:upgrade PREFIXD_DASHBOARD_IMAGE=prefixd-dashboard:u
 docker build -t "$PREFIXD_IMAGE" "$source_dir" &&
 docker build -t "$PREFIXD_DASHBOARD_IMAGE" "$source_dir/frontend"
 ```
+
+Then stage `docker-compose.yml`, `docker-compose.postgres.yml` and
+`scripts/postgres-guard.sh` together in the deployment directory without
+replacing your configuration. The changed service recreates the database
+container once on the next full `up`. With no `PREFIXD_POSTGRES_MAJOR` it keeps
+16 and the same data. [Moving to 18](#postgresql-16-to-18) is a separate
+maintenance window, not part of the controller upgrade.
 
 Keep these image settings for subsequent commands, including future restarts.
 `PREFIXD_IMAGE` also selects the initializer. Run the **new** binary against
@@ -207,6 +215,233 @@ Do not enable both profiles. Older deployments with the `prefixd` service and
 `./configs` bind mount need the [v0.19.1 procedure](#compose-keep-your-file-and-pin-the-image);
 named volumes do not import their configuration.
 
+## PostgreSQL 16 to 18
+
+**Before.** Use the same release, project, POP, mode, speaker and password
+throughout. This is for the shipped single database and an unused
+`postgres18-data`. A Compose `user:` override needs a bind-mounted storage
+folder owned by that user; the shipped named volumes are created for root.
+Rehearse first. Allow room for both clusters and a private backup off the
+volume. Freeze inputs and retries, record installed rules and pending
+withdrawals, and stop all other controllers, including standbys. Leave the
+speaker running. **Do not move during an attack.** Expect routers to lose
+leased rules until the controller is back: rustbgpd withdraws them within
+the remaining lease (60 seconds by default). Only still-eligible rules can
+return. In one small rehearsal, stopping the controller through seeing it
+healthy again took 87 seconds, even with the `.env` edit automated. That is
+an example, not a maintenance window. Unleased rules, including GoBGP's, can
+outlive their TTL.
+
+**Move.** Run in Bash from the checkout. Stop on any error. For GoBGP set
+`controller=prefixd-gobgp` instead. Keep this shell open.
+
+```bash
+controller=prefixd-rustbgpd
+extras() {
+  docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd <<'SQL' || return 1
+SELECT line FROM (
+  SELECT 'database ' || datname AS line
+  FROM pg_database
+  WHERE datname NOT IN ('prefixd', 'postgres', 'template0', 'template1')
+  UNION ALL
+  SELECT 'role ' || rolname
+  FROM pg_roles
+  WHERE rolname <> 'prefixd' AND rolname NOT LIKE 'pg\_%' ESCAPE '\'
+  UNION ALL
+  SELECT 'ALTER SYSTEM ' || trim(line)
+  FROM regexp_split_to_table(
+         coalesce(pg_read_file('postgresql.auto.conf', 0, 100000, true), ''), E'\n') AS line
+  WHERE trim(line) <> '' AND trim(line) NOT LIKE '#%'
+  UNION ALL
+  SELECT concat_ws(' ', 'setting',
+         CASE WHEN s.setdatabase = 0 THEN NULL ELSE 'database ' || d.datname END,
+         CASE WHEN s.setrole = 0 THEN NULL ELSE 'role ' || r.rolname END,
+         '=', cfg)
+  FROM pg_db_role_setting s
+  LEFT JOIN pg_database d ON d.oid = s.setdatabase
+  LEFT JOIN pg_roles r ON r.oid = s.setrole
+  CROSS JOIN LATERAL unnest(s.setconfig) AS cfg
+  WHERE s.setdatabase <> 0 OR s.setrole <> 0
+  UNION ALL
+  SELECT 'extension ' || extname
+  FROM pg_extension
+  WHERE extname <> 'plpgsql'
+  UNION ALL
+  SELECT 'schema ' || nspname
+  FROM pg_namespace
+  WHERE nspname NOT IN ('public', 'tower_sessions', 'pg_catalog', 'information_schema', 'pg_toast')
+    AND nspname NOT LIKE 'pg\_%' ESCAPE '\'
+  UNION ALL
+  SELECT 'tablespace ' || spcname
+  FROM pg_tablespace
+  WHERE spcname NOT IN ('pg_default', 'pg_global')
+  UNION ALL
+  SELECT 'replication slot ' || slot_name
+  FROM pg_replication_slots
+  UNION ALL
+  SELECT 'database comment ' || datname || ': ' || shobj_description(oid, 'pg_database')
+  FROM pg_database
+  WHERE datname = 'prefixd'
+    AND shobj_description(oid, 'pg_database') IS NOT NULL
+  UNION ALL
+  SELECT 'database owner ' || datname || ' = ' || pg_get_userbyid(datdba)
+  FROM pg_database
+  WHERE datname = 'prefixd'
+    AND datdba <> (SELECT oid FROM pg_roles WHERE rolname = 'prefixd')
+  UNION ALL
+  SELECT 'database privilege ' || datname || ' = ' || datacl::text
+  FROM pg_database
+  WHERE datname IN ('prefixd', 'postgres') AND datacl IS NOT NULL
+) found
+ORDER BY line;
+SQL
+  dump=$(docker compose exec -T postgres pg_dump -U prefixd --schema-only postgres) ||
+    return 1
+  printf '%s\n' "$dump" |
+    awk '!/^(--|\\restrict|\\unrestrict|SET |SELECT pg_catalog\.set_config\()/ && NF {
+           print "database postgres: " $0
+         }'
+  docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd -d postgres <<'SQL'
+SELECT 'database postgres: large object ' || oid
+FROM pg_largeobject_metadata
+ORDER BY oid;
+SQL
+}
+rows() {
+  docker compose exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U prefixd <<'SQL'
+SELECT max(version) FROM schema_migrations;
+SELECT concat_ws('|', 'locale', pg_encoding_to_char(encoding), datcollate, datctype,
+                 datlocprovider)
+FROM pg_database
+WHERE datname = 'prefixd';
+SELECT format('SELECT %L, md5(row_to_json(t)::text) COLLATE "C" FROM %I.%I t ORDER BY 2',
+              schemaname || '.' || tablename, schemaname, tablename)
+FROM pg_tables
+WHERE schemaname IN ('public', 'tower_sessions')
+ORDER BY schemaname, tablename COLLATE "C" \gexec
+SQL
+}
+backup=$(mktemp -d "$HOME/prefixd-pg16.XXXXXXXX") &&
+echo "$backup" &&
+extras > "$backup/extras" &&
+if test -s "$backup/extras" && test -z "${PREFIXD_CARRY_EXTRAS:-}"; then
+  echo "This PostgreSQL cluster has more than the prefixd database:" >&2
+  sed 's/^/  /' "$backup/extras" >&2
+  echo "The move stopped before the dump; read PostgreSQL 16 to 18 before restarting." >&2
+  false
+fi &&
+: > "$backup/pre-restore.sql" &&
+docker compose stop "$controller" &&
+rows > "$backup/before" &&
+docker compose exec -T postgres pg_dump -Fc -U prefixd prefixd > "$backup/final.dump" &&
+test -s "$backup/final.dump" &&
+docker compose stop postgres
+```
+
+**If the list is not empty.** Staying on 16 is fine. Roles, role or database
+settings and `ALTER SYSTEM` settings carry over by writing their SQL into
+`$backup/pre-restore.sql` before the restore block; the restore runs that file
+before `pg_restore`, so a listed role exists before grants and ownership. For
+example (documentation values; use the role's real attributes and password):
+
+```sql
+CREATE ROLE app_reader LOGIN PASSWORD 'example-password';
+ALTER ROLE app_reader SET statement_timeout = '30s';
+ALTER DATABASE prefixd SET work_mem = '32MB';
+ALTER SYSTEM SET maintenance_work_mem = '1GB';
+```
+
+Other databases, schemas besides `public` and `tower_sessions`, and extensions
+are not carried automatically: move other databases by hand, verify a listed
+schema's data after the restore, and confirm an extension exists in the 18
+image, or stay on 16. Lines naming the `postgres` database report what an
+operator put there; that database is not carried. Move those objects by hand
+or stay on 16. Tablespaces, replication slots, database-level owner, privilege
+and comment differences, and edits in `postgresql.conf`, `pg_hba.conf` or
+`conf.d` inside the old volume are not carried either; apply them in the 18
+cluster or stay on 16. The `rows()` comparison records the `prefixd` database
+encoding, collation, ctype and locale provider, so a different destination
+locale fails `cmp`; recreate the cluster with the matching locale or stay on
+16. After handling every listed line, export
+`PREFIXD_CARRY_EXTRAS=1` and run the Move block again; it creates a fresh
+backup directory, so write `$backup/pre-restore.sql` in that directory before
+the restore block.
+
+Set `PREFIXD_POSTGRES_MAJOR=18` in `.env` (one line, not exported). The
+one-off restore has no TCP listener. It marks the new volume complete only
+after the transaction succeeds and the temporary server stops. The restore
+block runs `chmod 644` on `pre-restore.sql` so a container with `user:` can
+read it; the folder stays private, though the file can hold a password.
+
+```bash
+chmod 644 "$backup/pre-restore.sql" &&
+docker compose run --rm --no-deps -T \
+  -v "$backup/pre-restore.sql:/tmp/prefixd-pre-restore.sql:ro" \
+  -e PREFIXD_PG_RESTORE=1 postgres < "$backup/final.dump" &&
+docker compose up -d --wait postgres &&
+rows > "$backup/after" &&
+cmp "$backup/before" "$backup/after"
+```
+
+**If restore failed**, keep 18 selected and all controllers stopped. Wait
+for the one-off container to exit. Set the failed copy aside without deleting
+it, fix the cause, then repeat the restore block above with the same dump.
+Do not retry an old dump if a controller has run since the backup. An old 18
+copy from a previous move after Go back is also still present; the first
+restore refuses with `Restore requires a source and an unused destination`.
+Run this block to set it aside, then repeat the restore block with the fresh
+dump.
+
+```bash
+docker compose stop postgres &&
+docker compose run --rm --no-deps -T --entrypoint sh postgres -ec '
+  cd /var/lib/postgresql
+  test -f .restoring && test ! -e .restored || exit 1
+  if test -d 18; then
+    saved=$(mktemp -d failed.XXXXXXXX)
+    mv 18 "$saved/"
+    echo "Saved failed copy in $saved"
+  fi'
+```
+
+**Check.** Require a silent `cmp` (schema version, the `prefixd` database
+encoding, collation, ctype and locale provider, and per-table row hashes).
+A restart [re-adds unchanged leased rules](#lease-re-adds-and-repairs);
+that is not a repair. A pending withdrawal must never be re-announced.
+**Starting any controller on 18 ends the way back**, even with inputs frozen:
+reconciliation alone can change state. Start one controller. Check readiness,
+tokens, lease renewal, pending cleanup and receiving routers against the
+[preflight](#controller-restart) before resuming inputs.
+
+```bash
+docker compose start "$controller"
+```
+
+**Go back instead.** Only before starting a controller on 18, stop any
+restore process. With 18 still selected, invalidate the restored copy so it
+cannot later replace newer intent. This leaves both volumes in place.
+
+```bash
+docker compose stop postgres &&
+docker compose run --rm --no-deps -T --entrypoint sh postgres -ec '
+  cd /var/lib/postgresql
+  if test -f .restored; then mv .restored .restoring; fi'
+```
+
+Set `PREFIXD_POSTGRES_MAJOR=16` in `.env`, then:
+
+```bash
+docker compose up -d --wait postgres &&
+rows > "$backup/back" &&
+cmp "$backup/before" "$backup/back" &&
+docker compose start "$controller"
+```
+
+Repeat the same operational checks. Keep the rejected 18 copy isolated.
+Never use `down -v`.
+After a controller starts on 18, recover on 18: the 16 copy can now resurrect
+withdrawn rules or lose pending deletions.
+
 ## After 0.30.0
 
 ### PostgreSQL 16 minimum
@@ -220,7 +455,7 @@ stop the controller first, back up with `pg_dump`, restore into a fresh 16 or
 
 For support, include **Controller version** and **Controller build** from
 `prefixdctl status`, or the **Version** and **Build** rows in
-**Administration → Status**, plus `prefixdctl version` for the local CLI.
+**Settings → System**, plus `prefixdctl version` for the local CLI.
 Include the channel, short commit and dirty state, even when unknown. Do not
 send environment dumps, paths, tokens or credentials. The build is
 self-reported. Verify the signed release and artifact digests
@@ -1445,7 +1680,7 @@ intent only; inspect mitigation and export evidence for current enforcement.
 <!-- The advisory check reads level-three headings of the form “vX.Y.Z → X.Y.Z”.
 Keep old anchors, but start a superseded procedure's first paragraph with “Skip ”. -->
 
-In **Administration → Status**, choose **Check for updates**, or run
+In **Settings → System**, choose **Check for updates**, or run
 [`prefixdctl update check`](../reference/cli.md). Both compare the controller's
 reported version with the latest stable release on GitHub. They do not check
 the dashboard, CLI or speaker version. A matching number does not prove that
@@ -1479,7 +1714,8 @@ architecture, checked as described in [Verify a signed release](#verify-a-signed
 Install cosign 3.1.6 separately.
 
 From your Compose checkout, run the check before editing `.env`, pulling
-images or stopping services. For example, to check the first signed release:
+images, staging replacement Compose files or stopping services. For example,
+to check the first signed release:
 
 ```bash
 prefixdctl --token-file .prefixd/cli.token update verify \
@@ -3325,7 +3561,8 @@ routine undo step for a speaker switch.
 For later releases that add migrations, rehearse a restore, not an in-place
 downgrade. Run `python3 scripts/test-restore-live.py v0.30.0` for the first
 such release after 0.30.0. For subsequent migrations pass the previous
-release tag. The script builds that tag and the candidate commit, uses a
+release tag. Repeat with `--postgres-major 18` to exercise the other Compose
+pin. The script builds that tag and the candidate commit, uses a
 private PostgreSQL container and runs controllers in dry-run mode with the
 in-process speaker. It prints the directory containing the logs.
 
@@ -4980,7 +5217,7 @@ It also fails a `degraded` status that shows no cause it knows. The lease is
 present only with leased FlowSpec or leased blackholes, as in the shipped
 rustbgpd configuration; GoBGP and unleased deployments have none. When it is
 present and `has_leased_intent` is true, its `state` must be `live` and
-`renewal_overdue` false. **Administration → Status** in the dashboard shows
+`renewal_overdue` false. **Settings → System** in the dashboard shows
 the status, version and POP, but not the mode, backend or lease.
 
 `no_established_peer` means the speaker holds the rule, but no router peer

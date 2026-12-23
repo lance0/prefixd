@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { ActionBadge } from "@/components/dashboard/action-badge"
+import { AddRuleForms } from "@/components/dashboard/add-rule"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
 import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
 import { DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type Mitigation } from "@/lib/api"
@@ -103,10 +104,10 @@ describe("blackhole creation", () => {
     await screen.findByText("203.0.113.10")
     await waitFor(() => expect(controller.calls("GET", "/v1/auth/me").length).toBeGreaterThan(0))
     await settle()
-    expect(screen.queryByRole("button", { name: "Blackhole a host" }) !== null).toBe(visible)
+    expect(screen.queryByRole("button", { name: "Blackhole an address" }) !== null).toBe(visible)
 
-    // Mitigate now opens the manual FlowSpec dialog for operators, with no blackhole option.
-    if (role === "operator") expect(screen.getByRole("button", { name: "Mitigate now" })).toBeInTheDocument()
+    // An operator can add a FlowSpec rule, with no blackhole option.
+    if (role === "operator") expect(screen.getByRole("button", { name: "Add a custom rule" })).toBeInTheDocument()
   })
 
   function fill(label: RegExp, value: string) {
@@ -139,17 +140,17 @@ describe("blackhole creation", () => {
     signIn(controller, "credentials", operatorResponse("admin"))
     let router: ReturnType<typeof renderApp>["router"] | undefined
     await act(async () => {
-      router = renderApp(<MitigationsContentLive />, { url: "/mitigations" }).router
+      router = renderApp(<><MitigationsContentLive /><AddRuleForms /></>, { url: "/mitigations" }).router
     })
-    const trigger = await screen.findByRole("button", { name: "Blackhole a host" })
+    const trigger = await screen.findByRole("button", { name: "Blackhole an address" })
     act(() => trigger.focus())
     fireEvent.click(trigger)
-    const dialog = await screen.findByRole("dialog", { name: "Blackhole a host" })
+    const dialog = await screen.findByRole("dialog", { name: "Blackhole an address" })
     // Focus moves into the dialog, and every control is reachable in reading order.
     await waitFor(() => expect(within(dialog).getByLabelText(/^Victim IP/)).toHaveFocus())
     const order = Array.from(dialog.querySelectorAll<HTMLElement>("input, button")).filter((element) => element.tabIndex >= 0)
     expect(order.map((element) => element.getAttribute("id") ?? element.textContent?.trim())).toEqual([
-      "bh-ip", "bh-ttl", "bh-reason", "bh-confirm", "Cancel", "Blackhole host", "Close",
+      "bh-ip", "bh-ttl", "bh-reason", "bh-confirm", "Cancel", "Blackhole address", "Close",
     ])
     fill(/^Victim IP/, "203.0.113.10")
     fill(/^Reason/, "volumetric attack")
@@ -251,6 +252,14 @@ describe("blackhole creation", () => {
       expect(alert).toHaveTextContent("commit reply lost")
       cleanup()
     }
+  })
+
+  it("asks for the address again after Cancel", () => {
+    const { rerender } = renderApp(<BlackholeDialog open onOpenChange={() => {}} />, { withoutAuth: true })
+    fireEvent.change(screen.getByLabelText(/to confirm/), { target: { value: "203.0.113.10/32" } })
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+    rerender(<BlackholeDialog open onOpenChange={() => {}} />)
+    expect(screen.getByLabelText(/to confirm/)).toHaveValue("")
   })
 
   it("closes on Escape without sending", async () => {

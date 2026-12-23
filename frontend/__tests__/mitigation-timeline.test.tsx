@@ -240,9 +240,9 @@ describe("Mitigation timeline", () => {
     const auditReads = controller.calls("GET", "/v1/audit").length
 
     fireEvent.click(screen.getByRole("button", { name: "Withdraw" }))
-    const dialog = await screen.findByRole("alertdialog", { name: "Withdraw mitigation" })
+    const dialog = await screen.findByRole("alertdialog", { name: /^Withdraw the rule for / })
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-    await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" })) })
+    await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" })) })
 
     // No reload and well inside the 5 s refresh interval: the withdrawal itself revalidates the timeline.
     await waitFor(() => expect(within(timeline).getByText("op-withdraw-1")).toBeInTheDocument())

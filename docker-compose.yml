@@ -142,16 +142,27 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: postgres:16.16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+    # A checkout without a selector predates the move to PostgreSQL 18.
+    extends:
+      file: docker-compose.postgres.yml
+      service: pg${PREFIXD_POSTGRES_MAJOR-16}
+    entrypoint: ["/bin/bash", "/postgres-guard.sh"]
     container_name: prefixd-postgres
     environment:
       POSTGRES_USER: prefixd
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env rustbgpd|gobgp generates one}
       POSTGRES_DB: prefixd
     volumes:
-      - postgres-data:/var/lib/postgresql/data
+      - type: bind
+        source: ./scripts/postgres-guard.sh
+        target: /postgres-guard.sh
+        read_only: true
+        bind:
+          create_host_path: false
+      - postgres-data:/pg16:ro,nocopy
+      - postgres18-data:/pg18:ro,nocopy
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U prefixd"]
+      test: ["CMD-SHELL", "pg_isready -h postgres -U prefixd"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -242,5 +253,6 @@ volumes:
   prefixd-data:
   rustbgpd-runtime:
   postgres-data:
+  postgres18-data:
   prometheus-data:
   grafana-data:

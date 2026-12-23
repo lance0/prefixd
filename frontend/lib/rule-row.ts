@@ -1,0 +1,140 @@
+import type { Mitigation } from "./api"
+import type { Attack } from "./attack-rates"
+import { formatBps } from "./format"
+import type { RuleState, RuleStateId } from "./rule-state"
+
+/** How loud a state is on screen. `bad` needs a person. */
+export type Tone = "ok" | "busy" | "warn" | "bad" | "muted"
+
+const LABELS: Record<RuleStateId, string> = {
+  stale: "Out of date", still_in_speaker: "Not removed", removal_overdue: "Not removed", withdrawing: "Removing",
+  ended: "Ended", not_active: "Not active", not_acknowledged: "Not confirmed", withdrawal_unknown: "Not confirmed",
+  simulated: "Dry run", origin_unknown: "Not confirmed", end_unreadable: "No end time", time_up: "Time is up",
+  not_removed: "Not removed", missing: "Missing", not_exported: "Not exported", checking: "Checking",
+  speaker_unreadable: "Not confirmed", unsupported: "Not checked", other_location: "Not checked",
+  blackhole: "Not checked", held: "Active",
+}
+
+const NOT_CHECKED: ReadonlySet<RuleStateId> = new Set(["unsupported", "other_location", "blackhole"])
+
+function toneOf({ id, group }: RuleState): Tone {
+  switch (group) {
+    case "held":
+      return "ok"
+    case "needs_you":
+      return "bad"
+    case "withdrawing":
+      return "busy"
+    case "simulated":
+    case "ended":
+      return "muted"
+    case "stale":
+      return "warn"
+    case "not_confirmed":
+      return id === "checking" ? "busy" : NOT_CHECKED.has(id) ? "muted" : "warn"
+  }
+}
+
+export interface Names {
+  /** The service that the inventory gives an address. */
+  byAddress: Map<string, { customer: string; service: string }>
+  /** By customer ID, or by customer and service ID with a space between them. */
+  byId: Map<string, string>
+}
+
+/** One rule as the lists, the timeline and the panel show it. */
+export interface RuleRow {
+  id: string
+  /** What the rule is for, to show. A rule that matches only a source has no destination address. */
+  address: string
+  mitigation: Mitigation
+  state: RuleState
+  tone: Tone
+  /** The state in one or two words. */
+  label: string
+  customer: string | null
+  service: string | null
+  /** Epoch milliseconds. A withdrawn rule ends when it was withdrawn. */
+  start: number
+  end: number
+}
+
+export const ENDED: RuleState = { id: "ended", group: "ended", line: "none", problem: null, detail: null }
+
+const built = new WeakMap<Mitigation, { state: RuleState; names: Names; row: RuleRow }>()
+
+/** The same object as long as nothing about the rule changed, so that its row is not drawn again. */
+export function ruleRow(mitigation: Mitigation, state: RuleState, names: Names): RuleRow {
+  const last = built.get(mitigation)
+
+  if (last && last.state === state && last.names === names) return last.row
+  const own = names.byAddress.get(mitigation.victim_ip)
+
+  const row: RuleRow = {
+    id: mitigation.mitigation_id, address: mitigation.victim_ip === "any" ? `${mitigation.src_prefix} → any` : mitigation.victim_ip, mitigation, state, tone: toneOf(state), label: LABELS[state.id],
+    customer: names.byId.get(mitigation.customer_id ?? "") ?? own?.customer ?? null,
+    service: names.byId.get(`${mitigation.customer_id} ${mitigation.service_id}`) ?? own?.service ?? null,
+    start: Date.parse(mitigation.created_at),
+    end: Date.parse(mitigation.withdrawn_at ?? mitigation.expires_at),
+  }
+
+  built.set(mitigation, { state, names, row })
+
+  return row
+}
+
+const LOUDEST_FIRST: Tone[] = ["bad", "warn", "busy", "ok", "muted"]
+
+/** What needs a person first, then the oldest. A rule keeps its place while it is extended. */
+export function byUrgency(a: RuleRow, b: RuleRow): number {
+  return LOUDEST_FIRST.indexOf(a.tone) - LOUDEST_FIRST.indexOf(b.tone) || a.start - b.start || a.id.localeCompare(b.id)
+}
+
+export function canEnd({ mitigation, state }: Pick<RuleRow, "mitigation" | "state">): boolean {
+  return state.group !== "ended" && state.group !== "withdrawing" && !mitigation.withdrawal_pending && (mitigation.status === "active" || mitigation.status === "escalated")
+}
+
+const VECTORS = new Map([
+  ["udp_flood", "UDP flood"], ["udp_amplification", "UDP amplification"], ["syn_flood", "SYN flood"],
+  ["ack_flood", "ACK flood"], ["icmp_flood", "ICMP flood"], ["unknown", "Unknown attack"],
+])
+
+export const vectorName = (vector: string) => VECTORS.get(vector) ?? vector.replaceAll("_", " ")
+
+const PROTOCOLS = new Map([[1, "ICMP"], [6, "TCP"], [17, "UDP"], [47, "GRE"], [50, "ESP"], [58, "ICMPv6"]])
+
+/** What the rule matches, in as few words as a table cell has room for. `ruleWords` is the whole sentence. */
+export function matchWords(rule: Mitigation): string {
+  if (rule.action_type === "blackhole") return "All traffic"
+  const name = rule.protocol === null ? "Any protocol" : PROTOCOLS.get(rule.protocol) ?? `Protocol ${rule.protocol}`
+  const ports = rule.dst_ports.length > 3 ? `${rule.dst_ports.length} ports` : rule.dst_ports.join(", ")
+  const more = rule.src_prefix || rule.src_ports?.length || rule.fragment || rule.packet_length || rule.tcp_flags?.set?.length || rule.tcp_flags?.not_set?.length || rule.vpn_scope
+
+  return `${name}${ports ? ` ${ports}` : ""}${more ? ", more conditions" : ""}`
+}
+
+export function actionWords(rule: Mitigation): string {
+  switch (rule.action_type) {
+    case "police":
+      return rule.rate_bps === null ? "Limit" : `Limit ${formatBps(rule.rate_bps)}`
+    case "mark":
+      return rule.dscp == null ? "Mark" : `Mark DSCP ${rule.dscp}`
+    case "discard":
+      return "Drop"
+    case "blackhole":
+      return "Blackhole"
+  }
+}
+
+/** Why a reported attack has no live rule. The page of all reports has the same outcomes under their own names. */
+const NO_RULE = new Map<string, string>([
+  ["safelisted", "The address is protected"], ["not_owned", "Not a customer address"], ["no_playbook", "No playbook matches"],
+  ["guardrail_rejected", "A limit refused it"], ["paused", "Automation is paused"], ["awaiting_corroboration", "Waiting for another detector"],
+  ["failed", "The rule could not be added"], ["conflict", "Conflicts with another rule"], ["dry_run", "Dry run"],
+  ["mitigated", "Its rule has ended"], ["extended", "Its rule has ended"],
+])
+
+/** For an attack that is in no list of rules while that list is old or missing. */
+export const RULE_UNKNOWN = "Whether it has a rule is not known"
+
+export const noRuleWords = ({ last }: Pick<Attack, "last">) => NO_RULE.get(last.outcome ?? "") ?? "The reason is not known"

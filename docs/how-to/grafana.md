@@ -279,7 +279,7 @@ domains: an unbound credential and its last-use stamp can span multiple POPs.
 For a monitoring warning, check the scrape, controller clock, database
 connectivity and lock waits. Keep availability alerts enabled for down targets.
 
-1. As an Admin, open **Administration → API tokens** or run `prefixdctl tokens list`
+1. As an Admin, open **Settings → Access → API tokens** or run `prefixdctl tokens list`
    locally. Match scope, POP, expiry and last use. A stamp records authentication,
    not event delivery. Writes are best effort and throttled to once a minute.
    No stamp does not mean no clients.

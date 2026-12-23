@@ -37,6 +37,9 @@ Then open the dashboard at <http://localhost> in a browser, for example with
 There is no default or shared credential; the bootstrap script creates each
 one.
 
+- **PostgreSQL.** First setup records `PREFIXD_POSTGRES_MAJOR=18` in `.env`.
+  Existing installations without that line stay on 16. Follow the
+  [migration guide](../how-to/upgrading.md#postgresql-16-to-18) to switch.
 - **Database password.** Compose refuses to start without
   `POSTGRES_PASSWORD`. `scripts/compose-bootstrap.sh env rustbgpd` writes a
   random one into `.env`, mode 0600, before the first start. It keeps a
@@ -297,7 +300,7 @@ already selected for the deployment. Confirm your customers and prefixes appear
 under **Inventory → Customer inventory**. Inventory records ownership and service
 context; loading prefixes does not start traffic monitoring or create mitigations.
 
-After later edits, use **Config → Reload** and confirm success. Editors that save
+After later edits, use **Playbooks → Reload** and confirm success. Editors that save
 by replacing the file can leave a single-file bind mount pointing at the old
 copy. If the container's `cat` output differs from the host file, repeat the
 `up --force-recreate` command above, then verify the loaded customer inventory.
@@ -327,8 +330,8 @@ docker compose exec -T prefixd-rustbgpd sh -ec '
 ' < inventory.local.yaml
 ```
 
-After the write, sign in to the dashboard as an administrator, open **Config**
-and select **Reload**. Confirm that the reload succeeds before relying on the new
+After the write, sign in to the dashboard as an administrator, open
+**Playbooks** and select **Reload**. Confirm that the reload succeeds before relying on the new
 inventory. This request uses your authenticated browser session.
 
 ## Choose GoBGP instead
@@ -522,7 +525,7 @@ Adapt the sample policy to your network, then connect a signal source:
    [configuration and persistence](#configuration-and-persistence). Each
    customer lists its prefixes, and each service lists its assets and allowed
    ports. See the [inventory reference](../reference/configuration.md#inventoryyaml).
-2. **Review playbooks.** As an administrator, open **Config → Playbooks**.
+2. **Review playbooks.** As an administrator, open **Playbooks**.
    Each playbook matches a vector, and the controller applies its first step's
    action and TTL. See [step selection](../reference/configuration.md#step-selection).
 3. **Rehearse.** Run a [manual mitigation and withdrawal](../cookbook/manual-mitigation.md),

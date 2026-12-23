@@ -82,7 +82,7 @@ export function LocalFlowSpecInventory() {
                     <TableCell className="max-w-64 break-all font-mono text-xs">{rule.owner || "No injection owner"}</TableCell>
                     <TableCell>
                       <details>
-                        <summary className="cursor-pointer rounded-sm whitespace-nowrap text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Full rule for {rule.nlri.dst_prefix || "any destination"}</summary>
+                        <summary className="cursor-pointer rounded-sm py-1.5 whitespace-nowrap text-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring">Full rule for {rule.nlri.dst_prefix || "any destination"}</summary>
                         <pre className="mt-2 max-w-md overflow-x-auto text-xs">{JSON.stringify(rule, null, 2)}</pre>
                       </details>
                     </TableCell>

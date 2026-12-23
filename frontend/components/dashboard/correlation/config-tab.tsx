@@ -1,7 +1,7 @@
 "use client"
 
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { StatusPill } from "@/components/dashboard/status-pill"
@@ -119,13 +119,13 @@ function CorrelationSettingsEditor({ onDirtyChange }: { onDirtyChange: (dirty: b
 
           if (!saved) return { saved: false }
           setFormState(null)
-          toast.success("Correlation config saved")
+          toast.success("Correlation config saved", { subject: "correlation" })
 
           return { saved: true }
         },
       })
     } catch (e) {
-      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
+      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration", { subject: "correlation" })
     }
   }
 
@@ -619,13 +619,13 @@ function SourceDialog({
     try {
       await onSave(name.trim(), source)
     } catch (e) {
-      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration")
+      toast.error(e instanceof Error ? serverErrors(e).join("; ") : "Failed to update correlation configuration", { subject: "correlation" })
     }
   }
 
   return (
     <Dialog open onOpenChange={(next, details) => { if (busy) details.cancel(); else if (!next) requestClose() }}>
-      <DialogContent finalFocus={finalFocus} className="max-h-[85vh] overflow-y-auto sm:max-w-md">
+      <DialogContent finalFocus={finalFocus}>
         <DialogHeader>
           <DialogTitle className="text-sm">
             {isNew ? "Add signal source" : `Edit source: ${initialName}`}
