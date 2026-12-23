@@ -678,13 +678,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Shorter controller drain in the shipped Compose configuration.**
-  `configs/prefixd.yaml` and `configs/prefixd-gobgp.yaml` set
-  `shutdown.drain_timeout_seconds: 5` instead of 30, so a controller restart
-  pauses about 5 seconds instead of 30. The stack runs one controller and has
-  no load balancer to drain from. The code default stays 30 and the load
-  balancer advice is unchanged; raise the value when a load balancer routes
-  traffic to prefixd. Existing installations keep their own configuration file.
+- **A controller restart on Compose refuses reports for about 5 seconds, not 30.**
+  prefixd answers new reports with `503` while it drains, so that a load
+  balancer can move traffic away. The shipped `configs/prefixd.yaml` and
+  `configs/prefixd-gobgp.yaml` now set `shutdown.drain_timeout_seconds: 5`,
+  because the stack has no load balancer. Existing installations keep their own
+  file; set the same value there unless a load balancer checks `/v1/ready`. The
+  default without the setting stays 30.
 - Inventory and IP history no longer return `policy_profile`. The dashboard
   no longer displays or searches it. The setting never affected mitigation.
 - **The prefixd bat is the logo of the dashboard** and its browser icon.

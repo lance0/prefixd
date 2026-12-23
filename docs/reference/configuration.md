@@ -1238,8 +1238,9 @@ can remain while prefixd is stopped.
 
 The default drain is 30 seconds. The shipped Compose configuration files set
 5 seconds because the stack runs one controller and has no load balancer to
-drain from. Raise it when a load balancer routes traffic to prefixd, so it has
-time to move traffic off a draining controller.
+drain from. New reports get `503` and expiry stops during the drain, so a longer
+one than needed only delays the restart. Raise it when a load balancer routes
+traffic to prefixd, so it has time to move traffic off a draining controller.
 
 For the shutdown log, prefixd counts active mitigations during the first and
 last two seconds of the drain. Neither count extends the drain. With a drain
