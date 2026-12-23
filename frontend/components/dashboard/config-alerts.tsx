@@ -1,7 +1,7 @@
 "use client"
 
 import { useMemo, useState, type ReactNode } from "react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { AlertTriangle } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import type { ConfigDraft } from "@/hooks/use-config-draft"
@@ -170,8 +170,8 @@ function ReviewBody({ busy, before, newer, mine, note, onLoad }: {
           variant="outline"
           size="sm"
           onClick={async () => {
-            if (await copyText(mine.text)) toast.success("Draft copied")
-            else toast.error("Copy failed. Select the text of your draft and copy it.")
+            if (await copyText(mine.text)) toast.success("Draft copied", { subject: "copy" })
+            else toast.error("Copy failed. Select the text of your draft and copy it.", { subject: "copy" })
           }}
         >
           Copy my draft

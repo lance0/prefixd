@@ -187,7 +187,7 @@ prefixdctl operators list
 Usernames match `^[A-Za-z0-9_-]{1,64}$`.
 
 An Admin signed in to the dashboard can also create and delete accounts and set
-passwords under **Administration → Users**. In `none` mode that tab is read-only.
+passwords under **Settings → Access**. In `none` mode that tab is read-only.
 In `mtls` mode the dashboard is unavailable. Use `prefixdctl operators` to
 manage accounts in either mode.
 
@@ -209,7 +209,7 @@ See [API tokens](../reference/cli.md#api-tokens) for listing, revocation and
 rotation.
 
 An Admin signed in to the dashboard can manage tokens under
-**Administration → API tokens**: the table shows each token's scope, bound
+**Settings → Access → API tokens**: the table shows each token's scope, bound
 source, POP, creator, creation, last use, expiry and revocation, and can be
 filtered by creator. Times use the display timezone. A state label marks each
 token:
@@ -325,24 +325,25 @@ Next.js by itself cannot upgrade this connection: this includes `bun run dev`,
 `PREFIXD_API` configures the server-side HTTP API proxy, not a browser WebSocket
 destination. Setting it does not add a feed upgrade route to Next.js.
 
-The top bar combines the feed with the age of the last successful API
+The status at the right of the top bar combines the feed with the age of the last successful API
 response, measured from browser receipt:
 
 | Status | Meaning |
 | --- | --- |
 | **Connecting** | No API response yet, for up to 15 seconds after the page opens. |
-| **Live** | The feed is connected and an API response arrived within 15 seconds. |
-| **Polling (Ns ago)** | The feed is unavailable and an API response arrived within 15 seconds. |
-| **Stale (Ns ago)** | No API response for more than 15 seconds, for example while requests hang. |
-| **Offline (Ns ago)** | No API response for more than 15 seconds and the latest request failed. |
+| **Connected** | The feed is connected and an API response arrived within 15 seconds. |
+| **Polling** | The feed is unavailable and an API response arrived within 15 seconds. |
+| **Stale** | No API response for more than 15 seconds, for example while requests hang. |
+| **No answer** | No API response for more than 15 seconds and the latest request failed. |
 
-While the status is **Stale** or **Offline**, every dashboard page also shows
+While the status is **Stale** or **No answer**, every dashboard page also shows
 a notice with the time of the last update, because lists, counts and expiry
-times on screen have not refreshed. A connected feed never shows **Live** over
+times on screen have not refreshed. A connected feed never shows **Connected** over
 failing requests for more than 15 seconds: a failure after a recent success
-keeps the current status until that success is 15 seconds old, so **Live** and
-**Polling** do not prove that the latest request succeeded. Focus or hover the status for the feed requirements and
-fallback details. Failed handshakes, including ones pending
+keeps the current status until that success is 15 seconds old, so **Connected** and
+**Polling** do not prove that the latest request succeeded. Select the status for the time of the last update, the
+state of the speaker, routers, database and automation, and the feed
+requirements. Failed handshakes, including ones pending
 for 10 seconds, switch to polling while the feed keeps retrying, at most 30
 seconds apart, for as long as the page is open. A hidden tab does not reconnect;
 returning to it starts another attempt. Network and authentication

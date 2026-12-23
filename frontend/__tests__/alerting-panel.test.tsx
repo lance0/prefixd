@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import type { AlertingDestination } from "@/lib/api"
-import { confirmSaveReview, deferred, settle, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { confirmSaveReview, deferred, inToast, settle, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -142,7 +142,7 @@ describe("alerting panel options", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
     confirmSaveReview()
 
-    expect(await screen.findByText(guidance)).toBeVisible()
+    expect(await screen.findByText(guidance, inToast)).toBeVisible()
   })
 
   it("labels the Slack channel as legacy-only with an explanation", async () => {

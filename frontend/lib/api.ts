@@ -1,4 +1,5 @@
 import { parseDestination } from "./destination"
+import { recordAnswerTime } from "./controller-clock"
 import { recordApiResponse } from "./freshness"
 import apiErrorCodeFile from "./api-error-codes.json"
 import withdrawalNotSavedFile from "./withdrawal-not-saved.json"
@@ -760,6 +761,8 @@ export interface Event {
   ingested_at: string
   victim_ip: string
   vector: string
+  /** An unban says that the attack is over; it is never an attack itself. */
+  action: "ban" | "unban"
   protocol: number | null
   bps: number | null
   pps: number | null
@@ -962,6 +965,14 @@ export interface HealthResponse {
   router_sessions?: RouterSessionsHealth
   /** Loaded playbooks that only observe and install no rules. */
   observing_playbooks?: string[]
+  /** Whether detectors add and extend rules; additive, absent from older controllers. */
+  automation?: {
+    state: "active" | "paused" | "unknown"
+    paused_at?: string
+    /** `paused_by` and `reason` are only sent to operators and administrators. */
+    paused_by?: string
+    reason?: string
+  }
   // True only after successful observation of at least one peer, all established.
   bgp_session_up: boolean
 }
@@ -1168,6 +1179,7 @@ async function doFetch<T>(url: string, options: RequestInit): Promise<T> {
     throw failure
   }
 
+  recordAnswerTime(res.headers.get("date"))
   let text: string
 
   try {
@@ -2341,21 +2353,6 @@ export function serverErrors(input: Error): string[] {
   return [apiErrorMessage(input)]
 }
 
-// Parallel fetch for dashboard data (async-parallel pattern)
-export async function getDashboardData(): Promise<{
-  health: HealthResponse
-  stats: Stats
-  mitigations: Mitigation[]
-}> {
-  const [health, stats, mitigationsResp] = await Promise.all([
-    getHealthDetail(),
-    getStats(),
-    getMitigations({ status: ["active", "escalated"], limit: 100 }),
-  ])
-
-  return { health, stats, mitigations: mitigationsResp.mitigations }
-}
-
 // Operator management (admin only)
 
 export interface OperatorInfo {
@@ -2769,35 +2766,6 @@ export async function previewEvent(event: SampleBan, policy: PreviewPolicy): Pro
     method: "POST",
     body: JSON.stringify({ event, policy }),
   })
-}
-
-// Timeseries
-
-export interface TimeseriesBucket {
-  bucket: string
-  count: number
-}
-
-export interface TimeseriesResponse {
-  metric: string
-  buckets: TimeseriesBucket[]
-}
-
-export async function getTimeseries(params?: {
-  metric?: string
-  range?: string
-  bucket?: string
-}): Promise<TimeseriesResponse> {
-  const searchParams = new URLSearchParams()
-
-  if (params?.metric) searchParams.set("metric", params.metric)
-
-  if (params?.range) searchParams.set("range", params.range)
-
-  if (params?.bucket) searchParams.set("bucket", params.bucket)
-  const query = searchParams.toString()
-
-  return fetchApi<TimeseriesResponse>(`/v1/stats/timeseries${query ? `?${query}` : ""}`)
 }
 
 // IP History

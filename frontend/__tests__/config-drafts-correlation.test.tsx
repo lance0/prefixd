@@ -2,12 +2,12 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it, vi, type MockInstance } from "vitest"
 import CorrelationPage from "@/app/(dashboard)/correlation/page"
 import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
-import { CommandPalette } from "@/components/dashboard/command-palette"
+import { Search } from "@/components/dashboard/search"
 import { RequireAuth } from "@/components/require-auth"
 import { UserMenu } from "@/components/user-menu"
 import type { CorrelationConfig } from "@/lib/api"
 import {
-  confirmSaveReview, deferred, failure, json, operatorResponse, renderApp, settle, useFakeController,
+  confirmSaveReview, deferred, failure, inToast, json, operatorResponse, renderApp, settle, useFakeController,
 } from "./support/fake-controller"
 import {
   CHANGED, CORRELATION, configDraftTools, conflict, correlation, createDocuments, editors, installConfigDrafts,
@@ -196,7 +196,7 @@ describe("removing", () => {
     confirmSaveReview()
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(saves(CORRELATION)[0].revision).toBe("rev-a")
-    expect(await screen.findByText(`The configuration changed while you were confirming. Check "${item}" before you remove it.`)).toBeVisible()
+    expect(await screen.findByText(`The configuration changed while you were confirming. Check "${item}" before you remove it.`, inToast)).toBeVisible()
     expect(screen.queryByText(CHANGED)).not.toBeInTheDocument()
     expect(button(name)).toBeEnabled()
   })
@@ -207,8 +207,8 @@ describe("removing", () => {
     fireEvent.click(await screen.findByRole("button", { name }))
     await screen.findByRole("dialog", { name: "Review configuration changes" })
     confirmSaveReview()
-    expect(await screen.findByText("This configuration file was edited on disk.")).toBeVisible()
-    expect(screen.getByText("Saving is off until the controller reloads the file. Your draft stays here.")).toBeVisible()
+    expect(await screen.findByText("This configuration file was edited on disk.", inToast)).toBeVisible()
+    expect(screen.getByText("Saving is off until the controller reloads the file. Your draft stays here.", inToast)).toBeVisible()
     expect(button("Reload configuration")).toBeVisible()
     expect(screen.queryByText(`The configuration changed while you were confirming. Check "${item}" before you remove it.`)).not.toBeInTheDocument()
   })
@@ -219,8 +219,8 @@ describe("removing", () => {
     fireEvent.click(await screen.findByRole("button", { name }))
     await screen.findByRole("dialog", { name: "Review configuration changes" })
     confirmSaveReview()
-    expect(await screen.findByText("The controller must be restarted to load this configuration.")).toBeVisible()
-    expect(screen.getByText("Restart the controller, or put the alerting configuration in alerting.yaml and reload. Your draft stays here.")).toBeVisible()
+    expect(await screen.findByText("The controller must be restarted to load this configuration.", inToast)).toBeVisible()
+    expect(screen.getByText("Restart the controller, or put the alerting configuration in alerting.yaml and reload. Your draft stays here.", inToast)).toBeVisible()
     expect(button("Reload configuration")).toBeVisible()
   })
 
@@ -230,7 +230,7 @@ describe("removing", () => {
     fireEvent.click(await screen.findByRole("button", { name }))
     await screen.findByRole("dialog", { name: "Review configuration changes" })
     confirmSaveReview()
-    expect(await screen.findByText(`The controller did not confirm the removal. Check whether "${item}" is still there.`)).toBeVisible()
+    expect(await screen.findByText(`The controller did not confirm the removal. Check whether "${item}" is still there.`, inToast)).toBeVisible()
     expect(screen.queryByText(`The controller did not confirm the removal, but the configuration changed. Check whether "${item}" is still there.`)).not.toBeInTheDocument()
   })
 
@@ -244,7 +244,7 @@ describe("removing", () => {
     fireEvent.click(await screen.findByRole("button", { name }))
     await screen.findByRole("dialog", { name: "Review configuration changes" })
     confirmSaveReview()
-    expect(await screen.findByText(`The controller did not confirm the removal, but the configuration changed. Check whether "${item}" is still there.`)).toBeVisible()
+    expect(await screen.findByText(`The controller did not confirm the removal, but the configuration changed. Check whether "${item}" is still there.`, inToast)).toBeVisible()
     expect(screen.queryByText(CHANGED)).not.toBeInTheDocument()
     expect(button(name)).toBeEnabled()
   })
@@ -364,7 +364,7 @@ describe("someone else signing in", () => {
     const answer = await overtakenCheck()
     await answer()
     expect(saves(CORRELATION)).toHaveLength(0)
-    expect(await screen.findByText(/session could not be checked, so nothing was saved/)).toBeInTheDocument()
+    expect(await screen.findByText(/session could not be checked, so nothing was saved/, inToast)).toBeInTheDocument()
   })
 
   it("does not save once its editor is gone", async () => {
@@ -386,7 +386,7 @@ describe("someone else signing in", () => {
     controller.route("GET", "/v1/auth/me", () => failure(503))
     fireEvent.click(settings.save())
     confirmSaveReview()
-    expect(await screen.findByText(/session could not be checked, so nothing was saved/)).toBeInTheDocument()
+    expect(await screen.findByText(/session could not be checked, so nothing was saved/, inToast)).toBeInTheDocument()
     expect(saves(CORRELATION)).toHaveLength(0)
     expect(settings.field()).toHaveDisplayValue("111")
     expect(settings.save()).toBeEnabled()
@@ -418,11 +418,11 @@ describe("leaving with unsaved changes", () => {
     expect(editor.field()).toHaveDisplayValue(editor.values.mine)
   })
 
-  it.each([["Correlation", 0], ["Events", 1]])("the command palette opening %s asks %i times", async (page, times) => {
+  it.each([["Detectors", 0], ["Reports", 1]])("Search opening %s asks %i times", async (page, times) => {
     vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
     Element.prototype.scrollIntoView ??= vi.fn()
     window.history.replaceState(null, "", "/correlation?tab=config")
-    const { router } = renderApp(<><ConfigTab /><CommandPalette open onOpenChange={vi.fn()} /></>, { url: "/correlation?tab=config" })
+    const { router } = renderApp(<><ConfigTab /><Search open onOpenChange={vi.fn()} /></>, { url: "/correlation?tab=config" })
     const field = await screen.findByLabelText("Window (seconds)")
     fireEvent.change(field, { target: { value: "111" } })
     confirm.mockReturnValue(false)
@@ -434,7 +434,7 @@ describe("leaving with unsaved changes", () => {
   it("asks before the dashboard's links, sign-out and closing the tab, until the draft is gone", async () => {
     const followed = vi.fn((event: { preventDefault: () => void }) => event.preventDefault())
     controller.route("POST", "/v1/auth/logout", () => new Response(null, { status: 204 }))
-    renderApp(<><UserMenu /><a href="/events" onClick={followed}>Events</a><ConfigTab /></>)
+    renderApp(<><UserMenu onShortcuts={vi.fn()} /><a href="/events" onClick={followed}>Events</a><ConfigTab /></>)
     await editors[2].open()
     type(editors[2], "111")
 

@@ -15,7 +15,7 @@ function Checkbox({
       nativeButton
       render={<button type="button" />}
       className={cn(
-        'peer border-input-border dark:bg-input/30 data-checked:bg-primary data-checked:text-primary-foreground dark:data-checked:bg-primary data-checked:border-primary focus-visible:border-ring focus-visible:ring-ring/50 aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 aria-invalid:border-destructive size-4 shrink-0 rounded-[4px] border shadow-xs transition-shadow outline-none focus-visible:ring-[3px] disabled:cursor-not-allowed disabled:opacity-50',
+        'peer relative after:absolute after:-inset-2 border-input-border data-checked:bg-primary data-checked:text-primary-foreground data-checked:border-primary aria-invalid:border-destructive size-4 shrink-0 rounded-[4px] border disabled:cursor-not-allowed disabled:opacity-50',
         className,
       )}
       {...props}

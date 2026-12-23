@@ -2,7 +2,8 @@
 
 import { useEffect, useState, useSyncExternalStore } from "react"
 import type { ConnectionState } from "@/hooks/use-websocket-types"
-import { dataFreshness, getApiReceipt, subscribeApiReceipt, type DataFreshness } from "@/lib/freshness"
+import { useEverySecond } from "@/hooks/use-controller-now"
+import { dataFreshness, getApiReceipt, subscribeApiReceipt, type DataFreshness, type FreshnessState } from "@/lib/freshness"
 
 /** Freshness of on-screen data, re-evaluated every second so age and staleness never freeze. */
 export function useDataFreshness(connection: ConnectionState): DataFreshness {
@@ -17,4 +18,11 @@ export function useDataFreshness(connection: ConnectionState): DataFreshness {
   }, [])
 
   return dataFreshness(connection, receipt, now, startedAt)
+}
+
+/** Only the state, for a view that must not render again every second for the age. */
+export function useFreshnessState(connection: ConnectionState): FreshnessState {
+  const [startedAt] = useState(() => performance.now())
+
+  return useEverySecond(() => dataFreshness(connection, getApiReceipt(), performance.now(), startedAt).state)
 }

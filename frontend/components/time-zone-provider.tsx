@@ -1,7 +1,7 @@
 "use client"
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react"
-import { displayDateKey, formatClock, formatTimestamp, formatTimestampTick, isDisplayTimeZone } from "@/lib/format"
+import { displayDateKey, formatClock, formatMoment, formatTimestamp, formatTimestampTick, isDisplayTimeZone } from "@/lib/format"
 
 export const TIME_ZONE_STORAGE_KEY = "prefixd-display-timezone-v1"
 
@@ -76,6 +76,7 @@ export function useTimeFormat() {
   return useMemo(() => ({
     timeZone,
     formatTime: (value: string | number | Date, now?: number) => formatTimestamp(value, timeZone, now),
+    formatMoment: (value: string | number | Date, now?: number) => formatMoment(value, timeZone, now),
     formatTick: (value: string | number | Date, withDate = false) => formatTimestampTick(value, timeZone, withDate),
     formatClock: (value: number) => formatClock(value, timeZone),
     dateKey: (value: string | number | Date) => displayDateKey(value, timeZone),

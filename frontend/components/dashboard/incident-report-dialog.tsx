@@ -4,13 +4,13 @@ import { useState } from "react"
 import {
   Dialog,
   DialogContent,
+  DialogFooter,
   DialogHeader,
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
-import { Copy, Download, FileText, Loader2 } from "lucide-react"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 import { copyText } from "@/lib/clipboard"
 
 interface IncidentReportDialogProps {
@@ -34,13 +34,13 @@ export function IncidentReportDialog({
     if (!markdown) return
 
     if (!(await copyText(markdown))) {
-      toast.error("Copy failed — clipboard unavailable")
+      toast.error("Copy failed — clipboard unavailable", { subject: "copy" })
 
       return
     }
 
     setCopied(true)
-    toast.success("Report copied to clipboard")
+    toast.success("Report copied to clipboard", { subject: "copy" })
     setTimeout(() => setCopied(false), 2000)
   }
 
@@ -58,44 +58,29 @@ export function IncidentReportDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl max-h-[80vh] bg-card border-border">
+      <DialogContent className="max-w-2xl">
         <DialogHeader>
-          <DialogTitle className="text-sm flex items-center gap-2">
-            <FileText className="h-4 w-4 text-muted-foreground" />
-            Incident report
-          </DialogTitle>
-          <DialogDescription className="text-xs text-muted-foreground">
-            Markdown report for sharing in Slack, email, or Jira. Report timestamps remain UTC.
+          <DialogTitle>Incident report</DialogTitle>
+          <DialogDescription>
+            Markdown for a ticket, chat or email. Times in the report are UTC.
           </DialogDescription>
         </DialogHeader>
 
         {loading ? (
-          <div className="flex items-center justify-center py-12">
-            <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-          </div>
+          <p role="status" className="py-12 text-center text-muted-foreground">Writing the report…</p>
         ) : markdown ? (
-          <>
-            <div className="overflow-auto max-h-[50vh] rounded-md border border-border bg-muted/50 p-4">
-              <pre className="text-xs font-mono whitespace-pre-wrap break-words text-foreground">
-                {markdown}
-              </pre>
-            </div>
-            <div className="flex items-center gap-3 pt-2">
-              <Button onClick={handleCopy} variant="outline" size="sm" className="flex-1">
-                <Copy className="h-3.5 w-3.5 mr-2" />
-                {copied ? "Copied!" : "Copy to Clipboard"}
-              </Button>
-              <Button onClick={handleDownload} size="sm" className="flex-1">
-                <Download className="h-3.5 w-3.5 mr-2" />
-                Download .md
-              </Button>
-            </div>
-          </>
+          <pre tabIndex={0} aria-label="Incident report" className="max-h-[50dvh] overflow-auto rounded-md bg-muted p-4 font-mono text-sm wrap-anywhere whitespace-pre-wrap dark:bg-background">
+            {markdown}
+          </pre>
         ) : (
-          <div className="text-center py-12 text-sm text-muted-foreground">
-            No report data available.
-          </div>
+          <p className="py-12 text-center text-muted-foreground">No report data available.</p>
         )}
+        {markdown && !loading ? (
+          <DialogFooter>
+            <Button onClick={handleCopy} variant="outline">{copied ? "Copied" : "Copy"}</Button>
+            <Button onClick={handleDownload}>Download .md</Button>
+          </DialogFooter>
+        ) : null}
       </DialogContent>
     </Dialog>
   )

@@ -140,7 +140,7 @@ async function openSingle(view: "list" | "detail") {
 
   act(() => trigger.focus())
   fireEvent.click(trigger)
-  const dialog = await waitFor(() => screen.getByRole("alertdialog", { name: "Withdraw mitigation" }))
+  const dialog = await waitFor(() => screen.getByRole("alertdialog", { name: /^Withdraw the rule for / }))
 
   return { trigger, dialog }
 }
@@ -150,7 +150,7 @@ async function openBulk(count = 2) {
   const trigger = screen.getByRole("button", { name: `Withdraw selected (${count})` })
   act(() => trigger.focus())
   fireEvent.click(trigger)
-  const dialog = await waitFor(() => screen.getByRole("alertdialog", { name: "Withdraw selected mitigations" }))
+  const dialog = await waitFor(() => screen.getByRole("alertdialog", { name: /^Withdraw (the selected rule|\d+ rules)\?$/ }))
 
   return { trigger, dialog }
 }
@@ -211,14 +211,15 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
     expect(dialog).toHaveTextContent("Router convergence and traffic filtering are not verified here")
     const reason = within(dialog).getByLabelText("Withdrawal reason")
     fireEvent.change(reason, { target: { value: "attack resolved" } })
-    const submit = within(dialog).getByRole("button", { name: "Withdraw" })
+    const submit = within(dialog).getByRole("button", { name: "Withdraw rule" })
     fireEvent.click(submit)
     fireEvent.click(submit)
     await waitFor(() => expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toHaveLength(1))
     expect(dialog).toBeVisible()
-    expect(submit).toBeDisabled()
+    // Not `disabled`: the button keeps the focus while the request runs.
+    expect(submit).toHaveAttribute("aria-disabled", "true")
     expect(reason).toBeDisabled()
-    const cancel = within(dialog).getByRole("button", { name: "Cancel" })
+    const cancel = within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ })
     expect(cancel).toBeDisabled()
     expect(within(dialog).getByRole("status")).toHaveTextContent("Waiting for local withdrawal completion")
     fireEvent.click(cancel)
@@ -249,14 +250,14 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
       const { dialog } = await openSingle(view)
       const reason = within(dialog).getByLabelText("Withdrawal reason")
       fireEvent.change(reason, { target: { value: "attack resolved" } })
-      fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+      fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
       await act(async () => {})
       expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toHaveLength(1)
-      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
+      expect(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ })).toBeDisabled()
 
       await act(() => vi.advanceTimersByTimeAsync(60_000 - 1))
       expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument()
-      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
+      expect(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ })).toBeDisabled()
 
       await act(() => vi.advanceTimersByTimeAsync(1))
       const alert = await waitFor(() => within(dialog).getByRole("alert"))
@@ -264,8 +265,8 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
       expect(alert).not.toHaveTextContent(/failed|withdrawn/i)
       expect(alert).toHaveTextContent("Checking the current withdrawal state")
       expect(reason).toBeEnabled()
-      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled()
-      const submit = within(dialog).getByRole("button", { name: "Withdraw" })
+      expect(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ })).toBeEnabled()
+      const submit = within(dialog).getByRole("button", { name: "Withdraw rule" })
       expect(submit).toBeDisabled()
       fireEvent.click(submit)
       expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toHaveLength(1)
@@ -294,17 +295,17 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
     const { dialog } = await openSingle(view)
     const reason = within(dialog).getByLabelText("Withdrawal reason")
     fireEvent.change(reason, { target: { value: "attack resolved" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     const alert = await waitFor(() => within(dialog).getByRole("alert"))
     expect(alert).toHaveTextContent("No response arrived from the controller. The outcome is unknown for 1 target in this attempt.")
     expect(alert).not.toHaveTextContent(/unexpected|json|failed|withdrawn/i)
-    expect(within(dialog).getByRole("button", { name: "Withdraw" })).toBeDisabled()
-    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled()
+    expect(within(dialog).getByRole("button", { name: "Withdraw rule" })).toBeDisabled()
+    expect(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ })).toBeEnabled()
     expect(reason).toBeEnabled()
 
     await act(async () => freshRead.resolve())
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("Withdrawal state unknown: the controller could not be read."))
-    expect(within(dialog).getByRole("button", { name: "Withdraw" })).toBeDisabled()
+    expect(within(dialog).getByRole("button", { name: "Withdraw rule" })).toBeDisabled()
   })
 
   it("announces a not-saved rejection and preserves the reason for a retry", async () => {
@@ -316,14 +317,14 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
     const { dialog } = await openSingle(view)
     const reason = within(dialog).getByLabelText("Withdrawal reason")
     fireEvent.change(reason, { target: { value: "false positive" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     const alert = await waitFor(() => within(dialog).getByRole("alert"))
     expect(alert).toHaveTextContent("Speaker reply lost")
     expect(alert).toHaveTextContent("This attempt saved no withdrawal and sent no delete")
     expect(reason).toHaveValue("false positive")
     expect(reason).toBeEnabled()
     expect(refreshes(view)).toBe(0)
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     expect(bodies("POST", `/v1/mitigations/${targets[0].mitigation_id}/withdraw`)).toEqual([
       { reason: "false positive" },
@@ -334,10 +335,10 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
   it.each(["Cancel", "Escape"])("allows explicit %s before submission and restores focus", async (action) => {
     await renderView(view)
     const { trigger, dialog } = await openSingle(view)
-    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus())
+    await waitFor(() => expect(within(dialog).getByLabelText("Withdrawal reason")).toHaveFocus())
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "cancelled reason" } })
 
-    if (action === "Cancel") fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    if (action === "Cancel") fireEvent.click(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ }))
     else fireEvent.keyDown(dialog, { key: "Escape" })
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     await waitFor(() => expect(trigger).toHaveFocus())
@@ -352,7 +353,7 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
     await renderView(view)
     const { trigger, dialog } = await openSingle(view)
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack ended" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     serveWithdrawnAfter(Promise.resolve())
     await act(async () => pending.resolve())
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
@@ -373,7 +374,7 @@ describe.each(["list", "detail"] as const)("%s single withdrawal confirmation", 
     serveWithdrawnAfter(refresh.promise)
     const { trigger, dialog } = await openSingle(view)
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack ended" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await act(async () => pending.resolve())
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
 
@@ -411,7 +412,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
     controller.route("GET", readPath(view), () => failure(500, "unavailable"))
     const { dialog } = await openSingle(view)
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
 
     if (view === "list") {
@@ -445,9 +446,9 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
     controller.route("GET", detailPath, () => failure(500, "unavailable"))
     const { dialog } = await openSingle("list")
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("Withdrawal state unknown: the controller could not be read."))
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
 
     const row = screen.getByRole("link", { name: targets[0].victim_ip }).closest("tr")
@@ -477,7 +478,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
     await waitFor(() => expect(controller.calls("GET", detailPath)).toHaveLength(1))
     controller.route("GET", detailPath, () => json({ ...targets[0], withdrawal_pending: pendingMeta }))
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "resolved" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
 
     try {
       await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
@@ -509,7 +510,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
     try {
       const { dialog } = await openSingle(view)
       fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-      fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+      fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
       await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
       await waitFor(() => expect(reads).toBe(2))
     } finally {
@@ -599,7 +600,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
     controller.route("GET", detailPath, () => freshRead.promise.then(() => json(pendingRow)))
     const { dialog } = await openSingle("list")
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("Checking the current withdrawal state"))
 
     await act(async () => freshRead.resolve())
@@ -677,7 +678,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
     expect(bodies("POST", "/v1/mitigations/withdraw")[1].mitigation_ids).toEqual([targets[1].mitigation_id])
     expect(within(dialog).getByRole("list", { name: "Withdrawal results" })).toHaveTextContent("Completed locally")
     expect(within(dialog).getByRole("alert")).toHaveTextContent("Withdrawal state unknown for 1 target")
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
   })
 
@@ -713,7 +714,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/mitigations", () => failure(500, "unavailable"))
     const { dialog } = await openSingle("list")
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
 
     const row = screen.getByRole("link", { name: targets[0].victim_ip }).closest("tr")
@@ -743,7 +744,7 @@ describe("pending and unknown withdrawal outcomes", { timeout: 10_000 }, () => {
 
     const { dialog } = await openSingle(view)
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-    const submit = within(dialog).getByRole("button", { name: "Withdraw" })
+    const submit = within(dialog).getByRole("button", { name: "Withdraw rule" })
     fireEvent.click(submit)
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("not saved"))
     expect(submit).toBeEnabled()
@@ -772,15 +773,15 @@ describe("withdrawal recovery by ID", { timeout: 10_000 }, () => {
     const { dialog } = await openSingle(view)
     const reason = within(dialog).getByLabelText("Withdrawal reason")
     fireEvent.change(reason, { target: { value: "false positive" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("Withdrawal state unknown: the controller could not be read."))
-    expect(within(dialog).getByRole("button", { name: "Withdraw" })).toBeDisabled()
+    expect(within(dialog).getByRole("button", { name: "Withdraw rule" })).toBeDisabled()
 
     failRead = false
     await act(() => vi.advanceTimersByTimeAsync(5000))
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("The mitigation is still active and no withdrawal is pending."))
     expect(reason).toHaveValue("false positive")
-    const retry = within(dialog).getByRole("button", { name: "Withdraw" })
+    const retry = within(dialog).getByRole("button", { name: "Withdraw rule" })
     expect(retry).toBeEnabled()
     fireEvent.click(retry)
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
@@ -798,18 +799,18 @@ describe("withdrawal recovery by ID", { timeout: 10_000 }, () => {
     controller.route("GET", detailPath, () => freshRead.promise.then(() => json(targets[0])))
     const { dialog } = await openSingle("list")
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("Checking the current withdrawal state"))
 
     await act(() => vi.advanceTimersByTimeAsync(5000))
     expect(screen.queryByRole("link", { name: targets[0].victim_ip })).not.toBeInTheDocument()
     expect(dialog).toBeVisible()
-    expect(within(dialog).getByRole("button", { name: "Withdraw" })).toBeDisabled()
+    expect(within(dialog).getByRole("button", { name: "Withdraw rule" })).toBeDisabled()
 
     await act(async () => freshRead.resolve())
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("The mitigation is still active and no withdrawal is pending."))
     expect(dialog).toBeVisible()
-    expect(within(dialog).getByRole("button", { name: "Withdraw" })).toBeEnabled()
+    expect(within(dialog).getByRole("button", { name: "Withdraw rule" })).toBeEnabled()
   })
 
   it("keeps the single confirmation actionable when its row leaves the current page", async () => {
@@ -823,7 +824,7 @@ describe("withdrawal recovery by ID", { timeout: 10_000 }, () => {
     await waitFor(() => expect(screen.queryByRole("link", { name: targets[0].victim_ip })).not.toBeInTheDocument())
 
     expect(within(dialog).queryByText("This mitigation is no longer active.")).not.toBeInTheDocument()
-    const submit = within(dialog).getByRole("button", { name: "Withdraw" })
+    const submit = within(dialog).getByRole("button", { name: "Withdraw rule" })
     expect(submit).toBeEnabled()
     fireEvent.click(submit)
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
@@ -836,9 +837,9 @@ describe("withdrawal recovery by ID", { timeout: 10_000 }, () => {
     controller.route("GET", detailPath, () => json({ mitigation_id: targets[0].mitigation_id }))
     const { dialog } = await openSingle("list")
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("the controller could not be read"))
-    expect(within(dialog).getByRole("button", { name: "Withdraw" })).toBeDisabled()
+    expect(within(dialog).getByRole("button", { name: "Withdraw rule" })).toBeDisabled()
   })
 
   it("keeps the dialog blocked on an explicit unknown by-ID read and closes on a later terminal read", async () => {
@@ -856,11 +857,11 @@ describe("withdrawal recovery by ID", { timeout: 10_000 }, () => {
     controller.route("GET", detailPath, () => json(fresh))
     const { dialog } = await openSingle("list")
     fireEvent.change(within(dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw rule" }))
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent(
       "Withdrawal state unknown: the controller did not report whether a withdrawal is pending.",
     ))
-    expect(within(dialog).getByRole("button", { name: "Withdraw" })).toBeDisabled()
+    expect(within(dialog).getByRole("button", { name: "Withdraw rule" })).toBeDisabled()
 
     fresh = { ...targets[0], status: "expired", withdrawal_pending: null }
     await act(() => vi.advanceTimersByTimeAsync(5000))
@@ -885,17 +886,17 @@ describe("withdrawal recovery by ID", { timeout: 10_000 }, () => {
     controller.route("GET", detailPath, () => firstRead.promise)
     const first = await openSingle("list")
     fireEvent.change(within(first.dialog).getByLabelText("Withdrawal reason"), { target: { value: "attack resolved" } })
-    fireEvent.click(within(first.dialog).getByRole("button", { name: "Withdraw" }))
+    fireEvent.click(within(first.dialog).getByRole("button", { name: "Withdraw rule" }))
     await waitFor(() => expect(within(first.dialog).getByRole("alert")).toHaveTextContent("Checking the current withdrawal state"))
-    fireEvent.click(within(first.dialog).getByRole("button", { name: "Cancel" }))
+    fireEvent.click(within(first.dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ }))
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     await waitFor(() => expect(screen.getAllByRole("button", { name: "Withdraw mitigation" })).toHaveLength(1))
 
     const second = await openSingle("list")
-    expect(second.dialog).toHaveTextContent(targets[1].dst_prefix)
+    expect(second.dialog).toHaveTextContent(targets[1].victim_ip)
     await act(async () => firstRead.resolve(json({ ...targets[0], status: "withdrawn" })))
-    await waitFor(() => expect(screen.getByRole("alertdialog")).toHaveTextContent(targets[1].dst_prefix))
-    expect(within(second.dialog).getByRole("button", { name: "Withdraw" })).toBeDisabled()
+    await waitFor(() => expect(screen.getByRole("alertdialog")).toHaveTextContent(targets[1].victim_ip))
+    expect(within(second.dialog).getByRole("button", { name: "Withdraw rule" })).toBeDisabled()
   })
 
   it("rechecks bulk unknown targets by ID, isolates a failed read and resolves on a later read", async () => {
@@ -946,8 +947,8 @@ describe.each(["list", "detail"] as const)("source-only %s confirmation", { time
     const { dialog } = await openSingle(view)
 
     expect(within(dialog).getByText("TRANSIT · VPNv4 · RD 64500:40 · RT 64500:777")).toBeVisible()
-    expect(within(dialog).getByText("198.51.100.0/24")).toBeVisible()
-    expect(dialog).toHaveTextContent("(discard).")
+    expect(dialog).toHaveAccessibleName("Withdraw the rule for traffic from 198.51.100.0/24?")
+    expect(dialog).toHaveTextContent(/Drop .* from 198\.51\.100\.0\/24 to any destination in VPN TRANSIT/)
 
     if (view === "detail") {
       expect(screen.queryByRole("button", { name: "Report" })).not.toBeInTheDocument()
@@ -984,7 +985,7 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
     await renderView("list")
     const { trigger, dialog } = await openBulk(2)
     expect(dialog.contains(document.activeElement)).toBe(true)
-    expect(dialog).toHaveTextContent("Request withdrawal of 2 FlowSpec rules")
+    expect(dialog).toHaveTextContent("Withdraw 2 rules?")
     expect(dialog).toHaveTextContent("Router convergence and traffic filtering are not verified here")
 
     const list = within(dialog).getByRole("list", { name: "Selected mitigations" })
@@ -1017,12 +1018,13 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
     await renderView("list")
     const { dialog } = await openBulk(12)
 
-    expect(dialog).toHaveTextContent("Request withdrawal of 12 FlowSpec rules")
+    expect(dialog).toHaveTextContent("Withdraw 12 rules?")
     const list = within(dialog).getByRole("list", { name: "Selected mitigations" })
     expect(list).toHaveAttribute("tabindex", "0")
     expect(list.className).toContain("overflow-y-auto")
     expect(within(dialog).getByRole("button", { name: "Withdraw 12" })).toBeVisible()
-    expect(dialog.className).toContain("overflow-hidden")
+    expect(dialog.className).toContain("overflow-y-auto")
+    expect(dialog.querySelector('[data-slot="alert-dialog-footer"]')?.className).toContain("sticky")
   })
 
   it("keeps the opened snapshot and marks changed or ended rows after a refresh", async () => {
@@ -1103,7 +1105,7 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /Withdraw selected/ })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Withdraw mitigation" })).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Mitigate now" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Add a custom rule" })).not.toBeInTheDocument()
   })
 
   it.each([502, 504])("treats HTTP %i as an outcome unknown and does not label it failed or withdrawn", async (status) => {
@@ -1223,11 +1225,11 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Withdraw 2" }))
       await act(async () => {})
       expect(bodies("POST", "/v1/mitigations/withdraw")).toHaveLength(1)
-      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
+      expect(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ })).toBeDisabled()
 
       await act(() => vi.advanceTimersByTimeAsync(66_000 - 1))
       expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument()
-      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
+      expect(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ })).toBeDisabled()
 
       await act(() => vi.advanceTimersByTimeAsync(1))
       const alert = await waitFor(() => within(dialog).getByRole("alert"))
@@ -1236,7 +1238,7 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
       const results = within(dialog).getByRole("list", { name: "Withdrawal results" })
       expect(results).toHaveTextContent("Outcome unknown")
       expect(results).not.toHaveTextContent(/Not saved:|Completed locally|withdrawn/i)
-      expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled()
+      expect(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ })).toBeEnabled()
       const retry = within(dialog).getByRole("button", { name: "Retry unknown (2)" })
       expect(retry).toBeDisabled()
       fireEvent.click(retry)
@@ -1402,9 +1404,10 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
     fireEvent.click(submit)
     await waitFor(() => expect(bodies("POST", "/v1/mitigations/withdraw")).toHaveLength(1))
     expect(dialog).toBeVisible()
-    expect(submit).toBeDisabled()
+    // Not `disabled`: the button keeps the focus while the request runs.
+    expect(submit).toHaveAttribute("aria-disabled", "true")
     expect(reason).toBeDisabled()
-    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeDisabled()
+    expect(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ })).toBeDisabled()
     fireEvent.keyDown(dialog, { key: "Escape" })
     expect(dialog).toBeVisible()
     await act(async () => pending.resolve({
@@ -1466,9 +1469,9 @@ describe("bulk withdrawal confirmation", { timeout: 10_000 }, () => {
   it.each(["Cancel", "Escape"])("allows explicit %s and returns focus without submitting", async (action) => {
     await renderView("list")
     const { trigger, dialog } = await openBulk()
-    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Cancel" })).toHaveFocus())
+    await waitFor(() => expect(within(dialog).getByLabelText("Withdrawal reason")).toHaveFocus())
 
-    if (action === "Cancel") fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    if (action === "Cancel") fireEvent.click(within(dialog).getByRole("button", { name: /^(Keep rules?|Close)$/ }))
     else fireEvent.keyDown(dialog, { key: "Escape" })
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
     await waitFor(() => expect(trigger).toHaveFocus())

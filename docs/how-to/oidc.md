@@ -201,7 +201,7 @@ step 2, then **repeat them after step 3**.
    disable the user.** Make sure the issuer uses the change. Directory sync, caches
    and existing sign-ins at the issuer can delay it. Otherwise the person can
    sign in again.
-2. In prefixd, open **Administration → Users → Directory accounts** and delete the
+2. In prefixd, open **Settings → Access → Directory accounts** and delete the
    account. This ends all its sessions on every controller that shares the
    database. Sign-ins that started before the deletion cannot use the account. If
    the account is not listed, or is already deleted, go on to the next step.
@@ -222,7 +222,7 @@ step 2, then **repeat them after step 3**.
    prefixdctl tokens list --created-by oidc:ACCOUNT-ID
    ```
 
-   Look for the same ID under **Created by** in **Admin → Users** or
+   Look for the same ID under **Created by** in **Settings → Access** or
    `prefixdctl operators list`, or in `created_by` from `GET /v1/operators`.
    For each local account you find, and each account whose password the person
    knew or could have changed, look for the accounts and tokens **it** created.

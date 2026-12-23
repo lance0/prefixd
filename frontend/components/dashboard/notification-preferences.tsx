@@ -10,7 +10,7 @@ import { Save } from "lucide-react"
 import { ErrorState, LoadingRows } from "@/components/dashboard/states"
 import { useNotificationPreferences } from "@/hooks/use-api"
 import { serverErrors, updateNotificationPreferences } from "@/lib/api"
-import { toast } from "sonner"
+import { toast } from "@/components/ui/toast"
 
 // guardrail.rejected is never emitted, so it is not offered.
 // mitigation.escalated was removed: the controller omits it when preferences
@@ -68,11 +68,11 @@ export function NotificationPreferencesPanel() {
       })
       await mutate()
       setDirty(false)
-      toast.success("Notification preferences saved")
+      toast.success("Notification preferences saved", { subject: "notifications" })
     } catch (e) {
       const error = e instanceof Error ? e : new Error("Failed to save preferences")
 
-      toast.error(serverErrors(error).join("; "))
+      toast.error(serverErrors(error).join("; "), { subject: "notifications" })
     } finally {
       setSaving(false)
     }

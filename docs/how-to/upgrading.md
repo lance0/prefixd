@@ -455,7 +455,7 @@ stop the controller first, back up with `pg_dump`, restore into a fresh 16 or
 
 For support, include **Controller version** and **Controller build** from
 `prefixdctl status`, or the **Version** and **Build** rows in
-**Administration → Status**, plus `prefixdctl version` for the local CLI.
+**Settings → System**, plus `prefixdctl version` for the local CLI.
 Include the channel, short commit and dirty state, even when unknown. Do not
 send environment dumps, paths, tokens or credentials. The build is
 self-reported. Verify the signed release and artifact digests
@@ -1680,7 +1680,7 @@ intent only; inspect mitigation and export evidence for current enforcement.
 <!-- The advisory check reads level-three headings of the form “vX.Y.Z → X.Y.Z”.
 Keep old anchors, but start a superseded procedure's first paragraph with “Skip ”. -->
 
-In **Administration → Status**, choose **Check for updates**, or run
+In **Settings → System**, choose **Check for updates**, or run
 [`prefixdctl update check`](../reference/cli.md). Both compare the controller's
 reported version with the latest stable release on GitHub. They do not check
 the dashboard, CLI or speaker version. A matching number does not prove that
@@ -5217,7 +5217,7 @@ It also fails a `degraded` status that shows no cause it knows. The lease is
 present only with leased FlowSpec or leased blackholes, as in the shipped
 rustbgpd configuration; GoBGP and unleased deployments have none. When it is
 present and `has_leased_intent` is true, its `state` must be `live` and
-`renewal_overdue` false. **Administration → Status** in the dashboard shows
+`renewal_overdue` false. **Settings → System** in the dashboard shows
 the status, version and POP, but not the mode, backend or lease.
 
 `no_established_peer` means the speaker holds the rule, but no router peer

@@ -1931,14 +1931,14 @@ still extend it.
 Changing or removing `mode` needs a reload, not a restart. Without `mode`, a
 playbook enforces.
 
-**In the dashboard**, **Configuration → Playbooks** has a **Mode** choice for
+**In the dashboard**, **Playbooks** has a **Mode** choice for
 each playbook: **Observe** or **Enforce**. A new playbook starts at **Observe**
 and an existing one keeps its mode. Every save sends `mode` for every playbook.
 Admins see the choice; Operators and Viewers see the mode and the **Observe**
 badge but cannot change it. The page counts the playbooks that observe only
 and says that prefixd records what an observing playbook would have done with
-live reports, for now only in the API. The Administration **Status** tab lists observing
-playbooks from health detail. The page and **Mitigate now** say that the first
+live reports, for now only in the API. **Settings → System** lists observing
+playbooks from health detail. The page and **Add rule** say that the first
 enforced match wins.
 
 The YAML editor writes `mode` for every loaded playbook. An edited entry
@@ -1970,7 +1970,7 @@ event ID. If the enforced playbook now covers an existing one, the controller
 refuses the save and the dashboard shows its message. The sample preview lists
 observing playbooks separately and marks a trial `too_large` only when its
 rules exceed the 256-rule preview limit; other refusals show their reason.
-**Mitigate now** skips observing playbooks and says when only an observing
+**Add rule** skips observing playbooks and says when only an observing
 playbook matches; it does not prefill from one. When a match changes and no
 enforced playbook supplies an action, the action must be chosen. A refresh
 leaves the fields in place and blocks checks and creation until the vector is
@@ -2080,7 +2080,7 @@ A draft gets the same checks as a save, so a draft that a save would refuse is
 refused here with the same errors. Try a sample just below each floor as well,
 and one for every playbook you moved.
 
-**In the dashboard**, open **Configuration → Playbooks → Test a sample attack**.
+**In the dashboard**, open **Playbooks → Test a sample attack**.
 
 1. Choose **Your draft**, which is exactly what **Save all** or **Apply** would
    send, or **Loaded playbooks**. Operators can't save playbooks, so they test

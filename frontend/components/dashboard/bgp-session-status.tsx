@@ -181,7 +181,7 @@ export function BgpSessionStatus() {
             : ""
 
   return (
-    <section aria-label="Speaker and controller health" className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-md border bg-card px-4 py-3 text-sm">
+    <section aria-label="Speaker and controller health" className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-xl bg-card px-4 py-3 text-sm ring-1 ring-foreground/10">
       <div className="flex items-center gap-2">
         <span className="text-muted-foreground">Backend</span>
         <span className="font-medium">{observed ? observed.speaker?.backend ?? "Unknown backend" : "Unavailable"}</span>
@@ -206,7 +206,7 @@ export function BgpSessionStatus() {
             aria-expanded={peersOpen}
             aria-controls={peersOpen ? peersId : undefined}
             onClick={() => setPeersOpen(open => !open)}
-            className="inline-flex items-center gap-1 rounded-sm border px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="inline-flex min-h-6 items-center gap-1 rounded-sm border px-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <ChevronDown className={cn("size-3.5 motion-safe:transition-transform", peersOpen && "rotate-180")} aria-hidden="true" />
             {peersOpen ? "Hide peers" : "Show peers"}{peerCount > 0 ? ` (${peerCount})` : ""}

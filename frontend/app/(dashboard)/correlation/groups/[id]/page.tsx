@@ -24,7 +24,7 @@ function statusLabel(status: string, corroborated: boolean) {
   return corroborated ? "Corroborated" : "Open"
 }
 
-const back = { href: "/correlation", label: "Correlation" }
+const back = { href: "/correlation/groups", label: "Signal groups" }
 
 export default function SignalGroupDetailPage({
   params,

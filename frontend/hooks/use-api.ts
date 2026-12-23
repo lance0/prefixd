@@ -4,6 +4,7 @@ import { useEffect, useState } from "react"
 import useSWR, { useSWRConfig, type ScopedMutator } from "swr"
 import useSWRInfinite from "swr/infinite"
 import * as api from "@/lib/api"
+import { recordControllerTime } from "@/lib/controller-clock"
 
 const REFRESH_INTERVAL = 5000 // 5 seconds
 
@@ -108,7 +109,10 @@ export type SpeakerRoutesSnapshot = api.SpeakerRoutesResponse & { requestedAt: n
 export async function fetchSpeakerRoutesSnapshot(): Promise<SpeakerRoutesSnapshot> {
   const requestedAt = performance.now()
 
-  return { ...await api.getSpeakerRoutes(), requestedAt }
+  const routes = await api.getSpeakerRoutes()
+  recordControllerTime(routes.read_at, requestedAt)
+
+  return { ...routes, requestedAt }
 }
 
 /** The evidence ladder passes a slower interval; the inventory view keeps the default. */
@@ -203,10 +207,11 @@ export function usePops() {
   )
 }
 
-export function useEvents(params?: Parameters<typeof api.getEvents>[0]) {
-  const key = params ? ["events", JSON.stringify(params)] : "events"
-  
-  const fetcher = () => api.getEvents(params)
+/** `null` skips the request. */
+export function useEvents(params?: Parameters<typeof api.getEvents>[0] | null) {
+  const key = params === null ? null : params ? ["events", JSON.stringify(params)] : "events"
+
+  const fetcher = () => api.getEvents(params ?? undefined)
 
   return useSWR(key, fetcher, {
     refreshInterval: REFRESH_INTERVAL,
@@ -224,18 +229,6 @@ export function useAuditLog(params?: Parameters<typeof api.getAuditLog>[0] | nul
     refreshInterval: REFRESH_INTERVAL,
     revalidateOnFocus: true,
   })
-}
-
-// Parallel fetch all dashboard data in one request (async-parallel pattern)
-export function useDashboard() {
-  return useSWR(
-    "dashboard",
-    api.getDashboardData,
-    {
-      refreshInterval: REFRESH_INTERVAL,
-      revalidateOnFocus: true,
-    }
-  )
 }
 
 // Operator management (admin only); `enabled: false` skips the request for other roles.
@@ -327,19 +320,6 @@ export function useConfigPlaybooks(enabled = true) {
   )
 }
 
-export function useTimeseries(metric?: string, range?: string, bucket?: string) {
-  const key = ["timeseries", metric || "mitigations", range || "24h", bucket || "1h"]
-
-  return useSWR(
-    key,
-    () => api.getTimeseries({ metric, range, bucket }),
-    {
-      refreshInterval: 30000,
-      revalidateOnFocus: true,
-    }
-  )
-}
-
 export function useAlertingConfig() {
   return useSWR(
     "alerting-config",
@@ -373,6 +353,9 @@ export function useNotificationPreferences() {
 }
 
 // Signal Groups (Correlation Engine)
+
+/** The open groups, which the shell and the Groups page share. More than this many are not counted. */
+export const OPEN_GROUPS = { status: "open", limit: 1000 }
 
 export function useSignalGroups(params?: {
   status?: string
@@ -452,12 +435,6 @@ export function useCorrelationConfig() {
       revalidateOnFocus: true,
     }
   )
-}
-
-export function useOpenSignalGroupCount() {
-  const { data } = useSignalGroups({ status: "open", limit: 1 })
-
-  return data?.count ?? 0
 }
 
 /** Admin only; `null` skips the request for other roles. */

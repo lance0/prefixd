@@ -26,12 +26,12 @@ function NativeSelect({
         data-slot="native-select"
         data-size={size}
         data-placeholder={value === '' ? '' : undefined}
-        className="border-input-border data-[placeholder]:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 dark:bg-input/30 dark:hover:bg-input/50 h-9 w-full min-w-0 appearance-none truncate rounded-md border bg-transparent py-1.5 pr-9 pl-3 text-sm shadow-xs transition-[color,box-shadow] outline-none select-none focus-visible:ring-[3px] disabled:cursor-not-allowed data-[size=sm]:h-8 data-[size=sm]:py-1"
+        className="border-input-border data-[placeholder]:text-muted-foreground aria-invalid:border-destructive h-9 w-full min-w-0 appearance-none truncate rounded-lg border bg-transparent py-1.5 pr-8 pl-3 text-sm outline-none select-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/40 max-md:h-10 max-md:text-base dark:bg-foreground/4 disabled:cursor-not-allowed data-[size=sm]:h-8 data-[size=sm]:py-1"
         value={value}
         {...props}
       />
       <ChevronDownIcon
-        className="pointer-events-none absolute top-1/2 right-3 size-4 -translate-y-1/2 text-muted-foreground opacity-50 select-none"
+        className="pointer-events-none absolute top-1/2 right-2.5 size-4 -translate-y-1/2 text-muted-foreground select-none"
         aria-hidden="true"
         data-slot="native-select-icon"
       />

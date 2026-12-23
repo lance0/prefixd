@@ -3,7 +3,7 @@ import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { FlowSpecRuleDialog } from "@/components/dashboard/flowspec-rule-dialog"
 import { FENCE_LOST_MESSAGE, parseFlowSpecAdmissionPreview, previewFlowSpecAdmission, STANDBY_MESSAGE } from "@/lib/api"
-import { json, renderApp, settle, useFakeController } from "./support/fake-controller"
+import { inToast, json, renderApp, settle, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -153,7 +153,7 @@ describe("optional controller admission check", () => {
   it("shows the exact server police rate alongside its readable shorthand", async () => {
     controller.route("POST", "/v1/mitigations/preview", () => json({ ...result, candidate: { ...result.candidate, action: { action_type: "police", rate_bps: 1048576 } } }))
     await openForm()
-    await choose(screen.getByRole("combobox", { name: "Action" }), "police")
+    await choose(screen.getByRole("combobox", { name: "Action" }), "Limit (police)")
     fill(/^Rate/, "1048576")
     fireEvent.click(screen.getByRole("button", { name: "Check admission" }))
     const region = screen.getByRole("region", { name: "Controller admission" })
@@ -198,7 +198,7 @@ describe("optional controller admission check", () => {
     await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/unowned"))
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
     expect(controller.calls("POST", "/v1/mitigations/preview")).toHaveLength(1)
-    expect(await screen.findByText("Destination belongs to no customer; rule saved")).toBeInTheDocument()
+    expect(await screen.findByText("Destination belongs to no customer; rule saved", inToast)).toBeInTheDocument()
     expect(screen.queryByText("Rule created")).not.toBeInTheDocument()
   })
 
@@ -319,7 +319,7 @@ describe("optional controller admission check", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create rule" }))
     fireEvent.click(await screen.findByRole("button", { name: "Create anyway" }))
     await waitFor(() => expect(view.router.push).toHaveBeenCalledWith("/mitigations/both"))
-    expect(await screen.findByText("Rule intent saved; announcement unconfirmed and destination belongs to no customer")).toBeInTheDocument()
+    expect(await screen.findByText("Rule intent saved; announcement unconfirmed and destination belongs to no customer", inToast)).toBeInTheDocument()
     expect(screen.queryByText("Rule created")).not.toBeInTheDocument()
   })
 
