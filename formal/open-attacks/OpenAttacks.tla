@@ -435,8 +435,10 @@ SeeEarlyEnd == ~(/\ s.unb[2].done /\ ~s.unb[1].done /\ \A a \in Two : s.att[a].a
 Lands(op) == s.sent.op = op /\ s'.sent = Unsent /\ s'.rule # s.rule
 SeeRenewalWaits == [][~(Lands("unban") /\ s.job.k = "renew" /\ s.job.r \in SentRules /\ s'.rule[s.job.r] # s.rule[s.job.r])]_s
 SeeUnbanWaits == [][~(Lands("renew") /\ s.job.k = "unban" /\ s.sent.r \in s.job.plan)]_s
-SeeTwoStores == ~(s.sent.op = "store" /\ s.shape.second = 1 /\ \E a \in Two \ {s.sent.x} : Stored(a))
-SeeTwoLinks == ~(s.sent.op = "link" /\ \E r \in Rules \ {s.sent.r} : Live(r) /\ s.rule[s.sent.r].st = "none")
+SeeTwoStores == [][~(s.sent.op = "store" /\ s'.sent = s.sent /\ s.shape.second = 1
+                     /\ \E a \in Two \ {s.sent.x} : ~Stored(a) /\ s'.att[a].ans = "missing")]_s
+SeeTwoLinks == [][~(s.sent.op = "link" /\ s'.sent = s.sent /\ s.rule[s.sent.r].st = "none"
+                    /\ \E r \in Rules \ {s.sent.r} : s.rule[r].st = "none" /\ s'.rule[r].st = "live")]_s
 SeeUnbanAgain == [][~(s.job.k = "unban" /\ s'.job.k = "unban" /\ s'.job.plan # s.job.plan)]_s
 SeeLateRenewal == [][~(Lands("renew") /\ s.now >= s.rule[s.sent.r].dl /\ s.sent.dl > s.now)]_s
 
