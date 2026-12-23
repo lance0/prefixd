@@ -16,7 +16,7 @@ fn loaded(tweak: impl FnOnce(&mut Settings, &mut Playbooks)) -> Fixture {
     })
 }
 
-async fn post(f: &Fixture, path: &str, body: Value, status: StatusCode) -> Value {
+pub(super) async fn post(f: &Fixture, path: &str, body: Value, status: StatusCode) -> Value {
     let response = crate::api::create_test_router(f.state.clone())
         .oneshot(
             Request::post(path)

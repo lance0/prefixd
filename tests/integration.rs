@@ -5064,7 +5064,7 @@ async fn notification_preferences_strip_removed_mute_and_refuse_it_on_put() {
     // A save from the sanitized GET output replaces the legacy row and keeps
     // the other mutes and quiet hours.
     let updated = serde_json::json!({
-        "muted_events": ["mitigation.created", "mitigation.expired"],
+        "muted_events": ["mitigation.created", "mitigation.expired", "event.not_owned"],
         "quiet_hours_start": 22,
         "quiet_hours_end": 6,
     });
@@ -5080,7 +5080,11 @@ async fn notification_preferences_strip_removed_mute_and_refuse_it_on_put() {
         .unwrap();
     assert_eq!(
         persisted.muted_events,
-        vec!["mitigation.created", "mitigation.expired"]
+        vec![
+            "mitigation.created",
+            "mitigation.expired",
+            "event.not_owned"
+        ]
     );
     assert_eq!(persisted.quiet_hours_start, Some(22));
     assert_eq!(persisted.quiet_hours_end, Some(6));

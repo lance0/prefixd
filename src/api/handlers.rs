@@ -2228,6 +2228,7 @@ async fn handle_ban_with_adapter(
         };
         state.observer.queue_ban(turn.clone(), ban);
     }
+    let mut notify_not_owned = false;
     if trace.stored {
         if let Some(record) = &mut record {
             if let Some(reason) = &mut record.outcome_reason {
@@ -2242,10 +2243,14 @@ async fn handle_ban_with_adapter(
                 && record.outcome == EventOutcome::NotOwned
             {
                 crate::observability::metrics::count_not_owned(&event.source);
+                notify_not_owned = true;
             }
         }
     }
     drop(mitigation_guard);
+    if notify_not_owned {
+        state.alerting.read().await.notify_not_owned(event);
+    }
     // A refusal before storage leaves no event row, so the detector may retry
     // the same event ID (ADR 033); the audit entry is its only record.
     if let Some(error) = error
@@ -8764,6 +8769,7 @@ playbooks:
     }
 
     mod add_window;
+    mod not_owned;
     mod observe;
     mod preview;
     mod waiting;

@@ -290,6 +290,8 @@ destinations:
 `mitigation.created` triggers an incident whose deduplication key is the
 mitigation ID. `mitigation.withdrawn` and `mitigation.expired` resolve it with
 the same key, so include all three events or incidents stay open.
+`event.not_owned` groups warnings by network and detector. The deduplication
+key stays the same across restarts. Close the incident by hand.
 `event.outgoing_only` triggers an incident whose deduplication key is the
 stored event ID and has no resolve; close it by hand. `events_url` defaults to
 `https://events.pagerduty.com/v2/enqueue`. An account
@@ -322,6 +324,8 @@ Opsgenie's close API, using the same alias. It never creates an alert, so a
 destination whose filter lists only withdrawal or expiry opens no alerts at
 all. To alert only on new mitigations, send only `mitigation.created` there.
 
+`event.not_owned` uses the same network and detector key as PagerDuty for
+its alias. Close the alert by hand.
 `event.outgoing_only` creates an alert whose alias is the stored event ID and
 is never closed by prefixd; close it by hand.
 
@@ -425,6 +429,21 @@ prefixd sends these events:
 | `mitigation.withdrawn` | An operator withdraws a mitigation, a detector sends an unban, a safelist addition withdraws one, or the controller completes a pending withdrawal. |
 | `mitigation.expired` | A mitigation's TTL expires and the controller withdraws it. Expiry needs the running controller. |
 | `event.outgoing_only` | A detector reported a ban as outgoing only, so the controller stored it without a rule. Sent when a new report is stored; a duplicate sends nothing. A lost database reply can lose the alert. |
+| `event.not_owned` | A stored ban matched no customer. No rule was created. The warning names the address, network, detector and reported rates. |
+
+For `event.not_owned`, check the address against customer inventory. Add
+missing coverage, or mute reports for the address at the detector if it
+isn't yours. A personal notification mute doesn't change shared destinations.
+
+The first confirmed ban starts one hour of silence for the same detector
+and IPv4 /24 or IPv6 /48. IPv4-mapped addresses use the IPv4 /24. Repeats
+do not extend the hour. Only a matching destination starts the window;
+failed delivery still counts. Reload keeps the last 4,096 network and source
+pairs in memory. A new pair at capacity evicts the oldest. Eviction or a
+restart can allow an earlier warning, but resending a completed event ID
+from the same source never sends another. A lost database reply can lose
+a warning. The events list and `prefixd_events_not_owned_total` still
+record repeated bans independently of alert suppression.
 
 Filters still accept `config.reloaded` and `guardrail.rejected` so
 configuration files written by older releases keep loading, but prefixd sends
@@ -438,10 +457,8 @@ not filter values either; a file or editor save that lists them is refused
 with guidance to set [`operations: true`](#send-operational-incidents)
 instead.
 
-A destination with an explicit `events` list receives no `event.outgoing_only`
-alert until that list includes it. A destination without an explicit list
-follows the top-level `events` list, so an explicit top-level list also needs
-it; an empty or absent list matches it.
+Add `event.outgoing_only` and `event.not_owned` separately to explicit
+`events` lists to receive those warnings.
 
 A destination with a nonempty `events` list receives only those events. A
 destination whose list is absent or empty, including `events: []`, uses the
@@ -605,6 +622,7 @@ details.
 | `mitigation.withdrawn` | Mitigation Withdrawn | info | `Withdrawn discard for 203.0.113.10` |
 | `mitigation.expired` | Mitigation Expired | info | `TTL expired for 203.0.113.10 (udp_flood)` |
 | `event.outgoing_only` | Outgoing-only Report | warning | `Outgoing-only report from fastnetmon for 203.0.113.10: <reason>. Some detectors, such as FastNetMon Community, report this host once and stay silent until its ban ends, so a later incoming attack may go unreported.` |
+| `event.not_owned` | Uncovered Address | warning | `No customer covers 203.0.113.10 in 203.0.113.0/24. Report from fastnetmon: 100000 pps, 1000000000 bps. Add the address to inventory or mute it at the detector if it is not yours. Further reports for this network from this source stay silent for one hour.` |
 | `operations.degraded` | Operations Degraded | warning | `Operations degraded at iad1: pending withdrawals` |
 | `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1` |
 
