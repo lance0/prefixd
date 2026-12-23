@@ -724,8 +724,13 @@ failed startup read fails startup with the storage error before any renewal,
 like the other startup checks. Reads after startup keep the margin
 above, including for already-past expiries, and a read or leased write with
 active intent resumes renewal at once. A standby seeds the same way and reads
-leased intent on the reconciliation interval so a failover follows the same
-bound. Health reports `speaker.lease.renew_until` and
+leased intent on the reconciliation interval. Each controller uses its own
+last observation. If the database fails before a standby sees a shorter
+unban hold, the original deadline can still govern renewal. The same applies
+if an uncertain commit lands after a later inventory read. Allow the margin
+and one more lease after that original deadline, plus RIB queue lag
+([ADR 036, section 5](../adr/036-unban-hold.md#5-bounds)).
+Health reports `speaker.lease.renew_until` and
 `renewal_stopped: "ttl_bound"`; the full rule is in
 [ADR 003](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls).
 
@@ -1039,7 +1044,7 @@ rows: a future latest expiry uses the margin, an already-past latest expiry
 stops renewal at once, and an empty set stops renewal until a read or leased
 write confirms active intent. Reads after startup keep the margin above, so the
 bound does not reset on restart. A standby seeds the same way and reads leased
-intent to follow the same bound
+intent independently. Its last read can still show the pre-deferral deadline
 ([ADR 003](../adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)).
 Adds, deletes and re-adds stay fenced. A reply past the deadline counts as a failed renewal.
 An in-time reply for a superseded generation records its RPC outcome but cannot
