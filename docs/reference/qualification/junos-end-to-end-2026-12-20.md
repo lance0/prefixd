@@ -10,6 +10,12 @@ Every claim is scoped to the versions and topology below. Traffic was at most
 10.5 Mbit/s through a virtual PFE. This says nothing about hardware, TCAM, scale,
 throughput or other Junos releases.
 
+> **Note added 2026-12-22:** vJunos-router 25.4R1.12 is affected by the
+> Junos FlowSpec flaws that Juniper published on 2026-10-14
+> ([JSA112187](https://supportportal.juniper.net/JSA112187)). See the
+> [fixed releases](../../how-to/juniper.md#junos-flowspec-flaws-october-2026).
+> The results below are unchanged. No crash was recorded, which is no sign of safety.
+
 ## Setup
 
 | Item | Value |

@@ -41,12 +41,66 @@ show chassis network-services
 
 | Look for | Why |
 | --- | --- |
-| Junos 21.2R1 or later | The router configuration uses `drop-excess`, which [Juniper added in 21.2](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/statement/prefix-limit-edit-protocols-bgp.html). Juniper does not say whether that covers FlowSpec from the start, and we tested only 25.4R1 |
+| A Junos release with the [October 2026 fixes](#junos-flowspec-flaws-october-2026) | 21.2R1 or later is **not** enough by itself: many later releases are affected too. 21.2 is only where [Juniper added `drop-excess`](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/statement/prefix-limit-edit-protocols-bgp.html), which the router configuration uses. Juniper does not say whether that covers FlowSpec from the start. Only 25.4R1 was tested |
 | MPC line cards | We found no Juniper statement that older DPC cards apply FlowSpec. Treat them as unknown |
 | `Enhanced-IP` mode, for IPv6 | Juniper supports the [IPv6 protocol match](https://networkingdocs.hpe.com/documentation/en_US/junos/topics/reference/configuration-statement/flow-ipv6-edit-routing-options.html), which prefixd uses, only on MPCs in this mode |
 
 **Do not change the mode just for this test.** The change
 [needs a reboot, and ordinary DPC cards do not work in that mode](https://networkingdocs.hpe.com/documentation/us/en/software/junos/chassis/topics/topic-map/chassis-guide-tm-config-ntwrk-srvics-mode.html).
+
+### Junos FlowSpec flaws, October 2026
+
+Checked on 2026-12-22. **Upgrade the router before you open the session.** On
+2026-10-14 Juniper published [JSA112187](https://supportportal.juniper.net/JSA112187).
+Four of its flaws let a BGP neighbor harm the router through FlowSpec.
+Juniper lists **no workaround** for any of them.
+
+| Flaw | Applies when | Effect |
+| --- | --- | --- |
+| [CVE-2026-101990](https://www.cve.org/CVERecord?id=CVE-2026-101990), critical (9.8) | The router re-advertises FlowSpec routes | The routing process crashes. On Junos OS the neighbor may also run code |
+| [CVE-2026-102178](https://www.cve.org/CVERecord?id=CVE-2026-102178), critical (9.8) | The same, with BGP update threading on | The routing process crashes, or the neighbor takes over the routing engine |
+| [CVE-2026-101948](https://www.cve.org/CVERecord?id=CVE-2026-101948), high (7.5) | A FlowSpec import policy is used, **as in this guide**. On Junos OS only 25.2, 25.4 and 26.2 are listed | The routing process crashes |
+| [CVE-2026-101949](https://www.cve.org/CVERecord?id=CVE-2026-101949), high (7.5) | VPN FlowSpec is re-advertised and BMP post-policy RIB-out monitoring is on. This guide uses neither | The routing process crashes |
+
+First release in each branch that fixes all four:
+
+| Branch | Junos OS | Junos OS Evolved |
+| --- | --- | --- |
+| 23.2 | 23.2R2-S7.7 | 23.2R2-S7.7-EVO |
+| 23.4 | 23.4R2-S8.13 | 23.4R2-S8.11-EVO |
+| 24.2 | 24.2R2-S5.5 | 24.2R2-S5.6-EVO |
+| 24.4 | 24.4R2-S5 | 24.4R2-S5-EVO |
+| 25.2 | 25.2R2-S2 | 25.2R2-S2-EVO |
+| 25.4 | 25.4R1-S3 | 25.4R1-S3-EVO |
+| 26.2 | 26.2R1-S2 | 26.2R1-S2-EVO |
+
+- Releases before 23.2 are affected and have no fix of their own. Move to a branch
+  in the table.
+- For 23.2, 23.4 and 24.2, compare the last number too. Juniper rebuilt those
+  releases, so an earlier build with the same `S` number is still affected.
+- Junos OS Evolved has fixes in 25.2X100-D35-EVO and 25.4X300-D40-EVO as well.
+  23.4X100-EVO is affected, and no fix is listed for it.
+
+This is a dated note, not a list that is kept current. Check Juniper's page for
+changes and newer advisories.
+
+**Before you open the session:**
+
+1. Compare `show version` with the table, and upgrade if your release is older.
+2. Cannot upgrade yet? Do not open the FlowSpec session on a production router. Run
+   prefixd in [dry run](../cookbook/dry-run-rollout.md) until then.
+3. Keep the import policy. It limits the speaker to rules for your own addresses, and
+   Juniper does not list removing it as a workaround.
+4. Check which other neighbors have `family inet flow` or `family inet6 flow`. The
+   `PREFIXD-OUT` policy only stops routes toward the speaker, not toward them. Turn
+   FlowSpec off where you do not need it. This lowers the exposure and does not
+   replace the upgrade.
+
+**The tested release is affected.** vJunos-router 25.4R1.12 is older than 25.4R1-S3.
+The tests recorded no crash, but they did not look for these flaws, so that is no
+sign of safety. No fixed release has been tested with this guide yet.
+
+### Check the router limit
 
 To check `drop-excess` on your release, type this in configuration mode. The `?` only
 lists the choices:
@@ -283,7 +337,9 @@ For IPv6, use `inet6flow.0` and `__flowspec_default_inet6__`.
 ### Check UDP discard with prefixd-router-check
 
 This optional check is for **vJunos-router 25.4R1.12**, not a physical MX
-or the ping example above. It reads both global FlowSpec families on one
+or the ping example above. That release is [affected by the October 2026
+flaws](#junos-flowspec-flaws-october-2026), so use the check only in an
+isolated lab. It reads both global FlowSpec families on one
 direct external BGP session over IPv4. It checks whether Junos reports the
 rule in `dfwd` and the dynamic filter, not whether packets reached a receiver.
 It cannot distinguish two installations of the same rule.
