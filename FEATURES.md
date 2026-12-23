@@ -483,9 +483,10 @@ Every correlated mitigation includes a `correlation` field explaining the decisi
 
 ### Correlation Dashboard
 
-- **Signals tab** - Recent events with source, confidence, and group assignment
+- **Detectors** - One line per detector: its last report, how many reports in 24 hours, its weight in words, and whether it reports outgoing attacks. Tells a detector without reports from one that reports without being set up
+- **When detectors agree** - The common settings in one sentence, with the playbooks that have their own
 - **Attacks** - Signal groups with status, detectors, confidence and the time that is left for more reports, filtered by the server
-- **Config tab** - Visual correlation config editor with source weights
+- **Settings of a detector** - Role, weight and webhook, with a review before each save
 - **One attack** - What it still needs or why it got its rule, and what each report adds to the confidence
 - **Mitigation detail integration** - Correlation context section on mitigated IPs
 
