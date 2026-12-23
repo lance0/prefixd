@@ -211,7 +211,7 @@ function Access() {
         {!canManageIdentity ? <p className="border-b px-4 py-3 text-pretty text-muted-foreground">Creating or deleting an account and setting a password need a signed-in Admin session. Without one, use <span className="font-mono text-[13px]">prefixdctl operators</span> on the host of the controller.</p> : null}
         {people.data && people.error ? <Stale what="accounts" onRetry={() => { void people.mutate() }} /> : null}
         {!people.data ? (people.error ? <ErrorState title="The accounts could not be loaded" detail="Nothing about the accounts changed." onRetry={() => { void people.mutate() }} /> : <LoadingRows label="Loading operators" />)
-          : sorted.length === 0 ? <EmptyState title="No operators configured" description="Add an account to give someone access to this dashboard." />
+          : sorted.length === 0 ? <EmptyState title="No accounts" description="Add an account to give someone access to this dashboard." />
             : shownPeople.length === 0 ? <EmptyState title="No person matches" description={show === "idle" && q === "" ? "Each account has a sign-in recorded in the last 30 days, or is newer than that." : undefined} />
               : (
                 <Paged key={`${q} ${show}`} what="people" ids={shownPeople.map((one) => one.operator_id)}>

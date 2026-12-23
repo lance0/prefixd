@@ -311,7 +311,7 @@ function Message({ icon: Icon, isFailure = false, title, children, action }: { i
     <div role={isFailure ? "alert" : undefined} className="flex min-h-72 flex-col items-center justify-center px-6 py-10 text-center text-balance">
       <Icon aria-hidden="true" className={cn("size-5", isFailure ? "text-destructive" : "text-muted-foreground")} />
       <p className="mt-3 font-medium">{title}</p>
-      {children ? <p className="mt-1 max-w-[56ch] text-muted-foreground">{children}</p> : null}
+      {children ? <p className="mt-1 max-w-[56ch] text-muted-foreground first-letter:uppercase">{children}</p> : null}
       {action ? <div className="mt-4">{action}</div> : null}
     </div>
   )

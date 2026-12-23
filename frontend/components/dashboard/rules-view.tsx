@@ -172,7 +172,7 @@ function Rules() {
         {pops.length > 1 || values.pop || popsError ? <SelectFilter label="Location" value={values.pop} options={[{ value: "", label: "All locations" }, ...pops.map((value) => ({ value, label: value }))]} rest={popsError ? "The locations could not be read" : undefined} onChange={(pop) => change({ pop })} /> : null}
       </Filters>
       {canWithdraw ? bulk.above : null}
-      <DiversionsUnknownNotice className="text-warning" />
+      {rows.length > 0 ? <DiversionsUnknownNotice className="text-warning" /> : null}
       <List
         name={values.status === "active" ? "active rules" : "rules"} list={{ ...list, rows: list.rows && rows }} columns={COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={isFiltered ? clear : null}
         picking={canWithdraw ? picking : undefined}
