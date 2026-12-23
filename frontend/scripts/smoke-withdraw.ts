@@ -42,6 +42,7 @@ interface SmokeReceipt {
   pending_dialog_verified?: boolean
   operation_id?: string
   keyboard_rule_opened?: boolean
+  keyboard_escape_returned_row?: boolean
   keyboard_extend_audit_id?: string
   keyboard_withdraw_audit_id?: string
   status?: "passed" | "failed"
@@ -270,7 +271,7 @@ async function run() {
       const uncovered = hit === null || hit === element || element.contains(hit) || hit.contains(element)
       const inDialog = element.closest('[role="dialog"], [role="alertdialog"]') !== null
 
-      return { tag: element.tagName, id: element.id, label, visible, outlined, uncovered, inDialog }
+      return { tag: element.tagName, id: element.id, dataItem: element.getAttribute("data-item"), label, visible, outlined, uncovered, inDialog }
     })
   }
 
@@ -294,8 +295,27 @@ async function run() {
     throw new Error(`${reason}: target control was not reached by ${key}`)
   }
 
-  stage = "keyboard search and open rule"
+  stage = "keyboard search closes back to the Rules row"
   const keyboardMitigation = await read<Mitigation>(`/mitigations/${keyboardMitigationId}`)
+  await ui.keyboard.press("g")
+  await ui.keyboard.press("m")
+  await ui.waitForURL((url) => url.origin === origin && url.pathname === "/mitigations")
+  await ui.locator('[role="region"][aria-label="Active rules"] table').waitFor()
+  const rowFocus = await tabUntil("a Rules row", (focus) => focus.tag === "BUTTON" && focus.dataItem === keyboardMitigationId)
+  assert(rowFocus.label.includes(keyboardMitigation.victim_ip))
+  await ui.keyboard.press("Control+k")
+  const escapeSearch = ui.getByRole("dialog", { name: "Search", exact: true })
+  await escapeSearch.waitFor()
+  await assertFocus("search opened on the Rules row")
+  await ui.keyboard.press("Escape")
+  await escapeSearch.waitFor({ state: "hidden" })
+  await ui.waitForFunction((id) => document.activeElement?.getAttribute("data-item") === id, keyboardMitigationId)
+  const returnedFocus = await assertFocus("after closing search with Escape")
+  assert.equal(returnedFocus.dataItem, keyboardMitigationId)
+  assert(returnedFocus.label.includes(keyboardMitigation.victim_ip), "focus did not return to the Rules row")
+  receipt.keyboard_escape_returned_row = true
+
+  stage = "keyboard search and open rule"
   assert.equal(keyboardMitigation.mitigation_id, keyboardMitigationId)
   assert.equal(keyboardMitigation.status, "active")
   await ui.keyboard.press("Control+k")
