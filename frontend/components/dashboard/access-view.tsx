@@ -54,7 +54,7 @@ export function AccessView() {
         {!settled ? <LoadingRows label="Loading who has access" rows={5} />
           : apiOnly ? <EmptyState title="Client certificates give the access" description="This controller has no accounts for the dashboard and takes no tokens. Its settings say which certificates it trusts." />
             : role === undefined ? <ErrorState title="Who has access could not be read" detail="The controller did not say who may see it. The page tries again by itself." />
-              : <EmptyState title="Only an admin can see who has access" description={`You are signed in as ${operator?.username ?? "somebody"}, ${role === "operator" ? "an operator" : "a viewer"}. An admin also changes passwords and roles.`} />}
+              : <EmptyState title="Only an admin can see who has access" description={`You are signed in as ${operator?.username ?? "somebody"}, ${role === "operator" ? "an operator" : "a viewer"}. An admin also sets passwords.`} />}
       </Card>
     </div>
   )
