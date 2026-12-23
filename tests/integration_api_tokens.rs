@@ -385,6 +385,23 @@ async fn a_missing_credential_is_refused_before_the_body_is_read() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+
+    let unwatched = bearer(&credentials.repo.mint_token_for_test(
+        "unwatched",
+        TokenScope::Ingest,
+        Some("unwatched"),
+    ));
+    let headers = [("authorization", unwatched.as_str())];
+    assert_eq!(
+        send_watched(
+            &credentials.app,
+            "post",
+            "/v1/detectors/heartbeat",
+            &headers
+        )
+        .await,
+        (StatusCode::FORBIDDEN, false)
+    );
 }
 
 /// Every documented `/v1` operation refuses an ingest token with 403 before it

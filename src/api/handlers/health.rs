@@ -722,7 +722,7 @@ pub async fn health_detail(
     let lease = state.lease.as_ref().map(|lease| lease.health());
     let mut reasons = Vec::new();
     // Finish all asynchronous reads before sampling the common response epoch.
-    // Reload takes the correlation and playbooks guards in this order.
+    // Reload holds the playbooks and correlation guards at once, so this never does.
     let correlation = state.correlation_config.read().await;
     let open_attacks = OpenAttackSettings {
         sources: correlation.reports_end_by_source(),
