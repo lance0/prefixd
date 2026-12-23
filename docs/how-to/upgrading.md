@@ -94,6 +94,10 @@ upgrading. Manual rules on port 0 remain allowed.
 Upgrade the controller before relying on confirmation in the dashboard or
 `prefixdctl`. Run `prefixd --check --config <dir>` and inspect stored safelist
 entries too. Startup warns but still loads a valid empty inventory.
+A standby imports its `prefixd.yaml` safelist only when it takes over. Check
+each standby's file before deployment: an extra prefix can exempt a whole
+customer then. After import, prefixd checks coverage again before becoming
+active. A warning or an unavailable check does not block takeover.
 
 Alert on exit 12 from `prefixdctl reload` or `prefixdctl safelist add`, or
 HTTP `409 protection_loss_unconfirmed`. Both commands require an Admin token

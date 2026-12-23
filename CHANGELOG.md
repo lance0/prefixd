@@ -1079,6 +1079,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   covers all targets together. Unconfirmed withdrawals return
   `503 withdrawal_incomplete` and reconciliation retries pending operations.
   A completion COMMIT in progress can still hold the lock past the response.
+- **Standby takeover warns about lost customer protection.** After importing
+  the configured safelist, prefixd checks for customers whose addresses are
+  fully exempt in either address family. An unavailable check only logs a warning.
 - **Lost safelist COMMIT replies answer `500 mutation_outcome_unknown`.**
   Adding or removing a safelist entry now distinguishes a lost COMMIT reply
   from a failure before commit, which stays `500 internal_error`. The dashboard

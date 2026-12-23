@@ -30,14 +30,15 @@ pub(crate) struct UnprotectedWindow {
 }
 
 impl UnprotectedWindow {
-    /// `customers` has every open attack that needs attention now, from one
-    /// complete read.
+    /// `customers` has the open attacks that need attention now. Without `complete`
+    /// some can be missing, so what was told stays told.
     pub(crate) fn notify(
         &mut self,
         alerting: &Arc<AlertingService>,
         pop: &str,
         dry_run: bool,
         customers: HashMap<Option<String>, Vec<AttackRow>>,
+        complete: bool,
         now: DateTime<Utc>,
     ) {
         // An attack counts as told once a destination took the message into its
@@ -45,7 +46,7 @@ impl UnprotectedWindow {
         if !alerting.has_any_recipient(&AlertEventType::AttackUnprotected) {
             return;
         }
-        for (customer, attacks) in self.due(customers, now) {
+        for (customer, attacks) in self.due(customers, complete, now) {
             let alert = warning(pop, customer.as_deref(), &attacks).mark_dry_run(dry_run);
             if alerting.notify(alert) {
                 self.mark(customer, &attacks);
@@ -56,11 +57,14 @@ impl UnprotectedWindow {
     fn due(
         &mut self,
         mut customers: HashMap<Option<String>, Vec<AttackRow>>,
+        complete: bool,
         now: DateTime<Utc>,
     ) -> Vec<(Option<String>, Vec<AttackRow>)> {
         let at = Instant::now();
-        let open: HashSet<Uuid> = customers.values().flatten().map(|a| a.event_id).collect();
-        self.told.retain(|(id, _)| open.contains(id));
+        if complete {
+            let open: HashSet<Uuid> = customers.values().flatten().map(|a| a.event_id).collect();
+            self.told.retain(|(id, _)| open.contains(id));
+        }
         self.sent.retain(|_, sent| at.duration_since(*sent) < QUIET);
 
         for attacks in customers.values_mut() {
@@ -213,6 +217,11 @@ mod tests {
         let slack = crate::alerting::slack::build_payload(&alert, None).to_string();
         assert!(alert.message.len() < 3000, "{}", alert.message.len());
         assert!(slack.contains("60 open attacks at iad1"));
+        let opsgenie = crate::alerting::opsgenie::build_payload(&alert.mark_dry_run(true));
+        let title = opsgenie["message"].as_str().unwrap();
+        assert!(title.starts_with("Dry Run: Attack Without a Rule: \u{20ac}"));
+        assert!((128..=130).contains(&title.len()), "{title}");
+        assert_eq!(opsgenie["details"]["customer_id"], long);
 
         let short: Vec<_> = (0..12).map(|index| attack(index, "udp_flood")).collect();
         let alert = warning("iad1", None, &short);
@@ -232,7 +241,7 @@ mod tests {
             customers: HashMap<Option<String>, Vec<AttackRow>>,
             now: DateTime<Utc>,
         ) -> usize {
-            let due = self.due(customers, now);
+            let due = self.due(customers, true, now);
             for (customer, attacks) in &due {
                 self.mark(customer.clone(), attacks);
             }
@@ -268,7 +277,7 @@ mod tests {
         let mut window = UnprotectedWindow::default();
         let mut pass = || {
             let customers = HashMap::from([(None, vec![attack(1, "x")])]);
-            window.notify(&alerting, "iad1", false, customers, Utc::now());
+            window.notify(&alerting, "iad1", false, customers, true, Utc::now());
             std::mem::take(&mut *alerting.lock_notified()).len()
         };
         let (first, second) = (fill(0), fill(1));

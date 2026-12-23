@@ -589,13 +589,12 @@ pub trait RepositoryTrait: Send + Sync {
         now: DateTime<Utc>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
-    /// Rules that open attacks of `pop` and `mode` received after `opened_after`
-    /// lost since `since`: how many, and the `limit` that ended last.
+    /// Rules that attacks of `pop`, open under `policy`, lost since `since`: how
+    /// many, and the `limit` that ended last.
     async fn lost_rules(
         &self,
         pop: &str,
-        mode: crate::config::OperationMode,
-        opened_after: DateTime<Utc>,
+        policy: &crate::domain::AttackPolicy,
         since: DateTime<Utc>,
         now: DateTime<Utc>,
         limit: u32,
