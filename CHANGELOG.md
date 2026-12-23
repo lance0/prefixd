@@ -336,6 +336,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Walk an attack from report to review](docs/cookbook/attack-to-review.md).**
+  The new cookbook recipe follows one detector report through the rule, speaker
+  and peer export evidence, extension, confirmed withdrawal, audit, address
+  history, incident report, pending withdrawal and speaker-down recovery. Its
+  [dated receipt](docs/reference/qualification/attack-to-review-2026-12-23.md)
+  records the run on the rustbgpd profile with an FRR lab peer.
 - **Protection loss review.** Reload reports addresses and customers gained
   and lost by family. Startup, health detail and `--check` warn about empty
   inventory and customers fully covered by the safelist.
