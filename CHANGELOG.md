@@ -1125,6 +1125,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dashboard search keeps the keyboard focus.** The search field now shows that
+  it has the focus. Closing the search returns to where it was opened, and after
+  opening a result the focus is on the Search button.
 - **Remote rustbgpd connections recover after a silent network drop.**
   HTTP/2 keepalive lets the next lease renewal open a fresh HTTPS connection.
   Check [proxy ping limits](docs/reference/speaker-backends.md#remote-mtls).
