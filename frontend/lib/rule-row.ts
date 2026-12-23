@@ -99,14 +99,19 @@ const VECTORS = new Map([
   ["ack_flood", "ACK flood"], ["icmp_flood", "ICMP flood"], ["unknown", "Unknown attack"],
 ])
 
+/** The kinds of attack that a list can be filtered by. */
+export const VECTOR_OPTIONS = [{ value: "", label: "All attacks" }, ...Array.from(VECTORS, ([value, label]) => ({ value, label }))]
+
 export const vectorName = (vector: string) => VECTORS.get(vector) ?? vector.replaceAll("_", " ")
 
 const PROTOCOLS = new Map([[1, "ICMP"], [6, "TCP"], [17, "UDP"], [47, "GRE"], [50, "ESP"], [58, "ICMPv6"]])
 
+export const protocolName = (protocol: number) => PROTOCOLS.get(protocol) ?? `Protocol ${protocol}`
+
 /** What the rule matches, in as few words as a table cell has room for. `ruleWords` is the whole sentence. */
 export function matchWords(rule: Mitigation): string {
   if (rule.action_type === "blackhole") return "All traffic"
-  const name = rule.protocol === null ? "Any protocol" : PROTOCOLS.get(rule.protocol) ?? `Protocol ${rule.protocol}`
+  const name = rule.protocol === null ? "Any protocol" : protocolName(rule.protocol)
   const ports = rule.dst_ports.length > 3 ? `${rule.dst_ports.length} ports` : rule.dst_ports.join(", ")
   const more = rule.src_prefix || rule.src_ports?.length || rule.fragment || rule.packet_length || rule.tcp_flags?.set?.length || rule.tcp_flags?.not_set?.length || rule.vpn_scope
 

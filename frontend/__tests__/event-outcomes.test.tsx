@@ -1,11 +1,11 @@
 import { choose } from "./support/native-select"
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react"
-import { SWRConfig } from "swr"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { beforeEach, describe, expect, it } from "vitest"
 import { EventsContentLive } from "@/components/dashboard/events-content-live"
-import { EventOutcomePill, eventOutcomeTone } from "@/components/dashboard/status-pill"
 import { EVENT_OUTCOMES, type Event } from "@/lib/api"
-import { json, renderApp, useFakeController } from "./support/fake-controller"
+import { outcomeOf, OUTCOMES, REPORT_CSV, reportCsvRow } from "@/lib/report"
+import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { itemButton, itemIds, windowWidth } from "./support/list-page"
 
 const controller = useFakeController()
 
@@ -24,7 +24,8 @@ const rows: Event[] = [
 ]
 
 beforeEach(() => {
-  vi.stubGlobal("matchMedia", vi.fn((media: string) => ({ media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })))
+  signIn(controller, "credentials", operatorResponse("operator"))
+  windowWidth(1440)
 
   controller.route("GET", "/v1/events", ({ query }) => {
     const outcomes = query.get("outcome")?.split(",")
@@ -35,16 +36,26 @@ beforeEach(() => {
 })
 
 function renderEvents() {
-  return renderApp(<SWRConfig value={{ dedupingInterval: 0 }}><EventsContentLive /></SWRConfig>, { withoutAuth: true })
+  return renderApp(<EventsContentLive />)
+}
+
+const rowOf = (id: string) => itemButton(id).closest("tr")!
+const details = () => within(screen.getByRole("complementary", { name: "Details" }))
+
+async function openReport(id: string) {
+  await waitFor(() => itemButton(id))
+  fireEvent.click(itemButton(id))
+
+  return details()
 }
 
 describe("event outcomes", () => {
   it.each([
-    ["mitigated", { omitted: [9], refused: [1, 3, 5], unknown: [80] }, ["Omitted by policy: 9", "Refused: 1, 3, 5", "Unknown (server error): 80"]],
-    ["extended", { omitted: [], refused: [123], unknown: [] }, ["Refused: 123"]],
-    ["dry_run", { omitted: [80, 90], refused: [], unknown: [] }, ["Omitted by policy: 80, 90"]],
-    ["failed", { omitted: [], refused: [], unknown: [443] }, ["Unknown (server error): 443"]],
-  ] as const)("shows recorded port gaps for %s without interpreting outcome text", async (outcome, coverage, labels) => {
+    ["mitigated", { omitted: [9], refused: [1, 3, 5], unknown: [80] }, ["Left out by the playbook: 9", "Refused: 1, 3, 5", "Unknown, after a server error: 80"], "Rule added, not for all ports"],
+    ["extended", { omitted: [], refused: [123], unknown: [] }, ["Refused: 123"], "Rule extended, not for all ports"],
+    ["dry_run", { omitted: [80, 90], refused: [], unknown: [] }, ["Left out by the playbook: 80, 90"], "Dry run, not for all ports"],
+    ["failed", { omitted: [], refused: [], unknown: [443] }, ["Unknown, after a server error: 443"], "Failed, ports unknown"],
+  ] as const)("shows recorded port gaps for %s without interpreting outcome text", async (outcome, coverage, labels, marker) => {
     const events = [
       { ...rows[0], outcome, port_coverage: coverage, outcome_reason: "Controller explanation" },
       { ...rows[1], port_coverage: null, outcome_reason: "destination ports: created [80], refused [443]" },
@@ -54,85 +65,108 @@ describe("event outcomes", () => {
 
     controller.route("GET", "/v1/events", () => json({ events, count: events.length, has_more: false, next_cursor: null }))
     renderEvents()
-    await screen.findByText("Controller explanation")
-    const [, affected, unknown, legacy, complete] = screen.getAllByRole("row")
-    const marker = outcome === "failed" ? "Port gaps" : "Partial port coverage"
-    expect(within(affected).getByText(marker)).toBeVisible()
+    const panel = await openReport(rows[0].event_id)
+    expect(within(rowOf(rows[0].event_id)).getAllByText(marker)[0]).toBeVisible()
 
-    for (const row of [unknown, legacy, complete]) {
-      expect(within(row).queryByText(/port gaps|port coverage/i)).not.toBeInTheDocument()
-    }
-
-    fireEvent.click(within(affected).getByRole("button", { name: "View event details" }))
-    const dialog = within(await screen.findByRole("dialog"))
-    expect(dialog.getByText("Controller explanation")).toBeVisible()
-    expect(dialog.getAllByText(/^(Omitted by policy|Refused|Unknown \(server error\)):/).map(el => el.textContent)).toEqual(labels)
+    for (const id of [rows[1].event_id, rows[2].event_id, "covered"]) expect(rowOf(id)).not.toHaveTextContent(/not for all ports|ports unknown/)
+    expect(panel.getByText("Controller explanation")).toBeVisible()
+    expect(panel.getAllByText(/^(Left out by the playbook|Refused|Unknown, after a server error):/).map(el => el.textContent)).toEqual(labels)
   })
 
   it.each(["safelisted", "guardrail_rejected", "conflict"] as const)("keeps %s port refusals in the detail only", async outcome => {
     const events = [{ ...rows[1], outcome, port_coverage: { omitted: [], refused: [53], unknown: [] } }]
     controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))
     renderEvents()
-    const details = await screen.findByRole("button", { name: "View event details" })
-    expect(screen.queryByText(/port gaps|port coverage/i)).not.toBeInTheDocument()
-    fireEvent.click(details)
-    expect(within(await screen.findByRole("dialog")).getByText("Refused: 53")).toBeVisible()
+    const panel = await openReport(rows[1].event_id)
+    expect(rowOf(rows[1].event_id)).not.toHaveTextContent(/ports/)
+    expect(panel.getByText("Refused: 53")).toBeVisible()
   })
 
   it("shows why each event did or did not mitigate", async () => {
     renderEvents()
-    await screen.findByRole("link", { name: "203.0.113.10" })
-    expect(screen.getByRole("columnheader", { name: "Outcome" })).toBeInTheDocument()
-    const [, mitigated, refused, paused, legacy] = screen.getAllByRole("row")
-    // A created mitigation is not proof of enforcement, so it is never shown as healthy.
-    expect(within(mitigated).getByText("Mitigation created")).toHaveAttribute("data-tone", "info")
-    expect(within(refused).getByText("Safelisted")).toHaveAttribute("data-tone", "warning")
-    expect(within(refused).getByText("guardrail violation: IP 203.0.113.11 is safelisted")).toBeInTheDocument()
-    // A ban that acted on nothing needs attention, and it is not a failure.
-    expect(within(paused).getByText("Automation paused")).toHaveAttribute("data-tone", "warning")
-    expect(within(paused).getByText("automatic mitigations were paused at this POP (pause revision 1)")).toBeInTheDocument()
-    expect(within(legacy).getByText("Outcome not recorded")).toHaveAttribute("data-tone", "neutral")
+    await waitFor(() => itemButton(rows[0].event_id))
+    expect(screen.getByRole("columnheader", { name: "Result" })).toBeInTheDocument()
 
-    fireEvent.click(within(mitigated).getByRole("button", { name: "View event details" }))
-    const dialog = await screen.findByRole("dialog", { name: "Event details" })
-    expect(within(dialog).getByText("Mitigation created")).toBeInTheDocument()
-    expect(within(dialog).getByRole("link", { name: "11111111-1111-1111-1111-111111111111" })).toHaveAttribute("href", "/mitigations/11111111-1111-1111-1111-111111111111")
+    for (const [row, label] of [[rows[0], "Rule added"], [rows[1], "Protected address"], [rows[2], "Automation was paused"], [rows[3], "Outcome not recorded"]] as const) {
+      expect(within(rowOf(row.event_id)).getAllByText(label).length).toBeGreaterThan(0)
+    }
+
+    let panel = await openReport(rows[1].event_id)
+    expect(panel.getByText("guardrail violation: IP 203.0.113.11 is safelisted")).toBeInTheDocument()
+    panel = await openReport(rows[2].event_id)
+    expect(panel.getByText("automatic mitigations were paused at this POP (pause revision 1)")).toBeInTheDocument()
+    panel = await openReport(rows[0].event_id)
+    expect(panel.getByText("A rule was added for this attack.")).toBeInTheDocument()
+    expect(panel.getByRole("link", { name: "11111111-1111-1111-1111-111111111111" })).toHaveAttribute("href", "/mitigations/11111111-1111-1111-1111-111111111111")
   })
 
   it("filters by outcome on the server and resets to the first page", async () => {
     renderEvents()
-    await screen.findByRole("link", { name: "203.0.113.10" })
-    expect(screen.getByRole("link", { name: "audit log" })).toHaveAttribute("href", "/audit-log")
-    await choose(screen.getByRole("combobox", { name: "Outcome" }), "Any refusal or failure")
-    await waitFor(() => expect(screen.queryByRole("link", { name: "203.0.113.10" })).not.toBeInTheDocument())
-    expect(screen.getByRole("link", { name: "203.0.113.11" })).toBeInTheDocument()
-    const query = controller.calls("GET", "/v1/events").at(-1)!.query
-    expect(query.get("outcome")).toBe("guardrail_rejected,safelisted,conflict,failed")
-    expect(query.has("cursor")).toBe(false)
+    await waitFor(() => expect(itemIds()).toHaveLength(4))
+    expect(screen.getByRole("link", { name: "Changes" })).toHaveAttribute("href", "/audit-log?action=reject")
+    const asked = () => controller.calls("GET", "/v1/events").at(-1)!.query
 
-    await choose(screen.getByRole("combobox", { name: "Outcome" }), "Automation paused")
-    await screen.findByRole("link", { name: "203.0.113.13" })
-    expect(controller.calls("GET", "/v1/events").at(-1)!.query.get("outcome")).toBe("paused")
+    for (const [name, outcome, row] of [
+      ["Any refusal or failure", "guardrail_rejected,safelisted,conflict,failed", rows[1]],
+      ["Automation was paused", "paused", rows[2]], ["Outcome not recorded", "not_recorded", rows[3]],
+    ] as const) {
+      await choose(screen.getByRole("combobox", { name: "Result" }), name)
+      await waitFor(() => expect(itemIds()).toEqual([row.event_id]))
+      expect(asked().get("outcome")).toBe(outcome)
+      expect(asked().has("cursor")).toBe(false)
+      expect(new URLSearchParams(window.location.search).get("outcome")).toBe(outcome)
+    }
 
-    await choose(screen.getByRole("combobox", { name: "Outcome" }), "Outcome not recorded")
-    await screen.findByRole("link", { name: "203.0.113.12" })
-    expect(controller.calls("GET", "/v1/events").at(-1)!.query.get("outcome")).toBe("not_recorded")
-
-    await choose(screen.getByRole("combobox", { name: "Outcome" }), "All outcomes")
-    // The unfiltered page is back; SWR may serve it from cache without a new request.
-    await screen.findByRole("link", { name: "203.0.113.10" })
-    expect(screen.getByRole("link", { name: "203.0.113.12" })).toBeInTheDocument()
+    await choose(screen.getByRole("combobox", { name: "Result" }), "All results")
+    await waitFor(() => expect(itemIds()).toHaveLength(4))
   })
 
-  it("maps every outcome to a labeled tone and unknown values to not recorded", () => {
-    expect(EVENT_OUTCOMES.map(eventOutcomeTone)).toEqual([
-      "info", "info", "info", "danger", "warning", "warning",
-      "neutral", "warning", "info", "danger", "danger", "neutral", "neutral", "neutral", "warning", "neutral",
+  it("has words for every outcome, offers each in the filter, and reads an unknown one as not recorded", async () => {
+    expect(EVENT_OUTCOMES.map((outcome) => outcomeOf({ outcome }).tone)).toEqual([
+      "muted", "muted", "muted", "bad", "warn", "warn", "warn", "warn", "muted", "bad", "bad", "muted", "muted", "muted", "warn", "muted",
     ])
     // The rule stays installed until the hold ends, so a deferral is neither a failure nor a withdrawal.
-    render(<EventOutcomePill outcome="unban_deferred" />)
-    expect(screen.getByText("Unban deferred")).toHaveAttribute("data-tone", "neutral")
-    render(<EventOutcomePill outcome="something_new" />)
-    expect(screen.getByText("Outcome not recorded")).toHaveAttribute("data-tone", "neutral")
+    expect(outcomeOf({ outcome: "unban_deferred" })).toMatchObject({ label: "Withdrawal held back", tone: "muted" })
+    expect(outcomeOf({ outcome: "something_new" as "failed" })).toBe(OUTCOMES.not_recorded)
+    // A rule that was added is no proof of enforcement, so nothing here may look good.
+    expect(Object.values(OUTCOMES).map(({ tone }) => tone)).not.toContain("ok")
+
+    renderEvents()
+    const options = within(await screen.findByRole("combobox", { name: "Result" })).getAllByRole<HTMLOptionElement>("option").map(({ value }) => value)
+    expect(options).toEqual(expect.arrayContaining([...EVENT_OUTCOMES]))
+  })
+
+  it("shows what an address sends for an outgoing attack, and that it has no rule on purpose", async () => {
+    const outgoing: Event = {
+      ...base, event_id: "outgoing", victim_ip: "203.0.113.30", bps: 2_000_000, pps: 300, outcome: "outgoing_only", outcome_reason: "outgoing attack: no rule is derived",
+      raw_details: { _prefixd: { direction: "outgoing", outgoing_bps: 1_500_000_000, outgoing_pps: 900_000 } },
+    }
+
+    controller.route("GET", "/v1/events", () => json({ events: [outgoing], count: 1, has_more: false, next_cursor: null }))
+    renderEvents()
+    const panel = await openReport("outgoing")
+    expect(within(rowOf("outgoing")).getAllByText(/^1.5.Gbps$/).length).toBeGreaterThan(0)
+    expect(rowOf("outgoing")).toHaveTextContent("Outgoing attack")
+    expect(rowOf("outgoing")).not.toHaveTextContent(/2.Mbps/)
+    expect(panel.getByText("The address sends this attack. It got no rule on purpose.")).toBeInTheDocument()
+    expect(panel.getByText("outgoing attack: no rule is derived")).toBeInTheDocument()
+    expect(panel.getByText("Reported as outgoing")).toBeInTheDocument()
+    expect(panel.getByText("Sends").closest("div")).toHaveTextContent(/1.5.Gbps.*900K.pps/)
+    expect(panel.getByText("Receives").closest("div")).toHaveTextContent(/2.Mbps.*300.pps/)
+
+    const row = Object.fromEntries(reportCsvRow(outgoing).map((value, index) => [REPORT_CSV[index], value]))
+    expect(row).toMatchObject({ bps: "2000000", pps: "300", outcome: "outgoing_only", action: "ban", direction: "outgoing", outgoing_bps: "1500000000", outgoing_pps: "900000" })
+    expect(reportCsvRow(rows[3])).toHaveLength(REPORT_CSV.length)
+  })
+
+  it("says what observing playbooks would have done, and when that is not readable", async () => {
+    const observed = { observation_id: "o", sequence: 1, playbook: "syn_flood_trial", result: "would_apply", reason: null, action_type: "police", rate_bps: 5_000_000 }
+    controller.route("GET", "/v1/playbooks/observations/rules", ({ query }) => query.get("event_id") === rows[0].event_id ? json({ observations: [observed] }) : json({ error: "no" }, 500))
+    renderEvents()
+    const panel = await openReport(rows[0].event_id)
+    expect(await panel.findByText("Observed only, nothing was done")).toBeInTheDocument()
+    expect(panel.getByText(/Would have limited it to 5.Mbps/)).toHaveTextContent("syn_flood_trial")
+    await openReport(rows[1].event_id)
+    expect(await panel.findByText("Whether a playbook observed this report could not be read.")).toBeInTheDocument()
   })
 })

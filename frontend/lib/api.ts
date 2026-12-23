@@ -776,6 +776,25 @@ export interface Event {
   outcome_mitigation_ids?: string[]
   /** Destination admission gaps. Null or absent means not recorded. */
   port_coverage?: { omitted: number[]; refused: number[]; unknown: number[] } | null
+  /** What the detector sent beside the fields above. `_prefixd` is the controller's own. */
+  raw_details?: JsonValue
+}
+
+export interface EventDirection {
+  direction: "incoming" | "outgoing"
+  /** What the address sends; `bps` and `pps` of the event are what it receives. Null when it was not reported. */
+  bps: number | null
+  pps: number | null
+}
+
+/** The direction of the attack, or null when the detector did not send it. */
+export function eventDirection({ raw_details: raw }: Pick<Event, "raw_details">): EventDirection | null {
+  const own = isRecord(raw) ? raw._prefixd : null
+
+  if (!isRecord(own) || (own.direction !== "incoming" && own.direction !== "outgoing")) return null
+  const rate = (value: JsonValue | undefined) => (typeof value === "number" ? value : null)
+
+  return { direction: own.direction, bps: rate(own.outgoing_bps), pps: rate(own.outgoing_pps) }
 }
 
 export const EVENT_OUTCOMES = [
@@ -2097,7 +2116,7 @@ export interface EventsResponse {
   has_more: boolean
 }
 
-export async function getEvents(params?: {
+export interface EventQuery {
   q?: string
   source?: string
   vector?: string
@@ -2107,7 +2126,9 @@ export async function getEvents(params?: {
   cursor?: string
   start?: string
   end?: string
-}): Promise<EventsResponse> {
+}
+
+export async function getEvents(params?: EventQuery): Promise<EventsResponse> {
   const searchParams = new URLSearchParams()
 
   if (params?.limit) searchParams.set("limit", params.limit.toString())
@@ -2127,42 +2148,48 @@ export async function getEvents(params?: {
   return fetchApi<EventsResponse>(`/v1/events${query ? `?${query}` : ""}`)
 }
 
-/** Live traversal, retained in memory; reject any incomplete or nonadvancing listing. */
-export async function getAllEvents(params: Omit<NonNullable<Parameters<typeof getEvents>[0]>, "limit" | "cursor">): Promise<Event[]> {
-  const rows: Event[] = []
+interface ExportPage<T> {
+  rows: T[]
+  next_cursor: string | null
+  has_more: boolean
+}
+
+/**
+ * Every page of a list that is ordered by time and ID, the newest first. A live traversal,
+ * retained in memory; rejects any incomplete or nonadvancing listing.
+ */
+async function getAllRows<T>(read: (cursor?: string) => Promise<ExportPage<T>>, name: string, keyOf: (row: T) => { time: string; id: string }): Promise<T[]> {
+  const rows: T[] = []
   const ids = new Set<string>()
   const cursors = new Set<string>()
   let cursor: string | undefined
   let previous: { millis: number; fraction: string; id: string } | undefined
 
   do {
-    const page = await getEvents({ ...params, limit: 1000, cursor })
+    const page = await read(cursor)
 
-    for (const event of page.events) {
+    for (const row of page.rows) {
+      const { time, id } = keyOf(row)
       // PostgreSQL timestamps retain microseconds that Date.parse alone would discard.
-      const position = {
-        millis: Date.parse(event.ingested_at),
-        fraction: (event.ingested_at.match(/\.(\d+)/)?.[1] ?? "").padEnd(9, "0"),
-        id: event.event_id,
-      }
+      const position = { millis: Date.parse(time), fraction: (time.match(/\.(\d+)/)?.[1] ?? "").padEnd(9, "0"), id }
 
       const advancing = !previous || position.millis < previous.millis ||
         (position.millis === previous.millis && (position.fraction < previous.fraction ||
           (position.fraction === previous.fraction && position.id < previous.id)))
 
-      if (!Number.isFinite(position.millis) || !advancing || ids.has(event.event_id)) {
-        throw new Error("Incomplete event export: duplicate or nonadvancing row")
+      if (!Number.isFinite(position.millis) || !advancing || ids.has(id)) {
+        throw new Error(`Incomplete ${name} export: duplicate or nonadvancing row`)
       }
 
-      ids.add(event.event_id)
-      rows.push(event)
+      ids.add(id)
+      rows.push(row)
       previous = position
     }
 
     if (!page.has_more) break
 
-    if (!page.events.length || !page.next_cursor || cursors.has(page.next_cursor)) {
-      throw new Error("Incomplete event export: invalid continuation")
+    if (!page.rows.length || !page.next_cursor || cursors.has(page.next_cursor)) {
+      throw new Error(`Incomplete ${name} export: invalid continuation`)
     }
 
     cursors.add(page.next_cursor)
@@ -2170,6 +2197,45 @@ export async function getAllEvents(params: Omit<NonNullable<Parameters<typeof ge
   } while (cursor)
 
   return rows
+}
+
+export function getAllEvents(params: Omit<EventQuery, "limit" | "cursor">): Promise<Event[]> {
+  return getAllRows(
+    async (cursor) => {
+      const { events, ...page } = await getEvents({ ...params, limit: 1000, cursor })
+
+      return { ...page, rows: events }
+    },
+    "event", (event) => ({ time: event.ingested_at, id: event.event_id }),
+  )
+}
+
+export function getAllAuditEntries(params: Omit<AuditQuery, "limit" | "cursor" | "include_actions">): Promise<AuditEntry[]> {
+  return getAllRows(
+    async (cursor) => {
+      const { entries, ...page } = await getAuditLog({ ...params, limit: 1000, cursor })
+
+      return { ...page, rows: entries }
+    },
+    "change", (entry) => ({ time: entry.timestamp, id: entry.audit_id }),
+  )
+}
+
+/** What a playbook that only observes would have done with a report. None of these rules exists. */
+export interface ObservedRule {
+  observation_id: string
+  sequence: number
+  playbook: string
+  result: "would_apply" | "refused" | "awaiting_corroboration" | "not_evaluated"
+  reason: string | null
+  action_type: Mitigation["action_type"] | null
+  rate_bps: number | null
+}
+
+export async function getObservedRules(eventId: string): Promise<ObservedRule[]> {
+  const { observations } = await fetchApi<{ observations: ObservedRule[] }>(`/v1/playbooks/observations/rules?${new URLSearchParams({ event_id: eventId })}`)
+
+  return observations
 }
 
 export interface AuditEntry {
@@ -2182,6 +2248,8 @@ export interface AuditEntry {
   target_type: string | null
   target_id: string | null
   details: AuditDetails
+  /** The address it is about, also when only its rule has it. Absent from older controllers. */
+  victim_ip?: string | null
 }
 
 /** Action-specific audit context. Fields the dashboard reads are typed; the rest render as JSON. */
@@ -2202,30 +2270,35 @@ export interface AuditResponse {
   count: number
   next_cursor: string | null
   has_more: boolean
+  /** The names of all actions in the log, when they were asked for. */
+  actions?: string[]
 }
 
-export async function getAuditLog(params?: {
-  limit?: number
-  cursor?: string
-  start?: string
-  end?: string
+export interface AuditQuery {
+  /** An address finds what is about it; other text is looked for in the names and IDs. */
+  q?: string
+  action?: string
+  actor_type?: string
+  actor_id?: string
+  operation_id?: string
+  victim_ip?: string
   /** Exact target filters, e.g. one mitigation's history. */
   target_type?: string
   target_id?: string
-}): Promise<AuditResponse> {
+  start?: string
+  end?: string
+  limit?: number
+  cursor?: string
+  /** Also answers with `actions`. It reads the whole log, so only the first page asks for it. */
+  include_actions?: boolean
+}
+
+export async function getAuditLog(params: AuditQuery = {}): Promise<AuditResponse> {
   const searchParams = new URLSearchParams()
 
-  if (params?.limit) searchParams.set("limit", params.limit.toString())
-
-  if (params?.target_type) searchParams.set("target_type", params.target_type)
-
-  if (params?.target_id) searchParams.set("target_id", params.target_id)
-
-  if (params?.cursor) searchParams.set("cursor", params.cursor)
-
-  if (params?.start) searchParams.set("start", params.start)
-
-  if (params?.end) searchParams.set("end", params.end)
+  for (const [name, value] of Object.entries(params)) {
+    if (value !== undefined && value !== false) searchParams.set(name, String(value))
+  }
 
   const query = searchParams.toString()
 
