@@ -193,10 +193,12 @@ Safety limits that prevent accidental broad impact.
 ### Example Configuration
 
 ```yaml
-guardrails:
-  require_ttl: true
+timers:
   min_ttl_seconds: 60
   max_ttl_seconds: 3600
+
+guardrails:
+  require_ttl: true
   dst_prefix_maxlen: 32      # /32 only for IPv4
   dst_prefix_maxlen_v6: 128  # /128 only for IPv6
   max_ports: 5

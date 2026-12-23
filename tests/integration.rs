@@ -1245,8 +1245,6 @@ fn test_settings() -> Settings {
         },
         guardrails: GuardrailsConfig {
             require_ttl: true,
-            min_ttl_seconds: Some(30),
-            max_ttl_seconds: Some(1800),
             max_lifetime_seconds: None,
             dst_prefix_minlen: 32,
             dst_prefix_maxlen: 32,
@@ -19230,8 +19228,8 @@ mod query_router_validator_boundaries {
 
     #[tokio::test]
     async fn playbook_ttl_edits_stop_at_the_admission_limits() {
-        let below = Some("is below guardrails.min_ttl_seconds 30");
-        let above = Some("exceeds guardrails.max_ttl_seconds 1800");
+        let below = Some("is below timers.min_ttl_seconds 30");
+        let above = Some("exceeds timers.max_ttl_seconds 1800");
         check_playbook_edits(
             (30, 1800),
             [
@@ -19254,8 +19252,8 @@ mod query_router_validator_boundaries {
     ) {
         let directory = tempfile::tempdir().unwrap();
         let mut settings = test_settings();
-        settings.guardrails.min_ttl_seconds = Some(min_ttl);
-        settings.guardrails.max_ttl_seconds = Some(max_ttl);
+        settings.timers.min_ttl_seconds = min_ttl;
+        settings.timers.max_ttl_seconds = max_ttl;
         let state = AppState::new(
             settings,
             test_inventory(),

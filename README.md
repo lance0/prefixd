@@ -112,7 +112,6 @@ administrator at a hidden password prompt and mints two API tokens into
 for `prefixdctl`, which reads it on stdin:
 
 ```bash
-curl http://localhost/v1/health
 scripts/compose-bootstrap.sh rustbgpd
 docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixdctl status < .prefixd/cli.token
 ```

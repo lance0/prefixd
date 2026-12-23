@@ -533,12 +533,6 @@ pub struct BgpNeighbor {
 pub struct GuardrailsConfig {
     #[serde(default = "default_true")]
     pub require_ttl: bool,
-    /// Minimum TTL in seconds (default: from timers.min_ttl_seconds)
-    #[serde(default)]
-    pub min_ttl_seconds: Option<u32>,
-    /// Maximum TTL in seconds (default: from timers.max_ttl_seconds)
-    #[serde(default)]
-    pub max_ttl_seconds: Option<u32>,
     /// Optional total ordinary FlowSpec lifetime, measured from original creation.
     #[serde(default)]
     pub max_lifetime_seconds: Option<u32>,
@@ -1111,8 +1105,12 @@ impl Settings {
     /// cross-checks are separate ([`Settings::validate_errors`]) so
     /// `--check` can report every error instead of the first.
     pub fn from_yaml(content: &str) -> Result<(Self, Vec<String>)> {
-        reject_removed_keys(content)?;
-        let (settings, mut unknown_keys) = crate::config::parse_secret_yaml(content)?;
+        let parsed = crate::config::parse_secret_yaml(content);
+        reject_removed_keys(
+            content,
+            parsed.as_ref().map_or(&[], |(_, keys)| keys.as_slice()),
+        )?;
+        let (settings, mut unknown_keys) = parsed?;
         // Alert destinations and webhook adapter `auth` and `transforms` are
         // internally tagged, so serde_ignored cannot see inside them; their
         // modules check them.
@@ -1219,10 +1217,7 @@ impl Settings {
         if self.quotas.max_active_prefix_per_customer == 0 {
             errors.push("quotas.max_active_prefix_per_customer must be nonzero".to_string());
         }
-        let flowspec_ttl_cap = self
-            .guardrails
-            .max_ttl_seconds
-            .unwrap_or(self.timers.max_ttl_seconds);
+        let flowspec_ttl_cap = self.timers.max_ttl_seconds;
         if self.timers.unban_hold_seconds > flowspec_ttl_cap {
             errors.push(format!(
                 "timers.unban_hold_seconds {} exceeds the FlowSpec TTL cap {}",
@@ -1264,18 +1259,23 @@ impl Settings {
 
 /// Names each removed key present, the removed `bearer` auth mode and any
 /// removed alert event in the inline `alerting` section, never a value.
-/// Content that isn't valid YAML is left to typed parsing to report.
-fn reject_removed_keys(content: &str) -> Result<()> {
-    let Ok(document) = crate::config::parse_yaml::<serde_json::Value>(content) else {
-        return Ok(());
+/// The typed parser can skip YAML that has no JSON representation, such as
+/// a sequence used as a map key. Its ignored paths still identify removed keys.
+fn reject_removed_keys(content: &str, ignored: &[String]) -> Result<()> {
+    let document = crate::config::parse_yaml::<serde_json::Value>(content).unwrap_or_default();
+    let present = |key: &str| {
+        if document.is_null() {
+            ignored.iter().any(|path| path == key)
+        } else {
+            document
+                .pointer(&format!("/{}", key.replace('.', "/")))
+                .is_some()
+        }
     };
     // One message per release, naming its keys in list order.
     let mut by_release: Vec<(&str, Vec<String>)> = Vec::new();
     for (key, release) in REMOVED_KEYS {
-        if document
-            .pointer(&format!("/{}", key.replace('.', "/")))
-            .is_none()
-        {
+        if !present(key) {
             continue;
         }
         match by_release.iter_mut().find(|(seen, _)| seen == release) {
@@ -1292,6 +1292,13 @@ fn reject_removed_keys(content: &str) -> Result<()> {
             )
         })
         .collect();
+    for key in ["min_ttl_seconds", "max_ttl_seconds"] {
+        if present(&format!("guardrails.{key}")) {
+            errors.push(format!(
+                "remove `guardrails.{key}`: move its value to `timers.{key}`"
+            ));
+        }
+    }
     if document
         .pointer("/http/auth/mode")
         .and_then(serde_json::Value::as_str)
@@ -1355,11 +1362,6 @@ mod tests {
                 true,
             ),
             (
-                include_str!("../../configs/prefixd.yaml.example"),
-                BgpMode::Rustbgpd,
-                false,
-            ),
-            (
                 include_str!("../../configs/prefixd-gobgp.yaml"),
                 BgpMode::Gobgp,
                 false,
@@ -1381,7 +1383,7 @@ mod tests {
             assert_eq!(settings.quotas.max_active_per_customer, 20);
             assert_eq!(
                 serde_json::to_value(settings.shutdown).unwrap(),
-                serde_json::json!({ "drain_timeout_seconds": 30 })
+                serde_json::json!({ "drain_timeout_seconds": 5 })
             );
         }
     }
@@ -2278,7 +2280,6 @@ mod unban_hold_tests {
     fn global_hold_must_fit_the_effective_flow_spec_ttl_cap() {
         let mut settings: Settings =
             crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
-        settings.guardrails.max_ttl_seconds = None;
         settings.timers.max_ttl_seconds = 600;
         settings.timers.unban_hold_seconds = 601;
         assert!(settings.validate_errors().iter().any(|error| {

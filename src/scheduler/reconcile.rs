@@ -1578,11 +1578,7 @@ impl ReconciliationLoop {
                     }
                 };
                 let remaining = mitigation.expires_at - self.clock().now();
-                let minimum = state
-                    .settings
-                    .guardrails
-                    .min_ttl_seconds
-                    .unwrap_or(state.settings.timers.min_ttl_seconds);
+                let minimum = state.settings.timers.min_ttl_seconds;
                 // Admission's minimum TTL does not shorten an already-running rule.
                 let ttl_seconds = u32::try_from((remaining.num_milliseconds() + 999) / 1000)
                     .unwrap_or(u32::MAX)
