@@ -203,8 +203,9 @@ describe("protection loss request bodies", () => {
 
 describe("safelist protection loss confirmation", () => {
   async function addSafelist(prefix: string) {
-    fireEvent.change(await screen.findByRole("textbox", { name: "Safelist prefix" }), { target: { value: prefix } })
-    fireEvent.click(screen.getByRole("button", { name: "Add" }))
+    fireEvent.click(await screen.findByRole("button", { name: "Protect an address" }))
+    fireEvent.change(await screen.findByRole("textbox", { name: "Address or prefix" }), { target: { value: prefix } })
+    fireEvent.click(screen.getByRole("button", { name: "Protect it" }))
   }
 
   it("shows the preview, sends the digest after confirmation, and renders hostile names as text", async () => {
@@ -251,7 +252,7 @@ describe("safelist protection loss confirmation", () => {
       reason: "",
       confirm_protection_loss: "add-digest-1",
     })
-    expect(await screen.findByText("Added 203.0.113.0/24 to safelist.")).toBeVisible()
+    expect((await screen.findByText(/is protected now\./)).closest("[role=status]")).toHaveTextContent("203.0.113.0/24 is protected now.")
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
   })
 
@@ -303,9 +304,9 @@ describe("safelist protection loss confirmation", () => {
     expect(dialog).toHaveTextContent("default route")
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
 
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Confirm protection loss" })).not.toBeInTheDocument())
     expect(controller.calls("POST", "/v1/safelist").map(parseBody)).toStrictEqual([{ prefix, reason: "" }])
-    expect(screen.getByRole("textbox", { name: "Safelist prefix" })).toHaveValue(prefix)
+    expect(screen.getByRole("textbox", { name: "Address or prefix" })).toHaveValue(prefix)
     expect(dialog).not.toHaveTextContent("restore inventory.yaml")
   })
 
@@ -329,7 +330,7 @@ describe("safelist protection loss confirmation", () => {
     await addSafelist("203.0.113.0/24")
 
     expect(await screen.findByText("protection loss needs confirmation")).toBeVisible()
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
+    expect(screen.queryByRole("dialog", { name: "Confirm protection loss" })).not.toBeInTheDocument()
   })
 })
 
