@@ -148,6 +148,8 @@ pub struct MockRepository {
     pub lose_unban_ack: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     pub after_event_insert: Mutex<Option<std::sync::Arc<MockPause>>>,
+    #[cfg(test)]
+    pub before_attack_read: Mutex<Option<std::sync::Arc<MockPause>>>,
     /// Between the read of attacks and its answer.
     #[cfg(test)]
     pub after_attack_read: Mutex<Option<std::sync::Arc<MockPause>>>,
@@ -621,6 +623,8 @@ impl MockRepository {
             before_observation: Default::default(),
             #[cfg(test)]
             after_event_insert: Default::default(),
+            #[cfg(test)]
+            before_attack_read: Default::default(),
             #[cfg(test)]
             after_attack_read: Default::default(),
             #[cfg(test)]
@@ -1782,6 +1786,8 @@ impl RepositoryTrait for MockRepository {
         scope: crate::domain::AttackScope<'_>,
         now: DateTime<Utc>,
     ) -> Result<Vec<crate::domain::AttackRow>> {
+        #[cfg(test)]
+        pause_once(&self.before_attack_read).await;
         if self
             .fail_attack_reads
             .load(std::sync::atomic::Ordering::SeqCst)

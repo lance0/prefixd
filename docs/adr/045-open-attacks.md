@@ -82,7 +82,9 @@ harm.
 
 **Open attacks are found by time.** None is open for more than 24 hours, the highest
 maximum age, so each search reads only the newest part of a partial index on the
-receipt time. A safelist entry has no POP, so the index has none either.
+receipt time. A safelist entry has no POP, so the index has none either. The unban
+with the ID of a ban is looked up by that ID for each attack, never by the address:
+a flood can put thousands of attacks on one.
 
 **No link table.** `outcome_mitigation_ids` already lists each rule that the ban
 created or extended, written in the transaction that wrote the rule. No rule is
@@ -128,12 +130,13 @@ and the pass stores them later.
 | Unban or resolve | The unban event. It uses the selection of today: source, victim, vector family and direction, or the exact ID for Alertmanager. It also ends attacks without a rule and those shown as `unknown`. A replayed unban ends nothing new |
 | A person withdraws a rule | The withdrawal request, for each attack that has no other live rule |
 | Safelist entry | The entry. The safelist has no POP, so this ends attacks at all POPs |
-| Setting turned off | Nothing to store: every read applies it. Turning the setting **on** first stores an end for each attack still open from before, or it would revive them. That holds no lock that a ban needs; the change then checks the configuration again and starts over if it moved. If an end cannot be stored, the change is refused. No other save waits for this or can fail because of it |
+| Setting turned off | Nothing to store: every read applies it. Turning the setting **on** first stores an end for each attack still open from before, or it would revive them. That holds no lock that a ban needs; the change then checks the configuration again and starts over if it moved. It ends only what was received while the setting was still off, because another change can turn it on meanwhile. If an end cannot be stored, the change is refused. No other save waits for this or can fail because of it |
 | Maximum age | Nothing to store: age counts from `ingested_at`, the controller's own receipt time |
 
 After its count and its alerts, the pass inserts the ends that no row holds yet, in
-transactions of at most 10,000. A failed or stuck insert delays neither: the next pass does it again, and
-only one runs at a time. **One gap remains.** An attack can reappear if the
+transactions of at most 1,000, so that each fits its time limit on a slow database
+too. A failed or stuck insert delays neither: the next pass does it again, and only
+one runs at a time. **One gap remains.** An attack can reappear if the
 controller changed its mode or setting or lowered the maximum age, stored no end in
 that run, and was restarted with the old value.
 

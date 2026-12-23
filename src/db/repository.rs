@@ -28,8 +28,9 @@ use crate::observability::{ActorType, AuditEntry, CreationActor, metrics::ROW_PA
 /// One pass can commit this many expired groups and this many cache rows.
 pub(crate) const EXPIRY_BATCH: i64 = 10_000;
 
-/// One pass stores this many ends of attacks that reached their maximum age.
-pub(crate) const ATTACK_END_BATCH: i64 = 10_000;
+/// The ends of attacks in one transaction. One pass stores this many that reached
+/// their maximum age.
+pub(crate) const ATTACK_END_BATCH: i64 = 1_000;
 
 /// A rule `m` that is active, before its deadline at the bound time and without
 /// a pending withdrawal, whether or not the expiry check has run (ADR 045).
@@ -58,25 +59,28 @@ macro_rules! unended_sql {
 
 /// A stored unban `u` with the ID and the victim of ban `e`. It ends the attack also
 /// when it was stored first, up to `MAX_ATTACK_AGE` earlier, or in a transaction
-/// that did not see the ban (ADR 045).
+/// that did not see the ban (ADR 045). The address and the time are written so that
+/// no index fits them. With old statistics PostgreSQL chose one, and then read all
+/// events of an address or a source for each attack instead of those with one ID.
 macro_rules! own_unban_sql {
     () => {
         "u.source = e.source AND u.external_event_id = e.external_event_id
          AND u.action = 'unban' AND u.unban_pop = e.ban_admission_pop
          AND u.unban_target_ids IS NOT NULL
-         AND prefixd_victim_inet(u.victim_ip) = prefixd_victim_inet(e.victim_ip)
-         AND u.ingested_at >= e.ingested_at - interval '24 hours'"
+         AND prefixd_victim_inet(u.victim_ip) IS NOT DISTINCT FROM prefixd_victim_inet(e.victim_ip)
+         AND u.ingested_at + interval '24 hours' >= e.ingested_at"
     };
 }
 
-/// `unended_sql`, and without a stored unban of the same ID.
+/// `unended_sql`, and without a stored unban of the same ID. OFFSET 0 keeps that a
+/// lookup for each attack: as a join it could read a whole index each time.
 macro_rules! open_attack_sql {
     ($after:literal) => {
         concat!(
             unended_sql!($after),
             " AND NOT EXISTS (SELECT 1 FROM events u WHERE ",
             own_unban_sql!(),
-            ")"
+            " OFFSET 0)"
         )
     };
 }

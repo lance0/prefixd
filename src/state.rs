@@ -212,9 +212,9 @@ fn version_from_source<T>(
 
 /// Sources that a reload would turn on, and the configuration they are off in. Any
 /// change since can have opened attacks, also if it was undone.
-#[derive(PartialEq)]
 struct TurnedOn {
     loaded_at: DateTime<Utc>,
+    off_at: DateTime<Utc>,
     sources: std::collections::HashSet<String>,
 }
 
@@ -665,7 +665,13 @@ impl AppState {
                 Ok(report) => return Ok(report),
                 Err(turned_on) => turned_on,
             };
-            crate::scheduler::end_attacks_of_sources(self, turn, &turned_on.sources).await?;
+            crate::scheduler::end_attacks_of_sources(
+                self,
+                turn,
+                &turned_on.sources,
+                turned_on.off_at,
+            )
+            .await?;
             ended = Some(turned_on);
         }
     }
@@ -873,13 +879,17 @@ impl AppState {
         // A refused reload ends no attack, so this follows the review.
         let turned_on = TurnedOn {
             loaded_at: *self.correlation_loaded_at.read().await,
+            off_at: Utc::now(),
             sources: crate::scheduler::sources_turned_on(
                 self,
                 &correlation_guard.value,
                 &correlation,
             ),
         };
-        if !turned_on.sources.is_empty() && ended != Some(&turned_on) {
+        let ended = ended.is_some_and(|ended| {
+            ended.loaded_at == turned_on.loaded_at && ended.sources == turned_on.sources
+        });
+        if !turned_on.sources.is_empty() && !ended {
             return Ok(Err(turned_on));
         }
 

@@ -209,7 +209,9 @@ impl World {
     /// A pass and the write that follows it.
     async fn pass(&self, window: &mut UnprotectedWindow) {
         let ends = pass(&self.state, &self.turn(), window).await;
-        store_ends(&self.state, &self.turn(), ends).await;
+        if let Err(error) = store_ends(&self.state, &self.turn(), ends).await {
+            println!("ends not stored: {error}");
+        }
     }
 
     /// Without any alert.
@@ -986,7 +988,7 @@ async fn each_end_covers_a_ban_without_an_answer(db: Db) {
         new.sources.get_mut(FNM).unwrap().reports_end = Some(on);
         let turned_on = sources_turned_on(&w.state, &guard.value, &new);
         assert_eq!(turned_on.len(), usize::from(on));
-        end_attacks_of_sources(&w.state, &w.turn(), &turned_on)
+        end_attacks_of_sources(&w.state, &w.turn(), &turned_on, Utc::now())
             .await
             .unwrap();
         guard.value = new;
@@ -1298,9 +1300,14 @@ async fn another_pop_neither_ends_counts_nor_alerts(db: Db) {
         assert!(metrics.contains(&line), "{line}");
     }
     other.event(report("same-end", "unban")).await;
-    end_attacks_of_sources(&other.state, &other.turn(), &[FNM.into()].into())
-        .await
-        .unwrap();
+    end_attacks_of_sources(
+        &other.state,
+        &other.turn(),
+        &[FNM.into()].into(),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
     assert_eq!(w.attack("same").await.unwrap(), before);
     w.pass(&mut UnprotectedWindow::default()).await;
     assert_eq!(w.alerts().await.len(), 1);
@@ -1431,6 +1438,55 @@ async fn a_change_that_was_undone_starts_the_reload_over() {
         let ((status, answer), ()) = tokio::join!(change, meanwhile);
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert_eq!(w.ended_by(&id).await.as_deref(), Some("setting"));
+    }
+}
+
+/// Two changes turn a source on. One saw it off, then waits until the other has
+/// turned it on and a new attack was stored. It must not end that attack.
+#[tokio::test]
+async fn a_change_ends_no_attack_of_a_source_that_another_turned_on() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let db = Db::mock();
+    let Db::Mock(repo) = &db else { unreachable!() };
+    for by_api in [false, true] {
+        let dir = config_dir();
+        write_sources(&dir, &[FNM, "alertmanager"]);
+        let clock = Arc::new(ManualClock::new(now()));
+        let w = World::in_dir(&db, clock, dir.path().into(), |_| {});
+        let reload = async || w.call("POST", "/v1/config/reload", json!({})).await;
+        let [before, new] = ["before", "new"].map(|name| format!("{name}-{by_api}"));
+        w.event(ban(&before)).await;
+        write_sources(&dir, &["alertmanager"]);
+        assert_eq!(reload().await.0, StatusCode::OK);
+        let path = "/v1/config/correlation";
+        let (_, shown) = w.call("GET", path, Value::Null).await;
+        let pause = Arc::new(crate::db::MockPause::default());
+        *repo.before_attack_read.lock().unwrap() = Some(pause.clone());
+        let late = async {
+            if by_api {
+                let config = correlation(&[FNM, "alertmanager"]);
+                let body = json!({"config": config, "revision": shown["revision"]});
+                w.call("PUT", path, body).await.0
+            } else {
+                write_sources(&dir, &[FNM, "alertmanager"]);
+                reload().await.0
+            }
+        };
+        let first = async {
+            pause.entered.notified().await;
+            write_sources(&dir, &[FNM, "alertmanager"]);
+            assert_eq!(reload().await.0, StatusCode::OK);
+            assert_eq!(w.ended_by(&before).await.as_deref(), Some("setting"));
+            w.event(ban(&new)).await;
+            pause.release.notify_one();
+        };
+        let (status, ()) = tokio::join!(late, first);
+        let expected = [StatusCode::OK, StatusCode::CONFLICT][usize::from(by_api)];
+        assert_eq!(status, expected);
+        assert!(w.attack(&new).await.is_some());
+        assert_eq!(w.ended_by(&new).await, None, "by API: {by_api}");
     }
 }
 
@@ -1614,6 +1670,8 @@ macro_rules! on_both {
             println!("a backlog");
             reset(&pool).await;
             a_backlog_shrinks_and_hides_no_current_attack(&pool).await;
+            println!("a flood on one address");
+            a_flood_on_one_address_needs_no_new_statistics(&pool).await;
             println!("a later batch fails");
             reset(&pool).await;
             the_ends_of_a_source_are_stored_in_batches(&pool).await;
@@ -1724,7 +1782,7 @@ async fn no_decision_waits_for_an_event_or_the_pass(pool: &PgPool) {
                     ends.push((id, AttackEnd::MaxAge, w.clock.now()));
                 }
                 storing = Some(tokio::spawn(async move {
-                    store_ends(&state, &turn, ends).await;
+                    store_ends(&state, &turn, ends).await.unwrap();
                 }));
                 lock_waiter(pool, "COMMIT%").await;
             }
@@ -2008,16 +2066,71 @@ async fn the_ends_of_a_source_are_stored_in_batches(pool: &PgPool) {
     )
     .await;
     let sources = [FNM.to_string()].into();
-    let refused = end_attacks_of_sources(&w.state, &w.turn(), &sources).await;
+    let refused = end_attacks_of_sources(&w.state, &w.turn(), &sources, w.clock.now()).await;
+    assert_eq!(stored_ends(pool).await, batch, "{refused:?}");
     assert!(refused.is_err());
-    assert_eq!(stored_ends(pool).await, batch);
     Db::sql(pool, "DROP TRIGGER later ON attack_ends").await;
-    end_attacks_of_sources(&w.state, &w.turn(), &sources)
+    end_attacks_of_sources(&w.state, &w.turn(), &sources, w.clock.now())
         .await
         .unwrap();
     assert_eq!(stored_ends(pool).await, batch + 5);
     let attack = w.attack_from("alertmanager", "other").await.unwrap();
     assert_eq!(attack.ended_by, None);
+}
+
+/// The statistics are from a quiet time: events without an ID, or with two
+/// IDs for many addresses. Then one address gets 20,000 attacks. PostgreSQL must not
+/// read all of them again for each one.
+async fn a_flood_on_one_address_needs_no_new_statistics(pool: &PgPool) {
+    let db = Db::Postgres(pool.clone());
+    let batch = crate::db::repository::ATTACK_END_BATCH;
+    for id in [None, Some("id-")] {
+        reset(pool).await;
+        Db::sql(
+            pool,
+            "ALTER TABLE events SET (autovacuum_enabled = off);
+             ALTER TABLE attack_ends SET (autovacuum_enabled = off)",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO events (event_id, source, event_timestamp, ingested_at, victim_ip,
+                                 vector, action, external_event_id)
+             SELECT gen_random_uuid(), 'fastnetmon', now(), now() - interval '7 days',
+                    '203.0.113.' || n, 'udp_flood', 'unban', $1 || n % 2
+             FROM generate_series(1, 60) n",
+        )
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+        Db::sql(pool, "ANALYZE events, attack_ends").await;
+        let w = World::new(&db, |_| {});
+        store_attacks(pool, "old", w.clock.now() - TimeDelta::hours(6), 2_000).await;
+        store_attacks(pool, "current", w.clock.now(), 20_000).await;
+        let start = Instant::now();
+        w.settle().await;
+        let pass = start.elapsed();
+        let expected = ["all 0", "none 20000", "some 0", "unknown 0"];
+        assert_eq!(w.metrics(), expected, "{id:?}: {pass:?}");
+        assert_eq!(stored_ends(pool).await, batch, "{id:?}: {pass:?}");
+        let start = Instant::now();
+        end_attacks_of_sources(&w.state, &w.turn(), &[FNM.into()].into(), w.clock.now())
+            .await
+            .unwrap();
+        assert_eq!(stored_ends(pool).await, batch + 20_000);
+        // Past the capture, so that a hosted run shows how far the limits are.
+        let line = format!(
+            "open attacks, statistics {id:?}: a pass over 20000 and a batch of {batch} ends {pass:?}, 20000 ends of a source {:?}\n",
+            start.elapsed()
+        );
+        std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        Db::sql(
+            pool,
+            "ALTER TABLE events RESET (autovacuum_enabled);
+             ALTER TABLE attack_ends RESET (autovacuum_enabled)",
+        )
+        .await;
+    }
 }
 
 /// More attacks past their maximum age than one batch: each pass stores a batch
@@ -2260,7 +2373,7 @@ async fn a_source_turned_on_during_a_pass_is_read_again() {
     let mut window = UnprotectedWindow::default();
     let change = async {
         pause.entered.notified().await;
-        end_attacks_of_sources(&w.state, &w.turn(), &[FNM.into()].into())
+        end_attacks_of_sources(&w.state, &w.turn(), &[FNM.into()].into(), Utc::now())
             .await
             .unwrap();
         set(&[FNM, "alertmanager"]).await;
@@ -2338,6 +2451,17 @@ async fn a_held_lock_hides_only_the_attacks_without_an_answer() {
             .await
             .contains(&("no answer".into(), "unknown/unknown".into()))
     );
+
+    // What such a pass does not know was still told before it.
+    let mut window = UnprotectedWindow::default();
+    w.pass(&mut window).await;
+    assert_eq!(w.alerts().await.len(), 1);
+    let running = w.state.mitigation_lock.lock().await;
+    w.pass(&mut window).await;
+    drop(running);
+    tokio::time::advance(Duration::from_secs(300)).await;
+    w.pass(&mut window).await;
+    assert_eq!(w.alerts().await.len(), 0);
 }
 
 /// A write stuck in COMMIT delays no later pass, and no second write joins it.
