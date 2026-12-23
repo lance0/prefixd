@@ -2525,6 +2525,27 @@ mod tests {
         service
     }
 
+    #[test]
+    fn not_owned_invalid_address_warns_only_with_the_event_id() {
+        let service = warning_service();
+        let mut event = outgoing_event();
+        event.victim_ip = "invalid-address-canary".into();
+        event.source = "detector-canary".into();
+        let logs = CapturedLogs::default();
+        let guard = capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        service.notify_not_owned(&event);
+        drop(guard);
+        assert!(service.lock_notified().is_empty());
+        let logs = logs.text();
+        assert!(logs.contains(&event.event_id.to_string()), "{logs}");
+        assert!(!logs.contains("canary"), "{logs}");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn not_owned_groups_networks_and_exact_sources_until_the_hour() {
         let service = warning_service();

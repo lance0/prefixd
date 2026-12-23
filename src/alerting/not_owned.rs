@@ -47,10 +47,11 @@ impl AlertingService {
         }
         // Admission validates the destination and rejects unowned prefixes
         // before storage. Historical retries can still spell a host as a CIDR.
-        let address = crate::domain::parse_flowspec_destination(&event.victim_ip)
-            .expect("validated ban destination")
-            .addr()
-            .to_canonical();
+        let Ok(destination) = crate::domain::parse_flowspec_destination(&event.victim_ip) else {
+            tracing::warn!(event_id = %event.event_id, "skipping not_owned alert for invalid destination");
+            return;
+        };
+        let address = destination.addr().to_canonical();
         let network = IpNet::new(address, if address.is_ipv4() { 24 } else { 48 })
             .unwrap()
             .trunc();
