@@ -10,7 +10,7 @@ Thanks for your interest in contributing!
 - Docker and Docker Compose
 - PostgreSQL 16+ (tested on 16 and 18; or use Docker)
 - protobuf compiler (`protoc`)
-- `curl`, `jq` and Python 3.11+ for verification and integration helpers
+- `curl`, `jq`, `openssl` and Python 3.11+ for verification and integration helpers
 - [just](https://just.systems/), `cargo-audit` and `cargo-deny`
 - Bun 1.5.0 and native Node.js 26.12.0 for the dashboard
 - [uv](https://docs.astral.sh/uv/) for `just python`, which runs the pinned ruff

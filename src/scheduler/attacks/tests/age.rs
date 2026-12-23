@@ -1,6 +1,81 @@
 //! ADR 045 section 4: admission by attack age.
 use super::*;
 
+pub(super) async fn a_waiting_retry_skips_an_earned_rule_that_no_longer_fits(db: Db) {
+    let books = "
+playbooks:
+  - name: large
+    match: {vector: udp_flood, min_bps: 1000000000}
+    correlation: {min_sources: 2}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+  - name: small
+    match: {vector: udp_flood}
+    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 1800}]
+";
+    let w = World::with_playbooks(&db, books, |s| {
+        s.timers.open_attack_max_age_seconds.police = 3600;
+        s.correlation.enabled = true;
+        s.correlation.min_sources = 1;
+        s.correlation.confidence_threshold = 0.1;
+    });
+    let sized = |id, bps| {
+        let mut body = ban(id);
+        body["bps"] = json!(bps);
+        body
+    };
+    assert_eq!(w.event(sized("old", 1000)).await.1["status"], "accepted");
+    w.advance(1);
+    let late = sized("late", 2_000_000_000);
+    db.fail_bans(true).await;
+    assert!(w.event(late.clone()).await.0.is_server_error());
+    db.fail_bans(false).await;
+    // Keep the smaller rule live until the retry has only 1799 seconds left.
+    w.advance(1000);
+    assert_eq!(w.event(sized("again", 1000)).await.1["status"], "extended");
+    w.advance(801);
+    let before = w.rules().await;
+    let (status, answer) = w.event(late).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["status"], "awaiting_corroboration");
+    assert_eq!(w.rules().await, before);
+    assert_eq!(
+        w.attack("late").await.unwrap().outcome,
+        EventOutcome::AwaitingCorroboration
+    );
+}
+
+pub(super) async fn an_unowned_retry_has_no_deadline_to_check(db: Db) {
+    let w = World::new(&db, |s| {
+        alerting(s);
+        s.timers.open_attack_max_age_seconds.police = 3600;
+    });
+    let input = ban_for("unowned", "198.51.100.9");
+    db.fail_answers(true).await;
+    assert_eq!(
+        w.event(input.clone()).await.1["status"],
+        "accepted_no_mitigation"
+    );
+    db.fail_answers(false).await;
+    w.advance(3500);
+    let (status, answer) = w.event(input).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert_eq!(answer["status"], "accepted_no_mitigation");
+    assert_eq!(
+        w.attack("unowned").await.unwrap().outcome,
+        EventOutcome::NotOwned
+    );
+    let service = w.state.alerting.read().await;
+    assert_eq!(
+        service
+            .lock_notified()
+            .iter()
+            .filter(|a| a.event_type == AlertEventType::NotOwned)
+            .count(),
+        1
+    );
+    assert!(w.rules().await.is_empty());
+}
+
 /// The first step fits exactly when the detector reports.
 const LONG_PLAYBOOKS: &str = "
 playbooks:

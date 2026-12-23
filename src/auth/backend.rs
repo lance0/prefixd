@@ -219,6 +219,7 @@ impl AuthnBackend for AuthBackend {
                 .await
             {
                 tracing::warn!(
+                    error = %error,
                     sqlstate = error.sqlstate().as_deref(),
                     "failed to update last login time"
                 );

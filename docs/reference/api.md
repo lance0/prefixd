@@ -469,6 +469,10 @@ triggering report decides instead. A renewal while a ban waits keeps the
 previous `last_event_id`. A skipped or paused report changes neither ID.
 Rules that stay active still expire at their TTL.
 
+With [`reports_end`](configuration.md#open-attacks) on for the source, an unban
+with the `event_id` of an incoming ban ends that attack whatever its own
+direction is, and also decides on the rules that ban created or extended.
+
 Outgoing, undirected and pre-upgrade reports allow normal withdrawal.
 An extension between selection and commit invalidates the plan. An exact
 episode resolution uses the episode ID instead of direction. An incoming
@@ -1084,7 +1088,9 @@ keeps no state.
   [`reports_end`](configuration.md#open-attacks) on, an unban keeps a rule that
   another open attack lists, also if that attack's own answer is still missing or
   `failed`. The rule is not written: it keeps its deadline, and `kept_mitigation_ids`
-  names it. With nothing withdrawn or deferred the status is `rule_kept`.
+  names it. With nothing withdrawn or deferred the status is `rule_kept`. An
+  attack whose own answer is missing or `failed` only protects rules: when it ends,
+  it adds none to what the unban decides on.
 
   | Attacks end | Result |
   | --- | --- |
@@ -1093,8 +1099,11 @@ keeps no state.
   | The creating source first | Kept. The other source cannot withdraw it, so it ends at its TTL |
 
   For this, an unban also decides on the live rules of its own source that the
-  attacks it ends created or extended, even if a later report changed them. Such a
-  rule is withdrawn only if the attack that changed it last has a stored end.
+  attacks it ends created or extended, even if a later report changed them. The ban
+  with the same `event_id` is one of these attacks, whatever its vector or direction was. Such a
+  rule is withdrawn only if the report that changed it last has a stored end.
+  Otherwise it is kept until its TTL, also when no other attack is open: a report
+  without an `event_id`, or with an empty one, never gets such an end.
   An unban that ends all of them at once, as FastNetMon's does, withdraws as
   before. A pending withdrawal is always finished.
 - **Partial failure.** The unban event, POP, accepted targets and their immutable
@@ -1160,9 +1169,11 @@ Clearing it writes `unban_deferral_cleared` targeting the mitigation, with
 who cleared it.
 
 An unban stores whether any source had `reports_end` on when it was decided. If
-one did, every resend gives the same status and the same IDs, whatever happened to
-the rules or the settings since, and retries only the pending deletes of that
-decision. The rest of this section is about all other unbans, also those stored by
+one did, a resend gives the same status and the same IDs, whatever happened to
+the rules or to `reports_end` since, and retries only the pending deletes of that
+decision. The resend must still be admitted under the settings of today: one from a
+source that has become `corroborating`, for example, is refused like any other
+unban. The rest of this section is about all other unbans, also those stored by
 older versions.
 
 A resend of a deferred unban answers `unban_deferred` while any of its targets
@@ -1491,7 +1502,7 @@ authoritative; withdrawal and reconciliation may have changed it later.
 This covers single, batch and signal-adapter events.
 `outcome_mitigation_ids` lists the mitigations the event created, extended or
 withdrew (`[]` when none). `kept_mitigation_ids` lists the mitigations an unban
-left as they were for another open attack, and is omitted when there are none.
+left as they were, and is omitted when there are none.
 `outcome_reason` is `null` for a clean admission or
 withdrawal. For `awaiting_corroboration`, and for a ban that only renewed an
 earned rule, it matches the response `reason`; a renewal's `warning` follows it.
@@ -1525,7 +1536,7 @@ The same field appears in [IP history](#ip-history) and the duplicate ban's
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
 | `withdrawn` | A detector `unban` withdrew the ban's mitigations |
 | `unban_deferred` | A detector `unban` arrived inside the ban's hold; the rule stays until the lowered expiry. Write-once: the mitigation's status is authoritative after it is withdrawn |
-| `rule_kept` | A detector `unban` changed no rule, because another open attack still needs each one it found; see `kept_mitigation_ids` |
+| `rule_kept` | A detector `unban` changed no rule. Another open attack still needs each one it found, or the report that changed it last has no stored end; see `kept_mitigation_ids` |
 | `paused` | A ban received while automatic mitigations were [paused](#automation-pause). It created and extended nothing. Final: a resend after resume is a duplicate |
 | `no_active_mitigation` | A detector `unban` found no live mitigation of its source for the victim and withdrew nothing |
 | `not_recorded` | Stored before outcomes were recorded, by an older controller after a downgrade, or processing did not finish |
@@ -3250,7 +3261,7 @@ Alertmanager maps no destination ports, and its per-alert results carry no
 | `duplicate` | This fingerprint and `startsAt` firing was already processed |
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
 | `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
-| `rule_kept` | A resolved alert changed no rule, because another open attack still needs it; `kept_mitigation_ids` names the rules |
+| `rule_kept` | A resolved alert changed no rule. Another open attack still needs each one, or the report that changed it last has no stored end; `kept_mitigation_ids` names the rules |
 | `no_active_mitigation` | A resolved alert found nothing live to withdraw |
 | `error` | Processing failed for this alert (see `code` and `error`), and it counts in `failed` |
 
@@ -4715,6 +4726,15 @@ Depending on the check it can include `peer`, `admin_state`, `family`, `mitigati
 strings. A failed read has no count. `result` is `fail` if any check fails,
 otherwise `unobserved` if any evidence is missing, otherwise `pass`.
 
+`uptime_seconds` and `detector_watches` use the controller clock and the
+same fields as authenticated health detail. Each watch adds a
+`detector_heartbeat` check with `source`, in source order. A quiet detector
+can pass with no attack reports. Silence or stale traffic fails the check.
+Waiting for a beat or for counters to advance is unobserved. So are standby,
+loss of ownership during the read and token-store failure. The last three
+clear the ages in the report and leave `observed_at` null. No check is
+added for an empty list. Older controllers omit the list.
+
 - `controller`, `database`, `fence` and `lease` describe local readiness,
   storage, continuous ownership and lease evidence. `lease` reports a check,
   not a copy of the state: `expired` requires a complete speaker read that
@@ -4758,6 +4778,7 @@ a failed probe can leave a dependent check unobserved with the same reason.
 |---|---|
 | Reads and dependent checks | `unsupported`, `binding_mismatch`, `read_failed`, `timeout`, `deadline_exceeded` |
 | `controller`, `database`, `fence` | `ready`, `draining`, `binding_mismatch`, `readable`, `active`, `standby`, `fence_lost` |
+| `detector_heartbeat` | `detector_current`, `detector_waiting`, `detector_silent`, `detector_traffic_waiting`, `detector_traffic_stale`, `standby`, `fence_lost`, `credential_store_unavailable` |
 | `lease` | `disabled`, `standby`, `not_renewing`, `no_generation`, `missing_generation`, `live`, `estimate_lapsed`, `expired`, `renewal_failing`, `renewal_overdue`, `renewal_stopped`, `stale`, `consumed` |
 | `speaker`, `version` | `healthy`, `unhealthy`, `list_peer_complete`, `supported`, `too_old`, `unparsable` |
 | `roster` | `complete`, `empty`, `no_enabled_peers` |
@@ -6537,6 +6558,18 @@ and before the first successful read. A failed read sets
 timestamp; it never exports a failed read as zero. The shipped
 [quota alerts](../how-to/grafana.md#operational-alerts) require fresh successful
 reads.
+
+### Detector heartbeats
+
+Only the active controller publishes these counts, including in dry-run.
+Every state has a series, even when the count is zero. A token-store outage
+moves watches to `unknown` and monitored traffic to `unobserved`. A scrape
+reads local evidence without querying the database.
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `prefixd_detector_watches` | `state` | Watches `waiting`, `current`, `silent` or `unknown`. |
+| `prefixd_detector_traffic` | `state` | Watches expecting traffic counters only: `waiting`, `current`, `stale` or `unobserved`. |
 
 ### API token expiry
 

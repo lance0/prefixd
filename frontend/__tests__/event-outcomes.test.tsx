@@ -221,7 +221,7 @@ describe("event outcomes", () => {
     renderEvents()
     let panel = await openReport("kept")
     expect(rowOf("kept")).toHaveTextContent("Rule kept")
-    expect(panel.getByText("The detector ended the attack. Its rule stays because another attack still needs it.")).toBeVisible()
+    expect(panel.getByText("The detector ended the attack. Its rule stays, mostly because another attack still needs it.")).toBeVisible()
     expect(panel.getByText("Kept rule")).toBeVisible()
     expect(panel.getByRole("link", { name: ids[0] })).toHaveAttribute("href", `/mitigations/${ids[0]}`)
     expect(panel.queryByText("Rule")).not.toBeInTheDocument()

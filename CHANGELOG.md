@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[Check playbook TTLs for sources that report ends](docs/how-to/upgrading.md#check-playbook-ttls-for-open-attacks).**
   Startup now refuses a reachable first `police` or `discard` step longer
   than the maximum attack age for that action, even with correlation off.
+- **Review log rules for database errors.** Value-bearing database errors now
+  log their SQLSTATE with table, column and constraint names instead of the
+  driver message; connection, missing object, syntax, timeout, permission,
+  P0001 and wrong-password or unknown-database errors keep their text.
 - **[Compare times as times, not as text](docs/how-to/upgrading.md#time-text-and-input).**
   Some JSON fields now leave out trailing zeros of a fraction, for example
   `10:00:00.12Z` instead of `10:00:00.120Z`. Times after 9999-12-30 22:00 UTC
@@ -373,8 +377,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **[Check when a detector last called in](docs/reference/configuration.md#detector-heartbeats).**
   Opt in per source and send `POST /v1/detectors/heartbeat` with an ingest
-  token. Authenticated health detail shows receipt and traffic ages. Missing
-  beats do not trigger alerts or change rules.
+  token. Set the longest gap on Detectors and see the last heartbeat beside
+  the last attack report. Health detail, `prefixdctl status` and `doctor`
+  show receipt and traffic ages. Doctor fails on silent detectors or stale
+  traffic. Prometheus counts watches by state. Missing beats do not trigger
+  alerts or change rules.
+  The [FastNetMon Community timer](docs/how-to/detectors/fastnetmon.md#community-heartbeats)
+  checks the collector and optionally tracks NetFlow or sFlow progress.
+  [Alertmanager Watchdog](docs/how-to/detectors/alertmanager.md) checks the
+  notification path without sending attack reports.
 - **See what changed while the live connection was lost.** After a reconnect
   the dashboard shows one message with how many rules were added or ended
   during the gap, linked to Rules. It follows the rule notification
@@ -742,7 +753,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first of two attacks on one rule no longer ends the rule for both, and the
   last one withdraws it whichever came first. The answer names the kept rules in
   `kept_mitigation_ids`; `GET /v1/events`, `prefixdctl events list` and the
-  dashboard show them. A resend always repeats the stored decision.
+  dashboard show them. A resend that is still admitted repeats the stored decision.
 - **An unban decides on its rules after it has locked them.** A rule that was
   linked or changed while it waited is decided as it is then, where the answer was
   `409` or the rule was left behind.
@@ -1165,6 +1176,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
+  lock the rules in the same order.
+- **Dashboard live views keep updating during a burst of rule messages.**
+  Rule, scrubber and operations messages now share one refresh at a time per
+  feed instead of starting a read for every message, and the last change is
+  read again after the burst. A slow read is replaced after five seconds.
 - **Dashboard search keeps the keyboard focus.** The search field now shows that
   it has the focus. Closing the search returns to where it was opened, and after
   opening a result the focus is on the Search button.
@@ -1649,6 +1666,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
   covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
   [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
+- **FRR does not act on redirect rules.** The
+  [vendor matrix](docs/reference/vendors.md#support-matrix) now says so, from a
+  dated [lab run](docs/reference/qualification/redirect-frr-2026-12-23.md) with
+  FRR 10.7.1.
 
 ## [0.30.0] - 2026-12-20
 

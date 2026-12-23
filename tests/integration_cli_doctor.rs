@@ -33,9 +33,33 @@ async fn output(app: Router, args: &[&str], exit: i32) -> (String, String) {
     (String::from_utf8(output.stdout).unwrap(), err)
 }
 
-fn report(result: &str, rows: Value) -> Router {
-    let body = json!({"schema_version":1, "pop":"test-pop", "mode":"enforced", "backend":"rustbgpd", "leased_flowspec":true, "checked_at":"2026-12-21T00:00:00Z", "result":result, "checks":rows, "ignored":"seeded_detail"});
+fn report_with(result: &str, rows: Value, watches: Option<Value>, uptime: Option<Value>) -> Router {
+    let mut body = json!({"schema_version":1, "pop":"test-pop", "mode":"enforced", "backend":"rustbgpd", "leased_flowspec":true, "checked_at":"2026-12-21T00:00:00Z", "result":result, "checks":rows, "ignored":"seeded_detail"});
+    if let Some(watches) = watches {
+        body["detector_watches"] = watches;
+    }
+    if let Some(uptime) = uptime {
+        body["uptime_seconds"] = uptime;
+    }
     Router::new().route("/v1/doctor", get(move || async { Json(body) }))
+}
+
+/// A current controller with an explicit empty watch list.
+fn report(result: &str, rows: Value) -> Router {
+    report_with(result, rows, Some(json!([])), Some(json!(0)))
+}
+
+#[path = "common/cli_watch.rs"]
+mod cli_watch;
+use cli_watch::watch;
+
+fn detector_check(source: &str, state: &str, reason: &str) -> Value {
+    json!({
+        "check": "detector_heartbeat",
+        "source": source,
+        "state": state,
+        "reason": reason,
+    })
 }
 
 #[tokio::test]
@@ -65,6 +89,420 @@ async fn doctor_formats_and_result_precedence() {
             result
         );
     }
+}
+
+#[tokio::test]
+async fn doctor_detector_checks_cover_every_state_in_order() {
+    let cases = [
+        (
+            watch(
+                "alpha",
+                60,
+                Some(15),
+                None,
+                "waiting",
+                "waiting",
+                None,
+                None,
+            ),
+            "unobserved",
+            "detector_waiting",
+        ),
+        (
+            watch(
+                "bravo",
+                90,
+                Some(120),
+                Some(12),
+                "current",
+                "current",
+                Some(3),
+                None,
+            ),
+            "pass",
+            "detector_current",
+        ),
+        (
+            watch(
+                "charlie",
+                90,
+                Some(120),
+                Some(12),
+                "current",
+                "not_monitored",
+                None,
+                None,
+            ),
+            "pass",
+            "detector_current",
+        ),
+        (
+            watch(
+                "delta",
+                90,
+                Some(20),
+                Some(5),
+                "current",
+                "waiting",
+                None,
+                None,
+            ),
+            "unobserved",
+            "detector_traffic_waiting",
+        ),
+        (
+            watch(
+                "echo",
+                60,
+                Some(100),
+                Some(65),
+                "silent",
+                "unobserved",
+                None,
+                None,
+            ),
+            "fail",
+            "detector_silent",
+        ),
+        (
+            watch(
+                "foxtrot",
+                60,
+                Some(200),
+                Some(5),
+                "current",
+                "stale",
+                Some(130),
+                None,
+            ),
+            "fail",
+            "detector_traffic_stale",
+        ),
+        (
+            watch(
+                "hotel",
+                90,
+                None,
+                None,
+                "unknown",
+                "unobserved",
+                None,
+                Some("standby"),
+            ),
+            "unobserved",
+            "standby",
+        ),
+        (
+            watch(
+                "india",
+                90,
+                None,
+                None,
+                "unknown",
+                "unobserved",
+                None,
+                Some("credential_store_unavailable"),
+            ),
+            "unobserved",
+            "credential_store_unavailable",
+        ),
+        (
+            watch(
+                "juliet",
+                90,
+                None,
+                None,
+                "unknown",
+                "unobserved",
+                None,
+                Some("fence_lost"),
+            ),
+            "unobserved",
+            "fence_lost",
+        ),
+    ];
+    let watches: Vec<Value> = cases.iter().map(|(watch, _, _)| watch.clone()).collect();
+    let checks: Vec<Value> = cases
+        .iter()
+        .map(|(watch, state, reason)| {
+            detector_check(watch["source"].as_str().unwrap(), state, reason)
+        })
+        .collect();
+    let app = report_with(
+        "fail",
+        json!(checks),
+        Some(json!(watches)),
+        Some(json!(3600)),
+    );
+    let text = run(app.clone(), &["doctor"], 10).await;
+    assert!(text.contains("Controller uptime: 3600s"), "{text}");
+    assert!(text.contains("bravo: current, last heartbeat 12s ago, watched 120s, traffic current (age 3s), interval 90s"), "{text}");
+    let mut positions = Vec::new();
+    for (watch, state, reason) in &cases {
+        let (state, reason) = (*state, *reason);
+        let source = watch["source"].as_str().unwrap();
+        let expected = format!("{state} detector_heartbeat {source} {reason}");
+        let position = text
+            .find(&expected)
+            .unwrap_or_else(|| panic!("{expected}\n{text}"));
+        positions.push(position);
+    }
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
+    let json = run(app, &["-f", "json", "doctor"], 10).await;
+    let body: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(body["result"], "fail");
+    assert_eq!(body["uptime_seconds"], json!(3600));
+    let expected_watches: Vec<Value> = cases.iter().map(|(watch, _, _)| watch.clone()).collect();
+    assert_eq!(body["detector_watches"], json!(expected_watches));
+    let rows = body["checks"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["check"] == "detector_heartbeat")
+            .count(),
+        cases.len()
+    );
+    for (watch, state, reason) in &cases {
+        let source = watch["source"].as_str().unwrap();
+        let row = rows
+            .iter()
+            .find(|row| row["check"] == "detector_heartbeat" && row["source"] == source)
+            .unwrap();
+        assert_eq!(row["state"], *state);
+        assert_eq!(row["reason"], *reason);
+    }
+
+    let waiting = report_with(
+        "unobserved",
+        json!([detector_check("alpha", "unobserved", "detector_waiting")]),
+        Some(json!([watch(
+            "alpha",
+            60,
+            Some(15),
+            None,
+            "waiting",
+            "waiting",
+            None,
+            None
+        )])),
+        Some(json!(30)),
+    );
+    let text = run(waiting.clone(), &["doctor"], 11).await;
+    assert!(
+        text.contains("unobserved detector_heartbeat alpha detector_waiting"),
+        "{text}"
+    );
+    let json = run(waiting, &["-f", "json", "doctor"], 11).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).unwrap()["result"],
+        "unobserved"
+    );
+
+    let healthy = report_with(
+        "pass",
+        json!([detector_check("bravo", "pass", "detector_current")]),
+        Some(json!([watch(
+            "bravo",
+            90,
+            Some(120),
+            Some(12),
+            "current",
+            "current",
+            Some(3),
+            None
+        )])),
+        Some(json!(30)),
+    );
+    let text = run(healthy, &["doctor"], 0).await;
+    assert!(
+        text.contains("pass detector_heartbeat bravo detector_current"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn doctor_missing_detector_watches_is_unobserved() {
+    let legacy_pass = report_with(
+        "pass",
+        json!([{"check":"fence","state":"pass","reason":"active"}]),
+        None,
+        None,
+    );
+    let text = run(legacy_pass.clone(), &["doctor"], 11).await;
+    assert!(text.contains("Controller uptime: unavailable"), "{text}");
+    assert!(
+        text.contains("unobserved detector_heartbeat - detector_unavailable"),
+        "{text}"
+    );
+    let json = run(legacy_pass, &["-f", "json", "doctor"], 11).await;
+    let body: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(body["result"], "unobserved");
+    assert_eq!(body["detector_watches"], Value::Null);
+    assert_eq!(body["uptime_seconds"], Value::Null);
+    let added = body["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["check"] == "detector_heartbeat")
+        .unwrap();
+    assert_eq!(added["state"], "unobserved");
+    assert_eq!(added["reason"], "detector_unavailable");
+    assert!(added.get("source").is_none());
+
+    // A failure still wins over the added unobserved check.
+    let legacy_fail = report_with(
+        "fail",
+        json!([{"check":"lease","state":"fail","reason":"renewal_overdue"}]),
+        None,
+        None,
+    );
+    let json = run(legacy_fail, &["-f", "json", "doctor"], 10).await;
+    let body: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(body["result"], "fail");
+    assert!(body["checks"].as_array().unwrap().iter().any(|row| {
+        row["check"] == "detector_heartbeat" && row["reason"] == "detector_unavailable"
+    }));
+
+    // An explicit empty list is off, not unavailable: no detector row is added.
+    let off = report_with(
+        "pass",
+        json!([{"check":"fence","state":"pass","reason":"active"}]),
+        Some(json!([])),
+        Some(json!(12)),
+    );
+    let json = run(off, &["-f", "json", "doctor"], 0).await;
+    let body: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(body["detector_watches"], json!([]));
+    assert_eq!(body["uptime_seconds"], json!(12));
+    assert!(
+        !body["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["check"] == "detector_heartbeat")
+    );
+}
+
+#[tokio::test]
+async fn doctor_rejects_inconsistent_detector_reports() {
+    let waiting = watch(
+        "alpha",
+        60,
+        Some(15),
+        None,
+        "waiting",
+        "waiting",
+        None,
+        None,
+    );
+    let waiting_check = detector_check("alpha", "unobserved", "detector_waiting");
+    let current = watch(
+        "alpha",
+        90,
+        Some(120),
+        Some(12),
+        "current",
+        "current",
+        Some(3),
+        None,
+    );
+    let current_check = detector_check("alpha", "pass", "detector_current");
+    let long_source = "a".repeat(65);
+    let cases = [
+        (json!([waiting_check.clone()]), Some(json!([]))),
+        (json!([]), Some(json!([waiting.clone()]))),
+        (
+            json!([detector_check("alpha", "pass", "detector_waiting")]),
+            Some(json!([waiting.clone()])),
+        ),
+        (
+            json!([detector_check("alpha", "unobserved", "detector_silent")]),
+            Some(json!([waiting.clone()])),
+        ),
+        (
+            json!([{"check":"detector_heartbeat","state":"unobserved","reason":"detector_waiting"}]),
+            Some(json!([waiting.clone()])),
+        ),
+        (json!([waiting_check.clone()]), None),
+        (
+            json!([current_check.clone(), current_check.clone()]),
+            Some(json!([current.clone()])),
+        ),
+        (
+            json!([{"check":"fence","source":"alpha","state":"pass","reason":"active"}]),
+            Some(json!([])),
+        ),
+        (
+            json!([detector_check("Alpha", "pass", "detector_current")]),
+            Some(json!([watch(
+                "Alpha",
+                90,
+                Some(120),
+                Some(12),
+                "current",
+                "current",
+                Some(3),
+                None
+            )])),
+        ),
+        (
+            json!([detector_check("alpha", "pass", "detector_current")]),
+            Some(json!([watch(
+                long_source.as_str(),
+                90,
+                Some(120),
+                Some(12),
+                "current",
+                "current",
+                Some(3),
+                None
+            )])),
+        ),
+        (
+            json!([waiting_check.clone()]),
+            Some(json!([watch(
+                "alpha",
+                60,
+                Some(15),
+                None,
+                "future",
+                "waiting",
+                None,
+                None
+            )])),
+        ),
+        (
+            json!([waiting_check.clone()]),
+            Some(json!([
+                waiting.clone(),
+                watch("bravo", 60, Some(15), None, "current", "future", None, None),
+            ])),
+        ),
+        (
+            json!([current_check]),
+            Some(json!([watch(
+                "alpha",
+                90,
+                Some(120),
+                Some(12),
+                "current",
+                "current",
+                Some(3),
+                Some("future"),
+            )])),
+        ),
+        (json!([]), Some(json!("off"))),
+    ];
+    for (rows, watches) in cases {
+        let app = report_with("pass", rows, watches, None);
+        assert!(run(app, &["-f", "json", "doctor"], 1).await.is_empty());
+    }
+    let bad_result = report_with(
+        "pass",
+        json!([detector_check("alpha", "unobserved", "detector_waiting")]),
+        Some(json!([waiting])),
+        None,
+    );
+    assert!(run(bad_result, &["doctor"], 1).await.is_empty());
 }
 
 #[tokio::test]

@@ -233,3 +233,167 @@ async fn heartbeat_traffic_ages_independently_of_liveness_and_saturates() {
     assert_eq!(f.rows()[0]["traffic"], "unobserved");
     assert_eq!(f.rows()[0]["liveness"], "silent");
 }
+
+impl Fixture {
+    fn assert_counts(&self, live: [usize; 4], traffic: [usize; 4]) {
+        let text = self.state.fence.with_observation_epoch(|epoch| {
+            crate::observability::metrics::gather_controller_metrics(&self.state, epoch)
+        });
+        let actual = text
+            .lines()
+            .filter(|line| line.starts_with("prefixd_detector_"))
+            .collect::<Vec<_>>();
+        if self.state.fence.epoch().is_err() {
+            assert!(actual.is_empty(), "{actual:?}");
+            return;
+        }
+        assert_eq!(actual.len(), 8, "{actual:?}");
+        for (metric, labels, counts) in [
+            ("watches", ["waiting", "current", "silent", "unknown"], live),
+            (
+                "traffic",
+                ["waiting", "current", "stale", "unobserved"],
+                traffic,
+            ),
+        ] {
+            for (label, count) in labels.into_iter().zip(counts) {
+                let expected = format!("prefixd_detector_{metric}{{state=\"{label}\"}} {count}");
+                assert!(
+                    actual.contains(&expected.as_str()),
+                    "{expected} missing from {actual:?}"
+                );
+            }
+        }
+    }
+
+    async fn inspect(&self, epoch: Option<u64>) -> crate::doctor::DoctorReport {
+        crate::doctor::observe(
+            &self.state,
+            epoch,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_metrics_bound_labels_across_churn_and_ownership_changes() {
+    let f = Fixture::new(100);
+    let state = &f.state;
+    let watches = &state.detector_watches;
+    let fence = &state.fence;
+    f.assert_counts([100, 0, 0, 0], [100, 0, 0, 0]);
+    let mut config = state.settings.correlation.clone();
+    config
+        .sources
+        .retain(|name, _| matches!(name.as_str(), "feed-0" | "feed-1" | "feed-2" | "feed-3"));
+    config.sources.get_mut("feed-3").unwrap().heartbeat_traffic = None;
+    watches.configure(fence, &config);
+    let ticket = watches.begin(fence, &fence.begin_turn().unwrap()).unwrap();
+    advance(Duration::from_secs(30)).await;
+    watches
+        .accept(fence, ticket, "feed-0", Some(Some(1)))
+        .unwrap();
+    watches.accept(fence, ticket, "feed-1", None).unwrap();
+    watches.accept(fence, ticket, "feed-3", None).unwrap();
+    advance(Duration::from_micros(29_999_999)).await;
+    f.assert_counts([1, 3, 0, 0], [2, 1, 0, 0]);
+    advance(Duration::from_micros(1)).await;
+    f.assert_counts([0, 3, 1, 0], [0, 1, 1, 1]);
+    advance(Duration::from_micros(1)).await;
+    f.assert_counts([0, 3, 1, 0], [0, 1, 1, 1]);
+    watches.outage(fence, ticket);
+    f.assert_counts([0, 0, 0, 4], [0, 0, 0, 3]);
+    fence.set(false);
+    f.assert_counts([0; 4], [0; 4]);
+    advance(Duration::from_secs(600)).await;
+    fence.set(true);
+    f.assert_counts([4, 0, 0, 0], [3, 0, 0, 0]);
+    config.sources.clear();
+    watches.configure(fence, &config);
+    f.assert_counts([0; 4], [0; 4]);
+    assert_eq!(f.repo.token_reads.load(Relaxed), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_doctor_reports_quiet_silent_waiting_stale_and_unknown_sources() {
+    use crate::doctor::DoctorState::*;
+    let f = Fixture::new(4);
+    let fence = &f.state.fence;
+    let epoch = fence.epoch().ok();
+    let watches = &f.state.detector_watches;
+    let reasons = |report: crate::doctor::DoctorReport| {
+        let rows = report.detector_watches.unwrap();
+        let checks = report
+            .checks
+            .into_iter()
+            .filter(|row| row.check == "detector_heartbeat")
+            .collect::<Vec<_>>();
+        assert_eq!(checks.len(), 4);
+        assert_eq!(rows.len(), 4);
+        for (i, (row, check)) in rows.iter().zip(&checks).enumerate() {
+            assert_eq!(row.source, format!("feed-{i}"));
+            assert_eq!(check.source.as_ref(), Some(&row.source));
+            if row.reset_reason.is_some() {
+                assert!(
+                    row.last_heartbeat_age_seconds.is_none() && row.traffic_age_seconds.is_none()
+                );
+                assert!(check.observed_at.is_none());
+            }
+        }
+        checks
+            .into_iter()
+            .map(|row| (row.state, row.reason))
+            .collect::<Vec<_>>()
+    };
+    let mut config = f.state.settings.correlation.clone();
+    config.sources.get_mut("feed-3").unwrap().heartbeat_traffic = None;
+    watches.configure(fence, &config);
+    let ticket = watches.begin(fence, &fence.begin_turn().unwrap()).unwrap();
+    advance(Duration::from_secs(30)).await;
+    watches
+        .accept(fence, ticket, "feed-0", Some(Some(1)))
+        .unwrap();
+    watches.accept(fence, ticket, "feed-1", None).unwrap();
+    watches.accept(fence, ticket, "feed-3", None).unwrap();
+    let passing = (Pass, "detector_current".to_string());
+    assert_eq!(
+        reasons(f.inspect(epoch).await),
+        [
+            passing.clone(),
+            (Unobserved, "detector_traffic_waiting".into()),
+            (Unobserved, "detector_waiting".into()),
+            passing.clone(),
+        ]
+    );
+    advance(Duration::from_secs(30)).await;
+    assert_eq!(
+        reasons(f.inspect(epoch).await),
+        [
+            passing.clone(),
+            (Fail, "detector_traffic_stale".into()),
+            (Fail, "detector_silent".into()),
+            passing,
+        ]
+    );
+    watches.outage(fence, ticket);
+    assert_eq!(
+        reasons(f.inspect(epoch).await),
+        vec![(Unobserved, "credential_store_unavailable".into()); 4]
+    );
+    fence.set(false);
+    assert_eq!(
+        reasons(f.inspect(None).await),
+        vec![(Unobserved, "standby".into()); 4]
+    );
+    fence.set(true);
+    let new = watches.begin(fence, &fence.begin_turn().unwrap()).unwrap();
+    watches.accept(fence, new, "feed-0", Some(Some(0))).unwrap();
+    assert_eq!(
+        reasons(f.inspect(epoch).await),
+        vec![(Unobserved, "fence_lost".into()); 4]
+    );
+    let fresh = reasons(f.inspect(fence.epoch().ok()).await);
+    assert_eq!(fresh[0].0, Pass);
+    assert_eq!(fresh[1].1, "detector_waiting");
+}

@@ -1861,8 +1861,14 @@ on_both!(
     a_failed_delete_is_retried_and_nothing_else,
     a_pending_withdrawal_is_not_kept,
     an_unban_never_keeps_a_rule_for_its_own_ban,
+    an_unban_decides_on_the_rule_of_its_own_id,
+    the_end_of_an_attack_retries_a_pending_withdrawal,
+    an_empty_id_ends_no_ban,
+    an_unban_ends_only_attacks_of_the_last_day,
     a_new_rule_does_not_inherit_the_attacks_of_the_old_one,
     every_route_names_the_kept_rules,
+    a_waiting_retry_skips_an_earned_rule_that_no_longer_fits,
+    an_unowned_retry_has_no_deadline_to_check,
     a_new_tracked_report_caps_its_deadline_at_the_action_age,
     a_recoverable_retry_is_accepted_at_the_limit_and_refused_one_microsecond_after,
     every_ingest_route_refuses_an_aged_recoverable_ban,
@@ -2401,6 +2407,16 @@ async fn a_flood_on_one_address_needs_no_new_statistics(pool: &PgPool) {
             start.elapsed()
         );
         std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        // One without the ID of a ban ends them all and decides on their rule.
+        let ended = stored_ends(pool).await;
+        let start = Instant::now();
+        let mut unban = ban_for("all", "203.0.113.99");
+        unban["action"] = json!("unban");
+        let (_, answer) = w.event(unban).await;
+        let ended = stored_ends(pool).await - ended;
+        let line = format!("an unban that ends {ended} attacks {:?}\n", start.elapsed());
+        std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+        assert!(ended >= 20_000 && answer["status"].is_string(), "{answer}");
         Db::sql(
             pool,
             "ALTER TABLE events RESET (autovacuum_enabled);

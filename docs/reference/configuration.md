@@ -1058,7 +1058,14 @@ both settings and reload to retire a watch. Restoring it starts a new wait.
 A restart, takeover or failed token-store lookup clears local evidence.
 After a failure, prefixd checks the token store every five seconds and starts
 the wait when a read succeeds. Automation pause leaves watches running.
-This release shows receipts in authenticated health detail without alerting.
+
+On **Detectors**, edit the source and set **Longest gap (seconds)**.
+Select **Expects traffic counters** only if the detector measures traffic
+and the counters should keep advancing. Clear the gap to stop both checks.
+**Last report** tracks attack reports, not liveness. **Last heartbeat**
+shows check-ins even for detectors that have never reported an attack.
+A failed or old health read cannot confirm a check-in. See also
+[status and doctor](cli.md#detector-watches-in-status). No alerts are sent.
 
 #### Open attacks
 
@@ -1101,7 +1108,9 @@ sources:
   attack lists and answers
   [`rule_kept`](api.md#event-outcomes) if it changed no rule. This also spares the
   rule from the unban of a source with the setting off. A source without it
-  protects no rule. An unban never withdraws a rule that another source created.
+  protects no rule. A rule can also be kept without another open attack, if the
+  report that changed it last [has no stored end](api.md#ingest-attack-event). An
+  unban never withdraws a rule that another source created.
 - Entries from `safelist.prefixes` end attacks when a controller first takes the
   fence, before it accepts bans.
 - A safelist entry does not end an attack whose ban another POP is storing at
@@ -2281,7 +2290,14 @@ playbook's first step must fit the maximum attack age for each `police` or
 `discard` action, including actions in `rules`. This applies even without
 correlation and in dry-run. Startup, `--check`, reload and saves of either
 playbooks or correlation refuse a longer TTL.
+Equality fits the first request but leaves no time to retry an interrupted
+ban, even after a restart. Leave at least the detector's resend interval
+between the TTL and the maximum age.
 See [Check playbook TTLs for open attacks](../how-to/upgrading.md#check-playbook-ttls-for-open-attacks).
+
+A dashboard save checks the other section's running configuration, so reload
+hand-edited files before saving in the dashboard and run `prefixd --check`
+before restarting.
 
 Reload, checks and playbook saves also check the limits the next start will use in
 `prefixd.yaml` (`timers`, `guardrails` and `blackhole`), and refuse a playbook

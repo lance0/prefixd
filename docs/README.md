@@ -81,7 +81,8 @@ Follow a procedure for a specific task.
 | [Juniper](how-to/juniper.md) | Set up a Juniper router and prefixd, block one test address, and take it out again. |
 | Router test sheets: [Junos](how-to/router-test-junos.md), [IOS XR](how-to/router-test-ios-xr.md), [FRR](how-to/router-test-frr.md) | Test one discard, withdrawal and refusal. [Packet pair and blank result form](how-to/router-test.md). |
 | [FRR lab overlay](how-to/frr-lab.md) | Add one FRR peer to the Compose stack and watch a FlowSpec rule arrive and leave. |
-| [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the detector notify script. |
+| [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the notify script and monitor Community with a [heartbeat timer](how-to/detectors/fastnetmon.md#community-heartbeats). |
+| [Alertmanager Watchdog](how-to/detectors/alertmanager.md) | Check the notification path independently of attack alerts. |
 | [Generic webhooks](how-to/detectors/generic-webhook.md) | Map detector payloads into attack events. |
 | [Kentik](how-to/detectors/kentik.md) | Connect one incoming host alarm through a custom webhook, starting in dry-run. |
 | [Wanguard 9](how-to/detectors/wanguard.md) | Connect one incoming host anomaly through a signed webhook, starting in dry-run. |
@@ -122,7 +123,8 @@ Inspect the receipts behind a claim, with their dates and limits.
 | [FastNetMon starter kit](reference/qualification/fastnetmon-starter-2026-12-22.md) | Dated dry-run of the starter tutorial from a clean machine, its timing and its failure controls; no router. |
 | [Attack walkthrough](reference/qualification/attack-to-review-2026-12-23.md) | Dated report-to-review run on the rustbgpd profile with an FRR lab peer: export evidence, extension, withdrawal, audit and speaker-down recovery; no router enforcement. |
 | [Cold start](reference/qualification/cold-start-2026-12-23.md) | Dated clean-machine quickstart on both speaker profiles: literal commands, timing to the first rule accepted at the speaker, the failures found and fixed, and what the run does not prove; no router. |
-| [FRR test sheet run](reference/qualification/router-test-frr-2026-12-22.md) | Receipt and withdrawal with `pbrd` off and no `ipset` or `iptables`. Route selection alone did not drop packets. I did not test `pbrd` enabled. |
+| [FRR test sheet run](reference/qualification/router-test-frr-2026-12-22.md) | Receipt and withdrawal with `pbrd` off and no `ipset` or `iptables`. Route selection alone did not drop packets. `pbrd` enabled was not tested in that run. |
+| [FRR redirect actions](reference/qualification/redirect-frr-2026-12-23.md) | Dated FRR 10.7.1 run: received redirect communities, zebra PBR and kernel state, documented PBR settings, and no installed filter or redirected packets. |
 | [Junos installation evidence](reference/qualification/junos-router-evidence-2026-12-22.md) | Read-only access, route and filter checks, and packet observations during programming. |
 | [Junos end to end](reference/qualification/junos-end-to-end-2026-12-20.md) | Dated path from event to dropped packets on a virtual Junos router with rustbgpd, part of it with GoBGP, and what prefixd cannot see. |
 | [Junos import recipe](reference/qualification/junos-import-recipe-2026-12-20.md) | Dated router-side test of the guarded Junos configuration, with rustbgpd driven directly. |
