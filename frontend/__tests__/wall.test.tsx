@@ -206,6 +206,22 @@ describe("what it shows", () => {
     expect(screen.getByText(/^Updated .* ago$/)).toBeInTheDocument()
   })
 
+  it("announces a new attack without a rule once", async () => {
+    open(WALL.href)
+    await settled()
+    await pass(35_000)
+    const news = screen.getByRole("status", { name: "News" })
+    expect(news).toBeEmptyDOMElement()
+    const said: string[] = []
+    const observer = new MutationObserver(() => { if (news.textContent) said.push(news.textContent) })
+    observer.observe(news, { childList: true, characterData: true, subtree: true })
+    groups = [group("198.51.100.40")]
+    events.push(report("198.51.100.40", "awaiting_corroboration"))
+    await pass(30_000)
+    observer.disconnect()
+    expect(said).toEqual([expect.stringContaining("198.51.100.40")])
+  }, 30_000)
+
   it("is light when its address says so, and forgets it", async () => {
     open(`${WALL.href}&theme=light`)
     await waitFor(() => expect(document.documentElement).toHaveClass("light"))
