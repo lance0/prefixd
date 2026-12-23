@@ -457,6 +457,168 @@ describe("no-change notices inside edit dialogs", () => {
     expect(correlationReview(withTraffic, withTraffic)).toMatchObject({ changed: false, summary: [] })
   })
 
+  it("sets both heartbeat inputs and names them in the review", async () => {
+    const saved = { ...correlation(), sources: { fastnetmon: source } }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    controller.route("PUT", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:01:00Z", revision: "rev-2" }))
+    detectorsPage()
+    await inDetails("fastnetmon", "Edit")
+    const dialog = await screen.findByRole("dialog", { name: "Edit fastnetmon" })
+    const gap = within(dialog).getByRole("spinbutton", { name: "Longest gap (seconds)" })
+    const traffic = within(dialog).getByRole("checkbox", { name: "Expects traffic counters" })
+
+    expect(gap).toHaveValue(null)
+    expect(traffic).not.toBeChecked()
+    expect(traffic).toBeDisabled()
+    fireEvent.change(gap, { target: { value: "90" } })
+    expect(traffic).toBeEnabled()
+    fireEvent.click(traffic)
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+    const review = await screen.findByRole("dialog", { name: "Review configuration changes" })
+    const summary = within(review).getByRole("region", { name: "Summary of changes" })
+
+    expect(summary).toHaveTextContent('Source "fastnetmon" heartbeat interval set to 90s.')
+    expect(summary).toHaveTextContent('Source "fastnetmon" heartbeat now expects traffic progress.')
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", CORRELATION)).toHaveLength(1))
+    expect(bodyOf<CorrelationPut>(controller.calls("PUT", CORRELATION)[0].body).config.sources.fastnetmon).toMatchObject({
+      heartbeat_interval_seconds: 90,
+      heartbeat_traffic: true,
+    })
+  })
+
+  it("leaves the traffic expectation off when only the heartbeat gap is set", async () => {
+    const saved = { ...correlation(), sources: { fastnetmon: source } }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    controller.route("PUT", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:01:00Z", revision: "rev-2" }))
+    detectorsPage()
+    await inDetails("fastnetmon", "Edit")
+    const dialog = await screen.findByRole("dialog", { name: "Edit fastnetmon" })
+    fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Longest gap (seconds)" }), { target: { value: "120" } })
+    expect(within(dialog).getByRole("checkbox", { name: "Expects traffic counters" })).not.toBeChecked()
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+    const review = await screen.findByRole("dialog", { name: "Review configuration changes" })
+
+    expect(within(review).getByRole("region", { name: "Summary of changes" })).toHaveTextContent('Source "fastnetmon" heartbeat interval set to 120s.')
+    expect(within(review).getByRole("region", { name: "Summary of changes" })).not.toHaveTextContent("traffic progress")
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", CORRELATION)).toHaveLength(1))
+    const sent = bodyOf<CorrelationPut>(controller.calls("PUT", CORRELATION)[0].body).config.sources.fastnetmon
+
+    expect(sent.heartbeat_interval_seconds).toBe(120)
+    expect(sent).not.toHaveProperty("heartbeat_traffic")
+  })
+
+  it("removes both heartbeat fields when the gap is cleared", async () => {
+    const saved = {
+      ...correlation(),
+      sources: { fastnetmon: { ...source, heartbeat_interval_seconds: 90, heartbeat_traffic: true } },
+    }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    controller.route("PUT", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:01:00Z", revision: "rev-2" }))
+    detectorsPage()
+    await inDetails("fastnetmon", "Edit")
+    const dialog = await screen.findByRole("dialog", { name: "Edit fastnetmon" })
+    const traffic = within(dialog).getByRole("checkbox", { name: "Expects traffic counters" })
+
+    expect(traffic).toBeChecked()
+    fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Longest gap (seconds)" }), { target: { value: "" } })
+    expect(traffic).not.toBeChecked()
+    expect(traffic).toBeDisabled()
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+    const review = await screen.findByRole("dialog", { name: "Review configuration changes" })
+    const summary = within(review).getByRole("region", { name: "Summary of changes" })
+
+    expect(summary).toHaveTextContent('Source "fastnetmon" heartbeat interval removed.')
+    expect(summary).toHaveTextContent('Source "fastnetmon" heartbeat no longer expects traffic progress.')
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", CORRELATION)).toHaveLength(1))
+    const sent = bodyOf<CorrelationPut>(controller.calls("PUT", CORRELATION)[0].body).config.sources.fastnetmon
+
+    expect(sent).not.toHaveProperty("heartbeat_interval_seconds")
+    expect(sent).not.toHaveProperty("heartbeat_traffic")
+  })
+
+  it("turns off a saved traffic expectation and names it in the review", async () => {
+    const saved = {
+      ...correlation(),
+      sources: { fastnetmon: { ...source, heartbeat_interval_seconds: 90, heartbeat_traffic: true } },
+    }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    controller.route("PUT", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:01:00Z", revision: "rev-2" }))
+    detectorsPage()
+    await inDetails("fastnetmon", "Edit")
+    const dialog = await screen.findByRole("dialog", { name: "Edit fastnetmon" })
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: "Expects traffic counters" }))
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
+    const review = await screen.findByRole("dialog", { name: "Review configuration changes" })
+
+    expect(within(review).getByRole("region", { name: "Summary of changes" })).toHaveTextContent('Source "fastnetmon" heartbeat no longer expects traffic progress.')
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", CORRELATION)).toHaveLength(1))
+    expect(bodyOf<CorrelationPut>(controller.calls("PUT", CORRELATION)[0].body).config.sources.fastnetmon).toMatchObject({
+      heartbeat_interval_seconds: 90,
+      heartbeat_traffic: false,
+    })
+  })
+
+  it("refuses an out-of-range heartbeat gap before sending", async () => {
+    const saved = { ...correlation(), sources: { fastnetmon: source } }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    detectorsPage()
+    await inDetails("fastnetmon", "Edit")
+    const dialog = await screen.findByRole("dialog", { name: "Edit fastnetmon" })
+    const gap = within(dialog).getByRole("spinbutton", { name: "Longest gap (seconds)" })
+    const save = within(dialog).getByRole("button", { name: "Save" })
+
+    for (const invalid of ["59", "86401", "60.5"]) {
+      fireEvent.change(gap, { target: { value: invalid } })
+      expect(within(dialog).getByRole("alert")).toHaveTextContent("heartbeat_interval_seconds must be a whole number from 60 to 86400 seconds")
+      expect(save).toBeDisabled()
+    }
+
+    fireEvent.change(gap, { target: { value: "60" } })
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument()
+    expect(save).toBeEnabled()
+    fireEvent.change(gap, { target: { value: "86400" } })
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument()
+    expect(save).toBeEnabled()
+    expect(controller.calls("PUT", CORRELATION)).toHaveLength(0)
+  })
+
+  it("refuses a heartbeat watch with authentication disabled, and allows editing without one", async () => {
+    signIn(controller, "none", null)
+    const saved = { ...correlation(), sources: { fastnetmon: source } }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    detectorsPage()
+    await screen.findByRole("button", { name: "Add detector" })
+    await inDetails("fastnetmon", "Edit")
+    const dialog = await screen.findByRole("dialog", { name: "Edit fastnetmon" })
+    const gap = within(dialog).getByRole("spinbutton", { name: "Longest gap (seconds)" })
+    const save = within(dialog).getByRole("button", { name: "Save" })
+
+    fireEvent.change(gap, { target: { value: "60" } })
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("Heartbeat watch needs http.auth.mode credentials; mode none supplies no detector identity")
+    expect(save).toBeDisabled()
+    fireEvent.change(gap, { target: { value: "" } })
+    expect(within(dialog).queryByRole("alert")).not.toBeInTheDocument()
+    expect(save).toBeEnabled()
+  })
+
+  it("refuses a heartbeat watch under a source name outside the token pattern", async () => {
+    const saved = { ...correlation(), sources: { Fast_Net: source } }
+    controller.route("GET", CORRELATION, () => json({ config: saved, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
+    detectorsPage()
+    await inDetails("Fast_Net", "Edit")
+    const dialog = await screen.findByRole("dialog", { name: "Edit Fast_Net" })
+    const save = within(dialog).getByRole("button", { name: "Save" })
+
+    expect(save).toBeEnabled()
+    fireEvent.change(within(dialog).getByRole("spinbutton", { name: "Longest gap (seconds)" }), { target: { value: "60" } })
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("heartbeat watch source name must match ^[a-z0-9][a-z0-9_-]{0,63}$, the token source pattern")
+    expect(save).toBeDisabled()
+  })
+
   it("announces no changes inside the adapter edit dialog", async () => {
     detectorsPage()
     await inDetails("radware", "Edit webhook")
