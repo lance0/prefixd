@@ -411,7 +411,7 @@ impl CorrelationEngine {
         (sum_weighted / sum_weights) as f32
     }
 
-    /// Decay-aware variant of [`compute_derived_confidence`]. Each event's
+    /// Decay-aware variant of [`CorrelationEngine::compute_derived_confidence`]. Each event's
     /// source weight is multiplied by an exponential factor of
     /// `0.5^(age_seconds / half_life_seconds)` before participating in the
     /// weighted average.
