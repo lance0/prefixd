@@ -18,10 +18,10 @@ direction field; the policy's destination-IP key is what scopes an alarm to traf
 toward that victim. The payload also has no port or decoder array, so the adapter maps
 vector `unknown` and the shipped `unknown_conservative` playbook applies.
 
-**Evidence limit:** I tested the adapter against a render of the template below using
-Kentik's published alarm fixture, not against a running Kentik system. Kentik's custom
-webhook body is operator-defined; this page supplies that template. Documentation read
-2026-12-22:
+**Fixture-qualified:** tested against a render of the template below using Kentik's
+published alarm fixture, not against a running Kentik system; Kentik-side delivery and
+timing were not exercised. Kentik's custom webhook body is operator-defined; this page
+supplies that template. Documentation read 2026-12-22 and re-checked 2026-12-23:
 
 - [Notification Channels](https://kb.kentik.com/docs/notification-channel): **Custom
   Webhook** settings (URL, Custom Headers with `Authorization`, Custom Template, Uglify
@@ -99,6 +99,20 @@ emitted-comma flag keeps that array valid JSON when an earlier event is skipped.
 confidence. The adapter config also reads `$.confidence`; set the value here to the
 confidence you want and keep the correlation threshold aligned.
 
+The page template emits no `vector`, so every alarm uses `default_vector: unknown`.
+`AlarmPolicyName` and `AlarmSeverity` are not vectors or confidence; the published
+fixture's `UDP Fragments Attack` name is not proof of amplification or a port. To set a
+vector, add `"vector": "<label>"` to the template for a policy whose meaning you
+control; the adapter maps these labels:
+
+| Template/field value | prefixd vector | Notes |
+|---|---|---|
+| `UDP_FLOOD` | `udp_flood` | plain UDP rate alarm |
+| `SYN_FLOOD` | `syn_flood` | SYN-flood policy only |
+| `ACK_FLOOD` | `ack_flood` | ACK-flood policy only |
+| `ICMP_FLOOD` | `icmp_flood` | ICMP-flood policy only |
+| missing, `UDP Fragments Attack`, severity, or any other value | `unknown` | `default_vector`; no port or decoder evidence is mapped |
+
 ## 3. Add the prefixd adapter
 
 Mint an ingest token bound to `kentik` and store it where Kentik can read it as the
@@ -134,11 +148,17 @@ webhook_adapters:
     root_path: '$.Events[?@.IsActive == true]'
     fields:
       victim_ip: "$.Dimensions.IP_dst"
+      vector: "$.vector"
       bps: "$.Metrics.bits"
       pps: "$.Metrics.packets"
       source_id: "$.AlarmID"
       confidence: "$.confidence"
     default_vector: unknown
+    vector_map:
+      UDP_FLOOD: udp_flood
+      SYN_FLOOD: syn_flood
+      ACK_FLOOD: ack_flood
+      ICMP_FLOOD: icmp_flood
     source_id_prefix: "kentik-"
 ```
 <!-- /kentik-adapter-config -->
@@ -152,13 +172,24 @@ mapped event ID is `kentik-<AlarmID>`, so a repeated active alarm is a duplicate
 new alarm ID for the same victim and vector extends the existing rule.
 
 No `action` field is mapped, so every selected event is a **ban**. Do not add an unban
-action or map a clear into this endpoint. A generic webhook `unban` would withdraw this
-source's live rules for the victim, not just one alarm episode, and a delayed clear
-could remove a newer rule. Rules end by TTL when updates stop; use the
+action or map a clear into this endpoint. A cleared alarm is an end signal, but a
+generic webhook `unban` would withdraw this source's live rules for the victim, not just
+one alarm episode, and a delayed clear could remove a newer rule. The recipe therefore
+filters clears and sends no unban. Rules end by TTL when updates stop; if the channel
+stops delivering without an end, the last rule expires at its playbook TTL and prefixd
+shows no open attack because `reports_end` is left out. Use the
 [dry-run rollout](../../cookbook/dry-run-rollout.md) or a manual prefixd withdrawal to
 remove a rehearsal rule early. Kentik's docs do not document a periodic repeat
 notification, so size the playbook TTL for the alarm duration; a later notification with
 a new alarm ID can extend the rule.
+
+The KB does not document whether Kentik retries a failed Custom Webhook delivery or how
+it treats repeated `400` responses. Check the channel's delivery results: `400`, `401`,
+`403` and `422` from prefixd are final refusals; `408`, `429` and `503` are retryable
+with the same active alarm (the same `AlarmID` gives the same event ID). A `200` response
+can still contain `failed: 1` with a per-item error. A source-keyed or outgoing alarm
+has no `IP_dst` and stores nothing; keep the channel only on the destination-IP host
+policy.
 
 ## 4. Preview and send the sample
 
@@ -242,8 +273,9 @@ call or router rule is made; the dashboard shows the same records.
 - Set `confidence` in the template to your chosen value (not severity) and keep
   `confidence_threshold` aligned; add corroboration if you need it.
 - Review the matched playbook, host-wide police rate, TTL and policy omissions in the
-  preview and dashboard. The adapter reports no ports or protocol decoders, so it cannot
-  narrow by port.
+  preview and dashboard. The published payload has no ports or protocol decoder fields,
+  so the template maps no vector unless you add a controlled label; it cannot narrow by
+  port.
 - Clear rehearsal mitigations and follow the [dry-run rollout](../../cookbook/dry-run-rollout.md)
   before switching to enforced mode; Kentik-side delivery remains untested here.
 

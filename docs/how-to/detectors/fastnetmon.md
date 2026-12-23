@@ -123,10 +123,11 @@ fails, remove the file only if it is empty, then retry.
 
 FastNetMon Advanced runs `notify_script_hostgroup_path` with the alert JSON on
 stdin. Its web callback cannot carry a credential, so use a script that adds
-the token and posts the JSON unchanged. This sketch has not been qualified
-against a running FastNetMon Advanced. In particular, FastNetMon's two
-published total-hostgroup examples carry different `attack_uuid` values, and
-its documentation does not say whether an unban repeats its ban's
+the token and posts the JSON unchanged. **Fixture-qualified:** this sketch has
+not been qualified against a running FastNetMon Advanced; its JSON mapping and
+script were tested only with FastNetMon's published total-hostgroup examples.
+In particular, those two published examples carry different `attack_uuid`
+values, and its documentation does not say whether an unban repeats its ban's
 `attack_uuid`. prefixd assumes it does. If it does not, every hostgroup unban
 answers `no_active_mitigation` and nothing is withdrawn early: each rule runs
 until its TTL expires and the controller withdraws it.
@@ -584,6 +585,10 @@ pps values differ by less than 1000, from the larger bytes per second; a tie
 is outgoing. `$2` is that direction and `$3` is the chosen side's pps, so on an
 outgoing ban `$3` is outbound and is never sent as incoming `pps`.
 
+The native endpoint applies the same test to `attack_detection_threshold_direction`,
+`total_incoming_pps`, `total_incoming_traffic_bits`, `total_outgoing_pps` and
+`total_outgoing_traffic_bits` on host and total-hostgroup alerts.
+
 An explicit outgoing ban creates no rule only when both:
 `incoming_pps < outgoing_pps / 10` and `incoming_bps < outgoing_bps / 10`.
 Prefixd protects as today when either incoming rate is at or above one
@@ -674,9 +679,25 @@ FastNetMon reports an attack once and stays silent until its unban, so a rule
 ends at its TTL while the attack may go on. With
 [`reports_end: true`](../../reference/configuration.md#open-attacks) for
 `fastnetmon`, prefixd shows the attack as open until the unban and sends
-`attack.unprotected` when it has no rule. New installs have the setting. It does
-not keep the rule alive, so a playbook TTL should
-[cover `ban_time`](#cover-the-community-ban-window).
+`attack.unprotected` when it has no rule. New installs have the setting; existing
+installs add it to the source in `correlation.yaml`:
+
+```yaml
+sources:
+  fastnetmon:
+    weight: 1.0
+    type: detector
+    confidence_mapping: {}
+    reports_end: true
+```
+
+`reports_end` is per source, works with correlation off, and applies to both the
+script's `POST /v1/events` and the native endpoint's ban. `prefixd --check` prints
+the effective setting and maximum ages. It does not keep the rule alive, so a
+playbook TTL should [cover `ban_time`](#cover-the-community-ban-window). An
+attack without an end closes at the longer of the two
+`timers.open_attack_max_age_seconds` values, counted from receipt: six hours for
+police and one hour for discard by default. The rule still ends at its TTL.
 
 The script can deliver a report up to ten minutes late. prefixd counts the age
 from the time it receives the ban, and an unban ends every attack that is stored
@@ -686,9 +707,9 @@ script cancels a waiting ban when the unban arrives, so this needs a request tha
 was already on its way.
 
 A FastNetMon restart loses its bans without sending unbans. Such an attack stays
-open until the next unban for the same victim or its maximum age.
-`fastnetmon-hostgroup` cannot have the setting yet: an unban without a known ban
-is not stored.
+open until the next unban for the same victim or its maximum age; the rule is not
+extended. `fastnetmon-hostgroup` cannot have the setting yet: an unban without a
+known ban is not stored, and its configuration is refused.
 
 ### Idempotency
 
@@ -991,8 +1012,11 @@ receive `403`, and a legacy shared bearer to receive `401`. All three must leave
 no event, mitigation or FRR rule behind. Each run records the installed
 FastNetMon, `curl` and `jq` package versions.
 
-FastNetMon Advanced is not qualified; the receipt lists the open items and
-the manual procedure.
+**Fixture-qualified:** FastNetMon Advanced is not qualified against a live
+system; the native host JSON mapping is tested with locally built payloads
+following FastNetMon's published field names, and the total-hostgroup mapping
+with the published JSON examples. The receipt lists the open items and the
+manual procedure.
 
 ## Troubleshooting
 
