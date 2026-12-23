@@ -1,5 +1,6 @@
 use super::Fixture;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
+use jiff_sqlx::ToSqlx;
 use prefixd::{
     bgp::GuardedRule,
     config::OperationMode,
@@ -31,10 +32,8 @@ fn id(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }
 
-fn now() -> DateTime<Utc> {
-    let raw = Utc::now();
-    DateTime::from_timestamp(raw.timestamp(), raw.timestamp_subsec_micros() * 1000)
-        .expect("valid timestamp")
+fn now() -> Timestamp {
+    Timestamp::from_microsecond(Timestamp::now().as_microsecond()).expect("valid timestamp")
 }
 
 fn udp(prefix: &str, port: u16) -> MatchCriteria {
@@ -52,8 +51,8 @@ fn mitigation(
     action_type: ActionType,
     params: ActionParams,
     status: MitigationStatus,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    created_at: Timestamp,
+    expires_at: Timestamp,
 ) -> Mitigation {
     let event = id(0x7000_0000_0000_4000_8000_0000_0000_0001);
     let victim = criteria.dst_prefix.clone();
@@ -89,8 +88,8 @@ pub(super) fn live(
     mitigation_id: Uuid,
     pop: &str,
     prefix: &str,
-    at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    at: Timestamp,
+    expires_at: Timestamp,
 ) -> Mitigation {
     let mut row = mitigation(
         mitigation_id,
@@ -98,7 +97,7 @@ pub(super) fn live(
         ActionType::Discard,
         ActionParams::default(),
         MitigationStatus::Active,
-        at - Duration::hours(3),
+        at - SignedDuration::from_hours(3),
         expires_at,
     );
     row.pop = pop.into();
@@ -143,27 +142,27 @@ pub(super) async fn insert_source(pool: &PgPool, row: &Mitigation) {
     .bind(action_type)
     .bind(Some(action_json))
     .bind(status)
-    .bind(row.created_at)
-    .bind(row.updated_at)
-    .bind(row.expires_at)
-    .bind(row.withdrawn_at)
+    .bind(row.created_at.to_sqlx())
+    .bind(row.updated_at.to_sqlx())
+    .bind(row.expires_at.to_sqlx())
+    .bind(row.withdrawn_at.map(ToSqlx::to_sqlx))
     .bind(row.triggering_event_id)
     .bind(row.last_event_id)
     .bind(row.escalated_from_id)
     .bind(row.reason.as_str())
     .bind(row.rejection_reason.as_deref())
-    .bind(row.acknowledged_at)
+    .bind(row.acknowledged_at.map(ToSqlx::to_sqlx))
     .bind(row.acknowledged_by.as_deref())
     .bind(row.signal_group_id)
     .bind(origin_mode)
-    .bind(row.unban_hold_until)
+    .bind(row.unban_hold_until.map(ToSqlx::to_sqlx))
     .bind(deferred_operation)
     .bind(deferred_event)
     .bind(deferred_source)
     .bind(deferred_actor_type)
     .bind(deferred_actor)
     .bind(deferred_reason)
-    .bind(deferred_at)
+    .bind(deferred_at.map(ToSqlx::to_sqlx))
     .execute(pool)
     .await
     .expect("insert source mitigation");
@@ -196,16 +195,16 @@ pub(super) async fn insert_target(pool: &PgPool, row: &Mitigation) {
     .bind(row.action_type.as_str())
     .bind(Some(action_json))
     .bind(status)
-    .bind(row.created_at)
-    .bind(row.updated_at)
-    .bind(row.expires_at)
-    .bind(row.withdrawn_at)
+    .bind(row.created_at.to_sqlx())
+    .bind(row.updated_at.to_sqlx())
+    .bind(row.expires_at.to_sqlx())
+    .bind(row.withdrawn_at.map(ToSqlx::to_sqlx))
     .bind(row.triggering_event_id)
     .bind(row.last_event_id)
     .bind(row.escalated_from_id)
     .bind(row.reason.as_str())
     .bind(row.rejection_reason.as_deref())
-    .bind(row.acknowledged_at)
+    .bind(row.acknowledged_at.map(ToSqlx::to_sqlx))
     .bind(row.acknowledged_by.as_deref())
     .bind(row.signal_group_id)
     .bind(origin_mode)
@@ -247,7 +246,7 @@ pub(super) async fn insert_withdrawal(pool: &PgPool, request: &WithdrawalRequest
     .bind(request.mitigation_id)
     .bind(request.pop.as_str())
     .bind(request.target_id)
-    .bind(request.mitigation_updated_at)
+    .bind(request.mitigation_updated_at.to_sqlx())
     .bind(request.rule_kind.as_str())
     .bind(request.nlri_hash.as_str())
     .bind(request.rule_json.as_str())
@@ -257,14 +256,14 @@ pub(super) async fn insert_withdrawal(pool: &PgPool, request: &WithdrawalRequest
     .bind(request.actor.as_str())
     .bind(request.reason.as_str())
     .bind(detector_source)
-    .bind(request.requested_at)
-    .bind(request.completed_at)
+    .bind(request.requested_at.to_sqlx())
+    .bind(request.completed_at.map(ToSqlx::to_sqlx))
     .execute(pool)
     .await
     .expect("insert withdrawal request");
 }
 
-async fn insert_event(pool: &PgPool, event_id: Uuid, source: &str, at: DateTime<Utc>) {
+async fn insert_event(pool: &PgPool, event_id: Uuid, source: &str, at: Timestamp) {
     sqlx::query(
         "INSERT INTO public.events (event_id, source, event_timestamp, ingested_at,
             victim_ip, vector, external_event_id)
@@ -272,8 +271,8 @@ async fn insert_event(pool: &PgPool, event_id: Uuid, source: &str, at: DateTime<
     )
     .bind(event_id)
     .bind(source)
-    .bind(at)
-    .bind(at)
+    .bind(at.to_sqlx())
+    .bind(at.to_sqlx())
     .execute(pool)
     .await
     .expect("insert event");
@@ -284,7 +283,7 @@ pub(super) fn diversion(
     pop: &str,
     admission: i64,
     status: DiversionStatus,
-    at: DateTime<Utc>,
+    at: Timestamp,
     host: u8,
 ) -> Diversion {
     let mut diversion = Diversion {
@@ -318,8 +317,8 @@ pub(super) fn diversion(
             revision: admission as u64,
             export_community: None,
         },
-        created_at: at - Duration::minutes(10),
-        expires_at: at + Duration::minutes(20),
+        created_at: at - SignedDuration::from_mins(10),
+        expires_at: at + SignedDuration::from_mins(20),
         actor: "admin".into(),
         reason: "rollback diversion fixture".into(),
         dry_run: status == DiversionStatus::Simulated,
@@ -358,7 +357,7 @@ pub(super) async fn insert_diversion(pool: &PgPool, diversion: &Diversion, admis
     .bind(diversion.profile.revision.as_str())
     .bind(admission)
     .bind(status)
-    .bind(diversion.created_at)
+    .bind(diversion.created_at.to_sqlx())
     .bind(snapshot)
     .execute(pool)
     .await
@@ -446,13 +445,13 @@ async fn seed_retired(
     mitigation_id: Uuid,
     prefix: &str,
     status: MitigationStatus,
-    at: DateTime<Utc>,
-    future: DateTime<Utc>,
+    at: Timestamp,
+    future: Timestamp,
     delete_required: bool,
 ) -> WithdrawalRequest {
-    let completed = at - Duration::minutes(15);
+    let completed = at - SignedDuration::from_mins(15);
     let mut target = live(mitigation_id, "edge", prefix, at, future);
-    target.updated_at = at - Duration::minutes(60);
+    target.updated_at = at - SignedDuration::from_mins(60);
     let mut source = target.clone();
     source.status = status;
     source.withdrawn_at = (status == MitigationStatus::Withdrawn).then_some(completed);
@@ -494,7 +493,7 @@ async fn baseline(f: &Fixture) {
 
 async fn direction_and_membership(f: &Fixture) {
     let now = now();
-    let future = now + Duration::minutes(30);
+    let future = now + SignedDuration::from_mins(30);
 
     f.reset().await;
     let source_only = id(101);
@@ -517,10 +516,10 @@ async fn direction_and_membership(f: &Fixture) {
 
     f.reset().await;
     let mut source_live = live(id(103), "edge", "203.0.113.12/32", now, future);
-    source_live.expires_at = now + Duration::minutes(20);
+    source_live.expires_at = now + SignedDuration::from_mins(20);
     let mut target_terminal = source_live.clone();
     target_terminal.status = MitigationStatus::Expired;
-    target_terminal.expires_at = now - Duration::minutes(5);
+    target_terminal.expires_at = now - SignedDuration::from_mins(5);
     insert_source(&f.s, &source_live).await;
     insert_target(&f.t, &target_terminal).await;
     let _ = blocked_for(f, LIVE_ABSENT, id(103)).await;
@@ -534,7 +533,7 @@ async fn direction_and_membership(f: &Fixture) {
 
 async fn terminal_and_absent(f: &Fixture) {
     let now = now();
-    let at = now - Duration::minutes(30);
+    let at = now - SignedDuration::from_mins(30);
     f.reset().await;
 
     let mut withdrawn = live(id(201), "edge", "203.0.113.21/32", now, at);
@@ -590,7 +589,7 @@ pub(super) async fn live_admission(f: &Fixture) {
         "edge",
         "203.0.113.27/32",
         at,
-        at + Duration::hours(1),
+        at + SignedDuration::from_hours(1),
     );
     insert_target(&f.t, &row).await;
     insert_source(&f.s, &row).await;
@@ -599,7 +598,7 @@ pub(super) async fn live_admission(f: &Fixture) {
         VALUES ($1, '203.0.113.27', 'udp_flood', $2)",
     )
     .bind(id(208))
-    .bind(at)
+    .bind(at.to_sqlx())
     .execute(&f.s)
     .await
     .unwrap();
@@ -652,11 +651,11 @@ pub(super) async fn acknowledgments(f: &Fixture) {
             "edge",
             "203.0.113.25/32",
             at,
-            at + Duration::hours(1),
+            at + SignedDuration::from_hours(1),
         );
         row.status = status;
         if !status.is_active() {
-            row.updated_at = at - Duration::minutes(1);
+            row.updated_at = at - SignedDuration::from_mins(1);
             row.withdrawn_at = Some(row.updated_at);
         }
         insert_target(&f.t, &row).await;
@@ -671,7 +670,7 @@ pub(super) async fn acknowledgments(f: &Fixture) {
 
         for (db, lost) in [(&f.s, 1), (&f.t, 0)] {
             sqlx::query("UPDATE public.mitigations SET acknowledged_at=$1, acknowledged_by=$2")
-                .bind(at)
+                .bind(at.to_sqlx())
                 .bind(actor)
                 .execute(db)
                 .await
@@ -691,11 +690,11 @@ pub(super) async fn acknowledgments(f: &Fixture) {
 
         for (time, by) in [
             (Some(at), Some("changed")),
-            (Some(at + Duration::microseconds(1)), Some(actor)),
+            (Some(at + SignedDuration::from_micros(1)), Some(actor)),
             (None, None),
         ] {
             sqlx::query("UPDATE public.mitigations SET acknowledged_at=$1, acknowledged_by=$2")
-                .bind(time)
+                .bind(time.map(ToSqlx::to_sqlx))
                 .bind(by)
                 .execute(&f.s)
                 .await
@@ -724,7 +723,7 @@ pub(super) async fn acknowledgments(f: &Fixture) {
 
 pub(super) async fn finished_history(f: &Fixture) {
     let at = now();
-    let future = at + Duration::hours(1);
+    let future = at + SignedDuration::from_hours(1);
     // Retired POP with no target, moved POP with its original target,
     // and old rule encodings no longer accepted for new actions.
     for (n, pop, target, legacy) in [
@@ -853,8 +852,8 @@ pub(super) async fn finished_history(f: &Fixture) {
 
 async fn positive_partition(f: &Fixture) {
     let now = now();
-    let future = now + Duration::minutes(30);
-    let created = now - Duration::hours(3);
+    let future = now + SignedDuration::from_mins(30);
+    let created = now - SignedDuration::from_hours(3);
     f.reset().await;
 
     // S withdrew after the backup: completed source withdrawal matches the route.
@@ -884,7 +883,7 @@ async fn positive_partition(f: &Fixture) {
     // S live expiry is already past: forced, not treated as a survivor.
     let source_past_id = id(303);
     let mut source = live(source_past_id, "edge", "203.0.113.33/32", now, future);
-    source.expires_at = now - Duration::minutes(5);
+    source.expires_at = now - SignedDuration::from_mins(5);
     let target = live(source_past_id, "edge", "203.0.113.33/32", now, future);
     insert_source(&f.s, &source).await;
     insert_target(&f.t, &target).await;
@@ -892,7 +891,7 @@ async fn positive_partition(f: &Fixture) {
     // T is already due while S is still live: also forced.
     let target_due_id = id(304);
     let mut target = live(target_due_id, "edge", "203.0.113.34/32", now, future);
-    target.expires_at = now - Duration::minutes(5);
+    target.expires_at = now - SignedDuration::from_mins(5);
     let source = live(target_due_id, "edge", "203.0.113.34/32", now, future);
     insert_source(&f.s, &source).await;
     insert_target(&f.t, &target).await;
@@ -900,7 +899,7 @@ async fn positive_partition(f: &Fixture) {
     // S shortened the deadline after the backup.
     let shortened_id = id(305);
     let mut source = live(shortened_id, "edge", "203.0.113.35/32", now, future);
-    source.expires_at = now + Duration::minutes(10);
+    source.expires_at = now + SignedDuration::from_mins(10);
     let mut target = source.clone();
     target.expires_at = future;
     insert_source(&f.s, &source).await;
@@ -909,9 +908,9 @@ async fn positive_partition(f: &Fixture) {
     // T expires before S: unchanged.
     let unchanged_id = id(306);
     let mut source = live(unchanged_id, "edge", "203.0.113.36/32", now, future);
-    source.expires_at = now + Duration::minutes(40);
+    source.expires_at = now + SignedDuration::from_mins(40);
     let mut target = source.clone();
-    target.expires_at = now + Duration::minutes(20);
+    target.expires_at = now + SignedDuration::from_mins(20);
     insert_source(&f.s, &source).await;
     insert_target(&f.t, &target).await;
 
@@ -919,9 +918,9 @@ async fn positive_partition(f: &Fixture) {
     let escalated_id = id(307);
     let mut source = live(escalated_id, "edge", "203.0.113.37/32", now, future);
     source.status = MitigationStatus::Escalated;
-    source.expires_at = now + Duration::minutes(50);
+    source.expires_at = now + SignedDuration::from_mins(50);
     let mut target = source.clone();
-    target.expires_at = now + Duration::minutes(40);
+    target.expires_at = now + SignedDuration::from_mins(40);
     insert_source(&f.s, &source).await;
     insert_target(&f.t, &target).await;
 
@@ -944,7 +943,7 @@ async fn positive_partition(f: &Fixture) {
         ActionParams::default(),
         MitigationStatus::Active,
         created,
-        now + Duration::minutes(10),
+        now + SignedDuration::from_mins(10),
     );
     let mut second_target = second.clone();
     second_target.expires_at = future;
@@ -958,7 +957,7 @@ async fn positive_partition(f: &Fixture) {
         "west",
         "203.0.113.39/32",
         now,
-        now + Duration::minutes(10),
+        now + SignedDuration::from_mins(10),
     );
     let mut target = source.clone();
     target.expires_at = future;
@@ -968,8 +967,8 @@ async fn positive_partition(f: &Fixture) {
     // S extended after the backup; T's earlier stored deadline still wins.
     let extended_id = id(311);
     let mut source = live(extended_id, "edge", "203.0.113.40/32", now, future);
-    source.updated_at = now - Duration::minutes(10);
-    source.expires_at = now + Duration::hours(1);
+    source.updated_at = now - SignedDuration::from_mins(10);
+    source.expires_at = now + SignedDuration::from_hours(1);
     let mut target = source.clone();
     target.updated_at = created;
     target.expires_at = future;
@@ -983,8 +982,8 @@ async fn positive_partition(f: &Fixture) {
 
 async fn positive_shapes(f: &Fixture) {
     let now = now();
-    let future = now + Duration::minutes(30);
-    let created = now - Duration::hours(3);
+    let future = now + SignedDuration::from_mins(30);
+    let created = now - SignedDuration::from_hours(3);
     f.reset().await;
 
     // VPN rule with frozen RD and route target.
@@ -1011,7 +1010,7 @@ async fn positive_shapes(f: &Fixture) {
         },
         MitigationStatus::Active,
         created,
-        now + Duration::minutes(10),
+        now + SignedDuration::from_mins(10),
     );
     let mut vpn_target = vpn.clone();
     vpn_target.expires_at = future;
@@ -1040,10 +1039,10 @@ async fn positive_shapes(f: &Fixture) {
         },
         MitigationStatus::Active,
         created,
-        now + Duration::minutes(40),
+        now + SignedDuration::from_mins(40),
     );
     let mut blackhole_target = blackhole.clone();
-    blackhole_target.expires_at = now + Duration::minutes(20);
+    blackhole_target.expires_at = now + SignedDuration::from_mins(20);
     insert_source(&f.s, &blackhole).await;
     insert_target(&f.t, &blackhole_target).await;
 
@@ -1090,13 +1089,13 @@ async fn positive_shapes(f: &Fixture) {
 
 async fn deferral_shapes(f: &Fixture) {
     let now = now();
-    let future = now + Duration::minutes(30);
+    let future = now + SignedDuration::from_mins(30);
 
     f.reset().await;
     let live_deferred_id = id(501);
     let mut source = live(live_deferred_id, "edge", "203.0.113.51/32", now, future);
-    source.expires_at = now + Duration::minutes(10);
-    source.unban_hold_until = Some(now + Duration::minutes(10));
+    source.expires_at = now + SignedDuration::from_mins(10);
+    source.unban_hold_until = Some(now + SignedDuration::from_mins(10));
     source.deferred_by = Some(DeferredUnban {
         operation_id: id(551),
         event_id: id(552),
@@ -1104,7 +1103,7 @@ async fn deferral_shapes(f: &Fixture) {
         actor_type: "detector".into(),
         actor: "alertmanager".into(),
         reason: "resolve inside hold".into(),
-        deferred_at: now - Duration::minutes(5),
+        deferred_at: now - SignedDuration::from_mins(5),
     });
     let mut target = source.clone();
     target.expires_at = future;
@@ -1115,7 +1114,7 @@ async fn deferral_shapes(f: &Fixture) {
     f.reset().await;
     // Terminal deferral columns are retained history, not a live deferral.
     let terminal_id = id(502);
-    let at = now - Duration::minutes(20);
+    let at = now - SignedDuration::from_mins(20);
     let mut terminal = live(terminal_id, "edge", "203.0.113.52/32", now, at);
     terminal.status = MitigationStatus::Withdrawn;
     terminal.withdrawn_at = Some(at);
@@ -1128,7 +1127,7 @@ async fn deferral_shapes(f: &Fixture) {
         actor_type: "detector".into(),
         actor: "alertmanager".into(),
         reason: "completed before backup".into(),
-        deferred_at: now - Duration::minutes(40),
+        deferred_at: now - SignedDuration::from_mins(40),
     });
     let mut request = withdrawal(&terminal, EDGE_TARGET, false, true);
     request.operation_id = id(561);
@@ -1140,8 +1139,8 @@ async fn deferral_shapes(f: &Fixture) {
     // Hold deadline alone with no deferral, plus a cleared shortened TTL.
     let hold_only_id = id(503);
     let mut source = live(hold_only_id, "edge", "203.0.113.53/32", now, future);
-    source.unban_hold_until = Some(now + Duration::minutes(10));
-    source.expires_at = now + Duration::minutes(10);
+    source.unban_hold_until = Some(now + SignedDuration::from_mins(10));
+    source.expires_at = now + SignedDuration::from_mins(10);
     let mut target = source.clone();
     target.expires_at = future;
     insert_source(&f.s, &source).await;
@@ -1154,7 +1153,7 @@ async fn deferral_shapes(f: &Fixture) {
 
 async fn retired_enforced(f: &Fixture) {
     let now = now();
-    let future = now + Duration::minutes(30);
+    let future = now + SignedDuration::from_mins(30);
     f.reset().await;
     let retired_id = id(601);
     let _ = seed_retired(
@@ -1172,11 +1171,11 @@ async fn retired_enforced(f: &Fixture) {
 
 async fn source_pending(f: &Fixture) {
     let now = now();
-    let future = now + Duration::minutes(30);
+    let future = now + SignedDuration::from_mins(30);
     f.reset().await;
     let pending_id = id(701);
     let mut row = live(pending_id, "edge", "203.0.113.71/32", now, future);
-    row.updated_at = now - Duration::minutes(60);
+    row.updated_at = now - SignedDuration::from_mins(60);
     let mut request = withdrawal(&row, EDGE_TARGET, false, true);
     request.completed_at = None;
     insert_source(&f.s, &row).await;
@@ -1187,13 +1186,13 @@ async fn source_pending(f: &Fixture) {
 
 async fn pending_target_shapes(f: &Fixture) {
     let now = now();
-    let future = now + Duration::minutes(30);
+    let future = now + SignedDuration::from_mins(30);
 
     // T pending operation has no completed source operation.
     f.reset().await;
     let pending_id = id(802);
     let mut target = live(pending_id, "edge", "203.0.113.82/32", now, future);
-    target.updated_at = now - Duration::minutes(60);
+    target.updated_at = now - SignedDuration::from_mins(60);
     let mut target_request = withdrawal(&target, EDGE_TARGET, false, true);
     target_request.completed_at = None;
     insert_source(&f.s, &target).await;
@@ -1236,7 +1235,7 @@ async fn pending_target_shapes(f: &Fixture) {
     insert_withdrawal(&f.t, &request).await;
     sqlx::query("UPDATE public.mitigations SET updated_at = $2 WHERE mitigation_id = $1")
         .bind(pending_id)
-        .bind(now - Duration::minutes(5))
+        .bind((now - SignedDuration::from_mins(5)).to_sqlx())
         .execute(&f.t)
         .await
         .expect("move target revision");
@@ -1415,7 +1414,7 @@ async fn diversions(f: &Fixture) {
 
 async fn route_history_mismatch(f: &Fixture) {
     let now = now();
-    let future = now + Duration::minutes(30);
+    let future = now + SignedDuration::from_mins(30);
 
     // Same ID, different action.
     let action_id = id(1001);
@@ -1463,7 +1462,7 @@ async fn route_history_mismatch(f: &Fixture) {
                 ..Default::default()
             },
             MitigationStatus::Active,
-            now - Duration::hours(3),
+            now - SignedDuration::from_hours(3),
             future,
         )
     };
@@ -1494,7 +1493,7 @@ async fn route_history_mismatch(f: &Fixture) {
                 ..Default::default()
             },
             MitigationStatus::Active,
-            now - Duration::hours(3),
+            now - SignedDuration::from_hours(3),
             future,
         )
     };
@@ -1519,8 +1518,8 @@ async fn route_history_mismatch(f: &Fixture) {
 
 async fn completed_withdrawal_mismatch(f: &Fixture) {
     let now = now();
-    let future = now + Duration::minutes(30);
-    let completed_at = now - Duration::minutes(15);
+    let future = now + SignedDuration::from_mins(30);
+    let completed_at = now - SignedDuration::from_mins(15);
 
     // Wrong immutable withdrawal route hash.
     f.reset().await;
@@ -1621,10 +1620,16 @@ pub(super) async fn before_dump(pool: &PgPool) {
     let at = now();
     for (rule, pop, event, _, source) in alerts() {
         if let Some(source) = source {
-            insert_event(pool, id(event), source, at - Duration::minutes(20)).await;
+            insert_event(pool, id(event), source, at - SignedDuration::from_mins(20)).await;
         }
         let prefix = format!("203.0.113.{}/32", rule - 1200);
-        let mut row = live(id(rule), pop, &prefix, at, at + Duration::minutes(30));
+        let mut row = live(
+            id(rule),
+            pop,
+            &prefix,
+            at,
+            at + SignedDuration::from_mins(30),
+        );
         row.last_event_id = id(event);
         insert_target(pool, &row).await;
     }
@@ -1699,10 +1704,10 @@ const APPLY_DIVERSION_ID: u128 = 2009;
 #[derive(Clone)]
 struct TargetRowState {
     status: String,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    withdrawn_at: Option<DateTime<Utc>>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    expires_at: Timestamp,
+    withdrawn_at: Option<Timestamp>,
     reason: Option<String>,
     match_json: String,
     action_params_json: Option<String>,
@@ -1712,10 +1717,14 @@ struct TargetRowState {
 struct TargetStateRow {
     mitigation_id: Uuid,
     status: String,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
-    withdrawn_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    created_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    updated_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    expires_at: Timestamp,
+    #[sqlx(try_from = "prefixd::time::NullableColumn")]
+    withdrawn_at: Option<Timestamp>,
     reason: Option<String>,
     match_json: String,
     action_params_json: Option<String>,
@@ -1752,8 +1761,10 @@ async fn target_states(pool: &PgPool) -> BTreeMap<Uuid, TargetRowState> {
 #[derive(sqlx::FromRow)]
 struct PendingRequestRow {
     operation_id: Uuid,
-    completed_at: Option<DateTime<Utc>>,
-    mitigation_updated_at: DateTime<Utc>,
+    #[sqlx(try_from = "prefixd::time::NullableColumn")]
+    completed_at: Option<Timestamp>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    mitigation_updated_at: Timestamp,
     actor: String,
     reason: String,
     rule_json: String,
@@ -1771,10 +1782,9 @@ async fn receipt_details(pool: &PgPool) -> (Uuid, String, Value) {
     (id, text, value)
 }
 
-fn detail_time(value: &Value) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(value.as_str().expect("time string"))
-        .expect("receipt time")
-        .with_timezone(&Utc)
+fn detail_time(value: &Value) -> Timestamp {
+    let text = value.as_str().expect("time string");
+    text.parse().expect("receipt time")
 }
 
 fn ids_at(report: &Value, field: &str, pop: &str) -> BTreeSet<Uuid> {
@@ -1808,16 +1818,16 @@ struct Seeded {
 fn retired_target(
     mitigation_id: Uuid,
     prefix: &str,
-    at: DateTime<Utc>,
-    future: DateTime<Utc>,
+    at: Timestamp,
+    future: Timestamp,
 ) -> Mitigation {
     let mut target = live(mitigation_id, "edge", prefix, at, future);
-    target.updated_at = at - Duration::minutes(60);
+    target.updated_at = at - SignedDuration::from_mins(60);
     target
 }
 
-async fn seed_apply(f: &Fixture, at: DateTime<Utc>) -> Seeded {
-    let future = at + Duration::minutes(30);
+async fn seed_apply(f: &Fixture, at: Timestamp) -> Seeded {
+    let future = at + SignedDuration::from_mins(30);
     let mut forced = Vec::new();
 
     let withdrawn_id = id(2001);
@@ -1855,10 +1865,10 @@ async fn seed_apply(f: &Fixture, at: DateTime<Utc>) -> Seeded {
     let source_past_id = id(2003);
     let mut target = live(source_past_id, "edge", "203.0.113.203/32", at, future);
     // A recent admission needs the full clock margin, not just created_at.
-    target.created_at = at - Duration::minutes(10);
+    target.created_at = at - SignedDuration::from_mins(10);
     target.updated_at = target.created_at;
     let mut source = target.clone();
-    source.expires_at = at - Duration::minutes(5);
+    source.expires_at = at - SignedDuration::from_mins(5);
     insert_source(&f.s, &source).await;
     insert_target(&f.t, &target).await;
     forced.push((source_past_id, target));
@@ -1866,14 +1876,14 @@ async fn seed_apply(f: &Fixture, at: DateTime<Utc>) -> Seeded {
     let target_due_id = id(2004);
     let source = live(target_due_id, "edge", "203.0.113.204/32", at, future);
     let mut target = live(target_due_id, "edge", "203.0.113.204/32", at, future);
-    target.expires_at = at - Duration::hours(4);
+    target.expires_at = at - SignedDuration::from_hours(4);
     insert_source(&f.s, &source).await;
     insert_target(&f.t, &target).await;
     forced.push((target_due_id, target));
 
     let shortened_id = id(2005);
     let mut shortened_source = live(shortened_id, "edge", "203.0.113.205/32", at, future);
-    shortened_source.expires_at = at + Duration::minutes(10);
+    shortened_source.expires_at = at + SignedDuration::from_mins(10);
     let shortened_target = live(shortened_id, "edge", "203.0.113.205/32", at, future);
     insert_source(&f.s, &shortened_source).await;
     insert_target(&f.t, &shortened_target).await;
@@ -1884,16 +1894,16 @@ async fn seed_apply(f: &Fixture, at: DateTime<Utc>) -> Seeded {
         "edge",
         "203.0.113.206/32",
         at,
-        at + Duration::minutes(40),
+        at + SignedDuration::from_mins(40),
     );
     let unchanged_target = live(
         unchanged_id,
         "edge",
         "203.0.113.206/32",
         at,
-        at + Duration::minutes(20),
+        at + SignedDuration::from_mins(20),
     );
-    source.updated_at = at - Duration::minutes(5);
+    source.updated_at = at - SignedDuration::from_mins(5);
     insert_source(&f.s, &source).await;
     insert_target(&f.t, &unchanged_target).await;
 
@@ -1929,7 +1939,7 @@ async fn seed_apply(f: &Fixture, at: DateTime<Utc>) -> Seeded {
     ));
 
     let absent_id = id(2008);
-    let absent_at = at - Duration::minutes(30);
+    let absent_at = at - SignedDuration::from_mins(30);
     let mut absent = live(absent_id, "edge", "203.0.113.208/32", at, absent_at);
     absent.status = MitigationStatus::Expired;
     absent.updated_at = absent_at;
@@ -1957,15 +1967,15 @@ async fn seed_apply(f: &Fixture, at: DateTime<Utc>) -> Seeded {
         "west",
         "203.0.113.210/32",
         at,
-        at + Duration::minutes(45),
+        at + SignedDuration::from_mins(45),
     );
-    source.updated_at = at - Duration::minutes(5);
+    source.updated_at = at - SignedDuration::from_mins(5);
     let west_target = live(
         west_id,
         "west",
         "203.0.113.210/32",
         at,
-        at + Duration::minutes(25),
+        at + SignedDuration::from_mins(25),
     );
     insert_source(&f.s, &source).await;
     insert_target(&f.t, &west_target).await;
@@ -1997,7 +2007,7 @@ async fn converge(f: &Fixture, seed: &Seeded) {
              WHERE mitigation_id=$1",
         )
         .bind(id)
-        .bind(completed)
+        .bind(completed.to_sqlx())
         .execute(&f.t)
         .await
         .expect("complete TTL expiry");
@@ -2005,7 +2015,7 @@ async fn converge(f: &Fixture, seed: &Seeded) {
     let (pending_id, pending_request) = &seed.pending;
     sqlx::query("UPDATE public.withdrawal_requests SET completed_at=$2 WHERE operation_id=$1")
         .bind(pending_request.operation_id)
-        .bind(completed)
+        .bind(completed.to_sqlx())
         .execute(&f.t)
         .await
         .expect("complete pending request");
@@ -2016,7 +2026,7 @@ async fn converge(f: &Fixture, seed: &Seeded) {
     )
     .bind(pending_id)
     .bind(&pending_request.terminal_status)
-    .bind(completed)
+    .bind(completed.to_sqlx())
     .bind(&pending_request.reason)
     .execute(&f.t)
     .await
@@ -2041,7 +2051,7 @@ pub(super) async fn drain_diversion(f: &Fixture, mut drained: Diversion) {
     .expect("drain diversion");
 }
 
-async fn prepare_committed(f: &Fixture, at: DateTime<Utc>) -> Seeded {
+async fn prepare_committed(f: &Fixture, at: Timestamp) -> Seeded {
     f.reset().await;
     let seed = seed_apply(f, at).await;
     let applied = f.commit(0).await;
@@ -2150,7 +2160,7 @@ pub(super) async fn apply_cases(f: &Fixture) {
         let expected = row
             .expires_at
             .min(row.created_at)
-            .min(transaction - Duration::hours(1));
+            .min(transaction - SignedDuration::from_hours(1));
         let deadline = deadlines
             .get(id.to_string().as_str())
             .expect("forced deadline");
@@ -2378,7 +2388,7 @@ pub(super) async fn apply_cases(f: &Fixture) {
             "edge",
             "203.0.113.211/32",
             now(),
-            now() + Duration::minutes(30),
+            now() + SignedDuration::from_mins(30),
         ),
     )
     .await;
@@ -2402,7 +2412,7 @@ pub(super) async fn apply_cases(f: &Fixture) {
         "UPDATE public.mitigations SET status='expired', withdrawn_at=$2, updated_at=$2 WHERE mitigation_id=$1",
     )
     .bind(id(2006))
-    .bind(premature)
+    .bind(premature.to_sqlx())
     .execute(&f.t)
     .await
     .expect("early expire survivor");
@@ -2415,22 +2425,22 @@ pub(super) async fn apply_cases(f: &Fixture) {
     // The controller clock is ahead of the verifier. The old recheck
     // permits expiry at the deadline, but not one microsecond earlier.
     let expiry = seed.unchanged[0].1.expires_at;
-    let completed = expiry + Duration::seconds(1);
+    let completed = expiry + SignedDuration::from_secs(1);
     sqlx::query(
         "UPDATE public.mitigations SET updated_at=$2, withdrawn_at=$2 WHERE mitigation_id=$1",
     )
     .bind(id(2006))
-    .bind(completed)
+    .bind(completed.to_sqlx())
     .execute(&f.t)
     .await
     .unwrap();
     for (requested, code) in [
-        (expiry - Duration::microseconds(1), 1),
+        (expiry - SignedDuration::from_micros(1), 1),
         (expiry, 0),
-        (expiry + Duration::microseconds(1), 0),
+        (expiry + SignedDuration::from_micros(1), 0),
     ] {
         sqlx::query("UPDATE public.withdrawal_requests SET requested_at=$2, completed_at=$3 WHERE mitigation_id=$1")
-            .bind(id(2006)).bind(requested).bind(completed).execute(&f.t).await.unwrap();
+            .bind(id(2006)).bind(requested.to_sqlx()).bind(completed.to_sqlx()).execute(&f.t).await.unwrap();
         let report = f.verify(code).await;
         if code == 1 {
             assert!(blocker_has(&report, "rollback state differs from receipt"));

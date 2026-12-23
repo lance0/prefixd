@@ -2,9 +2,9 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{DateTime, Duration, Utc};
 use common::log_capture::{CapturedLogs, capture};
 use common::{TestContext, test_inventory, test_playbooks};
+use jiff::{SignedDuration, Timestamp};
 use prefixd::AppState;
 use prefixd::auth::create_auth_layer;
 use prefixd::bgp::MockAnnouncer;
@@ -45,7 +45,7 @@ async fn request(
     (status, value)
 }
 
-fn fixture_mitigation(pop: &str, host: &str, created_at: DateTime<Utc>) -> Mitigation {
+fn fixture_mitigation(pop: &str, host: &str, created_at: Timestamp) -> Mitigation {
     let mut mitigation = Mitigation::from_intent(
         MitigationIntent {
             event_id: Uuid::new_v4(),
@@ -70,7 +70,7 @@ fn fixture_mitigation(pop: &str, host: &str, created_at: DateTime<Utc>) -> Mitig
     mitigation.activate();
     mitigation.created_at = created_at;
     mitigation.updated_at = created_at;
-    mitigation.expires_at = created_at + Duration::seconds(600);
+    mitigation.expires_at = created_at + SignedDuration::from_secs(600);
     mitigation
 }
 
@@ -78,8 +78,8 @@ async fn seed_pending(
     ctx: &TestContext,
     pop: &str,
     host: &str,
-    created_at: DateTime<Utc>,
-    requested_at: DateTime<Utc>,
+    created_at: Timestamp,
+    requested_at: Timestamp,
     actor: &str,
     reason: &str,
 ) -> (Mitigation, WithdrawalRequest) {
@@ -130,13 +130,13 @@ fn ids(body: &Value) -> Vec<String> {
 #[tokio::test]
 async fn pending_withdrawal_shows_in_list_detail_health_and_completed_is_hidden() {
     let ctx = TestContext::new().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let (pending, pending_request) = seed_pending(
         &ctx,
         "test-pop",
         "203.0.113.10",
-        now - Duration::seconds(10),
-        now - Duration::seconds(92),
+        now - SignedDuration::from_secs(10),
+        now - SignedDuration::from_secs(92),
         "alice",
         "alice: false positive",
     )
@@ -145,8 +145,8 @@ async fn pending_withdrawal_shows_in_list_detail_health_and_completed_is_hidden(
         &ctx,
         "test-pop",
         "203.0.113.11",
-        now - Duration::seconds(20),
-        now - Duration::seconds(200),
+        now - SignedDuration::from_secs(20),
+        now - SignedDuration::from_secs(200),
         "bob",
         "completed request",
     )
@@ -160,8 +160,8 @@ async fn pending_withdrawal_shows_in_list_detail_health_and_completed_is_hidden(
         &ctx,
         "other-pop",
         "203.0.113.12",
-        now - Duration::seconds(30),
-        now - Duration::seconds(300),
+        now - SignedDuration::from_secs(30),
+        now - SignedDuration::from_secs(300),
         "carol",
         "other pop",
     )
@@ -174,7 +174,7 @@ async fn pending_withdrawal_shows_in_list_detail_health_and_completed_is_hidden(
     assert_eq!(
         shown,
         &json!({
-            "requested_at": pending_request.requested_at.to_rfc3339(),
+            "requested_at": prefixd::time::rfc3339(pending_request.requested_at),
             "operation_id": pending_request.operation_id,
             "actor": "alice",
             "reason": "alice: false positive"
@@ -280,7 +280,7 @@ async fn pending_withdrawal_shows_in_list_detail_health_and_completed_is_hidden(
 #[tokio::test]
 async fn withdrawing_filter_pages_in_order_without_dropping_rows() {
     let ctx = TestContext::new().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut expected = Vec::new();
     for index in 0..5u64 {
         let host = format!("203.0.113.{}", 40 + index);
@@ -288,8 +288,8 @@ async fn withdrawing_filter_pages_in_order_without_dropping_rows() {
             &ctx,
             "test-pop",
             &host,
-            now - Duration::seconds(i64::try_from(index).unwrap() * 10),
-            now - Duration::seconds(60),
+            now - SignedDuration::from_secs(i64::try_from(index).unwrap() * 10),
+            now - SignedDuration::from_secs(60),
             "alice",
             &format!("page {index}"),
         )
@@ -300,8 +300,8 @@ async fn withdrawing_filter_pages_in_order_without_dropping_rows() {
         &ctx,
         "test-pop",
         "203.0.113.45",
-        now - Duration::seconds(60),
-        now - Duration::seconds(60),
+        now - SignedDuration::from_secs(60),
+        now - SignedDuration::from_secs(60),
         "alice",
         "expired pending",
     )
@@ -312,10 +312,17 @@ async fn withdrawing_filter_pages_in_order_without_dropping_rows() {
         .execute(&ctx.pool)
         .await
         .unwrap();
-    let non_pending = fixture_mitigation("test-pop", "203.0.113.99", now - Duration::seconds(1));
+    let non_pending = fixture_mitigation(
+        "test-pop",
+        "203.0.113.99",
+        now - SignedDuration::from_secs(1),
+    );
     ctx.repo.insert_mitigation(&non_pending).await.unwrap();
-    let expired_non_pending =
-        fixture_mitigation("test-pop", "203.0.113.98", now - Duration::seconds(2));
+    let expired_non_pending = fixture_mitigation(
+        "test-pop",
+        "203.0.113.98",
+        now - SignedDuration::from_secs(2),
+    );
     ctx.repo
         .insert_mitigation(&expired_non_pending)
         .await
@@ -422,13 +429,13 @@ async fn mutation_response_omits_withdrawal_pending_while_detail_reports_null() 
 #[tokio::test]
 async fn failed_ledger_read_is_api_error_and_health_unknown() {
     let ctx = TestContext::new().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let (mitigation, _) = seed_pending(
         &ctx,
         "test-pop",
         "203.0.113.60",
-        now - Duration::seconds(5),
-        now - Duration::seconds(30),
+        now - SignedDuration::from_secs(5),
+        now - SignedDuration::from_secs(30),
         "alice",
         "failed read",
     )
@@ -508,13 +515,13 @@ async fn withdrawing_filter_works_for_every_role_and_pop_rule() {
     use argon2::{Argon2, PasswordHasher};
 
     let ctx = TestContext::new().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     let (test_pop, test_request) = seed_pending(
         &ctx,
         "test-pop",
         "203.0.113.70",
-        now - Duration::seconds(5),
-        now - Duration::seconds(30),
+        now - SignedDuration::from_secs(5),
+        now - SignedDuration::from_secs(30),
         "alice",
         "alice: test pop",
     )
@@ -523,8 +530,8 @@ async fn withdrawing_filter_works_for_every_role_and_pop_rule() {
         &ctx,
         "other-pop",
         "203.0.113.71",
-        now - Duration::seconds(6),
-        now - Duration::seconds(30),
+        now - SignedDuration::from_secs(6),
+        now - SignedDuration::from_secs(30),
         "alice",
         "alice: other pop",
     )
@@ -619,7 +626,7 @@ async fn withdrawing_filter_works_for_every_role_and_pop_rule() {
         let pending = &body["mitigations"][0]["withdrawal_pending"];
         assert_eq!(
             pending["requested_at"],
-            test_request.requested_at.to_rfc3339(),
+            prefixd::time::rfc3339(test_request.requested_at),
             "{username}: {body}"
         );
         assert_eq!(
@@ -646,7 +653,7 @@ async fn withdrawing_filter_works_for_every_role_and_pop_rule() {
         let pending = &detail["withdrawal_pending"];
         assert_eq!(
             pending["requested_at"],
-            test_request.requested_at.to_rfc3339(),
+            prefixd::time::rfc3339(test_request.requested_at),
             "{username}: {detail}"
         );
         assert_eq!(
@@ -683,15 +690,15 @@ async fn list_page_reads_pending_withdrawals_in_one_query() {
     use sqlx::ConnectOptions;
 
     let ctx = TestContext::new().await;
-    let now = Utc::now();
+    let now = Timestamp::now();
     for index in 0..20u64 {
         let host = format!("198.51.100.{}", index + 1);
         seed_pending(
             &ctx,
             "test-pop",
             &host,
-            now - Duration::seconds(i64::try_from(index).unwrap()),
-            now - Duration::seconds(60),
+            now - SignedDuration::from_secs(i64::try_from(index).unwrap()),
+            now - SignedDuration::from_secs(60),
             "alice",
             &format!("query {index}"),
         )

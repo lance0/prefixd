@@ -193,7 +193,7 @@ async fn reconciliation_ignores_an_observing_playbooks_gate() {
         // A second report of the same group, five half-lives old.
         let mut old = crate::domain::AttackEvent::from_input(sized_event("e0", "b", None));
         old.confidence = Some(0.1);
-        old.ingested_at -= chrono::Duration::seconds(300);
+        old.ingested_at -= jiff::SignedDuration::from_secs(300);
         f.repo.insert_event(&old).await.unwrap();
         let mut seeded = group(&f).await;
         f.repo
@@ -469,7 +469,8 @@ async fn a_check_answers_from_one_snapshot() {
         let mut guard = f.state.playbooks.write().await;
         guard.value.playbooks.clear();
         guard.revision = "later".into();
-        *f.state.playbooks_loaded_at.write().await = loaded_at + chrono::Duration::hours(1);
+        *f.state.playbooks_loaded_at.write().await =
+            loaded_at + jiff::SignedDuration::from_hours(1);
         pause.release.notify_one();
     };
     let request = Request::put("/v1/config/playbooks")
@@ -484,5 +485,9 @@ async fn a_check_answers_from_one_snapshot() {
     let answer: serde_json::Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
     assert_eq!(answer["revision"], revision, "{answer}");
     assert_eq!(answer["total_playbooks"], 2, "{answer}");
-    assert_eq!(answer["loaded_at"], loaded_at.to_rfc3339(), "{answer}");
+    assert_eq!(
+        answer["loaded_at"],
+        crate::time::rfc3339(loaded_at),
+        "{answer}"
+    );
 }

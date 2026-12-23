@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::api::error::{Json, Path};
 use axum::{extract::State, http::StatusCode, response::IntoResponse};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -29,7 +29,7 @@ pub struct ExtendMitigationRequest {
 pub struct ExtendMitigationResponse {
     /// False means the existing horizon was already at least as late; nothing was written.
     pub extended: bool,
-    pub previous_expires_at: DateTime<Utc>,
+    pub previous_expires_at: Timestamp,
     /// Saved desired intent; extending it does not establish router enforcement.
     pub mitigation: MitigationResponse,
 }

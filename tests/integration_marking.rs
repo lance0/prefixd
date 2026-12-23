@@ -237,7 +237,7 @@ async fn detector_ban_cannot_extend_manual_marking_in_either_family() {
             &app,
             "/v1/events",
             json!({
-                "timestamp":chrono::Utc::now().to_rfc3339(),
+                "timestamp":jiff::Timestamp::now().to_string(),
                 "source":"fastnetmon", "victim_ip":victim,
                 "vector":"udp_flood", "confidence":0.99, "action":"ban"
             }),

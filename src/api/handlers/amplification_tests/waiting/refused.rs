@@ -112,22 +112,22 @@ async fn a_refused_larger_rule_keeps_the_working_one() {
             let mutations = f.speaker.mutation_calls();
             let begin = clock.now();
             for (id, at) in [("l1", 100), ("l2", 200), ("l3", 300)] {
-                clock.set(begin + Duration::seconds(at));
+                clock.set(begin + SignedDuration::from_secs(at));
                 let (error, renewed) = refuse(&f, sized_event(id, "a", Some(5000))).await;
                 assert_eq!(error.code(), code, "{case}");
                 assert_eq!(error.public_message(), expected.public_message(), "{case}");
                 let now = clock.now();
                 let mut row = earned.clone();
                 row.updated_at = now;
-                row.expires_at = now + Duration::seconds(120);
-                row.unban_hold_until = Some(now + Duration::seconds(30));
+                row.expires_at = now + SignedDuration::from_secs(120);
+                row.unban_hold_until = Some(now + SignedDuration::from_secs(30));
                 assert_eq!(rows(&f).await, [row.clone()], "{case}");
                 let renewed = renewed.unwrap_or_else(|| panic!("{case}: not renewed"));
                 assert_eq!(
                     renewed,
                     json!({"mitigation_id": earned.mitigation_id, "action_type": "police",
                         "rate_bps": 2_000_000, "playbook": "small",
-                        "expires_at": row.expires_at.to_rfc3339()}),
+                        "expires_at": crate::time::rfc3339(row.expires_at)}),
                     "{case}"
                 );
                 let found = f.repo.find_ban_event_by_external_id("a", id).await.unwrap();
@@ -506,8 +506,8 @@ pub(super) fn router_signal(
         interface: None,
         confidence: Some(confidence),
         weight: 1.0,
-        ingested_at: Utc::now(),
-        expires_at: Utc::now() + Duration::seconds(600),
+        ingested_at: Timestamp::now(),
+        expires_at: Timestamp::now() + SignedDuration::from_secs(600),
         raw_details: None,
         attached_group_ids: Vec::new(),
     }
@@ -668,7 +668,7 @@ pub(super) async fn assert_evidence_is_read_and_not_changed(
     dims.add_pop(&state.settings.pop);
     let cached = state
         .repo
-        .find_matching_corroborators("udp_flood", &dims, Utc::now())
+        .find_matching_corroborators("udp_flood", &dims, Timestamp::now())
         .await
         .unwrap();
     assert!(cached[0].attached_group_ids.is_empty());
@@ -738,7 +738,7 @@ async fn a_host_unban_withdraws_the_renewed_rule() {
         .replace("unban_hold_seconds: 30", "unban_hold_seconds: 0");
     let (f, _) = waiting(&books, |s| s.correlation.enabled = false);
     let item = |id: &str, action: &str, bps: i64| {
-        json!({"event_id": id, "timestamp": Utc::now(), "source": "a", "action": action,
+        json!({"event_id": id, "timestamp": Timestamp::now(), "source": "a", "action": action,
             "victim_ip": VICTIM, "vector": "udp_flood", "bps": bps, "confidence": 0.9})
     };
     let events = [
@@ -782,13 +782,13 @@ async fn every_ingest_route_names_the_renewed_rule() {
                 let now = clock.now();
                 let mut row = before[0].clone();
                 row.updated_at = now;
-                row.expires_at = now + Duration::seconds(120);
-                row.unban_hold_until = Some(now + Duration::seconds(30));
+                row.expires_at = now + SignedDuration::from_secs(120);
+                row.unban_hold_until = Some(now + SignedDuration::from_secs(30));
                 // The whole row, so also its last event.
                 assert_eq!(rows(&f).await, [row.clone()], "{path}");
                 let renewed = &details["renewed"];
                 assert_eq!(renewed["mitigation_id"], row.mitigation_id.to_string());
-                assert_eq!(renewed["expires_at"], row.expires_at.to_rfc3339());
+                assert_eq!(renewed["expires_at"], crate::time::rfc3339(row.expires_at));
             }
             answers.push((status, result));
         }
@@ -909,7 +909,7 @@ async fn an_observing_playbook_changes_no_renewal_after_a_refusal() {
         let renewed = renewed.unwrap_or_else(|| panic!("{case}: not renewed"));
         let rows = rows(&f).await;
         assert_eq!(rows.len(), 1, "{case}");
-        let left = |at: DateTime<Utc>| (at - clock.now()).num_seconds();
+        let left = |at: Timestamp| (at - clock.now()).as_secs();
         let result = (
             error.code(),
             error.public_message(),

@@ -1,6 +1,6 @@
 use super::{DoctorCheck, DoctorPeers, DoctorState::*, FAMILIES, Observation};
 use crate::{config::BgpConfig, domain::VpnFlowSpecFamily};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// Scope is keyed by the session identity. Keep the speaker address for
 /// disposition lookup, but emit the same spelling that --expect-peer uses.
@@ -31,7 +31,7 @@ pub(super) fn append(
     peers: &Observation<DoctorPeers>,
     bgp: &BgpConfig,
     backend: &str,
-    at: DateTime<Utc>,
+    at: Timestamp,
 ) {
     let peers = match peers {
         Err(error) => {

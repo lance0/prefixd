@@ -972,7 +972,7 @@ async fn live_rustbgpd_ttl_reconciliation() {
             AttackVector::UdpFlood,
         );
         mitigation.activate();
-        mitigation.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        mitigation.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         repo.insert_mitigation(&mitigation).await.unwrap();
         let rule = FlowSpecRule::new(
             (&mitigation.match_criteria).into(),
@@ -1598,7 +1598,7 @@ async fn live_rustbgpd_blackhole_enforced_lifecycle_restart_repair_and_expiry() 
             .await
             .unwrap()
             .unwrap();
-        expired.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         repo.update_mitigation(&expired).await.unwrap();
     }
     reconciler.reconcile().await.unwrap();
@@ -3060,7 +3060,7 @@ async fn live_vpn_detector_prefix_scope_snapshot_survives_repair_and_withdrawal(
     let app = create_test_router(state.clone());
 
     let event = |id: &str, action: &str| {
-        json!({"event_id":id,"timestamp":chrono::Utc::now(),"source":"vpn-detector",
+        json!({"event_id":id,"timestamp":jiff::Timestamp::now(),"source":"vpn-detector",
             "victim_ip":"203.0.113.0/24","vector":"udp_flood","action":action,
             "confidence":0.99,"top_dst_ports":[53]})
     };

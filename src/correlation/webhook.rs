@@ -14,8 +14,8 @@
 //!
 //! See `docs/reference/configuration.md` for the full schema and examples.
 
-use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit, Mac};
+use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -585,15 +585,14 @@ fn map_one(
                     field: "timestamp",
                     expected: "string",
                 })?;
-                s.parse::<DateTime<Utc>>()
-                    .map_err(|_| MapError::InvalidTimestamp(s.to_string()))
+                crate::time::parse_report(s).map_err(|_| MapError::InvalidTimestamp(s.to_string()))
             }
-            None => Ok(Utc::now()),
+            None => Ok(Timestamp::now()),
         },
-        None => Ok(Utc::now()),
+        None => Ok(Timestamp::now()),
     };
     let timestamp = match timestamp() {
-        Err(_) if action == "unban" => Utc::now(),
+        Err(_) if action == "unban" => Timestamp::now(),
         timestamp => timestamp?,
     };
     let size = |field, path, transform| match extract_numeric(field, path, node, transform) {

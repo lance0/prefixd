@@ -1577,7 +1577,7 @@ async fn safelist_delete_refuses_standby_and_keeps_the_entry() {
                 username: "admin".into(),
                 password_hash: Default::default(),
                 role: crate::domain::OperatorRole::Admin,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 created_by: None,
                 last_login_at: None,
             },
@@ -1984,7 +1984,7 @@ async fn reload_blocked_on_safelist_does_not_hold_config_readers() {
         &app,
         "/v1/events",
         json!({
-            "event_id": "queued-ban", "source": "detector-a", "timestamp": chrono::Utc::now(),
+            "event_id": "queued-ban", "source": "detector-a", "timestamp": jiff::Timestamp::now(),
             "victim_ip": "203.0.113.10", "vector": "udp_flood", "top_dst_ports": [53],
             "pps": 50000, "confidence": 0.9
         })

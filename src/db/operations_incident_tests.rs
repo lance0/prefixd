@@ -6,7 +6,7 @@ use crate::domain::{
 };
 use crate::error::PrefixdError;
 use crate::fence::ControllerFence;
-use chrono::Duration;
+use jiff::SignedDuration;
 use uuid::Uuid;
 
 fn causes(values: &[&str]) -> Vec<String> {
@@ -265,7 +265,7 @@ async fn operations_incident_writes_respect_fence_and_retention() {
         .execute(&pool)
         .await
         .unwrap();
-    let cutoff = chrono::Utc::now() - Duration::days(30);
+    let cutoff = jiff::Timestamp::now() - SignedDuration::from_hours(24 * 30);
     assert!(matches!(
         repo.delete_resolved_operations_incidents("pop-old", cutoff, 10, Some(stale), None)
             .await,

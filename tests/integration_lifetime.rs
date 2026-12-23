@@ -2,7 +2,8 @@
 
 mod common;
 
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
+use jiff_sqlx::ToSqlx;
 use prefixd::db::RepositoryTrait;
 use prefixd::{
     config::OperationMode,
@@ -217,9 +218,9 @@ async fn postgres_total_lifetime_cap_uses_the_write_clock_after_row_lock_wait() 
             .await
     });
     wait_for_row_wait(&ctx, blocker).await;
-    let last_admissible_write = request.expected.created_at + Duration::seconds(120);
+    let last_admissible_write = request.expected.created_at + SignedDuration::from_secs(120);
     sqlx::query("SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM ($1::timestamptz - clock_timestamp()))) + 0.02)")
-        .bind(last_admissible_write).execute(&ctx.pool).await.unwrap();
+        .bind(last_admissible_write.to_sqlx()).execute(&ctx.pool).await.unwrap();
     held.commit().await.unwrap();
     let outcome = running.await.unwrap();
     assert!(matches!(
@@ -253,7 +254,7 @@ async fn postgres_expiry_while_waiting_on_row_lock_cannot_be_revived() {
     let ctx = common::TestContext::new().await;
     let mut request = request(&ctx).await;
     let (extension_repo, extension_pool) = repeatable_read_repository(&ctx).await;
-    request.expected.expires_at = Utc::now() + Duration::milliseconds(900);
+    request.expected.expires_at = Timestamp::now() + SignedDuration::from_millis(900);
     ctx.repo.update_mitigation(&request.expected).await.unwrap();
     request.expected = ctx
         .repo
@@ -280,7 +281,7 @@ async fn postgres_expiry_while_waiting_on_row_lock_cannot_be_revived() {
     wait_for_row_wait(&ctx, blocker).await;
     // Let the real database deadline pass only after proving the blocked state.
     sqlx::query("SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM ($1::timestamptz - clock_timestamp()))) + 0.02)")
-        .bind(request.expected.expires_at).execute(&ctx.pool).await.unwrap();
+        .bind(request.expected.expires_at.to_sqlx()).execute(&ctx.pool).await.unwrap();
     held.commit().await.unwrap();
     let outcome = running.await.unwrap();
     assert!(
@@ -342,8 +343,8 @@ async fn postgres_safelist_and_withdrawal_committed_during_lock_wait_refuse_upda
             .unwrap();
             sqlx::query("INSERT INTO withdrawal_requests(operation_id, mitigation_id, pop, nlri_hash, rule_kind, rule_json, mitigation_updated_at, terminal_status, speaker_delete_required, actor_type, actor, reason, requested_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)")
                 .bind(withdrawal.operation_id).bind(withdrawal.mitigation_id).bind(&withdrawal.pop).bind(&withdrawal.nlri_hash)
-                .bind(&withdrawal.rule_kind).bind(&withdrawal.rule_json).bind(withdrawal.mitigation_updated_at).bind(&withdrawal.terminal_status)
-                .bind(withdrawal.speaker_delete_required).bind(&withdrawal.actor_type).bind(&withdrawal.actor).bind(&withdrawal.reason).bind(withdrawal.requested_at)
+                .bind(&withdrawal.rule_kind).bind(&withdrawal.rule_json).bind(withdrawal.mitigation_updated_at.to_sqlx()).bind(&withdrawal.terminal_status)
+                .bind(withdrawal.speaker_delete_required).bind(&withdrawal.actor_type).bind(&withdrawal.actor).bind(&withdrawal.reason).bind(withdrawal.requested_at.to_sqlx())
                 .execute(&mut *held).await.unwrap();
         }
         held.commit().await.unwrap();
@@ -382,7 +383,7 @@ async fn postgres_safelist_and_withdrawal_committed_during_lock_wait_refuse_upda
 async fn postgres_expiry_during_audit_wait_rolls_back_the_tentative_update() {
     let ctx = common::TestContext::new().await;
     let mut request = request(&ctx).await;
-    request.expected.expires_at = Utc::now() + Duration::milliseconds(900);
+    request.expected.expires_at = Timestamp::now() + SignedDuration::from_millis(900);
     ctx.repo.update_mitigation(&request.expected).await.unwrap();
     request.expected = ctx
         .repo
@@ -415,7 +416,7 @@ async fn postgres_expiry_during_audit_wait_rolls_back_the_tentative_update() {
         }
     }).await.expect("audit insertion must be demonstrably blocked after the tentative expiry update");
     sqlx::query("SELECT pg_sleep(GREATEST(0, EXTRACT(EPOCH FROM ($1::timestamptz - clock_timestamp()))) + 0.02)")
-        .bind(request.expected.expires_at).execute(&ctx.pool).await.unwrap();
+        .bind(request.expected.expires_at.to_sqlx()).execute(&ctx.pool).await.unwrap();
     held.commit().await.unwrap();
     assert!(matches!(
         running.await.unwrap(),
@@ -490,8 +491,8 @@ async fn postgres_backward_clock_step_returns_noop_without_shortening_or_audit()
     sqlx::raw_sql("CREATE SCHEMA extension_clock; CREATE SEQUENCE extension_clock.calls; CREATE TABLE extension_clock.samples (sample bigint PRIMARY KEY, stamp timestamptz NOT NULL);")
         .execute(&ctx.pool).await.unwrap();
     sqlx::query("INSERT INTO extension_clock.samples(sample, stamp) VALUES (1, $1), (2, $2)")
-        .bind(request.expected.expires_at - Duration::seconds(599))
-        .bind(request.expected.expires_at - Duration::seconds(601))
+        .bind((request.expected.expires_at - SignedDuration::from_secs(599)).to_sqlx())
+        .bind((request.expected.expires_at - SignedDuration::from_secs(601)).to_sqlx())
         .execute(&ctx.pool)
         .await
         .unwrap();

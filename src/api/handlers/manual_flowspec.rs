@@ -6,7 +6,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use std::sync::Arc;
 use utoipa::ToSchema;
@@ -67,13 +67,13 @@ pub struct FlowSpecAdmissionCandidate {
     pub action: FlowSpecAction,
     /// Requested lifetime, subject to the optional absolute expiry ceiling.
     pub ttl_seconds: u32,
-    pub expires_at_cap: Option<DateTime<Utc>>,
+    pub expires_at_cap: Option<Timestamp>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub struct FlowSpecAdmissionPreview {
     pub outcome: FlowSpecAdmissionOutcome,
-    pub checked_at: DateTime<Utc>,
+    pub checked_at: Timestamp,
     /// The controller's configured operation mode, not evidence of enforcement.
     pub mode: String,
     /// Candidate state remains unobserved. VPN preview checks backend scope
@@ -126,7 +126,7 @@ impl AdmissionFailure {
 pub(super) struct PreparedManualFlowSpec {
     intent: MitigationIntent,
     target: String,
-    expires_at_cap: Option<DateTime<Utc>>,
+    expires_at_cap: Option<Timestamp>,
     unowned_address: bool,
 }
 
@@ -580,7 +580,7 @@ pub async fn preview_manual_flowspec(
         status,
         Json(FlowSpecAdmissionPreview {
             outcome,
-            checked_at: Utc::now(),
+            checked_at: Timestamp::now(),
             mode: state.settings.mode.as_str().into(),
             speaker_state: "unobserved".into(),
             candidate,
@@ -1044,7 +1044,8 @@ mod tests {
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{result}");
         }
         fixture.assert_no_mutations().await;
-        body["expires_at_cap"] = json!(chrono::Utc::now() + chrono::Duration::seconds(45));
+        body["expires_at_cap"] =
+            json!(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(45));
         assert_eq!(rejections.get() - before_rejections, 1.0);
         let (status, result) = fixture.post("/v1/mitigations/preview", &body).await;
         assert_eq!(status, StatusCode::OK, "{result}");
@@ -1312,7 +1313,7 @@ mod tests {
                 }
                 "cap" => {
                     body["expires_at_cap"] =
-                        json!((Utc::now() + chrono::Duration::seconds(1)).to_rfc3339())
+                        json!((Timestamp::now() + jiff::SignedDuration::from_secs(1)).to_string())
                 }
                 _ => {}
             }
@@ -1448,7 +1449,7 @@ mod tests {
                 .await
                 .is_err()
         );
-        historical.created_at = Utc::now() - chrono::Duration::seconds(61);
+        historical.created_at = Timestamp::now() - jiff::SignedDuration::from_secs(61);
         fixture.repo.update_mitigation(&historical).await.unwrap();
         fixture
             .repo
@@ -1714,7 +1715,7 @@ mod tests {
                 "ttl" => body["ttl_seconds"] = json!(1),
                 "cap" => {
                     body["expires_at_cap"] =
-                        json!((Utc::now() + chrono::Duration::seconds(1)).to_rfc3339())
+                        json!((Timestamp::now() + jiff::SignedDuration::from_secs(1)).to_string())
                 }
                 "capability" => body["src_prefix"] = json!("198.51.100.0/24"),
                 "input" => body["victim_ip"] = json!("bad"),

@@ -68,7 +68,7 @@ pub(in crate::api::handlers) struct Observing {
     /// When the ban began to admit rules. A slow real rule must not shorten what
     /// a trial would have had. A ban that ended before that keeps the moment
     /// before policy was applied, not that of the later refusal.
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     /// `None` when the ban ended before it read its signal group.
     pub evidence: Option<Evidence>,
     /// Every live rule this ban extended, in order.
@@ -82,7 +82,7 @@ impl Observing {
         event: &AttackEvent,
         context: Option<&crate::config::IpContext>,
         correlation: &CorrelationConfig,
-        at: DateTime<Utc>,
+        at: Timestamp,
     ) -> Option<Self> {
         let Some(Reserved { slot, playbooks }) = reserved else {
             dropped("queue_full");
@@ -122,11 +122,11 @@ pub(in crate::api::handlers) struct Evidence {
     /// Empty when the group had more than [`MAX_SCORES`].
     pub(super) scores: Arc<Vec<ConfidenceTriple>>,
     pub(super) sources: i32,
-    pub(super) at: DateTime<Utc>,
+    pub(super) at: Timestamp,
 }
 
 impl Evidence {
-    pub fn new(scores: &Arc<Vec<ConfidenceTriple>>, sources: i32, at: DateTime<Utc>) -> Self {
+    pub fn new(scores: &Arc<Vec<ConfidenceTriple>>, sources: i32, at: Timestamp) -> Self {
         let scores = (scores.len() <= MAX_SCORES).then(|| scores.clone());
         Self {
             scores: scores.unwrap_or_default(),
@@ -145,7 +145,7 @@ pub(in crate::api::handlers) struct Extension {
 
 /// Update time, last event, expiry and hold. The first two tell a later write
 /// that moved neither deadline; a renewal keeps the last event.
-type Written = (DateTime<Utc>, Uuid, DateTime<Utc>, Option<DateTime<Utc>>);
+type Written = (Timestamp, Uuid, Timestamp, Option<Timestamp>);
 
 fn written(rule: &Mitigation) -> Written {
     let (expiry, hold) = (rule.expires_at, rule.unban_hold_until);
@@ -165,8 +165,8 @@ impl Extension {
     pub(super) fn undo(&self, rule: &mut Mitigation) {
         // PostgreSQL keeps microseconds.
         let stored = |(updated, event, expiry, hold): Written| {
-            let hold = hold.map(|at| at.timestamp_micros());
-            let times = (updated.timestamp_micros(), expiry.timestamp_micros(), hold);
+            let hold = hold.map(|at| at.as_microsecond());
+            let times = (updated.as_microsecond(), expiry.as_microsecond(), hold);
             (event, times)
         };
         if rule.mitigation_id == self.mitigation_id && stored(written(rule)) == stored(self.after) {
@@ -311,7 +311,8 @@ pub(in crate::api::handlers) async fn prune(state: &AppState) -> bool {
     let Ok(turn) = state.fence.begin_turn() else {
         return false;
     };
-    let cutoff = state.clock.now() - chrono::Duration::days(crate::domain::OBSERVED_RULE_DAYS);
+    let cutoff = state.clock.now()
+        - jiff::SignedDuration::from_hours(24 * crate::domain::OBSERVED_RULE_DAYS);
     let work =
         state
             .observer

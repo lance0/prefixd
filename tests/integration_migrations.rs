@@ -750,7 +750,7 @@ async fn migration_033_preserves_history_but_requires_fresh_corroboration() {
     let app = ctx.router().await;
     for (source, expected) in [("a", "awaiting_corroboration"), ("b", "accepted")] {
         let event = serde_json::json!({
-            "source": source, "event_id": source, "timestamp": chrono::Utc::now(),
+            "source": source, "event_id": source, "timestamp": jiff::Timestamp::now(),
             "victim_ip": "203.0.113.10", "vector": "udp_flood", "confidence": 0.9,
             "pps": 50000, "top_dst_ports": [53]
         });
@@ -800,8 +800,8 @@ async fn migration_035_leaves_stored_events_without_an_attack() {
                   attack_rules_refused) > 0";
     let opened: i64 = sqlx::query_scalar(opened).fetch_one(&pool).await.unwrap();
     assert_eq!(opened, 0);
-    let all = prefixd::domain::AttackScope::OpenAfter(chrono::DateTime::UNIX_EPOCH);
-    let open = ctx.repo.attacks("iad1", all, chrono::Utc::now()).await;
+    let all = prefixd::domain::AttackScope::OpenAfter(jiff::Timestamp::UNIX_EPOCH);
+    let open = ctx.repo.attacks("iad1", all, jiff::Timestamp::now()).await;
     assert_eq!(open.unwrap(), []);
 }
 

@@ -514,7 +514,7 @@ pub(super) async fn withdraw_one(
         row,
         Some(WithdrawalPendingResponse {
             operation_id: saved.operation_id,
-            requested_at: saved.requested_at.to_rfc3339(),
+            requested_at: crate::time::rfc3339(saved.requested_at),
             actor: Some(saved.actor),
             reason: Some(saved.reason),
         }),

@@ -100,7 +100,7 @@ async fn an_outside_speaker_can_refuse_an_expired_add() {
     let rule = &contract::contract_rules()[0];
     let expired = prefixd::bgp::AddAuth::new(
         authority::turn(),
-        chrono::Utc::now() - chrono::TimeDelta::seconds(1),
+        jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1),
         &prefixd::clock::SystemClock,
     );
     let error = speaker.announce(rule, expired).await.unwrap_err();

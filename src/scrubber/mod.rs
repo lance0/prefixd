@@ -6,7 +6,7 @@ pub use config::*;
 pub use controller::*;
 
 use crate::bgp::{GuardedRule, GuardedStamp};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -20,8 +20,10 @@ pub struct Diversion {
     pub customer_id: String,
     pub profile: ProfileSnapshot,
     pub rule: GuardedRule,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "crate::time::stored")]
+    pub created_at: Timestamp,
+    #[serde(with = "crate::time::stored")]
+    pub expires_at: Timestamp,
     pub actor: String,
     pub reason: String,
     pub dry_run: bool,
@@ -53,7 +55,8 @@ pub struct Diversion {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct DiversionExportObservation {
     /// When these peers were first observed.
-    pub observed_at: DateTime<Utc>,
+    #[serde(with = "crate::time::stored")]
+    pub observed_at: Timestamp,
     pub peers: Vec<crate::bgp::PeerExport>,
     /// The latest read failed; `peers` is historical.
     #[serde(default)]

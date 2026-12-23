@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -11,9 +11,9 @@ pub struct OperationsIncidentEvent {
     pub pop: String,
     pub status: String,
     pub causes: Vec<String>,
-    pub opened_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub resolved_at: Option<DateTime<Utc>>,
+    pub opened_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub resolved_at: Option<Timestamp>,
 }
 
 /// WebSocket message types for real-time updates.
@@ -61,7 +61,7 @@ mod tests {
     #[test]
     fn operations_incident_frame_carries_status_and_episode_identity() {
         let id = Uuid::nil();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let value = serde_json::to_value(WsMessage::OperationsIncident {
             incident: OperationsIncidentEvent {
                 incident_id: id,

@@ -2,7 +2,8 @@ use std::time::Duration;
 
 use super::routes::{diversion, insert_diversion};
 use argon2::{PasswordHasher, PasswordVerifier};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
+use jiff_sqlx::ToSqlx;
 use prefixd::db::{Repository, RepositoryTrait};
 use prefixd::domain::{NewOidcGrant, NewOidcLogin, OidcLoginSecrets, OperatorRole};
 use prefixd::scrubber::DiversionStatus;
@@ -32,8 +33,8 @@ fn admin_id() -> Uuid {
     Uuid::parse_str(super::ADMIN_ID).expect("baseline admin id")
 }
 
-fn at(seconds: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp(seconds, 0).expect("valid timestamp")
+fn at(seconds: i64) -> Timestamp {
+    jiff::Timestamp::from_second(seconds).expect("valid timestamp")
 }
 
 fn admin_hash() -> &'static str {
@@ -80,7 +81,7 @@ async fn insert_operator(pool: &PgPool, operator_id: Uuid, username: &str, role:
     .bind(username)
     .bind(hash)
     .bind(role)
-    .bind(at(1_700_000_000))
+    .bind(at(1_700_000_000).to_sqlx())
     .execute(pool)
     .await
     .expect("insert operator");
@@ -92,8 +93,8 @@ struct TokenSeed {
     scope: &'static str,
     source: Option<&'static str>,
     pop: Option<&'static str>,
-    expires_at: Option<DateTime<Utc>>,
-    revoked_at: Option<DateTime<Utc>>,
+    expires_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
     revoked_by: Option<&'static str>,
     hash: Vec<u8>,
 }
@@ -131,9 +132,9 @@ async fn insert_token(pool: &PgPool, token: &TokenSeed) {
     .bind(token.scope)
     .bind(token.source)
     .bind(token.pop)
-    .bind(at(1_700_000_000))
-    .bind(token.expires_at)
-    .bind(token.revoked_at)
+    .bind(at(1_700_000_000).to_sqlx())
+    .bind(token.expires_at.map(ToSqlx::to_sqlx))
+    .bind(token.revoked_at.map(ToSqlx::to_sqlx))
     .bind(token.revoked_by)
     .execute(pool)
     .await
@@ -145,7 +146,7 @@ async fn insert_identity(
     identity_id: Uuid,
     issuer: &str,
     subject: &str,
-    deleted_at: Option<DateTime<Utc>>,
+    deleted_at: Option<Timestamp>,
     sign_in_cutoff: i64,
 ) {
     sqlx::query(
@@ -156,8 +157,8 @@ async fn insert_identity(
     .bind(identity_id)
     .bind(issuer)
     .bind(subject)
-    .bind(at(1_700_000_000))
-    .bind(deleted_at)
+    .bind(at(1_700_000_000).to_sqlx())
+    .bind(deleted_at.map(ToSqlx::to_sqlx))
     .bind(sign_in_cutoff)
     .execute(pool)
     .await
@@ -172,8 +173,8 @@ async fn insert_grant(pool: &PgPool, identity_id: Uuid) {
     )
     .bind(identity_id)
     .bind(vec![0x11u8; 32])
-    .bind(at(1_700_000_000))
-    .bind(at(1_700_003_600))
+    .bind(at(1_700_000_000).to_sqlx())
+    .bind(at(1_700_003_600).to_sqlx())
     .execute(pool)
     .await
     .expect("insert oidc grant");
@@ -193,7 +194,7 @@ async fn insert_login(pool: &PgPool, login_id: Uuid, start_order: i64, secret: &
     .bind(vec![0x33u8; 32])
     .bind(secret)
     .bind(start_order)
-    .bind(at(1_900_000_000))
+    .bind(at(1_900_000_000).to_sqlx())
     .execute(pool)
     .await
     .expect("insert oidc login");
@@ -203,7 +204,7 @@ async fn insert_session(pool: &PgPool, session_id: &str, data: &[u8]) {
     sqlx::query("INSERT INTO tower_sessions.session (id, data, expiry_date) VALUES ($1, $2, $3)")
         .bind(session_id)
         .bind(data)
-        .bind(at(1_900_000_000))
+        .bind(at(1_900_000_000).to_sqlx())
         .execute(pool)
         .await
         .expect("insert session");
@@ -855,13 +856,11 @@ fn has_message(json: &Value, message: &str) -> bool {
     })
 }
 
-fn target_transaction(json: &Value) -> DateTime<Utc> {
+fn target_transaction(json: &Value) -> Timestamp {
     let text = json["times"]["target_transaction"]
         .as_str()
         .unwrap_or_else(|| panic!("missing target_transaction in {json}"));
-    DateTime::parse_from_rfc3339(text)
-        .expect("target transaction timestamp")
-        .with_timezone(&Utc)
+    text.parse().expect("target transaction timestamp")
 }
 
 async fn operator_record(pool: &PgPool, operator_id: Uuid) -> Option<(String, String, String)> {
@@ -877,12 +876,13 @@ async fn operator_record(pool: &PgPool, operator_id: Uuid) -> Option<(String, St
 async fn token_revocation(
     pool: &PgPool,
     token_id: Uuid,
-) -> Option<(Option<DateTime<Utc>>, Option<String>)> {
+) -> Option<(Option<Timestamp>, Option<String>)> {
     sqlx::query_as("SELECT revoked_at, revoked_by FROM public.api_tokens WHERE token_id = $1")
         .bind(token_id)
         .fetch_optional(pool)
         .await
         .expect("token revocation")
+        .map(|(at, by): (Option<jiff_sqlx::Timestamp>, _)| (at.map(|at| at.to_jiff()), by))
 }
 
 async fn token_hash_bytes(pool: &PgPool, token_id: Uuid) -> Vec<u8> {
@@ -893,7 +893,7 @@ async fn token_hash_bytes(pool: &PgPool, token_id: Uuid) -> Vec<u8> {
         .expect("token hash")
 }
 
-async fn identity_record(pool: &PgPool, identity_id: Uuid) -> Option<(Option<DateTime<Utc>>, i64)> {
+async fn identity_record(pool: &PgPool, identity_id: Uuid) -> Option<(Option<Timestamp>, i64)> {
     sqlx::query_as(
         "SELECT deleted_at, sign_in_cutoff FROM public.oidc_identities WHERE identity_id = $1",
     )
@@ -901,6 +901,7 @@ async fn identity_record(pool: &PgPool, identity_id: Uuid) -> Option<(Option<Dat
     .fetch_optional(pool)
     .await
     .expect("identity record")
+    .map(|(at, cutoff): (Option<jiff_sqlx::Timestamp>, _)| (at.map(|at| at.to_jiff()), cutoff))
 }
 
 async fn preference_exists(pool: &PgPool, operator_id: Uuid) -> bool {
@@ -1170,7 +1171,7 @@ async fn apply_access_projection(f: &Fixture) {
     );
     assert_eq!(
         token_revocation(&f.t, shared_unchanged).await,
-        Some((None::<DateTime<Utc>>, None::<String>))
+        Some((None::<Timestamp>, None::<String>))
     );
     assert_eq!(token_revocation(&f.t, source_only).await, None);
     assert_eq!(
@@ -1197,7 +1198,7 @@ async fn apply_access_projection(f: &Fixture) {
     );
     assert_eq!(
         identity_record(&f.t, live).await,
-        Some((None::<DateTime<Utc>>, 20))
+        Some((None::<Timestamp>, 20))
     );
     assert_eq!(identity_record(&f.t, source_only_identity).await, None);
     for table in ["sessions", "grants", "logins"] {
@@ -1371,7 +1372,7 @@ async fn apply_oidc_unused_sequences(f: &Fixture) {
     assert_eq!(grant.display_name.as_deref(), Some("Relogged"));
     assert_eq!(
         identity_record(&f.t, relogged).await,
-        Some((None::<DateTime<Utc>>, 30))
+        Some((None::<Timestamp>, 30))
     );
     assert_eq!(table_count(&f.t, "grants").await, 1);
 }
@@ -1426,7 +1427,7 @@ async fn apply_blocked_writes_nothing(f: &Fixture) {
     assert_eq!(table_count(&f.t, "logins").await, 1);
     assert_eq!(
         token_revocation(&f.t, token_id).await,
-        Some((None::<DateTime<Utc>>, None::<String>))
+        Some((None::<Timestamp>, None::<String>))
     );
     assert_eq!(sequence_state(&f.t, SCRUBBER_SEQUENCE).await, (5, true));
     assert_eq!(sequence_state(&f.t, OIDC_SEQUENCE).await, (8, true));
@@ -1478,7 +1479,7 @@ async fn apply_repeat_and_verify_drift(f: &Fixture) {
     // A restored diversion legitimately takes time to drain. A session does not.
     f.reset().await;
     let diversion_id = id(0x2302);
-    let now = Utc::now();
+    let now = Timestamp::now();
     for (pool, status) in [
         (&f.s, DiversionStatus::Withdrawn),
         (&f.t, DiversionStatus::Active),

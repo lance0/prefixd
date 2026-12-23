@@ -7,16 +7,17 @@ use crate::db::turn_tests::{
 };
 use crate::db::{DbBudget, Repository, RepositoryTrait};
 use crate::error::ApiErrorCode;
+use jiff_sqlx::ToSqlx;
 use sqlx::PgPool;
 
 /// One controller process on the shared database.
-fn controller(pool: &PgPool, clock: Option<DateTime<Utc>>, books: &str) -> Arc<AppState> {
+fn controller(pool: &PgPool, clock: Option<Timestamp>, books: &str) -> Arc<AppState> {
     controller_with(pool, clock, books, |_| {})
 }
 
 fn controller_with(
     pool: &PgPool,
-    clock: Option<DateTime<Utc>>,
+    clock: Option<Timestamp>,
     books: &str,
     tweak: impl FnOnce(&mut Settings),
 ) -> Arc<AppState> {
@@ -115,7 +116,7 @@ async fn change(case: &str, other: &Arc<AppState>, before: &Mitigation) {
         }
         "operator extension" => {
             let mut longer = before.clone();
-            longer.expires_at += Duration::seconds(3600);
+            longer.expires_at += SignedDuration::from_secs(3600);
             other.repo.update_mitigation(&longer).await.unwrap();
         }
         _ => {}
@@ -154,7 +155,7 @@ async fn a_change_committed_between_read_and_write_wins() {
             blackhole_books()
         };
         // Behind the database clock, this controller still sees a live rule.
-        let clock = (case == "expiry").then(|| Utc::now() - Duration::seconds(1000));
+        let clock = (case == "expiry").then(|| Timestamp::now() - SignedDuration::from_secs(1000));
         let state = controller(&pool, clock, &books);
         let other = controller(&pool, None, &books);
         let earned = send(&state, "s1", 5, "ban").await.unwrap().mitigation_ids[0];
@@ -223,11 +224,11 @@ async fn a_rule_that_expires_during_the_lock_wait_is_not_revived() {
     let state = controller(&pool, None, BOOKS);
     let earned = send(&state, "s1", 5, "ban").await.unwrap().mitigation_ids[0];
     let mut row_read = row(&state, earned).await;
-    row_read.expires_at = Utc::now() + Duration::seconds(2);
+    row_read.expires_at = Timestamp::now() + SignedDuration::from_secs(2);
     state.repo.update_mitigation(&row_read).await.unwrap();
     let before = row(&state, earned).await;
     let mut renewed = before.clone();
-    renewed.expires_at += Duration::seconds(600);
+    renewed.expires_at += SignedDuration::from_secs(600);
     let event = event_of(&state, "s1").await.event_id;
     let actor = crate::observability::CreationActor::Operator("test".into());
     let mut barrier = pool.begin().await.unwrap();
@@ -246,7 +247,7 @@ async fn a_rule_that_expires_during_the_lock_wait_is_not_revived() {
         async {
             loop {
                 let ended: bool = sqlx::query_scalar("SELECT $1::timestamptz <= clock_timestamp()")
-                    .bind(before.expires_at)
+                    .bind(before.expires_at.to_sqlx())
                     .fetch_one(&pool)
                     .await
                     .unwrap();
@@ -502,7 +503,7 @@ async fn a_change_committed_during_a_refusal_wins() {
         "operator extension",
     ] {
         reset(&pool).await;
-        let clock = (case == "expiry").then(|| Utc::now() - Duration::seconds(1000));
+        let clock = (case == "expiry").then(|| Timestamp::now() - SignedDuration::from_secs(1000));
         let books = match case {
             "unban" => books.replace("unban_hold_seconds: 30", "unban_hold_seconds: 0"),
             _ => books.clone(),
@@ -715,7 +716,7 @@ async fn evidence_that_ends_during_the_reads_renews_nothing() {
         let (_, crate::api::error::Json(other)) = other.map_err(|AppError(e)| e).unwrap();
         assert_eq!(other.status, "awaiting_corroboration");
 
-        let ends = Utc::now() + Duration::milliseconds(1500);
+        let ends = Timestamp::now() + SignedDuration::from_millis(1500);
         let mut signal = refused::router_signal(&state, 0.9);
         if case == "signal ends" {
             signal.expires_at = ends;
@@ -729,7 +730,7 @@ async fn evidence_that_ends_during_the_reads_renews_nothing() {
         }
         if ["group ends", "later signal"].contains(&case) {
             sqlx::query("UPDATE signal_groups SET window_expires_at = $1 WHERE status = 'open'")
-                .bind(ends)
+                .bind(ends.to_sqlx())
                 .execute(&pool)
                 .await
                 .unwrap();
@@ -743,7 +744,7 @@ async fn evidence_that_ends_during_the_reads_renews_nothing() {
             .await
             .unwrap();
         let meanwhile = async {
-            while expires && Utc::now() <= ends {
+            while expires && Timestamp::now() <= ends {
                 tokio::task::yield_now().await;
             }
             if case.starts_with("resolved") {

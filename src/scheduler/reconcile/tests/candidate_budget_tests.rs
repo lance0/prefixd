@@ -441,7 +441,7 @@ async fn corrupt_last_history_row_prevents_orphan_verdict() {
     row.status = MitigationStatus::Expired;
     let mut old = row.clone();
     old.mitigation_id = uuid::Uuid::new_v4();
-    old.created_at -= chrono::Duration::hours(1);
+    old.created_at -= jiff::SignedDuration::from_hours(1);
     repo.insert_mitigation(&old).await.unwrap();
     repo.insert_mitigation(&row).await.unwrap();
     sqlx::query("UPDATE mitigations SET match_json = 'bad' WHERE mitigation_id = $1")

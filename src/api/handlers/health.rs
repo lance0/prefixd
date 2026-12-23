@@ -239,7 +239,7 @@ pub struct PeerSessionsResponse {
     /// `observed`, `no_peers`, `unsupported` or `error`.
     status: &'static str,
     /// Controller time when the peer read started.
-    observed_at: chrono::DateTime<chrono::Utc>,
+    observed_at: jiff::Timestamp,
     /// Per-peer rows for `observed` and `no_peers`; absent for `unsupported` or `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     peers: Option<Vec<PeerSessionEntry>>,
@@ -349,7 +349,7 @@ pub struct VpnFamilyCapability {
     /// supported, unsupported, or error from the local backend scope check.
     status: &'static str,
     /// When health performed the local check; it performs a fresh check per request.
-    observed_at: chrono::DateTime<chrono::Utc>,
+    observed_at: jiff::Timestamp,
 }
 
 fn observe_vpn_families(state: &AppState) -> Vec<VpnFamilyCapability> {
@@ -390,7 +390,7 @@ pub struct DaemonHealthObservation {
     uptime_seconds: Option<u64>,
     ready: Option<bool>,
     /// Controller receipt time after a successful authenticated speaker RPC.
-    observed_at: Option<chrono::DateTime<chrono::Utc>>,
+    observed_at: Option<jiff::Timestamp>,
 }
 
 impl WithdrawalBacklogHealth {
@@ -479,7 +479,7 @@ struct PeerObservation {
     gobgp: ComponentHealth,
     router_sessions: RouterSessionsHealth,
     fresh: Option<Vec<crate::bgp::PeerStatus>>,
-    observed_at: chrono::DateTime<chrono::Utc>,
+    observed_at: jiff::Timestamp,
 }
 
 async fn observe_peers(state: &AppState) -> PeerObservation {

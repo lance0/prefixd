@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::FromRow;
@@ -22,7 +22,7 @@ pub struct DeferredUnban {
     pub actor_type: String,
     pub actor: String,
     pub reason: String,
-    pub deferred_at: DateTime<Utc>,
+    pub deferred_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -472,10 +472,14 @@ pub struct MitigationRow {
     pub action_type: String,
     pub action_params_json: Option<String>,
     pub status: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub withdrawn_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub created_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub updated_at: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub expires_at: Timestamp,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub withdrawn_at: Option<Timestamp>,
     pub triggering_event_id: Uuid,
     pub last_event_id: Uuid,
     pub escalated_from_id: Option<Uuid>,
@@ -483,18 +487,21 @@ pub struct MitigationRow {
     pub rejection_reason: Option<String>,
     #[sqlx(json(nullable))]
     pub policy_decision: Option<StoredPolicyDecision>,
-    pub acknowledged_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub acknowledged_at: Option<Timestamp>,
     pub acknowledged_by: Option<String>,
     pub signal_group_id: Option<Uuid>,
     pub origin_mode: Option<String>,
-    pub unban_hold_until: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub unban_hold_until: Option<Timestamp>,
     pub deferred_unban_operation_id: Option<Uuid>,
     pub deferred_unban_event_id: Option<Uuid>,
     pub deferred_unban_source: Option<String>,
     pub deferred_unban_actor_type: Option<String>,
     pub deferred_unban_actor: Option<String>,
     pub deferred_unban_reason: Option<String>,
-    pub deferred_unban_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub deferred_unban_at: Option<Timestamp>,
 }
 
 /// Domain model for mitigation
@@ -511,10 +518,10 @@ pub struct Mitigation {
     pub action_type: ActionType,
     pub action_params: ActionParams,
     pub status: MitigationStatus,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    pub withdrawn_at: Option<DateTime<Utc>>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    pub expires_at: Timestamp,
+    pub withdrawn_at: Option<Timestamp>,
     pub triggering_event_id: Uuid,
     pub last_event_id: Uuid,
     pub escalated_from_id: Option<Uuid>,
@@ -525,7 +532,7 @@ pub struct Mitigation {
     /// Legacy column and response field: set only on `rejected` rows stored by
     /// 0.19 and earlier; current rows leave it null.
     pub rejection_reason: Option<String>,
-    pub acknowledged_at: Option<DateTime<Utc>>,
+    pub acknowledged_at: Option<Timestamp>,
     pub acknowledged_by: Option<String>,
     /// FK to signal_groups table — set when this mitigation was created via
     /// the correlation engine's corroboration logic.
@@ -534,7 +541,7 @@ pub struct Mitigation {
     /// Deadline before which a detector unban is deferred (ADR 036). `None`
     /// when the hold is off. Stored at ban time and never raised.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unban_hold_until: Option<DateTime<Utc>>,
+    pub unban_hold_until: Option<Timestamp>,
     /// The deferred unban, while one is set. It is cleared by a re-ban or an
     /// operator extension, and kept on terminal rows as retention history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -547,7 +554,7 @@ pub struct Mitigation {
 
 impl Mitigation {
     pub fn from_intent(intent: MitigationIntent, victim_ip: String, vector: AttackVector) -> Self {
-        Self::from_intent_at(intent, victim_ip, vector, Utc::now())
+        Self::from_intent_at(intent, victim_ip, vector, Timestamp::now())
     }
 
     /// [`Mitigation::from_intent`] against the injected lifecycle clock.
@@ -555,10 +562,10 @@ impl Mitigation {
         intent: MitigationIntent,
         victim_ip: String,
         vector: AttackVector,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Self {
         let scope_hash = intent.match_criteria.scope_hash_for(intent.action_type);
-        let expires_at = now + Duration::seconds(intent.ttl_seconds as i64);
+        let expires_at = now + SignedDuration::from_secs(intent.ttl_seconds as i64);
         let unban_hold_until = hold_deadline(now, intent.unban_hold_seconds, expires_at);
 
         Self {
@@ -723,10 +730,10 @@ impl Mitigation {
         &mut self,
         ttl_seconds: u32,
         event_id: Uuid,
-        now: DateTime<Utc>,
+        now: Timestamp,
         unban_hold_seconds: u32,
     ) {
-        let new_expires = now + Duration::seconds(ttl_seconds as i64);
+        let new_expires = now + SignedDuration::from_secs(ttl_seconds as i64);
         if new_expires > self.expires_at {
             self.expires_at = new_expires;
         }
@@ -737,8 +744,8 @@ impl Mitigation {
 
     pub fn withdraw(&mut self, reason: Option<String>) {
         self.status = MitigationStatus::Withdrawn;
-        self.withdrawn_at = Some(Utc::now());
-        self.updated_at = Utc::now();
+        self.withdrawn_at = Some(Timestamp::now());
+        self.updated_at = Timestamp::now();
         if let Some(r) = reason {
             self.reason = r;
         }
@@ -746,17 +753,17 @@ impl Mitigation {
 
     pub fn expire(&mut self) {
         self.status = MitigationStatus::Expired;
-        self.withdrawn_at = Some(Utc::now());
-        self.updated_at = Utc::now();
+        self.withdrawn_at = Some(Timestamp::now());
+        self.updated_at = Timestamp::now();
     }
 
     pub fn activate(&mut self) {
-        self.activate_at(Utc::now());
+        self.activate_at(Timestamp::now());
     }
 
     /// Activate at the lifecycle clock's instant so `created_at`, `updated_at`
     /// and expiry share one clock reading.
-    pub fn activate_at(&mut self, now: DateTime<Utc>) {
+    pub fn activate_at(&mut self, now: Timestamp) {
         self.status = MitigationStatus::Active;
         self.updated_at = now;
     }
@@ -764,12 +771,12 @@ impl Mitigation {
 
 /// `min(ban time + hold, expires_at)`; `None` when the hold is off.
 fn hold_deadline(
-    now: DateTime<Utc>,
+    now: Timestamp,
     unban_hold_seconds: u32,
-    expires_at: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+    expires_at: Timestamp,
+) -> Option<Timestamp> {
     (unban_hold_seconds > 0)
-        .then(|| (now + Duration::seconds(unban_hold_seconds as i64)).min(expires_at))
+        .then(|| (now + SignedDuration::from_secs(unban_hold_seconds as i64)).min(expires_at))
 }
 
 fn deferred_unban_from_row(row: &MitigationRow) -> Result<Option<DeferredUnban>> {

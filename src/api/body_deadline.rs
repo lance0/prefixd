@@ -221,7 +221,7 @@ mod tests {
     fn event() -> String {
         json!({
             "source": "fastnetmon", "victim_ip": "203.0.113.10", "vector": "udp_flood",
-            "timestamp": chrono::Utc::now(), "pps": 50000, "top_dst_ports": [53],
+            "timestamp": jiff::Timestamp::now(), "pps": 50000, "top_dst_ports": [53],
             "confidence": 0.9, "event_id": "seed-event"
         })
         .to_string()

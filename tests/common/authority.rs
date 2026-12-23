@@ -23,6 +23,6 @@ pub fn fence() -> Arc<ControllerFence> {
 
 /// An add whose mitigation has an hour left.
 pub fn auth() -> AddAuth<'static> {
-    let expires_at = chrono::Utc::now() + chrono::TimeDelta::hours(1);
+    let expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
     AddAuth::new(turn(), expires_at, &prefixd::clock::SystemClock)
 }

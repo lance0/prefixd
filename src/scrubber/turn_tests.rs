@@ -921,7 +921,7 @@ async fn readiness_server() -> (
     let report = axum::routing::get(async || {
         axum::Json(serde_json::json!({
             "profile": "a", "revision": "fixture-v1", "policy_binding": "fixture-policy-v1",
-            "observed_at": Utc::now(), "valid_until": Utc::now() + chrono::Duration::seconds(8),
+            "observed_at": Timestamp::now(), "valid_until": Timestamp::now() + jiff::SignedDuration::from_secs(8),
             "process_ready": true, "filters_ready": true, "target_reachable": true,
             "capacity_available": true, "canary_passed": true, "export_isolated": true,
         }))
@@ -1087,7 +1087,7 @@ async fn a_guarded_add_standby_stops_the_pass_before_another_row_and_latches_all
 async fn a_guarded_pair_refused_at_expiry_drains_both_legs() {
     let repo = Arc::new(MockRepository::new());
     let fake = Arc::new(Fake::new(repo.clone()));
-    let now = Utc::now();
+    let now = Timestamp::now();
     let clock = Arc::new(ManualClock::new(now));
     let mut state = state_on_with_clock(
         OperationMode::Enforced,
@@ -1118,7 +1118,7 @@ async fn a_guarded_pair_refused_at_expiry_drains_both_legs() {
     *fake.on_call.lock().unwrap() = Some((
         2,
         Box::new(move || {
-            expire.advance(chrono::Duration::hours(1));
+            expire.advance(jiff::SignedDuration::from_hours(1));
             Ok(())
         }),
     ));
@@ -1166,7 +1166,7 @@ async fn two_active_rows_with_ttl(
 ) {
     let repo = Arc::new(MockRepository::new());
     let fake = Arc::new(Fake::new(repo.clone()));
-    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let clock = Arc::new(ManualClock::new(Timestamp::now()));
     let state = state_on_with_clock(
         OperationMode::Enforced,
         repo.clone(),
@@ -1205,7 +1205,7 @@ async fn shared_guarded_renewal_uses_the_latest_row_expiry() {
     let (state, _repo, fake, clock, ids) = two_active_rows_with_ttl([60, 300]).await;
     let advance = clock.clone();
     *fake.before_renew_auth.lock().unwrap() = Some(Box::new(move || {
-        advance.advance(chrono::Duration::seconds(120));
+        advance.advance(jiff::SignedDuration::from_secs(120));
     }));
     let writes = fake.writes.load(SeqCst);
     let renewals = fake.renewals.load(SeqCst);
@@ -1227,7 +1227,7 @@ async fn shared_guarded_renewal_that_expires_during_the_call_latches_nothing() {
     let (state, repo, fake, clock, ids) = two_active_rows_with_ttl([30, 60]).await;
     let advance = clock.clone();
     *fake.before_renew_auth.lock().unwrap() = Some(Box::new(move || {
-        advance.advance(chrono::Duration::seconds(120));
+        advance.advance(jiff::SignedDuration::from_secs(120));
     }));
     let writes = fake.writes.load(SeqCst);
     let audits_before = audits(&repo).await;
@@ -1271,7 +1271,7 @@ async fn mixed_renewal_and_pending_add() -> (
 ) {
     let repo = Arc::new(MockRepository::new());
     let fake = Arc::new(Fake::new(repo.clone()));
-    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let clock = Arc::new(ManualClock::new(Timestamp::now()));
     let state = state_on_with_clock(
         OperationMode::Enforced,
         repo.clone(),
@@ -1326,7 +1326,7 @@ async fn an_expired_renewal_does_not_block_a_live_add_at_the_check() {
     *fake.on_call.lock().unwrap() = Some((
         0,
         Box::new(move || {
-            advance.advance(chrono::Duration::seconds(120));
+            advance.advance(jiff::SignedDuration::from_secs(120));
             Ok(())
         }),
     ));
@@ -1367,7 +1367,7 @@ async fn an_expired_renewal_does_not_block_a_live_add_during_the_call() {
         mixed_renewal_and_pending_add().await;
     let advance = clock.clone();
     *fake.before_renew_auth.lock().unwrap() = Some(Box::new(move || {
-        advance.advance(chrono::Duration::seconds(120));
+        advance.advance(jiff::SignedDuration::from_secs(120));
     }));
     pass(&state).await.unwrap();
     assert!(
@@ -1434,7 +1434,7 @@ async fn shared_guarded_renewal_is_refused_when_every_row_expires() {
     *fake.on_call.lock().unwrap() = Some((
         0,
         Box::new(move || {
-            advance.advance(chrono::Duration::seconds(120));
+            advance.advance(jiff::SignedDuration::from_secs(120));
             Ok(())
         }),
     ));
@@ -1489,7 +1489,7 @@ async fn an_expired_row_is_deleted_while_the_owners_healthy_row_renews() {
     *fake.on_call.lock().unwrap() = Some((
         0,
         Box::new(move || {
-            advance.advance(chrono::Duration::seconds(120));
+            advance.advance(jiff::SignedDuration::from_secs(120));
             Ok(())
         }),
     ));

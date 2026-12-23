@@ -70,7 +70,7 @@ fn operator() -> AuthPrincipal {
         username: "alice".into(),
         password_hash: Default::default(),
         role: OperatorRole::Operator,
-        created_at: Utc::now(),
+        created_at: Timestamp::now(),
         created_by: None,
         last_login_at: None,
     };

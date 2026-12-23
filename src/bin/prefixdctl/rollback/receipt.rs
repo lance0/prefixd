@@ -220,7 +220,7 @@ mod tests {
         );
         details.deadlines.insert(
             shortened,
-            details.comparison_time + chrono::Duration::minutes(1),
+            details.comparison_time + jiff::SignedDuration::from_mins(1),
         );
         details.counts.insert("pending".into(), 1);
         details.counts.insert("shortened".into(), 1);
@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn latest_forced_deadline_excludes_shortened_survivors() {
         let mut details: Details = serde_json::from_str(&row("unused").details_json).unwrap();
-        let earlier = details.comparison_time - chrono::Duration::hours(2);
+        let earlier = details.comparison_time - jiff::SignedDuration::from_hours(2);
         for id in [3, 4] {
             details.live.insert(
                 Uuid::from_u128(id),
@@ -247,7 +247,7 @@ mod tests {
         details.deadlines.insert(Uuid::from_u128(3), earlier);
         details.deadlines.insert(
             Uuid::from_u128(4),
-            details.comparison_time + chrono::Duration::minutes(1),
+            details.comparison_time + jiff::SignedDuration::from_mins(1),
         );
         details.counts.insert("forced".into(), 2);
         details.counts.insert("shortened".into(), 1);
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(details.validate(), Err(INVALID));
         details.deadlines.insert(
             Uuid::from_u128(4),
-            details.comparison_time + chrono::Duration::minutes(1),
+            details.comparison_time + jiff::SignedDuration::from_mins(1),
         );
         details.counts.insert("forced".into(), 1);
         details.counts.insert("shortened".into(), 2);

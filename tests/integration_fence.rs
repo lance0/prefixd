@@ -2,6 +2,7 @@
 //! PostgreSQL, each with its own fence connection and fake speaker.
 mod common;
 
+use jiff_sqlx::ToSqlx;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -482,7 +483,7 @@ async fn takeover_waits_for_open_safelist_delete_and_does_not_reimport() {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(audit.audit_id)
-    .bind(audit.timestamp)
+    .bind(audit.timestamp.to_sqlx())
     .bind(audit.schema_version as i32)
     .bind(audit.actor_type.as_str())
     .bind(&audit.actor_id)

@@ -1,5 +1,6 @@
 use super::*;
 use crate::db::{Repository, turn_tests::postgres};
+use jiff_sqlx::ToSqlx;
 
 // The blocked server statement may still be unwinding when the client moves
 // to the next stage. Count each lock wait only once, by the time it began:
@@ -31,11 +32,13 @@ async fn blocked_pass(table: &str) {
     let db = Arc::new(Repository::new(pool.clone()));
     let speaker = Arc::new(FaultyBlackholes::default());
     let lease = Arc::new(crate::domain::LeaseKeeper::new(LEASE_OWNER.into(), 60));
-    lease.observe_intent_expiry(Some(chrono::Utc::now() + chrono::Duration::minutes(10)));
+    lease.observe_intent_expiry(Some(
+        jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10),
+    ));
     let bound = lease.health().renew_until;
     let mut scheduler = blackhole_reconciler(db.clone(), speaker.clone(), live_config(), false)
         .with_lease(lease.clone());
-    let start = chrono::Utc::now();
+    let start = jiff::Timestamp::now();
     let clock = Arc::new(crate::clock::ManualClock::new(start));
     let state = scheduler
         .state
@@ -59,7 +62,7 @@ async fn blocked_pass(table: &str) {
     let live = blackhole_row("192.0.2.1");
     db.insert_mitigation(&live).await.unwrap();
     let ledger = matches!(table, "mitigations" | "withdrawal_requests");
-    let due = expiry_rule("192.0.2.2", start + chrono::Duration::seconds(1));
+    let due = expiry_rule("192.0.2.2", start + jiff::SignedDuration::from_secs(1));
     // A missing route would need a repair if its inventory were readable.
     if !ledger {
         speaker
@@ -186,13 +189,13 @@ locked_tables!(
 async fn cache_attached_lock_rolls_back_unattached_misses() {
     let (_database, pool) = postgres().await;
     let db = Arc::new(Repository::new(pool.clone()));
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     sqlx::query(
         "INSERT INTO corroborating_signals (signal_id, source, weight, expires_at, attached_group_ids)
          VALUES (gen_random_uuid(), 'miss', 1, $1, '{}'),
                 (gen_random_uuid(), 'hit', 1, $1, ARRAY[gen_random_uuid()])",
     )
-    .bind(now)
+    .bind(now.to_sqlx())
     .execute(&pool)
     .await
     .unwrap();
@@ -231,7 +234,7 @@ async fn cache_attached_lock_rolls_back_unattached_misses() {
 async fn cache_backlog_drains_oldest_first_with_one_shared_limit() {
     let (_database, pool) = postgres().await;
     let db = Repository::new(pool.clone());
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let batch = crate::db::EXPIRY_BATCH;
     sqlx::query(
         "INSERT INTO corroborating_signals (signal_id, source, weight, expires_at, attached_group_ids)
@@ -240,7 +243,7 @@ async fn cache_backlog_drains_oldest_first_with_one_shared_limit() {
                 CASE WHEN n % 2 = 0 THEN ARRAY[gen_random_uuid()] ELSE '{}'::uuid[] END
          FROM generate_series(1, $2::bigint + 5) n ORDER BY n DESC",
     )
-    .bind(now)
+    .bind(now.to_sqlx())
     .bind(batch)
     .execute(&pool)
     .await

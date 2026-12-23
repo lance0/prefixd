@@ -4,7 +4,7 @@ use super::*;
 use crate::clock::{Clock as _, ManualClock};
 use crate::domain::{AttackEvent, EventOutcome};
 use crate::observability::metrics::METRICS_TEST_LOCK;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -39,7 +39,7 @@ fn waiting_in(
     books: &str,
     tweak: impl FnOnce(&mut Settings),
 ) -> (Fixture, Arc<ManualClock>) {
-    let clock = Arc::new(ManualClock::new(Utc::now()));
+    let clock = Arc::new(ManualClock::new(Timestamp::now()));
     let mut f = fixture(mode, configured(books, tweak));
     f.state = f.state.with_clock(clock.clone()).unwrap();
     (f, clock)
@@ -61,7 +61,7 @@ fn configured(
 }
 
 pub(super) fn advance(clock: &ManualClock, seconds: i64) {
-    clock.advance(Duration::seconds(seconds));
+    clock.advance(SignedDuration::from_secs(seconds));
 }
 
 async fn earn(f: &Fixture, id: &str, source: &str) -> Mitigation {
@@ -108,7 +108,7 @@ async fn a_growing_attack_keeps_the_rule_it_earned() {
         };
         let before = met();
         for (id, at) in [("l1", 100), ("l2", 200)] {
-            clock.set(start + Duration::seconds(at));
+            clock.set(start + SignedDuration::from_secs(at));
             let response = grow(&f, id, "a").await;
             assert_eq!(response.status, "extended", "{response:?}");
             assert_eq!(response.mitigation_ids, [earned.mitigation_id]);
@@ -127,8 +127,8 @@ async fn a_growing_attack_keeps_the_rule_it_earned() {
             let now = clock.now();
             let mut expected = earned.clone();
             expected.updated_at = now;
-            expected.expires_at = now + Duration::seconds(120);
-            expected.unban_hold_until = Some(now + Duration::seconds(30));
+            expected.expires_at = now + SignedDuration::from_secs(120);
+            expected.unban_hold_until = Some(now + SignedDuration::from_secs(30));
             assert_eq!(rows(&f).await, [expected]);
         }
         assert_eq!(met(), before);
@@ -144,7 +144,7 @@ async fn a_renewal_keeps_the_existing_lifetime_rules() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (f, _) = waiting(BOOKS, |_| {});
     let mut longer = earn(&f, "s1", "a").await;
-    longer.expires_at += Duration::seconds(3600);
+    longer.expires_at += SignedDuration::from_secs(3600);
     f.repo.update_mitigation(&longer).await.unwrap();
     assert_eq!(grow(&f, "l1", "a").await.status, "extended");
     assert_eq!(rows(&f).await[0].expires_at, longer.expires_at);
@@ -416,7 +416,7 @@ async fn only_a_live_rule_this_source_earned_is_renewed() {
             other => panic!("{other:?}"),
         }
     }
-    type Edit = fn(&mut Mitigation, &mut AttackEvent, DateTime<Utc>);
+    type Edit = fn(&mut Mitigation, &mut AttackEvent, Timestamp);
     let cases: [(&str, Edit); 20] = [
         ("control", |_, _, _| {}),
         ("other source", |_, e, _| e.source = "b".into()),
@@ -458,7 +458,7 @@ async fn only_a_live_rule_this_source_earned_is_renewed() {
         }),
         ("due", |m, _, now| m.expires_at = now),
         ("successor", |m, _, now| {
-            m.created_at = now + Duration::seconds(60);
+            m.created_at = now + SignedDuration::from_secs(60);
         }),
         ("discard", |m, _, _| m.action_type = ActionType::Discard),
         ("rate", |m, _, _| m.action_params.rate_bps = Some(1)),
@@ -570,7 +570,7 @@ async fn a_safelisted_victim_is_not_renewed() {
         .await
         .unwrap();
     let mut renewed = row.clone();
-    renewed.expires_at += Duration::seconds(60);
+    renewed.expires_at += SignedDuration::from_secs(60);
     let event = stored(&f, "a", "s1").await.event_id;
     let actor = crate::observability::CreationActor::Operator("test".into());
     for (waiting, writes) in [(Some(event), false), (None, true)] {
@@ -841,7 +841,7 @@ type Body = Box<dyn Fn(&str, i64) -> Value>;
 /// Every ingest route, with a ban of the given ID and size.
 fn ingest_routes() -> [(&'static str, Body); 5] {
     let single = |id: &str, bps: i64| {
-        json!({"event_id": id, "timestamp": Utc::now(), "source": "a", "victim_ip": VICTIM,
+        json!({"event_id": id, "timestamp": Timestamp::now(), "source": "a", "victim_ip": VICTIM,
             "vector": "udp_flood", "bps": bps, "confidence": 0.9})
     };
     [
@@ -941,7 +941,7 @@ async fn a_rule_another_source_extended_last_is_not_renewed() {
     let (f, clock) = waiting(&books, |_| {});
     let (alerts, events) = ("/v1/signals/alertmanager", "/v1/events");
     let other = |action: &str| {
-        json!({"event_id": "b1", "timestamp": Utc::now(), "source": "b", "victim_ip": VICTIM,
+        json!({"event_id": "b1", "timestamp": Timestamp::now(), "source": "b", "victim_ip": VICTIM,
             "vector": "udp_flood", "bps": 5, "confidence": 0.9, "action": action})
     };
     let mut before = Vec::new();

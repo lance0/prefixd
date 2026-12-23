@@ -289,7 +289,7 @@ const ORIGINS: [&str; 4] = ["pending", "expired", "deferred", "safelisted"];
 async fn select_for_deletion(scene: &Scene, kind: Kind, origin: &str) -> (Mitigation, usize) {
     let mut row = kind.row();
     if matches!(origin, "expired" | "deferred") {
-        row.expires_at = chrono::Utc::now() - chrono::TimeDelta::seconds(1);
+        row.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
     }
     if origin == "deferred" {
         row.deferred_by = Some(DeferredUnban {
@@ -299,7 +299,7 @@ async fn select_for_deletion(scene: &Scene, kind: Kind, origin: &str) -> (Mitiga
             actor_type: "detector".into(),
             actor: "detector".into(),
             reason: "attack over".into(),
-            deferred_at: chrono::Utc::now(),
+            deferred_at: jiff::Timestamp::now(),
         });
     }
     scene.repo.insert_mitigation(&row).await.unwrap();

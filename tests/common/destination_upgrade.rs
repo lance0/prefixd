@@ -66,7 +66,7 @@ pub async fn run(bgp: BgpConfig, speaker: Arc<dyn FlowSpecAnnouncer>) {
     let adds = metrics::ANNOUNCEMENTS_TOTAL
         .with_label_values(&[metrics::backend_label(speaker.backend()), "announced"]);
     let event = |ip: &str, ports: &[u16]| {
-        json!({"source":"fastnetmon", "timestamp":chrono::Utc::now(),
+        json!({"source":"fastnetmon", "timestamp":jiff::Timestamp::now(),
         "victim_ip":ip, "vector":"udp_flood", "top_dst_ports":ports, "confidence":0.99})
     };
     let victim = "203.0.113.14";

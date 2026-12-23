@@ -707,7 +707,7 @@ async fn mtls_password_login_is_refused_without_a_session_and_credentials_still_
         headers.get("set-cookie").is_none(),
         "mTLS login issued a cookie"
     );
-    let last_login: Option<chrono::DateTime<chrono::Utc>> =
+    let last_login: Option<jiff_sqlx::Timestamp> =
         sqlx::query_scalar("SELECT last_login_at FROM operators WHERE username = 'local-admin'")
             .fetch_one(&ctx.pool)
             .await

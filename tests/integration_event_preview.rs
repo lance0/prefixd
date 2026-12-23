@@ -7,8 +7,8 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header},
 };
-use chrono::Utc;
 use common::TestContext;
+use jiff::Timestamp;
 use prefixd::{
     auth::token,
     config::{AuthMode, OperationMode},
@@ -114,7 +114,7 @@ async fn cookie(ctx: &TestContext, name: &str, role: OperatorRole, stale: bool) 
         ),
         (
             prefixd::auth::SIGNED_IN_AT.into(),
-            json!(Utc::now().timestamp()),
+            json!(Timestamp::now().as_second()),
         ),
     ]
     .into();
@@ -142,7 +142,7 @@ async fn mint(ctx: &TestContext, name: &str, scope: TokenScope) -> (Uuid, String
         request,
         "fixture",
         &AccessWriter::LocalCli,
-        Utc::now(),
+        Timestamp::now(),
     )
     .await
     .unwrap();
@@ -245,7 +245,7 @@ async fn preview_leaves_database_files_and_credentials_unchanged() {
     .execute(&ctx.pool)
     .await
     .unwrap();
-    token::revoke(ctx.repo.as_ref(), "revoked", "fixture", Utc::now())
+    token::revoke(ctx.repo.as_ref(), "revoked", "fixture", Timestamp::now())
         .await
         .unwrap();
     let before = snapshot(&ctx).await;
@@ -355,7 +355,7 @@ async fn preview_leaves_database_files_and_credentials_unchanged() {
         snapshot(&ctx).await[sessions].len() + 1,
         refreshed[sessions].len()
     );
-    event["timestamp"] = json!(Utc::now());
+    event["timestamp"] = json!(Timestamp::now());
     send(
         &app,
         "/v1/events",

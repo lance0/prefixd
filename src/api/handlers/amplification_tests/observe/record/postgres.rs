@@ -69,7 +69,7 @@ fn batch(ids: &[&str]) -> Value {
         .iter()
         .enumerate()
         .map(|(i, id)| {
-            json!({"event_id": id, "timestamp": chrono::Utc::now(), "source": "a", "bps": 5,
+            json!({"event_id": id, "timestamp": jiff::Timestamp::now(), "source": "a", "bps": 5,
                 "victim_ip": format!("203.0.113.{}", 30 + i), "vector": "udp_flood",
                 "confidence": 0.9})
         })
@@ -78,7 +78,7 @@ fn batch(ids: &[&str]) -> Value {
 }
 
 async fn check_port_zero_unban(state: &Arc<AppState>) {
-    let ban = json!({"event_id":"zero", "timestamp":chrono::Utc::now(), "source":"a",
+    let ban = json!({"event_id":"zero", "timestamp":jiff::Timestamp::now(), "source":"a",
         "victim_ip":VICTIM, "vector":"udp_flood", "top_dst_ports":[0],
         "direction":"incoming", "bps":5, "confidence":0.9});
     let (_, refusal) = answer_of(state, "/v1/events", ban).await;
@@ -92,7 +92,7 @@ async fn check_port_zero_unban(state: &Arc<AppState>) {
             .is_none()
     );
     for (direction, marked) in [("outgoing", false), ("incoming", true)] {
-        let unban = json!({"event_id":direction, "timestamp":chrono::Utc::now(), "source":"a",
+        let unban = json!({"event_id":direction, "timestamp":jiff::Timestamp::now(), "source":"a",
             "victim_ip":VICTIM, "vector":"udp_flood", "action":"unban", "direction":direction});
         let (_, answer) = answer_of(state, "/v1/events", unban).await;
         assert_eq!(answer["status"], "no_active_mitigation", "{answer}");
@@ -145,7 +145,7 @@ async fn a_retry_never_takes_observation_direction_from_legacy_payloads() {
         .execute(&pool)
         .await
         .unwrap();
-    let retry = json!({"event_id":"legacy", "timestamp":chrono::Utc::now(), "source":"a",
+    let retry = json!({"event_id":"legacy", "timestamp":jiff::Timestamp::now(), "source":"a",
         "victim_ip":VICTIM, "vector":"udp_flood", "direction":"outgoing"});
     answer_of(&state, "/v1/events", retry).await;
     drain(&state).await;
@@ -162,8 +162,8 @@ async fn postgres_marks_the_rows_the_rule_selects() {
     let repo = crate::db::Repository::new(pool.clone());
     let f = loaded(&books(&[LOOSE]));
     let mut base = sample().await;
-    let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-    let at = move |seconds: i64| now + Duration::seconds(seconds);
+    let now = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+    let at = move |seconds: i64| now + SignedDuration::from_secs(seconds);
     base.observed_at = at(-50);
     base.effective_expires_at = Some(at(50));
     type Change = Box<dyn Fn(&mut ObservedRule)>;
@@ -224,7 +224,7 @@ async fn postgres_marks_the_rows_the_rule_selects() {
         repo.mark_observed_unban(&unban, None).await.unwrap();
         f.repo.mark_observed_unban(&unban, None).await.unwrap();
         for id in rows.iter().map(|row| row.observation_id) {
-            let stored: Option<chrono::DateTime<chrono::Utc>> = sqlx::query_scalar(
+            let stored: Option<jiff_sqlx::Timestamp> = sqlx::query_scalar(
                 "SELECT unban_reported_at FROM observed_rules WHERE observation_id = $1",
             )
             .bind(id)
@@ -234,7 +234,8 @@ async fn postgres_marks_the_rows_the_rule_selects() {
             let mock = recorded(&f);
             let mock = mock.iter().find(|row| row.observation_id == id).unwrap();
             assert_eq!(
-                stored, mock.unban_reported_at,
+                stored.map(jiff_sqlx::Timestamp::to_jiff),
+                mock.unban_reported_at,
                 "{vector:?} {episode:?} {mock:?}"
             );
         }
@@ -431,7 +432,7 @@ async fn the_cap_and_the_age_limit_hold() {
     repo.insert_observed_rules(&other, None, None)
         .await
         .unwrap();
-    let cutoff = row.observed_at + Duration::seconds(1);
+    let cutoff = row.observed_at + SignedDuration::from_secs(1);
     for expected in [1_000, 1_000, 500, 0] {
         let removed = repo.prune_observed_rules(&row.pop, cutoff, None).await;
         assert_eq!(removed.unwrap(), expected);
@@ -606,8 +607,8 @@ async fn postgres_tells_a_later_write_with_the_same_times() {
     for renewal in [false, true] {
         let (_container, pool) = postgres().await;
         let (state, _) = on_postgres(&pool, &books(&[REAL])).await;
-        let now = chrono::Utc::now().timestamp_micros() * 1_000 + 789;
-        let now = chrono::DateTime::from_timestamp_nanos(now);
+        let now = i128::from(jiff::Timestamp::now().as_microsecond()) * 1_000 + 789;
+        let now = jiff::Timestamp::from_nanosecond(now).unwrap();
         let clock = Arc::new(crate::clock::ManualClock::new(now));
         let state = state.with_clock(clock.clone()).unwrap();
         assert_a_write_without_new_times_stands(&state, &clock, renewal).await;
