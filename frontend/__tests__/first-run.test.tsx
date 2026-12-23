@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { NowProvider } from "@/components/dashboard/now-provider"
 import { MainPage } from "@/components/dashboard/overview/main-page"
 import { WebSocketProvider } from "@/components/websocket-provider"
-import type { ConfigCustomer, Event, HealthResponse, Mitigation, Stats } from "@/lib/api"
+import type { ConfigCustomer, Event, HealthResponse, Mitigation } from "@/lib/api"
 import type { Operator } from "@/lib/auth"
 import { deferred, failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
@@ -23,10 +23,10 @@ const report = (victim_ip: string): Event => ({
 })
 
 let health: HealthResponse
-let stats: Stats
 let customers: ConfigCustomer[]
 let live: Mitigation[]
 let events: Event[]
+let stored: Event[]
 
 const list = <T,>(name: string, rows: T[]) => json({ [name]: rows, count: rows.length, next_cursor: null, has_more: false })
 
@@ -35,10 +35,10 @@ beforeEach(() => {
     status: "healthy", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 0,
     database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials", bgp_session_up: false,
   }
-  stats = { total_active: 0, total_mitigations: 0, total_events: 0, pops: [] }
   customers = [customer]
   live = []
   events = []
+  stored = []
   localStorage.clear()
   vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })
   vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
@@ -48,8 +48,7 @@ beforeEach(() => {
   controller.route("GET", "/v1/speaker/routes", () => json({ backend: "mock", read_at: at(0), observation_scope: "adapter_local_flow_spec", routes: [] }))
   controller.route("GET", "/v1/mitigations", ({ query }) => list("mitigations", query.get("status")?.includes("active") ? live : []))
   controller.route("GET", "/v1/signal-groups", () => list("groups", []))
-  controller.route("GET", "/v1/events", () => list("events", events))
-  controller.route("GET", "/v1/stats", () => json(stats))
+  controller.route("GET", "/v1/events", ({ query }) => list("events", query.toString() === "limit=1" ? stored : events))
   controller.route("GET", "/v1/config/inventory", () => json({ customers, total_customers: customers.length, total_services: 0, total_assets: 0, loaded_at: at(0) }))
   controller.route("GET", "/v1/config/correlation", () => json({ config: { enabled: true, window_seconds: 300, min_sources: 1, confidence_threshold: 0.5, default_weight: 1, sources: {} }, revision: "1" }))
   controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: [], total_playbooks: 0, loaded_at: at(0), revision: "p" }))
@@ -114,10 +113,30 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
   })
 
   it("ends the card once one report is stored, even when the last hour has no reports", async () => {
-    stats = { ...stats, total_events: 1 }
+    stored = [report("203.0.113.1")]
     await open(view)
     await ready()
     expect(screen.queryByRole("region", { name: "Set up prefixd" })).not.toBeInTheDocument()
+  })
+
+  it("stops asking for reports after one is stored", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+
+    try {
+      stored = [report("203.0.113.1")]
+      await open(view)
+      await ready()
+      const asked = () => controller.calls("GET", "/v1/events").filter((request) => request.query.toString() === "limit=1").length
+      const count = asked()
+      expect(count).toBeGreaterThan(0)
+      await act(() => vi.advanceTimersByTimeAsync(60_000))
+      expect(asked()).toBe(count)
+      window.dispatchEvent(new Event("focus"))
+      await act(async () => { await Promise.resolve() })
+      expect(asked()).toBe(count)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("shows the dry-run line with its guide", async () => {
@@ -129,20 +148,20 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
     expect(within(card).getByRole("link", { name: /Dry-run rollout/ })).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/cookbook/dry-run-rollout.md")
   })
 
-  it("falls back to the ready list when stats fail before any answer", async () => {
-    controller.route("GET", "/v1/stats", () => failure(500))
+  it("falls back to the ready list when reports fail before any answer", async () => {
+    controller.route("GET", "/v1/events", ({ query }) => query.toString() === "limit=1" ? failure(500) : list("events", events))
     await open(view)
     await ready()
     expect(screen.queryByRole("region", { name: "Set up prefixd" })).not.toBeInTheDocument()
   })
 
-  it("falls back when stats fail after an answer", async () => {
+  it("falls back when reports fail after an answer", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
 
     try {
       await open(view)
       await setup()
-      controller.route("GET", "/v1/stats", () => failure(500))
+      controller.route("GET", "/v1/events", ({ query }) => query.toString() === "limit=1" ? failure(500) : list("events", events))
       await act(() => vi.advanceTimersByTimeAsync(6_000))
       await ready()
       expect(screen.queryByRole("region", { name: "Set up prefixd" })).not.toBeInTheDocument()
@@ -151,13 +170,13 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
     }
   })
 
-  it("falls back when stats go stale", async () => {
+  it("falls back when reports go stale", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
 
     try {
       await open(view)
       await setup()
-      controller.route("GET", "/v1/stats", () => deferred<Response>().promise)
+      controller.route("GET", "/v1/events", ({ query }) => query.toString() === "limit=1" ? deferred<Response>().promise : list("events", events))
       await act(() => vi.advanceTimersByTimeAsync(20_000))
       await ready()
       expect(screen.queryByRole("region", { name: "Set up prefixd" })).not.toBeInTheDocument()
@@ -237,6 +256,7 @@ describe.each(["overview", "live"] as const)("the setup card on the %s", (view) 
 it("does not show the card while an active rule exists", async () => {
   live = [rule("one", "203.0.113.1")]
   events = [report("203.0.113.1")]
+  stored = [report("203.0.113.1")]
   await open()
   expect(await screen.findByRole("button", { name: "203.0.113.1" })).toBeInTheDocument()
   expect(screen.queryByRole("region", { name: "Set up prefixd" })).not.toBeInTheDocument()
