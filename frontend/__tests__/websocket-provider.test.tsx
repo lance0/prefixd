@@ -8,7 +8,7 @@ import { LivePanel } from "@/components/dashboard/live-panel"
 import { RequireAuth } from "@/components/require-auth"
 import { useEvents, useHealth, useMitigations, useSignalGroups, useStats } from "@/hooks/use-api"
 import type { WsMessage } from "@/hooks/use-websocket-types"
-import { getAllMitigations, getMitigations, type NotificationPreferences } from "@/lib/api"
+import { getAllMitigations, getDiversions, getHealthDetail, getMitigations, getScrubbers, getStats, type NotificationPreferences } from "@/lib/api"
 import { appWrapper, deferred, json, renderApp, settle, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -600,14 +600,12 @@ describe("WebSocketProvider server frames", () => {
 
     fetches.clear()
     act(() => socket.receive({ type: "operations_incident", incident: { ...incident, causes: ["speaker_observation"] } }))
-    await settle()
-    expect(healthReads()).toBeGreaterThan(0)
+    await waitFor(() => expect(healthReads()).toBeGreaterThan(0))
     expect(toasts()).toHaveLength(1)
 
     fetches.clear()
     act(() => socket.receive({ type: "operations_incident", incident: { ...incident, status: "resolved", causes: ["speaker_observation"], resolved_at: "2026-12-21T02:10:00Z" } }))
-    await settle()
-    expect(healthReads()).toBeGreaterThan(0)
+    await waitFor(() => expect(healthReads()).toBeGreaterThan(0))
     const resolved = await screen.findByText("Incident resolved")
     expect(resolved.closest("[data-slot='toast']")).toHaveAttribute("data-type", "success")
     // One message about the incident at a time: "resolved" takes the place of "opened".
@@ -897,5 +895,351 @@ describe("WebSocketProvider reconnect summary", () => {
 
     await reconnectWith(socket, () => { liveRules = { mitigations: [rule("b")] } })
     expect(toasts()).toEqual([])
+  })
+})
+
+function RuleListReadout() {
+  const live = useSWR<{ mitigations: { victim_ip: string }[] }>("live-rules", async () => {
+    const startedAt = performance.now()
+    const rows = await getAllMitigations({ status: ["active", "escalated", "withdrawing"] })
+
+    return { mitigations: rows, askedAt: 0, requestedAt: startedAt, receivedAt: performance.now() }
+  }, { refreshInterval: 0, revalidateOnFocus: false })
+  const list = useSWR<{ mitigations: { victim_ip: string }[] }>(
+    ["mitigations", JSON.stringify({ limit: 20 })],
+    async () => getMitigations({ limit: 20 }),
+    { refreshInterval: 0, revalidateOnFocus: false }
+  )
+  const stats = useSWR("stats", getStats, { refreshInterval: 0, revalidateOnFocus: false })
+
+  return (
+    <div>
+      <output data-testid="live-rules">{live.data?.mitigations.map((row) => row.victim_ip).join(",")}</output>
+      <output data-testid="mitigation-list">{list.data?.mitigations.map((row) => row.victim_ip).join(",")}</output>
+      <output data-testid="stats">{stats.data?.total_active ?? "loading"}</output>
+    </div>
+  )
+}
+
+async function mountRuleReadout() {
+  const app = appWrapper({ withoutAuth: true })
+
+  const hook = renderHook(() => useWebSocketContext(), {
+    wrapper: ({ children }: { children: ReactNode }) => (
+      <app.wrapper>
+        <WebSocketProvider>
+          <RuleListReadout />
+          {children}
+        </WebSocketProvider>
+      </app.wrapper>
+    ),
+  })
+  const socket = FakeWebSocket.instances[0]
+
+  if (!socket) throw new Error("provider did not open a WebSocket")
+  act(() => socket.open())
+  await waitFor(() => expect(controller.calls("GET", "/v1/preferences")).toHaveLength(1))
+  await waitFor(() => expect(screen.getByTestId("live-rules").textContent).toBe("198.51.100.1"))
+  await waitFor(() => expect(screen.getByTestId("mitigation-list").textContent).toBe("198.51.100.1"))
+  await waitFor(() => expect(screen.getByTestId("stats").textContent).toBe("1"))
+  await settle()
+
+  return { socket, result: hook.result, unmount: hook.unmount }
+}
+
+function EventReadout() {
+  useSWR("scrubber-profiles", getScrubbers, { refreshInterval: 0 })
+  useSWR("scrubber-diversions", getDiversions, { refreshInterval: 0 })
+  useSWR("health-detail", getHealthDetail, { refreshInterval: 0 })
+
+  return null
+}
+
+async function mountEventReadout() {
+  const app = appWrapper({ withoutAuth: true })
+
+  renderHook(() => useWebSocketContext(), {
+    wrapper: ({ children }: { children: ReactNode }) => (
+      <app.wrapper>
+        <WebSocketProvider quiet>
+          <EventReadout />
+          {children}
+        </WebSocketProvider>
+      </app.wrapper>
+    ),
+  })
+  const socket = FakeWebSocket.instances[0]
+
+  if (!socket) throw new Error("provider did not open a WebSocket")
+  act(() => socket.open())
+  await waitFor(() => expect(controller.calls("GET", "/v1/preferences")).toHaveLength(1))
+  await waitFor(() => expect(controller.calls("GET", "/v1/scrubbers")).toHaveLength(1))
+  await waitFor(() => expect(controller.calls("GET", "/v1/diversions")).toHaveLength(1))
+  await waitFor(() => expect(controller.calls("GET", "/v1/health/detail")).toHaveLength(1))
+  await settle()
+
+  return socket
+}
+
+describe("WebSocketProvider coalesces live refreshes", () => {
+  beforeEach(() => {
+    FakeWebSocket.instances = []
+    preferences = { muted_events: [], quiet_hours_start: null, quiet_hours_end: null }
+    controller.route("GET", "/v1/preferences", () => json(preferences))
+    controller.route("GET", "/v1/health", () => json({ status: "ok", auth_mode: "credentials" }))
+    vi.stubGlobal("WebSocket", FakeWebSocket)
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it("refreshes 1,000 rule messages in 10 seconds once at a time and after the last one", async () => {
+    let rows = [{ ...mitigation, victim_ip: "198.51.100.1" }]
+    let delayed = false
+    const starts = { live: [] as number[], list: [] as number[], stats: [] as number[] }
+
+    controller.route("GET", "/v1/mitigations", ({ query }) => {
+      const kind = query.get("status") ? "live" : "list"
+
+      if (delayed) starts[kind].push(performance.now())
+      const body = json({ mitigations: rows, count: rows.length, next_cursor: null, has_more: false })
+
+      if (!delayed) return body
+
+      const response = Promise.withResolvers<Response>()
+      setTimeout(() => response.resolve(body), 300)
+
+      return response.promise
+    })
+    controller.route("GET", "/v1/stats", () => {
+      if (delayed) starts.stats.push(performance.now())
+      const body = json({ total_active: rows.length, total_mitigations: rows.length, total_events: 0, pops: [] })
+
+      if (!delayed) return body
+      const response = Promise.withResolvers<Response>()
+      setTimeout(() => response.resolve(body), 300)
+
+      return response.promise
+    })
+
+    const { socket } = await mountRuleReadout()
+    vi.useFakeTimers()
+    delayed = true
+    let lastMessageAt = 0
+    let changedDuringStream = false
+
+    for (let step = 0; step < 100; step++) {
+      act(() => {
+        for (let index = 0; index < 10; index++) {
+          const n = step * 10 + index
+          const row = { ...mitigation, mitigation_id: `rule-${n}`, victim_ip: `2001:db8::${n.toString(16)}` }
+
+          rows = [row]
+          socket.receive({ type: "mitigation_created", mitigation: row })
+        }
+      })
+      lastMessageAt = performance.now()
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      if (step % 5 === 4 && screen.getByTestId("live-rules").textContent !== "198.51.100.1") changedDuringStream = true
+    }
+
+    expect(changedDuringStream).toBe(true)
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    const last = "2001:db8::3e7"
+
+    expect(screen.getByTestId("live-rules").textContent).toBe(last)
+    expect(screen.getByTestId("mitigation-list").textContent).toBe(last)
+    for (const list of [starts.live, starts.list, starts.stats]) {
+      expect(list.length).toBeGreaterThan(0)
+      expect(list.length).toBeLessThanOrEqual(15)
+      expect(Math.max(...list)).toBeGreaterThan(lastMessageAt)
+    }
+  })
+
+  it("reads once for a single rule message and nothing after it", async () => {
+    let rows = [{ ...mitigation, victim_ip: "198.51.100.1" }]
+    let armed = false
+    const reads = { live: 0, list: 0, stats: 0 }
+
+    controller.route("GET", "/v1/mitigations", ({ query }) => {
+      if (armed) reads[query.get("status") ? "live" : "list"]++
+      return json({ mitigations: rows, count: rows.length, next_cursor: null, has_more: false })
+    })
+    controller.route("GET", "/v1/stats", () => {
+      if (armed) reads.stats++
+      return json({ total_active: rows.length, total_mitigations: rows.length, total_events: 0, pops: [] })
+    })
+
+    const { socket } = await mountRuleReadout()
+    vi.useFakeTimers()
+    armed = true
+    rows = [{ ...mitigation, victim_ip: "203.0.113.44" }]
+    act(() => socket.receive({ type: "mitigation_created", mitigation: rows[0] }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(reads).toEqual({ live: 1, list: 1, stats: 1 })
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    expect(reads).toEqual({ live: 1, list: 1, stats: 1 })
+  })
+
+  it("starts another read after 5 seconds when the first hangs, and drops its late answer", async () => {
+    const held = deferred<Response>()
+    let rows = [{ ...mitigation, victim_ip: "198.51.100.1" }]
+    let armed = false
+    let liveCalls = 0
+    let secondStartedAt = 0
+
+    controller.route("GET", "/v1/mitigations", ({ query }) => {
+      const body = json({ mitigations: rows, count: rows.length, next_cursor: null, has_more: false })
+
+      if (armed && query.get("status")) {
+        liveCalls++
+        if (liveCalls === 1) return held.promise
+        secondStartedAt = performance.now()
+      }
+      return body
+    })
+    controller.route("GET", "/v1/stats", () => json({ total_active: rows.length, total_mitigations: rows.length, total_events: 0, pops: [] }))
+
+    const { socket } = await mountRuleReadout()
+    vi.useFakeTimers()
+    armed = true
+    rows = [{ ...mitigation, victim_ip: "198.51.100.2" }]
+    act(() => socket.receive({ type: "mitigation_created", mitigation: rows[0] }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(liveCalls).toBe(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
+    rows = [{ ...mitigation, victim_ip: "198.51.100.3" }]
+    act(() => socket.receive({ type: "mitigation_created", mitigation: rows[0] }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(3999) })
+    expect(liveCalls).toBe(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    expect(liveCalls).toBe(2)
+    expect(secondStartedAt).toBeGreaterThanOrEqual(5000)
+    await settle()
+    expect(screen.getByTestId("live-rules").textContent).toBe("198.51.100.3")
+    held.resolve(json({ mitigations: [{ ...mitigation, victim_ip: "198.51.100.2" }], count: 1, next_cursor: null, has_more: false }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+    expect(screen.getByTestId("live-rules").textContent).toBe("198.51.100.3")
+  })
+
+  it("coalesces scrubber and health-detail refreshes while a read runs", async () => {
+    let delayed = false
+    const starts = { scrubber: [] as number[], diversion: [] as number[], health: [] as number[] }
+    const delayedJson = (body: Response) => {
+      if (!delayed) return body
+      const response = Promise.withResolvers<Response>()
+      setTimeout(() => response.resolve(body), 300)
+
+      return response.promise
+    }
+
+    controller.route("GET", "/v1/scrubbers", () => {
+      if (delayed) starts.scrubber.push(performance.now())
+      return delayedJson(json({ profiles: {}, configuration: [], enabled: false }))
+    })
+    controller.route("GET", "/v1/diversions", () => {
+      if (delayed) starts.diversion.push(performance.now())
+      return delayedJson(json([]))
+    })
+    controller.route("GET", "/v1/health/detail", () => {
+      if (delayed) starts.health.push(performance.now())
+      return delayedJson(json({ status: "ok" }))
+    })
+
+    const socket = await mountEventReadout()
+    vi.useFakeTimers()
+    delayed = true
+    const incident = {
+      incident_id: "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21",
+      pop: "test",
+      status: "open" as const,
+      causes: ["speaker_observation"],
+      opened_at: "2026-12-21T02:00:00Z",
+      updated_at: "2026-12-21T02:00:00Z",
+      resolved_at: null,
+    }
+
+    act(() => {
+      for (let i = 0; i < 100; i++) {
+        socket.receive({ type: "scrubber_updated" })
+        socket.receive({ type: "diversion_updated" })
+        socket.receive({ type: "operations_incident", incident })
+      }
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(3000) })
+    for (const list of [starts.scrubber, starts.diversion, starts.health]) {
+      expect(list).toEqual([0, 800])
+    }
+  })
+
+  it("waits for the tab to become visible before starting a queued refresh", async () => {
+    const reads = { live: 0, list: 0, stats: 0 }
+    let armed = false
+    const rule = { ...mitigation, victim_ip: "198.51.100.1" }
+    controller.route("GET", "/v1/mitigations", ({ query }) => {
+      if (armed) reads[query.get("status") ? "live" : "list"]++
+
+      return json({ mitigations: [rule], count: 1, next_cursor: null, has_more: false })
+    })
+    controller.route("GET", "/v1/stats", () => {
+      if (armed) reads.stats++
+
+      return json({ total_active: 1, total_mitigations: 1, total_events: 0, pops: [] })
+    })
+
+    const { socket } = await mountRuleReadout()
+    vi.useFakeTimers()
+    armed = true
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true)
+    act(() => socket.receive({ type: "mitigation_created", mitigation: rule }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+    expect(reads).toEqual({ live: 0, list: 0, stats: 0 })
+    hidden.mockReturnValue(false)
+    act(() => { document.dispatchEvent(new Event("visibilitychange")) })
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(reads).toEqual({ live: 1, list: 1, stats: 1 })
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+    expect(reads).toEqual({ live: 1, list: 1, stats: 1 })
+  })
+
+  it.each(["disconnect", "hidden", "unmount"] as const)("leaves no refresh timer behind after %s", async (action) => {
+    const reads = { live: 0 }
+    const rule = { ...mitigation, victim_ip: "198.51.100.1" }
+    controller.route("GET", "/v1/mitigations", ({ query }) => {
+      if (query.get("status")) reads.live++
+
+      return json({ mitigations: [rule], count: 1, next_cursor: null, has_more: false })
+    })
+    controller.route("GET", "/v1/stats", () => json({ total_active: 1, total_mitigations: 1, total_events: 0, pops: [] }))
+
+    const { socket, result, unmount } = await mountRuleReadout()
+    vi.useFakeTimers()
+    reads.live = 0
+    act(() => socket.receive({ type: "mitigation_created", mitigation: rule }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(reads.live).toBe(1)
+    act(() => socket.receive({ type: "mitigation_updated", mitigation: rule }))
+    expect(reads.live).toBe(1)
+
+    if (action === "disconnect") {
+      act(() => result.current.disconnect())
+    } else if (action === "unmount") {
+      unmount()
+    } else {
+      const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(true)
+      act(() => { document.dispatchEvent(new Event("visibilitychange")) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+      expect(reads.live).toBe(1)
+      hidden.mockReturnValue(false)
+      act(() => { document.dispatchEvent(new Event("visibilitychange")) })
+
+      return
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(reads.live).toBe(1)
   })
 })

@@ -176,6 +176,47 @@ function isLiveKey(key: Arguments): boolean {
   )
 }
 
+const REFRESH_COOLDOWN_MS = 500
+const REFRESH_TIMEOUT_MS = 5000
+
+interface RefreshCoalescer {
+  request: () => void
+  shown: () => void
+  stop: () => void
+}
+
+/** One refresh at a time: the first starts at once, and later requests share the next one. */
+function refreshCoalescer(run: () => Promise<void>): RefreshCoalescer {
+  let needed = false
+  let timer: NodeJS.Timeout | undefined
+  let turn = 0
+
+  const next = () => {
+    timer = undefined
+    if (needed && !document.hidden) start()
+  }
+  const start = () => {
+    const mine = ++turn
+    const done = () => {
+      if (mine !== turn) return
+      clearTimeout(timer)
+      timer = setTimeout(next, REFRESH_COOLDOWN_MS)
+    }
+    needed = false
+    timer = setTimeout(next, REFRESH_TIMEOUT_MS)
+    void run().then(done, done)
+  }
+
+  return {
+    request: () => { needed = true; if (timer === undefined) next() },
+    shown: () => { if (timer === undefined) next() },
+    stop: () => { turn++; needed = false; clearTimeout(timer); timer = undefined },
+  }
+}
+
+const refreshKey = (key: Arguments): boolean =>
+  swrResource(key) === "live-rules" || (swrResource(key)?.startsWith("mitigations") ?? false)
+
 const WebSocketContext = createContext<WebSocketContextValue | null>(null)
 
 /** `quiet` raises no messages, for a screen where nobody can dismiss them. */
@@ -197,6 +238,19 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const connectionTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const { mutate, cache } = useSWRConfig()
+  const refreshes = useMemo(() => ({
+    rules: refreshCoalescer(async () => {
+      // The refresh that starts after the last message must begin after it; an older
+      // request's answer would otherwise be installed through the API cache.
+      invalidateMitigationRequestCache()
+      await mutate(refreshKey)
+    }),
+    stats: refreshCoalescer(async () => { await mutate("stats") }),
+    scrubbers: refreshCoalescer(async () => {
+      await mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
+    }),
+    health: refreshCoalescer(async () => { await mutate("health-detail") }),
+  }), [mutate])
 
   // Preferences belong to a signed-in session: `none` mode and mTLS clients get 403, so they
   // use the defaults instead of an error and its retries.
@@ -404,17 +458,17 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
             }
 
             // Invalidate all mitigation-related keys (including those with params)
-            refresh((key) => swrResource(key) === "live-rules" || (swrResource(key)?.startsWith("mitigations") ?? false))
-            void mutate("stats")
+            refreshes.rules.request()
+            refreshes.stats.request()
           }
 
           if (message.type === "diversion_updated" || message.type === "scrubber_updated") {
-            void mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
+            refreshes.scrubbers.request()
           }
 
           if (message.type === "operations_incident" && message.incident) {
             const incident = message.incident
-            void mutate("health-detail")
+            refreshes.health.request()
             const raise = operationsToastRaised(operationsCausesRef.current.get(incident.incident_id), incident)
 
             if (incident.status === "resolved") operationsCausesRef.current.delete(incident.incident_id)
@@ -440,7 +494,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
       setConnectionState("polling")
       scheduleReconnect()
     }
-  }, [mutate, cache, quiet, beginGap, settleGap])
+  }, [mutate, cache, quiet, beginGap, settleGap, refreshes])
 
   const connect = useCallback(() => {
     stoppedRef.current = false
@@ -449,6 +503,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
 
   const disconnect = useCallback(() => {
     stoppedRef.current = true
+    for (const refresher of Object.values(refreshes)) refresher.stop()
 
     // Closing a feed that never opened, as StrictMode's remount does, misses nothing.
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -471,7 +526,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
     wsRef.current = null
     ws?.close()
     setConnectionState("polling")
-  }, [beginGap])
+  }, [beginGap, refreshes])
 
   // Auto-connect on mount
   useEffect(() => {
@@ -484,7 +539,9 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
 
   useEffect(() => {
     const handleVisibility = () => {
-      if (!document.hidden && wsRef.current?.readyState !== WebSocket.OPEN) {
+      if (document.hidden) return
+      for (const refresher of Object.values(refreshes)) refresher.shown()
+      if (wsRef.current?.readyState !== WebSocket.OPEN) {
         reconnectAttemptsRef.current = 0
         openSocket()
       }
@@ -493,7 +550,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
     document.addEventListener("visibilitychange", handleVisibility)
 
     return () => document.removeEventListener("visibilitychange", handleVisibility)
-  }, [openSocket])
+  }, [openSocket, refreshes])
 
   const value = useMemo(
     () => ({
