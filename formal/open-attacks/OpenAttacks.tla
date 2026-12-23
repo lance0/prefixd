@@ -27,6 +27,7 @@ PlainSecond == {Shape(2, w, v, TRUE) : w \in Ways, v \in Ways}   \* source 2 lac
 AllShapes == OneSource \cup SameWay \cup MixedWays \cup PlainSecond
 SomeShapes == OneSource \cup {Shape(2, "alert", "alert", FALSE), Shape(2, "script", "json", FALSE), Shape(2, "alert", "script", TRUE)}
 JsonShape == {Shape(1, "json", "json", FALSE)}
+TwoShape == {Shape(2, "script", "json", FALSE)}
 OneShape == {Shape(1, "alert", "alert", FALSE)}
 Src(a) == IF a = 1 THEN 1 ELSE s.shape.second
 Exact(u) == s.shape.sends[Src(u)] = "alert"      \* the end selects one ban
@@ -55,9 +56,8 @@ Init == s \in {[shape |-> x, now |-> 0, left |-> Budget,
 ---------------------------------------------------------------------------
 \* Stored facts. The ghost `over` says that a decision ended the attack,
 \* whatever is stored. Only the properties read it.
-\* An end is a row that the decision adds, with the ID of the event; it is never
-\* a change of the event. Later it moves into the event, which no reader can
-\* notice, so `ended` stands for both. A stored unban with the ID of a ban is an
+\* An end is a permanent row that the decision adds, with the ID of the event:
+\* `ended`. The event does not change. A stored unban with the ID of a ban is an
 \* end of that ban too, whichever of the two commits first.
 Lists(a, r) == r \in s.att[a].list
 Young(a) == s.now < s.att[a].recv + Age

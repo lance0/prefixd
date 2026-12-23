@@ -23,11 +23,12 @@ them. The switch in parentheses removes one.
 1. **An end counts as soon as it is committed (`added end`, `paired end`).** A
    resolve arrives before its ban, and its COMMIT is slow. The ban arrives, creates
    its rule and opens. Then the resolve commits. It saw no ban, so it ended nothing,
-   and a resend is only a replay. A check that reads the event alone renews the rule
-   up to the maximum age. Every check therefore uses the same effective end: the one
-   in the event, a row that a decision added for the event, or a stored unban with the
-   same source, ID and POP. The two can then commit in either order (`SeeEndLast`,
-   `SeeBanLast`), and a ban waits for no lock of an unban.
+   and a resend is only a replay. A check that sees only the ends that a decision
+   added renews the rule up to the maximum age. Every check therefore uses the same
+   effective end: a row that a decision added for the event, a stored unban with the
+   same source, ID and POP, or the policy (mode, setting and maximum age). An added row
+   is permanent, and the event itself never changes. The two can then commit in either
+   order (`SeeEndLast`, `SeeBanLast`), and a ban waits for no lock of an unban.
 2. **Every end also ends a stored ban without an answer (`unknown end`,
    section 3).** Without this rule, a ban stores its event. A safelist entry from
    another POP is added and removed. The ban goes on, opens, and is renewed. The
@@ -41,19 +42,14 @@ them. The switch in parentheses removes one.
    `withdrawn` once the rule has ended or a new ban has reclaimed it.
 4. **An unban reads its rules again when it has all locks (`read again`, section
    6).** A ban links a new rule, its COMMIT is slow, and its caller gives up. The
-   unban reads no rule and then waits for the event of that ban. The COMMIT lands.
-   An unban that decides on its first set ends the attack and leaves the rule. Rules
+   unban reads no rule. The COMMIT lands before the unban has all its locks. An unban
+   that decides on its first set ends the attack and leaves the rule. Rules
    are locked in the order of their IDs, so the unban starts over when the set grew.
 5. **A renewal is judged when it decides (`rule lock`, section 5).** Its COMMIT can
    land later and then writes that decision (`LandsAsDecided`), even after the old
    deadline, if expiry did not have the row first. `SeeLateRenewal` shows this, and
    `RulesEnd` that the rule still ends. The rule stays locked until then. Expiry
    compares `updated_at`, so a renewal must write it.
-
-An added end moves into its event later. The model has no step for that, so it relies
-on two facts: a reader never sees neither copy, because one transaction writes the
-event and deletes the row; and the row holds the ID of its event, so the set of ended
-attacks cannot grow when it moves.
 
 ### Limits that no guard removes
 
@@ -68,7 +64,7 @@ The runner requires a trace for each, so this list cannot go stale unnoticed.
   the decision of the renewal (`RightDeadline`, `LandsAsDecided`), so at most one TTL
   after the end. Every later renewal sees the end (`NotAfterEnd`). An unban that
   selects the rule waits for its lock. The end is therefore one that does not touch the
-  rule: here a safelist entry, or the unban of another source.
+  rule: here the unban of a source that holds the rule of another, or a safelist entry.
 - **`UnbanFindsAll`.** The COMMIT that creates the rule of a ban is still in flight when
   the unban of that ban decides. The rule appears afterward and ends at its deadline.
   Its attack has ended, so it is never renewed.
@@ -142,7 +138,7 @@ decision ended the attack, also when a control loses the write.
 | `unban end`, `safelist end`, `setting end`, `unknown end`: do not store that end | `NotAfterEnd`; for an unban also `NoneLeft` |
 | `withdraw end` | `NeverReopens` |
 | `late answer`: a recovered ban clears its end | `NotAfterEnd` |
-| `added end`: ignore an end that has not moved into its event | `NotAfterEnd` |
+| `added end`: ignore the rows that a decision added | `NotAfterEnd` |
 | `paired end`: ignore a stored unban with the ID of the ban | `NotAfterEnd` |
 | `own source`, `one ban`: an unban also ends attacks of another source, or every ban when it names one | `UnbanEndsIts` |
 | `late retry`: recover a ban whose TTL passes its age | `EndsByStop` |
@@ -232,8 +228,8 @@ Not modeled:
 - the identity of a second POP, and the check of the mode of an attack;
 - the revision of a pause: a pause and a resume between the check of a ban and its
   write look like no pause;
-- a policy, TTL or age of its own for each holder or action, and the display of an age
-  end, which the next pass stores;
+- a policy, TTL or age of its own for each holder or action, and how an attack past
+  its age is shown;
 - different hold times: each rule of an unban is held or not, for one step;
 - a target that an unban refuses, and a delete that fails and succeeds later;
 - a person's extension, quotas, corroboration, direction and vector selection, and
@@ -249,9 +245,8 @@ for a long TTL, a shorter one writes last, and an unban then ends the rule early
 
 The model cannot check these. They add to the bars of slice 2 in the ADR.
 
-- The effective end is the same before, during and after its move into the event, also
-  after a lost reply, a restart, an edited file and a changed mode. A read that fails or
-  is incomplete renews nothing.
+- Every query uses the same effective end, also after a lost reply, a restart, an
+  edited file and a changed mode. A read that fails or is incomplete renews nothing.
 - Every query checks POP, source, victim, vector, direction and the event itself. Every
   writer checks its turn, also when two full controllers change places.
 - After the last wait, one statement checks the database clock and every condition of
@@ -267,25 +262,21 @@ The model cannot check these. They add to the bars of slice 2 in the ADR.
 
 ### Measured runs
 
-2026-12-23, OpenJDK 21, four TLC workers, on a busy shared host. The runner took 111
-seconds. All 27 actions were reached, and each of the 43 guards has a control that
-fails or, for `old holder`, a run without it that holds. 73 expected failures were
-caught, witnesses and limits included. "Changes" is `Budget`. "Some" and "all" are the
-layouts above, "one" is a shared source with `alert`.
+2026-12-23, OpenJDK 21, four TLC workers, on a busy shared host. The bounded check took
+122 seconds. All 27 actions were reached, and each of the 45 guards has a control that
+fails or, for `old holder`, a run without it that holds. 78 expected failures were
+caught, witnesses and limits included. "Changes" is `Budget`. "Some" is the layouts
+above, "one" is a shared source with `alert`.
 
 | Bounds | Layouts | Rules | Changes | Distinct states | Seconds |
 |---|---|---:|---:|---:|---:|
-| Base | some | 2 | 0 | 327,085 | 5 |
-| Base | some | 1 | 1 | 1,362,745 | 19 |
-| Lease bound | one | 1 | 1 | 299,951 | 7 |
-| Upgrade, with `RulesEnd` | one | 1 | 1 | 349,803 | 27 |
-| Deep | all | 2 | 0 | 962,598 | 17 |
-| Deep | some | 2 | 1 | 13,172,374 | 277 |
-| Deep | all | 1 | 1 | 3,894,618 | 56 |
-| Deep | some | 1 | 2 | 17,924,583 | 301 |
-| Deep | one | 2 | 2 | 23,533,716 | 523 |
-| Deep | one | 3 | 0 | 304,455 | 7 |
-| Deep, upgrade, with `RulesEnd` | one | 2 | 1 | 2,947,340 | 336 |
-| Deep, age 4 | some | 1 | 1 | 2,096,460 | 24 |
+| Base | some | 2 | 0 | 356,138 | 6 |
+| Base | some | 1 | 1 | 1,653,876 | 22 |
+| Age 5, lifetime 4 | some | 1 | 0 | 67,887 | 1 |
+| Lease bound | one | 1 | 1 | 377,712 | 10 |
+| Upgrade, with `RulesEnd` | one | 1 | 1 | 456,064 | 36 |
 
-The deep runs took 26 minutes and at most 1.3 GB of state files.
+The deep runs were not repeated after the last change, which made an end an added row
+without a lock for the ban. They passed on the version before it, in 26 minutes with at
+most 23,533,716 distinct states and 1.3 GB of state files. Run them again before
+renewal merges.

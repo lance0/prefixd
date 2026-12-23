@@ -196,7 +196,7 @@ none|StopStays|Budget=0 Rules={1}
 none|EntryEndsAll|Rules={1}
 none|EntryEndsStored|Rules={1}
 none|OffEndsAll|Budget=2 Rules={1}
-none|EndStopsLate|Budget=2 Rules={1}
+none|EndStopsLate|Shapes=TwoShape Rules={1}
 none|UnbanFindsAll|Rules={1}
 none|WithdrawalsEndAll|Budget=2 Shapes=OneShape
 END
