@@ -147,7 +147,7 @@ async fn no_ca_certificates_stop_neither_mitigation_nor_local_sign_in() {
             .bearer_auth(&token)
             .json(&json!({
                 "source": "fastnetmon", "victim_ip": "203.0.113.10", "vector": "udp_flood",
-                "timestamp": chrono::Utc::now(), "pps": 50000, "bps": 500_000_000,
+                "timestamp": jiff::Timestamp::now(), "pps": 50000, "bps": 500_000_000,
                 "top_dst_ports": [53], "confidence": 0.9, "event_id": "no-ca-event"
             }))
             .send()

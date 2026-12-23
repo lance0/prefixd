@@ -111,7 +111,7 @@ fn ban_state(
 fn udp_event(event_id: &str, host: &str) -> Value {
     json!({
         "event_id": event_id,
-        "timestamp": chrono::Utc::now(),
+        "timestamp": jiff::Timestamp::now(),
         "source": "detector-a",
         "victim_ip": host,
         "vector": "udp_flood",
@@ -136,7 +136,7 @@ fn alertmanager_firing(fingerprint: &str, host: &str) -> Value {
                 "severity": "critical"
             },
             "annotations": { "top_src_ports": "123" },
-            "startsAt": chrono::Utc::now(),
+            "startsAt": jiff::Timestamp::now(),
             "fingerprint": fingerprint
         }]
     })
@@ -145,7 +145,7 @@ fn alertmanager_firing(fingerprint: &str, host: &str) -> Value {
 fn amplification_event(event_id: &str, host: &str, src_ports: &[u16]) -> Value {
     json!({
         "event_id": event_id,
-        "timestamp": chrono::Utc::now(),
+        "timestamp": jiff::Timestamp::now(),
         "source": "detector-a",
         "victim_ip": host,
         "vector": "udp_amplification",
@@ -569,7 +569,7 @@ async fn ban_quota_and_correlation_calls_charge_the_lifecycle_budget() {
                     .await
                     .map(drop),
                 _ => repo
-                    .find_matching_corroborators("udp_flood", &dims, chrono::Utc::now())
+                    .find_matching_corroborators("udp_flood", &dims, jiff::Timestamp::now())
                     .await
                     .map(drop),
             }
@@ -629,8 +629,8 @@ async fn ban_correlation_timeouts_keep_corroboration_and_attach_atomically() {
         interface: None,
         confidence: Some(0.9),
         weight: 1.0,
-        ingested_at: chrono::Utc::now(),
-        expires_at: chrono::Utc::now() + chrono::Duration::seconds(300),
+        ingested_at: jiff::Timestamp::now(),
+        expires_at: jiff::Timestamp::now() + jiff::SignedDuration::from_secs(300),
         raw_details: None,
         attached_group_ids: vec![],
     };
@@ -946,7 +946,7 @@ async fn ban_admission_and_extension_timeouts_are_retryable_and_keep_the_reserve
     let (audit_held, audit_pid) = hold(&ban.pool, "SELECT pg_advisory_xact_lock(743, 7)").await;
     let body = json!({
         "event_id": "ban-blackhole",
-        "timestamp": chrono::Utc::now(),
+        "timestamp": jiff::Timestamp::now(),
         "source": "bh-detector",
         "victim_ip": "203.0.113.31",
         "vector": "syn_flood",

@@ -424,7 +424,7 @@ async fn detects_failed_write() {
 async fn detects_failed_paused_ban() {
     let mut w = Watch::new().await;
     let mut input = sample()["event"].clone();
-    input["timestamp"] = json!(chrono::Utc::now());
+    input["timestamp"] = json!(jiff::Timestamp::now());
     let mut event = crate::domain::AttackEvent::from_input(serde_json::from_value(input).unwrap());
     event.ban_admission_pop = Some(w.fixture.state.settings.pop.clone());
     let repo = &w.fixture.repo;

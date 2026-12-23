@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use sqlx::FromRow;
 use utoipa::ToSchema;
@@ -16,7 +16,7 @@ use crate::domain::{EventOutcome, Mitigation};
 
 /// No attack stays open longer: the limit of `timers.open_attack_max_age_seconds`.
 /// So no search for open attacks reads older events.
-pub const MAX_ATTACK_AGE: TimeDelta = TimeDelta::hours(24);
+pub const MAX_ATTACK_AGE: SignedDuration = SignedDuration::from_hours(24);
 
 /// What ended an attack, stored once with the end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -50,7 +50,7 @@ impl AttackEnd {
 }
 
 /// An end to store: the event, its cause and its time.
-pub type AttackEnding = (Uuid, AttackEnd, DateTime<Utc>);
+pub type AttackEnding = (Uuid, AttackEnd, Timestamp);
 
 /// How much of an open attack has a live rule. This is what prefixd wants
 /// installed, not what a router enforces.
@@ -95,9 +95,9 @@ impl std::str::FromStr for AttackCoverage {
 #[derive(Debug, Clone, Copy)]
 pub enum AttackScope<'a> {
     /// Those without a stored end that were received after this time.
-    OpenAfter(DateTime<Utc>),
+    OpenAfter(Timestamp),
     /// The same, of these sources only.
-    OpenOf(DateTime<Utc>, &'a [String]),
+    OpenOf(Timestamp, &'a [String]),
     /// Those that these events opened, ended or not.
     Events(&'a [Uuid]),
 }
@@ -109,13 +109,15 @@ pub struct AttackRow {
     pub source: String,
     pub victim_ip: String,
     pub vector: String,
-    pub ingested_at: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub ingested_at: Timestamp,
     #[sqlx(try_from = "Option<String>")]
     pub outcome: EventOutcome,
     pub outcome_reason: Option<String>,
     pub attack_mode: String,
     pub rules_refused: i32,
-    pub ended_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub ended_at: Option<Timestamp>,
     pub ended_by: Option<String>,
     /// Rules the ban created or extended.
     pub rules_linked: i64,
@@ -123,7 +125,8 @@ pub struct AttackRow {
     /// withdrawal.
     pub rules_live: i64,
     /// The earliest deadline of a live one.
-    pub live_until: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub live_until: Option<Timestamp>,
 }
 
 impl AttackRow {
@@ -177,7 +180,7 @@ impl AttackRow {
 pub struct AttackPolicy {
     pub mode: OperationMode,
     /// The longer of the two ages.
-    pub max_age: TimeDelta,
+    pub max_age: SignedDuration,
     /// Sources with `reports_end: true`.
     pub sources: HashSet<String>,
 }
@@ -197,14 +200,14 @@ impl AttackPolicy {
     }
 
     /// The longer of the two ages.
-    pub fn max_age(settings: &crate::config::Settings) -> TimeDelta {
+    pub fn max_age(settings: &crate::config::Settings) -> SignedDuration {
         let age = &settings.timers.open_attack_max_age_seconds;
-        TimeDelta::seconds(age.police.max(age.discard).into())
+        SignedDuration::from_secs(age.police.max(age.discard).into())
     }
 
     /// The end that `row` reached but may not have stored yet. An attack whose
     /// source is off is ended even if nothing ever stores it.
-    pub fn due_end(&self, row: &AttackRow, now: DateTime<Utc>) -> Option<AttackEnding> {
+    pub fn due_end(&self, row: &AttackRow, now: Timestamp) -> Option<AttackEnding> {
         let limit = row.ingested_at + self.max_age;
         let (end, at) = if row.ended_at.is_some() {
             return None;
@@ -245,11 +248,11 @@ pub struct AttackView {
     pub rules_live: i64,
     /// The earliest deadline of those rules.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rule_expires_at: Option<DateTime<Utc>>,
+    pub rule_expires_at: Option<Timestamp>,
     /// When the attack closes if no end arrives.
-    pub closes_at: DateTime<Utc>,
+    pub closes_at: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ended_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<Timestamp>,
     /// `unban`, `withdrawal`, `safelist`, `setting`, `max_age` or `mode`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(value_type = Option<AttackEnd>)]
@@ -263,7 +266,7 @@ impl AttackView {
         row: AttackRow,
         policy: &AttackPolicy,
         unanswered: &HashSet<Uuid>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Option<Self> {
         let (ended_at, ended_by) = match policy.due_end(&row, now) {
             Some((_, end, at)) => (Some(at), Some(end.as_str().to_string())),
@@ -298,8 +301,8 @@ pub struct LostRule {
     pub event_id: Uuid,
     pub source: String,
     pub vector: String,
-    pub opened_at: DateTime<Utc>,
-    pub rule_ended_at: DateTime<Utc>,
+    pub opened_at: Timestamp,
+    pub rule_ended_at: Timestamp,
     pub rule: Mitigation,
 }
 
@@ -313,7 +316,7 @@ mod tests {
             source: "fastnetmon".into(),
             victim_ip: "203.0.113.10".into(),
             vector: "udp_flood".into(),
-            ingested_at: DateTime::from_timestamp(1_000_000, 0).unwrap(),
+            ingested_at: jiff::Timestamp::from_second(1_000_000).unwrap(),
             outcome,
             outcome_reason: None,
             attack_mode: "enforced".into(),
@@ -357,12 +360,12 @@ mod tests {
     fn an_attack_ends_by_mode_setting_and_age_and_never_twice() {
         let policy = AttackPolicy {
             mode: OperationMode::Enforced,
-            max_age: TimeDelta::hours(6),
+            max_age: SignedDuration::from_hours(6),
             sources: ["fastnetmon".to_string()].into(),
         };
         let open = row(EventOutcome::Mitigated, 1, 1, 0);
         let limit = open.ingested_at + policy.max_age;
-        let before = limit - TimeDelta::seconds(1);
+        let before = limit - SignedDuration::from_secs(1);
         assert_eq!(policy.due_end(&open, before), None);
         assert_eq!(
             policy.due_end(&open, limit),
@@ -385,7 +388,7 @@ mod tests {
             Some((open.event_id, AttackEnd::Mode, before))
         );
         // The age comes first: its time does not depend on when it is noticed.
-        let late = limit + TimeDelta::hours(1);
+        let late = limit + SignedDuration::from_hours(1);
         assert_eq!(
             dry.due_end(&open, late),
             Some((open.event_id, AttackEnd::MaxAge, limit))
@@ -406,7 +409,7 @@ mod tests {
     fn a_ban_without_an_answer_is_unknown_only_after_a_locked_read_saw_it() {
         let policy = AttackPolicy {
             mode: OperationMode::Enforced,
-            max_age: TimeDelta::hours(6),
+            max_age: SignedDuration::from_hours(6),
             sources: ["fastnetmon".to_string()].into(),
         };
         let running = row(EventOutcome::NotRecorded, 0, 0, 0);

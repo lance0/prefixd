@@ -4,7 +4,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use prefixd::{
     AppState,
     bgp::{FlowSpecAnnouncer, FlowSpecReader, FlowSpecWriter, MockAnnouncer},
@@ -74,7 +74,7 @@ fn state(context: &common::TestContext, speaker: Arc<Speaker>) -> Arc<AppState> 
     .unwrap()
 }
 
-fn request(ip: &str, cap: Option<DateTime<Utc>>) -> Request<Body> {
+fn request(ip: &str, cap: Option<Timestamp>) -> Request<Body> {
     let mut payload = json!({"victim_ip":ip, "protocol":"udp", "dst_ports":[53],
         "action":"discard", "ttl_seconds":60, "reason":"expiry cap fixture"});
     if let Some(cap) = cap {
@@ -108,9 +108,9 @@ async fn wait_for_blocked_query(pool: &sqlx::PgPool, table: &str) {
     }).await.expect("request must reach the controlled database lock");
 }
 
-async fn wait_until_expired(cap: DateTime<Utc>) {
+async fn wait_until_expired(cap: Timestamp) {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while Utc::now() <= cap {
+        while Timestamp::now() <= cap {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
@@ -118,9 +118,11 @@ async fn wait_until_expired(cap: DateTime<Utc>) {
     .expect("wall-clock deadline must pass before releasing database work");
 }
 
-fn deadline_after(seconds: i64) -> DateTime<Utc> {
-    DateTime::from_timestamp_micros((Utc::now() + Duration::seconds(seconds)).timestamp_micros())
-        .unwrap()
+fn deadline_after(seconds: i64) -> Timestamp {
+    jiff::Timestamp::from_microsecond(
+        (Timestamp::now() + SignedDuration::from_secs(seconds)).as_microsecond(),
+    )
+    .unwrap()
 }
 
 #[tokio::test]
@@ -132,8 +134,8 @@ async fn manual_creation_caps_expiry_without_extending_or_weakening_ttl() {
     let before = deadline_after(0);
     for (index, cap) in [
         None,
-        Some(before + Duration::seconds(40)),
-        Some(before + Duration::hours(1)),
+        Some(before + SignedDuration::from_secs(40)),
+        Some(before + SignedDuration::from_hours(1)),
     ]
     .into_iter()
     .enumerate()
@@ -153,14 +155,14 @@ async fn manual_creation_caps_expiry_without_extending_or_weakening_ttl() {
             if index == 1 {
                 cap.unwrap()
             } else {
-                mitigation.created_at + Duration::seconds(60)
+                mitigation.created_at + SignedDuration::from_secs(60)
             }
         );
     }
     let count = speaker.announcements.load(SeqCst);
     for cap in [
-        Utc::now() - Duration::seconds(1),
-        Utc::now() + Duration::milliseconds(500),
+        Timestamp::now() - SignedDuration::from_secs(1),
+        Timestamp::now() + SignedDuration::from_millis(500),
     ] {
         let response = app
             .clone()

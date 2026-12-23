@@ -183,7 +183,7 @@ fn put_value(path: &str, value: Value, revision: &str) -> Value {
 
 async fn udp_ban(app: &Router) -> (StatusCode, Value) {
     let event = json!({
-        "timestamp": chrono::Utc::now(), "source": "fastnetmon",
+        "timestamp": jiff::Timestamp::now(), "source": "fastnetmon",
         "victim_ip": "203.0.113.10", "vector": "udp_flood",
         "bps": 1_000_000_000, "pps": 100_000, "confidence": 0.95
     });
@@ -1352,10 +1352,7 @@ async fn detector_guide_playbooks_pass_with_their_settings() {
                 .await
                 .unwrap();
             assert_eq!(rules.len(), 1);
-            assert_eq!(
-                (rules[0].expires_at - rules[0].created_at).num_seconds(),
-                2100
-            );
+            assert_eq!((rules[0].expires_at - rules[0].created_at).as_secs(), 2100);
             old.timers.max_ttl_seconds = 1800;
             std::fs::write(
                 dir.path().join("prefixd.yaml"),
@@ -2523,7 +2520,7 @@ async fn a_switch_to_observe_is_refused_until_a_discard_takeover_is_confirmed() 
     let file = dir.path().join("playbooks.yaml");
     let event = json!({
         "source": "detector", "victim_ip": "203.0.113.10", "vector": "udp_flood",
-        "bps": 5000, "confidence": 0.9, "timestamp": chrono::Utc::now(), "event_id": "live-1",
+        "bps": 5000, "confidence": 0.9, "timestamp": jiff::Timestamp::now(), "event_id": "live-1",
     });
     let (status, ban, _, _) = send(&f.app, "POST", "/v1/events", &[], Some(event)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{ban}");

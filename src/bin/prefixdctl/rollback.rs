@@ -18,14 +18,60 @@ mod tests;
 
 use std::{collections::BTreeMap, io::Write};
 
-use chrono::{SecondsFormat, Utc};
-use serde::Serialize;
+use jiff::{SignedDuration, Timestamp};
+use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{CliError, OutputFormat};
 
-type Time = chrono::DateTime<Utc>;
+/// A stored time. Its JSON text goes into digests that a receipt keeps, so it
+/// must not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, sqlx::Type, Deserialize)]
+#[sqlx(transparent)]
+#[serde(from = "Timestamp")]
+struct Time(jiff_sqlx::Timestamp);
+
+impl Time {
+    fn jiff(self) -> Timestamp {
+        self.0.to_jiff()
+    }
+}
+
+impl From<Timestamp> for Time {
+    fn from(time: Timestamp) -> Self {
+        Self(time.into())
+    }
+}
+
+#[cfg(test)]
+impl std::str::FromStr for Time {
+    type Err = jiff::Error;
+    fn from_str(text: &str) -> Result<Self, jiff::Error> {
+        text.parse().map(|time: Timestamp| time.into())
+    }
+}
+
+impl Serialize for Time {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        prefixd::time::stored::serialize(&self.jiff(), serializer)
+    }
+}
+
+impl std::ops::Add<SignedDuration> for Time {
+    type Output = Self;
+    fn add(self, duration: SignedDuration) -> Self {
+        (self.jiff() + duration).into()
+    }
+}
+
+impl std::ops::Sub<SignedDuration> for Time {
+    type Output = Self;
+    fn sub(self, duration: SignedDuration) -> Self {
+        (self.jiff() - duration).into()
+    }
+}
+
 type Result<T, E = Error> = std::result::Result<T, E>;
 
 // Do not retain a driver, database or deserialization error. It may contain
@@ -120,10 +166,8 @@ struct Report {
 
 impl Report {
     fn time(&mut self, key: &'static str, time: Option<Time>) {
-        self.times.insert(
-            key,
-            time.map(|t| t.to_rfc3339_opts(SecondsFormat::Micros, true)),
-        );
+        self.times
+            .insert(key, time.map(|time| format!("{:.6}", time.jiff())));
     }
     fn block(&mut self, message: &'static str, id: Option<Uuid>) {
         self.blockers.push(Blocker { message, id });
@@ -161,7 +205,8 @@ impl Report {
         self.time("target_clock", Some(target));
         self.time("host_clock", Some(host));
         self.time("latest_forced_deadline", self.latest);
-        if source.max(target).max(host) - source.min(target).min(host) >= chrono::Duration::hours(1)
+        if source.max(target).max(host).jiff() - source.min(target).min(host).jiff()
+            >= SignedDuration::from_hours(1)
         {
             self.block("rollback clocks differ by at least one hour", None);
         }
@@ -367,7 +412,7 @@ async fn compare(
         sqlx::query_as("SELECT clock_timestamp(),transaction_timestamp()")
             .fetch_one(&mut *t)
             .await?;
-    let host = Utc::now();
+    let host = Time::from(Timestamp::now());
     out.time("target_transaction", Some(transaction));
     let (bindings, key) = lineage::compare(s, t, out).await?;
     let prior = receipt::read(t, &key).await.inspect_err(|error| {

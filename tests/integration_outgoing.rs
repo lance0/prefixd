@@ -285,7 +285,7 @@ async fn incoming_extension_wins(state: &Arc<AppState>) {
             &[target],
             &[],
             &[id],
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             None,
             None,
         )

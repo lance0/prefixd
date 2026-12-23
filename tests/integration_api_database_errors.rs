@@ -755,7 +755,7 @@ async fn extension_lock_timeout_logs_once_with_the_mitigation_id() {
         .unwrap()
         .unwrap();
     let mut extended = mitigation.clone();
-    extended.expires_at += chrono::Duration::seconds(60);
+    extended.expires_at += jiff::SignedDuration::from_secs(60);
     let mut hold = ctx.pool.begin().await.unwrap();
     sqlx::query("SELECT mitigation_id FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
         .bind(mitigation.mitigation_id)

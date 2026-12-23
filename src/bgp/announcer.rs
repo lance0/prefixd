@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use tokio::time::Instant;
 
 use crate::clock::Clock;
@@ -95,14 +95,14 @@ pub(super) fn rpc_timed_out(status: &tonic::Status) -> bool {
 #[derive(Clone, Copy)]
 pub struct AddAuth<'a> {
     turn: &'a Turn,
-    expires_at: DateTime<Utc>,
+    expires_at: Timestamp,
     clock: &'a dyn Clock,
     cutoff: Option<Instant>,
 }
 
 impl<'a> AddAuth<'a> {
     /// `clock` is the one the caller selected the row with.
-    pub fn new(turn: &'a Turn, expires_at: DateTime<Utc>, clock: &'a dyn Clock) -> Self {
+    pub fn new(turn: &'a Turn, expires_at: Timestamp, clock: &'a dyn Clock) -> Self {
         Self {
             turn,
             expires_at,
@@ -211,10 +211,12 @@ impl<'a> Mutation<'a> {
             return Ok(None);
         };
         let left = auth.expires_at - auth.clock.now();
-        if left <= chrono::TimeDelta::zero() {
+        if left <= jiff::SignedDuration::ZERO {
             return Err(Stop::Expired);
         }
-        Ok(left.to_std().ok().and_then(|left| now.checked_add(left)))
+        Ok(std::time::Duration::try_from(left)
+            .ok()
+            .and_then(|left| now.checked_add(left)))
     }
 }
 

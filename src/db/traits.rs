@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -30,7 +30,7 @@ impl TokenExpiryCounts {
         crate::domain::TokenScope::Operator,
         crate::domain::TokenScope::Admin,
     ];
-    pub(crate) const WINDOW: chrono::TimeDelta = chrono::TimeDelta::days(14);
+    pub(crate) const WINDOW: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 14);
 }
 
 /// A paired end identifies the unban event. An attack_ends row stores only
@@ -125,7 +125,7 @@ impl CorroboratorSweepStats {
 #[derive(Debug, Clone, Default)]
 pub struct CorroboratorSourceActivity {
     pub source: String,
-    pub last_seen: Option<DateTime<Utc>>,
+    pub last_seen: Option<Timestamp>,
     pub count: u64,
 }
 
@@ -142,7 +142,7 @@ pub struct NotificationPreferences {
 /// Stable continuation position for events, audit entries and signal groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListCursor {
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub id: Uuid,
 }
 
@@ -151,8 +151,8 @@ pub struct ListCursor {
 pub struct ListParams {
     pub limit: u32,
     pub cursor: Option<ListCursor>,
-    pub start: Option<DateTime<Utc>>,
-    pub end: Option<DateTime<Utc>>,
+    pub start: Option<Timestamp>,
+    pub end: Option<Timestamp>,
 }
 
 /// Event-only filters, applied before tuple pagination.
@@ -175,8 +175,8 @@ pub struct ObservedListParams {
     pub limit: u32,
     /// Only rows with a smaller `sequence`.
     pub before: Option<i64>,
-    pub start: Option<DateTime<Utc>>,
-    pub end: Option<DateTime<Utc>>,
+    pub start: Option<Timestamp>,
+    pub end: Option<Timestamp>,
     pub pop: String,
     pub playbook: Option<String>,
     pub event_id: Option<Uuid>,
@@ -187,7 +187,7 @@ pub struct ObservedListParams {
 pub struct ObservedPage {
     pub rows: Vec<crate::domain::ObservedRule>,
     /// `observed_at` of the oldest row of this POP, whatever the filters.
-    pub oldest_kept: Option<DateTime<Utc>>,
+    pub oldest_kept: Option<Timestamp>,
 }
 
 /// Read-time projection only. The original evidence never changes.
@@ -218,7 +218,7 @@ pub struct AuditListParams {
 /// Stable continuation position for public mitigation listings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MitigationCursor {
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub mitigation_id: Uuid,
 }
 
@@ -231,8 +231,8 @@ pub struct MitigationListParams {
     pub query: Option<String>,
     pub limit: u32,
     pub cursor: Option<MitigationCursor>,
-    pub start: Option<DateTime<Utc>>,
-    pub end: Option<DateTime<Utc>>,
+    pub start: Option<Timestamp>,
+    pub end: Option<Timestamp>,
     /// Include rows matching the stored statuses or having a pending withdrawal
     /// request; the API token `withdrawing` is a union with the status filter.
     pub withdrawing: bool,
@@ -241,7 +241,7 @@ pub struct MitigationListParams {
 /// The recorded immutable fields of a pending withdrawal for API responses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWithdrawal {
-    pub requested_at: DateTime<Utc>,
+    pub requested_at: Timestamp,
     pub operation_id: Uuid,
     pub actor: String,
     pub reason: String,
@@ -522,7 +522,7 @@ pub trait RepositoryTrait: Send + Sync {
         _targets: &[crate::domain::PreparedDetectorWithdrawal],
         _deferrals: &[crate::domain::PreparedDetectorDeferral],
         _target_ids: &[Uuid],
-        _now: DateTime<Utc>,
+        _now: Timestamp,
         _guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
         _ends: Option<&crate::domain::ObservedUnban>,
     ) -> Result<crate::domain::UnbanPlanOutcome> {
@@ -551,9 +551,9 @@ pub trait RepositoryTrait: Send + Sync {
     /// stored from `first` until before `now`. The steps start at `first`.
     async fn reported_rates(
         &self,
-        first: DateTime<Utc>,
-        now: DateTime<Utc>,
-        step: chrono::TimeDelta,
+        first: Timestamp,
+        now: Timestamp,
+        step: jiff::SignedDuration,
     ) -> Result<Vec<crate::domain::StepRates>>;
     /// Record what ingestion did with a stored event, preserving committed
     /// mitigation IDs. Final outcomes are write-once; a failed ban may recover.
@@ -571,7 +571,7 @@ pub trait RepositoryTrait: Send + Sync {
         &self,
         pop: &str,
         scope: crate::domain::AttackScope<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<crate::domain::AttackRow>>;
     /// Store these ends. The earliest end of an attack counts, so storing one
     /// twice is harmless. COMMIT has no deadline here.
@@ -585,8 +585,8 @@ pub trait RepositoryTrait: Send + Sync {
     async fn end_aged_attacks(
         &self,
         pop: &str,
-        max_age: chrono::TimeDelta,
-        now: DateTime<Utc>,
+        max_age: jiff::SignedDuration,
+        now: Timestamp,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
     /// Rules that attacks of `pop`, open under `policy`, lost since `since`: how
@@ -595,8 +595,8 @@ pub trait RepositoryTrait: Send + Sync {
         &self,
         pop: &str,
         policy: &crate::domain::AttackPolicy,
-        since: DateTime<Utc>,
-        now: DateTime<Utc>,
+        since: Timestamp,
+        now: Timestamp,
         limit: u32,
     ) -> Result<(u64, Vec<crate::domain::LostRule>)>;
 
@@ -635,7 +635,7 @@ pub trait RepositoryTrait: Send + Sync {
     async fn prune_observed_rules(
         &self,
         pop: &str,
-        cutoff: DateTime<Utc>,
+        cutoff: Timestamp,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<u64>;
 
@@ -644,10 +644,10 @@ pub trait RepositoryTrait: Send + Sync {
     async fn observed_totals(
         &self,
         pop: &str,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
         playbook: Option<&str>,
-        now: DateTime<Utc>,
+        now: Timestamp,
         observing: &std::collections::BTreeMap<String, String>,
     ) -> Result<crate::domain::ObservedTotals>;
     /// Record an accepted speaker mutation using the turn's completion allowance.
@@ -805,7 +805,7 @@ pub trait RepositoryTrait: Send + Sync {
     async fn expired_mitigation_inventory(
         &self,
         _pop: Option<&str>,
-        _now: DateTime<Utc>,
+        _now: Timestamp,
     ) -> Result<Vec<Mitigation>> {
         Err(crate::error::PrefixdError::Internal(
             "strict expiry inventory is unsupported by this repository".into(),
@@ -817,7 +817,7 @@ pub trait RepositoryTrait: Send + Sync {
     async fn due_mitigations(
         &self,
         _pop: Option<&str>,
-        _now: DateTime<Utc>,
+        _now: Timestamp,
     ) -> Result<Vec<Mitigation>> {
         Err(crate::error::PrefixdError::Internal(
             "bounded due-expiry reads are unsupported by this repository".into(),
@@ -895,7 +895,7 @@ pub trait RepositoryTrait: Send + Sync {
     async fn delete_resolved_operations_incidents(
         &self,
         pop: &str,
-        cutoff: DateTime<Utc>,
+        cutoff: Timestamp,
         limit: i64,
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
@@ -1057,7 +1057,7 @@ pub trait RepositoryTrait: Send + Sync {
         session_id: &str,
         idle: std::time::Duration,
         step: std::time::Duration,
-        cap: DateTime<Utc>,
+        cap: Timestamp,
     ) -> Result<Option<i64>>;
 
     // API tokens (ADR 034). The plaintext is never stored; rows hold its SHA-256.
@@ -1087,11 +1087,8 @@ pub trait RepositoryTrait: Send + Sync {
     /// created, oldest first.
     async fn list_api_tokens(&self, created_by: Option<&str>) -> Result<Vec<ApiToken>>;
     /// Unrevoked local and unbound tokens expiring within 14 days either side of `now`.
-    async fn api_token_expiry_counts(
-        &self,
-        pop: &str,
-        now: DateTime<Utc>,
-    ) -> Result<TokenExpiryCounts>;
+    async fn api_token_expiry_counts(&self, pop: &str, now: Timestamp)
+    -> Result<TokenExpiryCounts>;
     /// Revoke the named token, writing `audit` in the same transaction only
     /// when this call revoked it. An already revoked token is returned as
     /// stored. `None` when no token has that name.
@@ -1099,7 +1096,7 @@ pub trait RepositoryTrait: Send + Sync {
         &self,
         name: &str,
         revoked_by: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         audit: &AuditEntry,
     ) -> Result<Option<ApiToken>>;
     /// Stamp `last_used_at = now` unless the stored stamp is later than
@@ -1110,8 +1107,8 @@ pub trait RepositoryTrait: Send + Sync {
     async fn touch_api_token(
         &self,
         token_id: Uuid,
-        now: DateTime<Utc>,
-        stale_before: DateTime<Utc>,
+        now: Timestamp,
+        stale_before: Timestamp,
     ) -> Result<()>;
 
     // Notification preferences
@@ -1233,7 +1230,7 @@ pub trait RepositoryTrait: Send + Sync {
         &self,
         vector: &str,
         dims: &crate::correlation::EventDimensions,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<Vec<crate::correlation::CorroboratingSignal>>;
     /// Delete one batch of expired corroborating signals, oldest deadline first.
     /// Returns `CorroboratorSweepStats` so the scheduler can attribute
@@ -1241,17 +1238,17 @@ pub trait RepositoryTrait: Send + Sync {
     /// attaching, while still GCing attached rows from the cache.
     async fn delete_expired_corroborating_signals(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<CorroboratorSweepStats>;
     /// Count currently-cached (unattached, unexpired) corroborating signals.
     /// For operator dashboards / metrics.
-    async fn count_cached_corroborators(&self, now: chrono::DateTime<chrono::Utc>) -> Result<u64>;
+    async fn count_cached_corroborators(&self, now: jiff::Timestamp) -> Result<u64>;
     /// List currently-cached corroborating signals for admin UI /
     /// debugging. When `source` is `Some`, results are filtered to
     /// only that source.
     async fn list_cached_corroborators(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         limit: i64,
         source: Option<&str>,
     ) -> Result<Vec<crate::correlation::CorroboratingSignal>>;
@@ -1262,7 +1259,7 @@ pub trait RepositoryTrait: Send + Sync {
     /// that otherwise never shows up in the primary `/v1/events` stream.
     async fn corroborator_source_activity(
         &self,
-        since: DateTime<Utc>,
+        since: Timestamp,
     ) -> Result<Vec<CorroboratorSourceActivity>>;
     /// Per-source counts of currently-cached unattached, unexpired
     /// corroborating signals. Used by the reconcile loop to set the
@@ -1271,6 +1268,6 @@ pub trait RepositoryTrait: Send + Sync {
     /// when a source posts but no matching primary event ever lands).
     async fn count_cached_corroborators_by_source(
         &self,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<(String, u64)>>;
 }

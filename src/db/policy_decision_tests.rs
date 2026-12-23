@@ -8,7 +8,7 @@ use crate::domain::{
     PolicyDecisionRecord, PolicyFallback, PolicySelection, StoredPolicyDecision, WithdrawalRequest,
 };
 use crate::observability::CreationActor;
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde_json::Value;
 use sqlx::PgPool;
 use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
@@ -20,8 +20,8 @@ const PENDING_ID: &str = "00000000-0000-4000-8000-0000000000a2";
 const TERMINAL_ID: &str = "00000000-0000-4000-8000-0000000000a3";
 const OPERATION_ID: &str = "00000000-0000-4000-8000-0000000000b1";
 
-fn micros(now: DateTime<Utc>) -> DateTime<Utc> {
-    DateTime::from_timestamp_micros(now.timestamp_micros()).expect("valid timestamp")
+fn micros(now: Timestamp) -> Timestamp {
+    jiff::Timestamp::from_microsecond(now.as_microsecond()).expect("valid timestamp")
 }
 
 fn record(
@@ -61,8 +61,8 @@ fn record(
 fn sample_mitigation(
     pop: &str,
     victim: &str,
-    created_at: DateTime<Utc>,
-    expires_at: DateTime<Utc>,
+    created_at: Timestamp,
+    expires_at: Timestamp,
     policy_decision: Option<PolicyDecisionRecord>,
 ) -> Mitigation {
     let mut mitigation = Mitigation::from_intent_at(
@@ -101,7 +101,7 @@ fn ban_event(source: &str, victim: &str) -> AttackEvent {
         direction: None,
         outgoing_pps: None,
         outgoing_bps: None,
-        timestamp: Utc::now(),
+        timestamp: Timestamp::now(),
         source: source.into(),
         victim_ip: victim.into(),
         vector: AttackVector::UdpFlood,
@@ -131,7 +131,7 @@ async fn stored_decision(pool: &PgPool, id: Uuid) -> Option<Value> {
 async fn policy_decision_survives_reads_extension_and_withdrawal() {
     let (_container, pool) = postgres().await;
     let repo = Repository::new(pool.clone());
-    let now = micros(Utc::now());
+    let now = micros(Timestamp::now());
     let victim = "203.0.113.10";
     let event = ban_event("fastnetmon", victim);
     repo.insert_event(&event).await.unwrap();
@@ -145,7 +145,7 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
         "decision-pop",
         victim,
         now,
-        now + Duration::minutes(10),
+        now + SignedDuration::from_mins(10),
         Some(stored.clone()),
     );
     mitigation.triggering_event_id = event.event_id;
@@ -198,7 +198,7 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
         "legacy-pop",
         "203.0.113.11",
         now,
-        now + Duration::minutes(10),
+        now + SignedDuration::from_mins(10),
         None,
     );
     repo.insert_mitigation(&legacy).await.unwrap();
@@ -210,7 +210,7 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
         "extend-pop",
         "203.0.113.30",
         now,
-        now + Duration::minutes(10),
+        now + SignedDuration::from_mins(10),
         Some(original.clone()),
     );
     repo.insert_mitigation(&target).await.unwrap();
@@ -220,8 +220,8 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
         .unwrap()
         .unwrap();
     let mut updated = expected.clone();
-    updated.expires_at = now + Duration::minutes(20);
-    updated.updated_at = now + Duration::seconds(30);
+    updated.expires_at = now + SignedDuration::from_mins(20);
+    updated.updated_at = now + SignedDuration::from_secs(30);
     updated.policy_decision = Some(StoredPolicyDecision::Recorded(Box::new(record(
         "playbook-b",
         None,
@@ -308,8 +308,8 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
     let expired = sample_mitigation(
         "expire-pop",
         "203.0.113.31",
-        now - Duration::minutes(15),
-        now - Duration::minutes(5),
+        now - SignedDuration::from_mins(15),
+        now - SignedDuration::from_mins(5),
         Some(expired_record.clone()),
     );
     repo.insert_mitigation(&expired).await.unwrap();
@@ -485,8 +485,8 @@ async fn migration_032_upgrades_031_with_active_pending_and_legacy_rows() {
     let fresh = sample_mitigation(
         "pop-a",
         "203.0.113.13",
-        micros(Utc::now()),
-        micros(Utc::now()) + Duration::minutes(10),
+        micros(Timestamp::now()),
+        micros(Timestamp::now()) + SignedDuration::from_mins(10),
         Some(fresh_record.clone()),
     );
     repo.insert_mitigation(&fresh).await.unwrap();
@@ -556,20 +556,20 @@ async fn postgres_at_031() -> (ContainerAsync<Postgres>, PgPool) {
 #[tokio::test]
 async fn mock_updates_and_extensions_keep_policy_decision() {
     let mock = MockRepository::new();
-    let now = micros(Utc::now());
+    let now = micros(Timestamp::now());
     let original = record("playbook-a", None, false);
     let mitigation = sample_mitigation(
         "mock-pop",
         "203.0.113.40",
         now,
-        now + Duration::minutes(10),
+        now + SignedDuration::from_mins(10),
         Some(original.clone()),
     );
     mock.insert_mitigation(&mitigation).await.unwrap();
 
     let mut updated = mitigation.clone();
-    updated.updated_at = now + Duration::seconds(10);
-    updated.expires_at = now + Duration::minutes(20);
+    updated.updated_at = now + SignedDuration::from_secs(10);
+    updated.expires_at = now + SignedDuration::from_mins(20);
     updated.policy_decision = Some(StoredPolicyDecision::Recorded(Box::new(record(
         "other", None, true,
     ))));
@@ -583,8 +583,8 @@ async fn mock_updates_and_extensions_keep_policy_decision() {
     assert_recorded(&stored, &original);
 
     let mut extended = stored.clone();
-    extended.updated_at = now + Duration::seconds(20);
-    extended.expires_at = now + Duration::minutes(30);
+    extended.updated_at = now + SignedDuration::from_secs(20);
+    extended.expires_at = now + SignedDuration::from_mins(30);
     extended.policy_decision = None;
     mock.extend_mitigation_for_event(
         &stored,

@@ -11,7 +11,7 @@ use crate::{
     error::Result,
 };
 use DoctorState::*;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -55,7 +55,7 @@ pub struct DoctorReport {
     pub pop: String,
     pub backend: String,
     pub mode: String,
-    pub checked_at: DateTime<Utc>,
+    pub checked_at: Timestamp,
     pub leased_flowspec: bool,
     pub result: DoctorState,
     pub checks: Vec<DoctorCheck>,
@@ -66,7 +66,7 @@ pub struct DoctorCheck {
     pub check: String,
     pub state: DoctorState,
     pub reason: String,
-    pub observed_at: Option<DateTime<Utc>>,
+    pub observed_at: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
     /// Speaker administrative state on individual peer checks only.
@@ -90,7 +90,7 @@ impl DoctorCheck {
         check: &str,
         state: DoctorState,
         reason: &str,
-        observed_at: Option<DateTime<Utc>>,
+        observed_at: Option<Timestamp>,
     ) -> Self {
         #[cfg(test)]
         tests::assert_reason(reason);
@@ -194,7 +194,7 @@ async fn read<T>(
     })
 }
 
-fn lease(health: Option<LeaseHealth>, active: bool, now: DateTime<Utc>) -> DoctorCheck {
+fn lease(health: Option<LeaseHealth>, active: bool, now: Timestamp) -> DoctorCheck {
     let Some(h) = health else {
         return DoctorCheck::new("lease", Unobserved, "disabled", None);
     };
@@ -228,7 +228,7 @@ fn lease(health: Option<LeaseHealth>, active: bool, now: DateTime<Utc>) -> Docto
 }
 
 #[cfg(feature = "bgp-rustbgpd")]
-fn version(raw: Option<&str>, now: DateTime<Utc>) -> DoctorCheck {
+fn version(raw: Option<&str>, now: Timestamp) -> DoctorCheck {
     use crate::bgp::{MINIMUM_DAEMON_VERSION, parse_version};
     let parsed = raw.and_then(parse_version);
     let (status, reason) = match parsed {
@@ -248,7 +248,7 @@ fn speaker(
     backend: &str,
     daemon: Observation<DaemonHealth>,
     peers: &Observation<DoctorPeers>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) {
     if backend == "gobgp" {
         checks.push(match peers {

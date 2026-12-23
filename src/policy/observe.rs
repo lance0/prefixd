@@ -67,7 +67,7 @@ playbooks:
 
     fn event(vector: &str, source: &str, bps: Option<i64>, library_port: bool) -> AttackEvent {
         let input = serde_json::from_value(serde_json::json!({
-            "timestamp": chrono::Utc::now(), "source": source, "victim_ip": "203.0.113.10",
+            "timestamp": jiff::Timestamp::now(), "source": source, "victim_ip": "203.0.113.10",
             "vector": vector, "bps": bps, "top_dst_ports": [443],
             "top_src_ports": if library_port { vec![53] } else { vec![] },
         }));

@@ -58,7 +58,7 @@ async fn withdrawal_samples_are_independent_keep_last_good_and_reset_on_takeover
         false,
     )
     .unwrap();
-    request.requested_at -= chrono::TimeDelta::seconds(121);
+    request.requested_at -= jiff::SignedDuration::from_secs(121);
     repo.insert_withdrawal_for_test(request.clone());
     advance(Duration::from_secs(15)).await;
     tick();
@@ -194,7 +194,7 @@ async fn future_withdrawals_warn_at_most_once_per_five_minutes() {
         false,
     )
     .unwrap();
-    request.requested_at += chrono::TimeDelta::hours(1);
+    request.requested_at += jiff::SignedDuration::from_hours(1);
     repo.insert_withdrawal_for_test(request);
     let mut observer = tokio_test::task::spawn(run_withdrawal_observer(state.clone()));
     assert!(observer.poll().is_pending());
@@ -368,7 +368,7 @@ fn seed_diversion(
     status: crate::scrubber::DiversionStatus,
     pair: bool,
 ) {
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let owner = format!("prefixd.scrub.{pop}");
     let rule = crate::bgp::GuardedRule {
         nlri: crate::domain::FlowSpecNlri {
@@ -418,7 +418,7 @@ fn seed_diversion(
         },
         rule,
         created_at: now,
-        expires_at: now + chrono::Duration::minutes(5),
+        expires_at: now + jiff::SignedDuration::from_mins(5),
         actor: "admin".into(),
         reason: "test".into(),
         dry_run: false,
@@ -656,7 +656,7 @@ async fn token_expiry_keeps_one_snapshot_through_timeout_recovery_and_takeover()
 
     let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
     let repo = Arc::new(MockRepository::new());
-    let clock = Arc::new(crate::clock::ManualClock::new(chrono::Utc::now()));
+    let clock = Arc::new(crate::clock::ManualClock::new(jiff::Timestamp::now()));
     let mut state = action_state(repo.clone(), Arc::new(WriteOnly::default()))
         .with_clock(clock.clone())
         .unwrap();
@@ -670,7 +670,7 @@ async fn token_expiry_keeps_one_snapshot_through_timeout_recovery_and_takeover()
             scope: TokenScope::Ingest,
             source: Some("private-source".into()),
             pop: Some(state.settings.pop.clone()),
-            expires_at: Some(now + chrono::Duration::seconds(120)),
+            expires_at: Some(now + jiff::SignedDuration::from_secs(120)),
         },
         "private-creator",
         &AccessWriter::LocalCli,
@@ -691,7 +691,7 @@ async fn token_expiry_keeps_one_snapshot_through_timeout_recovery_and_takeover()
     state.fence.set(true);
     let mut observer = tokio_test::task::spawn(run_withdrawal_observer(state.clone()));
     let tick = |seconds| {
-        clock.advance(chrono::Duration::seconds(seconds));
+        clock.advance(jiff::SignedDuration::from_secs(seconds));
         advance(Duration::from_secs(seconds as u64))
     };
     let first = pause_next();
@@ -715,7 +715,7 @@ async fn token_expiry_keeps_one_snapshot_through_timeout_recovery_and_takeover()
                 "prefixd_api_token_expiry_last_success_timestamp_seconds",
                 &[]
             ),
-            (now.timestamp() + age) as f64
+            (now.as_second() + age) as f64
         );
         let count = "prefixd_api_token_expiry_count";
         assert_eq!(
@@ -763,7 +763,7 @@ async fn token_expiry_keeps_one_snapshot_through_timeout_recovery_and_takeover()
     has(&recovered, "prefixd_api_token_expiry_sample_success 1");
     check(&recovered, 180, "expired_recent_use");
     // Finish A after scrape B has already collected the replacement vector.
-    assert_eq!(retained.timestamp, now.timestamp() + 60);
+    assert_eq!(retained.timestamp, now.as_second() + 60);
     assert_eq!(
         retained.counts.with_label_values(&["ingest", "soon"]).get(),
         1.0
@@ -834,7 +834,7 @@ async fn quota_failure_keeps_last_good_usage_and_timestamp() {
         crate::domain::MitigationStatus::Active,
     )
     .await;
-    let clock = Arc::new(crate::clock::ManualClock::new(chrono::Utc::now()));
+    let clock = Arc::new(crate::clock::ManualClock::new(jiff::Timestamp::now()));
     let state = action_state(repo.clone(), Arc::new(WriteOnly::default()))
         .with_clock(clock.clone())
         .unwrap();
@@ -849,7 +849,7 @@ async fn quota_failure_keeps_last_good_usage_and_timestamp() {
         &[r#"quota_type="pop""#, r#"pop="test""#],
     );
     let old_timestamp = metric_value(&before, "prefixd_quota_last_success_timestamp_seconds", &[]);
-    assert_eq!(old_timestamp, clock.now().timestamp() as f64);
+    assert_eq!(old_timestamp, clock.now().as_second() as f64);
 
     insert_mitigation(
         &repo,
@@ -860,7 +860,7 @@ async fn quota_failure_keeps_last_good_usage_and_timestamp() {
     .await;
     repo.fail_quota_reads
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    clock.advance(chrono::Duration::seconds(15));
+    clock.advance(jiff::SignedDuration::from_secs(15));
     advance(Duration::from_secs(15)).await;
     assert!(observer.poll().is_pending());
 

@@ -1,3 +1,4 @@
+use jiff_sqlx::ToSqlx;
 use prefixd::bgp::{BlackholeSpeaker, FlowSpecReader, FlowSpecWriter, PeerObserver};
 mod common;
 
@@ -618,7 +619,7 @@ async fn admission_refuses_a_never_activated_mitigation() {
         let mut row = inventory_mitigation(
             "203.0.113.30/32",
             "test-pop",
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             MitigationStatus::Pending,
         );
         let quotas = common::test_settings().quotas;
@@ -848,7 +849,7 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
     }
 
     let context = TestContext::new().await;
-    let started_at = chrono::Utc::now();
+    let started_at = jiff::Timestamp::now();
     let salt = b"postgres-audit-test";
     let hash = Argon2::default()
         .hash_password_with_salt(b"audit-test-password", salt)
@@ -1130,15 +1131,14 @@ async fn test_authenticated_withdrawal_audit_success_and_failure_boundaries() {
             entry["details"]["reason"],
             format!("postgres-auditor: {reason}")
         );
-        let timestamp =
-            chrono::DateTime::parse_from_rfc3339(entry["timestamp"].as_str().unwrap()).unwrap();
-        assert!(timestamp >= started_at && timestamp <= chrono::Utc::now());
-        let (operation_id, requested_at): (uuid::Uuid, chrono::DateTime<chrono::Utc>) = sqlx::query_as("SELECT operation_id, requested_at FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NOT NULL")
+        let timestamp: jiff::Timestamp = entry["timestamp"].as_str().unwrap().parse().unwrap();
+        assert!(timestamp >= started_at && timestamp <= jiff::Timestamp::now());
+        let (operation_id, requested_at): (uuid::Uuid, jiff_sqlx::Timestamp) = sqlx::query_as("SELECT operation_id, requested_at FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NOT NULL")
             .bind(target.mitigation_id).fetch_one(&context.pool).await.unwrap();
         assert_eq!(entry["details"]["operation_id"], operation_id.to_string());
         assert_eq!(
             entry["details"]["requested_at"],
-            serde_json::to_value(requested_at).unwrap()
+            serde_json::to_value(requested_at.to_jiff()).unwrap()
         );
         let finished = context
             .repo
@@ -1685,7 +1685,7 @@ async fn test_migration_applies_cleanly() {
 
 #[tokio::test]
 async fn test_timeseries_non_hour_bucket_alignment() {
-    use chrono::{Duration, Timelike, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::domain::{
         ActionParams, ActionType, AttackEvent, AttackVector, MatchCriteria, Mitigation,
         MitigationStatus,
@@ -1694,12 +1694,10 @@ async fn test_timeseries_non_hour_bucket_alignment() {
 
     let ctx = TestContext::new().await;
 
-    let now = Utc::now();
-    let base = (now - Duration::minutes(30))
-        .with_minute(17)
-        .and_then(|dt| dt.with_second(0))
-        .and_then(|dt| dt.with_nanosecond(0))
-        .unwrap_or(now - Duration::minutes(30));
+    let now = Timestamp::now();
+    // Minute 17 of the hour half an hour ago.
+    let hour = (now.as_second() - 30 * 60).div_euclid(3600);
+    let base = Timestamp::from_second(hour * 3600 + 17 * 60).unwrap();
 
     let event_one = AttackEvent {
         event_id: Uuid::new_v4(),
@@ -1726,8 +1724,8 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         event_id: Uuid::new_v4(),
         external_event_id: Some("evt-timeseries-2".to_string()),
         source: "integration_test".to_string(),
-        event_timestamp: base + Duration::minutes(6),
-        ingested_at: base + Duration::minutes(6),
+        event_timestamp: base + SignedDuration::from_mins(6),
+        ingested_at: base + SignedDuration::from_mins(6),
         victim_ip: "203.0.113.200".to_string(),
         vector: "udp_flood".to_string(),
         protocol: Some(17),
@@ -1774,9 +1772,9 @@ async fn test_timeseries_non_hour_bucket_alignment() {
             ..Default::default()
         },
         status: MitigationStatus::Active,
-        created_at: base + Duration::minutes(4),
-        updated_at: base + Duration::minutes(4),
-        expires_at: base + Duration::minutes(64),
+        created_at: base + SignedDuration::from_mins(4),
+        updated_at: base + SignedDuration::from_mins(4),
+        expires_at: base + SignedDuration::from_mins(64),
         withdrawn_at: None,
         triggering_event_id: event_one.event_id,
         last_event_id: event_two.event_id,
@@ -1816,20 +1814,20 @@ async fn test_timeseries_non_hour_bucket_alignment() {
     assert!(
         event_buckets
             .iter()
-            .any(|b| b.count > 0 && b.bucket.minute() != 0),
+            .any(|b| b.count > 0 && b.bucket.as_second() % 3600 >= 60),
         "expected event counts in non-hour buckets"
     );
     assert!(
         mitigation_buckets
             .iter()
-            .any(|b| b.count > 0 && b.bucket.minute() != 0),
+            .any(|b| b.count > 0 && b.bucket.as_second() % 3600 >= 60),
         "expected mitigation counts in non-hour buckets"
     );
 }
 
 #[tokio::test]
 async fn test_ttl_expiry() {
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::bgp::MockAnnouncer;
     use prefixd::domain::{
         ActionParams, ActionType, AttackVector, FlowSpecAction, FlowSpecNlri, FlowSpecRule,
@@ -1865,8 +1863,8 @@ async fn test_ttl_expiry() {
     );
 
     // Create a mitigation with expires_at in the past (already expired)
-    let now = Utc::now();
-    let expired_at = now - Duration::seconds(60); // 1 minute ago
+    let now = Timestamp::now();
+    let expired_at = now - SignedDuration::from_secs(60); // 1 minute ago
 
     let mitigation = Mitigation {
         mitigation_id: Uuid::new_v4(),
@@ -1888,8 +1886,8 @@ async fn test_ttl_expiry() {
             ..Default::default()
         },
         status: MitigationStatus::Active, // Active but expired
-        created_at: now - Duration::seconds(120),
-        updated_at: now - Duration::seconds(60),
+        created_at: now - SignedDuration::from_secs(120),
+        updated_at: now - SignedDuration::from_secs(60),
         expires_at: expired_at, // Already expired
         withdrawn_at: None,
         triggering_event_id: Uuid::new_v4(),
@@ -2337,8 +2335,8 @@ async fn signal_group_deadline_uses_store_time_not_the_next_ban_timestamp() {
         let current = CorrelationEngine::create_group(&old.victim_ip, &old.vector, 300);
         repo.insert_signal_group(&current, None).await.unwrap();
         let mut ahead = CorrelationEngine::create_group(&old.victim_ip, &old.vector, 300);
-        ahead.created_at += chrono::Duration::hours(1);
-        ahead.window_expires_at += chrono::Duration::hours(1);
+        ahead.created_at += jiff::SignedDuration::from_hours(1);
+        ahead.window_expires_at += jiff::SignedDuration::from_hours(1);
         assert_eq!(
             repo.insert_signal_group(&ahead, None)
                 .await
@@ -2363,13 +2361,13 @@ async fn slow_controller_gets_a_full_signal_group_window_on_the_database_clock()
     let ctx = TestContext::new().await;
     let mut proposal =
         prefixd::correlation::CorrelationEngine::create_group("203.0.113.10", "udp_flood", 300);
-    proposal.created_at -= chrono::Duration::hours(1);
-    proposal.window_expires_at -= chrono::Duration::hours(1);
+    proposal.created_at -= jiff::SignedDuration::from_hours(1);
+    proposal.window_expires_at -= jiff::SignedDuration::from_hours(1);
     let stored = ctx.repo.insert_signal_group(&proposal, None).await.unwrap();
     ctx.repo.expire_signal_groups().await.unwrap();
     assert_eq!(
         stored.window_expires_at - stored.created_at,
-        chrono::Duration::seconds(300)
+        jiff::SignedDuration::from_secs(300)
     );
     assert_eq!(
         ctx.repo
@@ -2508,8 +2506,8 @@ async fn test_signal_group_add_events_and_list() {
         event_id: uuid::Uuid::new_v4(),
         external_event_id: None,
         source: "fastnetmon".to_string(),
-        event_timestamp: chrono::Utc::now(),
-        ingested_at: chrono::Utc::now(),
+        event_timestamp: jiff::Timestamp::now(),
+        ingested_at: jiff::Timestamp::now(),
         victim_ip: "203.0.113.10".to_string(),
         vector: "udp_flood".to_string(),
         protocol: Some(17),
@@ -2528,8 +2526,8 @@ async fn test_signal_group_add_events_and_list() {
         event_id: uuid::Uuid::new_v4(),
         external_event_id: None,
         source: "alertmanager".to_string(),
-        event_timestamp: chrono::Utc::now(),
-        ingested_at: chrono::Utc::now(),
+        event_timestamp: jiff::Timestamp::now(),
+        ingested_at: jiff::Timestamp::now(),
         victim_ip: "203.0.113.10".to_string(),
         vector: "udp_flood".to_string(),
         protocol: Some(17),
@@ -2605,8 +2603,8 @@ async fn signal_group_dimension_lookup_uses_database_time() {
     let mut matches = Vec::new();
     for (victim, seconds, hours) in [("203.0.113.10", 300, 1), ("203.0.113.11", 0, -1)] {
         let mut group = CorrelationEngine::create_group(victim, "udp_flood", seconds);
-        group.created_at += chrono::Duration::hours(hours);
-        group.window_expires_at += chrono::Duration::hours(hours);
+        group.created_at += jiff::SignedDuration::from_hours(hours);
+        group.window_expires_at += jiff::SignedDuration::from_hours(hours);
         group
             .primary_dimensions
             .customer_ids
@@ -3213,7 +3211,7 @@ async fn test_withdrawal_intent_storage_failures_and_controller_restart() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    let event = serde_json::json!({"event_id":"preflight-failure", "timestamp":chrono::Utc::now(), "source":"test", "victim_ip":"203.0.113.11", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53]});
+    let event = serde_json::json!({"event_id":"preflight-failure", "timestamp":jiff::Timestamp::now(), "source":"test", "victim_ip":"203.0.113.11", "vector":"udp_flood", "pps":50000, "top_dst_ports":[53]});
     let response = app
         .clone()
         .oneshot(
@@ -3526,13 +3524,13 @@ async fn test_legacy_canonical_owners_finish_ttl_cleanup_after_last_live_owner()
         AttackVector::UdpFlood,
     );
     first.activate();
-    first.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    first.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
     first.scope_hash = "historical compressed owner".into();
     let mut second = first.clone();
     second.mitigation_id = uuid::Uuid::new_v4();
     second.match_criteria.dst_prefix = "2001:0DB8:0:0:0:0:0:1/128".into();
     second.scope_hash = "historical expanded owner".into();
-    second.expires_at = chrono::Utc::now() + chrono::Duration::minutes(10);
+    second.expires_at = jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10);
     for owner in [&first, &second] {
         context.repo.insert_mitigation(owner).await.unwrap();
     }
@@ -3624,7 +3622,7 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
     }
     use RequestState::{Completed, Missing, Pending};
     let context = TestContext::new().await;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     for (name, status, age_days, request, has_announcement) in [
         (
             "expired-completed",
@@ -3721,14 +3719,14 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
         );
         mitigation.scope_hash = name.into();
         mitigation.status = status;
-        mitigation.created_at = now - chrono::Duration::days(age_days);
+        mitigation.created_at = now - jiff::SignedDuration::from_hours(24 * age_days);
         mitigation.updated_at = mitigation.created_at;
-        mitigation.expires_at = mitigation.created_at + chrono::Duration::seconds(60);
+        mitigation.expires_at = mitigation.created_at + jiff::SignedDuration::from_secs(60);
         context.repo.insert_mitigation(&mitigation).await.unwrap();
         let rule = mitigation_rule(&mitigation).unwrap();
         if !matches!(request, Missing) {
             let completed_at = match request {
-                Completed(days) => Some(now - chrono::Duration::days(days)),
+                Completed(days) => Some(now - jiff::SignedDuration::from_hours(24 * days)),
                 _ => None,
             };
             sqlx::query(
@@ -3743,7 +3741,7 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
             .bind(mitigation.mitigation_id)
             .bind(rule.nlri_hash())
             .bind(serde_json::to_string(&rule).unwrap())
-            .bind(completed_at)
+            .bind(completed_at.map(ToSqlx::to_sqlx))
             .execute(&context.pool)
             .await
             .unwrap();
@@ -3781,11 +3779,11 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
         ("old-pruned-parent-event", 8),
     ] {
         let input: AttackEventInput = serde_json::from_value(serde_json::json!({
-            "event_id":external_id, "timestamp":now - chrono::Duration::days(20), "source":"retention-test",
+            "event_id":external_id, "timestamp":now - jiff::SignedDuration::from_hours(24 * 20), "source":"retention-test",
             "victim_ip":"203.0.113.10", "vector":"udp_flood"
         })).unwrap();
         let mut event = AttackEvent::from_input(input);
-        event.ingested_at = now - chrono::Duration::days(age_days);
+        event.ingested_at = now - jiff::SignedDuration::from_hours(24 * age_days);
         context.repo.insert_event(&event).await.unwrap();
         match external_id {
             "old-triggering-event" => {
@@ -4096,7 +4094,7 @@ async fn test_pending_withdrawal_reads_one_row_postgres_mock_parity() {
     let repositories: [Arc<dyn RepositoryTrait>; 2] =
         [ctx.repo.clone(), Arc::new(MockRepository::new())];
     for repo in repositories {
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let target =
             inventory_mitigation("192.0.2.1/32", "test-pop", now, MitigationStatus::Active);
         let other = inventory_mitigation("192.0.2.2/32", "test-pop", now, MitigationStatus::Active);
@@ -4171,7 +4169,7 @@ async fn test_pending_withdrawal_reads_one_row_postgres_mock_parity() {
 fn inventory_mitigation(
     prefix: &str,
     pop: &str,
-    created_at: chrono::DateTime<chrono::Utc>,
+    created_at: jiff::Timestamp,
     status: MitigationStatus,
 ) -> prefixd::domain::Mitigation {
     use prefixd::domain::{
@@ -4208,7 +4206,7 @@ fn inventory_mitigation(
 #[tokio::test]
 async fn test_public_mitigation_cursor_is_complete_filtered_and_strict() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::collections::BTreeSet;
     use uuid::Uuid;
 
@@ -4232,7 +4230,7 @@ async fn test_public_mitigation_cursor_is_complete_filtered_and_strict() {
     assert_eq!(empty["has_more"], false);
     assert!(empty["next_cursor"].is_null());
 
-    let timestamp: DateTime<Utc> = "2026-10-18T12:00:00.123456Z".parse().unwrap();
+    let timestamp: Timestamp = "2026-10-18T12:00:00.123456Z".parse().unwrap();
     let pop_a = "Edge / β +1";
     let pop_b = "iad1";
     // Seven eligible ties, six independently excluded rows, and shuffled insertion order.
@@ -4251,8 +4249,8 @@ async fn test_public_mitigation_cursor_is_complete_filtered_and_strict() {
         mitigation.customer_id = Some("cursor_customer".into());
         mitigation.match_criteria.dst_ports = vec![1000 + u16::try_from(id).unwrap()];
         match id {
-            8 => mitigation.created_at = timestamp - Duration::microseconds(1),
-            9 => mitigation.created_at = timestamp + Duration::seconds(1),
+            8 => mitigation.created_at = timestamp - SignedDuration::from_micros(1),
+            9 => mitigation.created_at = timestamp + SignedDuration::from_secs(1),
             10 => mitigation.status = MitigationStatus::Withdrawn,
             11 => mitigation.customer_id = Some("other_customer".into()),
             12 => {
@@ -4276,8 +4274,8 @@ async fn test_public_mitigation_cursor_is_complete_filtered_and_strict() {
         acknowledged_ids.into_iter().collect::<BTreeSet<_>>(),
         "all twelve intended fixture rows must be acknowledged"
     );
-    let start = timestamp.to_rfc3339_opts(SecondsFormat::Micros, true);
-    let end = (timestamp + Duration::seconds(1)).to_rfc3339_opts(SecondsFormat::Micros, true);
+    let start = timestamp.to_string();
+    let end = (timestamp + SignedDuration::from_secs(1)).to_string();
     let filters = format!(
         "status=active,escalated&customer_id=cursor_customer&victim_ip=203.0.113.10&acknowledged=true&start={start}&end={end}"
     );
@@ -4409,7 +4407,6 @@ async fn test_public_mitigation_cursor_is_complete_filtered_and_strict() {
 
 #[tokio::test]
 async fn test_reconciliation_recovers_every_tied_timestamp_once() {
-    use chrono::Timelike;
     use prefixd::{
         AppState,
         domain::{FlowSpecAction, FlowSpecNlri, FlowSpecRule, mitigation_rule},
@@ -4417,7 +4414,7 @@ async fn test_reconciliation_recovers_every_tied_timestamp_once() {
     };
     use std::{collections::BTreeSet, sync::Arc};
     let context = TestContext::new().await;
-    let created_at = chrono::Utc::now().with_nanosecond(0).unwrap();
+    let created_at = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second()).unwrap();
     let mut local_keys = BTreeSet::new();
     for index in 0..1001 {
         let prefix = format!("198.18.{}.{}/32", index / 256, index % 256);
@@ -4519,7 +4516,7 @@ async fn test_reconciliation_inventory_excludes_ineligible_owners() {
     };
     use std::{collections::BTreeSet, sync::Arc};
     let context = TestContext::new().await;
-    let created_at = chrono::Utc::now();
+    let created_at = jiff::Timestamp::now();
     let active = inventory_mitigation(
         "192.0.2.1/32",
         "test-pop",
@@ -4550,7 +4547,7 @@ async fn test_reconciliation_inventory_excludes_ineligible_owners() {
         created_at,
         MitigationStatus::Active,
     );
-    expired.expires_at = created_at - chrono::Duration::seconds(1);
+    expired.expires_at = created_at - jiff::SignedDuration::from_secs(1);
     let deleting = inventory_mitigation(
         "192.0.2.6/32",
         "test-pop",
@@ -4645,7 +4642,7 @@ async fn test_reconciliation_inventory_is_strict_and_isolates_foreign_corruption
     use prefixd::{AppState, scheduler::ReconciliationLoop};
     use std::sync::Arc;
     let context = TestContext::new().await;
-    let created_at = chrono::Utc::now();
+    let created_at = jiff::Timestamp::now();
     let mut good = inventory_mitigation(
         "192.0.2.1/32",
         "test-pop",
@@ -4786,10 +4783,10 @@ async fn test_reconciliation_inventory_is_strict_and_isolates_foreign_corruption
 #[tokio::test]
 async fn test_expiry_inventory_rejects_corrupt_owned_rows() {
     let context = TestContext::new().await;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let mut valid =
         inventory_mitigation("192.0.2.40/32", "test-pop", now, MitigationStatus::Active);
-    valid.expires_at = now - chrono::Duration::seconds(10);
+    valid.expires_at = now - jiff::SignedDuration::from_secs(10);
     let mut corrupt = inventory_mitigation(
         "192.0.2.41/32",
         "test-pop",
@@ -4826,7 +4823,7 @@ async fn test_expiry_inventory_rejects_corrupt_owned_rows() {
     assert!(
         context
             .repo
-            .expired_mitigation_inventory(Some("test-pop"), chrono::Utc::now())
+            .expired_mitigation_inventory(Some("test-pop"), jiff::Timestamp::now())
             .await
             .is_err()
     );
@@ -4867,10 +4864,10 @@ async fn test_expiry_inventory_scopes_before_decoding_and_expires_owned_rows() {
     };
     use std::{collections::BTreeSet, sync::Arc};
     let context = TestContext::new().await;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let mut owned =
         inventory_mitigation("192.0.2.50/32", "test-pop", now, MitigationStatus::Active);
-    owned.expires_at = now - chrono::Duration::seconds(10);
+    owned.expires_at = now - jiff::SignedDuration::from_secs(10);
     let mut escalated = inventory_mitigation(
         "192.0.2.51/32",
         "test-pop",
@@ -4898,7 +4895,7 @@ async fn test_expiry_inventory_scopes_before_decoding_and_expires_owned_rows() {
         }
         for (pop, expected) in [(Some("test-pop"), &expected), (None, &all_expected)] {
             let actual: BTreeSet<_> = repo
-                .expired_mitigation_inventory(pop, chrono::Utc::now())
+                .expired_mitigation_inventory(pop, jiff::Timestamp::now())
                 .await
                 .unwrap()
                 .into_iter()
@@ -4916,7 +4913,7 @@ async fn test_expiry_inventory_scopes_before_decoding_and_expires_owned_rows() {
     assert_eq!(
         context
             .repo
-            .expired_mitigation_inventory(Some("test-pop"), chrono::Utc::now())
+            .expired_mitigation_inventory(Some("test-pop"), jiff::Timestamp::now())
             .await
             .unwrap()
             .len(),
@@ -4926,7 +4923,7 @@ async fn test_expiry_inventory_scopes_before_decoding_and_expires_owned_rows() {
         assert!(
             context
                 .repo
-                .expired_mitigation_inventory(pop, chrono::Utc::now())
+                .expired_mitigation_inventory(pop, jiff::Timestamp::now())
                 .await
                 .is_err()
         );
@@ -5024,7 +5021,7 @@ async fn test_expiry_failure_keeps_pending_cleanup_and_peer_refresh() {
     };
     use std::sync::{Arc, atomic::Ordering::Relaxed};
     let context = TestContext::new().await;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let pending = inventory_mitigation("192.0.2.60/32", "test-pop", now, MitigationStatus::Active);
     let mut corrupt = inventory_mitigation(
         "192.0.2.61/32",
@@ -5032,7 +5029,7 @@ async fn test_expiry_failure_keeps_pending_cleanup_and_peer_refresh() {
         now,
         MitigationStatus::Escalated,
     );
-    corrupt.expires_at = now - chrono::Duration::seconds(10);
+    corrupt.expires_at = now - jiff::SignedDuration::from_secs(10);
     for mitigation in [&pending, &corrupt] {
         context.repo.insert_mitigation(mitigation).await.unwrap();
     }
@@ -5062,7 +5059,7 @@ async fn test_expiry_failure_keeps_pending_cleanup_and_peer_refresh() {
     assert!(
         context
             .repo
-            .expired_mitigation_inventory(None, chrono::Utc::now())
+            .expired_mitigation_inventory(None, jiff::Timestamp::now())
             .await
             .is_err()
     );
@@ -5332,7 +5329,7 @@ fn creation_request(kind: &str, ip: &str, external_id: &str) -> Request<Body> {
         (
             "/v1/events",
             serde_json::json!({
-                "event_id":external_id, "timestamp":chrono::Utc::now(), "source":"creation-test",
+                "event_id":external_id, "timestamp":jiff::Timestamp::now(), "source":"creation-test",
                 "victim_ip":ip, "vector":"udp_flood", "pps":50000, "top_dst_ports":[53], "confidence":0.9
             }),
         )
@@ -5668,7 +5665,7 @@ async fn test_creation_unconfirmed_intent_recovers_and_retires_without_reinjecti
         assert_eq!(speaker.adds.load(SeqCst), repaired);
         if mode == 1 {
             let mut expired = context.repo.get_mitigation(id).await.unwrap().unwrap();
-            expired.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
             context.repo.update_mitigation(&expired).await.unwrap();
             reconciler.reconcile().await.unwrap();
             assert_eq!(
@@ -5772,7 +5769,7 @@ async fn test_creation_persisted_before_rpc_survives_controller_cancellation() {
         reconciler.reconcile().await.unwrap();
         assert_eq!(speaker.adds.load(SeqCst), 2);
         let mut expired = context.repo.get_mitigation(id).await.unwrap().unwrap();
-        expired.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        expired.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
         context.repo.update_mitigation(&expired).await.unwrap();
         reconciler.reconcile().await.unwrap();
         assert!(speaker.inner.list_active().await.unwrap().is_empty());
@@ -5788,7 +5785,7 @@ async fn test_creation_batch_accepts_unconfirmed_and_dry_run_keeps_its_contract(
     let speaker = Arc::new(CreationSpeaker::new(context.repo.clone(), 1));
     let app = prefixd::api::create_test_router(creation_state(&context, speaker.clone(), false));
     let events: Vec<_> = (0..2).map(|index| serde_json::json!({
-        "event_id":format!("batch-unconfirmed-{index}"), "timestamp":chrono::Utc::now(), "source":"creation-test",
+        "event_id":format!("batch-unconfirmed-{index}"), "timestamp":jiff::Timestamp::now(), "source":"creation-test",
         "victim_ip":format!("203.0.113.{}", 70 + index), "vector":"udp_flood", "pps":50000, "top_dst_ports":[53], "confidence":0.9
     })).collect();
     let response = app
@@ -6249,7 +6246,7 @@ async fn audit_filters_twenty_slow_searches_share_deadline_without_delaying_bans
 #[tokio::test]
 async fn test_public_list_cursors_are_complete_filtered_and_strict() {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use chrono::{DateTime, Duration, SecondsFormat, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use std::collections::BTreeSet;
     use uuid::Uuid;
 
@@ -6267,31 +6264,31 @@ async fn test_public_list_cursors_are_complete_filtered_and_strict() {
         assert!(empty["next_cursor"].is_null());
     }
 
-    let timestamp: DateTime<Utc> = "2026-10-18T12:00:00.123456Z".parse().unwrap();
+    let timestamp: Timestamp = "2026-10-18T12:00:00.123456Z".parse().unwrap();
     // Seven ties, two eligible neighboring timestamps, and independent date/status/vector exclusions.
     for id in [7_u128, 1, 8, 5, 9, 2, 6, 3, 4, 10, 11, 12, 13] {
         let position = match id {
-            8 => timestamp + Duration::microseconds(1),
-            9 => timestamp - Duration::microseconds(1),
-            10 => timestamp - Duration::seconds(2),
-            11 => timestamp + Duration::seconds(2),
-            13 => timestamp - Duration::milliseconds(500),
+            8 => timestamp + SignedDuration::from_micros(1),
+            9 => timestamp - SignedDuration::from_micros(1),
+            10 => timestamp - SignedDuration::from_secs(2),
+            11 => timestamp + SignedDuration::from_secs(2),
+            13 => timestamp - SignedDuration::from_millis(500),
             _ => timestamp,
         };
         if id <= 11 {
             sqlx::query("INSERT INTO events (event_id, source, event_timestamp, ingested_at, victim_ip, vector) VALUES ($1, 'cursor', $2, $2, '203.0.113.10', 'udp_flood')")
-                .bind(Uuid::from_u128(id)).bind(position).execute(&ctx.pool).await.unwrap();
+                .bind(Uuid::from_u128(id)).bind(position.to_sqlx()).execute(&ctx.pool).await.unwrap();
             sqlx::query("INSERT INTO audit_log (audit_id, timestamp, actor_type, action, details_json) VALUES ($1, $2, 'system', 'cursor', '{}')")
-                .bind(Uuid::from_u128(id)).bind(position).execute(&ctx.pool).await.unwrap();
+                .bind(Uuid::from_u128(id)).bind(position.to_sqlx()).execute(&ctx.pool).await.unwrap();
         }
         sqlx::query("INSERT INTO signal_groups (group_id, victim_ip, vector, created_at, window_expires_at, status) VALUES ($1, $2, $3, $4, $4 + interval '1 hour', $5)")
             .bind(Uuid::from_u128(id)).bind(format!("203.0.113.{id}"))
-            .bind(if id == 12 { "syn_flood" } else { "udp_flood" }).bind(position)
+            .bind(if id == 12 { "syn_flood" } else { "udp_flood" }).bind(position.to_sqlx())
             .bind(if id == 13 { "expired" } else { "open" })
             .execute(&ctx.pool).await.unwrap();
     }
-    let start = (timestamp - Duration::seconds(1)).to_rfc3339_opts(SecondsFormat::Micros, true);
-    let end = (timestamp + Duration::seconds(2)).to_rfc3339_opts(SecondsFormat::Micros, true);
+    let start = (timestamp - SignedDuration::from_secs(1)).to_string();
+    let end = (timestamp + SignedDuration::from_secs(2)).to_string();
     for (endpoint, rows_key, id_key, prefix) in endpoints {
         let filters = if endpoint == "signal-groups" {
             format!("start={start}&end={end}&status=open&vector=udp_flood")
@@ -6848,7 +6845,12 @@ async fn test_blackhole_global_quota_serializes_across_pop_admissions() {
     let mut blackhole = common::test_settings().blackhole;
     blackhole.max_active_global = 1;
     let candidate = |prefix: &str, pop: &str| {
-        let mut m = inventory_mitigation(prefix, pop, chrono::Utc::now(), MitigationStatus::Active);
+        let mut m = inventory_mitigation(
+            prefix,
+            pop,
+            jiff::Timestamp::now(),
+            MitigationStatus::Active,
+        );
         m.action_type = ActionType::Blackhole;
         m.match_criteria.protocol = None;
         m.match_criteria.dst_ports.clear();
@@ -6927,7 +6929,7 @@ async fn test_quota_families_postgres_mock_separate_capacity_and_blackhole_caps(
             let mut flowspec = inventory_mitigation(
                 "203.0.113.10/32",
                 "quota-a",
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
                 MitigationStatus::Active,
             );
             flowspec.customer_id = Some("customer-a".into());
@@ -6937,7 +6939,7 @@ async fn test_quota_families_postgres_mock_separate_capacity_and_blackhole_caps(
             let mut host = inventory_mitigation(
                 "203.0.113.11/32",
                 "quota-a",
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
                 MitigationStatus::Active,
             );
             host.customer_id = flowspec.customer_id.clone();
@@ -7028,15 +7030,15 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
             std::sync::Arc::new(prefixd::db::MockRepository::new());
         for repo in [&context.repo, &mock] {
             let mut existing =
-                inventory_mitigation("203.0.113.10/32", "quota-a", chrono::Utc::now(), status);
+                inventory_mitigation("203.0.113.10/32", "quota-a", jiff::Timestamp::now(), status);
             existing.customer_id = Some("customer-a".into());
             // Clock expiry does not release an active lifecycle slot.
-            existing.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            existing.expires_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(1);
             repo.insert_mitigation(&existing).await.unwrap();
             let mut candidate = inventory_mitigation(
                 "203.0.113.11/32",
                 "quota-a",
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
                 MitigationStatus::Active,
             );
             candidate.customer_id = Some("customer-a".into());
@@ -7157,7 +7159,7 @@ async fn test_shared_quota_postgres_mock_status_threshold_and_scope_parity() {
         let mut candidate = inventory_mitigation(
             "203.0.113.12/32",
             "quota-a",
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             MitigationStatus::Active,
         );
         candidate.customer_id = Some("customer-a".into());
@@ -7267,24 +7269,25 @@ fn assert_rate_error(result: prefixd::error::Result<()>, current: u32, max: u32)
 #[tokio::test]
 async fn test_new_mitigation_rate_postgres_mock_window_scope_and_zero() {
     use MitigationStatus::{Active, Withdrawn};
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     let context = TestContext::new().await;
     let mock: std::sync::Arc<dyn prefixd::db::RepositoryTrait> =
         std::sync::Arc::new(prefixd::db::MockRepository::new());
     for repo in [&context.repo, &mock] {
         let mut quotas = common::test_settings().quotas;
         quotas.max_new_per_minute = 2;
-        let now = Utc::now();
+        let now = Timestamp::now();
         for (prefix, pop, age, status) in [
             ("203.0.113.1/32", "rate-a", 61, Active), // outside the window
             ("203.0.113.2/32", "rate-b", 0, Active),  // another POP
             ("203.0.113.3/32", "rate-a", 50, Withdrawn), // counted after withdrawal
         ] {
-            let fixture = inventory_mitigation(prefix, pop, now - Duration::seconds(age), status);
+            let fixture =
+                inventory_mitigation(prefix, pop, now - SignedDuration::from_secs(age), status);
             repo.insert_mitigation(&fixture).await.unwrap();
         }
         let candidate = |prefix: &str, pop: &str| {
-            inventory_mitigation(prefix, pop, Utc::now(), MitigationStatus::Active)
+            inventory_mitigation(prefix, pop, Timestamp::now(), MitigationStatus::Active)
         };
         // Read-only preview shares admission's exact window, status and POP semantics.
         repo.check_new_mitigation_rate("rate-a", 2).await.unwrap();
@@ -7362,7 +7365,8 @@ async fn test_new_mitigation_rate_postgres_mock_window_scope_and_zero() {
             .check_new_mitigation_rate("rate-a", 2)
             .await
             .unwrap();
-        let admitted = inventory_mitigation(prefix, "rate-a", Utc::now(), MitigationStatus::Active);
+        let admitted =
+            inventory_mitigation(prefix, "rate-a", Timestamp::now(), MitigationStatus::Active);
         context
             .repo
             .admit_mitigation(
@@ -7379,7 +7383,7 @@ async fn test_new_mitigation_rate_postgres_mock_window_scope_and_zero() {
         context
             .repo
             .admit_mitigation(
-                &inventory_mitigation("203.0.113.15/32", "rate-a", Utc::now(), Active),
+                &inventory_mitigation("203.0.113.15/32", "rate-a", Timestamp::now(), Active),
                 &quotas,
                 &Default::default(),
                 &fixture_actor(),
@@ -7420,7 +7424,7 @@ async fn test_new_mitigation_rate_concurrent_controllers_cannot_share_last_slot(
         let candidate = inventory_mitigation(
             prefix,
             "rate-a",
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             MitigationStatus::Active,
         );
         let quotas = quotas.clone();
@@ -7453,8 +7457,12 @@ async fn test_new_mitigation_rate_concurrent_controllers_cannot_share_last_slot(
 
 fn blackhole_candidate(prefix: &str, pop: &str) -> prefixd::domain::Mitigation {
     use prefixd::domain::ActionType;
-    let mut mitigation =
-        inventory_mitigation(prefix, pop, chrono::Utc::now(), MitigationStatus::Active);
+    let mut mitigation = inventory_mitigation(
+        prefix,
+        pop,
+        jiff::Timestamp::now(),
+        MitigationStatus::Active,
+    );
     mitigation.action_type = ActionType::Blackhole;
     mitigation.match_criteria.protocol = None;
     mitigation.match_criteria.dst_ports.clear();
@@ -7486,7 +7494,7 @@ async fn test_blackhole_quota_postgres_mock_parity_counts_only_live_blackholes()
                 &inventory_mitigation(
                     "203.0.113.9/32",
                     "bh-a",
-                    chrono::Utc::now(),
+                    jiff::Timestamp::now(),
                     MitigationStatus::Active,
                 ),
                 &quotas,
@@ -7540,7 +7548,7 @@ async fn test_blackhole_quota_postgres_mock_parity_counts_only_live_blackholes()
                 &inventory_mitigation(
                     "203.0.113.12/32",
                     "bh-a",
-                    chrono::Utc::now(),
+                    jiff::Timestamp::now(),
                     MitigationStatus::Active,
                 ),
                 &quotas,
@@ -7983,7 +7991,7 @@ async fn test_creation_audit_manual_event_and_batch_paths() {
             .header("content-type", "application/json")
             .body(Body::from(
                 serde_json::json!({"events": [{
-                    "event_id":"batch-1", "timestamp":chrono::Utc::now(), "source":"batch-test",
+                    "event_id":"batch-1", "timestamp":jiff::Timestamp::now(), "source":"batch-test",
                     "victim_ip":"203.0.113.12", "vector":"udp_flood", "pps":50000,
                     "top_dst_ports":[53], "confidence":0.9
                 }]})
@@ -8137,7 +8145,7 @@ async fn test_shared_quota_one_connection_overrides_repeatable_read() {
     let candidate = inventory_mitigation(
         "203.0.113.10/32",
         "quota-b",
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         MitigationStatus::Active,
     );
     let mut gate = context.pool.begin().await.unwrap();
@@ -8162,7 +8170,7 @@ async fn test_shared_quota_one_connection_overrides_repeatable_read() {
         .insert_mitigation(&inventory_mitigation(
             "203.0.113.11/32",
             "quota-a",
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             MitigationStatus::Active,
         ))
         .await
@@ -8179,7 +8187,7 @@ async fn test_shared_quota_one_connection_overrides_repeatable_read() {
             &inventory_mitigation(
                 "203.0.113.12/32",
                 "quota-b",
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
                 MitigationStatus::Active,
             ),
             &common::test_settings().quotas,
@@ -8231,7 +8239,7 @@ async fn test_shared_quota_pool_wait_uses_whole_deadline() {
             &inventory_mitigation(
                 "203.0.113.10/32",
                 "quota-a",
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
                 MitigationStatus::Active,
             ),
             &common::test_settings().quotas,
@@ -8267,7 +8275,7 @@ async fn test_shared_quota_deadline_does_not_fail_a_slow_commit() {
     let candidate = inventory_mitigation(
         "203.0.113.10/32",
         "quota-a",
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         MitigationStatus::Active,
     );
     let id = candidate.mitigation_id;
@@ -8324,7 +8332,7 @@ async fn test_shared_quota_lock_wait_times_out_without_rpc_or_blocking_other_pop
     let existing = inventory_mitigation(
         "203.0.113.11/32",
         "quota-b",
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         MitigationStatus::Active,
     );
     context.repo.insert_mitigation(&existing).await.unwrap();
@@ -8509,7 +8517,7 @@ async fn checked_timestamps_reject_http_lookahead_corruption_without_unwinding()
     use prefixd::domain::{AttackEvent, AttackEventInput};
     let ctx = TestContext::new().await;
     let app = ctx.router().await;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     for id in [1, 2] {
         let input: AttackEventInput = serde_json::from_value(serde_json::json!({
             "timestamp": now, "source": "timestamp-fixture", "victim_ip": "203.0.113.10", "vector": "udp_flood",
@@ -8549,7 +8557,7 @@ async fn checked_timestamps_reject_http_lookahead_corruption_without_unwinding()
         );
     }
     sqlx::query("UPDATE events SET event_timestamp = $1")
-        .bind(now)
+        .bind(now.to_sqlx())
         .execute(&ctx.pool)
         .await
         .unwrap();
@@ -8568,11 +8576,11 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
     use prefixd::domain::{mitigation_rule, request_withdrawal};
     use prefixd::scheduler::ReconciliationLoop;
     let ctx = TestContext::new().await;
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let pending = inventory_mitigation("192.0.2.201/32", "test-pop", now, MitigationStatus::Active);
     let mut corrupt =
         inventory_mitigation("192.0.2.202/32", "test-pop", now, MitigationStatus::Active);
-    corrupt.expires_at = now - chrono::Duration::seconds(10);
+    corrupt.expires_at = now - jiff::SignedDuration::from_secs(10);
     ctx.repo.insert_mitigation(&pending).await.unwrap();
     let speaker = std::sync::Arc::new(InventorySpeaker::new(false));
     speaker
@@ -8679,7 +8687,7 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
     assert!(speaker.announcements.lock().unwrap().is_empty());
     assert!(speaker.withdrawals.lock().unwrap().is_empty());
     sqlx::query("UPDATE mitigations SET created_at=$1 WHERE mitigation_id=$2")
-        .bind(corrupt.created_at)
+        .bind(corrupt.created_at.to_sqlx())
         .bind(corrupt.mitigation_id)
         .execute(&ctx.pool)
         .await
@@ -8738,7 +8746,7 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
     assert_eq!(speaker.announcements.lock().unwrap().len(), 1);
     assert_eq!(speaker.withdrawals.lock().unwrap().len(), 2);
     sqlx::query("UPDATE mitigations SET created_at=$1 WHERE mitigation_id=$2")
-        .bind(active.created_at)
+        .bind(active.created_at.to_sqlx())
         .bind(active.mitigation_id)
         .execute(&ctx.pool)
         .await
@@ -8811,7 +8819,7 @@ async fn checked_timestamp_cli_rows_fail_with_database_errors_after_valid_contro
 #[tokio::test]
 async fn test_authenticated_timeseries_duration_overflow_matches_postgres_bounds() {
     use argon2::{Argon2, PasswordHasher};
-    use chrono::{DateTime, Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::{
         AppState,
         auth::create_auth_layer,
@@ -8920,19 +8928,19 @@ async fn test_authenticated_timeseries_duration_overflow_matches_postgres_bounds
         .to_owned();
 
     let current_hour = || {
-        sqlx::query_scalar::<_, DateTime<Utc>>(
+        sqlx::query_scalar::<_, jiff_sqlx::Timestamp>(
             "SELECT date_bin('1 hour'::interval, NOW(), '1970-01-01 00:00:00+00'::timestamptz)",
         )
         .fetch_one(&ctx.pool)
     };
-    let anchor = current_hour().await.unwrap();
+    let anchor = current_hour().await.unwrap().to_jiff();
     let mut expected_events = BTreeMap::new();
     for (index, (age_hours, minute)) in [(2, 5), (30, 5), (30, 10), (100, 5), (192, 5)]
         .into_iter()
         .enumerate()
     {
-        let bucket = anchor - Duration::hours(age_hours);
-        let created_at = bucket + Duration::minutes(minute);
+        let bucket = anchor - SignedDuration::from_hours(age_hours);
+        let created_at = bucket + SignedDuration::from_mins(minute);
         let mut event = AttackEvent::from_input(
             serde_json::from_value::<AttackEventInput>(serde_json::json!({
                 "event_id": format!("timeseries-duration-{index}"),
@@ -8954,15 +8962,15 @@ async fn test_authenticated_timeseries_duration_overflow_matches_postgres_bounds
         .into_iter()
         .enumerate()
     {
-        let bucket = anchor - Duration::hours(age_hours);
-        let created_at = bucket + Duration::minutes(minute);
+        let bucket = anchor - SignedDuration::from_hours(age_hours);
+        let created_at = bucket + SignedDuration::from_mins(minute);
         let mut mitigation = inventory_mitigation(
             &format!("203.0.113.{}/32", 150 + index),
             "test1",
             created_at,
             MitigationStatus::Expired,
         );
-        mitigation.expires_at = created_at + Duration::hours(1);
+        mitigation.expires_at = created_at + SignedDuration::from_hours(1);
         ctx.repo.insert_mitigation(&mitigation).await.unwrap();
         if age_hours < 168 {
             *expected_mitigations.entry(bucket).or_insert(0_i64) += 1;
@@ -8982,7 +8990,7 @@ async fn test_authenticated_timeseries_duration_overflow_matches_postgres_bounds
         assert_eq!(
             reference["buckets"],
             serde_json::json!([{
-                "bucket": DateTime::<Utc>::UNIX_EPOCH,
+                "bucket": Timestamp::UNIX_EPOCH,
                 "count": expected.values().sum::<i64>(),
             }])
         );
@@ -9006,12 +9014,12 @@ async fn test_authenticated_timeseries_duration_overflow_matches_postgres_bounds
             );
         }
         for range in ["168h", "178956971d", "536870912d"] {
-            let before = current_hour().await.unwrap();
+            let before = current_hour().await.unwrap().to_jiff();
             let series = fetch(&app, &cookie, metric, range, "60m").await;
-            let after = current_hour().await.unwrap();
+            let after = current_hour().await.unwrap().to_jiff();
             let buckets = series["buckets"].as_array().unwrap();
             assert_eq!(buckets.len(), 169);
-            let last: DateTime<Utc> = buckets.last().unwrap()["bucket"]
+            let last: Timestamp = buckets.last().unwrap()["bucket"]
                 .as_str()
                 .unwrap()
                 .parse()
@@ -9020,13 +9028,13 @@ async fn test_authenticated_timeseries_duration_overflow_matches_postgres_bounds
                 before <= last && last <= after,
                 "DB time must bracket the last bucket"
             );
-            let first = last - Duration::hours(168);
+            let first = last - SignedDuration::from_hours(168);
             let mut remaining = (*expected).clone();
             for (index, row) in buckets.iter().enumerate() {
-                let timestamp: DateTime<Utc> = row["bucket"].as_str().unwrap().parse().unwrap();
+                let timestamp: Timestamp = row["bucket"].as_str().unwrap().parse().unwrap();
                 assert_eq!(
                     timestamp,
-                    first + Duration::hours(i64::try_from(index).unwrap())
+                    first + SignedDuration::from_hours(i64::try_from(index).unwrap())
                 );
                 assert_eq!(
                     row["count"].as_i64().unwrap(),
@@ -9254,7 +9262,7 @@ async fn test_ip_history_and_incident_fail_on_selected_corrupt_mitigations() {
     let context = TestContext::new().await;
     let app = context.router().await;
     let ip = "203.0.113.10";
-    let created_at = chrono::Utc::now() - chrono::Duration::days(1);
+    let created_at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(24);
     let mut ids = Vec::new();
     // Terminal rows allow repeated historical scopes. Distinct timestamps make
     // the unchanged SQL limit unambiguous without adding a new ordering contract.
@@ -9262,7 +9270,7 @@ async fn test_ip_history_and_incident_fail_on_selected_corrupt_mitigations() {
         let mitigation = inventory_mitigation(
             "203.0.113.10/32",
             "test-pop",
-            created_at + chrono::Duration::seconds(offset),
+            created_at + jiff::SignedDuration::from_secs(offset),
             MitigationStatus::Expired,
         );
         ids.push(mitigation.mitigation_id);
@@ -9271,13 +9279,13 @@ async fn test_ip_history_and_incident_fail_on_selected_corrupt_mitigations() {
     let outside_limit = inventory_mitigation(
         "203.0.113.10/32",
         "test-pop",
-        created_at - chrono::Duration::seconds(1),
+        created_at - jiff::SignedDuration::from_secs(1),
         MitigationStatus::Expired,
     );
     let foreign_ip = inventory_mitigation(
         "203.0.113.99/32",
         "test-pop",
-        created_at + chrono::Duration::seconds(101),
+        created_at + jiff::SignedDuration::from_secs(101),
         MitigationStatus::Expired,
     );
     for mitigation in [&outside_limit, &foreign_ip] {
@@ -9765,7 +9773,7 @@ async fn test_event_outcomes_replay_filter_and_write_once_postgres_mock_parity()
 
 mod api_tokens {
     use super::*;
-    use chrono::{DateTime, Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::auth::token::{NewToken, RotateToken, create, hash, revoke, rotate, verify};
     use prefixd::db::{ListParams, RepositoryTrait};
     use prefixd::domain::{AccessWriter, ActingSession, NewOidcGrant, OperatorRole, TokenScope};
@@ -9782,7 +9790,7 @@ mod api_tokens {
         }
     }
 
-    async fn last_used(repo: &dyn RepositoryTrait, secret: &str) -> Option<DateTime<Utc>> {
+    async fn last_used(repo: &dyn RepositoryTrait, secret: &str) -> Option<Timestamp> {
         repo.get_api_token_by_hash(&hash(secret))
             .await
             .unwrap()
@@ -9810,7 +9818,7 @@ mod api_tokens {
     async fn tokens_round_trip_through_postgres() {
         let ctx = TestContext::new().await;
         let repo = ctx.repo.as_ref();
-        let now: DateTime<Utc> = "2026-11-15T12:00:00Z".parse().unwrap();
+        let now: Timestamp = "2026-11-15T12:00:00Z".parse().unwrap();
         let (token, secret) = create(
             repo,
             request(
@@ -9864,47 +9872,57 @@ mod api_tokens {
         );
 
         // The SQL throttle: a stamp within the interval is not rewritten.
-        let stale = |at: DateTime<Utc>| at - Duration::seconds(60);
+        let stale = |at: Timestamp| at - SignedDuration::from_secs(60);
         repo.touch_api_token(token.token_id, now, stale(now))
             .await
             .unwrap();
         repo.touch_api_token(
             token.token_id,
-            now + Duration::seconds(59),
-            stale(now + Duration::seconds(59)),
+            now + SignedDuration::from_secs(59),
+            stale(now + SignedDuration::from_secs(59)),
         )
         .await
         .unwrap();
         assert_eq!(last_used(repo, &secret).await, Some(now));
         repo.touch_api_token(
             token.token_id,
-            now + Duration::seconds(60),
-            stale(now + Duration::seconds(60)),
+            now + SignedDuration::from_secs(60),
+            stale(now + SignedDuration::from_secs(60)),
         )
         .await
         .unwrap();
         assert_eq!(
             last_used(repo, &secret).await,
-            Some(now + Duration::seconds(60))
+            Some(now + SignedDuration::from_secs(60))
         );
 
-        let first = revoke(repo, "fnm-pop1", "admin", now + Duration::seconds(90))
-            .await
-            .unwrap();
-        let second = revoke(repo, "fnm-pop1", "other", now + Duration::seconds(95))
-            .await
-            .unwrap();
+        let first = revoke(
+            repo,
+            "fnm-pop1",
+            "admin",
+            now + SignedDuration::from_secs(90),
+        )
+        .await
+        .unwrap();
+        let second = revoke(
+            repo,
+            "fnm-pop1",
+            "other",
+            now + SignedDuration::from_secs(95),
+        )
+        .await
+        .unwrap();
         assert_eq!(first, second);
         assert_eq!(first.revoked_by.as_deref(), Some("admin"));
         // A stamp for a request verified just before the revocation is not
         // written after it, even when the stored stamp is stale.
-        let later = now + Duration::seconds(600);
+        let later = now + SignedDuration::from_secs(600);
         repo.touch_api_token(token.token_id, later, stale(later))
             .await
             .unwrap();
         assert_eq!(
             last_used(repo, &secret).await,
-            Some(now + Duration::seconds(60)),
+            Some(now + SignedDuration::from_secs(60)),
             "a revoked token is never stamped"
         );
         let error = create(
@@ -9945,9 +9963,9 @@ mod api_tokens {
         name: &str,
         scope: TokenScope,
         pop: Option<&str>,
-        expires_at: Option<DateTime<Utc>>,
-        last_used_at: Option<DateTime<Utc>>,
-        revoked_at: Option<DateTime<Utc>>,
+        expires_at: Option<Timestamp>,
+        last_used_at: Option<Timestamp>,
+        revoked_at: Option<Timestamp>,
     ) {
         let source = (scope == TokenScope::Ingest).then_some("fastnetmon");
         let token_hash = hash(name);
@@ -9961,9 +9979,9 @@ mod api_tokens {
         .bind(scope.as_str())
         .bind(source)
         .bind(pop)
-        .bind(expires_at)
-        .bind(last_used_at)
-        .bind(revoked_at)
+        .bind(expires_at.map(ToSqlx::to_sqlx))
+        .bind(last_used_at.map(ToSqlx::to_sqlx))
+        .bind(revoked_at.map(ToSqlx::to_sqlx))
         .bind(revoked_at.map(|_| "fixture"))
         .execute(pool)
         .await
@@ -9973,7 +9991,7 @@ mod api_tokens {
     async fn assert_expiry_counts(
         repo: &dyn RepositoryTrait,
         pop: &str,
-        now: DateTime<Utc>,
+        now: Timestamp,
         soon: [i64; 3],
         recent: [i64; 3],
         other: [i64; 3],
@@ -9992,10 +10010,10 @@ mod api_tokens {
         use TokenScope::{Admin, Ingest, Operator};
 
         let ctx = TestContext::new().await;
-        let now: DateTime<Utc> = "2026-11-15T12:00:00Z".parse().unwrap();
-        let start = now - Duration::days(14);
-        let end = now + Duration::days(14);
-        let ms = Duration::milliseconds(1);
+        let now: Timestamp = "2026-11-15T12:00:00Z".parse().unwrap();
+        let start = now - SignedDuration::from_hours(24 * 14);
+        let end = now + SignedDuration::from_hours(24 * 14);
+        let ms = SignedDuration::from_millis(1);
         let local = Some("pop-a");
         let foreign = Some("pop-b");
         assert_expiry_counts(ctx.repo.as_ref(), "pop-a", now, [0; 3], [0; 3], [0; 3]).await;
@@ -10049,13 +10067,13 @@ mod api_tokens {
         use tokio::time::{Instant, timeout};
 
         let ctx = TestContext::new().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         seed_expiry_token(
             &ctx.pool,
             "fixture",
             TokenScope::Ingest,
             None,
-            Some(now + Duration::days(1)),
+            Some(now + SignedDuration::from_hours(24)),
             None,
             None,
         )
@@ -10183,7 +10201,7 @@ mod api_tokens {
     #[tokio::test]
     async fn pop_binding_holds_across_controllers_on_a_shared_database() {
         let ctx = TestContext::new().await;
-        let now = Utc::now();
+        let now = Timestamp::now();
         let (_, pop_a) = create(
             ctx.repo.as_ref(),
             request("pop-a-only", TokenScope::Operator, None, Some("pop-a")),
@@ -10226,7 +10244,7 @@ mod api_tokens {
         let stamped = |name: &'static str| {
             let pool = ctx.pool.clone();
             async move {
-                sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+                sqlx::query_scalar::<_, Option<jiff_sqlx::Timestamp>>(
                     "SELECT last_used_at FROM api_tokens WHERE name = $1",
                 )
                 .bind(name)
@@ -10261,7 +10279,7 @@ mod api_tokens {
         wait("any-pop").await;
         wait("pop-a-only").await;
         // Revocation takes effect on the next request on every controller.
-        revoke(ctx.repo.as_ref(), "any-pop", "admin", Utc::now())
+        revoke(ctx.repo.as_ref(), "any-pop", "admin", Timestamp::now())
             .await
             .unwrap();
         for app in [&a, &b] {
@@ -10284,7 +10302,7 @@ mod api_tokens {
             request("automation", TokenScope::Operator, None, None),
             "admin",
             &prefixd::domain::AccessWriter::LocalCli,
-            Utc::now(),
+            Timestamp::now(),
         )
         .await
         .unwrap();
@@ -10620,7 +10638,7 @@ mod api_tokens {
         assert_eq!(token.created_by, "prefixdctl");
         assert_eq!(token.pop.as_deref(), Some("pop-a"));
         let lifetime = token.expires_at.unwrap() - token.created_at;
-        assert_eq!(lifetime, Duration::days(90));
+        assert_eq!(lifetime, SignedDuration::from_hours(24 * 90));
 
         let output = cli(
             &ctx,
@@ -10899,7 +10917,7 @@ mod api_tokens {
             request,
             "admin",
             &AccessWriter::LocalCli,
-            Utc::now(),
+            Timestamp::now(),
         )
         .await
         .unwrap()
@@ -11020,7 +11038,7 @@ mod api_tokens {
         assert_eq!(conflict.status_code(), StatusCode::CONFLICT);
         let (new, secret) = winner;
         let repo = ctx.repo.as_ref();
-        let live = verify(repo, secret.as_bytes(), "pop-a", Utc::now())
+        let live = verify(repo, secret.as_bytes(), "pop-a", Timestamp::now())
             .await
             .unwrap();
         assert_eq!(live.token_id, new.token_id);
@@ -11028,13 +11046,13 @@ mod api_tokens {
         assert_eq!(live.source.as_deref(), Some("detector"));
         assert_eq!(live.pop.as_deref(), Some("pop-a"));
         assert_eq!(
-            verify(repo, secret.as_bytes(), "pop-b", Utc::now())
+            verify(repo, secret.as_bytes(), "pop-b", Timestamp::now())
                 .await
                 .unwrap_err()
                 .status_code(),
             StatusCode::FORBIDDEN
         );
-        let previous = verify(repo, old.as_bytes(), "pop-a", Utc::now())
+        let previous = verify(repo, old.as_bytes(), "pop-a", Timestamp::now())
             .await
             .unwrap();
         assert_ne!(previous.token_id, live.token_id);
@@ -11079,7 +11097,7 @@ mod api_tokens {
                 async move { rotate(repo.as_ref(), "original", replacement(), writer).await };
             let repo = ctx.repo.clone();
             let retire =
-                async move { revoke(repo.as_ref(), "original", "admin", Utc::now()).await };
+                async move { revoke(repo.as_ref(), "original", "admin", Timestamp::now()).await };
             // Queue both requests behind the same locked row, in a known order.
             let (rotating, revoking) = if rotate_first {
                 let first = tokio::spawn(issue);
@@ -11096,7 +11114,7 @@ mod api_tokens {
             let result = done(rotating).await;
             let repo = ctx.repo.as_ref();
             assert_eq!(
-                verify(repo, old.as_bytes(), "pop-a", Utc::now())
+                verify(repo, old.as_bytes(), "pop-a", Timestamp::now())
                     .await
                     .unwrap_err()
                     .status_code(),
@@ -11105,7 +11123,7 @@ mod api_tokens {
             if rotate_first {
                 let (_, secret) = result.unwrap();
                 assert!(
-                    verify(repo, secret.as_bytes(), "pop-a", Utc::now())
+                    verify(repo, secret.as_bytes(), "pop-a", Timestamp::now())
                         .await
                         .is_ok()
                 );
@@ -11154,7 +11172,7 @@ mod api_tokens {
             assert_eq!(repo.list_api_tokens(None).await.unwrap().len(), 1);
             assert_eq!(token_audits(repo).await.len(), 1);
             assert!(
-                verify(repo, old.as_bytes(), "pop-a", Utc::now())
+                verify(repo, old.as_bytes(), "pop-a", Timestamp::now())
                     .await
                     .is_ok()
             );
@@ -11176,7 +11194,7 @@ mod api_tokens {
         let writer = admin_session(&ctx, "rotator").await;
         let gate = lock_token_row(&ctx.pool, "original").await;
         let repo = ctx.repo.clone();
-        let expiry = Utc::now() + Duration::seconds(1);
+        let expiry = Timestamp::now() + SignedDuration::from_secs(1);
         let request = RotateToken {
             expires_at: Some(expiry),
             ..replacement()
@@ -11185,7 +11203,8 @@ mod api_tokens {
             tokio::spawn(async move { rotate(repo.as_ref(), "original", request, writer).await });
         blocked(&ctx.pool, 1).await;
         // Wait for the actual deadline, not a guessed scheduling delay.
-        let remaining = (expiry - Utc::now()).to_std().unwrap_or_default();
+        let remaining =
+            std::time::Duration::try_from(expiry - Timestamp::now()).unwrap_or_default();
         tokio::time::sleep_until(tokio::time::Instant::now() + remaining).await;
         gate.commit().await.unwrap();
         assert!(matches!(
@@ -11214,7 +11233,7 @@ async fn history_lookups_match_every_spelling_of_a_victim() {
     let ctx = TestContext::new().await;
     let event = |victim: &str, id: &str| {
         let input: AttackEventInput = serde_json::from_value(serde_json::json!({
-            "event_id": id, "timestamp": chrono::Utc::now(), "source": "history",
+            "event_id": id, "timestamp": jiff::Timestamp::now(), "source": "history",
             "victim_ip": victim, "vector": "udp_flood",
         }))
         .unwrap();
@@ -11388,7 +11407,7 @@ async fn an_extending_source_cannot_unban_the_creators_mitigation_on_postgres() 
     };
     let event = |source: &str, id: &str, action: &str| {
         serde_json::json!({
-            "event_id": id, "timestamp": chrono::Utc::now(), "source": source,
+            "event_id": id, "timestamp": jiff::Timestamp::now(), "source": source,
             "victim_ip": "203.0.113.10", "vector": "udp_flood", "confidence": 0.9,
             "action": action,
         })
@@ -11427,7 +11446,7 @@ async fn an_extending_source_cannot_unban_the_creators_mitigation_on_postgres() 
         },
         "admin",
         &prefixd::domain::AccessWriter::LocalCli,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .unwrap();
@@ -11498,7 +11517,7 @@ async fn a_pending_detector_withdrawal_keeps_its_source_on_postgres() {
     };
     let event = |id: &str, action: &str| {
         serde_json::json!({
-            "event_id": id, "timestamp": chrono::Utc::now(), "source": "fastnetmon",
+            "event_id": id, "timestamp": jiff::Timestamp::now(), "source": "fastnetmon",
             "victim_ip": "203.0.113.10", "vector": "udp_flood", "confidence": 0.9,
             "action": action,
         })
@@ -11655,7 +11674,7 @@ async fn atomic_unban_targets(
         let m = inventory_mitigation(
             prefix,
             "atomic-pop",
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             MitigationStatus::Active,
         );
         ctx.repo.insert_mitigation(&m).await.unwrap();
@@ -11703,7 +11722,7 @@ async fn atomic_unban_empty_targets_keep_replay_lock_and_skip_inventory_postgres
     let unrelated = inventory_mitigation(
         "203.0.113.92/32",
         "atomic-pop",
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         MitigationStatus::Active,
     );
     ctx.repo.insert_mitigation(&unrelated).await.unwrap();
@@ -11828,7 +11847,7 @@ async fn atomic_unban_empty_http_replay_preserves_a_later_matching_mitigation_po
     let unrelated = inventory_mitigation(
         "203.0.113.91/32",
         "empty-unban-pop",
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         MitigationStatus::Active,
     );
     ctx.repo.insert_mitigation(&unrelated).await.unwrap();
@@ -11846,7 +11865,7 @@ async fn atomic_unban_empty_http_replay_preserves_a_later_matching_mitigation_po
     let post = |id: &str| {
         let app = app.clone();
         let body = serde_json::json!({
-            "event_id":id, "timestamp":chrono::Utc::now(), "source":"alertmanager",
+            "event_id":id, "timestamp":jiff::Timestamp::now(), "source":"alertmanager",
             "victim_ip":"203.0.113.90", "vector":"unknown", "action":"unban",
         })
         .to_string();
@@ -11879,7 +11898,7 @@ async fn atomic_unban_empty_http_replay_preserves_a_later_matching_mitigation_po
 
     let later_event = prefixd::domain::AttackEvent::from_input(
         serde_json::from_value(serde_json::json!({
-            "event_id":"later-ban", "timestamp":chrono::Utc::now(), "source":"alertmanager",
+            "event_id":"later-ban", "timestamp":jiff::Timestamp::now(), "source":"alertmanager",
             "victim_ip":"203.0.113.90", "vector":"udp_flood", "action":"ban",
         }))
         .unwrap(),
@@ -11888,7 +11907,7 @@ async fn atomic_unban_empty_http_replay_preserves_a_later_matching_mitigation_po
     let mut later = inventory_mitigation(
         "203.0.113.90/32",
         "empty-unban-pop",
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         MitigationStatus::Active,
     );
     later.triggering_event_id = later_event.event_id;
@@ -12142,7 +12161,7 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
             .header("content-type", "application/json")
             .body(Body::from(
                 serde_json::json!({
-                    "event_id": id, "timestamp": chrono::Utc::now(),
+                    "event_id": id, "timestamp": jiff::Timestamp::now(),
                     "source": "commit-race", "victim_ip": "203.0.113.10",
                     "vector": "udp_flood", "confidence": 0.9, "pps": 50000,
                     "top_dst_ports": [53], "action": action,
@@ -12356,7 +12375,7 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
         .header("content-type", "application/json")
         .body(Body::from(
             serde_json::json!({
-                "event_id": "newer-ban", "timestamp": chrono::Utc::now(),
+                "event_id": "newer-ban", "timestamp": jiff::Timestamp::now(),
                 "source": "commit-race", "victim_ip": "203.0.113.11",
                 "vector": "udp_flood", "confidence": 0.9, "pps": 90000,
                 "top_dst_ports": [123], "action": "ban",
@@ -12440,7 +12459,7 @@ async fn atomic_unban_rechecks_the_complete_snapshot_under_the_row_lock() {
                 changed.action_type = prefixd::domain::ActionType::Police;
                 changed.action_params.rate_bps = Some(1_000_000);
             }
-            "expiry" => changed.expires_at += chrono::Duration::seconds(60),
+            "expiry" => changed.expires_at += jiff::SignedDuration::from_secs(60),
             "last_event" => changed.last_event_id = uuid::Uuid::new_v4(),
             "origin_mode" => (),
             _ => unreachable!(),
@@ -12554,7 +12573,7 @@ struct HoldFixture {
     app: axum::Router,
     speaker: std::sync::Arc<CreationSpeaker>,
     clock: std::sync::Arc<prefixd::clock::ManualClock>,
-    start: chrono::DateTime<chrono::Utc>,
+    start: jiff::Timestamp,
 }
 
 fn hold_playbooks(ttl_seconds: u32) -> prefixd::config::Playbooks {
@@ -12581,7 +12600,7 @@ async fn hold_fixture_with(
     settings.mode = prefixd::config::OperationMode::Enforced;
     settings.bgp.mode = prefixd::config::BgpMode::Mock;
     settings.timers.unban_hold_seconds = hold_seconds;
-    let start = chrono::Utc::now();
+    let start = jiff::Timestamp::now();
     let clock = std::sync::Arc::new(prefixd::clock::ManualClock::new(start));
     let speaker = std::sync::Arc::new(CreationSpeaker::new(context.repo.clone(), 0));
     let state = prefixd::AppState::new(
@@ -12613,7 +12632,7 @@ async fn hold_fixture_with(
 fn hold_event_request(
     action: &str,
     external_id: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: jiff::Timestamp,
 ) -> Request<Body> {
     let payload = serde_json::json!({
         "event_id": external_id,
@@ -12638,7 +12657,7 @@ async fn hold_send_at(
     f: &HoldFixture,
     action: &str,
     external_id: &str,
-    timestamp: chrono::DateTime<chrono::Utc>,
+    timestamp: jiff::Timestamp,
 ) -> serde_json::Value {
     let response = f
         .app
@@ -12651,8 +12670,8 @@ async fn hold_send_at(
 }
 
 /// PostgreSQL timestamptz keeps microseconds; the injected clock has ns.
-fn db_time(time: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
-    chrono::SubsecRound::trunc_subsecs(time, 6)
+fn db_time(time: jiff::Timestamp) -> jiff::Timestamp {
+    jiff::Timestamp::from_microsecond(time.as_microsecond()).unwrap()
 }
 
 async fn hold_row(f: &HoldFixture, id: uuid::Uuid) -> prefixd::domain::Mitigation {
@@ -12672,8 +12691,8 @@ async fn unban_hold_defers_commits_persists_and_replay_reads_stored_targets_post
     let ban = hold_send_at(&f, "ban", "b1", f.start).await;
     assert_eq!(ban["status"], "accepted", "{ban}");
     let mitigation_id = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
-    let hold_deadline = f.start + chrono::Duration::seconds(300);
-    let ttl_deadline = f.start + chrono::Duration::seconds(600);
+    let hold_deadline = f.start + jiff::SignedDuration::from_secs(300);
+    let ttl_deadline = f.start + jiff::SignedDuration::from_secs(600);
 
     let ban_row = hold_row(&f, mitigation_id).await;
     assert_eq!(ban_row.unban_hold_until, Some(db_time(hold_deadline)));
@@ -12682,7 +12701,7 @@ async fn unban_hold_defers_commits_persists_and_replay_reads_stored_targets_post
     assert_eq!(f.speaker.adds.load(SeqCst), 1);
     assert_eq!(f.speaker.deletes.load(SeqCst), 0);
 
-    f.clock.advance(chrono::Duration::seconds(10));
+    f.clock.advance(jiff::SignedDuration::from_secs(10));
     let unban_at = f.clock.now();
     let unban = hold_send_at(&f, "unban", "u1", unban_at).await;
     assert_eq!(unban["status"], "unban_deferred", "{unban}");
@@ -12705,7 +12724,7 @@ async fn unban_hold_defers_commits_persists_and_replay_reads_stored_targets_post
     assert_eq!(deferred.deferred_at, db_time(unban_at));
     assert_eq!(deferred.reason, "Detector unban: hold-test");
 
-    let stored: (uuid::Uuid, uuid::Uuid, String, String, String, String, chrono::DateTime<chrono::Utc>) =
+    let stored: (uuid::Uuid, uuid::Uuid, String, String, String, String, jiff_sqlx::Timestamp) =
         sqlx::query_as(
             "SELECT deferred_unban_operation_id, deferred_unban_event_id, deferred_unban_source, \
              deferred_unban_actor_type, deferred_unban_actor, deferred_unban_reason, deferred_unban_at \
@@ -12721,7 +12740,7 @@ async fn unban_hold_defers_commits_persists_and_replay_reads_stored_targets_post
     assert_eq!(stored.3, "operator");
     assert_eq!(stored.4, "anonymous");
     assert_eq!(stored.5, "Detector unban: hold-test");
-    assert_eq!(stored.6, db_time(unban_at));
+    assert_eq!(stored.6.to_jiff(), db_time(unban_at));
 
     // The same transaction wrote the event's replay record and outcome.
     let (external, targets, deferred_ids, outcome, action): (
@@ -12959,7 +12978,7 @@ async fn operator_extend_clears_the_hold_deferral_postgres() {
     assert_eq!(ban["status"], "accepted", "{ban}");
     let mitigation_id = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
 
-    f.clock.advance(chrono::Duration::seconds(10));
+    f.clock.advance(jiff::SignedDuration::from_secs(10));
     let unban = hold_send_at(&f, "unban", "u1", f.clock.now()).await;
     assert_eq!(unban["status"], "unban_deferred", "{unban}");
     let deferred_row = hold_row(&f, mitigation_id).await;
@@ -12996,7 +13015,7 @@ async fn operator_extend_clears_the_hold_deferral_postgres() {
     );
     assert_eq!(
         extended["mitigation"]["unban_hold_until"],
-        hold_deadline.to_rfc3339(),
+        prefixd::time::rfc3339(hold_deadline),
         "an extension is not a ban and leaves the hold deadline alone"
     );
 
@@ -13086,7 +13105,7 @@ async fn without_hold_ban_unban_ban_causes_three_speaker_mutations_postgres() {
     );
     assert_eq!(f.speaker.adds.load(SeqCst), 1);
 
-    f.clock.advance(chrono::Duration::seconds(10));
+    f.clock.advance(jiff::SignedDuration::from_secs(10));
     let unban = hold_send_at(&f, "unban", "u1", f.clock.now()).await;
     assert_eq!(unban["status"], "withdrawn", "{unban}");
     let withdrawn = hold_row(&f, first).await;
@@ -13094,7 +13113,7 @@ async fn without_hold_ban_unban_ban_causes_three_speaker_mutations_postgres() {
     assert!(withdrawn.deferred_by.is_none());
     assert_eq!(f.speaker.deletes.load(SeqCst), 1);
 
-    f.clock.advance(chrono::Duration::seconds(5));
+    f.clock.advance(jiff::SignedDuration::from_secs(5));
     let second_ban = hold_send_at(&f, "ban", "b2", f.clock.now()).await;
     assert_eq!(second_ban["status"], "accepted", "{second_ban}");
     assert_ne!(second_ban["mitigation_id"], ban["mitigation_id"]);
@@ -13120,7 +13139,7 @@ async fn unban_hold_is_capped_by_ttl_and_never_raises_expiry_postgres() {
     let ban = hold_send_at(&f, "ban", "b1", f.start).await;
     assert_eq!(ban["status"], "accepted", "{ban}");
     let mitigation_id = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
-    let ttl_deadline = db_time(f.start + chrono::Duration::seconds(600));
+    let ttl_deadline = db_time(f.start + jiff::SignedDuration::from_secs(600));
     let ban_row = hold_row(&f, mitigation_id).await;
     assert_eq!(ban_row.expires_at, ttl_deadline);
     assert_eq!(
@@ -13129,7 +13148,7 @@ async fn unban_hold_is_capped_by_ttl_and_never_raises_expiry_postgres() {
         "the hold is capped at the ban's own expiry"
     );
 
-    f.clock.advance(chrono::Duration::seconds(10));
+    f.clock.advance(jiff::SignedDuration::from_secs(10));
     let unban = hold_send_at(&f, "unban", "u1", f.clock.now()).await;
     assert_eq!(unban["status"], "unban_deferred", "{unban}");
     let row = hold_row(&f, mitigation_id).await;
@@ -13153,7 +13172,7 @@ mod admission_retirement_tests {
     const START: &str = "2030-01-01T00:00:00.123456789Z";
     const LEASE_OWNER: &str = "prefixd.test-pop.0123456789abcdef";
 
-    fn start() -> chrono::DateTime<chrono::Utc> {
+    fn start() -> jiff::Timestamp {
         START.parse().unwrap()
     }
 
@@ -13185,7 +13204,7 @@ mod admission_retirement_tests {
         let playbooks = Playbooks::from_yaml(yaml).unwrap();
         let start = start();
         assert_ne!(
-            start.timestamp_subsec_nanos() % 1000,
+            start.subsec_nanosecond() % 1000,
             0,
             "the in-memory timestamp must carry nanoseconds PostgreSQL drops"
         );
@@ -13274,7 +13293,7 @@ mod admission_retirement_tests {
     fn detector_request(event_id: &str, ip: &str) -> Request<Body> {
         let payload = json!({
             "event_id": event_id,
-            "timestamp": chrono::Utc::now(),
+            "timestamp": jiff::Timestamp::now(),
             "source": "creation-test",
             "victim_ip": ip,
             "vector": "udp_flood",
@@ -13345,8 +13364,8 @@ mod admission_retirement_tests {
         let (id, row_status, created_at, updated_at): (
             uuid::Uuid,
             String,
-            chrono::DateTime<chrono::Utc>,
-            chrono::DateTime<chrono::Utc>,
+            jiff_sqlx::Timestamp,
+            jiff_sqlx::Timestamp,
         ) = sqlx::query_as(
             "SELECT mitigation_id, status, created_at, updated_at
              FROM mitigations WHERE victim_ip = $1",
@@ -13355,17 +13374,18 @@ mod admission_retirement_tests {
         .fetch_one(&context.pool)
         .await
         .unwrap();
+        let (created_at, updated_at) = (created_at.to_jiff(), updated_at.to_jiff());
         assert_eq!(row_status, "withdrawn", "{kind}/{detector}");
         let inserted = start();
         assert_eq!(
-            created_at.timestamp_micros(),
-            inserted.timestamp_micros(),
+            created_at.as_microsecond(),
+            inserted.as_microsecond(),
             "{kind}/{detector}"
         );
         assert_ne!(created_at, inserted, "{kind}/{detector}");
-        assert_eq!(created_at.timestamp_subsec_nanos() % 1000, 0);
+        assert_eq!(created_at.subsec_nanosecond() % 1000, 0);
         assert_eq!(
-            updated_at.timestamp_subsec_nanos() % 1000,
+            updated_at.subsec_nanosecond() % 1000,
             0,
             "{kind}/{detector}"
         );
@@ -13389,7 +13409,7 @@ mod admission_retirement_tests {
         .await
         .unwrap();
         assert_eq!(operations, (1, 1, false), "{kind}/{detector}");
-        let request_updated: chrono::DateTime<chrono::Utc> = sqlx::query_scalar(
+        let request_updated: jiff_sqlx::Timestamp = sqlx::query_scalar(
             "SELECT mitigation_updated_at FROM withdrawal_requests
              WHERE mitigation_id = $1 AND completed_at IS NOT NULL",
         )
@@ -13397,13 +13417,14 @@ mod admission_retirement_tests {
         .fetch_one(&context.pool)
         .await
         .unwrap();
+        let request_updated = request_updated.to_jiff();
         assert_eq!(
-            request_updated.timestamp_micros(),
-            inserted.timestamp_micros(),
+            request_updated.as_microsecond(),
+            inserted.as_microsecond(),
             "{kind}/{detector}: updated_at did not use the lifecycle clock"
         );
         assert_ne!(request_updated, inserted, "{kind}/{detector}");
-        assert_eq!(request_updated.timestamp_subsec_nanos() % 1000, 0);
+        assert_eq!(request_updated.subsec_nanosecond() % 1000, 0);
 
         let withdraw_audits: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT actor_type, actor_id, details_json FROM audit_log
@@ -13572,11 +13593,8 @@ mod admission_retirement_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            stored.updated_at.timestamp_micros(),
-            start.timestamp_micros()
-        );
-        assert_eq!(stored.updated_at.timestamp_subsec_nanos() % 1000, 0);
+        assert_eq!(stored.updated_at.as_microsecond(), start.as_microsecond());
+        assert_eq!(stored.updated_at.subsec_nanosecond() % 1000, 0);
         assert_ne!(stored.updated_at, start);
         sqlx::query(
             "UPDATE mitigations SET updated_at = updated_at + interval '1 microsecond'
@@ -13595,7 +13613,7 @@ mod admission_retirement_tests {
             "withdraw".into(),
             false,
             None,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             None,
         )
         .await
@@ -13874,7 +13892,7 @@ mod destination_chunks {
             unban_hold_seconds: 0,
             reason: "legacy port zero rule".into(),
         };
-        let start = now - chrono::Duration::seconds(120);
+        let start = now - jiff::SignedDuration::from_secs(120);
         let mut expired = Mitigation::from_intent_at(
             intent("203.0.113.12/32", 60),
             "203.0.113.12".into(),
@@ -14150,7 +14168,7 @@ mod destination_chunks {
         let id: Uuid = serde_json::from_value(original["mitigation_id"].clone()).unwrap();
         let owner = f.db.repo.get_mitigation(id).await.unwrap().unwrap();
         assert_eq!(owner.action_params.rate_bps, Some(10_000_000));
-        f.clock.advance(chrono::Duration::seconds(30));
+        f.clock.advance(jiff::SignedDuration::from_secs(30));
         let split = f.event("split", "ban", &[1, 2, 3, 4, 5, 6]).await;
         let rules = &split["rules"];
         assert_eq!(rules[0]["mitigation_id"], original["mitigation_id"]);
@@ -14167,7 +14185,7 @@ mod destination_chunks {
         let extended = f.db.repo.get_mitigation(id).await.unwrap().unwrap();
         assert_eq!(
             extended.expires_at,
-            owner.expires_at + chrono::Duration::seconds(30)
+            owner.expires_at + jiff::SignedDuration::from_secs(30)
         );
         assert_eq!(extended.triggering_event_id, owner.triggering_event_id);
         assert_eq!(extended.last_event_id.to_string(), again["event_id"]);

@@ -521,7 +521,7 @@ pub async fn run_readable_contract(speaker: &dyn FlowSpecAnnouncer) -> Result<()
     // An add at its mitigation's expiry never reaches the speaker.
     let expired = AddAuth::new(
         super::authority::turn(),
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
         &prefixd::clock::SystemClock,
     );
     for (rule, result) in [

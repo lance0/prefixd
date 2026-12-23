@@ -753,7 +753,7 @@ impl PeerObserver for GoBgpAnnouncer {
                         if uptime.seconds <= 0 {
                             return None;
                         }
-                        let now = chrono::Utc::now().timestamp_micros() as f64 / 1_000_000.0;
+                        let now = jiff::Timestamp::now().as_microsecond() as f64 / 1_000_000.0;
                         let then =
                             uptime.seconds as f64 + f64::from(uptime.nanos) / 1_000_000_000.0;
                         (now >= then).then_some(now - then)

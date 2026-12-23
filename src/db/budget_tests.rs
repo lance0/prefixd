@@ -556,7 +556,7 @@ async fn withdrawal_server_statement_timeout_is_logged_once() {
             "withdraw".into(),
             true,
             None,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
             None,
         ),
     )

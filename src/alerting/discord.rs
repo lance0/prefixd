@@ -78,7 +78,7 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         "color": alert.severity.color_hex(),
         "fields": fields,
         "footer": {"text": "prefixd"},
-        "timestamp": alert.timestamp.to_rfc3339(),
+        "timestamp": crate::time::rfc3339(alert.timestamp),
     });
 
     let mut payload = serde_json::json!({

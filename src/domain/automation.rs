@@ -1,6 +1,6 @@
 //! Pause of automatic mitigations per POP (ADR 039).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 use sqlx::FromRow;
 use utoipa::ToSchema;
@@ -13,7 +13,8 @@ pub struct AutomationControl {
     pub paused: bool,
     /// Changes on every pause and every resume.
     pub revision: i64,
-    pub paused_at: Option<DateTime<Utc>>,
+    #[sqlx(try_from = "crate::time::NullableColumn")]
+    pub paused_at: Option<Timestamp>,
     pub paused_by: Option<String>,
     pub reason: Option<String>,
 }
@@ -65,5 +66,6 @@ pub struct PausedEvent {
     pub source: String,
     pub victim_ip: String,
     pub vector: String,
-    pub ingested_at: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub ingested_at: Timestamp,
 }

@@ -241,7 +241,7 @@ pub async fn reload_config(
                 observe_switches: report_switches(report.observe_switches, &[], live.as_deref()),
                 observe_switches_incomplete: report.observe_switches_incomplete,
                 warnings: report.warnings,
-                timestamp: chrono::Utc::now().to_rfc3339(),
+                timestamp: crate::time::rfc3339(jiff::Timestamp::now()),
             })
             .into_response())
         }
@@ -359,12 +359,11 @@ pub async fn get_config_settings(
     });
 
     // Settings are immutable after startup; compute startup wall-clock time
-    let started_at = chrono::Utc::now()
-        - chrono::Duration::from_std(state.start_time.elapsed()).unwrap_or_default();
+    let started_at = jiff::Timestamp::now() - state.start_time.elapsed();
 
     Ok(Json(ConfigSettingsResponse {
         settings,
-        loaded_at: started_at.to_rfc3339(),
+        loaded_at: crate::time::rfc3339(started_at),
     }))
 }
 
@@ -402,7 +401,7 @@ pub async fn get_config_inventory(
         .sum();
     drop(inventory);
 
-    let loaded_at = state.inventory_loaded_at.read().await.to_rfc3339();
+    let loaded_at = crate::time::rfc3339(*state.inventory_loaded_at.read().await);
 
     Ok(Json(ConfigInventoryResponse {
         total_customers,
@@ -455,7 +454,7 @@ pub async fn get_config_playbooks(
         .playbooks;
     let total_playbooks = playbooks.len();
     let revision = playbooks_guard.revision.clone();
-    let loaded_at = state.playbooks_loaded_at.read().await.to_rfc3339();
+    let loaded_at = crate::time::rfc3339(*state.playbooks_loaded_at.read().await);
     drop(playbooks_guard);
 
     Ok(Json(ConfigPlaybooksResponse {
@@ -627,7 +626,7 @@ pub async fn update_playbooks(
         return Ok(Json(ConfigPlaybooksResponse {
             total_playbooks: running.playbooks.len(),
             playbooks: running.with_explicit_modes().playbooks,
-            loaded_at: loaded_at.to_rfc3339(),
+            loaded_at: crate::time::rfc3339(loaded_at),
             revision,
             observe_switches,
             warnings,
@@ -674,7 +673,7 @@ pub async fn update_playbooks(
         &playbooks_path,
     );
     let revision = playbooks_guard.revision.clone();
-    let loaded_at = chrono::Utc::now();
+    let loaded_at = jiff::Timestamp::now();
     *state.playbooks_loaded_at.write().await = loaded_at;
     drop(playbooks_guard);
     new_playbooks.log_warnings(&state.settings, &*state.inventory.read().await);
@@ -705,7 +704,7 @@ pub async fn update_playbooks(
     Ok(Json(ConfigPlaybooksResponse {
         total_playbooks: new_playbooks.playbooks.len(),
         playbooks: new_playbooks.with_explicit_modes().playbooks,
-        loaded_at: loaded_at.to_rfc3339(),
+        loaded_at: crate::time::rfc3339(loaded_at),
         revision,
         observe_switches,
         warnings,
@@ -869,7 +868,7 @@ pub async fn update_alerting_config(
     alerting_guard.value = alerting_guard.value.reconfigured(new_config.clone());
     state.record_config_write("alerting", &mut alerting_guard, &bytes, &alerting_path);
     let revision = alerting_guard.revision.clone();
-    let loaded_at = chrono::Utc::now();
+    let loaded_at = jiff::Timestamp::now();
     *state.alerting_loaded_at.write().await = loaded_at;
     drop(alerting_guard);
 
@@ -976,7 +975,7 @@ pub async fn get_correlation_config(
 
     let config = state.correlation_config.read().await;
     let revision = config.revision.clone();
-    let loaded_at = state.correlation_loaded_at.read().await.to_rfc3339();
+    let loaded_at = crate::time::rfc3339(*state.correlation_loaded_at.read().await);
 
     Ok(Json(ConfigCorrelationResponse {
         config: config.value.redacted(),
@@ -1066,7 +1065,7 @@ pub async fn update_correlation_config(
         if ended == Some(loaded_at) || turned_on.is_empty() {
             break guard;
         }
-        let off_at = chrono::Utc::now();
+        let off_at = jiff::Timestamp::now();
         // Not under the guard: every ban reads this configuration. The checks
         // above then run again.
         drop(guard);
@@ -1095,7 +1094,7 @@ pub async fn update_correlation_config(
         &correlation_path,
     );
     let revision = correlation_guard.revision.clone();
-    let loaded_at = chrono::Utc::now();
+    let loaded_at = jiff::Timestamp::now();
     *state.correlation_loaded_at.write().await = loaded_at;
     drop(correlation_guard);
 
@@ -1119,7 +1118,7 @@ pub async fn update_correlation_config(
     // Return redacted config
     Ok(Json(ConfigCorrelationResponse {
         config: new_config.redacted(),
-        loaded_at: loaded_at.to_rfc3339(),
+        loaded_at: crate::time::rfc3339(loaded_at),
         revision,
     })
     .into_response())
@@ -1153,7 +1152,7 @@ mod tests {
                 username: "admin".into(),
                 password_hash: Default::default(),
                 role: OperatorRole::Admin,
-                created_at: chrono::Utc::now(),
+                created_at: jiff::Timestamp::now(),
                 created_by: None,
                 last_login_at: None,
             },

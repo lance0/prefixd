@@ -196,7 +196,7 @@ async fn doctor_authentication_is_local_and_does_not_stamp_tokens() {
         },
         "admin",
         &prefixd::domain::AccessWriter::LocalCli,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .unwrap();
@@ -429,7 +429,7 @@ async fn ingest_tokens_reach_only_the_ingest_routes() {
     ));
     let event = json!({
         "source": "fastnetmon", "victim_ip": "203.0.113.10", "vector": "udp_flood",
-        "timestamp": chrono::Utc::now(), "pps": 50000, "top_dst_ports": [53],
+        "timestamp": jiff::Timestamp::now(), "pps": 50000, "top_dst_ports": [53],
         "confidence": 0.9, "event_id": "ingest-sweep"
     });
     let corroborator = json!({"source": "fastnetmon"});
@@ -523,7 +523,7 @@ async fn audit_filters_preserve_database_wide_operator_access() {
                     },
                     "admin",
                     &prefixd::domain::AccessWriter::LocalCli,
-                    chrono::Utc::now(),
+                    jiff::Timestamp::now(),
                 )
                 .await
                 .unwrap();
@@ -1042,7 +1042,7 @@ async fn bearer_replaces_the_session_and_other_schemes_fall_through() {
         fixture.repo.as_ref(),
         "revoked-one",
         "admin",
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .unwrap();
@@ -1365,7 +1365,7 @@ async fn pop_bound_tokens_work_only_on_their_pop() {
             },
             "admin",
             &prefixd::domain::AccessWriter::LocalCli,
-            chrono::Utc::now(),
+            jiff::Timestamp::now(),
         )
         .await
         .unwrap();
@@ -1451,7 +1451,7 @@ async fn pause_needs_an_admin_of_this_pop_in_every_auth_mode() {
         },
         "admin",
         &prefixd::domain::AccessWriter::LocalCli,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .unwrap();
@@ -1683,16 +1683,16 @@ async fn seeded_token_secrets_never_leave_the_create_response() {
     .await;
     // An already expired token, stored directly: creation refuses a past expiry.
     let (expired, hash) = prefixd::auth::token::generate().unwrap();
-    let now = chrono::Utc::now();
+    let now = jiff::Timestamp::now();
     let record = prefixd::domain::ApiToken {
         token_id: uuid::Uuid::new_v4(),
         name: "expired".into(),
         scope: TokenScope::Operator,
         source: None,
         pop: None,
-        created_at: now - chrono::Duration::hours(2),
+        created_at: now - jiff::SignedDuration::from_hours(2),
         created_by: "admin".into(),
-        expires_at: Some(now - chrono::Duration::hours(1)),
+        expires_at: Some(now - jiff::SignedDuration::from_hours(1)),
         last_used_at: None,
         revoked_at: None,
         revoked_by: None,
@@ -2434,7 +2434,7 @@ async fn peer_sessions_projection_requires_viewer_privilege() {
         },
         "admin",
         &prefixd::domain::AccessWriter::LocalCli,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .unwrap();
@@ -2502,7 +2502,7 @@ fn credential_created_token_redacts_debug_without_changing_issuance() {
         scope: TokenScope::Admin,
         source: None,
         pop: None,
-        created_at: chrono::Utc::now(),
+        created_at: jiff::Timestamp::now(),
         created_by: "admin".into(),
         expires_at: None,
         last_used_at: None,
@@ -2574,15 +2574,15 @@ async fn rotate_token_requires_an_explicit_expiry_and_forbids_binding_overrides(
 
 #[tokio::test]
 async fn rotate_token_preserves_detector_identity_and_independent_deadlines() {
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use prefixd::auth::token::verify;
     use prefixd::error::{PrefixdError, UnauthorizedCause};
 
     let f = fixture(AuthMode::Credentials);
     let admin = login(&f.app, &f.repo, "admin", OperatorRole::Admin).await;
     let headers = [("cookie", admin.as_str())];
-    let first = Utc::now() + Duration::hours(1);
-    let second = first + Duration::hours(1);
+    let first = Timestamp::now() + SignedDuration::from_hours(1);
+    let second = first + SignedDuration::from_hours(1);
     let original = json!({"name":"old","scope":"ingest","source":"fastnetmon",
                           "pop":"test-pop","expires_at":first});
     let (status, _, body) = send(&f.app, "POST", "/v1/tokens", &headers, Some(&original)).await;
@@ -2597,7 +2597,9 @@ async fn rotate_token_preserves_detector_identity_and_independent_deadlines() {
     let repo = f.repo.as_ref();
     for record in [&old, &new] {
         let secret = record["token"].as_str().unwrap().as_bytes();
-        let token = verify(repo, secret, "test-pop", Utc::now()).await.unwrap();
+        let token = verify(repo, secret, "test-pop", Timestamp::now())
+            .await
+            .unwrap();
         assert_eq!(token.scope, TokenScope::Ingest);
         assert_eq!(token.source.as_deref(), Some("fastnetmon"));
         assert_eq!(token.pop.as_deref(), Some("test-pop"));
@@ -2614,14 +2616,14 @@ async fn rotate_token_preserves_detector_identity_and_independent_deadlines() {
     let (status, _, _) = send(&f.app, "POST", "/v1/tokens/old/revoke", &headers, None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(
-        verify(repo, replacement, "test-pop", Utc::now())
+        verify(repo, replacement, "test-pop", Timestamp::now())
             .await
             .is_ok()
     );
     let (status, _, _) = send(&f.app, "POST", "/v1/tokens/new/revoke", &headers, None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(matches!(
-        verify(repo, replacement, "test-pop", Utc::now()).await,
+        verify(repo, replacement, "test-pop", Timestamp::now()).await,
         Err(PrefixdError::Unauthorized {
             cause: UnauthorizedCause::TokenRevoked,
             ..

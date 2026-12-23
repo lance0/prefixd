@@ -158,7 +158,7 @@ pub(super) fn publish(state: &AppState, turn: &Turn, update: impl FnOnce(&mut Sn
                     ..Default::default()
                 };
             }
-            update(&mut snapshot, state.clock.now().timestamp());
+            update(&mut snapshot, state.clock.now().as_second());
         }
     });
 }
@@ -631,7 +631,7 @@ impl IncidentEvaluator {
             .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3600))
         {
             self.last_cleanup = Some(now);
-            let cutoff = state.clock.now() - chrono::Duration::days(30);
+            let cutoff = state.clock.now() - jiff::SignedDuration::from_hours(24 * 30);
             if let Err(error) = state
                 .repo
                 .delete_resolved_operations_incidents(
@@ -699,7 +699,7 @@ fn broadcast_incident(state: &AppState, incident: &OperationsIncident, status: &
 fn signals_for(state: &AppState, snapshot: &Snapshot) -> IncidentSignals {
     let first_pass = snapshot.reconciliation.is_some();
     let freshness = freshness(state);
-    let now_unix = state.clock.now().timestamp();
+    let now_unix = state.clock.now().as_second();
     let withdrawal_read = snapshot.sample_success == Some(true)
         && snapshot.backlog.is_some_and(|backlog| {
             now_unix.saturating_sub(backlog.timestamp) <= 60 && backlog.oldest_seconds.is_some()
@@ -897,7 +897,7 @@ async fn observe_token_expiry(state: &AppState, turn: &Turn) {
             snapshot.token_expiry_ok = Some(counts.is_some());
             if let Some(counts) = counts {
                 snapshot.token_expiry = Some(TokenExpirySample {
-                    timestamp: now.timestamp(),
+                    timestamp: now.as_second(),
                     counts,
                 });
             }
@@ -954,7 +954,7 @@ mod incident_evaluator_tests {
     use crate::db::RepositoryTrait;
     use crate::db::postgres_server::EVENT_WAIT;
     use crate::domain::OperationsIncident;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     #[tokio::test(start_paused = true)]
     async fn deadline_cause_incident_reread() {
@@ -1027,8 +1027,8 @@ mod incident_evaluator_tests {
                 incident_id: id,
                 pop: "pop-a".into(),
                 causes,
-                opened_at: Utc::now(),
-                updated_at: Utc::now(),
+                opened_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
                 resolved_at: None,
             },
             opened: true,
@@ -1185,8 +1185,8 @@ mod incident_evaluator_tests {
             incident_id: id,
             pop: "pop-a".into(),
             causes: vec![CAUSE_RECONCILIATION_FAILING.into()],
-            opened_at: Utc::now(),
-            updated_at: Utc::now(),
+            opened_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
             resolved_at: None,
         }));
         let t0 = Instant::now();
@@ -1268,7 +1268,7 @@ mod incident_evaluator_tests {
             reconciliation: Some(stream(0)),
             sample_success: Some(true),
             backlog: Some(BacklogSample {
-                timestamp: state.clock.now().timestamp(),
+                timestamp: state.clock.now().as_second(),
                 pending: 0,
                 oldest_seconds: Some(0.0),
             }),

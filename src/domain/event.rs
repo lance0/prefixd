@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use std::net::IpAddr;
@@ -132,7 +132,8 @@ where
 pub struct AttackEventInput {
     #[serde(default)]
     pub event_id: Option<String>,
-    pub timestamp: DateTime<Utc>,
+    #[serde(deserialize_with = "crate::time::deserialize_report")]
+    pub timestamp: Timestamp,
     pub source: String,
     /// Host address, or a canonical CIDR for an opted-in detector prefix event.
     pub victim_ip: String,
@@ -306,8 +307,10 @@ pub struct AttackEvent {
     pub event_id: Uuid,
     pub external_event_id: Option<String>,
     pub source: String,
-    pub event_timestamp: DateTime<Utc>,
-    pub ingested_at: DateTime<Utc>,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub event_timestamp: Timestamp,
+    #[sqlx(try_from = "jiff_sqlx::Timestamp")]
+    pub ingested_at: Timestamp,
     pub victim_ip: String,
     pub vector: String,
     pub protocol: Option<i32>,
@@ -597,7 +600,7 @@ impl AttackEvent {
             external_event_id: input.event_id,
             source: input.source,
             event_timestamp: input.timestamp,
-            ingested_at: Utc::now(),
+            ingested_at: Timestamp::now(),
             victim_ip,
             vector: input.vector.to_string(),
             protocol,

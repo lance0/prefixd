@@ -95,7 +95,7 @@ pub(crate) fn check_candidates(
         } else {
             limits.validate_rule(intent, false)?;
             guardrails::validate_total_lifetime(
-                chrono::Duration::seconds(intent.ttl_seconds.into()),
+                jiff::SignedDuration::from_secs(intent.ttl_seconds.into()),
                 settings.guardrails.max_lifetime_seconds,
             )?;
         }

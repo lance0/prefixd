@@ -204,7 +204,7 @@ pub struct Alert {
     pub title: String,
     pub message: String,
     pub source: String,
-    pub timestamp: chrono::DateTime<chrono::Utc>,
+    pub timestamp: jiff::Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mitigation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -232,9 +232,9 @@ pub struct Alert {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub causes_text: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opened_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub opened_at: Option<jiff::Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub resolved_at: Option<jiff::Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actor_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -362,7 +362,7 @@ impl Alert {
             title: "Test Alert".into(),
             message: "This is a test alert from prefixd".into(),
             source: "prefixd".into(),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             mitigation_id: Some(format!("prefixd-test-{}", uuid::Uuid::new_v4())),
             victim_ip: Some("203.0.113.1".into()),
             customer_id: Some("test_customer".into()),
@@ -381,7 +381,7 @@ impl Alert {
             title: String::new(),
             message: String::new(),
             source: "prefixd".into(),
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             mitigation_id: None,
             victim_ip: None,
             customer_id: None,
@@ -2196,10 +2196,10 @@ fn provider_details(alert: &Alert, mut put: impl FnMut(&'static str, serde_json:
         put("causes", alert.causes_text.join(", ").into());
     }
     if let Some(opened_at) = alert.opened_at {
-        put("opened_at", opened_at.to_rfc3339().into());
+        put("opened_at", crate::time::rfc3339(opened_at).into());
     }
     if let Some(resolved_at) = alert.resolved_at {
-        put("resolved_at", resolved_at.to_rfc3339().into());
+        put("resolved_at", crate::time::rfc3339(resolved_at).into());
     }
 }
 
@@ -3234,7 +3234,7 @@ mod tests {
         m.origin_mode = None;
         m.mitigation_id = uuid::Uuid::nil();
         let mut alert = Alert::mitigation_created(&m, &CreationActor::Operator("alice".into()));
-        alert.timestamp = chrono::DateTime::UNIX_EPOCH;
+        alert.timestamp = jiff::Timestamp::UNIX_EPOCH;
         let legacy = r#"{"event_type":"mitigation.created","severity":"warning","title":"Mitigation Created","message":"discard mitigation for 203.0.113.10 (udp_flood) in iad1","source":"prefixd","timestamp":"1970-01-01T00:00:00Z","mitigation_id":"00000000-0000-0000-0000-000000000000","victim_ip":"203.0.113.10","customer_id":"cust_example","vector":"udp_flood","action_type":"discard","pop":"iad1"}"#;
         let old: Alert = serde_json::from_str(legacy).unwrap();
         assert_eq!(serde_json::to_string(&old).unwrap(), legacy);
@@ -4916,7 +4916,7 @@ mod tests {
     async fn reload_orders_resolve_after_held_trigger_and_stops_retry() {
         let incident = operations_incident(false);
         let recovery = crate::domain::OperationsIncident {
-            resolved_at: Some(chrono::Utc::now()),
+            resolved_at: Some(jiff::Timestamp::now()),
             ..incident.clone()
         };
         for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
@@ -5513,7 +5513,7 @@ mod tests {
     }
 
     fn operations_incident(resolved: bool) -> crate::domain::OperationsIncident {
-        let opened_at = chrono::Utc::now();
+        let opened_at = jiff::Timestamp::now();
         crate::domain::OperationsIncident {
             incident_id: uuid::Uuid::new_v4(),
             pop: "pop-a".into(),
@@ -5523,7 +5523,7 @@ mod tests {
             ],
             opened_at,
             updated_at: opened_at,
-            resolved_at: resolved.then(chrono::Utc::now),
+            resolved_at: resolved.then(jiff::Timestamp::now),
         }
     }
 
@@ -5656,7 +5656,7 @@ mod tests {
     async fn operations_incident_pairs_by_incident_id_at_pagerduty_and_opsgenie() {
         let degraded_incident = operations_incident(false);
         let recovered_incident = crate::domain::OperationsIncident {
-            resolved_at: Some(chrono::Utc::now()),
+            resolved_at: Some(jiff::Timestamp::now()),
             ..degraded_incident.clone()
         };
         let id = degraded_incident.incident_id.to_string();

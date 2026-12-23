@@ -51,7 +51,7 @@ pub async fn mint_token(
         request,
         "fixture",
         &prefixd::domain::AccessWriter::LocalCli,
-        chrono::Utc::now(),
+        jiff::Timestamp::now(),
     )
     .await
     .expect("mint a fixture token")

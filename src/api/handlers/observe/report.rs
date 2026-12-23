@@ -42,7 +42,7 @@ pub struct ObservedRulesResponse {
     has_more: bool,
     /// When the oldest stored row of this POP was observed, whatever the filters.
     /// Older ones were removed. Null when none is stored.
-    oldest_kept: Option<DateTime<Utc>>,
+    oldest_kept: Option<Timestamp>,
     /// What no result covers. `would_apply` is not proof that a rule would
     /// install or stop an attack.
     not_checked: &'static [&'static str],
@@ -168,8 +168,8 @@ pub struct TotalsQuery {
 #[derive(Serialize, ToSchema)]
 pub struct TotalsResponse {
     pop: String,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: Timestamp,
+    end: Timestamp,
     #[serde(flatten)]
     totals: ObservedTotals,
     not_checked: Vec<&'static str>,
@@ -206,18 +206,18 @@ pub async fn observed_totals(
     {
         return refuse("invalid playbook filter; expected 1 to 128 bytes without NUL");
     }
-    let parse = |value: Option<&str>| {
-        value
-            .map(DateTime::parse_from_rfc3339)
-            .transpose()
-            .map(|date| date.map(|d| d.to_utc()))
+    // `None` for text that is not a time, `Some(None)` without a bound.
+    let parse = |value: Option<&str>| match value {
+        Some(text) => crate::time::parse_rfc3339(text).map(Some),
+        None => Some(None),
     };
-    let (Ok(start), Ok(end)) = (parse(query.start.as_deref()), parse(query.end.as_deref())) else {
+    let (Some(start), Some(end)) = (parse(query.start.as_deref()), parse(query.end.as_deref()))
+    else {
         return refuse("expected RFC3339 timestamps");
     };
     let now = state.clock.now();
     let end = end.unwrap_or(now);
-    let start = start.unwrap_or_else(|| end - chrono::Duration::days(7));
+    let start = start.unwrap_or_else(|| end - jiff::SignedDuration::from_hours(24 * 7));
     if start >= end {
         return refuse("start must precede end");
     }

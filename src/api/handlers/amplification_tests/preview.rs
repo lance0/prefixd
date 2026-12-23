@@ -52,7 +52,7 @@ async fn parity(f: &Fixture, mut event: Value) -> Value {
     let policy = &report["policy"];
     assert_eq!(policy["status"], "selected", "{report}");
     assert_eq!(policy["code"], Value::Null, "{report}");
-    event["timestamp"] = json!(chrono::Utc::now());
+    event["timestamp"] = json!(jiff::Timestamp::now());
     let admitted = post(f, "/v1/events", event, StatusCode::ACCEPTED).await;
     let ids = admitted["mitigation_ids"].as_array().unwrap();
     assert!(!ids.is_empty(), "{admitted}");
@@ -67,8 +67,8 @@ async fn parity(f: &Fixture, mut event: Value) -> Value {
                 "match_criteria":row.match_criteria,
                 "action_type":row.action_type,
                 "rate_bps":row.action_params.rate_bps,
-                "ttl_seconds":(row.expires_at - row.created_at).num_seconds(),
-                "unban_hold_seconds":row.unban_hold_until.map_or(0, |until| (until-row.created_at).num_seconds()),
+                "ttl_seconds":(row.expires_at - row.created_at).as_secs(),
+                "unban_hold_seconds":row.unban_hold_until.map_or(0, |until| (until-row.created_at).as_secs()),
                 "check":"passed",
                 "code":null,
             })
@@ -98,7 +98,7 @@ async fn outgoing_only_preview_and_resend() {
         post(&f, "/v1/events/preview", body, StatusCode::BAD_REQUEST).await;
     }
     assert_eq!(f.repo.write_attempts(), 0);
-    e["timestamp"] = json!(chrono::Utc::now());
+    e["timestamp"] = json!(jiff::Timestamp::now());
     e["event_id"] = json!("outgoing-one");
     let first = post(&f, "/v1/events", e.clone(), StatusCode::ACCEPTED).await;
     assert_eq!(first["status"], "outgoing_only");
@@ -404,7 +404,7 @@ async fn static_refusals_and_prefix_conflict() {
     let conflict = preview(&f, &event).await;
     assert_eq!(conflict["inventory"]["status"], "prefix_conflict");
     let mut ban = event.clone();
-    ban["timestamp"] = json!(chrono::Utc::now());
+    ban["timestamp"] = json!(jiff::Timestamp::now());
     let refused = post(&f, "/v1/events", ban, StatusCode::BAD_REQUEST).await;
     assert_eq!(refused["code"], "validation_failed");
     assert_eq!(conflict["policy"]["code"], refused["code"]);
@@ -527,7 +527,7 @@ async fn disjoint_ports_and_no_match_never_widen() {
         let p = &preview(&f, &event).await["policy"];
         assert_eq!(p["status"], status);
         assert_eq!(p["rules"], json!([]));
-        event["timestamp"] = json!(chrono::Utc::now());
+        event["timestamp"] = json!(jiff::Timestamp::now());
         let answer = post(&f, "/v1/events", event, http).await;
         if status == "refused" {
             assert_eq!(p["code"], "no_allowed_ports");
@@ -553,7 +553,7 @@ fn checks(report: &Value) -> Vec<(&str, Option<&str>)> {
 }
 
 async fn ban_route(f: &Fixture, mut event: Value, status: StatusCode) -> Value {
-    event["timestamp"] = json!(chrono::Utc::now());
+    event["timestamp"] = json!(jiff::Timestamp::now());
     post(f, "/v1/events", event, status).await
 }
 

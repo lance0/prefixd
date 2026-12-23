@@ -17,7 +17,7 @@ use crate::domain::{
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -37,7 +37,7 @@ struct PgFixture {
     repo: Arc<Repository>,
     speaker: Arc<FaultyBlackholes>,
     app: Router,
-    start: DateTime<Utc>,
+    start: Timestamp,
 }
 
 fn playbooks(observe: bool) -> Playbooks {
@@ -98,7 +98,7 @@ async fn pg_fixture(observe: bool) -> PgFixture {
     let repo = Arc::new(Repository::new(pool.clone()));
     let repo_view: Arc<dyn RepositoryTrait> = repo.clone();
     let speaker = Arc::new(FaultyBlackholes::default());
-    let start = Utc::now();
+    let start = Timestamp::now();
     let clock = Arc::new(ManualClock::new(start));
     let state = crate::AppState::new(
         settings,
@@ -126,7 +126,7 @@ async fn pg_fixture(observe: bool) -> PgFixture {
 fn event_request_for(source: &str, action: &str, external_id: &str) -> Request<Body> {
     let payload = json!({
         "event_id": (!external_id.is_empty()).then_some(external_id),
-        "timestamp": Utc::now(),
+        "timestamp": Timestamp::now(),
         "source": source,
         "victim_ip": LATE_VICTIM,
         "vector": "udp_flood",

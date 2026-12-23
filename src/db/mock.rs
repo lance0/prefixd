@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use uuid::Uuid;
@@ -33,7 +33,7 @@ struct MockSpeakerBindings {
 struct StoredAttack {
     mode: crate::config::OperationMode,
     refused: i32,
-    ended: Option<(DateTime<Utc>, crate::domain::AttackEnd)>,
+    ended: Option<(Timestamp, crate::domain::AttackEnd)>,
 }
 
 struct StoredUnban {
@@ -331,7 +331,7 @@ type MockGroupEventLink = (
     bool,
     Option<String>,
     Option<f32>,
-    Option<chrono::DateTime<chrono::Utc>>,
+    Option<jiff::Timestamp>,
 );
 
 /// PostgreSQL's `inet &&`.
@@ -348,7 +348,7 @@ fn safelist_overlaps(prefix: &str, target: &str) -> Result<bool> {
 }
 
 /// `live_rule_sql!` of the PostgreSQL repository.
-fn is_live(rule: &Mitigation, withdrawals: &[WithdrawalRequest], now: DateTime<Utc>) -> bool {
+fn is_live(rule: &Mitigation, withdrawals: &[WithdrawalRequest], now: Timestamp) -> bool {
     rule.is_active()
         && rule.expires_at > now
         && !withdrawals.iter().any(|request| {
@@ -389,7 +389,7 @@ impl MockRepository {
         ban: &AttackEvent,
         events: &[AttackEvent],
         unbans: &HashMap<Uuid, StoredUnban>,
-    ) -> Option<(DateTime<Utc>, crate::domain::AttackEnd)> {
+    ) -> Option<(Timestamp, crate::domain::AttackEnd)> {
         attack.ended.or_else(|| {
             Self::own_unban(ban, events, unbans)
                 .map(|unban| (unban.ingested_at, crate::domain::AttackEnd::Unban))
@@ -418,7 +418,7 @@ impl MockRepository {
     fn end_matching(
         &self,
         end: crate::domain::AttackEnd,
-        at: DateTime<Utc>,
+        at: Timestamp,
         ends: impl Fn(&AttackEvent) -> bool,
     ) {
         let events = self.events.lock().unwrap();
@@ -550,7 +550,7 @@ impl MockRepository {
             scope,
             source: source.map(Into::into),
             pop: None,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             created_by: "fixture".into(),
             expires_at: None,
             last_used_at: None,
@@ -784,7 +784,7 @@ impl MockRepository {
     #[cfg(test)]
     pub(crate) fn age_events(&self, seconds: i64) {
         for event in self.events.lock().unwrap().iter_mut() {
-            event.ingested_at -= chrono::Duration::seconds(seconds);
+            event.ingested_at -= jiff::SignedDuration::from_secs(seconds);
         }
     }
 
@@ -1175,7 +1175,7 @@ impl RepositoryTrait for MockRepository {
                 limit,
             )?;
         }
-        let since = Utc::now() - super::repository::NEW_MITIGATION_WINDOW;
+        let since = Timestamp::now() - super::repository::NEW_MITIGATION_WINDOW;
         let new_profile = diversions
             .iter()
             .filter(|row| {
@@ -1473,7 +1473,7 @@ impl RepositoryTrait for MockRepository {
                 targets,
                 &[],
                 &ids,
-                chrono::Utc::now(),
+                jiff::Timestamp::now(),
                 None,
                 None,
             )
@@ -1498,7 +1498,7 @@ impl RepositoryTrait for MockRepository {
         targets: &[crate::domain::PreparedDetectorWithdrawal],
         deferrals: &[crate::domain::PreparedDetectorDeferral],
         target_ids: &[Uuid],
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
         ends: Option<&crate::domain::ObservedUnban>,
     ) -> Result<crate::domain::UnbanPlanOutcome> {
@@ -1791,7 +1791,7 @@ impl RepositoryTrait for MockRepository {
         &self,
         pop: &str,
         scope: crate::domain::AttackScope<'_>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Result<Vec<crate::domain::AttackRow>> {
         #[cfg(test)]
         pause_once(&self.before_attack_read).await;
@@ -1884,14 +1884,14 @@ impl RepositoryTrait for MockRepository {
     async fn end_aged_attacks(
         &self,
         pop: &str,
-        max_age: chrono::TimeDelta,
-        now: DateTime<Utc>,
+        max_age: jiff::SignedDuration,
+        now: Timestamp,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         let old = self
             .attacks(
                 pop,
-                crate::domain::AttackScope::OpenAfter(DateTime::UNIX_EPOCH),
+                crate::domain::AttackScope::OpenAfter(Timestamp::UNIX_EPOCH),
                 now,
             )
             .await?;
@@ -1912,8 +1912,8 @@ impl RepositoryTrait for MockRepository {
         &self,
         pop: &str,
         policy: &crate::domain::AttackPolicy,
-        since: DateTime<Utc>,
-        now: DateTime<Utc>,
+        since: Timestamp,
+        now: Timestamp,
         limit: u32,
     ) -> Result<(u64, Vec<crate::domain::LostRule>)> {
         let mitigations = self.mitigations.lock().unwrap();
@@ -2140,7 +2140,7 @@ impl RepositoryTrait for MockRepository {
             pop: pop.into(),
             paused,
             revision: before.revision + 1,
-            paused_at: paused.then(Utc::now),
+            paused_at: paused.then(Timestamp::now),
             paused_by: paused.then(|| actor.into()),
             reason: reason.filter(|_| paused).map(Into::into),
         };
@@ -2249,9 +2249,9 @@ impl RepositoryTrait for MockRepository {
 
     async fn reported_rates(
         &self,
-        first: chrono::DateTime<Utc>,
-        now: chrono::DateTime<Utc>,
-        step: chrono::TimeDelta,
+        first: jiff::Timestamp,
+        now: jiff::Timestamp,
+        step: jiff::SignedDuration,
     ) -> Result<Vec<crate::domain::StepRates>> {
         let events = self.events.lock().unwrap();
         let mut groups = HashMap::new();
@@ -2263,7 +2263,7 @@ impl RepositoryTrait for MockRepository {
             {
                 continue;
             }
-            let steps = (event.ingested_at - first).num_seconds() / step.num_seconds();
+            let steps = (event.ingested_at - first).as_secs() / step.as_secs();
             let group = groups
                 .entry((&event.source, &event.victim_ip, &event.vector, steps))
                 .or_insert_with(|| crate::domain::StepRates {
@@ -2324,7 +2324,7 @@ impl RepositoryTrait for MockRepository {
     ) -> Result<crate::domain::ObservationSnapshot> {
         #[cfg(test)]
         pause_once(&self.before_observation).await;
-        let read_at = Utc::now();
+        let read_at = Timestamp::now();
         let since = read_at - super::repository::NEW_MITIGATION_WINDOW;
         let (mut customer, mut prefix) = (None, None);
         if let Some(id) = scope.customer_id {
@@ -2420,7 +2420,7 @@ impl RepositoryTrait for MockRepository {
     async fn prune_observed_rules(
         &self,
         pop: &str,
-        cutoff: DateTime<Utc>,
+        cutoff: Timestamp,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<u64> {
         self.observed_write(fence)?;
@@ -2438,10 +2438,10 @@ impl RepositoryTrait for MockRepository {
     async fn observed_totals(
         &self,
         _pop: &str,
-        _start: chrono::DateTime<Utc>,
-        _end: chrono::DateTime<Utc>,
+        _start: jiff::Timestamp,
+        _end: jiff::Timestamp,
         _playbook: Option<&str>,
-        _now: chrono::DateTime<Utc>,
+        _now: jiff::Timestamp,
         _observing: &std::collections::BTreeMap<String, String>,
     ) -> Result<crate::domain::ObservedTotals> {
         Ok(self.observed_totals.lock().unwrap().clone())
@@ -2717,8 +2717,8 @@ impl RepositoryTrait for MockRepository {
                 || !mitigations.iter().any(|m| {
                     m.mitigation_id == request.mitigation_id
                         && m.is_active()
-                        && m.updated_at.timestamp_micros()
-                            == request.mitigation_updated_at.timestamp_micros()
+                        && m.updated_at.as_microsecond()
+                            == request.mitigation_updated_at.as_microsecond()
                         && m.pop == request.pop
                 })
             {
@@ -2846,7 +2846,7 @@ impl RepositoryTrait for MockRepository {
             crate::error::PrefixdError::Config("invalid operations incident cause".into())
         })?;
         let mut incidents = self.operations_incidents.lock().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         if let Some(row) = incidents
             .iter_mut()
             .find(|row| row.pop == pop && row.is_open())
@@ -2935,7 +2935,7 @@ impl RepositoryTrait for MockRepository {
         }) else {
             return Ok(None);
         };
-        let now = Utc::now();
+        let now = Timestamp::now();
         row.resolved_at = Some(now);
         row.updated_at = now;
         #[cfg(test)]
@@ -2980,7 +2980,7 @@ impl RepositoryTrait for MockRepository {
     async fn delete_resolved_operations_incidents(
         &self,
         pop: &str,
-        cutoff: chrono::DateTime<Utc>,
+        cutoff: jiff::Timestamp,
         limit: i64,
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
@@ -3021,9 +3021,9 @@ impl RepositoryTrait for MockRepository {
     ) -> Result<WithdrawalBacklog> {
         self.pending_ledger_available()?;
         let withdrawals = self.withdrawals.lock().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut pending = 0i64;
-        let mut oldest: Option<chrono::Duration> = None;
+        let mut oldest: Option<jiff::SignedDuration> = None;
         let mut clock_skew = false;
         for request in withdrawals
             .iter()
@@ -3037,10 +3037,8 @@ impl RepositoryTrait for MockRepository {
             oldest = Some(oldest.map_or(age, |current| current.max(age)));
             clock_skew |= request.requested_at > now;
         }
-        let oldest_seconds = oldest.map_or(0.0, |age| {
-            let microseconds = age.num_microseconds().unwrap_or(i64::MAX);
-            (microseconds.max(0) as f64) / 1_000_000.0
-        });
+        let oldest_seconds =
+            oldest.map_or(0.0, |age| (age.as_micros().max(0) as f64) / 1_000_000.0);
         Ok(WithdrawalBacklog {
             pending,
             oldest_seconds,
@@ -3084,7 +3082,7 @@ impl RepositoryTrait for MockRepository {
             mitigation.withdraw(Some(pending.reason.clone()));
         }
         audit.push(pending.audit_entry(mitigation));
-        pending.completed_at = Some(Utc::now());
+        pending.completed_at = Some(Timestamp::now());
         #[cfg(test)]
         run_once(&self.after_withdrawal_finish);
         Ok(Some(mitigation.clone()))
@@ -3111,7 +3109,7 @@ impl RepositoryTrait for MockRepository {
             ));
         }
 
-        let since = Utc::now() - super::repository::NEW_MITIGATION_WINDOW;
+        let since = Timestamp::now() - super::repository::NEW_MITIGATION_WINDOW;
         let count = self
             .mitigations
             .lock()
@@ -3341,7 +3339,7 @@ impl RepositoryTrait for MockRepository {
                 )?;
             }
         }
-        let since = Utc::now() - super::repository::NEW_MITIGATION_WINDOW;
+        let since = Timestamp::now() - super::repository::NEW_MITIGATION_WINDOW;
         let count = mitigations
             .iter()
             .filter(|existing| existing.pop == m.pop && existing.created_at > since)
@@ -3394,7 +3392,7 @@ impl RepositoryTrait for MockRepository {
             .ok_or(PrefixdError::MitigationNotFound(
                 request.expected.mitigation_id,
             ))?;
-        let now = Utc::now();
+        let now = Timestamp::now();
         request.validate_current(current, now)?;
         if withdrawals.iter().any(|withdrawal| {
             withdrawal.mitigation_id == current.mitigation_id && withdrawal.completed_at.is_none()
@@ -3436,10 +3434,8 @@ impl RepositoryTrait for MockRepository {
         }
         let previous_expires_at = current.expires_at;
         let proposed = now
-            .checked_add_signed(chrono::Duration::seconds(request.ttl_seconds.into()))
-            .ok_or_else(|| {
-                PrefixdError::InvalidRequest("lifetime horizon is out of range".into())
-            })?;
+            .checked_add(jiff::SignedDuration::from_secs(request.ttl_seconds.into()))
+            .map_err(|_| PrefixdError::InvalidRequest("lifetime horizon is out of range".into()))?;
         let extended = proposed > current.expires_at;
         if extended {
             crate::guardrails::validate_total_lifetime(
@@ -3513,7 +3509,7 @@ impl RepositoryTrait for MockRepository {
         self.attempted_write();
         self.hold_automation_for(&expected.pop, actor)?;
         let ended = waiting_event.is_some()
-            && (expected.expires_at <= Utc::now()
+            && (expected.expires_at <= Timestamp::now()
                 || expected.deferred_by.is_some()
                 || self
                     .is_safelisted(&expected.match_criteria.dst_prefix)
@@ -3755,7 +3751,7 @@ impl RepositoryTrait for MockRepository {
 
     async fn acknowledge_mitigations(&self, ids: &[Uuid], operator_id: &str) -> Result<Vec<Uuid>> {
         let mut mitigations = self.mitigations.lock().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let mut acknowledged = Vec::new();
         for m in mitigations.iter_mut() {
             if ids.contains(&m.mitigation_id)
@@ -3926,14 +3922,14 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn find_expired_mitigations(&self) -> Result<Vec<Mitigation>> {
-        self.expired_mitigation_inventory(None, chrono::Utc::now())
+        self.expired_mitigation_inventory(None, jiff::Timestamp::now())
             .await
     }
 
     async fn expired_mitigation_inventory(
         &self,
         pop: Option<&str>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<Vec<Mitigation>> {
         let mitigations = self.mitigations.lock().unwrap();
         Ok(mitigations
@@ -3946,7 +3942,7 @@ impl RepositoryTrait for MockRepository {
     async fn due_mitigations(
         &self,
         pop: Option<&str>,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<Vec<Mitigation>> {
         #[cfg(test)]
         run_once(&self.on_expiry_read);
@@ -3988,15 +3984,17 @@ impl RepositoryTrait for MockRepository {
         safelist.retain(|e| e.prefix != prefix);
         safelist.push(SafelistEntry {
             prefix: prefix.to_string(),
-            added_at: Utc::now(),
+            added_at: Timestamp::now(),
             added_by: added_by.to_string(),
             reason: reason.map(String::from),
             expires_at: None,
         });
         drop(safelist);
-        self.end_matching(crate::domain::AttackEnd::Safelist, Utc::now(), |event| {
-            safelist_overlaps(prefix, &event.victim_ip).unwrap_or(false)
-        });
+        self.end_matching(
+            crate::domain::AttackEnd::Safelist,
+            Timestamp::now(),
+            |event| safelist_overlaps(prefix, &event.victim_ip).unwrap_or(false),
+        );
         Ok(())
     }
 
@@ -4193,7 +4191,7 @@ impl RepositoryTrait for MockRepository {
             username: username.to_string(),
             password_hash: password_hash.into(),
             role,
-            created_at: Utc::now(),
+            created_at: Timestamp::now(),
             created_by: created_by.map(String::from),
             last_login_at: None,
         };
@@ -4211,7 +4209,7 @@ impl RepositoryTrait for MockRepository {
     async fn update_operator_last_login(&self, id: Uuid) -> Result<()> {
         let mut operators = self.operators.lock().unwrap();
         if let Some(op) = operators.iter_mut().find(|o| o.operator_id == id) {
-            op.last_login_at = Some(Utc::now());
+            op.last_login_at = Some(Timestamp::now());
         }
         Ok(())
     }
@@ -4356,7 +4354,7 @@ impl RepositoryTrait for MockRepository {
         _session_id: &str,
         _idle: std::time::Duration,
         _step: std::time::Duration,
-        _cap: chrono::DateTime<chrono::Utc>,
+        _cap: jiff::Timestamp,
     ) -> Result<Option<i64>> {
         Ok(None)
     }
@@ -4441,7 +4439,7 @@ impl RepositoryTrait for MockRepository {
     async fn api_token_expiry_counts(
         &self,
         pop: &str,
-        now: chrono::DateTime<Utc>,
+        now: jiff::Timestamp,
     ) -> Result<super::TokenExpiryCounts> {
         use super::TokenExpiryCounts;
         #[cfg(test)]
@@ -4475,7 +4473,7 @@ impl RepositoryTrait for MockRepository {
         &self,
         name: &str,
         revoked_by: &str,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         audit: &AuditEntry,
     ) -> Result<Option<ApiToken>> {
         let mut tokens = self.api_tokens.lock().unwrap();
@@ -4493,8 +4491,8 @@ impl RepositoryTrait for MockRepository {
     async fn touch_api_token(
         &self,
         token_id: Uuid,
-        now: chrono::DateTime<chrono::Utc>,
-        stale_before: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
+        stale_before: jiff::Timestamp,
     ) -> Result<()> {
         #[cfg(test)]
         if self
@@ -4560,7 +4558,7 @@ impl RepositoryTrait for MockRepository {
                 && g.status == SignalGroupStatus::Open
         });
         if let Some(index) = existing
-            && groups[index].window_expires_at > Utc::now()
+            && groups[index].window_expires_at > Timestamp::now()
         {
             return Ok(groups[index].clone());
         }
@@ -4623,7 +4621,7 @@ impl RepositoryTrait for MockRepository {
                 g.victim_ip == victim_ip
                     && g.vector == vector
                     && g.status == SignalGroupStatus::Open
-                    && g.window_expires_at > Utc::now()
+                    && g.window_expires_at > Timestamp::now()
             })
             .cloned())
     }
@@ -4711,7 +4709,7 @@ impl RepositoryTrait for MockRepository {
 
     async fn expire_signal_groups(&self) -> Result<()> {
         let mut groups = self.signal_groups.lock().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let cutoff = expiry_cutoff(groups.iter().filter_map(|g| {
             (g.status == SignalGroupStatus::Open).then_some((g.window_expires_at, g.group_id))
         }));
@@ -4741,7 +4739,7 @@ impl RepositoryTrait for MockRepository {
         dims: &EventDimensions,
     ) -> Result<Vec<SignalGroup>> {
         let groups = self.signal_groups.lock().unwrap();
-        let now = Utc::now();
+        let now = Timestamp::now();
         Ok(groups
             .iter()
             .filter(|g| g.status == SignalGroupStatus::Open && g.window_expires_at > now)
@@ -4840,7 +4838,7 @@ impl RepositoryTrait for MockRepository {
         &self,
         vector: &str,
         dims: &EventDimensions,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<Vec<CorroboratingSignal>> {
         let cache = self.corroborating_signals.lock().unwrap();
         Ok(cache
@@ -4865,7 +4863,7 @@ impl RepositoryTrait for MockRepository {
 
     async fn delete_expired_corroborating_signals(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<crate::db::traits::CorroboratorSweepStats> {
         let mut cache = self.corroborating_signals.lock().unwrap();
         let mut unattached: std::collections::HashMap<String, u64> =
@@ -4889,7 +4887,7 @@ impl RepositoryTrait for MockRepository {
         })
     }
 
-    async fn count_cached_corroborators(&self, now: chrono::DateTime<chrono::Utc>) -> Result<u64> {
+    async fn count_cached_corroborators(&self, now: jiff::Timestamp) -> Result<u64> {
         let cache = self.corroborating_signals.lock().unwrap();
         Ok(cache
             .iter()
@@ -4899,7 +4897,7 @@ impl RepositoryTrait for MockRepository {
 
     async fn list_cached_corroborators(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
         limit: i64,
         source: Option<&str>,
     ) -> Result<Vec<CorroboratingSignal>> {
@@ -4915,7 +4913,7 @@ impl RepositoryTrait for MockRepository {
 
     async fn count_cached_corroborators_by_source(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> Result<Vec<(String, u64)>> {
         use std::collections::HashMap;
         let cache = self.corroborating_signals.lock().unwrap();
@@ -4930,11 +4928,11 @@ impl RepositoryTrait for MockRepository {
 
     async fn corroborator_source_activity(
         &self,
-        since: chrono::DateTime<chrono::Utc>,
+        since: jiff::Timestamp,
     ) -> Result<Vec<crate::db::traits::CorroboratorSourceActivity>> {
         use std::collections::HashMap;
         let cache = self.corroborating_signals.lock().unwrap();
-        let mut agg: HashMap<String, (Option<chrono::DateTime<chrono::Utc>>, u64)> = HashMap::new();
+        let mut agg: HashMap<String, (Option<jiff::Timestamp>, u64)> = HashMap::new();
         for s in cache.iter() {
             if s.ingested_at < since {
                 continue;
@@ -4969,7 +4967,7 @@ mod unban_plan_tests {
     const POP: &str = "unban-plan-pop";
     const VICTIM: &str = "203.0.113.10";
 
-    fn mitigation(now: chrono::DateTime<chrono::Utc>) -> Mitigation {
+    fn mitigation(now: jiff::Timestamp) -> Mitigation {
         let mut mitigation = Mitigation::from_intent_at(
             MitigationIntent {
                 event_id: Uuid::new_v4(),
@@ -5002,7 +5000,7 @@ mod unban_plan_tests {
             direction: None,
             outgoing_pps: None,
             outgoing_bps: None,
-            timestamp: chrono::Utc::now(),
+            timestamp: jiff::Timestamp::now(),
             source: "detector".into(),
             victim_ip: VICTIM.into(),
             vector: AttackVector::UdpFlood,
@@ -5019,7 +5017,7 @@ mod unban_plan_tests {
     fn deferral(
         target: &Mitigation,
         event: &AttackEvent,
-        now: chrono::DateTime<chrono::Utc>,
+        now: jiff::Timestamp,
     ) -> PreparedDetectorDeferral {
         PreparedDetectorDeferral {
             mitigation_id: target.mitigation_id,
@@ -5130,7 +5128,7 @@ mod unban_plan_tests {
     #[tokio::test]
     async fn pending_immutable_intent_wins_over_an_in_hold_deferral() {
         let repo = MockRepository::new();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let target = mitigation(now);
         repo.insert_mitigation(&target).await.unwrap();
         let operator = WithdrawalRequest::new(
@@ -5231,7 +5229,7 @@ mod unban_plan_tests {
     #[tokio::test]
     async fn pending_intent_reuse_checks_the_owner_and_then_the_binding() {
         let repo = MockRepository::new();
-        let now = chrono::Utc::now();
+        let now = jiff::Timestamp::now();
         let target = mitigation(now);
         repo.insert_mitigation(&target).await.unwrap();
         let pending = WithdrawalRequest::new(
