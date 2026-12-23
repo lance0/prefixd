@@ -2292,6 +2292,16 @@ impl ReconciliationLoop {
         deleted?;
         tracing::warn!(mitigation_id = %row.mitigation_id, prefix = %route.prefix(),
             "withdrew blackhole route orphaned after controller downtime");
+        let communities: Vec<String> = route
+            .communities()
+            .iter()
+            .map(|community| format!("{}:{}", community >> 16, community & 0xFFFF))
+            .collect();
+        let large_communities: Vec<String> = route
+            .large_communities()
+            .iter()
+            .map(|[global, first, second]| format!("{global}:{first}:{second}"))
+            .collect();
         let audit = crate::observability::AuditEntry::new(
             crate::observability::ActorType::System,
             Some("reconciler".into()),
@@ -2300,8 +2310,14 @@ impl ReconciliationLoop {
             Some(row.mitigation_id.to_string()),
             serde_json::json!({
                 "reason": ORPHANED_AFTER_DOWNTIME,
+                // No withdrawal request exists; this cleanup is not one.
+                "operation_id": serde_json::Value::Null,
+                "pop": row.pop,
                 "prefix": route.prefix().to_string(),
                 "next_hop": route.next_hop().to_string(),
+                "owner": route.owner(),
+                "communities": communities,
+                "large_communities": large_communities,
             }),
         );
         repo.insert_speaker_audit(&audit, row.mitigation_id, turn.held()).await.inspect_err(|error| {
@@ -6456,9 +6472,26 @@ mod tests {
             .await
             .unwrap();
         let orphan_id = orphan.mitigation_id.to_string();
-        assert!(audit.iter().any(|entry| entry.action == "withdraw"
-            && entry.target_id.as_deref() == Some(orphan_id.as_str())
-            && entry.details["reason"] == ORPHANED_AFTER_DOWNTIME));
+        let orphan_audit = audit
+            .iter()
+            .find(|entry| {
+                entry.action == "withdraw" && entry.target_id.as_deref() == Some(orphan_id.as_str())
+            })
+            .expect("the orphan deletion is audited");
+        assert_eq!(orphan_audit.details["reason"], ORPHANED_AFTER_DOWNTIME);
+        assert!(orphan_audit.details["operation_id"].is_null());
+        assert_eq!(orphan_audit.details["pop"], "test");
+        assert_eq!(orphan_audit.details["prefix"], "192.0.2.1/32");
+        assert_eq!(orphan_audit.details["next_hop"], "192.0.2.66");
+        assert_eq!(orphan_audit.details["owner"], "");
+        assert_eq!(
+            orphan_audit.details["communities"],
+            serde_json::json!(["64512:1", "65535:666"])
+        );
+        assert_eq!(
+            orphan_audit.details["large_communities"],
+            serde_json::json!([])
+        );
         // Converged: a second pass sends nothing more.
         reconciler.reconcile().await.unwrap();
         assert_eq!(speaker.deletes.load(SeqCst), 1);

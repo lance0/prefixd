@@ -200,6 +200,8 @@ impl WithdrawalRequest {
         let mut details = serde_json::json!({
             "reason": self.reason,
             "operation_id": self.operation_id,
+            // Always the request's time, however much later it was completed.
+            "requested_at": self.requested_at,
             // The scheduled expiry this operation cut short, and when the lifetime ended.
             "previous_expires_at": finished.expires_at,
             "ended_at": finished.withdrawn_at,
@@ -1146,11 +1148,59 @@ mod tests {
                 serde_json::json!({
                     "reason": "why",
                     "operation_id": request.operation_id,
+                    "requested_at": request.requested_at,
                     "previous_expires_at": mitigation.expires_at,
                     "ended_at": mitigation.withdrawn_at,
                 })
             );
         }
+    }
+
+    /// A mock completion later than the request keeps the request's time,
+    /// actor, reason and operation ID instead of the completion's values.
+    #[tokio::test]
+    async fn mock_late_completion_keeps_request_fields() {
+        let repo = MockRepository::new();
+        let mitigation = mitigation("192.0.2.1/32");
+        repo.insert_mitigation(&mitigation).await.unwrap();
+        let mut request =
+            WithdrawalRequest::new(&mitigation, false, "operator", "alice", "why".into(), true)
+                .unwrap();
+        request.requested_at = Utc::now() - chrono::Duration::minutes(5);
+        let saved = repo.begin_withdrawal(&request, None).await.unwrap();
+        let finished = repo
+            .finish_withdrawal(&saved, None)
+            .await
+            .unwrap()
+            .expect("pending intent completes");
+        assert!(finished.withdrawn_at.unwrap() > saved.requested_at);
+        let audit = repo
+            .list_audit(&crate::db::ListParams {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let entry = audit
+            .iter()
+            .find(|entry| entry.action == "withdraw")
+            .expect("withdrawal audit");
+        assert_eq!(entry.actor_type, crate::observability::ActorType::Operator);
+        assert_eq!(entry.actor_id.as_deref(), Some("alice"));
+        assert_eq!(
+            entry.details["requested_at"],
+            serde_json::to_value(saved.requested_at).unwrap()
+        );
+        assert_eq!(
+            entry.details["ended_at"],
+            serde_json::to_value(finished.withdrawn_at).unwrap()
+        );
+        assert_ne!(entry.details["requested_at"], entry.details["ended_at"]);
+        assert_eq!(entry.details["reason"], "why");
+        assert_eq!(
+            entry.details["operation_id"],
+            saved.operation_id.to_string()
+        );
     }
 
     #[test]

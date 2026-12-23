@@ -1104,6 +1104,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Audit records keep the request's time and identify orphan cleanup.**
+  A completed withdrawal's `withdraw` or `expire` entry now adds `requested_at`
+  and always keeps the request's actor, reason and operation ID when a retry
+  or reconciliation completes it later. An orphan blackhole cleanup entry
+  records `operation_id: null`, `pop`, `prefix`, `next_hop`, `owner`,
+  `communities` and `large_communities`. Audit filter queries add only the
+  conditions that are set, so PostgreSQL can use its indexes with generic
+  prepared plans. `GET /v1/stats`, `/v1/pops`, `/v1/stats/timeseries` and
+  `/v1/ip/{ip}/history` OpenAPI responses now list `401` authentication
+  required.
 - **Outgoing unbans no longer mark incoming observations without a stored
   event.** Observed rules now keep the report direction even when the
   enforced playbook refused the event before storage.
