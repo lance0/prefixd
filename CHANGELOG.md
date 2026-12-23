@@ -9,6 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
+  It adds nullable columns and an index to `events` and the table `attack_ends`,
+  and blocks `events` while the index is built. Upgrade all controllers that
+  share the database together. A job with the
+  [retention SQL](docs/how-to/troubleshooting.md#database-growth)
+  needs its new last statement. Add `attack.unprotected` to explicit alert filters, and
+  remove it from filters and mutes before downgrading.
+- **[Move FlowSpec TTL bounds to timers](docs/how-to/upgrading.md#flowspec-ttl-bounds).**
+  Move any `guardrails.min_ttl_seconds` or `guardrails.max_ttl_seconds`
+  override to `timers` before upgrading. Startup, reload and `--check`
+  refuse the old keys. Update settings clients and the dashboard together.
+  The shipped `prefixd.yaml` replaces `prefixd.yaml.example` and defaults
+  to enforced mode rather than dry-run.
 - **[Remove customer policy profiles](docs/how-to/upgrading.md#customer-policy-profiles).**
   Upgrade the dashboard with the controller and update inventory and IP history
   clients that require `policy_profile`. Delete the key from `inventory.yaml`
@@ -48,7 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selector alone does not migrate data.
 - **[Upgrade the controller before filtering audit exports](docs/how-to/upgrading.md#update-the-api-clients).**
   Older controllers ignore new filters.
-  Allow two extra PostgreSQL connections per controller for searches.
+- **[Check PostgreSQL connection limits](docs/reference/configuration.md#postgresql-connection-budget).**
+  Allow four extra connections per controller for searches and observations,
+  including on standby.
 - **[PostgreSQL 16 minimum](docs/how-to/upgrading.md#postgresql-16-minimum).**
   PostgreSQL 16 is the minimum supported version, and 16 and 18 are tested.
   prefixd does not check the server version and still starts against 14 or 15;
@@ -66,7 +81,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
   the next plain `docker compose up -d` replaces the speaker. The minimum stays
   0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **Migrations 029–034 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–035 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -340,6 +355,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[See attacks that outlive their rule](docs/reference/configuration.md#open-attacks).**
+  With `reports_end: true` for a source, an attack stays open until its detector
+  ends it. The Reports page and `GET /v1/events` show open attacks and whether
+  their rules are live, `prefixd_open_attacks` counts them, and the new
+  `attack.unprotected` alert names those without a rule. New installs have the
+  setting for `fastnetmon` and `alertmanager`; upgrades leave it off. This
+  version only shows and alerts. It does not keep a rule alive past its TTL.
+- **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
+  `prefixdctl inventory import netbox` previews tagged customers, prefixes,
+  services and assets. `--output` publishes the file. Timers can reload
+  additions, but removals require review and exit 13 until approved.
 - **Download the systemd units with the binaries.** The `prefixd-linux-*.tar.gz`
   tarballs now carry `systemd/` with `prefixd.service` and the GoBGP and
   rustbgpd drop-ins. Releases through v0.30.0 do not include the units. The
@@ -404,8 +430,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   lists each rule it would have created or extended, or why it would have been
   refused, next to what prefixd really did. A background worker records this, so
   it cannot delay, change or refuse a real rule. prefixd keeps up to 200,000 rows
-  and 30 days for each POP, up to about 400 MB. Each controller opens up to two
-  more PostgreSQL connections. New metrics: `prefixd_observed_rules_total`,
+  and 30 days for each POP, up to about 400 MB. See the
+  [connection budget](docs/reference/configuration.md#postgresql-connection-budget).
+  New metrics: `prefixd_observed_rules_total`,
   `prefixd_observations_dropped_total` and `prefixd_observation_queue_length`.
 - **[Compare observing playbooks with real decisions](docs/reference/api.md#observed-playbook-totals).**
   `GET /v1/playbooks/observations` shows which events each policy would have
@@ -672,6 +699,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **A controller restart on Compose refuses reports for about 5 seconds, not 30.**
+  prefixd answers new reports with `503` while it drains, so that a load
+  balancer can move traffic away. The shipped `configs/prefixd.yaml` and
+  `configs/prefixd-gobgp.yaml` now set `shutdown.drain_timeout_seconds: 5`,
+  because the stack has no load balancer. Existing installations keep their own
+  file; set the same value there unless a load balancer checks `/v1/ready`. The
+  default without the setting stays 30.
 - Inventory and IP history no longer return `policy_profile`. The dashboard
   no longer displays or searches it. The setting never affected mitigation.
 - **The prefixd bat is the logo of the dashboard** and its browser icon.
@@ -745,6 +779,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Test a report** opens beside the list or the form.
   - **Settings → Alerts** is no longer a tab of this page. Old links keep
     working.
+- **Detectors and Alerts have the new look.** Both are a list with the details
+  beside it, and each detector and destination has its own address.
+  - **Detectors** is one page instead of three tabs. It shows for each detector
+    the last report, how many came in 24 hours, how much it counts, and whether
+    it reports outgoing attacks. A detector without reports, one with its
+    webhook off and one that reports without being set up look different. A
+    failed read says **Not known**.
+  - The details show its last reports, the playbooks that ask for it, how it is
+    connected and the guide for that. For a detector that only confirms others,
+    an Admin sees the signals that wait for an attack.
+  - What detectors need together is one sentence, such as **Two detectors must
+    agree within 5 min**. The form shows it for the numbers that are typed.
+  - **Alerts** shows for each destination which news it gets, in words with the
+    event names beside them. An event that the dashboard does not know is shown
+    by its name and can be cleared.
+  - A secret field is empty and says that a secret is set. Leaving it empty
+    keeps the secret.
+  - **Send a test message** says how many destinations get it and that it can
+    page someone. The answer stands at each destination. The controller keeps no
+    record of deliveries, so the page does not say that an alert arrived.
+  - A refused save shows each reason at its field.
+- **Customers, Protected addresses and Scrubbers have the new look.**
+  - **Customers** answers whose an address or a prefix is: the customer, the
+    service, or that nobody owns it and what that means. The list shows for each
+    customer its prefixes, its active rules and its last report. A customer
+    without prefixes and reports about addresses that nobody owns stand out.
+    Inventories with thousands of customers stay fast.
+  - **Protected addresses** is no longer a tab of **System**. It answers whether
+    an address is protected, and by which entry. The form names the live rules
+    that a new entry withdraws and those that stay, or says that this is not
+    known. Removing an entry says what is possible after it.
+  - **Scrubbers** shows what is diverted first, with the customer, who started
+    it and why, and what happens next. Each state has its own words, and an
+    unknown one is shown as unknown. **Divert traffic** opens the form. Its
+    checks and its confirmation are the same as before.
+  - The rules that the speaker holds moved from the inventory page to
+    **System**, below the running settings.
+- **Access and System have the new look.**
+  - **Access** is one page for people, directory accounts and API tokens. It
+    names the tokens that are about to expire or that expired in use, and
+    **Show** lists who can change rules or what has no use recorded for 30
+    days. The search also finds what somebody created.
+  - The details of a person say what the role may do, how to take the access
+    away, and which tokens that person made; those keep working after the
+    account is deleted. Rotating and revoking a token moved to its details.
+    Every confirmation, role check and one-time secret is the same.
+  - A lost answer to adding or deleting an account, to a new password or to
+    creating a token is called unknown, not failed. For a token, the dialog
+    names the one to look for and revoke, because its secret is lost.
+  - **System** answers whether the controller works, what it may do (mode,
+    automation, location), and which speaker and routers it has. Routers are one
+    list with the problems first and how long each session is up. Whatever could
+    not be read says **Not known** or that the read failed.
+  - The last reports of a detector and the search say what came of each report,
+    also for an outgoing attack and an address that no customer owns.
 - **Clearer forms to add a rule.** **Add rule**, the custom rule and the
   blackhole say in plain words what will be added, for how long, and what
   happens to the traffic. **Mitigate now** is now **Add rule**.
@@ -970,9 +1059,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@cloudflare/oxlint-config` 0.3.0 and `tsrs` 7.1.0 replace the vendored
   anti-slop plugin and `@oxlint/plugins`. `bun run lint` now also uses type
   information, so it reports promises that nobody handles.
+- **Outage checks target one Compose stack.** `scripts/chaos-test.py` replaces
+  `scripts/chaos-test.sh`. It uses the rendered Compose project and service
+  names, follows `PREFIXD_API`, fails on an ambiguous or mismatched stack,
+  waits for explicit states, restores stopped services on any exit, checks the
+  rustbgpd and GoBGP speaker outages, and withdraws only its own
+  sample-inventory rules.
 
 ### Fixed
 
+- **Lost safelist COMMIT replies answer `500 mutation_outcome_unknown`.**
+  Adding or removing a safelist entry now distinguishes a lost COMMIT reply
+  from a failure before commit, which stays `500 internal_error`. The dashboard
+  says the result is not known, reads the list again and shows whether the
+  entry is there. `prefixdctl safelist add` and `safelist remove` name the
+  entries and covered rules to check before retrying. A lost add does not run
+  the immediate sweep; reconciliation withdraws covered enforced-origin
+  blackhole and non-host FlowSpec rules from the stored entry, while covered
+  dry-run rules stay until they expire.
+- `scripts/compose-bootstrap.sh` waits for the controller's `/v1/health` before
+  reading the database, so a run immediately after `docker compose up` no
+  longer fails with `relation "operators" does not exist` while startup
+  migrations are still running. See the
+  [cold start](docs/reference/qualification/cold-start-2026-12-23.md).
+- Repeat detector bans can no longer refresh a host FlowSpec rule with a
+  playbook TTL outside the timer bounds. Observe mode reports the same refusal.
 - A locked table can no longer stall a full reconciliation pass indefinitely
   during inventory reads, signal expiry or cache cleanup. Each read or write
   preparation has five seconds. A failed read never counts as an empty inventory.
@@ -997,7 +1108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reconnect does not restore deleted entries.
 - FastNetMon Community retries bans and unbans through controller restarts
   and gateway failures. An unban cancels matching waiting bans, except
-  that outgoing unbans preserve incoming bans.
+  that outgoing unbans preserve incoming bans. A new ban waits for an
+  earlier unban of the same address, even across directions. If the script
+  cannot establish order before the first attempt, it warns and sends a ban
+  once but refuses an unban. Native host
+  webhook senders must [check before retrying an unban](docs/reference/api.md#retrying-after-a-connection-error)
+  if a later ban may have arrived and no stored unban ID is known.
   Large packet dumps no longer exceed the command-line limit. Source
   port counts use the full dump even when the recorded text is truncated.
 - Report FlowSpec playbook TTL conflicts in `prefixdctl status` and

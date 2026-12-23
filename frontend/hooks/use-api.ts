@@ -5,7 +5,7 @@ import { useSWRConfig, type ScopedMutator } from "swr"
 import { useSWR } from "@/hooks/use-swr"
 import { refreshInterval } from "@/hooks/use-list"
 import * as api from "@/lib/api"
-import { recordControllerTime } from "@/lib/controller-clock"
+import { controllerNow, recordControllerTime } from "@/lib/controller-clock"
 
 const REFRESH_INTERVAL = 5000 // 5 seconds
 
@@ -269,10 +269,11 @@ async function fetchApiTokensSnapshot() {
 /**
  * API tokens (Admin session only); the list never holds a secret. `now` advances every minute
  * and on focus, so an expiry is crossed on screen even while refreshes fail or hang.
+ * `enabled: false` skips the request.
  */
-export function useApiTokens() {
+export function useApiTokens(enabled = true) {
   const [tick, setTick] = useState(() => Date.now())
-  const { data, error, isLoading, mutate } = useSWR("api-tokens", fetchApiTokensSnapshot, { refreshInterval: TOKEN_REFRESH_INTERVAL, revalidateOnFocus: true })
+  const { data, error, isLoading, mutate } = useSWR(enabled ? "api-tokens" : null, fetchApiTokensSnapshot, { refreshInterval: TOKEN_REFRESH_INTERVAL, revalidateOnFocus: true })
 
   useEffect(() => {
     const update = () => setTick(Date.now())
@@ -293,6 +294,7 @@ export function useApiTokens() {
   return {
     tokens: data?.tokens,
     receivedAt: data?.receivedAt,
+    error,
     now,
     // A failed first load stays on screen while it retries.
     isLoading: isLoading && !error,
@@ -394,15 +396,28 @@ export function useSignalGroupDetail(id: string | null) {
   )
 }
 
-export function useSignalSources() {
-  return useSWR(
-    "signal-sources",
-    api.getSignalSources,
-    {
-      refreshInterval: 30000,
-      revalidateOnFocus: true,
-    }
-  )
+const DETECTOR_READS = { refreshInterval: 30_000, revalidateOnFocus: true }
+
+/** The newest reports of the last 24 hours, at most 1,000, and when that time began. */
+export function useDayOfReports() {
+  return useSWR("detector-day", async () => {
+    const start = controllerNow() - 86_400_000
+
+    return { start, ...await api.getEvents({ start: new Date(start).toISOString(), limit: 1000 }) }
+  }, DETECTOR_READS)
+}
+
+/** The newest stored report of each of these detectors, however old, or null. */
+export function useNewestReports(names: string[] | null) {
+  return useSWR(names && ["detector-newest", ...names], async () => {
+    const found = await Promise.all((names ?? []).map(async (source) => [source, (await api.getEvents({ source, limit: 1 })).events.at(0) ?? null] as const))
+
+    return new Map(found)
+  }, { ...DETECTOR_READS, keepPreviousData: true })
+}
+
+export function useCorroboratorActivity() {
+  return useSWR("corroborator-activity", api.getCorroboratorActivity, DETECTOR_READS)
 }
 
 export function useCorrelationConfig() {

@@ -1,4 +1,4 @@
-import { EVENT_OUTCOMES, eventDirection, type Event, type EventOutcome } from "./api"
+import { EVENT_OUTCOMES, eventDirection, type Attack, type Event, type EventOutcome } from "./api"
 import type { Tone } from "./rule-row"
 
 // What a report of a detector says, and what came of it, in the words of the lists and the details.
@@ -51,6 +51,31 @@ export function outcomeOf({ outcome, port_coverage: coverage }: Pick<Event, "out
   return isMade && omitted.length + refused.length > 0 ? { ...found, label: `${found.label}, not for all ports`, tone: "warn" }
     : unknown.length > 0 ? { ...found, label: `${found.label}, ports unknown`, sentence: lost }
       : isMade && hasPortZero ? { ...found, label: `${found.label}, not for port 0`, tone: "warn" } : found
+}
+
+const ATTACK_ENDS = new Map([
+  ["unban", "The detector ended this attack."],
+  ["withdrawal", "This attack ended when a person withdrew its last rule."],
+  ["safelist", "This attack ended when its address was protected."],
+  ["setting", "This attack ended when reports_end changed for its detector."],
+  ["max_age", "This attack reached the maximum age. The detector sent no end."],
+  ["mode", "This attack ended when the controller restarted in the other mode."],
+])
+
+/** The state of an attack now. A live rule is no proof of enforcement, so nothing here is shown as good. */
+export function attackOf({ state, coverage, ended_by: end }: Attack): Outcome {
+  if (state === "ended") return { label: "Attack ended", tone: "muted", sentence: ATTACK_ENDS.get(end ?? "") ?? "This attack ended." }
+
+  switch (coverage) {
+    case "all":
+      return { label: "Attack open", tone: "muted", sentence: "This attack is still open, and all its rules are live." }
+    case "some":
+      return { label: "Attack open, rules missing", tone: "warn", sentence: "This attack is still open, and some of its rules are missing." }
+    case "none":
+      return { label: "Attack open, no rule", tone: "bad", sentence: "This attack is still open and has no live rule." }
+    default:
+      return { label: "Attack open, rule unknown", tone: "bad", sentence: "This attack is still open, and it is not known whether it has a rule." }
+  }
 }
 
 export interface ReportedRate {

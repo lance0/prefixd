@@ -95,10 +95,10 @@ pub(crate) struct TtlBounds {
 }
 
 impl TtlBounds {
-    pub(crate) fn resolve(config: &GuardrailsConfig, timers: &TimersConfig) -> Self {
+    pub(crate) fn from_timers(timers: &TimersConfig) -> Self {
         Self {
-            min: config.min_ttl_seconds.unwrap_or(timers.min_ttl_seconds),
-            max: config.max_ttl_seconds.unwrap_or(timers.max_ttl_seconds),
+            min: timers.min_ttl_seconds,
+            max: timers.max_ttl_seconds,
         }
     }
 
@@ -123,26 +123,13 @@ pub struct Guardrails {
 }
 
 impl Guardrails {
-    /// Create guardrails with explicit TTL bounds (for production use with timers fallback)
     pub fn with_timers(
         config: GuardrailsConfig,
         quotas: QuotasConfig,
         timers: &TimersConfig,
     ) -> Self {
         Self {
-            ttl: TtlBounds::resolve(&config, timers),
-            config,
-            quotas,
-        }
-    }
-
-    /// Create guardrails with config-only TTL bounds (for tests)
-    pub fn new(config: GuardrailsConfig, quotas: QuotasConfig) -> Self {
-        Self {
-            ttl: TtlBounds {
-                min: config.min_ttl_seconds.unwrap_or(0),
-                max: config.max_ttl_seconds.unwrap_or(u32::MAX),
-            },
+            ttl: TtlBounds::from_timers(timers),
             config,
             quotas,
         }
@@ -393,7 +380,7 @@ mod tests {
     async fn action_validation_precedes_admission() {
         use crate::domain::{ActionParams, ActionType};
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
         let repo = crate::db::MockRepository::new();
         let mut intent = MitigationIntent {
             event_id: uuid::Uuid::new_v4(),
@@ -464,7 +451,7 @@ mod tests {
 
     async fn check(config: &GuardrailsConfig, criteria: MatchCriteria) -> Result<()> {
         let (_, quotas) = test_config();
-        Guardrails::new(config.clone(), quotas)
+        test_guardrails(config.clone(), quotas)
             .validate(
                 &intent_for(criteria),
                 &crate::db::MockRepository::new(),
@@ -724,7 +711,7 @@ mod tests {
         use crate::domain::{ActionParams, ActionType, AttackEvent, AttackVector, Mitigation};
         let (config, mut quotas) = test_config();
         quotas.max_active_prefix_per_customer = 1;
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
         let repo = crate::db::MockRepository::new();
         let intent = |customer: Option<&str>, prefix: &str| MitigationIntent {
             event_id: uuid::Uuid::new_v4(),
@@ -772,6 +759,7 @@ mod tests {
             raw_details: None,
             outcome: Default::default(),
             ban_admission_pop: None,
+            attack_mode: None,
         })
         .await
         .unwrap();
@@ -799,12 +787,15 @@ mod tests {
         }
     }
 
+    fn test_guardrails(config: GuardrailsConfig, quotas: QuotasConfig) -> Guardrails {
+        let timers: TimersConfig = crate::config::parse_yaml("{}").unwrap();
+        Guardrails::with_timers(config, quotas, &timers)
+    }
+
     fn test_config() -> (GuardrailsConfig, QuotasConfig) {
         (
             GuardrailsConfig {
                 require_ttl: true,
-                min_ttl_seconds: Some(30),
-                max_ttl_seconds: Some(1800),
                 max_lifetime_seconds: None,
                 dst_prefix_minlen: 32,
                 dst_prefix_maxlen: 32,
@@ -917,7 +908,7 @@ mod tests {
     fn remaining_lifetime_respects_precise_ttl_boundaries() {
         use chrono::Duration;
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
         for remaining in [Duration::seconds(30), Duration::seconds(1800)] {
             assert!(guardrails.validate_remaining_ttl(remaining).is_ok());
         }
@@ -953,8 +944,6 @@ mod tests {
         (
             GuardrailsConfig {
                 require_ttl: false,
-                min_ttl_seconds: None,
-                max_ttl_seconds: None,
                 max_lifetime_seconds: None,
                 dst_prefix_minlen: 24,
                 dst_prefix_maxlen: 32,
@@ -1021,7 +1010,7 @@ mod tests {
     #[test]
     fn test_validate_ttl_required_with_zero() {
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         let result = guardrails.validate_ttl(0);
         assert!(result.is_err());
@@ -1034,7 +1023,7 @@ mod tests {
     #[test]
     fn test_validate_ttl_required_with_value() {
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         // Valid TTLs within bounds (30-1800)
         assert!(guardrails.validate_ttl(60).is_ok());
@@ -1045,7 +1034,7 @@ mod tests {
     #[test]
     fn test_validate_ttl_out_of_bounds() {
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         // Below minimum (30)
         let result = guardrails.validate_ttl(10);
@@ -1075,13 +1064,14 @@ mod tests {
     #[test]
     fn test_validate_ttl_not_required() {
         let (config, quotas) = relaxed_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         // Zero TTL should be allowed when not required
         assert!(guardrails.validate_ttl(0).is_ok());
-        // Any positive TTL is fine without bounds
+        // Optional TTL still bounds any positive duration.
         assert!(guardrails.validate_ttl(60).is_ok());
-        assert!(guardrails.validate_ttl(999999).is_ok());
+        assert!(guardrails.validate_ttl(29).is_err());
+        assert!(guardrails.validate_ttl(1801).is_err());
     }
 
     // ==========================================================================
@@ -1091,7 +1081,7 @@ mod tests {
     #[test]
     fn test_validate_prefix_length_ipv4_valid() {
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         let valid = MatchCriteria {
             dst_prefix: "203.0.113.10/32".to_string(),
@@ -1105,7 +1095,7 @@ mod tests {
     #[test]
     fn test_validate_prefix_length_ipv4_too_short() {
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         let invalid = MatchCriteria {
             dst_prefix: "203.0.113.0/24".to_string(),
@@ -1132,7 +1122,7 @@ mod tests {
     #[test]
     fn test_validate_prefix_length_ipv4_relaxed() {
         let (config, quotas) = relaxed_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         // /24 should be allowed with relaxed config (min=24, max=32)
         let valid_24 = MatchCriteria {
@@ -1165,7 +1155,7 @@ mod tests {
     #[test]
     fn test_validate_prefix_length_ipv6_default() {
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         // Default IPv6 is /128 only
         let valid = MatchCriteria {
@@ -1188,7 +1178,7 @@ mod tests {
     #[test]
     fn test_validate_prefix_length_ipv6_relaxed() {
         let (config, quotas) = relaxed_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         // /64 should be allowed with relaxed config
         let valid_64 = MatchCriteria {
@@ -1225,7 +1215,7 @@ mod tests {
     #[test]
     fn test_validate_port_count_within_limit() {
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         let valid = MatchCriteria {
             dst_prefix: "203.0.113.10/32".to_string(),
@@ -1239,7 +1229,7 @@ mod tests {
     #[test]
     fn test_validate_port_count_at_limit() {
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         let valid = MatchCriteria {
             dst_prefix: "203.0.113.10/32".to_string(),
@@ -1253,7 +1243,7 @@ mod tests {
     #[test]
     fn test_validate_port_count_exceeds_limit() {
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         let invalid = MatchCriteria {
             dst_prefix: "203.0.113.10/32".to_string(),
@@ -1275,7 +1265,7 @@ mod tests {
     #[test]
     fn test_validate_port_count_empty() {
         let (config, quotas) = test_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         let valid = MatchCriteria {
             dst_prefix: "203.0.113.10/32".to_string(),
@@ -1289,7 +1279,7 @@ mod tests {
     #[test]
     fn test_validate_port_count_relaxed_limit() {
         let (config, quotas) = relaxed_config();
-        let guardrails = Guardrails::new(config, quotas);
+        let guardrails = test_guardrails(config, quotas);
 
         let valid = MatchCriteria {
             dst_prefix: "203.0.113.10/32".to_string(),

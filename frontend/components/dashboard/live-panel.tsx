@@ -78,7 +78,7 @@ function routersText({ router_sessions: router }: HealthResponse): string {
   return `${router.established} of ${enabled} connected${router.disabled ? `, ${router.disabled} disabled` : ""}`
 }
 
-function databaseText({ database }: HealthResponse): string {
+export function databaseText({ database }: HealthResponse): string {
   return database === "connected" ? "Connected" : "Not connected"
 }
 
@@ -88,7 +88,7 @@ function automationText({ automation }: HealthResponse): string {
   return automation?.state === "paused" ? "Paused" : "Unknown"
 }
 
-function incidentText({ operations }: HealthResponse): string {
+export function incidentText({ operations }: HealthResponse): string {
   switch (operations?.status) {
     case "ok":
       return "No open incident"

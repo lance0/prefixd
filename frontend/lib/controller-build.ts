@@ -12,8 +12,3 @@ export function formatControllerBuild(build?: ControllerBuildIdentity): string {
 
   return `${build.channel} ${build.commit ?? "unknown"} ${dirty}`
 }
-
-/** The session strip adds nothing when nothing about the build is known. */
-export function compactControllerBuild(build?: ControllerBuildIdentity): string | null {
-  return !build || nothingKnown(build) ? null : formatControllerBuild(build)
-}

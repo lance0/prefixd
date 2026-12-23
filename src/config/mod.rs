@@ -597,6 +597,8 @@ pub struct ConfigCheck {
     pub warnings: Vec<String>,
     /// Files parsed and checked.
     pub validated: Vec<&'static str>,
+    /// The effective open-attack setting of each source (ADR 045).
+    pub open_attacks: Vec<String>,
 }
 
 impl ConfigCheck {
@@ -745,6 +747,7 @@ impl AppConfig {
             loaded.playbooks.as_ref(),
             config_dir,
         ));
+        check.open_attacks = Self::open_attack_lines(settings);
         if let Some(inventory) = &loaded.inventory
             && let Some(networks) = settings
                 .safelist
@@ -787,6 +790,36 @@ impl AppConfig {
             );
         }
         check
+    }
+
+    fn open_attack_lines(settings: &Settings) -> Vec<String> {
+        let correlation = &settings.correlation;
+        let age = &settings.timers.open_attack_max_age_seconds;
+        correlation
+            .reports_end_by_source()
+            .into_iter()
+            .map(|(name, on)| {
+                let name = name.escape_debug();
+                if on {
+                    return format!(
+                        "open attacks: {name}: on, maximum age {} s for police and {} s for discard",
+                        age.police, age.discard
+                    );
+                }
+                let unset = correlation
+                    .sources
+                    .get(name.to_string().as_str())
+                    .is_none_or(|source| source.reports_end.is_none());
+                let hint = if unset
+                    && crate::correlation::REPORTS_END_SOURCES.contains(&name.to_string().as_str())
+                {
+                    "; it has no reports_end key, see the upgrade guide"
+                } else {
+                    ""
+                };
+                format!("open attacks: {name}: off{hint}")
+            })
+            .collect()
     }
 
     /// The configuration-only checks startup runs after loading and before it
@@ -1295,10 +1328,6 @@ mod tests {
             (
                 "prefixd-gobgp.yaml",
                 include_str!("../../configs/prefixd-gobgp.yaml"),
-            ),
-            (
-                "prefixd.yaml.example",
-                include_str!("../../configs/prefixd.yaml.example"),
             ),
         ] {
             let (_, keys) = Settings::from_yaml(document).expect(name);
@@ -1956,11 +1985,28 @@ mod tests {
     }
 
     #[test]
+    fn shipped_profiles_differ_only_in_speaker_settings() {
+        let shared = |yaml: &str, backend_key: &str| {
+            let mut config: serde_json::Value = parse_yaml(yaml).unwrap();
+            let bgp = config["bgp"].as_object_mut().unwrap();
+            bgp.remove("backend").unwrap();
+            bgp.remove(backend_key).unwrap();
+            config
+        };
+        assert_eq!(
+            shared(include_str!("../../configs/prefixd.yaml"), "rustbgpd"),
+            shared(
+                include_str!("../../configs/prefixd-gobgp.yaml"),
+                "gobgp_grpc"
+            ),
+        );
+    }
+
+    #[test]
     fn yaml_shipped_typed_configuration_roundtrips() {
         for input in [
             include_str!("../../configs/prefixd.yaml"),
             include_str!("../../configs/prefixd-gobgp.yaml"),
-            include_str!("../../configs/prefixd.yaml.example"),
         ] {
             assert_yaml_roundtrip::<Settings>(input);
         }

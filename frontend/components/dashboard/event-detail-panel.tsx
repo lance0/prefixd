@@ -1,6 +1,6 @@
 "use client"
 
-import { ArrowDownLeft, ArrowUpRight, CalendarClock, CalendarPlus, Crosshair, Eye, Fingerprint, Gauge, History, ListTree, Network, Radar, ScrollText, Shield, Zap } from "lucide-react"
+import { Activity, ArrowDownLeft, ArrowUpRight, CalendarClock, CalendarPlus, Crosshair, Eye, Fingerprint, Gauge, History, ListTree, Network, Radar, ScrollText, Shield, Zap } from "lucide-react"
 import Link from "next/link"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { Fact, Heading, Id, MoreLink, PanelFrame, Statement, UnloadedPanel, type PanelProps } from "@/components/dashboard/details"
@@ -8,11 +8,11 @@ import { StatusIcon } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useEvents, useObservedRules } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { eventDirection, type Event } from "@/lib/api"
+import { eventDirection, type Attack, type Event } from "@/lib/api"
 import { isConfidence } from "@/lib/confidence"
 import { formatBps, formatPps } from "@/lib/format"
 import { observedWords, playbookHref } from "@/lib/playbook-words"
-import { outcomeOf } from "@/lib/report"
+import { attackOf, outcomeOf } from "@/lib/report"
 import { protocolName, vectorName } from "@/lib/rule-row"
 
 function parsePorts(portsJson: string): number[] {
@@ -71,6 +71,22 @@ function PortGaps({ event }: { event: Event }) {
       {unknown.length > 0 ? <Fact icon={ListTree} label="Rule not known">{line("After a server error", unknown)}<span className="block text-muted-foreground">These ports can have a rule.</span></Fact> : null}
       {event.port_coverage?.port_zero_reported ? <Fact icon={ListTree} label="Port 0">Port 0 was reported (fragments or unknown ports).<span className="block text-muted-foreground">Rules with destination ports don&apos;t cover later fragments.</span></Fact> : null}
     </>
+  )
+}
+
+function AttackFact({ attack }: { attack: Attack }) {
+  const { formatTime } = useTimeFormat()
+
+  return (
+    <Fact icon={Activity} label="Attack now">
+      <span className="flex gap-2"><StatusIcon tone={attackOf(attack).tone} className="mt-0.5" />{attackOf(attack).sentence}</span>
+      {attack.rules_refused > 0 ? <span className="block text-muted-foreground tabular-nums">Rules refused: {attack.rules_refused}</span> : null}
+      <span className="block text-muted-foreground">
+        {attack.ended_at ? <>Ended <time dateTime={attack.ended_at} className="tabular-nums">{formatTime(attack.ended_at)}</time></>
+          : attack.rule_expires_at ? <>Its next rule ends <time dateTime={attack.rule_expires_at} className="tabular-nums">{formatTime(attack.rule_expires_at)}</time></>
+            : "Add a rule by hand if it still needs one."}
+      </span>
+    </Fact>
   )
 }
 
@@ -135,6 +151,7 @@ export function EventDetailPanel({ event, Title, onClose }: PanelProps & { event
             {rules.map((id) => <Link key={id} href={`/mitigations/${id}`} className="block rounded-sm font-mono text-xs leading-5 underline underline-offset-4">{id}</Link>)}
           </Fact>
         ) : null}
+        {event.attack ? <AttackFact attack={event.attack} /> : null}
         <PortGaps event={event} />
         <Fact icon={Crosshair} label="Attack">{vectorName(event.vector)}</Fact>
         <Fact icon={Radar} label="Detector"><bdi>{event.source}</bdi></Fact>

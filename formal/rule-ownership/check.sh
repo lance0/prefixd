@@ -3,7 +3,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp "$here/Ownership.tla" "$work/"
+cp "$here/Ownership.tla" "$here/Numbers.tla" "$work/"
 cd "$work"
 
 # Generate each setting from the same list of properties. A negative control
@@ -50,6 +50,7 @@ done
 for kind in flowspec blackhole; do
     run "$kind" 2 'delete only' none
     run "$kind" 2 barrier none
+    run "$kind" 2 number none
 done
 
 # Every action in Input and Work plus StopInputs must generate a successor.
@@ -63,6 +64,7 @@ for kind in flowspec blackhole; do
     run "$kind" 1 owner none NoReturn
     run "$kind" 1 owner none KeepsReplacement
     run "$kind" 1 owner none AfterRepair
+    run "$kind" 1 number 'ignore payload' ExactAdoption
 done
 run flowspec 1 owner none StrictConvergence
 run flowspec 1 window none NoReturn
@@ -78,3 +80,40 @@ run flowspec 1 owner partial CompleteRead
 run blackhole 1 owner 'blind cleanup' CompleteRead
 run flowspec 1 owner 'no repair' Converges
 run blackhole 1 owner 'no repair' Converges
+
+numbers() {
+    local fault=$1 rule=${2:-} status=0 expected=0
+    local message='Model checking completed. No error has been found.'
+    printf 'Numbers: %s %s\n' "$fault" "$rule"
+    printf 'INIT Init\nNEXT Next\nCONSTANT Fault = "%s"\n' "$fault" > numbers.cfg
+    if [[ -n $rule ]]; then
+        echo "INVARIANT $rule" >> numbers.cfg
+        expected=12
+        message="Error: Invariant $rule is violated."
+    else
+        echo 'INVARIANTS NoReturn KeepsReplacement CanWithdraw FloorMonotone RowMonotone Reseeded' >> numbers.cfg
+    fi
+    timeout 60 bash "$here/../tlc.sh" -config numbers.cfg Numbers > numbers.log 2>&1 || status=$?
+    if [[ $status != "$expected" ]] || ! grep -Fq "$message" numbers.log; then
+        cat numbers.log >&2
+        exit 1
+    fi
+    if [[ -z $rule ]]; then
+        grep 'distinct states found' numbers.log
+    elif [[ ${SHOW_TRACES:-0} == 1 ]]; then
+        cat numbers.log
+    else
+        echo "  caught: $rule"
+    fi
+}
+numbers none
+numbers 'no incarnation' NoReturn
+numbers 'late add' NoReturn
+numbers 'early delete' CanWithdraw
+numbers fall FloorMonotone
+numbers overwrite RowMonotone
+numbers 'no reseed' CanWithdraw
+numbers 'skip absent' NoReturn
+numbers undrained NoReturn
+numbers undrained KeepsReplacement
+numbers 'late delete' KeepsReplacement

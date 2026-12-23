@@ -136,9 +136,9 @@ class Profiles(unittest.TestCase):
                 self.assertEqual(
                     services[selected]["environment"]["PREFIXD_API"], "http://127.0.0.1:8080"
                 )
-                # Outlasts the shipped shutdown.drain_timeout_seconds of 30 plus
-                # the listener's 30 seconds for open connections. Compose
-                # normalizes 65s to 1m5s.
+                # Outlasts the 30-second default shutdown.drain_timeout_seconds
+                # (the shipped configs use 5) plus the listener's 30 seconds
+                # for open connections. Compose normalizes 65s to 1m5s.
                 self.assertEqual(services[selected]["stop_grace_period"], "1m5s")
                 self.assertEqual(services[selected]["image"], CONTROLLER_IMAGE)
                 self.assertEqual(services["init"]["image"], CONTROLLER_IMAGE)

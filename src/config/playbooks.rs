@@ -470,7 +470,7 @@ impl Playbooks {
     pub(crate) fn ttl_issues(&self, settings: &crate::config::Settings) -> Vec<(bool, String)> {
         use crate::guardrails::{TtlBounds, validate_total_lifetime};
         let config = &settings.guardrails;
-        let bounds = TtlBounds::resolve(config, &settings.timers);
+        let bounds = TtlBounds::from_timers(&settings.timers);
         let mut issues = Vec::new();
         for book in &self.playbooks {
             let observing = book.is_observing();
@@ -495,23 +495,10 @@ impl Playbooks {
                 crate::error::GuardrailError::TtlOutOfBounds { min, max, .. },
             )) = bounds.validate(ttl)
             {
-                let source = |value: Option<u32>| {
-                    if value.is_some() {
-                        "guardrails"
-                    } else {
-                        "timers"
-                    }
-                };
                 if ttl < min {
-                    report(format!(
-                        "is below {}.min_ttl_seconds {min}",
-                        source(config.min_ttl_seconds)
-                    ));
+                    report(format!("is below timers.min_ttl_seconds {min}"));
                 } else {
-                    report(format!(
-                        "exceeds {}.max_ttl_seconds {max}",
-                        source(config.max_ttl_seconds)
-                    ));
+                    report(format!("exceeds timers.max_ttl_seconds {max}"));
                 }
             }
             if let Some(cap) = config.max_lifetime_seconds

@@ -471,17 +471,23 @@ storage:
   connection_string: "postgres://prefixd:password@postgres:5432/prefixd"
 ```
 
-`DATABASE_URL` overrides this value. With `DATABASE_URL` set, you can omit
-`storage` entirely; startup fails if neither supplies a connection string. The
-controller also opens one dedicated
-fence connection from it, which holds a session advisory lock, so it must be a
-direct or session-mode connection; PgBouncer transaction pooling breaks the
-lock. See [controller fence connection](../how-to/deployment.md#controller-fence-connection).
+`DATABASE_URL` overrides `storage.connection_string`. With `DATABASE_URL` set,
+`storage` is optional. Startup requires one of the two. Pool sizes are fixed.
 
-Allow up to two additional PostgreSQL connections for [audit searches](api.md#list-audit-entries).
-The controller opens them on demand, separately from event intake and
-observing playbooks. Authentication, unfiltered pages and exact target
-trails without other filters or action discovery use the normal pool.
+#### PostgreSQL connection budget
+
+Allow **15 connections per active controller**: 10 in the main pool, 2 for
+[audit searches](api.md#list-audit-entries) (`prefixd-audit`), 2 for
+observations and attack rates (`prefixd-observe`), and 1 dedicated
+[fence session](../how-to/deployment.md#controller-fence-connection).
+The two smaller pools open on demand. Authentication and unfiltered audit
+pages use the main pool.
+
+Reserve the same capacity for each standby. Its pools can use 14 connections
+between fence attempts. Each attempt opens a separate session and closes it
+if another controller holds the lock. Promotion keeps that session. Connect
+directly or through a session-mode pooler; transaction pooling breaks the lock.
+Leave room for other clients and maintenance.
 
 ### Guardrails
 
@@ -501,10 +507,6 @@ guardrails:
   # Max ports in each port list of a rule (FRR accepts at most 5)
   max_ports: 5
   
-  # TTL bounds (optional overrides; if omitted, uses timers.min/max_ttl_seconds)
-  min_ttl_seconds: 30
-  max_ttl_seconds: 1800
-
   # Optional total FlowSpec lifetime from original creation; unset means no total cap
   # max_lifetime_seconds: 7200
   
@@ -740,7 +742,7 @@ timers:
   # Default TTL for mitigations
   default_ttl_seconds: 120
   
-  # TTL bounds
+  # Inclusive FlowSpec TTL bounds for creation and extension
   min_ttl_seconds: 30
   max_ttl_seconds: 1800
   
@@ -749,7 +751,17 @@ timers:
 
   # Default detector-unban hold (ADR 036), restart-only; 0 is off
   unban_hold_seconds: 0
+
+  # When an open attack closes without an end (ADR 045), restart-only
+  open_attack_max_age_seconds:
+    police: 21600
+    discard: 3600
 ```
+
+`open_attack_max_age_seconds` limits how long an [open attack](#open-attacks)
+stays open without an end from its detector. Each value is from 3600 to 86400
+seconds. An attack closes at the longer of the two, counted from the time the
+controller received the ban. In this version the age ends no rule.
 
 Expiry is checked once per reconciliation pass, so a rule can stay up to one
 `reconciliation_interval_seconds` after its TTL ends, plus the time the withdrawal
@@ -759,9 +771,9 @@ takes: about 30 seconds with the defaults.
 after the latest ban. An unban inside the hold does not withdraw the rule; the
 controller lowers the mitigation's expiry to the hold deadline and the existing
 TTL expiry withdraws it with the detector's identity. The value is at or below
-the effective FlowSpec TTL cap, `guardrails.max_ttl_seconds` or
-`timers.max_ttl_seconds`. The hold is off by default: enable it only after a
-lab test shows that FlowSpec hides the attack from the detector's sampling.
+the FlowSpec TTL cap, `timers.max_ttl_seconds`. The hold is off by default.
+Enable it only after a lab test shows that FlowSpec hides the attack from
+the detector's sampling.
 
 With a standby controller and leased rules, a database outage can delay a
 deferred withdrawal. If the database goes down after an unban is deferred and
@@ -911,8 +923,8 @@ refuses the save with a conflict, saving stays off. **Review the newer version**
 shows it beside your draft, with the changed lines marked, and lets you copy the
 draft; typed secrets are left out and listed so you can type them again. **Load
 the newer version** then replaces the draft, and you make the change again.
-Correlation settings, sources and webhook adapters share one file, so sources
-and adapters are locked while the settings have unsaved changes. The dashboard
+Correlation settings, sources and webhook adapters share one file, so
+**Detectors** has one form open at a time. The dashboard
 asks before you leave a page with unsaved changes through its own links,
 shortcuts or sign-out, or close the tab. It cannot ask when you use the browser's
 Back button, and it drops drafts when the session ends or a different person or
@@ -979,6 +991,7 @@ sources:
 | `weight` | float | `1.0` | Finite, nonnegative weight in derived confidence computation (higher = more influence) |
 | `type` | string | `""` | Descriptive type (`detector`, `telemetry`, `manual`) |
 | `mode` | string | `primary` | `primary` = can trigger mitigations; `corroborating` = only strengthens other sources (ADR 021) |
+| `reports_end` | boolean | absent (off) | `true` when the source reports the end of each attack. See [open attacks](#open-attacks). |
 | `match_dimensions` | list | `[]` | Required when `mode=corroborating`. Drawn from `customer_id`, `pop`, `service_id`, `interface`. Must be empty when `mode=primary`. |
 
 NaN and infinity are rejected on settings load, standalone correlation load,
@@ -1016,6 +1029,59 @@ are never sufficient. Misconfiguration (`mode=corroborating` with empty
 is rejected both on `PUT /v1/config/correlation` and on daemon boot.
 See [ADR 021](../adr/021-corroborating-signals.md) and
 [docs/how-to/detectors/corroborating-signals.md](../how-to/detectors/corroborating-signals.md).
+
+#### Open attacks
+
+A rule ends at its TTL even if the attack goes on. Many detectors report an
+attack once and stay silent until it is over, so nothing brings the rule back.
+With `reports_end: true` for a source, prefixd keeps each of its attacks open
+until the end arrives, shows which open attacks have no rule and sends
+[`attack.unprotected`](../how-to/alerting.md#open-attacks-without-a-rule).
+
+**This version only shows and alerts. It does not keep a rule alive, extend a
+TTL or create a rule again.** Set a playbook TTL that covers the attack, or
+create a manual mitigation when the alert arrives.
+
+```yaml
+sources:
+  fastnetmon:
+    weight: 1.0
+    type: detector
+    reports_end: true
+```
+
+- It works with `enabled: false` too. A missing key means off. The
+  `correlation.yaml` of a new install sets it for `fastnetmon` and
+  `alertmanager`; an upgrade changes no existing file.
+- Turn it on only for a source that sends an unban or a resolve. Otherwise each
+  attack stays open until its [maximum age](#timers). Alertmanager needs
+  `send_resolved: true`, which prefixd cannot see.
+- A ban opens an attack only if it has an event ID and is neither recorded
+  during a pause nor outgoing only. Bans stored before the setting was on open
+  none.
+- An attack ends with the detector's unban or resolve, when a person withdraws
+  its last live rule, when a safelist entry covers the address, when the setting
+  is turned off, at the maximum age, or when the controller restarts in the
+  other operation mode. An ended attack never opens again.
+- An end covers every stored ban it applies to, also one whose answer is still
+  missing. An end with the same event ID and address as a ban that arrives up to 24
+  hours later closes that attack from the start.
+- Entries from `safelist.prefixes` end attacks when a controller first takes the
+  fence, before it accepts bans.
+- A safelist entry does not end an attack whose ban another POP is storing at
+  the same moment.
+- Turning the setting on first ends the attacks that are still open from the last
+  time it was on. If those ends cannot be stored, the save or reload is refused
+  and nothing changes. Turning it off needs no such step.
+- An attack can reappear if the controller changed its operation mode or setting
+  or lowered the maximum age, stored no end in that run, and was restarted with
+  the old value.
+- Load, reload, `prefixd --check` and `PUT /v1/config/correlation` refuse
+  `reports_end: true` for a corroborating source, for `fastnetmon-hostgroup`,
+  and for a webhook adapter without `fields.source_id` and `fields.action`.
+
+`prefixd --check` prints the setting and the ages for each source, and
+`GET /v1/health/detail` returns them as `open_attacks`.
 
 **Derived confidence** is computed as a weighted average:
 
@@ -1240,6 +1306,12 @@ that time. Shutdown does not withdraw rules from the independent speaker.
 Controller-driven TTL cleanup requires the controller to run; unleased rules
 can remain while prefixd is stopped.
 
+The default drain is 30 seconds. The shipped Compose configuration files set
+5 seconds because the stack runs one controller and has no load balancer to
+drain from. New reports get `503` and expiry stops during the drain, so a longer
+one than needed only delays the restart. Raise it when a load balancer routes
+traffic to prefixd, so it has time to move traffic off a draining controller.
+
 For the shutdown log, prefixd counts active mitigations during the first and
 last two seconds of the drain. Neither count extends the drain. With a drain
 under four seconds, prefixd samples only at the start. With no drain, it skips
@@ -1247,9 +1319,10 @@ both counts. If a count fails or times out, prefixd logs a warning and omits
 `active_mitigations` rather than reporting zero.
 
 The service manager must wait longer than the drain plus those 30 seconds
-before it kills prefixd. With the shipped 30-second drain, that is up to 60
-seconds. The Compose controller services set `stop_grace_period: 65s`, and
-systemd's default `TimeoutStopSec` is 90 seconds. Raise them with
+before it kills prefixd. With the 30-second default drain, that is up to 60
+seconds; the shipped Compose configs' 5-second drain needs up to 35. The
+Compose controller services set `stop_grace_period: 65s`, which covers the
+default, and systemd's default `TimeoutStopSec` is 90 seconds. Raise them with
 `drain_timeout_seconds`. Lease renewal continues during the drain, so the
 drain does not shorten the time leased rules survive after prefixd exits.
 
@@ -1588,13 +1661,13 @@ meets it. The Community notify script takes the same default from
 ### Removed keys
 
 Settings fail to load while any of these keys is present, at startup, on reload
-and in `prefixd --check`. The error names each key found, not its value, with
-one message per removal release, for example ``remove `escalation`,
-`observability.audit_log_path`: configuration keys removed in 0.20.0 are no
-longer accepted``. Delete them:
+and in `prefixd --check`. The error names the keys, not their values. For
+moved settings it names the replacement key. Move the values before deleting
+the old keys:
 
 | Key | Removed in | Notes |
 | --- | --- | --- |
+| `guardrails.min_ttl_seconds`, `guardrails.max_ttl_seconds` | After 0.30.0 | [Move each override to `timers`](../how-to/upgrading.md#flowspec-ttl-bounds) |
 | `timers.quiet_period_after_withdraw_seconds` | 0.30.0 | Parsed but never read; remove it from `prefixd.yaml` |
 | `http.auth.bearer_token_env` | 0.28.0 | The shared bearer token was removed; use [API tokens](api.md#api-tokens) |
 | `escalation` | 0.20.0 | Playbooks select their first step |
@@ -1881,7 +1954,7 @@ checked:
 
 Recording never changes, delays or refuses a real rule. A ban or unban only adds
 a job to a queue in memory. One worker handles the queue on two PostgreSQL
-connections of its own, which `storage.max_connections` does not include. It
+connections outside the main pool (see the [connection budget](#postgresql-connection-budget)). It
 compares each playbook with the live rules, quotas and safelist of that moment,
 which `checked_at` names, not with those of the decision. The list reads the
 records on the same two connections; its login check uses the normal pool, like
@@ -2156,8 +2229,7 @@ Startup, reload, `prefixd --check` and `PUT /v1/config/playbooks` all refuse
 an unreachable playbook.
 
 For FlowSpec, the TTL of a playbook's first step must fit the inclusive
-`timers.min_ttl_seconds` and `timers.max_ttl_seconds` bounds. The matching
-`guardrails` key overrides each bound independently. If set,
+`timers.min_ttl_seconds` and `timers.max_ttl_seconds` bounds. If set,
 `guardrails.max_lifetime_seconds` also caps the initial TTL. All rules of a
 `rules` step share its TTL. Later steps [never run](#step-selection), so
 their FlowSpec TTLs are not held to these limits. Blackholes have a separate
@@ -2811,7 +2883,8 @@ so they are not refused for NUL.
 
 Each error is printed to stderr on its own line with the full path of the file
 it came from, and the exit code is 1. A clean run prints a one-line summary and
-exits 0. The playbook warnings startup logs are printed to stderr too: for
+exits 0. It also prints one `open attacks:` line per source with the effective
+[setting and ages](#open-attacks). The playbook warnings startup logs are printed to stderr too: for
 unreachable `scope: prefix` playbooks, steps after the first that are not
 executed, `discard` or `blackhole` playbooks without any constraint, and
 customers or services missing from the inventory. They do not change the exit

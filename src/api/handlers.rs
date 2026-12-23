@@ -55,7 +55,8 @@ pub use automation::{
     __path_get_automation, __path_pause_automation, __path_resume_automation,
     __path_review_automation, AutomationChangeResponse, AutomationReview, AutomationState,
     AutomationStatus, LocalDrain, PauseAutomationRequest, ResumeAutomationRequest,
-    ReviewMitigation, get_automation, pause_automation, resume_automation, review_automation,
+    ReviewMitigation, UnprotectedAttack, get_automation, pause_automation, resume_automation,
+    review_automation,
 };
 
 mod signals;
@@ -135,11 +136,11 @@ use crate::AppState;
 use crate::config::EventScope;
 use crate::db::{ListCursor, ListParams, MitigationCursor, MitigationListParams};
 use crate::domain::{
-    ActionParams, ActionType, AdmissionCorrelation, AttackEvent, AttackEventInput, DecisionVersion,
-    EventOutcome, EventOutcomeRecord, FlowSpecAction, FragmentMatch, MatchCriteria, Mitigation,
-    MitigationIntent, MitigationRoute, MitigationStatus, PacketLengthRange, PolicyDecisionRecord,
-    PolicySelection, PortCoverage, StoredPolicyDecision, TcpFlagsMatch, find_mitigation_owner,
-    mitigation_rule,
+    ActionParams, ActionType, AdmissionCorrelation, AttackCoverage, AttackEvent, AttackEventInput,
+    AttackView, DecisionVersion, EventOutcome, EventOutcomeRecord, FlowSpecAction, FragmentMatch,
+    MatchCriteria, Mitigation, MitigationIntent, MitigationRoute, MitigationStatus,
+    PacketLengthRange, PolicyDecisionRecord, PolicySelection, PortCoverage, StoredPolicyDecision,
+    TcpFlagsMatch, find_mitigation_owner, mitigation_rule,
 };
 use crate::error::{
     ApiErrorCode, ConflictCause, ForbiddenCause, GuardrailError, PrefixdError, UnauthorizedCause,
@@ -657,10 +658,21 @@ pub struct MitigationsListResponse {
     has_more: bool,
 }
 
+/// An event and the attack it opened (ADR 045).
+#[derive(Serialize, ToSchema)]
+pub struct ListedEvent {
+    #[serde(flatten)]
+    event: AttackEvent,
+    /// Null for an event that opened no attack at this controller's POP, and
+    /// for a ban that is still being answered.
+    #[schema(required = true)]
+    attack: Option<AttackView>,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct EventsListResponse {
     /// List of events in this page
-    events: Vec<AttackEvent>,
+    events: Vec<ListedEvent>,
     /// Number of events returned in this page
     count: usize,
     /// Cursor for the next page (null if no more pages)
@@ -747,6 +759,7 @@ pub struct ListEventsQuery {
     source: Option<String>,
     vector: Option<String>,
     outcome: Option<String>,
+    attack: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1507,25 +1520,24 @@ pub(crate) async fn handle_unban_with_selection(
     // deletes below, or drops with the task's result if nobody is waiting.
     let commit = {
         let (event, targets, turn) = (event.clone(), targets.clone(), turn.clone());
+        let ends = crate::domain::ObservedUnban {
+            pop: state.settings.pop.clone(),
+            source: event.source.clone(),
+            victim_ip: event.victim_ip.clone(),
+            vector,
+            episode: event.external_event_id.clone().filter(|_| episode),
+            outgoing,
+            at: now,
+        };
         move |state: Arc<AppState>| async move {
             let outcome = commit_unban_plan(
-                &state, &event, &prepared, &deferrals, &targets, owners, now, &turn,
+                &state, &event, &prepared, &deferrals, &targets, owners, &ends, &turn,
             )
             .await?;
             // Here, so a client that disconnects cannot lose the mark. A replay
             // is not `Committed`, and an unknown COMMIT returned above.
             if matches!(outcome, crate::domain::UnbanPlanOutcome::Committed(_)) {
-                state
-                    .observer
-                    .queue_unban(turn, || crate::domain::ObservedUnban {
-                        pop: state.settings.pop.clone(),
-                        source: event.source,
-                        victim_ip: event.victim_ip,
-                        vector,
-                        episode: event.external_event_id.filter(|_| episode),
-                        outgoing,
-                        at: now,
-                    });
+                state.observer.queue_unban(turn, || ends);
             }
             Ok((outcome, mitigation_guard))
         }
@@ -1906,7 +1918,7 @@ async fn commit_unban_plan(
     deferrals: &[crate::domain::PreparedDetectorDeferral],
     targets: &[Uuid],
     mut owners: Vec<Mitigation>,
-    now: chrono::DateTime<Utc>,
+    ends: &crate::domain::ObservedUnban,
     turn: &Turn,
 ) -> crate::error::Result<crate::domain::UnbanPlanOutcome> {
     use crate::domain::UnbanPlanOutcome;
@@ -1915,9 +1927,16 @@ async fn commit_unban_plan(
     let guard = crate::domain::UnbanCommitGuard::new(fence, epoch);
     let result = tokio::time::timeout(
         UNBAN_STORAGE_TIMEOUT,
-        state
-            .repo
-            .begin_unban_plan(event, pop, prepared, deferrals, targets, now, Some(&guard)),
+        state.repo.begin_unban_plan(
+            event,
+            pop,
+            prepared,
+            deferrals,
+            targets,
+            ends.at,
+            Some(&guard),
+            Some(ends),
+        ),
     )
     .await
     .unwrap_or_else(|_| {
@@ -2081,6 +2100,8 @@ struct BanTrace {
     /// Set when a playbook observes and policy applies to the event.
     observing: Option<Observing>,
     outcome: Option<EventOutcomeRecord>,
+    /// Rules of this ban that were refused, whatever the reason.
+    rules_refused: u16,
     /// Written together after the lifecycle mutex is released.
     refusal_audits: Vec<crate::observability::AuditEntry>,
 }
@@ -2231,6 +2252,7 @@ async fn handle_ban_with_adapter(
     let mut notify_not_owned = false;
     if trace.stored {
         if let Some(record) = &mut record {
+            record.rules_refused = trace.rules_refused;
             if let Some(reason) = &mut record.outcome_reason {
                 if let Some(rule) = &renewed {
                     let id = rule["mitigation_id"].as_str().unwrap_or_default();
@@ -2664,6 +2686,16 @@ async fn admit_ban(
     } else {
         let mut event = AttackEvent::from_input(input);
         event.ban_admission_pop = Some(state.settings.pop.clone());
+        // ADR 045: without an ID, a replay could open the same attack forever.
+        // An outgoing-only report and a paused ban below open none.
+        if correlation_config.reports_end(&event.source)
+            && event
+                .external_event_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty())
+        {
+            event.attack_mode = Some(state.settings.mode);
+        }
         event
     };
     trace.event = Some(event.clone());
@@ -2714,6 +2746,7 @@ async fn admit_ban(
             return Err(AppError(PrefixdError::ShuttingDown));
         }
         event.outcome = EventOutcomeRecord::new(EventOutcome::OutgoingOnly, Some(reason), vec![]);
+        event.attack_mode = None;
         repo.insert_event_fenced(&event, Some(turn.held()))
             .await
             .map_err(AppError)?;
@@ -3389,33 +3422,14 @@ async fn admit_ban(
                     }
                     guardrails.validate_rule(&intent, is_safelisted)?;
                 }
-                // A blackhole extension is capped at now + max_ttl_seconds.
-                if existing.action_type == ActionType::Blackhole {
-                    crate::guardrails::extend_blackhole(
-                        &state.settings.blackhole,
-                        &mut existing,
-                        intent.ttl_seconds,
-                        event.event_id,
-                        state.clock.now(),
-                        intent.unban_hold_seconds,
-                    )?;
-                    existing.deferred_by = None;
-                } else {
-                    let previous_expires_at = existing.expires_at;
-                    existing.extend_ttl(
-                        intent.ttl_seconds,
-                        event.event_id,
-                        state.clock.now(),
-                        intent.unban_hold_seconds,
-                    );
-                    existing.deferred_by = None;
-                    if existing.expires_at > previous_expires_at {
-                        crate::guardrails::validate_total_lifetime(
-                            existing.expires_at - existing.created_at,
-                            state.settings.guardrails.max_lifetime_seconds,
-                        )?;
-                    }
-                }
+                extend_detector_rule(
+                    &state,
+                    &mut existing,
+                    &intent,
+                    event.event_id,
+                    state.clock.now(),
+                )?;
+                existing.deferred_by = None;
                 if let Some(observing) = &mut trace.observing {
                     // Also right when the write fails: it undoes only what is stored.
                     observing.extended.push(Extension::of(&expected, &existing));
@@ -3620,6 +3634,8 @@ async fn admit_ban(
         }
     }
 
+    // Policy makes at most a handful of rules.
+    trace.rules_refused = errors.len() as u16;
     let mitigation_ids: Vec<Uuid> = rules.iter().filter_map(|rule| rule.mitigation_id).collect();
     let (port_coverage, coverage_notice) = destination_coverage(
         &rules,
@@ -3807,6 +3823,39 @@ async fn admit_ban(
             warning,
         }),
     ))
+}
+
+/// Compute the same deadline for a live ban and an observing playbook.
+/// A restart can leave a live rule under a playbook whose TTL now only warns.
+fn extend_detector_rule(
+    state: &AppState,
+    rule: &mut Mitigation,
+    intent: &MitigationIntent,
+    event_id: Uuid,
+    now: DateTime<Utc>,
+) -> crate::error::Result<()> {
+    if rule.action_type == ActionType::Blackhole {
+        crate::guardrails::extend_blackhole(
+            &state.settings.blackhole,
+            rule,
+            intent.ttl_seconds,
+            event_id,
+            now,
+            intent.unban_hold_seconds,
+        )?;
+    } else {
+        crate::guardrails::TtlBounds::from_timers(&state.settings.timers)
+            .validate(intent.ttl_seconds)?;
+        let previous = rule.expires_at;
+        rule.extend_ttl(intent.ttl_seconds, event_id, now, intent.unban_hold_seconds);
+        if rule.expires_at > previous {
+            crate::guardrails::validate_total_lifetime(
+                rule.expires_at - rule.created_at,
+                state.settings.guardrails.max_lifetime_seconds,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// After an extension commits: raise the lease bound and tell the dashboard.
@@ -4341,6 +4390,7 @@ fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Resul
         ("source" = Option<String>, Query, description = "Exact case-sensitive source, 1-256 UTF-8 bytes without NUL; omit for every source. All and all are literal identifiers."),
         ("vector" = Option<String>, Query, description = "Exact case-sensitive vector, 1-256 UTF-8 bytes without NUL; omit for every vector."),
         ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
+        ("attack" = Option<String>, Query, description = "Only open attacks at this controller's POP whose rules are in one of these comma-separated states: all, some, none, unknown; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100, max 1000)"),
         ("cursor" = Option<String>, Query, description = "Opaque e1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
         ("start" = Option<String>, Query, description = "Inclusive RFC3339 start; empty or malformed supplied values are invalid"),
@@ -4348,7 +4398,7 @@ fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Resul
     ),
     responses(
         (status = 200, description = "List of events", body = EventsListResponse),
-        (status = 400, description = "Invalid search/source/vector/outcome/date filter or invalid/superseded event cursor", body = ErrorResponse)
+        (status = 400, description = "Invalid search/source/vector/outcome/attack/date filter or invalid/superseded event cursor", body = ErrorResponse)
     )
 )]
 pub async fn list_events(
@@ -4399,6 +4449,25 @@ pub async fn list_events(
             .into_response());
         }
     };
+    let coverages = match filters
+        .attack
+        .as_deref()
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::parse)
+                .collect::<std::result::Result<Vec<AttackCoverage>, _>>()
+        })
+        .transpose()
+    {
+        Ok(coverages) => coverages,
+        Err(()) => {
+            return Ok(AppError(PrefixdError::InvalidRequest(
+                "invalid attack filter; expected comma-separated all, some, none, unknown".into(),
+            ))
+            .into_response());
+        }
+    };
     let query = &filters;
     let limit = clamp_limit(query.limit.unwrap_or(100));
     let cursor = match query.cursor.as_deref() {
@@ -4421,6 +4490,15 @@ pub async fn list_events(
         end,
     };
 
+    // A filtered page shows the attacks as the filter saw them.
+    let mut attacks = match &coverages {
+        None => None,
+        Some(wanted) => {
+            let mut open = attack_views(&state, None).await.map_err(internal_error)?;
+            open.retain(|_, view| view.coverage.is_some_and(|c| wanted.contains(&c)));
+            Some(open)
+        }
+    };
     let mut events = state
         .repo
         .list_events_filtered(&crate::db::EventListParams {
@@ -4429,6 +4507,7 @@ pub async fn list_events(
             source: filters.source,
             vector: filters.vector,
             outcomes,
+            ids: attacks.as_ref().map(|open| open.keys().copied().collect()),
         })
         .await
         .map_err(internal_error)?;
@@ -4444,6 +4523,26 @@ pub async fn list_events(
     } else {
         None
     };
+    if attacks.is_none() {
+        let bans: Vec<Uuid> = events
+            .iter()
+            .filter(|event| event.action == "ban")
+            .map(|event| event.event_id)
+            .collect();
+        attacks = Some(
+            attack_views(&state, Some(&bans))
+                .await
+                .map_err(internal_error)?,
+        );
+    }
+    let mut attacks = attacks.unwrap_or_default();
+    let events: Vec<_> = events
+        .into_iter()
+        .map(|event| ListedEvent {
+            attack: attacks.remove(&event.event_id),
+            event,
+        })
+        .collect();
     let count = events.len();
     Ok(Json(EventsListResponse {
         events,
@@ -4452,6 +4551,29 @@ pub async fn list_events(
         has_more,
     })
     .into_response())
+}
+
+/// The attacks that `events` opened, or with `None` every open one.
+async fn attack_views(
+    state: &AppState,
+    events: Option<&[Uuid]>,
+) -> crate::error::Result<std::collections::HashMap<Uuid, AttackView>> {
+    if events.is_some_and(<[_]>::is_empty) {
+        return Ok(Default::default());
+    }
+    let (rows, policy) = crate::scheduler::read_attacks(state, events).await?;
+    let now = state.clock.now();
+    let unanswered = state
+        .observations
+        .current(state.fence.epoch().ok())
+        .unanswered_attacks;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let id = row.event_id;
+            Some((id, AttackView::new(row, &policy, &unanswered, now)?))
+        })
+        .collect())
 }
 
 /// List mitigations with optional filters
@@ -5568,7 +5690,7 @@ pub async fn require_active_controller(
 /// phase logs it; a caller outside a phase must log it itself.
 pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
     match error {
-        PrefixdError::Database(_) => {
+        PrefixdError::Database(_) | PrefixdError::SafelistCommitUnknown(_) => {
             tracing::error!(
                 error = %error,
                 sqlstate = error.sqlstate().as_deref(),
@@ -5596,9 +5718,9 @@ pub(crate) fn log_server_error(error: &PrefixdError, context: &'static str) {
         // A lifecycle phase already logged a budget timeout. A caller outside
         // a phase must log it itself.
         PrefixdError::Standby | PrefixdError::FenceLost | PrefixdError::DatabaseBudgetExceeded => {}
-        PrefixdError::Database(_) | PrefixdError::ReadStatementLimit(_) => {
-            log_database_error(error, context)
-        }
+        PrefixdError::Database(_)
+        | PrefixdError::ReadStatementLimit(_)
+        | PrefixdError::SafelistCommitUnknown(_) => log_database_error(error, context),
         _ => tracing::error!(error = %error, %context, "request failed"),
     }
 }

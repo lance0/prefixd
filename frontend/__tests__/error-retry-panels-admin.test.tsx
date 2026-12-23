@@ -14,10 +14,10 @@ const controller = useFakeController()
 installErrorRetryEnvironment()
 
 const views: [string, number, () => ReactElement, string?][] = [
-  ["admin status", 5, () => <AdminPage />, "/admin"],
+  ["admin status", 2, () => <AdminPage />, "/admin"],
   ["admin safelist", 1, () => <AdminPage />, "/admin?tab=safelist"],
-  ["admin users and directory accounts", 2, () => <AdminPage />, "/admin?tab=users"],
-  ["admin API tokens", 1, () => <AdminPage />, "/admin?tab=tokens"],
+  ["admin people, directory accounts and tokens", 3, () => <AdminPage />, "/admin?tab=users"],
+  ["admin API tokens", 3, () => <AdminPage />, "/admin?tab=tokens"],
   ["notification preferences", 1, () => <NotificationPreferencesPanel />],
 ]
 
@@ -50,13 +50,13 @@ describe("a panel whose retry fails again", { timeout: 15_000 }, () => {
 
     while (reads.waiting() > 0) await reads.failAll()
 
-    expect(await screen.findByText("Unable to load the safelist")).toBeInTheDocument()
+    expect(await screen.findByText("Unable to load the protected addresses")).toBeInTheDocument()
 
     controller.route("GET", "/v1/safelist", () => json([{
       prefix: "198.51.100.1/32", reason: "loopback", added_by: "alice", added_at: "2026-12-21T00:00:00Z", expires_at: null,
     }]))
     fireEvent.click(screen.getByRole("button", { name: "Retry" }))
     expect(await screen.findByText("198.51.100.1/32")).toBeInTheDocument()
-    expect(screen.queryByText("Unable to load the safelist")).not.toBeInTheDocument()
+    expect(screen.queryByText("Unable to load the protected addresses")).not.toBeInTheDocument()
   })
 })

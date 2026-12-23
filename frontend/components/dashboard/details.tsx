@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useEffectEvent, useRef, useState, type ComponentType, type HTMLAttributes, type ReactNode } from "react"
+import { createContext, use, useEffect, useEffectEvent, useRef, useState, type ComponentType, type HTMLAttributes, type ReactNode } from "react"
 import Link from "next/link"
 import { Check, CircleDashed, Copy, Maximize2, X, type LucideIcon } from "lucide-react"
 import { ErrorState } from "@/components/dashboard/states"
@@ -25,6 +25,9 @@ export function elementOf(id: string): HTMLElement | null {
   return all.find((element) => element.getClientRects().length > 0) ?? all[0] ?? null
 }
 
+/** For the focus when what opened a dialog is gone: the open details, or the page. */
+export const detailsOrTitle = () => document.querySelector<HTMLElement>("[data-panel] [aria-label='Close details']") ?? document.querySelector<HTMLElement>("h1")
+
 export const mainContent = () => document.getElementById("main-content")
 
 /** Dialogs and menus that are open, other than the details. */
@@ -35,6 +38,9 @@ export interface PanelProps {
   Title: "h2" | ComponentType<{ className?: string; children?: ReactNode }>
   onClose: () => void
 }
+
+/** False for a page that stays mounted with its draft while another one is open. The address then selects an item of the other one. */
+export const PageIsShown = createContext(true)
 
 interface WithDetailsProps extends Omit<HTMLAttributes<HTMLDivElement>, "id" | "onSelect"> {
   /** The selected item. Items carry their ID in `data-item`. */
@@ -55,7 +61,9 @@ interface WithDetailsProps extends Omit<HTMLAttributes<HTMLDivElement>, "id" | "
  * in a sheet. J and K go through the items, Enter opens the page of one, and
  * Escape closes the details and gives the focus back.
  */
-export function WithDetails({ id, onSelect, panel, onOpenPage, onOtherKey, isWide: isAlwaysWide = false, className, children, ...props }: WithDetailsProps) {
+export function WithDetails({ id, onSelect, panel: ownPanel, onOpenPage, onOtherKey, isWide: isAlwaysWide = false, className, children, ...props }: WithDetailsProps) {
+  const isShown = use(PageIsShown)
+  const panel = isShown ? ownPanel : null
   const isWide = useMedia("(min-width: 1280px)")
   const isPhone = useMedia("(max-width: 639px)")
   const popup = useRef<HTMLDivElement>(null)
@@ -74,7 +82,7 @@ export function WithDetails({ id, onSelect, panel, onOpenPage, onOtherKey, isWid
   const onKey = useEffectEvent((event: KeyboardEvent) => {
     const { target, key } = event
 
-    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
+    if (!isShown || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
 
     if (!(target instanceof HTMLElement) || target.closest("input, textarea, select, [contenteditable]") || document.querySelector(OTHER_LAYER)) return
 
@@ -204,6 +212,19 @@ export function Statement({ icon, lead, rest }: { icon: ReactNode; lead: ReactNo
   )
 }
 
+/** What the page says about the address in its search box. It stands there before it has something to say, so that a screen reader hears it. */
+export function Answer({ children }: { children: ReactNode }) {
+  return <div role="status" className="grid gap-2 rounded-xl border bg-card px-4 py-3.5 empty:hidden">{children}</div>
+}
+
+/** Below an answer from a list that could not be read again. */
+export const OldAnswer = () => <p className="pl-6.5 text-pretty text-warning">This is from an earlier read, so it can have changed.</p>
+
+/** The links below an answer. */
+export function AnswerLinks({ children }: { children: ReactNode }) {
+  return <p className="flex flex-wrap gap-x-5 gap-y-1 pl-6.5">{children}</p>
+}
+
 export function Fact({ icon: Icon, label, children }: { icon: LucideIcon; label: string; children: ReactNode }) {
   return (
     <div className="grid grid-cols-[7.5rem_1fr] items-start gap-3 py-1.5">
@@ -245,7 +266,31 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
   )
 }
 
+/** A path or an address of the web. It breaks only before its slashes. */
+export function Path({ label, children }: { label: string; children: string }) {
+  return (
+    <span className="flex items-start gap-1">
+      <span className="min-w-0 font-mono text-xs leading-5">{children.split(/(?<=[^/])(?=\/)/).map((part, index) => <span key={`${index}${part}`} className="inline-block max-w-full wrap-anywhere">{part}</span>)}</span>
+      <CopyButton text={children} label={label} />
+    </span>
+  )
+}
+
 /** An identifier in full, with a button that copies it. */
 export function Id({ children, name }: { children: string; name: string }) {
   return <span className="flex items-start gap-1"><span className="min-w-0 font-mono text-xs leading-5 wrap-anywhere">{children}</span><CopyButton text={children} label={`Copy ${name}`} /></span>
+}
+
+const FIRST = 5
+
+/** The first ones, and the rest when somebody asks for them. */
+export function Several<T>({ all, first = FIRST, what, children }: { all: T[]; first?: number; what: string; children: (one: T, index: number) => ReactNode }) {
+  const [isOpen, setIsOpen] = useState(false)
+
+  return (
+    <>
+      <ul className="-mt-1">{(isOpen ? all : all.slice(0, first)).map(children)}</ul>
+      {all.length > first ? <button type="button" aria-expanded={isOpen} onClick={() => setIsOpen(!isOpen)} className="rounded-sm py-0.5 text-muted-foreground underline underline-offset-4 hover:text-foreground">{isOpen ? `Only the first ${first}` : `All ${all.length.toLocaleString("en-US")} ${what}`}</button> : null}
+    </>
+  )
 }

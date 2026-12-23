@@ -68,6 +68,7 @@ Follow a procedure for a specific task.
 | Page | Scope |
 |------|-------|
 | [Deployment](how-to/deployment.md) | Configure authentication, peers, TLS, databases and deployment. |
+| [NetBox import](how-to/netbox.md) | Preview tagged inventory, schedule additions and review removals. |
 | [Directory sign-in](how-to/oidc.md) | Optional. Set up an OIDC issuer and role mappings, remove access, and match audit IDs to people. |
 | [Scrubber diversion](how-to/scrubber-diversion.md) | Configure disabled-by-default profiles, symmetric return legs, readiness, re-arm and guarded withdrawal. |
 | [VPN FlowSpec](how-to/vpn-flowspec.md) | Configure scopes, automatic defaults and guarded VPN diversion. |
@@ -120,6 +121,7 @@ Inspect the receipts behind a claim, with their dates and limits.
 | [FastNetMon Community interop](reference/qualification/fastnetmon-community-2026-11-16.md) | Dated FastNetMon Community notify path through prefixd and rustbgpd to FRR, the Community lab checks, and what is unqualified for Advanced. |
 | [FastNetMon starter kit](reference/qualification/fastnetmon-starter-2026-12-22.md) | Dated dry-run of the starter tutorial from a clean machine, its timing and its failure controls; no router. |
 | [Attack walkthrough](reference/qualification/attack-to-review-2026-12-23.md) | Dated report-to-review run on the rustbgpd profile with an FRR lab peer: export evidence, extension, withdrawal, audit and speaker-down recovery; no router enforcement. |
+| [Cold start](reference/qualification/cold-start-2026-12-23.md) | Dated clean-machine quickstart on both speaker profiles: literal commands, timing to the first rule accepted at the speaker, the failures found and fixed, and what the run does not prove; no router. |
 | [FRR test sheet run](reference/qualification/router-test-frr-2026-12-22.md) | Receipt and withdrawal with `pbrd` off and no `ipset` or `iptables`. Route selection alone did not drop packets. I did not test `pbrd` enabled. |
 | [Junos installation evidence](reference/qualification/junos-router-evidence-2026-12-22.md) | Read-only access, route and filter checks, and packet observations during programming. |
 | [Junos end to end](reference/qualification/junos-end-to-end-2026-12-20.md) | Dated path from event to dropped packets on a virtual Junos router with rustbgpd, part of it with GoBGP, and what prefixd cannot see. |

@@ -41,9 +41,11 @@ interface TextFilterProps {
   value: string
   /** `isStep` is false while the same word is still being changed. */
   onChange: (value: string, isStep: boolean) => void
+  /** For the question that the page is about. */
+  isWide?: boolean
 }
 
-export function TextFilter({ label, placeholder, value, onChange }: TextFilterProps) {
+export function TextFilter({ label, placeholder, value, onChange, isWide = false }: TextFilterProps) {
   const [text, setText] = useState(value)
   const [last, setLast] = useState({ value, sent: value })
   const isTyping = useRef(false)
@@ -74,7 +76,7 @@ export function TextFilter({ label, placeholder, value, onChange }: TextFilterPr
   }, [text])
 
   return (
-    <div className="col-span-2 sm:w-40 sm:grow sm:max-w-72">
+    <div className={cn("col-span-2 sm:w-40 sm:grow", isWide ? "sm:max-w-96" : "sm:max-w-72")}>
       <div className="relative">
         <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
         <Input
@@ -103,12 +105,12 @@ export interface Option {
   label: string
 }
 
-/** `options` begins with the one that filters nothing. A value from a link that is not among them is added. `rest` says why others are not there. */
-export function SelectFilter({ label, value, options, rest, onChange }: { label: string; value: string; options: Option[]; rest?: string; onChange: (value: string) => void }) {
+/** `options` begins with the one that filters nothing. A value from a link that is not among them is added. `rest` says why others are not there, and `isWide` makes room for long ones. */
+export function SelectFilter({ label, value, options, rest, isWide = false, onChange }: { label: string; value: string; options: Option[]; rest?: string; isWide?: boolean; onChange: (value: string) => void }) {
   const all = options.some((option) => option.value === value) ? options : [...options, { value, label: value }]
 
   return (
-    <NativeSelect aria-label={label} value={value} onChange={(event) => onChange(event.target.value)} className="w-full sm:w-35 @5xl:w-42">
+    <NativeSelect aria-label={label} value={value} onChange={(event) => onChange(event.target.value)} className={cn("w-full", isWide ? "max-sm:col-span-2 sm:w-64" : "sm:w-35 @5xl:w-42")}>
       {all.map((option) => <NativeSelectOption key={option.value} value={option.value}>{option.label}</NativeSelectOption>)}
       {rest ? <NativeSelectOption disabled>{rest}</NativeSelectOption> : null}
     </NativeSelect>
@@ -184,6 +186,38 @@ export function ExportButton({ name, headers, read, isEmpty }: ExportButtonProps
 /** A name that a detector or a person chose: one line, whatever it has in it, and in full on hover. */
 export function Name({ children, className }: { children: string; className?: string }) {
   return <bdi title={children} className={cn("block truncate", className)}>{children}</bdi>
+}
+
+interface ItemRowProps {
+  id: string
+  /** Names it, and opens its details. */
+  name: ReactNode
+  /** The quiet second line. */
+  below?: ReactNode
+  /** The grid of a list that has room for columns. */
+  columns: string
+  isSelected: boolean
+  onSelect: (id: string) => void
+  /** The other cells. */
+  children: ReactNode
+}
+
+/** One line of a list that is not about time. On a narrow list two columns are left. */
+export function ItemRow({ id, name, below, columns, isSelected, onSelect, children }: ItemRowProps) {
+  return (
+    <li className="border-t first:border-t-0">
+      <div
+        onClick={() => onSelect(id)}
+        className={cn("grid min-h-14 cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 px-4 py-2.5", columns, isSelected ? "bg-foreground/5" : "hover:bg-foreground/3")}
+      >
+        <span className="min-w-0">
+          <button type="button" data-item={id} aria-current={isSelected || undefined} className="block max-w-full rounded-sm py-0.5 text-left font-medium">{name}</button>
+          <span className="flex min-w-0 items-center gap-2 text-[13px] text-muted-foreground @max-2xl:mb-0.5">{below}</span>
+        </span>
+        {children}
+      </div>
+    </li>
+  )
 }
 
 export interface Column<T> {

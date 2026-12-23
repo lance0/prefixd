@@ -13,6 +13,6 @@ afterEach(cleanup)
 describe("configuration reload status", () => {
   it("admin page shows restart-required keys and the controller's failure reason", async () => {
     renderApp(<AdminPage />, { url: "/admin" })
-    await expectReloadStatus(controller, "Reload configuration")
+    await expectReloadStatus(controller, "Reload")
   })
 })

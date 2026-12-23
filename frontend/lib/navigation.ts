@@ -46,12 +46,12 @@ export const SECTIONS: Section[] = [
     label: "Settings",
     pages: [
       { href: "/correlation", label: "Detectors", key: "r", also: "correlation signals sources webhook" },
-      { href: "/inventory", label: "Customers", key: "i", also: "inventory speaker rules" },
+      { href: "/inventory", label: "Customers", key: "i", also: "inventory" },
       { href: "/admin?tab=safelist", label: "Protected addresses", also: "safelist administration" },
       { href: "/scrubbers", label: "Scrubbers", key: "s", also: "diversions" },
       { href: "/config?tab=alerting", label: "Alerts", also: "alerting notifications configuration" },
       { href: "/admin?tab=users", label: "Access", requires: "isAdmin", also: "users operators api tokens administration" },
-      { href: "/admin", label: "System", key: "y", also: "administration status running settings reload update" },
+      { href: "/admin", label: "System", key: "y", also: "administration status running settings speaker rules reload update" },
     ],
   },
 ]

@@ -1,72 +1,29 @@
 "use client"
 
-import { useCallback, useMemo, useState, useId, useRef, useEffect, useLayoutEffect } from "react"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import { Badge } from "@/components/ui/badge"
-import { StatusPill } from "@/components/dashboard/status-pill"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { AlertCircle, Loader2, Pencil, Plus, Send, Trash2, TriangleAlert } from "lucide-react"
+import { DestinationForm, NewsFields, type DraftDestination } from "@/components/dashboard/alert-form"
+import { AlertsView, type AlertRow } from "@/components/dashboard/alert-list"
+import { ConfigAlerts } from "@/components/dashboard/config-alerts"
+import { useConfigSaveReview } from "@/components/dashboard/config-save-review"
+import { splitErrors, type FieldPatterns } from "@/components/dashboard/correlation/editor-dialog"
+import { elementOf, mainContent, Statement } from "@/components/dashboard/details"
+import { SaveBar } from "@/components/dashboard/playbook-editor"
+import { ErrorState, LoadingRows, StaleState } from "@/components/dashboard/states"
 import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { Label } from "@/components/ui/label"
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
-import { Checkbox } from "@/components/ui/checkbox"
-import { Loader2, Send, CheckCircle2, XCircle, AlertCircle, Plus, Trash2, Pencil, Save, Undo2 } from "lucide-react"
+import { Card } from "@/components/ui/card"
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
+import { toast } from "@/components/ui/toast"
 import { useAlertingConfig } from "@/hooks/use-api"
 import { useConfigDraft, useReloadBoundary } from "@/hooks/use-config-draft"
-import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { usePermissions } from "@/hooks/use-permissions"
-import { toYaml } from "@/lib/config-revision"
-import { alertingReview, configSignature } from "@/lib/config-change-review"
-import { ConfigAlerts, HIDDEN_SECRET, type DraftText } from "@/components/dashboard/config-alerts"
-import { useConfigSaveReview } from "@/components/dashboard/config-save-review"
+import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
+import { useUrlFilters } from "@/hooks/use-url-filters"
+import { alertingText, canonicalDestinations, DEST_TYPES, destColor, destId, destLabel, type DestType } from "@/lib/alert-destinations"
+import { newsWords } from "@/lib/alert-news"
 import { apiErrorMessage, getAlertingConfig, serverErrors, testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
-import { toast } from "@/components/ui/toast"
+import { alertingReview, configSignature } from "@/lib/config-change-review"
 import { cn } from "@/lib/utils"
-import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
-
-const DEST_TYPES = ["slack", "discord", "teams", "telegram", "pagerduty", "opsgenie", "generic"] as const
-
-type DestType = (typeof DEST_TYPES)[number]
-
-// config.reloaded and guardrail.rejected are never sent as alerts, so they
-// are not offered. Stored filters that still list them are kept on save and
-// shown as badges. mitigation.escalated was removed and is refused on load or
-// save with guidance, so it cannot appear in a loaded configuration.
-const EVENT_TYPES = [
-  "mitigation.created",
-  "mitigation.withdrawn",
-  "mitigation.expired",
-  "event.not_owned",
-  "event.outgoing_only",
-] as const
-
-const DEST_LABELS: Record<DestType, string> = {
-  slack: "Slack",
-  discord: "Discord",
-  teams: "Microsoft Teams",
-  telegram: "Telegram",
-  pagerduty: "PagerDuty",
-  opsgenie: "OpsGenie",
-  generic: "Generic webhook",
-}
-
-// Third-party brand colours identify each destination as a small swatch beside its name.
-const DEST_COLORS: Record<DestType, string> = {
-  slack: "bg-[#4A154B]",
-  discord: "bg-[#5865F2]",
-  teams: "bg-[#6264A7]",
-  telegram: "bg-[#0088CC]",
-  pagerduty: "bg-[#06AC38]",
-  opsgenie: "bg-[#2684FF]",
-  generic: "bg-muted-foreground",
-}
-
-interface DraftDestination extends AlertingDestination {
-  _id: string
-  // Position in the saved configuration, which Test runs and its results name.
-  // Absent for a card added in this draft: the saved configuration has no
-  // such destination, so no result belongs to it.
-  _source?: number
-}
 
 function newId(): string {
   return Math.random().toString(36).slice(2, 10)
@@ -87,321 +44,45 @@ function emptyDest(type: DestType): DraftDestination {
 }
 
 function toDraft(d: AlertingDestination, source: number): DraftDestination {
-  return { ...d, _id: newId(), _source: source }
+  return { ...d, _id: newId(), _source: source, _saved: d }
 }
 
 function stripDraftId(d: DraftDestination): AlertingDestination {
-  const { _id, _source, ...rest } = d
+  const { _id, _source, _saved, ...rest } = d
 
   return rest
 }
 
-// Destinations as JSON with each destination's keys sorted, so a field the
-// draft removed and added again compares equal wherever its key now sits.
-// The editor never reorders nested `headers` or `events`.
-function canonicalDestinations(destinations: AlertingDestination[]): string {
-  return JSON.stringify(destinations.map((dest) => Object.fromEntries(Object.entries(dest).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))))
+/** What the controller had against a save, with the destinations as they were sent. */
+interface Refusal { ids: string[]; errors: string[] }
+
+const refusedId = ({ ids }: Refusal, error: string) => ids[Number(/^destination\[(\d+)\]/.exec(error)?.[1] ?? -1)]
+
+const FIELD_PATTERNS: FieldPatterns = (["webhook_url", "channel", "bot_token", "chat_id", "routing_key", "events_url", "api_key", "region", "url", "secret"] as const)
+  .map((field) => [new RegExp(`^destination\\[\\d+\\] \\([a-z]+\\): ${field}\\b`), field])
+
+/** Whether it is not what is saved. */
+const isChanged = (dest: DraftDestination) => dest._saved !== undefined && canonicalDestinations([stripDraftId(dest)]) !== canonicalDestinations([dest._saved])
+
+const NO_FILTERS: readonly never[] = []
+/** For a form that takes the place of the button that opened it. */
+const takeFocus = (element: HTMLElement | null) => element?.focus()
+const plain = (actions?: ReactNode) => actions
+
+interface AlertingConfigPanelProps {
+  /** The title of the page with these buttons. */
+  header?: (actions?: ReactNode) => ReactNode
+  onDirtyChange?: (dirty: boolean) => void
 }
 
-const SECRET_FIELDS = [
-  ["webhook_url", "webhook URL"],
-  ["bot_token", "bot token"],
-  ["routing_key", "routing key"],
-  ["api_key", "API key"],
-  ["url", "URL"],
-  ["secret", "signing secret"],
-] as const
-
-/** The configuration as text, without the secrets typed into it. The controller masks saved ones. */
-function alertingText({ destinations, events }: { destinations: AlertingDestination[]; events: string[] }): DraftText {
-  const retype: string[] = []
-
-  const shown = destinations.map((dest, index) => {
-    const hide = (value: string, field: string) => {
-      if (value === "" || value === "***") return value
-      retype.push(`${DEST_LABELS[dest.type] ?? dest.type} ${index + 1} ${field}`)
-
-      return HIDDEN_SECRET
-    }
-
-    const copy = { ...dest }
-
-    for (const [field, label] of SECRET_FIELDS) {
-      const value = dest[field]
-
-      if (value) copy[field] = hide(value, label)
-    }
-
-    if (dest.headers) {
-      copy.headers = Object.fromEntries(Object.entries(dest.headers).map(([name, value]) => [name, hide(value, `${name} header`)]))
-    }
-
-    return copy
-  })
-
-  return { text: toYaml({ destinations: shown, events }), retype }
-}
-
-function destSummary(d: AlertingDestination): string {
-  if (d.type === "slack" && d.channel) return d.channel
-
-  if (d.type === "telegram" && d.chat_id) return `chat ${d.chat_id}`
-
-  if (d.type === "pagerduty" && d.events_url) return d.events_url
-
-  if (d.type === "opsgenie" && d.region) return `${d.region.toUpperCase()} region`
-
-  if (d.type === "generic" && d.url) return d.url
-
-  return ""
-}
-
-function DestinationEventsFilter({ dest, onChange }: { dest: DraftDestination; onChange: (d: DraftDestination) => void }) {
-  const destEvents = dest.events ?? []
-  const labelId = useId()
-
-  const toggleDestEvent = (event: string) => {
-    const next = destEvents.includes(event) ? destEvents.filter((e) => e !== event) : [...destEvents, event]
-    onChange({ ...dest, events: next })
-  }
-
-  return (
-    <div role="group" aria-labelledby={labelId} className="mt-3 pt-3 border-t border-border/50">
-      <Label id={labelId} className="text-muted-foreground">Per-Destination Events</Label>
-      <p className="text-xs text-muted-foreground mb-1.5">Override global filters for this destination. Empty = uses global.</p>
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-        {EVENT_TYPES.map((event) => (
-          <div key={event} className="flex items-center gap-1.5">
-            <Checkbox
-              checked={destEvents.includes(event)}
-              onCheckedChange={() => toggleDestEvent(event)}
-              id={`dest-event-${dest._id}-${event}`}
-            />
-            <Label htmlFor={`dest-event-${dest._id}-${event}`} className="cursor-pointer">{event}</Label>
-          </div>
-        ))}
-      </div>
-      {destEvents.length === 0 && (
-        <p className="text-xs text-muted-foreground mt-1">Using global events</p>
-      )}
-    </div>
-  )
-}
-
-// The only switch for operational incident alerts. Unchecked removes the key,
-// so an untouched destination round-trips unchanged.
-function DestinationOperationsToggle({ dest, onChange }: { dest: DraftDestination; onChange: (d: DraftDestination) => void }) {
-  const id = useId()
-
-  const toggle = (checked: boolean) => {
-    const { operations: _previous, ...rest } = dest
-    onChange(checked ? { ...rest, operations: true } : rest)
-  }
-
-  return (
-    <div className="mt-3 pt-3 border-t border-border/50">
-      <div className="flex items-center gap-1.5">
-        <Checkbox
-          id={`${id}-operations`}
-          checked={dest.operations === true}
-          onCheckedChange={(checked) => toggle(checked === true)}
-          aria-describedby={`${id}-operations-help`}
-        />
-        <Label htmlFor={`${id}-operations`} className="cursor-pointer">Operational incidents</Label>
-      </div>
-      <p id={`${id}-operations-help`} className="text-xs text-muted-foreground mt-1">
-        Send operations.degraded when the controller detects pending withdrawals, an unreadable speaker or failing reconciliation, and operations.recovered when it clears. Event filters do not apply.
-      </p>
-    </div>
-  )
-}
-
-function DestinationForm({ dest, onChange }: { dest: DraftDestination; onChange: (d: DraftDestination) => void }) {
-  const id = useId()
-  const update = (field: string, value: string) => onChange({ ...dest, [field]: value })
-
-  return (
-    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-2">
-      {dest.type === "slack" && (
-        <>
-          <div className="space-y-1 sm:col-span-2">
-            <Label htmlFor={`${id}-webhook-url`} className="text-muted-foreground">Webhook URL</Label>
-            <Input
-              id={`${id}-webhook-url`}
-              type={dest.webhook_url === "***" ? "password" : "text"}
-              value={dest.webhook_url ?? ""}
-              onChange={(e) => update("webhook_url", e.target.value)}
-              placeholder={dest.webhook_url === "***" ? "Leave as *** to keep existing" : "https://hooks.slack.com/services/…"}
-              className="h-8 text-xs font-mono"
-            />
-          </div>
-          <div className="space-y-1">
-            <Label htmlFor={`${id}-channel`} className="text-muted-foreground">Channel (legacy only)</Label>
-            <Input id={`${id}-channel`} value={dest.channel ?? ""} onChange={(e) => update("channel", e.target.value)} placeholder="#ddos-alerts" aria-describedby={`${id}-channel-help`} className="h-8 text-xs font-mono" />
-            <p id={`${id}-channel-help`} className="text-xs text-muted-foreground">
-              Kept for legacy Slack integrations. An app&apos;s incoming webhook always posts to the channel it was created for and ignores this.
-            </p>
-          </div>
-        </>
-      )}
-      {dest.type === "discord" && (
-        <div className="space-y-1 sm:col-span-2">
-          <Label htmlFor={`${id}-webhook-url`} className="text-muted-foreground">Webhook URL</Label>
-          <Input
-            id={`${id}-webhook-url`}
-            type={dest.webhook_url === "***" ? "password" : "text"}
-            value={dest.webhook_url ?? ""}
-            onChange={(e) => update("webhook_url", e.target.value)}
-            placeholder="https://discord.com/api/webhooks/…"
-            className="h-8 text-xs font-mono"
-          />
-        </div>
-      )}
-      {dest.type === "teams" && (
-        <div className="space-y-1 sm:col-span-2">
-          <Label htmlFor={`${id}-webhook-url`} className="text-muted-foreground">Webhook URL</Label>
-          <Input
-            id={`${id}-webhook-url`}
-            type={dest.webhook_url === "***" ? "password" : "text"}
-            value={dest.webhook_url ?? ""}
-            onChange={(e) => update("webhook_url", e.target.value)}
-            placeholder="https://prod-XX.westus.logic.azure.com/…"
-            className="h-8 text-xs font-mono"
-          />
-        </div>
-      )}
-      {dest.type === "telegram" && (
-        <>
-          <div className="space-y-1">
-            <Label htmlFor={`${id}-bot-token`} className="text-muted-foreground">Bot token</Label>
-            <Input
-              id={`${id}-bot-token`}
-              type={dest.bot_token === "***" ? "password" : "text"}
-              value={dest.bot_token ?? ""}
-              onChange={(e) => update("bot_token", e.target.value)}
-              placeholder={dest.bot_token === "***" ? "Leave as *** to keep existing" : "123456:ABC-DEF…"}
-              className="h-8 text-xs font-mono"
-            />
-          </div>
-          <div className="space-y-1">
-            <Label htmlFor={`${id}-chat-id`} className="text-muted-foreground">Chat ID</Label>
-            <Input id={`${id}-chat-id`} value={dest.chat_id ?? ""} onChange={(e) => update("chat_id", e.target.value)} placeholder="-100123456789" className="h-8 text-xs font-mono" />
-          </div>
-        </>
-      )}
-      {dest.type === "pagerduty" && (
-        <>
-          <div className="space-y-1">
-            <Label htmlFor={`${id}-routing-key`} className="text-muted-foreground">Routing key</Label>
-            <Input
-              id={`${id}-routing-key`}
-              type={dest.routing_key === "***" ? "password" : "text"}
-              value={dest.routing_key ?? ""}
-              onChange={(e) => update("routing_key", e.target.value)}
-              placeholder={dest.routing_key === "***" ? "Leave as *** to keep existing" : "routing-key"}
-              className="h-8 text-xs font-mono"
-            />
-          </div>
-          <div className="space-y-1">
-            <Label htmlFor={`${id}-events-url`} className="text-muted-foreground">Events URL</Label>
-            <Input id={`${id}-events-url`} value={dest.events_url ?? ""} onChange={(e) => update("events_url", e.target.value)} className="h-8 text-xs font-mono" />
-          </div>
-        </>
-      )}
-      {dest.type === "opsgenie" && (
-        <>
-          <div className="space-y-1">
-            <Label htmlFor={`${id}-api-key`} className="text-muted-foreground">API Key</Label>
-            <Input
-              id={`${id}-api-key`}
-              type={dest.api_key === "***" ? "password" : "text"}
-              value={dest.api_key ?? ""}
-              onChange={(e) => update("api_key", e.target.value)}
-              placeholder={dest.api_key === "***" ? "Leave as *** to keep existing" : "api-key"}
-              className="h-8 text-xs font-mono"
-            />
-          </div>
-          <div className="space-y-1">
-            <Label htmlFor={`${id}-region`} className="text-muted-foreground">Region</Label>
-            <NativeSelect
-              id={`${id}-region`}
-              size="sm"
-              value={dest.region ?? "us"}
-              onChange={(event) => update("region", event.target.value)}
-            >
-              <NativeSelectOption value="us">US</NativeSelectOption>
-              <NativeSelectOption value="eu">EU</NativeSelectOption>
-            </NativeSelect>
-          </div>
-        </>
-      )}
-      {dest.type === "generic" && (
-        <>
-          <div className="space-y-1 sm:col-span-2">
-            <Label htmlFor={`${id}-url`} className="text-muted-foreground">URL</Label>
-            <Input id={`${id}-url`} value={dest.url ?? ""} onChange={(e) => update("url", e.target.value)} placeholder="https://example.com/webhook" className="h-8 text-xs font-mono" />
-          </div>
-          <div className="space-y-1">
-            <Label htmlFor={`${id}-secret`} className="text-muted-foreground">HMAC Secret (optional)</Label>
-            <Input
-              id={`${id}-secret`}
-              type={dest.secret === "***" ? "password" : "text"}
-              value={dest.secret ?? ""}
-              onChange={(e) => update("secret", e.target.value)}
-              placeholder={dest.secret === "***" ? "Leave as *** to keep existing" : "hmac-secret"}
-              className="h-8 text-xs font-mono"
-            />
-          </div>
-        </>
-      )}
-      <div className="sm:col-span-2">
-        <DestinationEventsFilter dest={dest} onChange={onChange} />
-        <DestinationOperationsToggle dest={dest} onChange={onChange} />
-      </div>
-    </div>
-  )
-}
-
-function ReadOnlyDestCard({ dest, testResult }: { dest: AlertingDestination; testResult?: AlertingTestResult }) {
-  const summary = destSummary(dest)
-
-  return (
-    <div className="bg-secondary/50 px-3 py-2.5">
-      <div className="flex items-center gap-3">
-        <span aria-hidden="true" className={cn("size-2.5 shrink-0 rounded-sm", DEST_COLORS[dest.type] || DEST_COLORS.generic)} />
-        <div className="flex-1 min-w-0">
-          <span className="text-xs font-medium">{DEST_LABELS[dest.type] ?? dest.type}</span>
-          {summary ? <span className="break-all text-xs font-mono text-muted-foreground ml-2">{summary}</span> : null}
-        </div>
-        {testResult && (
-          testResult.status === "ok" ? (
-            <CheckCircle2 className="h-4 w-4 text-success shrink-0" />
-          ) : (
-            <div className="flex items-center gap-1 shrink-0">
-              <XCircle className="h-4 w-4 text-destructive" />
-              {testResult.error ? <span className="text-xs text-destructive max-w-[150px] truncate">{testResult.error}</span> : null}
-            </div>
-          )
-        )}
-      </div>
-      {((dest.events && dest.events.length > 0) || dest.operations) && (
-        <div className="flex flex-wrap gap-1 mt-1.5 ml-11">
-          {dest.events?.map((e) => (
-            <Badge key={e} variant="outline" className="py-0">{e}</Badge>
-          ))}
-          {dest.operations ? <Badge variant="outline" className="py-0">operational incidents</Badge> : null}
-        </div>
-      )}
-    </div>
-  )
-}
-
-export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) => void }) {
+/** Where prefixd sends its news, and which. For those who can change it, with a draft. */
+export function AlertingConfigPanel({ header = plain, onDirtyChange }: AlertingConfigPanelProps) {
   const response = useAlertingConfig()
-  const { data, error, isLoading, mutate: mutateAlerting } = response
+  const { data, error, mutate: mutateAlerting } = response
   const doc = useConfigDraft("alerting", response, getAlertingConfig)
   const { base, start, end, busy } = doc
-  const { canEditAlerting, canReloadConfig } = usePermissions()
+  const { canEditAlerting } = usePermissions()
+  const { select } = useUrlFilters(NO_FILTERS)
   const [testing, setTesting] = useState(false)
   const [testResults, setTestResults] = useState<AlertingTestResult[] | null>(null)
   const [testError, setTestError] = useState<string | null>(null)
@@ -410,9 +91,13 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
   // Draft state for editing
   const [draft, setDraft] = useState<DraftDestination[] | null>(null)
   const [draftEvents, setDraftEvents] = useState<string[] | null>(null)
-  const [editingIndex, setEditingIndex] = useState<number | null>(null)
-  const [addingType, setAddingType] = useState<DestType | null>(null)
+  /** What is open: a destination by its ID, or the choice for all of them. */
+  const [editing, setEditing] = useState<string | null>(null)
+  const [refusal, setRefusal] = useState<Refusal | null>(null)
   const saveButton = useRef<HTMLButtonElement>(null)
+  const changeButton = useRef<HTMLButtonElement>(null)
+  /** What gets the focus once the form is gone. */
+  const returnTo = useRef<(() => HTMLElement | null) | null>(null)
   const baseRevision = useRef<string | undefined>(undefined)
   baseRevision.current = base?.revision
 
@@ -427,7 +112,6 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
   })
 
   useReloadBoundary(review.close)
-
   const configIdentity = JSON.stringify(data)
   useEffect(() => {
     testGeneration.current += 1
@@ -439,21 +123,23 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
     setDraft((prev) => prev?.map((dest) => ({ ...dest, _source: undefined })) ?? null)
   }, [configIdentity])
 
-  const isEditing = draft !== null
-
   const initDraft = useCallback(() => {
-    if (!data) return
-    setDraft(data.destinations.map(toDraft))
+    if (!data) return null
+    const next = data.destinations.map(toDraft)
+    setDraft(next)
     setDraftEvents([...data.events])
-    setEditingIndex(null)
+    setEditing(null)
+    setRefusal(null)
     start()
+
+    return next
   }, [data, start])
 
   const discardDraft = useCallback(() => {
     setDraft(null)
     setDraftEvents(null)
-    setEditingIndex(null)
-    setAddingType(null)
+    setEditing(null)
+    setRefusal(null)
     end()
   }, [end])
 
@@ -468,15 +154,27 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
   useUnsavedChanges(hasChanges)
   useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
 
-  // An editor without changes follows the controller.
+  // An editor without changes follows the controller, with the same form open.
   const follow = doc.newer !== null && !hasChanges
   useEffect(() => {
-    if (follow) initDraft()
-  }, [follow, initDraft])
+    if (!follow) return
+    const open = draft?.findIndex(({ _id }) => _id === editing) ?? -1
+    const next = initDraft()
+
+    if (editing === "news") setEditing(editing)
+    else if (open >= 0 && next?.[open]?.type === draft?.[open]?.type) setEditing(next?.[open]?._id ?? null)
+  }, [follow, initDraft, draft, editing])
+
+  useLayoutEffect(() => {
+    if (!returnTo.current) return
+    returnTo.current()?.focus()
+    returnTo.current = null
+  })
 
   const handleSave = async () => {
     if (!draft || !draftEvents || !base) return
     const payload = { destinations: draft.map(stripDraftId), events: draftEvents }
+    setRefusal(null)
 
     const reviewData = alertingReview(
       { destinations: base.destinations, events: base.events },
@@ -514,15 +212,13 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
           // Results name positions in the configuration that was just replaced.
           setTestResults(null)
           discardDraft()
-          toast.success("Alerting config saved and reloaded", { subject: "alerting" })
+          toast.success("Alerts saved. The controller uses them now.", { subject: "alerting" })
 
           return { saved: true }
         },
       })
     } catch (error_) {
-      const error = error_ instanceof Error ? error_ : new Error("Failed to save alerting config")
-
-      toast.error(serverErrors(error).join("; "), { subject: "alerting" })
+      setRefusal({ ids: draft.map(({ _id }) => _id), errors: error_ instanceof Error ? serverErrors(error_) : ["Failed to save the alerts"] })
     }
   }
 
@@ -543,322 +239,238 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
     }
   }
 
-  const addDest = useCallback((type: DestType) => {
-    setDraft((prev) => {
-      const current = prev ?? []
-      const next = [...current, emptyDest(type)]
-      setEditingIndex(current.length)
-
-      return next
-    })
-    setAddingType(null)
-  }, [])
-
-  const removeDest = useCallback((index: number) => {
-    setDraft((prev) => (prev ?? []).filter((_, i) => i !== index))
-
-    if (editingIndex === index) setEditingIndex(null)
-    else if (editingIndex !== null && editingIndex > index) setEditingIndex(editingIndex - 1)
-  }, [editingIndex])
-
-  const updateDest = useCallback((index: number, updated: DraftDestination) => {
-    setDraft((prev) => (prev ?? []).map((d, i) => (i === index ? updated : d)))
-  }, [])
-
-  const toggleEvent = useCallback((event: string) => {
-    setDraftEvents((prev) => {
-      if (!prev) return prev
-
-      return prev.includes(event) ? prev.filter((e) => e !== event) : [...prev, event]
-    })
-  }, [])
-
-  const readOnlyDestinations = useMemo(() => {
-    if (!data) return []
-
-    return data.destinations.map((dest, i) => ({
-      ...dest,
-      _id: `readonly-${dest.type}-${destSummary(dest)}-${i}`,
-      _source: i,
-    }))
-  }, [data])
-
-  if (isLoading && !error) {
+  if (!data) {
     return (
-      <Card>
-        <CardHeader>
-          <CardTitle>Alert destinations</CardTitle>
-        </CardHeader>
-        <LoadingRows label="Loading alerting configuration" rows={2} />
-      </Card>
+      <div className="grid gap-4">
+        {header()}
+        <Card className="gap-0 py-0">
+          {error ? (
+            <ErrorState
+              title="Unable to load the alerts"
+              detail={apiErrorMessage(error, "What the controller uses is unchanged.")}
+              onRetry={() => { void mutateAlerting() }}
+            />
+          ) : <LoadingRows label="Loading the alerts" />}
+        </Card>
+      </div>
     )
   }
 
-  if (error && !data) {
-    return (
-      <Card>
-        <CardHeader>
-          <CardTitle>Alert destinations</CardTitle>
-        </CardHeader>
-        <ErrorState
-          title="Unable to load alerting configuration"
-          detail={apiErrorMessage(error, "Alerts keep using the running configuration; retry, or check that the controller is reachable.")}
-          onRetry={() => { void mutateAlerting() }}
-        />
-      </Card>
-    )
-  }
+  const destinations: DraftDestination[] = draft ?? data.destinations.map((dest, index) => ({ ...dest, _id: `saved-${index}`, _source: index }))
+  const events = draftEvents ?? data.events
+  // The controller tests what it uses, which is not the draft.
+  const tested = data.destinations.length
 
-  if (!data) return null
+  // Results name positions in the saved configuration. A draft can have moved,
+  // removed or added some, so neither the place of a result nor that of a row is used.
+  const rows: AlertRow[] = destinations.map((dest) => ({ key: dest._id, dest: stripDraftId(dest), isDraft: draft !== null && (dest._saved === undefined ? "new" : isChanged(dest) ? "changed" : null), result: dest._source === undefined ? undefined : testResults?.find(({ index }) => index === dest._source) }))
 
-  // Read-only mode
+  const test = canEditAlerting && tested > 0 ? (
+    <Button variant="outline" size="sm" className="w-fit" onClick={() => { void handleTest() }} disabled={testing || busy}>
+      {testing ? <Loader2 className="animate-spin motion-reduce:animate-none" aria-hidden="true" /> : <Send aria-hidden="true" />}{testing ? "Sending…" : `Send a test message${tested > 1 ? ` to all ${tested}` : ""}${hasChanges ? " as saved" : ""}`}
+    </Button>
+  ) : undefined
+
+  const pagers = [...new Set(data.destinations.filter(({ type }) => type === "pagerduty" || type === "opsgenie").map((dest) => destLabel(dest)))]
+
   if (!canEditAlerting) {
     return (
-      <div className="space-y-3">
-        <Card>
-          <CardHeader>
-            <div className="flex items-center justify-between">
-              <CardTitle>Alert destinations</CardTitle>
-              {canReloadConfig ? (
-                <Button variant="outline" size="sm" onClick={handleTest} disabled={testing || busy}>
-                  {testing ? <Loader2 className="h-3 w-3 mr-1.5 animate-spin" /> : <Send className="h-3 w-3 mr-1.5" />}
-                  Send test alert
-                </Button>
-              ) : null}
-            </div>
-          </CardHeader>
-          {data.destinations.length === 0 ? (
-            <EmptyState
-              title="No alert destinations configured"
-              description="Alerts are not being delivered anywhere. An operator with alerting access can add a destination."
-            />
-          ) : (
-            <CardContent className="space-y-2">
-              {/* Results are keyed by configuration position, not result order. */}
-              {data.destinations.map((dest, i) => (
-                <ReadOnlyDestCard key={`${dest.type}-${i}`} dest={dest} testResult={testResults?.find((result) => result.index === i)} />
-              ))}
-            </CardContent>
-          )}
-        </Card>
-        {data.events.length > 0 && (
-          <Card>
-            <CardHeader>
-              <CardTitle>Event filters</CardTitle>
-            </CardHeader>
-            <CardContent>
-              <div className="flex flex-wrap gap-1.5">
-                {data.events.map((event) => (
-                  <Badge key={event} variant="outline">{event}</Badge>
-                ))}
-              </div>
-            </CardContent>
-          </Card>
-        )}
-        {testError && (
-          <div className="flex items-center gap-2 p-3 bg-destructive/10 border border-destructive/50 text-sm">
-            <AlertCircle className="h-4 w-4 text-destructive shrink-0" />
-            <span className="text-destructive text-xs">{testError}</span>
-          </div>
-        )}
-      </div>
+      <AlertsView
+        header={header()}
+        rows={rows}
+        common={data.events}
+        empty="No destination is set. An admin can add one."
+        notices={error ? <StaleState title="The alerts could not be read again." readAt={null} onRetry={() => { void mutateAlerting() }} /> : null}
+      >
+        <CommonNews events={data.events} destinations={data.destinations} />
+      </AlertsView>
     )
   }
 
-  // Editable mode
-  const destinations = isEditing ? draft : readOnlyDestinations
-  const events = isEditing && draftEvents ? draftEvents : data.events
+  const openForm = (id: string) => {
+    select(null)
+    setEditing(id)
+  }
+
+  const edit = (index: number) => {
+    const list = draft ?? initDraft()
+
+    if (list) openForm(list[index]._id)
+  }
+
+  const add = (type: DestType) => {
+    const list = draft ?? initDraft()
+
+    if (!list) return
+    const added = emptyDest(type)
+    setDraft([...list, added])
+    openForm(added._id)
+  }
+
+  const remove = (index: number) => {
+    const list = draft ?? initDraft()
+
+    if (!list) return
+    setDraft(list.filter((_, place) => place !== index))
+
+    if (editing === list[index]._id) setEditing(null)
+    select(null)
+    mainContent()?.focus()
+  }
+
+  /** Closes the form. A draft without changes ends with it. */
+  const done = (target: () => HTMLElement | null) => {
+    returnTo.current = target
+
+    if (hasChanges) setEditing(null)
+    else discardDraft()
+  }
+
+  const errorsOf = (id: string) => refusal?.errors.filter((message) => refusedId(refusal, message) === id) ?? []
+
+  const below = (index: number) => {
+    const dest = destinations[index]
+    const { byField, rest } = splitErrors(errorsOf(dest._id), "", FIELD_PATTERNS)
+
+    if (editing !== dest._id) return errorsOf(dest._id).length > 0 ? <div className="px-4 pb-3 pl-9"><Refused errors={errorsOf(dest._id)} /></div> : null
+    const id = destId(dest, index)
+
+    return (
+      <DestinationForm
+        key={dest._id}
+        dest={dest}
+        index={index}
+        itemId={id}
+        saving={busy}
+        common={events}
+        errorOf={(field) => byField.get(field)?.replace(/^destination\[\d+\] \([a-z]+\): /, "")}
+        errors={rest.length > 0 ? <Refused errors={rest} /> : null}
+        onChange={(changed) => { if (!busy) setDraft((prev) => (prev ?? []).map((other) => (other._id === changed._id ? changed : other))) }}
+        onDone={() => { done(() => elementOf(id)); select(id) }}
+      />
+    )
+  }
+
+  const actions = (index: number) => {
+    const name = `${destLabel(destinations[index])} destination ${index + 1}`
+
+    return (
+      <>
+        <Button variant="outline" size="sm" disabled={busy} onClick={() => edit(index)} aria-label={`Edit ${name}`}><Pencil aria-hidden="true" />Edit</Button>
+        <Button variant="ghost" size="icon-sm" className="ml-auto text-muted-foreground" disabled={busy} onClick={() => remove(index)} aria-label={`Remove ${name}`} title="Remove"><Trash2 aria-hidden="true" /></Button>
+      </>
+    )
+  }
+
+  const addMenu = (
+    <DropdownMenu>
+      <DropdownMenuTrigger disabled={busy} render={<Button variant="outline" />}><Plus aria-hidden="true" />Add destination</DropdownMenuTrigger>
+      <DropdownMenuContent align="end">
+        {DEST_TYPES.map((type) => (
+          <DropdownMenuItem key={type} onClick={() => add(type)}><span aria-hidden="true" className={cn("size-2.5 rounded-sm", destColor({ type }))} />{destLabel({ type })}</DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  )
 
   return (
-    <fieldset disabled={busy} className="min-w-0 space-y-3 disabled:pointer-events-none">
-      {review.notice ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
+    <>
+      <AlertsView
+        header={header(addMenu)}
+        notices={(
+          <>
+            {review.notice ? <p role="status" className="text-muted-foreground">{review.notice}</p> : null}
+            <ConfigAlerts
+              draft={doc}
+              toText={(saved) => alertingText(saved).text}
+              mine={() => alertingText({ destinations: destinations.map(stripDraftId), events })}
+              note="Use the copy of your draft as a reference while you make the change again."
+              onLoad={initDraft}
+            />
+          </>
+        )}
+        rows={rows}
+        common={events}
+        test={test}
+        testError={testError}
+        pages={pagers.length > 0 ? `${pagers.join(" and ")} can page whoever is on call.` : ""}
+        actions={actions}
+        editing={destinations.findIndex(({ _id }) => _id === editing)}
+        below={below}
+        empty={hasChanges ? "This draft has no destination. Saving it stops the alerts." : "Add a destination to hear about rules and attacks."}
+      >
+        <CommonNews
+          events={events}
+          destinations={destinations}
+          onEdit={editing === "news" ? undefined : () => { if (draft ?? initDraft()) openForm("news") }}
+          buttonRef={changeButton}
+          disabled={busy}
+        >
+          {editing === "news" ? (
+            <fieldset ref={takeFocus} tabIndex={-1} disabled={busy} aria-label="News for all destinations" className="@container space-y-4 border-t bg-foreground/3 px-4 py-4 outline-none">
+              <NewsFields events={events} onChange={setDraftEvents} />
+              <p className="text-muted-foreground">{events.length === 0 ? "Nothing is chosen, so all of it is sent." : "Only these are sent."}</p>
+              <Button variant="secondary" size="sm" onClick={() => done(() => changeButton.current)}>Done</Button>
+            </fieldset>
+          ) : null}
+        </CommonNews>
+        {hasChanges ? (
+          <SaveBar
+            errors={[]}
+            refused={refusal?.errors.filter((message) => !destinations.some(({ _id }) => _id === refusedId(refusal, message))) ?? []}
+            saving={busy}
+            canSave={!doc.saveBlocked}
+            canDiscard={doc.conflict !== "version_changed"}
+            onSave={() => { void handleSave() }}
+            onDiscard={() => { returnTo.current = mainContent; discardDraft() }}
+            buttonRef={saveButton}
+          />
+        ) : null}
+      </AlertsView>
       {review.dialog}
       {doc.protectionDialog}
-      {/* Action bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          {!isEditing ? (
-            <Button variant="outline" size="sm" onClick={initDraft}>
-              <Pencil className="h-3.5 w-3.5 mr-1.5" />
-              Edit
-            </Button>
-          ) : (
-            addingType === null ? (
-              <div className="relative">
-                <Plus className="pointer-events-none absolute top-1/2 left-3 z-10 size-3.5 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-                <NativeSelect
-                  aria-label="Add destination"
-                  className="w-44 [&_select]:pl-9 [&_select]:text-foreground"
-                  size="sm"
-                  value=""
-                  onChange={(event) => {
-                    const type = DEST_TYPES.find((t) => t === event.target.value)
+    </>
+  )
+}
 
-                    if (type) addDest(type)
-                  }}
-                >
-                  <NativeSelectOption value="" disabled>Add destination</NativeSelectOption>
-                  {DEST_TYPES.map((t) => (
-                    <NativeSelectOption key={t} value={t}>{DEST_LABELS[t]}</NativeSelectOption>
-                  ))}
-                </NativeSelect>
-              </div>
-            ) : null
-          )}
-          <Button variant="outline" size="sm" onClick={handleTest} disabled={testing || busy}>
-            {testing ? <Loader2 className="h-3 w-3 mr-1.5 animate-spin" /> : <Send className="h-3 w-3 mr-1.5" />}
-            Test
-          </Button>
-        </div>
-        {isEditing && (
-          <div className="flex flex-wrap items-center gap-2">
-            {hasChanges && (
-              <StatusPill tone="warning">Unsaved changes</StatusPill>
-            )}
-            <Button variant="ghost" size="sm" onClick={discardDraft} disabled={doc.conflict === "version_changed"}>
-              <Undo2 className="h-3.5 w-3.5 mr-1.5" />
-              Discard
-            </Button>
-            <Button ref={saveButton} size="sm" onClick={handleSave} disabled={!hasChanges || doc.saveBlocked}>
-              <Save className="h-3.5 w-3.5 mr-1.5" />
-              {busy ? "Saving…" : "Save"}
-            </Button>
-          </div>
-        )}
+/** The controller's refusal of the last save, shown as sent. */
+function Refused({ errors }: { errors: string[] }) {
+  return (
+    <div role="alert" className="flex items-start gap-2 text-destructive">
+      <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+      <div className="min-w-0 space-y-1 wrap-anywhere">{errors.map((message) => <p key={message}>{message}</p>)}</div>
+    </div>
+  )
+}
+
+/** The choice of news for every destination without one of its own. */
+function CommonNews({ events, destinations, onEdit, buttonRef, disabled, children }: {
+  events: string[]
+  destinations: AlertingDestination[]
+  onEdit?: () => void
+  buttonRef?: React.Ref<HTMLButtonElement>
+  disabled?: boolean
+  /** The form. */
+  children?: ReactNode
+}) {
+  const using = destinations.filter((dest) => !dest.events?.length).length
+
+  return (
+    <Card className="gap-0 py-0">
+      <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b px-4 py-2">
+        <h2 className="font-medium">News for all destinations</h2>
+        {onEdit ? <Button ref={buttonRef} variant="outline" size="sm" disabled={disabled} onClick={onEdit} aria-label="Change the news for all destinations">Change</Button> : null}
       </div>
-
-      <ConfigAlerts
-        draft={doc}
-        toText={(saved) => alertingText(saved).text}
-        mine={() => alertingText({ destinations: destinations.map(stripDraftId), events })}
-        note="Use the copy of your draft as a reference while you make the change again."
-        onLoad={initDraft}
-      />
-
-      {/* Destinations */}
-      <Card>
-        <CardHeader>
-          <CardTitle>Alert destinations</CardTitle>
-        </CardHeader>
-        <CardContent className={cn("space-y-2", destinations.length === 0 && "p-0")}>
-          {destinations.length === 0 ? (
-            <EmptyState
-              title={isEditing ? "No destinations in this draft" : "No alert destinations configured"}
-              description={isEditing
-                ? "Use “Add destination” above, or discard the draft. Saving with none stops alert delivery."
-                : "Alerts are not being delivered anywhere. Choose Edit to add a destination."}
-            />
-          ) : (
-            destinations.map((dest, i) => {
-              const isEditingThis = isEditing && editingIndex === i
-
-              // Match the saved-configuration position the card came from:
-              // filter skips shift the results array, and draft removals and
-              // additions shift card positions, so neither names this card.
-              const result = dest._source === undefined
-                ? undefined
-                : testResults?.find((entry) => entry.index === dest._source)
-
-              if (isEditingThis) {
-                return (
-                  <Card key={dest._id} className="border-primary/30 ring-1 ring-primary/10">
-                    <CardContent>
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <span aria-hidden="true" className={cn("size-2.5 shrink-0 rounded-sm", DEST_COLORS[dest.type] || DEST_COLORS.generic)} />
-                          <span className="text-xs font-medium">{DEST_LABELS[dest.type]}</span>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <Button variant="ghost" size="sm" className="h-7" onClick={() => setEditingIndex(null)}>Done</Button>
-                          <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive hover:text-destructive" onClick={() => removeDest(i)} aria-label={`Remove ${DEST_LABELS[dest.type] ?? dest.type} destination ${i + 1}`}>
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        </div>
-                      </div>
-                      <DestinationForm dest={dest} onChange={(d) => updateDest(i, d)} />
-                    </CardContent>
-                  </Card>
-                )
-              }
-
-              return (
-                <div key={dest._id} className="flex items-center gap-3 bg-secondary/50 px-3 py-2.5">
-                  <span aria-hidden="true" className={cn("size-2.5 shrink-0 rounded-sm", DEST_COLORS[dest.type] || DEST_COLORS.generic)} />
-                  <div className="flex-1 min-w-0">
-                    <span className="text-xs font-medium">{DEST_LABELS[dest.type] ?? dest.type}</span>
-                    {destSummary(dest) ? <span className="break-all text-xs font-mono text-muted-foreground ml-2">{destSummary(dest)}</span> : null}
-                  </div>
-                  {result && (
-                    result.status === "ok" ? (
-                      <CheckCircle2 className="h-4 w-4 text-success shrink-0" />
-                    ) : (
-                      <div className="flex items-center gap-1 shrink-0">
-                        <XCircle className="h-4 w-4 text-destructive" />
-                        {result.error ? (
-                          <span className="text-xs text-destructive max-w-[150px] truncate">
-                            {result.error}
-                          </span>
-                        ) : null}
-                      </div>
-                    )
-                  )}
-                  {isEditing ? (
-                    <div className="flex items-center gap-1 shrink-0">
-                      <Button variant="ghost" size="icon" className="h-7 w-7" onClick={() => setEditingIndex(i)} aria-label={`Edit ${DEST_LABELS[dest.type] ?? dest.type} destination ${i + 1}`}>
-                        <Pencil className="h-3.5 w-3.5" />
-                      </Button>
-                      <Button variant="ghost" size="icon" className="h-7 w-7 text-destructive hover:text-destructive" onClick={() => removeDest(i)} aria-label={`Remove ${DEST_LABELS[dest.type] ?? dest.type} destination ${i + 1}`}>
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  ) : null}
-                </div>
-              )
-            })
-          )}
-        </CardContent>
-      </Card>
-
-      {/* Event filters */}
-      <Card>
-        <CardHeader>
-          <CardTitle>Event filters</CardTitle>
-          <p className="text-xs text-muted-foreground mt-0.5">
-            {isEditing ? "Select which events trigger alerts (empty = all events)" : "Events that trigger alerts (empty = all)"}
-          </p>
-        </CardHeader>
-        <CardContent>
-          {isEditing ? (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              {EVENT_TYPES.map((event) => (
-                <div key={event} className="flex items-center gap-2">
-                  <Checkbox
-                    checked={events.includes(event)}
-                    onCheckedChange={() => toggleEvent(event)}
-                    id={`event-${event}`}
-                  />
-                  <Label htmlFor={`event-${event}`} className="cursor-pointer">{event}</Label>
-                </div>
-              ))}
-            </div>
-          ) : events.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5">
-              {events.map((event) => (
-                <Badge key={event} variant="outline">{event}</Badge>
-              ))}
-            </div>
-          ) : (
-            <p className="text-xs text-muted-foreground">All events (no filter)</p>
-          )}
-        </CardContent>
-      </Card>
-
-      {testError && (
-        <div className="flex items-center gap-2 p-3 bg-destructive/10 border border-destructive/50 text-sm">
-          <AlertCircle className="h-4 w-4 text-destructive shrink-0" />
-          <span className="text-destructive text-xs">{testError}</span>
+      <div className="max-w-[80ch] space-y-3 px-4 py-4">
+        <div>
+          <p className="font-medium text-pretty">{newsWords(events)}</p>
+          <p className="mt-0.5 text-pretty text-muted-foreground">{destinations.length === 0 ? "For every destination without a choice of its own." : using === destinations.length ? "No destination has a choice of its own." : using === 0 ? "Every destination has a choice of its own, so none of them uses this now." : `${using} of ${destinations.length} destinations ${using === 1 ? "uses" : "use"} this. The others have a choice of their own.`}</p>
         </div>
-      )}
-    </fieldset>
+        {destinations.length > 0 && !destinations.some((dest) => dest.operations) ? (
+          <Statement icon={<TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-warning" />} lead="No destination hears about problems in prefixd itself" rest="Turn it on for at least one of them." />
+        ) : null}
+      </div>
+      {children}
+    </Card>
   )
 }

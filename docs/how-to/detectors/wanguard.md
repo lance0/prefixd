@@ -82,7 +82,8 @@ A generic webhook `unban` would withdraw this source's live rules at the POP for
 sent it. Wanguard's documentation does not document a distinct end-of-attack body, and a
 delayed clear could withdraw a newer ban. Rules end by TTL when updates stop; use the
 [dry-run rollout](../../cookbook/dry-run-rollout.md) or a manual prefixd withdrawal to
-remove a rehearsal rule early.
+remove a rehearsal rule early. For the same reason, leave
+[`reports_end`](../../reference/configuration.md#open-attacks) out for this source.
 
 ## 3. Add the prefixd adapter
 

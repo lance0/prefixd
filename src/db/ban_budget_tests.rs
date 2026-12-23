@@ -35,7 +35,7 @@ fn ban_settings() -> Settings {
     settings.bgp.rustbgpd = None;
     settings.safelist.prefixes.clear();
     settings.guardrails.dst_prefix_minlen = 24;
-    settings.guardrails.min_ttl_seconds = Some(1);
+    settings.timers.min_ttl_seconds = 1;
     settings.guardrails.max_ports = 1;
     settings.guardrails.allow_detector_prefix = true;
     settings.guardrails.detector_prefix_sources = vec!["detector-a".into()];

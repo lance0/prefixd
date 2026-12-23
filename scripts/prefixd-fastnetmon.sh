@@ -163,7 +163,10 @@ uptime_seconds() {
     NOW=${uptime%%.*}
 }
 TICKET=""
+OLDER=()
 SHORT=0
+ATTEMPT=1
+UNORDERED=0
 
 delivery_error() {
     local message="ERROR: $1 action=$API_ACTION victim=$IP event_id=$EVENT_ID"
@@ -173,14 +176,14 @@ delivery_error() {
     exit 1
 }
 
-short_delivery() {
-    if (( ! SHORT )); then
-        log "WARNING: $1; falling back to short delivery for $IP event_id=$EVENT_ID"
-        SHORT=1
-        if (( ! EVENT_POST_ATTEMPTS || EVENT_POST_ATTEMPTS > 3 )); then
-            EVENT_POST_ATTEMPTS=3
-        fi
+# FastNetMon calls once. An unordered unban could undo newer protection.
+order_failure() {
+    if [[ $API_ACTION == unban || $ATTEMPT -gt 1 ]]; then
+        delivery_error "$1"
     fi
+    log "WARNING: $1; sending one unordered ban for $IP event_id=$EVENT_ID"
+    UNORDERED=1
+    EVENT_POST_ATTEMPTS=1
 }
 
 # FastNetMon may pad IPv6 groups. Expand them for comparison, not for the
@@ -214,42 +217,51 @@ start_tick() {
     TICK=${fields[19]}
 }
 
+# Reap across addresses without serializing registrations. Only dead owners
+# lose tickets; a reused PID has a different start tick and ticket name.
+reap_tickets() {
+    local file pid tick
+    flock -n 6 || return 0
+    for file in "$STATE"/ticket.*; do
+        IFS=. read -r _ pid tick _ <<< "${file##*/}"
+        if ! start_tick "$pid" || [[ $TICK != "$tick" ]]; then
+            rm -f -- "$file"
+        fi
+    done
+}
+
 # Registration orders overlapping calls before either can wait for stdin.
-# Only this short scan is global. Never hold the registry over curl or sleep.
 register_call() {
-    local file pid tick action key direction count=0 limit=$EVENT_MAX_BANS
+    local file pid tick action direction
     local current=unknown
     case "$DIRECTION" in
         incoming|outgoing) current=$DIRECTION ;;
     esac
-    [[ $API_ACTION == unban ]] && limit=16
-    flock -w 3 9 || return 1
-    for file in "$STATE"/ticket.*; do
-        [[ -f $file ]] || continue
-        IFS=. read -r _ pid tick action key direction _ <<< "${file##*/}"
+    uptime_seconds
+    (( NOW < DEADLINE )) || return 1
+    flock -w "$((DEADLINE - NOW))" 9 || return 1
+    for file in "$STATE"/ticket.*.*.*."$KEY".*; do
+        [[ -s $file ]] || continue
+        IFS=. read -r _ pid tick action _ direction _ <<< "${file##*/}"
         if ! start_tick "$pid" || [[ $TICK != "$tick" ]]; then
             rm -f -- "$file" || return 1
-        elif [[ $action == "$API_ACTION" ]]; then
-            count=$((count + 1))
-        elif [[ $key == "$KEY" ]]; then
-            # An outgoing report can be advisory only. Never use it to
-            # cancel an incoming withdrawal or a pending incoming attack.
-            if [[ $current != "$direction" && ( $API_ACTION == ban || $current == outgoing ) ]]; then
-                continue
-            fi
+            continue
+        fi
+        if [[ $API_ACTION == unban && $action == ban &&
+              ( $current != outgoing || $direction == outgoing ) ]]; then
             # Keep cancelled sleepers charged to their own pool until exit.
             : > "$file" || return 1
+        else
+            # A newer ban may be advisory. Never cancel an unban for it.
+            OLDER+=("$file")
         fi
     done
-    if (( count >= limit )); then
-        # The limit is on long waits, not first attempts. Even an overflow
-        # unban has already cancelled older waiting bans.
-        return 2
-    fi
     start_tick "$$" || return 1
     TICKET="$STATE/ticket.$$.$TICK.$API_ACTION.$KEY.$current.$EVENT_ID"
-    printf '%s\n' "$EVENT_ID" > "$TICKET" || { TICKET=""; return 1; }
+    exec 7>"$TICKET" || return 1
     trap 'rm -f -- "$TICKET"' EXIT
+    flock -n 7 || return 1
+    printf '%s\n' "$EVENT_ID" >&7
 }
 
 private_directory() {
@@ -276,25 +288,42 @@ setup_delivery() {
     [[ $KEY =~ ^[a-f0-9]{32}$ ]] || return 1
     # Fixed lock files avoid an unlink/recreate race and unbounded disk use.
     exec 8>>"$STATE/send.${KEY: -2}" || return 1
-    SEND_LOCK=1
-    exec 9>>"$STATE/registry" || return 1
+    exec 9>>"$STATE/registry.${KEY: -2}" || return 1
     register_call
 }
-SEND_LOCK=0
-SETUP_STATUS=0
-setup_delivery 2>/dev/null || SETUP_STATUS=$?
-exec 9>&-
-case $SETUP_STATUS in
-    0) ;;
-    2) short_delivery "long retry pool full" ;;
-    *) short_delivery "retry state or lock unavailable" ;;
-esac
+uptime_seconds
+DEADLINE=$((NOW + EVENT_RETRY_SECONDS))
+if setup_delivery 2>/dev/null; then
+    exec 9>&-
+    # A snapshot is enough for the retry pool. Overflow still has a ticket
+    # and waits in order, but gets no more than three HTTP attempts.
+    limit=$EVENT_MAX_BANS
+    [[ $API_ACTION == unban ]] && limit=16
+    tickets=("$STATE"/ticket.*.*."$API_ACTION".*)
+    if (( ${#tickets[@]} > limit )); then
+        reap_tickets 6>>"$STATE/reaper" 2>/dev/null || true
+        tickets=("$STATE"/ticket.*.*."$API_ACTION".*)
+        if (( ${#tickets[@]} > limit )); then
+            log "WARNING: long retry pool full; short delivery for $IP event_id=$EVENT_ID"
+            SHORT=1
+            if (( ! EVENT_POST_ATTEMPTS || EVENT_POST_ATTEMPTS > 3 )); then
+                EVENT_POST_ATTEMPTS=3
+            fi
+        fi
+    fi
+    unset tickets
+else
+    exec 9>&-
+    order_failure "retry state or lock unavailable"
+fi
+uptime_seconds
+REGISTRATION_LEFT=$((DEADLINE - NOW))
 if ! command -v logger >/dev/null; then
     log "WARNING: logger unavailable; delivery errors will only be logged locally"
 fi
 
 check_ticket() {
-    if [[ -n $TICKET && ! -s $TICKET ]]; then
+    if [[ $UNORDERED == 0 && ! -s $TICKET ]]; then
         log "CANCELLED $API_ACTION for $IP event_id=$EVENT_ID"
         exit 0
     fi
@@ -344,7 +373,7 @@ total_rates() {
 if [[ "$API_ACTION" == "ban" ]]; then
     # Attack details come on stdin for a ban only; an unban gets none.
     if [[ ! -t 0 ]]; then
-        RAW_DETAILS=$(cat)
+        RAW_DETAILS=$(cat 7>&-)
     fi
 
     # Infer attack vector from raw details
@@ -467,31 +496,58 @@ log "Sending $API_ACTION for $IP ($VECTOR, ${PPS} pps, event_id=$EVENT_ID)"
 # retry_after_seconds), retryable 503s, and gateway failures.
 # Registration orders notifications, but a slow dump is not a failed send.
 uptime_seconds
-DEADLINE=$((NOW + EVENT_RETRY_SECONDS))
-ATTEMPT=1
+DEADLINE=$((NOW + REGISTRATION_LEFT))
+# Only the original sender retries its payload. Wait for every predecessor,
+# not just the last: a cancelled or killed middle sender can disappear first.
+# Never wait under the registry or a send lock shared with other addresses.
+for file in "${OLDER[@]}"; do
+    (( ! UNORDERED )) || break
+    check_ticket
+    if ! { exec 6<"$file"; } 2>/dev/null; then
+        [[ ! -e $file ]] || order_failure "cannot read earlier ticket"
+        continue
+    fi
+    while [[ -s $file ]]; do
+        uptime_seconds
+        (( NOW < DEADLINE )) || break 2
+        # Recheck cancellations even if the older call is still reading stdin.
+        flock -s -E 75 -w 1 6 7>&- && break
+        if [[ $? != 75 ]]; then
+            order_failure "cannot wait for earlier report"
+            break
+        fi
+        check_ticket
+    done
+    exec 6<&-
+done
 DELAY=$EVENT_POST_DELAY_SECONDS
 while true; do
     check_ticket
     LOCKED=0
-    if (( SEND_LOCK )); then
+    if (( ! UNORDERED )); then
         uptime_seconds
-        WAIT=$((EVENT_MAX_TIME_SECONDS + 3))
-        (( WAIT <= DEADLINE - NOW )) || WAIT=$((DEADLINE - NOW))
-        (( WAIT > 0 )) || delivery_error "retry budget exhausted"
-        if flock -E 75 -w "$WAIT" 8; then
+        WAIT=$((DEADLINE - NOW))
+        if (( WAIT <= 0 )); then
+            order_failure "retry budget exhausted"
+        elif flock -E 75 -w "$WAIT" 8; then
             LOCKED=1
         elif [[ $? == 75 ]]; then
-            log "WARNING: send lock still busy for $IP; sending without serialization"
+            continue
         else
-            short_delivery "send lock unavailable"
+            order_failure "send lock unavailable"
         fi
     fi
     check_ticket
-    uptime_seconds
-    REMAINING=$((DEADLINE - NOW))
-    (( REMAINING > 0 )) || delivery_error "retry budget exhausted"
     MAX_TIME=$EVENT_MAX_TIME_SECONDS
-    (( MAX_TIME <= REMAINING )) || MAX_TIME=$REMAINING
+    if (( ! UNORDERED )); then
+        uptime_seconds
+        REMAINING=$((DEADLINE - NOW))
+        if (( REMAINING <= 0 )); then
+            order_failure "retry budget exhausted"
+        elif (( MAX_TIME > REMAINING )); then
+            MAX_TIME=$REMAINING
+        fi
+    fi
     CURL_STATUS=0
     RESPONSE=$(curl_config | curl -sS -K - -w "\n%{http_code}" \
         --connect-timeout "$EVENT_CONNECT_TIMEOUT_SECONDS" \
@@ -501,8 +557,8 @@ while true; do
         --data-binary @<(printf '%s' "$PAYLOAD") 2>&1) || CURL_STATUS=$?
     if (( LOCKED )) && ! flock -u 8; then
         exec 8>&-
-        SEND_LOCK=0
-        short_delivery "send unlock failed"
+        log "WARNING: send unlock failed; stopping after this attempt for $IP event_id=$EVENT_ID"
+        EVENT_POST_ATTEMPTS=$ATTEMPT
     fi
 
     if (( CURL_STATUS == 126 || CURL_STATUS == 127 )); then
@@ -626,7 +682,7 @@ while true; do
     (( REMAINING > 0 )) || delivery_error "retry budget exhausted"
     (( RETRY_DELAY <= REMAINING )) || RETRY_DELAY=$REMAINING
     log "${API_ACTION^} for $IP not accepted (curl=$CURL_STATUS, http=$HTTP_CODE, code=${CODE:-none}), attempt $ATTEMPT; retrying in ${RETRY_DELAY}s"
-    sleep "$RETRY_DELAY"
+    sleep "$RETRY_DELAY" 7>&-
     ATTEMPT=$((ATTEMPT + 1))
     if (( ! SHORT )); then
         DELAY=$((DELAY ? DELAY * 2 : 1))

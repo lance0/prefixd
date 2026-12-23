@@ -25,6 +25,8 @@
 #
 # rustbgpd|gobgp: requires .env to record that profile, then, in the running
 # controller service,
+# - waits for the controller's HTTP liveness, which starts after database
+#   migrations, before prefixdctl reads the database directly;
 # - creates an Admin operator (PREFIXD_ADMIN_USER, default "admin") at a
 #   hidden password prompt, unless an Admin already exists;
 # - mints an ingest token bound to source "fastnetmon" for the detector and an
@@ -339,6 +341,24 @@ compose() { docker compose --profile "$mode" "$@"; }
 if [[ -z "$(compose ps --status running --quiet "$service")" ]]; then
     die "$service is not running; start it with: docker compose --profile $mode up -d --pull always --no-build"
 fi
+
+# prefixdctl operators and tokens read PostgreSQL directly. The controller
+# creates that schema during startup and only then starts its HTTP listener,
+# so a bootstrap run right after `up` must wait for liveness before querying.
+# The healthcheck's /dev/tcp probe needs no curl in the runtime image.
+wait_for_controller() {
+    local attempt
+    for ((attempt = 1; attempt <= 120; attempt++)); do
+        # The container's bash expands $code, not this script.
+        # shellcheck disable=SC2016
+        if compose exec -T "$service" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 || exit 1; printf "GET /v1/health HTTP/1.0\r\n\r\n" >&3; read -r -t 5 _ code _ <&3; [[ "$code" == 200 ]]' >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    die "$service is running but did not answer /v1/health within 120 seconds; check 'docker compose logs $service', then rerun"
+}
+wait_for_controller
 
 mkdir -p "$token_dir"
 chmod 0700 "$token_dir"

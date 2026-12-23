@@ -65,9 +65,9 @@ Each token has a name, one scope and optional bindings:
 
 | Scope | Reaches |
 |-------|---------|
-| `ingest` | Only `POST /v1/events`, `POST /v1/events/batch`, `POST /v1/signals/fastnetmon`, `POST /v1/signals/alertmanager`, `POST /v1/signals/webhook/{name}` for `auth.type: bearer` adapters and `POST /v1/signals/corroborator`. It requires a bound `source` and has no read access. Every other route refuses it with 403 before reading the request body, except the session-only `GET /v1/ws/feed` and `/v1/auth/*`, which answer any token with 401. |
-| `operator` | Every route the Operator role reaches |
-| `admin` | Every route the Admin role reaches, except identity management: [token management](#api-token-management) and operator create, delete and password changes |
+| `ingest` | Only `POST /v1/events`, `POST /v1/events/batch`, `POST /v1/signals/fastnetmon`, `POST /v1/signals/alertmanager`, `POST /v1/signals/webhook/{name}` for `auth.type: bearer` adapters and `POST /v1/signals/corroborator`. It requires a bound `source` and has no read access. Every other route refuses it with 403 before reading the request body, except `GET /v1/auth/me` and `GET /v1/ws/feed`, which answer any token with 401, and public routes, which need no credential. |
+| `operator` | Every route whose [minimum role](#route-access) is Viewer or Operator, except session-only routes ([preferences](#notification-preferences) and identity management) |
+| `admin` | Every route whose [minimum role](#route-access) is Viewer, Operator or Admin, except session-only routes: [token management](#api-token-management), operator create/delete and password changes, [directory accounts](#directory-accounts-admin-session-only) and [notification preferences](#notification-preferences) |
 
 - **Name.** `^[a-z0-9][a-z0-9-]{0,57}$`, unique across every token ever
   created, revoked ones included. Operator and admin tokens act as
@@ -102,8 +102,10 @@ credential, and it replaces the session:
   `--api`, which it would send as Basic auth.
 - HMAC webhook adapters ignore `Authorization`; the signature is their
   credential.
-- `GET /v1/ws/feed` and `/v1/auth/*` stay session-only: the cookie of a token
-  request is removed, so they answer any token with 401.
+- `GET /v1/auth/me` and `GET /v1/ws/feed` stay session-only: the cookie of a token
+  request is removed, so they answer any token with 401. `POST /v1/auth/logout`
+  has no session to end and returns `200`; the public sign-in routes ignore a
+  token.
 
 | Status | Token failure |
 |--------|---------------|
@@ -149,8 +151,8 @@ http:
 | Mode | Description |
 |------|-------------|
 | `credentials` | Username/password login with session cookies, and API tokens |
-| `mtls` | Direct API clients only. Every verified certificate grants Admin access; tokens are not consulted |
-| `none` | No authentication (development only); credentials are ignored |
+| `mtls` | Direct API clients only. Every verified certificate acts as Admin on role-checked routes; tokens are not consulted. Session-only routes answer `403`, and `GET /v1/auth/me` and the WebSocket feed need a session |
+| `none` | No authentication (development only); every request acts as an anonymous Admin on role-checked routes. Session-only routes answer `403` and `GET /v1/auth/me` answers `401`; the WebSocket feed needs no session. Credentials are ignored |
 
 Use `credentials` for dashboard access. The dashboard server makes a separate
 API request, so prefixd does not receive the browser's client certificate.
@@ -159,6 +161,45 @@ feed.
 
 The `bearer` mode and its shared token were removed in 0.28.0; see
 [Source-bound ingest tokens](../how-to/upgrading.md#source-bound-ingest-tokens).
+
+### Route access
+
+Sessions act with their account role. An `operator` or `admin` token acts with
+that role, and `mtls` and `none` act as Admin. "Viewer", "Operator" and
+"Admin" below mean that role or higher. Session-only rows need a cookie;
+tokens, `mtls` and `none` are refused. `POST /v1/auth/login`,
+`GET /v1/auth/oidc/login` and `GET /v1/auth/oidc/callback` need no credential.
+
+| Route | Method | Minimum access |
+|-------|--------|----------------|
+| `/v1/health`, `/v1/ready`, `/metrics`, `/openapi.json` | GET | Public |
+| `/v1/auth/logout` | POST | Any caller; session optional (`200` without one) |
+| `/v1/auth/me` | GET | Signed-in session, any role |
+| `/v1/ws/feed` | GET | Signed-in session in `credentials` and `mtls`; no session in `none` |
+| `/v1/preferences` | GET, PUT | Viewer session only |
+| `/v1/tokens`, `/v1/tokens/{name}/rotate`, `/v1/tokens/{name}/revoke` | GET, POST | Admin session only |
+| `/v1/sso-accounts`, `/v1/sso-accounts/{id}` | GET, DELETE | Admin session only |
+| `/v1/operators` | POST | Admin session only |
+| `/v1/operators/{id}` | DELETE | Admin session only |
+| `/v1/operators/{id}/password` | PUT | Viewer session for the account itself; Admin session for another account |
+| `/v1/operators` | GET | Admin |
+| `/v1/config/reload`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/alerting/test`, `/v1/config/correlation` | POST, PUT | Admin |
+| `/v1/safelist` | POST | Admin |
+| `/v1/safelist/{prefix}` | DELETE | Admin |
+| `/v1/automation/pause`, `/v1/automation/resume` | POST | Admin |
+| `/v1/scrubbers/{profile}/arm`, `/v1/diversions`, `/v1/diversions/preview`, `/v1/vpn/diversions`, `/v1/vpn/diversions/preview`, `/v1/diversions/{id}/withdraw` | POST | Admin |
+| `/v1/vpn/source-rules` | POST | Admin |
+| `/v1/signals/corroborator/cache` | GET | Admin |
+| `/v1/mitigations`, `/v1/vpn/mitigations` | POST | Operator; `action: "blackhole"` needs Admin |
+| `/v1/mitigations/preview`, `/v1/mitigations/{id}/extend`, `/v1/mitigations/{id}/withdraw`, `/v1/mitigations/withdraw`, `/v1/mitigations/acknowledge`, `/v1/vpn/mitigations/preview`, `/v1/vpn/source-rules/preview`, `/v1/events/preview` | POST | Operator |
+| `/v1/audit` | GET | Operator |
+| `/v1/events`, `/v1/events/rates`, `/v1/mitigations`, `/v1/mitigations/{id}`, `/v1/automation`, `/v1/automation/review`, `/v1/safelist`, `/v1/config/settings`, `/v1/config/inventory`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/correlation`, `/v1/playbooks/observations`, `/v1/playbooks/observations/rules`, `/v1/stats`, `/v1/stats/timeseries`, `/v1/ip/{ip}/history`, `/v1/pops`, `/v1/reports/incident`, `/v1/signal-groups`, `/v1/signal-groups/{id}`, `/v1/signals/corroborator/activity`, `/v1/speaker/routes`, `/v1/scrubbers`, `/v1/diversions`, `/v1/diversions/{id}`, `/v1/health/detail`, `/v1/health/peers`, `/v1/doctor` | GET | Viewer |
+| `/v1/events`, `/v1/events/batch`, `/v1/signals/fastnetmon`, `/v1/signals/alertmanager`, `/v1/signals/corroborator` | POST | Ingest token bound to the route's source, or Admin; Operator and Viewer get `403` |
+| `/v1/signals/webhook/{name}` | POST | HMAC adapter signature, or for `auth.type: bearer` an ingest token bound to the adapter name or Admin |
+
+Mitigation lists and details return withdrawal actor and reason to Operator and
+above. `GET /v1/automation` and `/v1/automation/review` return `paused_by` and
+`reason` to Operator and above.
 
 > Unless explicitly marked "Public", `/v1/*` endpoints require authentication.
 
@@ -1210,6 +1251,7 @@ Authorization: Bearer <token>
 | `source` | string | Exact case-sensitive source, 1–256 UTF-8 bytes without NUL; omit for all sources. `All` and `all` are literal identifiers. |
 | `vector` | string | Exact case-sensitive vector, 1–256 UTF-8 bytes without NUL; omit for all vectors. |
 | `outcome` | string | Comma-separated exact [outcomes](#event-outcomes); every token must be valid and nonempty. `not_recorded` matches events without a recorded outcome. Omit for every outcome. |
+| `attack` | string | Only [open attacks](#open-attacks) of this POP with one of these comma-separated coverages: `all`, `some`, `none`, `unknown`; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule. |
 | `limit` | integer | Max results (default 100, max 1000) |
 | `cursor` | string | Opaque `e1` continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
@@ -1270,7 +1312,15 @@ also retains loaded rows for the app lifetime. Large-history memory and
       "outcome": "mitigated",
       "outcome_reason": null,
       "port_coverage": {"omitted": [], "refused": [], "unknown": []},
-      "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"]
+      "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"],
+      "attack": {
+        "state": "open",
+        "coverage": "all",
+        "rules_refused": 0,
+        "rules_live": 1,
+        "rule_expires_at": "2026-01-18T10:32:00Z",
+        "closes_at": "2026-01-18T16:30:00Z"
+      }
     }
   ],
   "count": 1,
@@ -1284,6 +1334,27 @@ any repeats; `"[]"` means no ports were reported.
 
 `top_src_ports_json` appears only on events whose detector sent
 `top_src_ports`, in the detector's order (`"[]"` when it sent an empty list).
+
+#### Open attacks
+
+`attack` describes the attack that a ban opened when its source has
+[`reports_end: true`](configuration.md#open-attacks). It is computed when the
+list is read. It shows what prefixd wants installed, not what a router enforces.
+This version only shows and alerts; it keeps no rule alive.
+
+| Field | Meaning |
+|-------|---------|
+| `state` | `open`, `ended`, or `unknown` when the ban has no final answer: its outcome is `not_recorded` or `failed` |
+| `coverage` | `all`: every rule is live and none was refused. `some`: at least one rule is live. `none`: no rule is live. `unknown`: as for `state`. Absent once ended |
+| `rules_refused` | Rules refused when the ban was answered |
+| `rules_live` | Rules that are active, before their deadline and without a pending withdrawal |
+| `rule_expires_at` | The earliest deadline of the live rules; absent without one |
+| `closes_at` | When the attack closes if no end arrives |
+| `ended_at`, `ended_by` | Once ended: the time, and `unban`, `withdrawal`, `safelist`, `setting`, `max_age` or `mode` |
+
+`attack` is `null` for an event that opened no attack, for an event of another
+POP, and for a ban whose processing may still run. A standby controller shows
+`null` instead of `unknown`, and `attack=unknown` matches nothing there.
 
 #### Event outcomes
 
@@ -3228,7 +3299,7 @@ admission can carry a `warning`.
 | 401 | Authentication required |
 | 403 | The credential is not bound to `fastnetmon` (host alert) or `fastnetmon-hostgroup` (total-hostgroup alert) |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, detector prefix admission) |
-| 503 | A ban [failed on the database](#ingest-attack-event), the controller is in standby or draining, or an unban's delete failed or is ambiguous and its intent is pending. A resend is safe, also for a host alert without `attack_uuid` |
+| 503 | A ban [failed on the database](#ingest-attack-event), the controller is in standby or draining, or an unban's delete failed or is ambiguous. Retry in order. A stored unban reuses its targets only with the same `attack_uuid`, source and POP. [Check before retrying a host unban](#retrying-after-a-connection-error) |
 
 **Total-hostgroup alerts:**
 
@@ -3562,6 +3633,8 @@ Authorization: Bearer <token>
 
 ### Add to Safelist
 
+**Admin only.**
+
 ```http
 POST /v1/safelist
 Authorization: Bearer <token>
@@ -3669,10 +3742,13 @@ and still finish if another controller deletes the entry. There is no
 database-wide lock across POPs; holding one across speaker calls or a batch of
 withdrawals would couple independent controllers.
 
-Multiple reasons are joined with `; `. A `500` before the safelist commit is
-known does not prove the entry was not saved; a lost `COMMIT` reply leaves the
-outcome unknown, with no sweep attempted. Check `GET /v1/safelist` and active
-mitigations before retrying.
+Multiple reasons are joined with `; `. A lost `COMMIT` reply answers `500`
+`mutation_outcome_unknown`, with no sweep attempted by that request. The stored
+entry is used by reconciliation, which withdraws covered enforced-origin
+blackhole and non-host FlowSpec rules on its next pass; covered dry-run rules
+stay until they expire. Check `GET /v1/safelist` and active mitigations before
+retrying. A `500` failure before `COMMIT` answers `internal_error` and saves
+nothing; other refusals keep their own status.
 
 ```json
 {
@@ -3682,6 +3758,8 @@ mitigations before retrying.
 ```
 
 ### Remove from Safelist
+
+**Admin only.**
 
 ```http
 DELETE /v1/safelist/{prefix}
@@ -3709,10 +3787,10 @@ written.
 **Response (503 Service Unavailable)** — the controller is standby or lost its
 fence; the entry stays.
 
-A `500` before the delete commit is known does not prove the entry is still
-there; a lost `COMMIT` reply leaves the outcome unknown. Check
+A lost `COMMIT` reply answers `500 mutation_outcome_unknown`. Check
 `GET /v1/safelist` before retrying. A retry after a delete that landed answers
-`404`.
+`404`. A `500` failure before `COMMIT` answers `internal_error` and leaves the
+entry in place; other refusals keep their own status.
 
 ---
 
@@ -3922,6 +4000,11 @@ only time the secret appears.
 | 401 | Not authenticated |
 | 403 | Not an Admin session |
 | 409 | Name already used, by a revoked token too |
+
+**Lost reply or uncertain commit:** the token may exist and work although its
+secret was never received, and it can still appear in the [list](#list-api-tokens)
+a little later. If it is there and yours, revoke it. Create the new token under
+another name: a stored name answers `409` and never returns the secret again.
 
 ### List API Tokens
 
@@ -4466,6 +4549,7 @@ its own POP, and a token that is bound to another POP is refused.
 | `active_mitigations` | Mitigations still active at this POP |
 | `expiring_soon` | Active mitigations that expire within 15 minutes |
 | `deferred_unbans` | Active mitigations whose detector unban waits for the end of its hold |
+| `unprotected_attacks_total`, `unprotected_attacks` | Rules of [open attacks](#open-attacks) that ended during this pause; the list has the 100 that ended last. Each entry has `event_id`, `source`, `victim_ip`, `vector`, `opened_at`, `mitigation_id` and `rule_ended_at`, and the `match`, `action_type` and `rate_bps` that a manual mitigation needs. A rule past its deadline counts as ended |
 | `notice` | What resume does not do |
 
 Resume does not act on the listed events. An attack that is still running under
@@ -4815,8 +4899,8 @@ read succeeded, and an enabled peer is not Established (one of several is
 enough). `active_mitigations` stays global across POPs. With no active
 non-dry-run mitigations for this POP, `status` does not change, but
 `router_sessions` still reports
-`established: 0` and the down peers; the dashboard strip/Admin health panel and
-`prefixdctl status` show "No router session established" when enabled peers
+`established: 0` and the down peers; **Settings → System** in the dashboard says "No router is connected" and
+`prefixdctl status` "No router session established" when enabled peers
 exist but none is Established. Standby reports `standby` with empty `reasons`;
 dry-run and no-peer configurations do not add `router_session_down`.
 
@@ -4828,10 +4912,16 @@ health status, readiness or public liveness.
 `playbook_ttl_warnings` lists strings naming loaded playbooks whose FlowSpec
 first step would fail the running TTL or total lifetime limits, including
 observing playbooks. These warnings do not change `status` or readiness.
+A repeat ban cannot use an out-of-bounds step to refresh a live FlowSpec
+rule. The rule reports `ttl_out_of_bounds` just as on creation.
 
 `observing_playbooks` lists the loaded playbooks that only
 [observe](configuration.md#observe-a-playbook-before-enforcing-it) and install
 no rules. It does not change `status`.
+
+`open_attacks` has `sources`, which maps each source to its effective
+[`reports_end`](configuration.md#open-attacks), and `max_age_seconds` with
+`police` and `discard`. It does not change `status`.
 
 `automation` is this POP's [pause state](#automation-pause): `active`, `paused`
 or `unknown` when the read failed. A pause is a choice, not a fault: it does not
@@ -5067,8 +5157,8 @@ GET /v1/health/peers
 Authorization: Bearer <token>
 ```
 
-A narrow read-only projection of per-peer BGP session state for the Overview
-health strip. Any operator role (Viewer and up) may read it. In `credentials`
+A narrow read-only projection of per-peer BGP session state for the routers
+in **Settings → System**. Any operator role (Viewer and up) may read it. In `credentials`
 mode, missing credentials return `401`, ingest tokens return `403`, and a token bound to another POP
 returns `403`. It performs one bounded peer observation with the same
 three-second speaker deadline as health detail.
@@ -5214,7 +5304,7 @@ Returns the running daemon configuration with sensitive fields redacted (allowli
     "bgp": { "mode": "sidecar", "local_asn": 65010, "default_scope": "global", "vpn_scopes": { "TRANSIT": { "family": "ipv4", "rd": "64500:40", "route_targets": ["64500:777"], "allow_source_only": false } }, "neighbors": [{ "name": "172.30.30.3", "address": "172.30.30.3", "peer_asn": 65001, "afi_safi": ["ipv4-flowspec"] }] },
     "guardrails": { "require_ttl": true, "dst_prefix_minlen": 32, "dst_prefix_maxlen": 32, "max_ports": 5 },
     "quotas": { "max_active_per_customer": 20, "max_active_global": 500 },
-    "timers": { "default_ttl_seconds": 120, "reconciliation_interval_seconds": 30 },
+    "timers": { "default_ttl_seconds": 120, "min_ttl_seconds": 30, "max_ttl_seconds": 1800, "reconciliation_interval_seconds": 30 },
     "storage": { "connection_string": "[redacted]" },
     "observability": { "log_format": "json", "log_level": "info" },
     "safelist": { "count": 3 },
@@ -5752,7 +5842,12 @@ Validation rules (rejected with 400 on failure):
 - `default_weight` must be >= 0.0
 - `confidence_decay_half_life_seconds` must be <= 10 × `window_seconds`
 - Per-source `mode=corroborating` requires a non-empty `match_dimensions`; `mode=primary` requires empty `match_dimensions`
+- Per-source `reports_end: true` is refused for a corroborating source, `fastnetmon-hostgroup`, and a webhook adapter without `fields.source_id` and `fields.action`
 - Webhook adapter `name` must match `^[a-z0-9][a-z0-9-]{0,63}$` and be unique
+
+Turning `reports_end` on first ends the [attacks](#open-attacks) of that source
+that are still open from the last time it was on. If that cannot be stored, the
+request answers `503` and nothing is saved.
 
 **Response:** Same shape as `GET /v1/config/correlation`, with `loaded_at` set to the update timestamp and `revision` set to the new file's revision.
 
@@ -6357,6 +6452,7 @@ Scrapes and health requests do not run the observations.
 | `prefixd_withdrawal_sample_success` | Latest pending-request read succeeded (`1`) or failed (`0`), including timeout, unavailable spare connection or target mismatch. |
 | `prefixd_withdrawal_last_success_timestamp_seconds` | Unix time of the last successful read. |
 | `prefixd_automation_paused{pop}` | Automatic mitigations are [paused](#automation-pause) (`1`) or were read as active (`0`). Absent on a standby controller, before the first read and after a failed read: no series is unknown, not active. |
+| `prefixd_open_attacks{pop,coverage}` | [Open attacks](#open-attacks) by `coverage`: `all`, `some`, `none` or `unknown`. Read every five seconds. Absent on a standby controller, before the first read and after a failed read, so zero always means none. Only `unknown` is absent while a long-running ban or a slow read hides whether attacks without an answer are unknown. |
 | `prefixd_withdrawals_pending` | Incomplete withdrawal requests for this POP, including local-only work. An unban on hold does not count until it becomes a request. |
 | `prefixd_withdrawal_oldest_age_seconds` | Age at the last successful read, zero for an empty queue or a future oldest request. Absent until a successful read starts after the first completed reconciliation pass of this tenure. |
 | `prefixd_speaker_observation_supported` | `1` if the reconciler could attempt a peer-session read, `0` if unsupported. Not a success flag. |
@@ -6678,7 +6774,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `ban_admission_changed` | 503 | Mitigation changed during detector admission; resend event |
 | `automation_changed` | 503 | Automation pause/resume raced a ban; resend event |
 | `automation_state_unavailable` | 503 | Automation state could not be read or confirmed |
-| `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; resend is safe |
+| `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; [retry with the original ID](#retrying-after-a-connection-error) |
 | `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
 | `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
 | `conflict` | 409 | Fallback for a status-only 409; no route emits it today. Also the code of an internal operations-incident race that no route returns |
@@ -6765,8 +6861,7 @@ resend is safe only where the controller deduplicates it:
 
 - **Event ingest with an external event ID.** A ban resent with the same
   `event_id` from the same source is deduplicated; see
-  [interrupted ban retries](#interrupted-ban-retries). An unban resent with
-  the same `event_id` on the same POP reuses the original unban's targets.
+  [interrupted ban retries](#interrupted-ban-retries).
   Treat a duplicate ban's answer as "already recorded", not as a failure:
   - `POST /v1/events` and `POST /v1/signals/fastnetmon` answer `409` with
     `event_outcome`.
@@ -6774,6 +6869,15 @@ resend is safe only where the controller deduplicates it:
     `duplicate event from <source>: <id>`.
   - `POST /v1/signals/alertmanager` and `POST /v1/signals/webhook/{name}`
     report the item with status `duplicate`.
+- **Unbans.** Keep reports for one address in order, including retries after
+  `503`. Once the controller stores an unban, the same nonempty `event_id`
+  from the same source on the same POP reuses the original targets, even if
+  the reply was lost. An ID alone does not reserve targets before that commit.
+  A host unban without an ID selects live rules again on every attempt.
+  If a newer ban may have arrived and the earlier unban was not clearly
+  stored with an ID, check the detector, active mitigations and
+  [audit log](#audit-log) before resending. A late unban can withdraw the
+  new rule.
 - **Where the ID comes from.** On `/v1/events` and the batch route, it is the
   `event_id` field. For FastNetMon, it is `attack_uuid`. A total-hostgroup
   alert must carry one; a host alert without one is not deduplicated.
@@ -6830,7 +6934,8 @@ the controller has taken the fence back:
   a resend with the same event ID gets `409` with `not_recorded` and the retired
   mitigation's ID.
 - An unban answers `503` or a withdrawal error. A recorded request stays
-  pending. Resend an unban with the same event ID. A single withdrawal whose
+  pending. Follow the [unban retry rules](#retrying-after-a-connection-error).
+  A single withdrawal whose
   completion had already committed keeps its `200`; one whose intent was saved
   without confirmed completion answers `202` pending; an initial COMMIT reply
   that was lost answers `503` with `withdrawal_unknown`; one that saved nothing

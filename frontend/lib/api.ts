@@ -480,6 +480,11 @@ export interface ScrubberDiversion {
   id: string
   /** The controller POP that owns this diversion. */
   pop: string
+  customer_id?: string
+  created_at?: string
+  /** Who started it, and why. */
+  actor?: string
+  reason?: string
   profile: { id: string; revision: string; scope?: string; return_leg?: ScrubberReturnLeg }
   rule: DiversionRule
   expires_at: string
@@ -861,6 +866,20 @@ export interface Event {
   port_coverage?: { omitted: number[]; refused: number[]; unknown: number[]; port_zero_reported?: boolean } | null
   /** What the detector sent beside the fields above. `_prefixd` is the controller's own. */
   raw_details?: JsonValue
+  /** The attack that this ban opened. Null for none, absent from older controllers. */
+  attack?: Attack | null
+}
+
+export interface Attack {
+  state: "open" | "ended" | "unknown"
+  /** Absent once ended. */
+  coverage?: "all" | "some" | "none" | "unknown"
+  rules_refused: number
+  rules_live: number
+  rule_expires_at?: string
+  closes_at: string
+  ended_at?: string
+  ended_by?: string
 }
 
 export interface EventDirection {
@@ -2209,6 +2228,8 @@ export interface EventQuery {
   vector?: string
   /** Comma-separated outcomes. */
   outcome?: string
+  /** Only open attacks, by comma-separated coverage. */
+  attack?: string
   limit?: number
   cursor?: string
   start?: string
@@ -2226,7 +2247,7 @@ export async function getEvents(params?: EventQuery): Promise<EventsResponse> {
 
   if (params?.end) searchParams.set("end", params.end)
 
-  for (const name of ["q", "source", "vector", "outcome"] as const) {
+  for (const name of ["q", "source", "vector", "outcome", "attack"] as const) {
     if (params?.[name] !== undefined) searchParams.set(name, params[name])
   }
 
@@ -2456,6 +2477,11 @@ export async function getAuditLog(params: AuditQuery = {}): Promise<AuditRespons
 
 export async function getSafelist(): Promise<SafelistEntry[]> {
   return fetchApi<SafelistEntry[]>("/v1/safelist")
+}
+
+/** For a read after a change: a shared request may have started before it. */
+export async function getSafelistFresh(): Promise<SafelistEntry[]> {
+  return fetchApi<SafelistEntry[]>("/v1/safelist", { cache: "no-store" })
 }
 
 export interface AddSafelistOptions {
@@ -3272,6 +3298,8 @@ export interface SourceConfig {
   confidence_mapping: Record<string, number>
   mode?: SourceMode
   match_dimensions?: MatchDimension[]
+  /** The source reports the end of each attack. Missing or null means off. */
+  reports_end?: boolean | null
 }
 
 export interface WebhookFieldMap {
@@ -3339,18 +3367,9 @@ export async function updateCorrelationConfig(config: CorrelationConfig, revisio
   })
 }
 
-// Signal Sources (derived from correlation config + recent events)
+// What the detectors that only confirm reported
 
-export interface SignalSourceStatus {
-  name: string
-  type: string
-  weight: number
-  last_seen: string | null
-  event_count: number
-  healthy: boolean
-}
-
-interface CorroboratorActivityEntry {
+export interface CorroboratorActivityEntry {
   source: string
   last_seen: string | null
   count: number
@@ -3404,89 +3423,7 @@ export async function getCachedCorroborators(
   )
 }
 
-export async function getSignalSources(): Promise<SignalSourceStatus[]> {
-  // Signal source status is derived from correlation config + recent
-  // events + corroborator activity. Corroborating-only sources never hit
-  // /v1/events, so we also fetch per-source activity from
-  // /v1/signals/corroborator/activity and merge it in. Without this step
-  // mode=corroborating sources would always render as "never seen /
-  // unhealthy" even while posting.
-  const [config, eventsResp, corroboratorResp] = await Promise.all([
-    getCorrelationConfig(),
-    getEvents({ limit: 1000 }),
-    fetchApi<CorroboratorActivityResponse>(
-      "/v1/signals/corroborator/activity?minutes=60",
-    ).catch(() => ({ since: new Date().toISOString(), sources: [] })),
-  ])
-
-  const sourceMap = new Map<string, SignalSourceStatus>()
-
-  // Initialize from config sources
-  for (const [name, src] of Object.entries(config.sources ?? {})) {
-    sourceMap.set(name, {
-      name,
-      type: src.type || "unknown",
-      weight: src.weight,
-      last_seen: null,
-      event_count: 0,
-      healthy: false,
-    })
-  }
-
-  // Enrich with event data
-  for (const event of eventsResp.events) {
-    const existing = sourceMap.get(event.source)
-
-    if (existing) {
-      existing.event_count++
-
-      if (!existing.last_seen || event.ingested_at > existing.last_seen) {
-        existing.last_seen = event.ingested_at
-      }
-    } else {
-      sourceMap.set(event.source, {
-        name: event.source,
-        type: "unknown",
-        weight: config.default_weight,
-        last_seen: event.ingested_at,
-        event_count: 1,
-        healthy: false,
-      })
-    }
-  }
-
-  // Merge corroborator activity (backend-aggregated across both
-  // corroborating_signals cache and attached signal_group_events).
-  for (const row of corroboratorResp.sources ?? []) {
-    const existing = sourceMap.get(row.source)
-
-    if (existing) {
-      existing.event_count += row.count
-
-      if (
-        row.last_seen &&
-        (!existing.last_seen || row.last_seen > existing.last_seen)
-      ) {
-        existing.last_seen = row.last_seen
-      }
-    } else {
-      sourceMap.set(row.source, {
-        name: row.source,
-        type: "unknown",
-        weight: config.default_weight,
-        last_seen: row.last_seen,
-        event_count: row.count,
-        healthy: false,
-      })
-    }
-  }
-
-  // Determine health: seen within last 10 minutes
-  const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString()
-
-  for (const source of sourceMap.values()) {
-    source.healthy = source.last_seen != null && source.last_seen > tenMinutesAgo
-  }
-
-  return Array.from(sourceMap.values())
+/** Of the last 24 hours, the most that the controller looks back. */
+export async function getCorroboratorActivity(): Promise<CorroboratorActivityEntry[]> {
+  return (await fetchApi<CorroboratorActivityResponse>("/v1/signals/corroborator/activity?minutes=1440")).sources
 }

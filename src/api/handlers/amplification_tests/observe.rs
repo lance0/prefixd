@@ -21,6 +21,7 @@ fn loaded(books: &str) -> Fixture {
                 confidence_mapping: Default::default(),
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop],
+                reports_end: None,
             },
         );
         *playbooks = Playbooks::from_yaml(books).unwrap();
