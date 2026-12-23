@@ -99,6 +99,11 @@ pub(crate) struct Snapshot {
     pub token_expiry_ok: Option<bool>,
     pub token_expiry: Option<TokenExpirySample>,
     pub peers: Option<prometheus::GaugeVec>,
+    /// Open attacks by coverage; `None` until read and after a failed read.
+    pub attacks: Option<[(crate::domain::AttackCoverage, usize); 4]>,
+    /// Bans without a final answer that the last successful pass saw while no
+    /// ban was running.
+    pub unanswered_attacks: Arc<std::collections::HashSet<Uuid>>,
     /// When the incident evaluator last finished a clean step in this epoch:
     /// it evaluated, succeeded, and no degradation was inside its
     /// confirmation hold. `None` after any other step.
@@ -138,7 +143,7 @@ pub(crate) fn freshness(state: &AppState) -> Duration {
     )
 }
 
-fn publish(state: &AppState, turn: &Turn, update: impl FnOnce(&mut Snapshot, i64)) {
+pub(super) fn publish(state: &AppState, turn: &Turn, update: impl FnOnce(&mut Snapshot, i64)) {
     let (fence, epoch) = turn.held();
     if !std::ptr::eq(fence, state.fence.as_ref()) || state.is_shutting_down() {
         return;

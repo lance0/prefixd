@@ -7635,6 +7635,7 @@ mod tests {
                 &[row.mitigation_id],
                 start,
                 None,
+                None,
             )
             .await
             .unwrap();

@@ -6,6 +6,9 @@ mod pagerduty;
 mod slack;
 mod teams;
 mod telegram;
+mod unprotected;
+
+pub(crate) use unprotected::UnprotectedWindow;
 
 use crate::domain::{AttackEvent, Mitigation, WithdrawalRequest};
 use crate::observability::{ActorType, CreationActor};
@@ -86,6 +89,9 @@ pub enum AlertEventType {
     /// A stored ban for an address outside the customer inventory.
     #[serde(rename = "event.not_owned")]
     NotOwned,
+    /// Open attacks of one customer without a rule, or with one refused.
+    #[serde(rename = "attack.unprotected")]
+    AttackUnprotected,
     // Never emitted: prefixd sends no configuration-reload or guardrail alert.
     // Kept so stored destination filters and notification mutes that list them
     // still parse; the editor and preferences no longer offer them.
@@ -117,6 +123,7 @@ impl AlertEventType {
         Self::MitigationExpired,
         Self::OutgoingOnly,
         Self::NotOwned,
+        Self::AttackUnprotected,
         Self::ConfigReloaded,
         Self::GuardrailRejected,
     ];
@@ -128,6 +135,7 @@ impl AlertEventType {
         "mitigation.expired",
         "event.outgoing_only",
         "event.not_owned",
+        "attack.unprotected",
         "config.reloaded",
         "guardrail.rejected",
     ];
@@ -141,6 +149,7 @@ impl std::fmt::Display for AlertEventType {
             Self::MitigationExpired => write!(f, "mitigation.expired"),
             Self::OutgoingOnly => write!(f, "event.outgoing_only"),
             Self::NotOwned => write!(f, "event.not_owned"),
+            Self::AttackUnprotected => write!(f, "attack.unprotected"),
             Self::ConfigReloaded => write!(f, "config.reloaded"),
             Self::GuardrailRejected => write!(f, "guardrail.rejected"),
             Self::Test => write!(f, "test"),

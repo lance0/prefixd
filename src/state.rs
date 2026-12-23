@@ -770,6 +770,14 @@ impl AppState {
             ),
         };
 
+        crate::scheduler::end_attacks_of_changed_sources(
+            self,
+            turn,
+            &correlation_guard.value,
+            &correlation,
+        )
+        .await?;
+
         // Everything validated. Take the remaining guards, then publish with no
         // further await, so a canceled reload cannot publish only some sections.
         let mut inventory_guard = self.inventory.write().await;

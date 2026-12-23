@@ -844,7 +844,7 @@ pub struct UpdateCorrelationRequest {
         (status = 403, description = "Insufficient permissions"),
         (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
         (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse),
-        (status = 503, description = "The controller is in standby or lost the fence before saving; nothing was written", body = ErrorResponse)
+        (status = 503, description = "The controller is in standby or lost the fence before saving, or `reports_end` changed for a source and the end of its open attacks could not be stored; the configuration was not changed", body = ErrorResponse)
     )
 )]
 pub async fn update_correlation_config(
@@ -878,7 +878,10 @@ pub async fn update_correlation_config(
     } = body;
 
     // Hold the write guard across save and publish, as reload does, so a
-    // concurrent reload cannot publish the file this edit replaced.
+    // concurrent reload cannot publish the file this edit replaced. The
+    // lifecycle lock comes first, also as in reload: no ban may open an attack
+    // between the ends below and the new configuration.
+    let _mitigation_guard = state.mitigation_lock.lock().await;
     let mut correlation_guard = state.correlation_config.write().await;
     let correlation_path = state.correlation_path();
     if let Err(error) = state.check_config_revision(
@@ -897,6 +900,17 @@ pub async fn update_correlation_config(
     }
 
     if let Err(error) = turn.ensure_request() {
+        return Ok(AppError(error).into_response());
+    }
+    if let Err(error) = crate::scheduler::end_attacks_of_changed_sources(
+        &state,
+        &turn,
+        &correlation_guard.value,
+        &new_config,
+    )
+    .await
+    {
+        tracing::warn!(target: "prefixd::api::handlers", %error, "open attacks of the changed sources were not ended");
         return Ok(AppError(error).into_response());
     }
 
@@ -919,6 +933,7 @@ pub async fn update_correlation_config(
     let loaded_at = chrono::Utc::now();
     *state.correlation_loaded_at.write().await = loaded_at;
     drop(correlation_guard);
+    drop(_mitigation_guard);
 
     // Audit log
     let audit = AuditEntry::new(

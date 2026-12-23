@@ -701,6 +701,7 @@ mod tests {
             raw_details: None,
             outcome: Default::default(),
             ban_admission_pop: None,
+            attack_mode: None,
         }
     }
 

@@ -1702,6 +1702,7 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         raw_details: None,
         outcome: Default::default(),
         ban_admission_pop: None,
+        attack_mode: None,
     };
 
     let event_two = AttackEvent {
@@ -1722,6 +1723,7 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         raw_details: None,
         outcome: Default::default(),
         ban_admission_pop: None,
+        attack_mode: None,
     };
 
     ctx.repo
@@ -2506,6 +2508,7 @@ async fn test_signal_group_add_events_and_list() {
         raw_details: None,
         outcome: Default::default(),
         ban_admission_pop: None,
+        attack_mode: None,
     };
     let event2 = AttackEvent {
         event_id: uuid::Uuid::new_v4(),
@@ -2525,6 +2528,7 @@ async fn test_signal_group_add_events_and_list() {
         raw_details: None,
         outcome: Default::default(),
         ban_admission_pop: None,
+        attack_mode: None,
     };
 
     ctx.repo.insert_event(&event1).await.unwrap();
