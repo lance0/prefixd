@@ -6,6 +6,7 @@ import { TimeZoneProvider } from "@/components/time-zone-provider"
 import { UserMenu } from "@/components/user-menu"
 import type { SsoAccount } from "@/lib/api"
 import type { OperatorRole } from "@/lib/auth"
+import { itemButton, windowWidth } from "./support/list-page"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -24,6 +25,7 @@ function account(id: string, overrides: Partial<SsoAccount> = {}): SsoAccount {
 let accounts: SsoAccount[]
 
 beforeEach(() => {
+  windowWidth(1440)
   accounts = [account(ANN), account(BOB, { display_name: null, deleted_at: time })]
   controller.route("GET", ACCOUNTS, () => json({ accounts, count: accounts.length }))
   controller.route("GET", "/v1/operators", () => json({
@@ -43,12 +45,22 @@ async function renderUsers(mode = "credentials", role: OperatorRole | null = "ad
   await settle()
 }
 
+/** The row of a directory account. */
 async function row(actor: string) {
-  const table = await screen.findByRole("table", { name: "Directory accounts" })
-  const cell = await within(table).findByText(actor)
+  const list = await screen.findByRole("list", { name: "Directory accounts" })
 
-  return within(cell.closest("tr")!)
+  return (await within(list).findByText(actor)).closest("li")!
 }
+
+/** Opens the details of an account or a person, where the buttons are. */
+async function open(id: string) {
+  await waitFor(() => itemButton(id))
+  fireEvent.click(itemButton(id))
+
+  return details()
+}
+
+const details = () => within(screen.getByRole("complementary", { name: "Details" }))
 
 describe("local operator creators", () => {
   it("keeps the recorded directory ID even when the directory supplies a name", async () => {
@@ -56,11 +68,9 @@ describe("local operator creators", () => {
       operators: [{ ...operatorResponse("viewer", "ops"), created_at: time, created_by: `oidc:${ANN}`, last_login_at: null }], count: 1,
     }))
     await renderUsers()
-    const table = within(await screen.findByRole("table", { name: "Operator accounts" }))
-    expect(table.getByRole("columnheader", { name: "Created by" })).toHaveAttribute("scope", "col")
-    const row = table.getByRole("rowheader", { name: "ops" }).closest("tr")!
-    expect(within(row).getByRole("cell", { name: `oidc:${ANN}` })).toBeInTheDocument()
-    expect(within(row).queryByText("ann")).not.toBeInTheDocument()
+    const panel = await open("ops-id")
+    expect(panel.getByText(`oidc:${ANN}`)).toBeInTheDocument()
+    expect(panel.queryByText("ann")).not.toBeInTheDocument()
   })
 
   it("distinguishes missing and local creators without SSO and keeps row actions accessible", async () => {
@@ -73,12 +83,11 @@ describe("local operator creators", () => {
 
     controller.route("GET", "/v1/operators", () => json({ operators, count: operators.length }))
     await renderUsers("credentials", "admin", "alice-id", false)
-    const table = within(await screen.findByRole("table", { name: "Operator accounts" }))
-    const own = within(table.getByRole("rowheader", { name: /alice/ }).closest("tr")!)
-    expect(own.getByRole("cell", { name: "Not recorded" })).toBeInTheDocument()
+    const own = await open("alice-id")
+    expect(own.getByText("By whom is not recorded")).toBeInTheDocument()
     expect(own.queryByRole("button", { name: "Delete alice" })).not.toBeInTheDocument()
-    const ops = within(table.getByRole("rowheader", { name: "ops" }).closest("tr")!)
-    expect(ops.getByRole("cell", { name: "alice" })).toBeInTheDocument()
+    const ops = await open("ops-id")
+    expect(ops.getByText("alice")).toBeInTheDocument()
     const button = ops.getByRole("button", { name: "Delete ops" })
     button.focus()
     expect(button).toHaveFocus()
@@ -94,16 +103,17 @@ describe("local operator creators", () => {
 describe("directory accounts", () => {
   it("lists every audit ID with its issuer, subject, name and state, deleted accounts included", async () => {
     await renderUsers()
-    const ann = await row(`oidc:${ANN}`)
-    expect(ann.getByText("ann")).toBeInTheDocument()
+    expect(await row(`oidc:${ANN}`)).toHaveTextContent("ann")
+    expect(await row(`oidc:${ANN}`)).toHaveTextContent("State: Active")
+    const ann = await open(ANN)
     expect(ann.getByText("https://sso.example.org/realms/network")).toBeInTheDocument()
     expect(ann.getByText("subject-1")).toBeInTheDocument()
-    expect(ann.getByText("Active")).toBeInTheDocument()
 
-    const bob = await row(`oidc:${BOB}`)
-    expect(bob.getByText("subject-2")).toBeInTheDocument()
-    expect(bob.getByText("Deleted")).toBeInTheDocument()
-    expect(bob.queryByRole("button")).not.toBeInTheDocument()
+    expect(await row(`oidc:${BOB}`)).toHaveTextContent("subject-2")
+    expect(await row(`oidc:${BOB}`)).toHaveTextContent("State: Deleted")
+    const bob = await open(BOB)
+    expect(bob.getByText(/It is no ban/)).toBeInTheDocument()
+    expect(bob.queryByRole("button", { name: /Delete/ })).not.toBeInTheDocument()
   })
 
   it.each([
@@ -124,7 +134,7 @@ describe("directory accounts", () => {
       return new Response(null, { status: 204 })
     })
     await renderUsers()
-    const button = (await row(`oidc:${ANN}`)).getByRole("button", { name: `Delete directory account oidc:${ANN}` })
+    const button = (await open(ANN)).getByRole("button", { name: `Delete directory account oidc:${ANN}` })
     button.focus()
     expect(button).toHaveFocus()
     fireEvent.click(button)
@@ -143,21 +153,21 @@ describe("directory accounts", () => {
     dialog = await screen.findByRole("alertdialog")
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }))
     await waitFor(() => expect(controller.calls("DELETE", `${ACCOUNTS}/${ANN}`)).toHaveLength(1))
-    expect(await (await row(`oidc:${ANN}`)).findByText("Deleted")).toBeInTheDocument()
-    await waitFor(() => expect(screen.getByRole("heading", { name: "Administration" })).toHaveFocus())
+    await waitFor(async () => expect(await row(`oidc:${ANN}`)).toHaveTextContent("State: Deleted"))
+    await waitFor(() => expect(details().getByRole("button", { name: "Close details" })).toHaveFocus())
   })
 
   it("reports a failed delete and never offers to delete your own account", async () => {
     accounts = [account(ANN), account(BOB)]
     controller.route("DELETE", `${ACCOUNTS}/${BOB}`, () => failure(503, "seed-server-text"))
     await renderUsers("credentials", "admin", ANN)
-    const ann = await row(`oidc:${ANN}`)
-    expect(ann.getByText("(you)")).toBeInTheDocument()
-    expect(ann.queryByRole("button")).not.toBeInTheDocument()
+    expect(await row(`oidc:${ANN}`)).toHaveTextContent("This is you")
+    expect((await open(ANN)).queryByRole("button", { name: /Delete/ })).not.toBeInTheDocument()
 
-    fireEvent.click((await row(`oidc:${BOB}`)).getByRole("button"))
+    fireEvent.click((await open(BOB)).getByRole("button", { name: `Delete directory account oidc:${BOB}` }))
     fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("The account could not be deleted")
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(await details().findByRole("alert")).toHaveTextContent("The account could not be deleted")
     expect(document.body.textContent).not.toContain("seed-server-text")
   })
 
@@ -178,7 +188,7 @@ describe("directory accounts", () => {
 describe("directory accounts without SSO", () => {
   async function renderLocalAdmin() {
     await renderUsers("credentials", "admin", "alice-id", false)
-    await screen.findByRole("button", { name: "Delete root" })
+    await screen.findByRole("button", { name: "root" })
     await waitFor(() => expect(controller.calls("GET", ACCOUNTS)).toHaveLength(1))
     await settle()
   }
@@ -204,7 +214,7 @@ describe("directory accounts without SSO", () => {
     const pending = deferred<Response>()
     controller.route("GET", ACCOUNTS, () => pending.promise)
     await renderUsers("credentials", "admin", "alice-id", sso)
-    await screen.findByRole("button", { name: "Delete root" })
+    await screen.findByRole("button", { name: "root" })
     await waitFor(() => expect(controller.calls("GET", ACCOUNTS)).toHaveLength(1))
     expect(screen.queryAllByRole("status", { name: "Loading directory accounts" })).toHaveLength(count)
   })
@@ -225,8 +235,8 @@ describe("directory accounts without SSO", () => {
 
   it("keeps accounts left from an earlier SSO setup reachable", async () => {
     await renderLocalAdmin()
-    expect((await row(`oidc:${ANN}`)).getByRole("button", { name: `Delete directory account oidc:${ANN}` })).toBeInTheDocument()
-    expect((await row(`oidc:${BOB}`)).getByText("Deleted")).toBeInTheDocument()
+    expect((await open(ANN)).getByRole("button", { name: `Delete directory account oidc:${ANN}` })).toBeInTheDocument()
+    expect(await row(`oidc:${BOB}`)).toHaveTextContent("State: Deleted")
   })
 })
 
@@ -236,12 +246,13 @@ describe("the last local Admin", () => {
     [409, undefined, "root could not be deleted. Try again."],
     [409, "conflict_resource_exists", "root could not be deleted. Try again."],
     [500, "internal_error", "root could not be deleted. Try again."],
-  ] as const)("explains a %i %s refusal in the Users tab", async (status, code, text) => {
+  ] as const)("explains a %i %s refusal in the details of the person", async (status, code, text) => {
     controller.route("DELETE", "/v1/operators/root-id", () => json(code ? { code, error: "delete refused" } : { error: "delete refused" }, status))
     await renderUsers()
-    fireEvent.click(await screen.findByRole("button", { name: "Delete root" }))
+    fireEvent.click((await open("root-id")).getByRole("button", { name: "Delete root" }))
     fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Delete" }))
-    expect((await screen.findByRole("alert")).textContent).toBe(text)
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect((await details().findByRole("alert")).textContent).toBe(text)
   })
 })
 

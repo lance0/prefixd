@@ -1,4 +1,4 @@
-import { cleanup, screen, waitFor } from "@testing-library/react"
+import { cleanup, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import type { HealthResponse } from "@/lib/api"
@@ -53,7 +53,7 @@ describe("Administration status update check", () => {
 })
 
 describe("Administration operations incident status", () => {
-  async function pill(operations: HealthResponse["operations"]) {
+  async function check(operations: HealthResponse["operations"]) {
     const health: Omit<HealthResponse, "bgp_session_up"> = {
       status: "healthy", version: "0.29.0", pop: "edge-1", uptime_seconds: 3600, bgp_sessions: {},
       active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials",
@@ -63,29 +63,25 @@ describe("Administration operations incident status", () => {
     controller.route("GET", "/v1/health/detail", () => json(health))
     renderApp(<AdminPage />, { url: "/admin" })
 
-    return waitFor(() => {
-      const shown = screen.getByText("Operations incident").closest("[data-slot=card]")?.querySelector("[data-tone]")
+    const label = await screen.findByText("Incident check")
 
-      expect(shown).toBeInstanceOf(HTMLElement)
-
-      return shown!
-    })
+    return label.closest("div")!
   }
 
   it.each([
-    ["ok", "success"],
-    ["not_evaluated", "neutral"],
-    ["unknown", "neutral"],
-    ["degraded", "warning"],
-  ] as const)("shows %s with the %s tone", async (status, tone) => {
-    const shown = await pill({ status, incident: null })
-    expect(shown).toHaveTextContent(status)
-    expect(shown).toHaveAttribute("data-tone", tone)
+    ["ok", "No open incident", "text-success"],
+    ["not_evaluated", "Not evaluated", "text-muted-foreground"],
+    ["unknown", "Unknown", "text-muted-foreground"],
+    ["degraded", "Incident open", "text-warning"],
+  ] as const)("shows %s as %s in its own color", async (status, words, color) => {
+    const shown = await check({ status, incident: null })
+    expect(shown).toHaveTextContent(words)
+    expect(shown.querySelector(`.${color}`)).not.toBeNull()
   })
 
   it("never shows a missing operations field as healthy", async () => {
-    const shown = await pill(undefined)
-    expect(shown).toHaveTextContent("unavailable")
-    expect(shown).toHaveAttribute("data-tone", "neutral")
+    const shown = await check(undefined)
+    expect(shown).toHaveTextContent("Unknown")
+    expect(shown.querySelector(".text-success")).toBeNull()
   })
 })

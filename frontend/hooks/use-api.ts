@@ -269,10 +269,11 @@ async function fetchApiTokensSnapshot() {
 /**
  * API tokens (Admin session only); the list never holds a secret. `now` advances every minute
  * and on focus, so an expiry is crossed on screen even while refreshes fail or hang.
+ * `enabled: false` skips the request.
  */
-export function useApiTokens() {
+export function useApiTokens(enabled = true) {
   const [tick, setTick] = useState(() => Date.now())
-  const { data, error, isLoading, mutate } = useSWR("api-tokens", fetchApiTokensSnapshot, { refreshInterval: TOKEN_REFRESH_INTERVAL, revalidateOnFocus: true })
+  const { data, error, isLoading, mutate } = useSWR(enabled ? "api-tokens" : null, fetchApiTokensSnapshot, { refreshInterval: TOKEN_REFRESH_INTERVAL, revalidateOnFocus: true })
 
   useEffect(() => {
     const update = () => setTick(Date.now())
@@ -293,6 +294,7 @@ export function useApiTokens() {
   return {
     tokens: data?.tokens,
     receivedAt: data?.receivedAt,
+    error,
     now,
     // A failed first load stays on screen while it retries.
     isLoading: isLoading && !error,

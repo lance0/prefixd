@@ -14,10 +14,10 @@ const controller = useFakeController()
 installErrorRetryEnvironment()
 
 const views: [string, number, () => ReactElement, string?][] = [
-  ["admin status", 5, () => <AdminPage />, "/admin"],
+  ["admin status", 2, () => <AdminPage />, "/admin"],
   ["admin safelist", 1, () => <AdminPage />, "/admin?tab=safelist"],
-  ["admin users and directory accounts", 2, () => <AdminPage />, "/admin?tab=users"],
-  ["admin API tokens", 1, () => <AdminPage />, "/admin?tab=tokens"],
+  ["admin people, directory accounts and tokens", 3, () => <AdminPage />, "/admin?tab=users"],
+  ["admin API tokens", 3, () => <AdminPage />, "/admin?tab=tokens"],
   ["notification preferences", 1, () => <NotificationPreferencesPanel />],
 ]
 

@@ -4,9 +4,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import { useAuth } from "@/hooks/use-auth"
 import { SWRProvider } from "@/components/swr-provider"
-import { tokenExpiry, tokenSnippets } from "@/components/dashboard/api-tokens"
+import { tokenExpiry, tokenSnippets } from "@/lib/tokens"
 import { TIME_ZONE_STORAGE_KEY, TimeZoneProvider } from "@/components/time-zone-provider"
 import { FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type ApiToken } from "@/lib/api"
+import { itemButton, itemIds, typeAndEnter, windowWidth } from "./support/list-page"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -23,6 +24,7 @@ function token(name: string, overrides: Partial<ApiToken> = {}): ApiToken {
 let tokens: ApiToken[]
 
 beforeEach(() => {
+  windowWidth(1440)
   tokens = [
     token("old-fnm", { revoked_at: created, revoked_by: "alice" }),
     token("fnm-pop1", { last_used_at: created, pop: "pop1" }),
@@ -52,20 +54,34 @@ async function renderAdmin(mode: string, role: "admin" | "operator" | "viewer" |
   await settle()
 }
 
+const row = (name: string) => itemButton(`${name}-id`).closest("li")!
+const details = () => within(screen.getByRole("complementary", { name: "Details" }))
+
+/** Opens the details of a token, where its buttons are. */
+async function openToken(name: string) {
+  await waitFor(() => row(name))
+  fireEvent.click(itemButton(`${name}-id`))
+
+  return details()
+}
+
+/** The tokens of the list, in order. */
+const names = () => itemIds().flatMap((id) => (id?.endsWith("-id") && id !== "alice-id" ? [id.slice(0, -3)] : []))
+
 function secretVisible() {
   return document.body.innerHTML.includes(SECRET)
 }
 
-describe("API tokens tab", { timeout: 10_000 }, () => {
+describe("API tokens", { timeout: 10_000 }, () => {
   it("lists active tokens first, without a secret, for an Admin session", async () => {
     await renderAdmin("credentials", "admin")
-    expect(screen.getByRole("tab", { name: "API tokens" })).toHaveAttribute("aria-selected", "true")
-    const rows = await screen.findAllByRole("row")
-    // Header, then ci-deploy and fnm-pop1 (active, by name), then the revoked token.
-    expect(rows.map((row) => within(row).queryAllByRole("cell")[0]?.textContent ?? "header")).toEqual(["header", "ci-deploy", "fnm-pop1", "old-fnm"])
-    expect(within(rows[2]).getByText("pop1")).toBeInTheDocument()
-    expect(within(rows[3]).getByText("Revoked by alice")).toBeInTheDocument()
-    expect(within(rows[3]).queryByRole("button", { name: /Revoke/ })).not.toBeInTheDocument()
+    await waitFor(() => expect(names()).toEqual(["ci-deploy", "fnm-pop1"]))
+    expect(row("fnm-pop1")).toHaveTextContent("Reports as fastnetmon, only at pop1")
+    // Revoked tokens can do nothing, so they wait until somebody asks for them.
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 revoked token" }))
+    expect(names()).toEqual(["ci-deploy", "fnm-pop1", "old-fnm"])
+    expect(row("old-fnm")).toHaveTextContent("Revoked by alice")
+    expect((await openToken("old-fnm")).queryByRole("button", { name: /Revoke|Rotate/ })).not.toBeInTheDocument()
   })
 
   it.each([
@@ -75,8 +91,8 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
     ["mtls", "admin"],
   ] as const)("is absent in %s mode for %s, and the list is never requested", async (mode, role) => {
     await renderAdmin(mode, role)
-    expect(screen.queryByRole("tab", { name: "API tokens" })).not.toBeInTheDocument()
-    expect(screen.getByRole("tab", { name: "Status" })).toHaveAttribute("aria-selected", "true")
+    expect(screen.queryByRole("region", { name: "API tokens" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Create token" })).not.toBeInTheDocument()
     expect(controller.calls("GET", "/v1/tokens")).toHaveLength(0)
   })
 
@@ -207,7 +223,7 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
       return json(tokens[1])
     })
     await renderAdmin("credentials", "admin")
-    fireEvent.click(await screen.findByRole("button", { name: "Revoke fnm-pop1" }))
+    fireEvent.click((await openToken("fnm-pop1")).getByRole("button", { name: "Revoke fnm-pop1" }))
     let confirm = within(await screen.findByRole("alertdialog", { name: "Revoke fnm-pop1?" }))
     expect(confirm.getByText("fastnetmon")).toBeInTheDocument()
     expect(confirm.getByText(/Last used/).querySelector("time")).toHaveAttribute("dateTime", created)
@@ -220,19 +236,23 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
     fireEvent.click(confirm.getByRole("button", { name: "Revoke" }))
     await waitFor(() => expect(controller.calls("POST", "/v1/tokens/fnm-pop1/revoke")).toHaveLength(1))
     await waitFor(() => expect(screen.queryByRole("button", { name: "Revoke fnm-pop1" })).not.toBeInTheDocument())
-    // The revoked row's button is gone, so focus lands on the next action rather than the page.
-    await waitFor(() => expect(screen.getByRole("button", { name: "Create token" })).toHaveFocus())
+    // The button is gone with the right, so the focus stays in the details, which say what is true now.
+    await waitFor(() => expect(details().getByRole("button", { name: "Close details" })).toHaveFocus())
+    expect(details().getAllByText(/Revoked by alice/)[0]).toBeInTheDocument()
   })
 
-  it("filters by a creator named like the Anyone option", async () => {
-    tokens = [token("by-all", { created_by: "all" }), token("by-alice")]
+  it("finds the tokens that somebody made, and those of a source", async () => {
+    tokens = [token("by-carol", { created_by: "carol" }), token("by-bob", { created_by: "bob", source: "kentik" }), token("gone", { created_by: "carol", revoked_at: created })]
     await renderAdmin("credentials", "admin")
-    await screen.findByText("by-all")
-    await choose(screen.getByRole("combobox", { name: "Created by" }), "all")
-    await waitFor(() => expect(screen.queryByText("by-alice")).not.toBeInTheDocument())
-    expect(screen.getByText("by-all")).toBeInTheDocument()
-    await choose(screen.getByRole("combobox", { name: "Created by" }), "Anyone")
-    expect(await screen.findByText("by-alice")).toBeInTheDocument()
+    await waitFor(() => expect(names()).toEqual(["by-bob", "by-carol"]))
+    typeAndEnter("Search people and tokens", "carol")
+    // Whoever looks for one also finds the revoked ones: their names are never free again.
+    await waitFor(() => expect(names()).toEqual(["by-carol", "gone"]))
+    typeAndEnter("Search people and tokens", "kentik")
+    await waitFor(() => expect(names()).toEqual(["by-bob"]))
+    expect(screen.getByText("No person matches")).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }))
+    await waitFor(() => expect(names()).toEqual(["by-bob", "by-carol"]))
   })
 
   it.each([
@@ -241,7 +261,7 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
   ] as const)("keeps the confirmation open with the coded %s message when a revoke fails", async (code, text) => {
     controller.route("POST", "/v1/tokens/fnm-pop1/revoke", () => json({ code, error: "server wording" }, 503))
     await renderAdmin("credentials", "admin")
-    fireEvent.click(await screen.findByRole("button", { name: "Revoke fnm-pop1" }))
+    fireEvent.click((await openToken("fnm-pop1")).getByRole("button", { name: "Revoke fnm-pop1" }))
     const confirm = within(await screen.findByRole("alertdialog", { name: "Revoke fnm-pop1?" }))
     fireEvent.click(confirm.getByRole("button", { name: "Revoke" }))
     const alert = await confirm.findByRole("alert")
@@ -254,7 +274,7 @@ describe("API tokens tab", { timeout: 10_000 }, () => {
       error: "controller is in standby", details: { reason: "submitted value 203.0.113.10" },
     }, 503))
     await renderAdmin("credentials", "admin")
-    fireEvent.click(await screen.findByRole("button", { name: "Revoke fnm-pop1" }))
+    fireEvent.click((await openToken("fnm-pop1")).getByRole("button", { name: "Revoke fnm-pop1" }))
     const confirm = within(await screen.findByRole("alertdialog", { name: "Revoke fnm-pop1?" }))
     fireEvent.click(confirm.getByRole("button", { name: "Revoke" }))
     const alert = await confirm.findByRole("alert")
@@ -271,7 +291,7 @@ describe("token rotation", { timeout: 10_000 }, () => {
   const issue = () => screen.getByRole("button", { name: "Issue replacement" })
 
   async function openRotation(name = "fnm-pop1") {
-    const opener = await screen.findByRole("button", { name: `Rotate ${name}` })
+    const opener = (await openToken(name)).getByRole("button", { name: `Rotate ${name}` })
 
     opener.focus()
     fireEvent.click(opener)
@@ -286,8 +306,8 @@ describe("token rotation", { timeout: 10_000 }, () => {
 
     tokens = [token(original), token(`${stem.slice(0, 54)}-r10`, { created_by: "bob", revoked_at: created })]
     await renderAdmin("credentials", "admin")
-    expect(screen.getAllByRole("button", { name: /^Rotate / })).toHaveLength(1)
-    await choose(screen.getByRole("combobox", { name: "Created by" }), "alice")
+    typeAndEnter("Search people and tokens", "alice")
+    await waitFor(() => expect(names()).toEqual([original]))
     await openRotation(original)
     expect(screen.getByLabelText("Replacement name")).toHaveValue(`${stem.slice(0, 54)}-r11`)
     expect(screen.getByText("any POP")).toBeInTheDocument()
@@ -591,7 +611,7 @@ describe("token rotation", { timeout: 10_000 }, () => {
     await settle()
     expect(secretVisible()).toBe(false)
 
-    if (role === "viewer") expect(screen.queryByRole("tab", { name: "API tokens" })).not.toBeInTheDocument()
+    if (role === "viewer") expect(screen.queryByRole("region", { name: "API tokens" })).not.toBeInTheDocument()
     else await openRotation()
     expect(secretVisible()).toBe(false)
   })
@@ -676,10 +696,8 @@ describe("token expiry warnings", { timeout: 10_000 }, () => {
     })
   }
 
-  const names = () => screen.getAllByRole("row").slice(1).map((row) => within(row).getAllByRole("cell")[0].textContent)
-  const row = (name: string) => within(screen.getByRole("row", { name: new RegExp(`^${name} `) }))
-  // The panel's own notice. While the list loads, its skeleton is a second status and this throws.
-  const notice = () => within(screen.getByRole("tabpanel")).getByRole("status")
+  /** What the page says about the tokens as a whole; empty when nothing needs somebody. */
+  const notice = () => screen.getByRole("status", { name: "Tokens that need attention" })
 
   it("puts expired ingest tokens in use first, then soon by expiry, then the usual order", async () => {
     tokens = [
@@ -692,49 +710,55 @@ describe("token expiry warnings", { timeout: 10_000 }, () => {
       token("g-detector", { expires_at: at(-day), last_used_at: at(-day - minute) }),
     ]
     await renderTokens()
-    expect(names()).toEqual(["g-detector", "f-soon-first", "e-soon-later", "d-active", "b-expired", "c-operator", "a-revoked"])
-    expect(row("g-detector").getByText("Expired · recently used")).toBeInTheDocument()
-    expect(row("f-soon-first").getByText("Expires within 14 days")).toBeInTheDocument()
-    expect(row("d-active").getByText("Active")).toBeInTheDocument()
-    expect(row("d-active").getByText("not recorded")).toBeInTheDocument()
-    expect(row("b-expired").getByText("Expired")).toBeInTheDocument()
-    expect(row("a-revoked").getByText("Revoked by alice")).toBeInTheDocument()
+    expect(names()).toEqual(["g-detector", "f-soon-first", "e-soon-later", "d-active", "b-expired", "c-operator"])
+    fireEvent.click(screen.getByRole("button", { name: "Show 1 revoked token" }))
+    expect(names().at(-1)).toBe("a-revoked")
+    expect(row("g-detector")).toHaveTextContent("State: Expired 1d ago")
+    expect(row("f-soon-first")).toHaveTextContent("State: Expires in 2d")
+    expect(row("d-active")).toHaveTextContent("State: Active")
+    expect(row("d-active")).toHaveTextContent("Last use: None recorded")
+    expect(row("b-expired")).toHaveTextContent("State: Expired 30d ago")
+    expect(row("a-revoked")).toHaveTextContent("State: Revoked by alice")
 
     // b-expired is long past, so it keeps its row without a standing warning.
     expect(notice()).toHaveTextContent("4 tokens need attention")
-    expect(notice()).toHaveTextContent("1 expired ingest token was used in the last 14 days. This is a possible detector outage, not proof of lost events")
-    expect(notice()).toHaveTextContent("2 tokens expire within 14 days.")
-    expect(notice()).toHaveTextContent("1 token has expired recently.")
+    expect(notice()).toHaveTextContent("g-detector expired, but was used in the last 14 days. This is a possible detector outage, not proof of lost events")
+    expect(notice()).toHaveTextContent("f-soon-first, e-soon-later expire within 14 days.")
+    expect(notice()).toHaveTextContent("c-operator has expired recently.")
+
+    // Each name leads to its details, also from there.
+    fireEvent.click(within(notice()).getByRole("button", { name: "g-detector" }))
+    expect(details().getByText(/a detector may be locked out/)).toBeInTheDocument()
   })
 
   it("shows the exact expiry and last use in the selected timezone", async () => {
     localStorage.setItem(TIME_ZONE_STORAGE_KEY, "Asia/Tokyo")
     tokens = [token("fnm-pop1", { expires_at: at(day), last_used_at: at(-day) })]
     await renderTokens()
-    expect(screen.getByRole("columnheader", { name: "Expires (Asia/Tokyo)" })).toBeInTheDocument()
-    expect(row("fnm-pop1").getByText("22 Dec 21:00:00 UTC+09:00")).toHaveAttribute("dateTime", at(day))
-    expect(row("fnm-pop1").getByText("20 Dec 21:00:00 UTC+09:00")).toHaveAttribute("dateTime", at(-day))
+    const panel = await openToken("fnm-pop1")
+    expect(panel.getByText("22 Dec 21:00:00 UTC+09:00")).toHaveAttribute("dateTime", at(day))
+    expect(panel.getByText("20 Dec 21:00:00 UTC+09:00")).toHaveAttribute("dateTime", at(-day))
   })
 
   it("crosses each boundary on the minute tick while the refresh is still pending", async () => {
     tokens = [token("fnm-pop1", { expires_at: at(14 * day + minute), last_used_at: at(0) })]
     await renderTokens()
-    expect(row("fnm-pop1").getByText("Active")).toBeInTheDocument()
+    expect(row("fnm-pop1")).toHaveTextContent(/State: Active(?! when)|State: Expires in 14d/)
     expect(notice()).toBeEmptyDOMElement()
 
     controller.route("GET", "/v1/tokens", () => deferred<Response>().promise)
     await advance(minute)
-    expect(row("fnm-pop1").getByText("Expires within 14 days")).toBeInTheDocument()
+    expect(row("fnm-pop1")).toHaveTextContent("State: Expires in")
     expect(notice()).toHaveTextContent("1 token needs attention")
   })
 
   it("crosses into expired when the window regains focus", async () => {
     tokens = [token("fnm-pop1", { expires_at: at(minute / 2), last_used_at: at(0) })]
     await renderTokens()
-    expect(row("fnm-pop1").getByText("Expires within 14 days")).toBeInTheDocument()
+    expect(row("fnm-pop1")).toHaveTextContent("State: Expires in")
 
     await refocusAt(now + minute / 2)
-    expect(row("fnm-pop1").getByText("Expired · recently used")).toBeInTheDocument()
+    expect(row("fnm-pop1")).toHaveTextContent("State: Expired")
   })
 
   it("keeps the last list and calls it stale after a failed refresh, then recovers on its own", async () => {
@@ -747,15 +771,14 @@ describe("token expiry warnings", { timeout: 10_000 }, () => {
     signIn(controller, "credentials", operatorResponse("admin"))
     renderApp(<SWRProvider><TimeZoneProvider><AdminPage /></TimeZoneProvider></SWRProvider>, { url: "/admin?tab=tokens" })
     await advance(100)
-    expect(row("fnm-pop1").getByText("Active")).toBeInTheDocument()
+    expect(row("fnm-pop1")).toHaveTextContent(/State: Active(?! when)|State: Expires in 14d/)
 
     controller.route("GET", "/v1/tokens", () => failure(500))
     await advance(minute)
     expect(notice()).toHaveTextContent("stale")
     expect(notice()).toHaveTextContent("This token list is stale. It could not be refreshed.Last received 21 Dec 12:00:00 UTC.")
     expect(notice()).toHaveTextContent("a missing warning does not mean all is well")
-    expect(row("fnm-pop1").getByText("Active when last read")).toBeInTheDocument()
-    expect(row("fnm-pop1").queryByText("Active")).not.toBeInTheDocument()
+    expect(row("fnm-pop1")).toHaveTextContent("State: Active when last read")
 
     // The shared retry outlives the failure, without focus or a manual retry.
     await advance(10 * minute)
@@ -763,7 +786,7 @@ describe("token expiry warnings", { timeout: 10_000 }, () => {
     controller.route("GET", "/v1/tokens", () => json({ tokens, count: 1 }))
     await advance(minute / 2)
     expect(notice()).not.toHaveTextContent("stale")
-    expect(row("fnm-pop1").getByText("Expires within 14 days")).toBeInTheDocument()
+    expect(row("fnm-pop1")).toHaveTextContent("State: Expires in")
   })
 
   it("calls an old list stale while its refresh is still pending", async () => {
@@ -772,7 +795,7 @@ describe("token expiry warnings", { timeout: 10_000 }, () => {
     // Waking from sleep: hours pass without a tick.
     await refocusAt(now + 3 * 60 * minute)
     expect(notice()).toHaveTextContent("This token list is stale")
-    expect(row("fnm-pop1").getByText("Active when last read")).toBeInTheDocument()
+    expect(row("fnm-pop1")).toHaveTextContent("State: Active when last read")
   })
 
   it("offers a retry instead of an empty list when the first load fails", async () => {
@@ -782,55 +805,55 @@ describe("token expiry warnings", { timeout: 10_000 }, () => {
     expect(screen.queryByText("No API tokens")).not.toBeInTheDocument()
   })
 
-  it("counts warnings the creator filter hides and clears the filter from the keyboard", async () => {
+  it("counts warnings that a filter hides, and still leads to them", async () => {
     tokens = [
       token("alice-ok"),
       token("bob-detector", { created_by: "bob", expires_at: at(-day), last_used_at: at(-day) }),
     ]
     await renderTokens()
-    expect(notice()).toHaveTextContent("1 token needs attention across all creators")
-    expect(screen.queryByRole("button", { name: "Clear creator filter" })).not.toBeInTheDocument()
+    expect(notice()).toHaveTextContent("1 token needs attention")
+    expect(notice()).not.toHaveTextContent("because of the filters")
 
-    await choose(screen.getByRole("combobox", { name: "Created by" }), "alice")
-    expect(names()).toEqual(["alice-ok"])
-    expect(notice()).toHaveTextContent("1 token needs attention across all creators")
-    expect(notice()).toHaveTextContent("1 token is hidden by the creator filter.")
+    typeAndEnter("Search people and tokens", "alice")
+    await waitFor(() => expect(names()).toEqual(["alice-ok"]))
+    expect(notice()).toHaveTextContent("1 token needs attention")
+    expect(notice()).toHaveTextContent("It is not in the list below, because of the filters.")
+    fireEvent.click(within(notice()).getByRole("button", { name: "bob-detector" }))
+    expect(details().getByRole("button", { name: "Rotate bob-detector" })).toBeInTheDocument()
 
-    const clear = screen.getByRole("button", { name: "Clear creator filter" })
-    clear.focus()
-    expect(clear).toHaveFocus()
-    // A focused native button turns Enter into a click; jsdom does not.
-    fireEvent.click(clear)
-    expect(names()).toEqual(["bob-detector", "alice-ok"])
-    expect(screen.queryByRole("button", { name: "Clear creator filter" })).not.toBeInTheDocument()
-    expect(screen.getByRole("combobox", { name: "Created by" })).toHaveFocus()
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }))
+    await waitFor(() => expect(names()).toEqual(["bob-detector", "alice-ok"]))
+    expect(notice()).not.toHaveTextContent("because of the filters")
   })
 })
 
 describe("operator accounts without a session", () => {
   it("lists accounts in none mode but offers no identity changes", async () => {
     await renderAdmin("none", null, "/admin?tab=users")
-    expect(await screen.findByText("alice")).toBeInTheDocument()
+    expect(await screen.findByRole("button", { name: "alice" })).toBeInTheDocument()
+    fireEvent.click(itemButton("alice-id"))
+    expect(details().getByText("Can change everything")).toBeInTheDocument()
     expect(screen.getByText(/need a signed-in Admin session/)).toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Add user" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Add person" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /Change password/ })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /^Delete/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole("tab", { name: "API tokens" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "API tokens" })).not.toBeInTheDocument()
   })
 
   it("does not fetch accounts in mtls mode even with a retained Admin session", async () => {
     await renderAdmin("mtls", "admin", "/admin?tab=users")
     expect(controller.calls("GET", "/v1/operators")).toHaveLength(0)
-    expect(screen.queryByRole("tab", { name: "Users" })).not.toBeInTheDocument()
-    expect(screen.queryByRole("button", { name: "Add user" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "People" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Add person" })).not.toBeInTheDocument()
     expect(screen.queryByRole("button", { name: /Change password/ })).not.toBeInTheDocument()
-    expect(screen.queryByRole("tab", { name: "API tokens" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "API tokens" })).not.toBeInTheDocument()
   })
 
   it("offers identity changes to an Admin session", async () => {
     await renderAdmin("credentials", "admin", "/admin?tab=users")
-    expect(await screen.findByRole("button", { name: "Add user" })).toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Change password for alice" })).toBeInTheDocument()
+    expect(await screen.findByRole("button", { name: "Add person" })).toBeInTheDocument()
+    fireEvent.click(itemButton("alice-id"))
+    expect(details().getByRole("button", { name: "Change password for alice" })).toBeInTheDocument()
   })
 })
 

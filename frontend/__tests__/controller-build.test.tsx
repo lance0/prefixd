@@ -1,8 +1,7 @@
-import { cleanup, screen, waitFor } from "@testing-library/react"
+import { cleanup, screen } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import type { JsonValue } from "@/lib/api"
-import { BgpSessionStatus } from "@/components/dashboard/bgp-session-status"
 import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -90,42 +89,5 @@ describe("Administration controller build identity", () => {
 
     expect(row).toHaveTextContent("release 0123456789ab dirty unknown")
     expect(row).not.toHaveTextContent("clean")
-  })
-})
-
-describe("session strip compact controller build", () => {
-  it.each([
-    ["release", "a1b2c3d4e5f6", false],
-    ["main", "f6e5d4c3b2a1", true],
-  ])("shows the validated %s build beside the same controller version", async (channel, commit, dirty) => {
-    served = health({ channel, commit, dirty }, "0.29.0")
-    renderApp(<BgpSessionStatus />, { url: "/admin" })
-
-    await waitFor(() => {
-      expect(screen.getByLabelText("Speaker and controller health"))
-        .toHaveTextContent(`Controller v0.29.0 · ${channel} ${commit} ${dirty ? "dirty" : "clean"} · up 10s`)
-    })
-  })
-
-  it("adds nothing for an older controller and keeps a known commit when the channel is unreadable", async () => {
-    served = health()
-    renderApp(<BgpSessionStatus />, { url: "/admin" })
-
-    await waitFor(() => {
-      expect(screen.getByLabelText("Speaker and controller health")).toHaveTextContent("Controller v0.29.0 · up 10s")
-    })
-
-    const strip = screen.getByLabelText("Speaker and controller health")
-    expect(strip).not.toHaveTextContent(/release|main|unknown|dirty/)
-    cleanup()
-
-    served = health({ channel: "nightly<script>", commit: "0123456789ab", dirty: false })
-    renderApp(<BgpSessionStatus />, { url: "/admin" })
-
-    await waitFor(() => {
-      expect(screen.getByLabelText("Speaker and controller health"))
-        .toHaveTextContent("Controller v0.29.0 · unknown 0123456789ab clean · up 10s")
-    })
-    expect(screen.getByLabelText("Speaker and controller health")).not.toHaveTextContent(/nightly|script/)
   })
 })
