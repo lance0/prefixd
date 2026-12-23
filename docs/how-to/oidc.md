@@ -115,16 +115,17 @@ hostname.
    overlay to `.env` in the repository root:
 
    ```dotenv
-   COMPOSE_FILE=docker-compose.yml:docker-compose.sso.yml
+   COMPOSE_FILE=docker-compose.yml:docker-compose.https.yml
    ```
 
-   If `.env` already sets `COMPOSE_FILE`, append `:docker-compose.sso.yml` to
-   that line instead. [`docker-compose.sso.yml`](../../docker-compose.sso.yml)
+   If `.env` already sets `COMPOSE_FILE`, append `:docker-compose.https.yml` to
+   that line instead. [`docker-compose.https.yml`](../../docker-compose.https.yml)
    replaces the nginx configuration and host ports, mounts the certificate and
-   key, and reads the client secret from `.prefixd/oidc.env`.
-   `PREFIXD_HTTPS_PORT` and `PREFIXD_HTTP_PORT` change the published ports from
-   their defaults of `443` and `80`. The HTTP redirect in the example assumes
-   HTTPS on port 443.
+   key, and reads the client secret from `.prefixd/oidc.env` with Compose's raw
+   `env_file` format. That format needs Docker Compose 2.30.0 or later; an older
+   Compose refuses the file. `PREFIXD_HTTPS_PORT` and `PREFIXD_HTTP_PORT` change
+   the published ports from their defaults of `443` and `80`. The HTTP redirect
+   in the example assumes HTTPS on port 443.
 
 2. **Make the certificate.** For a local trial, generate a self-signed P-384
    certificate for `localhost` into the Git-ignored `.prefixd` directory:
@@ -142,7 +143,11 @@ hostname.
    For a real install, put the CA-issued certificate and key at those paths, or
    change the paths in the overlay. Browsers must trust the certificate. The
    example's `--cacert` command below trusts `.prefixd/tls/server.crt` only for
-   the commands that use it.
+   the commands that use it. Because this example sends HSTS on
+   `https://localhost`, once a browser trusts the certificate it uses HTTPS for
+   every port of `localhost` for two years, which can break other local work; use
+   a dedicated hostname such as `prefixd.example.org` for local trials where
+   that matters.
 
 3. **Inspect nginx.** The overlay mounts
    [`configs/nginx-https.conf`](../../configs/nginx-https.conf). It terminates
@@ -158,9 +163,12 @@ hostname.
    (umask 077; printf 'Client secret: ' >&2; IFS= read -rs PREFIXD_OIDC_SECRET; printf '\n' >&2; printf 'PREFIXD_OIDC_SECRET=%s\n' "$PREFIXD_OIDC_SECRET" > .prefixd/oidc.env)
    ```
 
-   Compose passes `PREFIXD_OIDC_SECRET` from that file to the controller, and
-   `client_secret_env` names the variable. `.prefixd` is mode 0700 in the
-   quickstart and is ignored by Git.
+   The raw `env_file` format passes the value exactly as written, including `$`,
+   `#`, spaces and both quote characters. Compose passes `PREFIXD_OIDC_SECRET`
+   from that file to the controller, and `client_secret_env` names the variable.
+   `.prefixd` is mode 0700 in the quickstart and is ignored by Git. The file is
+   optional in the overlay so HTTPS works without directory sign-in; when an
+   `oidc` block is present, `--check` and startup refuse the missing secret.
 
 5. **Configure prefixd.** Remove `secure_cookies: false` from
    `configs/prefixd.yaml` so cookies carry `Secure`. Add the `oidc` block under
@@ -209,7 +217,9 @@ hostname.
    ```
 
    The health response includes `"oidc_enabled":true`. If `--check` reports a
-   missing or empty client secret, check `.prefixd/oidc.env` and its mode.
+   missing or empty client secret, check `.prefixd/oidc.env` and its mode. The
+   overlay's optional secret file does not hide that refusal when `http.auth.oidc`
+   is configured.
 
 8. **Sign in.** Open `https://localhost` and choose **Sign in with SSO**. A user
    in a mapped group gets that role; a user with no mapped group is refused with
