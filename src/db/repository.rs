@@ -74,7 +74,8 @@ macro_rules! unended_sql {
     };
 }
 
-/// A stored unban `u` with the ID and the victim of ban `e`. It ends the attack also
+/// A stored unban `u` with the ID and the victim of ban `e`. An empty ID is none and
+/// pairs nothing. It ends the attack also
 /// when it was stored first, up to `MAX_ATTACK_AGE` earlier, or in a transaction
 /// that did not see the ban (ADR 045). The address and the time are written so that
 /// no index fits them. With old statistics PostgreSQL chose one, and then read all
@@ -82,6 +83,7 @@ macro_rules! unended_sql {
 macro_rules! own_unban_sql {
     () => {
         "u.source = e.source AND u.external_event_id = e.external_event_id
+         AND e.external_event_id <> ''
          AND u.action = 'unban' AND u.unban_pop = e.ban_admission_pop
          AND u.unban_target_ids IS NOT NULL
          AND prefixd_victim_inet(u.victim_ip) IS NOT DISTINCT FROM prefixd_victim_inet(e.victim_ip)
@@ -113,6 +115,7 @@ macro_rules! live_rules_of_source_sql {
                  AND NOT EXISTS (
                    SELECT 1 FROM events u
                    WHERE u.source = $3 AND u.external_event_id = l.external_event_id
+                     AND l.external_event_id <> ''
                      AND u.action = 'unban' AND u.unban_pop = $2
                      AND u.unban_target_ids IS NOT NULL)))"
     };
@@ -162,7 +165,8 @@ macro_rules! current_attack_sql {
 /// decided, so storing that unban ends its attack too. See `own_unban_sql`.
 macro_rules! this_unban_sql {
     () => {
-        "(e.source = $3 AND e.external_event_id = $15 AND e.ban_admission_pop = $2
+        "(e.source = $3 AND e.external_event_id = $15 AND e.external_event_id <> ''
+          AND e.ban_admission_pop = $2
           AND prefixd_victim_inet(e.victim_ip) IS NOT DISTINCT FROM prefixd_victim_inet($1))
          IS TRUE"
     };

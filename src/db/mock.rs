@@ -418,6 +418,10 @@ impl MockRepository {
         events: &'a [AttackEvent],
         unbans: &HashMap<Uuid, StoredUnban>,
     ) -> Option<&'a AttackEvent> {
+        // An empty ID is none.
+        ban.external_event_id
+            .as_deref()
+            .filter(|id| !id.is_empty())?;
         events
             .iter()
             .filter(|unban| {
@@ -480,6 +484,7 @@ impl MockRepository {
                         vector.unban_selects(m.vector)
                             && id
                                 .as_deref()
+                                .filter(|id| !id.is_empty())
                                 .is_none_or(|id| self.stored_unban(pop, source, id).is_none())
                     })
             });
@@ -562,7 +567,7 @@ impl MockRepository {
         // Storing this unban ends the attack of its own ID too.
         let paired = |ban: &AttackEvent| {
             ban.source == unban.source
-                && ban.external_event_id.is_some()
+                && (ban.external_event_id.as_deref()).is_some_and(|id| !id.is_empty())
                 && ban.external_event_id == event.external_event_id
                 && ban.victim_ip == unban.victim_ip
                 && ban.ban_admission_pop.as_deref() == Some(&unban.pop)

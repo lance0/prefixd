@@ -692,6 +692,96 @@ pub(super) async fn an_unban_never_keeps_a_rule_for_its_own_ban(db: Db) {
     }
 }
 
+/// An empty ID and none are the same for a pair of ban and unban: no ID. Only a
+/// real one proves that an attack ended.
+pub(super) async fn an_empty_id_ends_no_ban(db: Db) {
+    let with = |id: Option<&str>, action: &str| {
+        let mut report = report("", action);
+        match id {
+            Some(id) => report["event_id"] = json!(id),
+            None => _ = report.as_object_mut().unwrap().remove("event_id"),
+        }
+        report
+    };
+    for id in [Some(""), None, Some("real")] {
+        let real = id == Some("real");
+        let fresh = async |tweak: fn(&mut Settings)| {
+            if let Db::Postgres(pool) = &db {
+                reset(pool).await;
+            }
+            let db = match &db {
+                Db::Mock(_) => Db::mock(),
+                Db::Postgres(pool) => Db::Postgres(pool.clone()),
+            };
+            World::new(&db, tweak)
+        };
+
+        // A stored unban, before or after the ban that wrote the rule last.
+        for before in [true, false] {
+            let w = fresh(|settings| {
+                roomy(settings);
+                settings.correlation = correlation(&[OTHER]);
+            })
+            .await;
+            if before {
+                w.send(with(id, "unban")).await;
+            }
+            w.alert("own", "firing", VICTIM).await;
+            let ban = w.send(with(id, "ban")).await;
+            let ended = before && real;
+            let status = if ended {
+                "attack_already_ended"
+            } else {
+                "extended"
+            };
+            assert_eq!(ban["status"], status, "{id:?} {before}");
+            if !before {
+                let unban = w.send(with(id, "unban")).await;
+                assert_eq!(unban["status"], "no_active_mitigation", "{id:?}");
+            }
+            let answer = w.alert("own", "resolved", VICTIM).await;
+            let expected = if real {
+                "withdrawn [0]"
+            } else {
+                "rule_kept [], kept [0]"
+            };
+            assert_eq!(w.said(&answer).await, expected, "{id:?} {before}");
+        }
+
+        // The unban that is being decided. An outgoing one does not select the rule
+        // that an incoming report wrote last, but ends the attack that created it.
+        let w = fresh(roomy).await;
+        w.send(ban("creator")).await;
+        let mut last = with(id, "ban");
+        last["direction"] = json!("incoming");
+        assert_eq!(w.send(last).await["status"], "extended", "{id:?}");
+        let mut unban = with(id, "unban");
+        unban["direction"] = json!("outgoing");
+        let answer = w.send(unban).await;
+        let expected = if real {
+            "withdrawn [0]"
+        } else {
+            "rule_kept [], kept [0]"
+        };
+        assert_eq!(w.said(&answer).await, expected, "{id:?}, the same unban");
+
+        // Whether a resolution of the last event could still end a held rule.
+        let w = fresh(|settings| {
+            roomy(settings);
+            settings.timers.unban_hold_seconds = 60;
+        })
+        .await;
+        w.send(with(id, "ban")).await;
+        assert_eq!(w.send(with(id, "unban")).await["status"], "unban_deferred");
+        let pop = &w.state.settings.pop;
+        let live = (w.state.repo)
+            .list_live_by_victim_and_source(VICTIM, pop, FNM, crate::db::LiveRules::Resolvable)
+            .await
+            .unwrap();
+        assert_eq!(live.len(), usize::from(!real), "{id:?}");
+    }
+}
+
 pub(super) async fn a_new_rule_does_not_inherit_the_attacks_of_the_old_one(db: Db) {
     let w = World::new(&db, roomy);
     w.alert("first", "firing", VICTIM).await;

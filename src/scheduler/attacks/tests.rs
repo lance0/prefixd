@@ -1764,6 +1764,7 @@ on_both!(
     a_failed_delete_is_retried_and_nothing_else,
     a_pending_withdrawal_is_not_kept,
     an_unban_never_keeps_a_rule_for_its_own_ban,
+    an_empty_id_ends_no_ban,
     a_new_rule_does_not_inherit_the_attacks_of_the_old_one,
     every_route_names_the_kept_rules,
 );
