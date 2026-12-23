@@ -3562,6 +3562,8 @@ Authorization: Bearer <token>
 
 ### Add to Safelist
 
+**Admin only.**
+
 ```http
 POST /v1/safelist
 Authorization: Bearer <token>
@@ -3682,6 +3684,8 @@ mitigations before retrying.
 ```
 
 ### Remove from Safelist
+
+**Admin only.**
 
 ```http
 DELETE /v1/safelist/{prefix}
