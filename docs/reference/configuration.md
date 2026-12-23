@@ -295,7 +295,7 @@ http:
     burst: 500              # Burst capacity
 ```
 
-> **Note:** Rate limiting is always on; omitted keys use the defaults above. Each request class (`ingest`, `preview`, `signals`, `mutation`, `read`, `auth`) has its own bucket of this size per client address, so a detector flood cannot exhaust withdrawals or other operator requests. `GET /v1/health`, `GET /v1/ready` and `/metrics` are exempt. A rejected request gets `429 Too Many Requests` with `{"error":"rate_limited","retry_after_seconds":N}`. See [rate limiting](api.md#rate-limiting) for the class of each route.
+> **Note:** Rate limiting is always on; omitted keys use the defaults above. Each request class (`ingest`, `preview`, `signals`, `mutation`, `read`, `auth`) has its own bucket of this size per client address, so a detector flood cannot exhaust withdrawals or other operator requests. [Heartbeats](api.md#detector-heartbeat) have one fixed bucket for all clients. `GET /v1/health`, `GET /v1/ready` and `/metrics` are exempt. A rejected request gets `429 Too Many Requests` with `{"error":"rate_limited","retry_after_seconds":N}`. See [rate limiting](api.md#rate-limiting) for the class of each route.
 
 The client is the TCP peer address. The default Compose stack doesn't publish
 port 8080, so prefixd sees two clients: nginx, which carries detectors and CLI
@@ -992,6 +992,8 @@ sources:
 | `type` | string | `""` | Descriptive type (`detector`, `telemetry`, `manual`) |
 | `mode` | string | `primary` | `primary` = can trigger mitigations; `corroborating` = only strengthens other sources (ADR 021) |
 | `reports_end` | boolean | absent (off) | `true` when the source reports the end of each attack. See [open attacks](#open-attacks). |
+| `heartbeat_interval_seconds` | integer | absent (off) | Maximum gap between [heartbeats](#detector-heartbeats), 60 to 86400 seconds inclusive. |
+| `heartbeat_traffic` | boolean | `false` | Expect traffic counter progress within the same interval. `true` requires an interval. |
 | `match_dimensions` | list | `[]` | Required when `mode=corroborating`. Drawn from `customer_id`, `pop`, `service_id`, `interface`. Must be empty when `mode=primary`. |
 
 NaN and infinity are rejected on settings load, standalone correlation load,
@@ -1029,6 +1031,32 @@ are never sufficient. Misconfiguration (`mode=corroborating` with empty
 is rejected both on `PUT /v1/config/correlation` and on daemon boot.
 See [ADR 021](../adr/021-corroborating-signals.md) and
 [docs/how-to/detectors/corroborating-signals.md](../how-to/detectors/corroborating-signals.md).
+
+#### Detector heartbeats
+
+Set a maximum gap in `correlation.yaml`, even with correlation off. For a
+detector that sends a [heartbeat](api.md#detector-heartbeat) every 30 seconds:
+
+```yaml
+sources:
+  fastnetmon:
+    heartbeat_interval_seconds: 90
+    heartbeat_traffic: true
+```
+
+Use `http.auth.mode: credentials`. Source names must match
+`^[a-z0-9][a-z0-9_-]{0,63}$`. Issue an ingest token for the source and POP.
+A watch does not require a token to exist at configuration time. An ingest
+grant still authorizes reports. Use distinct source names and grants for
+independent monitors. A second sender with the same name can mask silence.
+
+Leave traffic monitoring off on quiet feeds. Changing the interval preserves
+receipts. Turning traffic monitoring off drops only traffic evidence. Remove
+both settings and reload to retire a watch. Restoring it starts a new wait.
+A restart, takeover or failed token-store lookup clears local evidence.
+After a failure, prefixd checks the token store every five seconds and starts
+the wait when a read succeeds. Automation pause leaves watches running.
+This release shows receipts in authenticated health detail without alerting.
 
 #### Open attacks
 

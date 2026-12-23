@@ -368,6 +368,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[Check when a detector last called in](docs/reference/configuration.md#detector-heartbeats).**
+  Opt in per source and send `POST /v1/detectors/heartbeat` with an ingest
+  token. Authenticated health detail shows receipt and traffic ages. Missing
+  beats do not trigger alerts or change rules.
+- **See what changed while the live connection was lost.** After a reconnect
+  the dashboard shows one message with how many rules were added or ended
+  during the gap, linked to Rules. It follows the rule notification
+  preferences and quiet hours. When the answer fails or is incomplete, the
+  message only says that rules may have changed.
+- **See the setup steps on a new install.** Overview and Live show what is
+  left to connect until a first report is stored.
 - **Turn off single-key shortcuts in display preferences.** Search still
   opens with Ctrl+K or Command+K. The dashboard announces the sign-in check
   and offers a retry if the controller cannot answer.
@@ -1147,6 +1158,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dashboard search keeps the keyboard focus.** The search field now shows that
+  it has the focus. Closing the search returns to where it was opened, and after
+  opening a result the focus is on the Search button.
 - **Remote rustbgpd connections recover after a silent network drop.**
   HTTP/2 keepalive lets the next lease renewal open a fresh HTTPS connection.
   Check [proxy ping limits](docs/reference/speaker-backends.md#remote-mtls).

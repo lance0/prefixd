@@ -103,6 +103,8 @@ export function Shell({ children }: { children: ReactNode }) {
   const [singleKeys] = useSingleKeyShortcuts()
   const [collapsed, toggle] = useCollapsed()
   const bar = useBarHeight()
+  const wideSearch = useRef<HTMLButtonElement>(null)
+  const smallSearch = useRef<HTMLButtonElement>(null)
   const showShortcuts = () => setShortcutsOpen(true)
 
   useKeyboardShortcuts({
@@ -123,10 +125,10 @@ export function Shell({ children }: { children: ReactNode }) {
               {pathname === OVERVIEW.href ? <><ViewSwitch /><WallButton /></> : <span className="truncate font-medium">{section.label}</span>}
               <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
                 <LivePanel />
-                <Button variant="outline" onClick={() => setSearchOpen(true)} aria-keyshortcuts={singleKeys ? "/ Meta+K Control+K" : "Meta+K Control+K"} className="w-44 justify-start px-2.5 font-normal text-muted-foreground max-lg:hidden">
+                <Button ref={wideSearch} variant="outline" onClick={() => setSearchOpen(true)} aria-keyshortcuts={singleKeys ? "/ Meta+K Control+K" : "Meta+K Control+K"} className="w-44 justify-start px-2.5 font-normal text-muted-foreground max-lg:hidden">
                   <SearchIcon />Search{singleKeys ? <Kbd aria-hidden="true" className="ml-auto">/</Kbd> : null}
                 </Button>
-                <Button variant="ghost" size="icon" aria-label="Search" onClick={() => setSearchOpen(true)} className="text-muted-foreground lg:hidden"><SearchIcon /></Button>
+                <Button ref={smallSearch} variant="ghost" size="icon" aria-label="Search" onClick={() => setSearchOpen(true)} className="text-muted-foreground lg:hidden"><SearchIcon /></Button>
                 {canWithdraw ? <Button data-add-rule onClick={() => openAddRule()} className="max-sm:size-10 max-sm:p-0"><Plus /><span className="max-sm:sr-only">Add rule</span></Button> : null}
               </div>
             </div>
@@ -137,7 +139,7 @@ export function Shell({ children }: { children: ReactNode }) {
         </div>
       </div>
       <News />
-      <Search open={searchOpen} onOpenChange={setSearchOpen} />
+      <Search open={searchOpen} onOpenChange={setSearchOpen} returnFocus={() => [wideSearch.current, smallSearch.current].find((button) => button?.checkVisibility()) ?? null} />
       <ShortcutsDialog open={shortcutsOpen} onOpenChange={setShortcutsOpen} />
       <AddRuleForms />
     </NowProvider>

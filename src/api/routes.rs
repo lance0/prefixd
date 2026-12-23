@@ -370,6 +370,21 @@ fn routes_with_sessions<S: tower_sessions::SessionStore + Clone>(
         .merge(health_detail_routes(state, auth_layer.clone()))
         .merge(doctor_routes(state, auth_layer.clone()))
         .merge(event_preview_routes(state, auth_layer))
+        .merge(heartbeat_routes(state))
+}
+
+// Bearer only: no session lookup or idle refresh, even for cookie-only requests.
+fn heartbeat_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
+    Router::new()
+        .route(
+            "/v1/detectors/heartbeat",
+            post(handlers::heartbeat::heartbeat),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(1024))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            handlers::require_active_controller,
+        ))
 }
 
 /// Create the production router with PostgreSQL session store

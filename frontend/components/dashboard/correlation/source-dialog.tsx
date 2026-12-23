@@ -40,8 +40,8 @@ export function SourceDialog({ name: known, saved, defaultWeight, existing, ...e
   const [tellsEnd, setTellsEnd] = useState(saved?.reports_end === true)
   const isConfirming = mode === "corroborating"
   const own = name.trim()
-
   const settings: SourceConfig = {
+    ...saved,
     weight: weight === begin ? saved?.weight ?? defaultWeight : weight.trim() === "" ? Number.NaN : Number(weight),
     type,
     confidence_mapping: saved?.confidence_mapping ?? {},

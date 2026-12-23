@@ -5,15 +5,17 @@
     reason = "Shared fixture module is compiled into the lib and each integration crate; not every helper is used in each."
 )]
 
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, Connection, PgConnection};
 use std::future::Future;
+use std::io::Write;
 use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres;
+use tokio::sync::Mutex;
+use tokio::time::timeout;
 
 /// Hang guard for positive observations, never a deadline under test.
 pub(crate) const EVENT_WAIT: Duration = Duration::from_secs(30);
@@ -43,6 +45,8 @@ pub fn postgres_tag() -> String {
 }
 
 const TEMPLATE_DATABASE: &str = "prefixd_template";
+// Allow for slow template copies and serialized cleanup on loaded CI runners.
+const DATABASE_COMMAND_WAIT: Duration = Duration::from_secs(60);
 
 fn max_connections() -> u64 {
     let threads = std::env::var("RUST_TEST_THREADS")
@@ -64,14 +68,14 @@ struct SharedServer {
     _container: ContainerAsync<Postgres>,
     _watch: Option<Child>,
     base_url: String,
-    copy_lock: tokio::sync::Mutex<()>,
+    copy_lock: Mutex<()>,
 }
 
 static SERVER: tokio::sync::OnceCell<SharedServer> = tokio::sync::OnceCell::const_new();
 static NEXT_DATABASE: AtomicU64 = AtomicU64::new(0);
 /// DROP DATABASE emits a ProcSignalBarrier; concurrent drops can wait on each
 /// other for 60 s, so serialize them.
-static DROP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static DROP_LOCK: Mutex<()> = Mutex::const_new(());
 
 fn image_request(trust_auth: bool) -> testcontainers::ContainerRequest<Postgres> {
     let image = if trust_auth {
@@ -108,31 +112,86 @@ async fn start_shared_server(migrate: MigrateTemplate) -> SharedServer {
         .await
         .expect("Failed to get port");
     let base_url = format!("postgres://postgres:postgres@{host}:{port}");
-    let admin = connect_admin(&base_url)
-        .await
-        .expect("Failed to connect to shared Postgres server");
-    sqlx::query(AssertSqlSafe(format!(
-        "CREATE DATABASE \"{TEMPLATE_DATABASE}\""
-    )))
-    .execute(&admin)
+    let copy_lock = Mutex::new(());
+    database_command(
+        &base_url,
+        &copy_lock,
+        format!("CREATE DATABASE \"{TEMPLATE_DATABASE}\""),
+        DATABASE_COMMAND_WAIT,
+    )
     .await
-    .expect("Failed to create template database");
-    admin.close().await;
+    .unwrap_or_else(|error| panic!("{error}"));
     migrate(&format!("{base_url}/{TEMPLATE_DATABASE}")).await;
     SharedServer {
         _container: container,
         _watch: watch,
         base_url,
-        copy_lock: tokio::sync::Mutex::new(()),
+        copy_lock,
     }
 }
 
-async fn connect_admin(base_url: &str) -> Result<PgPool, sqlx::Error> {
-    PgPoolOptions::new()
-        .max_connections(1)
-        .acquire_timeout(EVENT_WAIT)
-        .connect(&format!("{base_url}/postgres"))
+// Bound the queue as well as the SQL. A DROP waiting for a server-wide
+// ProcSignalBarrier must not strand every test thread joining its cleanup.
+async fn database_command(
+    base_url: &str,
+    lock: &Mutex<()>,
+    sql: String,
+    limit: Duration,
+) -> Result<(), String> {
+    let url = format!("{base_url}/postgres");
+    let mut phase = "waiting for fixture lock";
+    let command = async {
+        let _guard = lock.lock().await;
+        phase = "connecting";
+        let mut admin = PgConnection::connect(&url).await?;
+        phase = "executing";
+        sqlx::query(AssertSqlSafe(sql.as_str()))
+            .execute(&mut admin)
+            .await
+    };
+    match timeout(limit, command).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(format!("{sql} failed while {phase}: {error}")),
+        Err(_) => {
+            let activity = client_activity(&url).await;
+            Err(format!(
+                "{sql} timed out after {limit:?} while {phase}\npg_stat_activity:\n{activity}"
+            ))
+        }
+    }
+}
+
+async fn client_activity(url: &str) -> String {
+    // A backend in any database can delay DROP's server-wide barrier.
+    // Use a separate, bounded connection so the stalled session can't hide it.
+    let snapshot = async {
+        let mut admin = PgConnection::connect(url).await?;
+        sqlx::query_scalar::<_, String>(
+            r#"WITH clients AS (
+                   SELECT pid, datname, state, state_change, wait_event_type, wait_event, query
+                   FROM pg_stat_activity
+                   WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()
+               ), oldest AS (
+                   SELECT * FROM clients WHERE state <> 'idle'
+                   ORDER BY state_change, pid LIMIT 40
+               )
+               SELECT coalesce(
+                   string_agg(format(
+                       'pid=%s db=%s state=%s age=%s wait_event_type=%s wait_event=%s blockers=%s query=%s',
+                       pid, datname, state, clock_timestamp() - state_change,
+                       wait_event_type, wait_event, pg_blocking_pids(pid), left(query, 256)
+                   ), E'\n' ORDER BY state_change, pid),
+                   (SELECT format('idle client sessions: %s', count(*)) FROM clients WHERE state = 'idle')
+               ) FROM oldest"#,
+        )
+        .fetch_one(&mut admin)
         .await
+    };
+    match timeout(Duration::from_secs(3), snapshot).await {
+        Ok(Ok(report)) => report,
+        Ok(Err(error)) => format!("snapshot failed: {error}"),
+        Err(_) => "snapshot timed out after 3s".into(),
+    }
 }
 
 fn keep_containers() -> bool {
@@ -168,7 +227,7 @@ fn watch_container(container_id: &str) -> Option<Child> {
             String::from_utf8_lossy(&inspect.stdout).trim()
         );
     }
-    let script = "id=$1; cat >/dev/null; docker rm -f \"$id\" >/dev/null 2>&1 || true";
+    let script = "id=$1; cat >/dev/null; docker rm -fv \"$id\" >/dev/null 2>&1 || true";
     let mut command = Command::new("sh");
     command
         .args(["-c", script, "sh", container_id])
@@ -208,23 +267,20 @@ impl Drop for SharedDatabase {
         let dropped = std::thread::Builder::new()
             .name("postgres-drop".to_string())
             .spawn(move || {
-                let _serialized = DROP_LOCK
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .expect("failed to build database drop runtime");
-                runtime.block_on(async {
-                    let Ok(admin) = connect_admin(&base_url).await else {
-                        return;
-                    };
-                    let sql = format!("DROP DATABASE \"{name}\" WITH (FORCE)");
-                    if let Err(error) = sqlx::query(AssertSqlSafe(sql)).execute(&admin).await {
-                        eprintln!("failed to drop test database {name}: {error}");
-                    }
-                    admin.close().await;
-                });
+                let sql = format!("DROP DATABASE \"{name}\" WITH (FORCE)");
+                if let Err(error) = runtime.block_on(database_command(
+                    &base_url,
+                    &DROP_LOCK,
+                    sql,
+                    DATABASE_COMMAND_WAIT,
+                )) {
+                    // libtest hides captured stderr for otherwise passing tests.
+                    let _ = writeln!(std::io::stderr().lock(), "{error}");
+                }
             });
         if let Ok(handle) = dropped {
             let _ = handle.join();
@@ -239,17 +295,14 @@ pub async fn database(migrate: MigrateTemplate) -> SharedDatabase {
         .await;
     let sequence = NEXT_DATABASE.fetch_add(1, Ordering::Relaxed);
     let name = format!("prefixd_test_{}_{sequence}", std::process::id());
-    let _copy = server.copy_lock.lock().await;
-    let admin = connect_admin(&server.base_url)
-        .await
-        .expect("Failed to connect to shared Postgres server");
-    sqlx::query(AssertSqlSafe(format!(
-        "CREATE DATABASE \"{name}\" TEMPLATE \"{TEMPLATE_DATABASE}\""
-    )))
-    .execute(&admin)
+    database_command(
+        &server.base_url,
+        &server.copy_lock,
+        format!("CREATE DATABASE \"{name}\" TEMPLATE \"{TEMPLATE_DATABASE}\""),
+        DATABASE_COMMAND_WAIT,
+    )
     .await
-    .unwrap_or_else(|error| panic!("Failed to copy template database to {name}: {error}"));
-    admin.close().await;
+    .unwrap_or_else(|error| panic!("{error}"));
     SharedDatabase {
         url: format!("{}/{}", server.base_url, name),
         base_url: server.base_url.clone(),

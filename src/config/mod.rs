@@ -1874,6 +1874,42 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_check_and_startup_validate_effective_sources_even_when_disabled() {
+        let directory = fixture();
+        let path = directory.path();
+        let mut settings: Settings = parse_yaml(SHIPPED).unwrap();
+        settings.http.auth.mode = AuthMode::None;
+        settings.correlation =
+            parse_yaml("enabled: false\nsources: {watchdog: {heartbeat_interval_seconds: 60}}")
+                .unwrap();
+        std::fs::write(
+            path.join("prefixd.yaml"),
+            serde_saphyr::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        assert!(!AppConfig::check(path).is_ok());
+        assert!(AppConfig::load(path).is_err());
+        let file = path.join("correlation.yaml");
+        settings.http.auth.mode = AuthMode::Credentials;
+        std::fs::write(
+            path.join("prefixd.yaml"),
+            serde_saphyr::to_string(&settings).unwrap(),
+        )
+        .unwrap();
+        assert!(AppConfig::check(path).is_ok());
+        assert!(AppConfig::load(path).is_ok());
+        for interval in ["null", "1.5", "59", "86401"] {
+            std::fs::write(
+                &file,
+                format!("sources: {{watchdog: {{heartbeat_interval_seconds: {interval}}}}}"),
+            )
+            .unwrap();
+            assert!(!AppConfig::check(path).is_ok(), "{interval}");
+            assert!(AppConfig::load(path).is_err(), "{interval}");
+        }
+    }
+
+    #[test]
     fn startup_prefers_persisted_standalone_correlation() {
         let directory = fixture();
         std::fs::write(

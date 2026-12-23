@@ -267,6 +267,8 @@ pub struct MockRepository {
     /// Every API token read fails, as an unavailable database does.
     #[cfg(test)]
     pub fail_token_reads: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub token_reads: std::sync::atomic::AtomicUsize,
     /// How long a session or token lookup takes, as with a slow database.
     #[cfg(test)]
     pub lookup_delay: Mutex<std::time::Duration>,
@@ -968,6 +970,8 @@ impl MockRepository {
             fail_diversion_saves: Default::default(),
             #[cfg(test)]
             fail_token_reads: Default::default(),
+            #[cfg(test)]
+            token_reads: Default::default(),
             #[cfg(test)]
             lookup_delay: Default::default(),
             #[cfg(test)]
@@ -4508,6 +4512,9 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn get_api_token_by_hash(&self, token_hash: &[u8; 32]) -> Result<Option<ApiToken>> {
+        #[cfg(test)]
+        self.token_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(test)]
         self.wait_for_lookup().await;
         #[cfg(test)]

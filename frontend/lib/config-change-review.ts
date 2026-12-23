@@ -467,9 +467,23 @@ export function correlationReview(before: CorrelationConfig, after: CorrelationC
 
   for (const name of oldSources) if (!newSources.has(name)) summary.push(`Source "${name}" removed.`)
 
-  for (const name of newSources) {
+  for (const name of new Set([...newSources, ...oldSources])) {
     const old = before.sources?.[name]
     const next = after.sources?.[name]
+    const oldInterval = old?.heartbeat_interval_seconds
+    const nextInterval = next?.heartbeat_interval_seconds
+
+    if (oldInterval !== nextInterval) {
+      if (oldInterval === undefined) summary.push(`Source "${name}" heartbeat interval set to ${nextInterval}s.`)
+      else if (nextInterval === undefined) summary.push(`Source "${name}" heartbeat interval removed.`)
+      else summary.push(`Source "${name}" heartbeat interval changed from ${oldInterval}s to ${nextInterval}s.`)
+    }
+
+    if ((old?.heartbeat_traffic ?? false) !== (next?.heartbeat_traffic ?? false)) {
+      summary.push(next?.heartbeat_traffic
+        ? `Source "${name}" heartbeat now expects traffic progress.`
+        : `Source "${name}" heartbeat no longer expects traffic progress.`)
+    }
 
     if (!old || !next) continue
     const oldMode = old.mode ?? "primary"
