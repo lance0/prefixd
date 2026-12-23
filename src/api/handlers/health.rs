@@ -74,6 +74,9 @@ pub struct HealthResponse {
     observing_playbooks: Vec<String>,
     /// Playbooks whose FlowSpec first step is outside the running TTL limits.
     playbook_ttl_warnings: Vec<String>,
+    /// Current inventory and safelist warnings; null if coverage could not be read.
+    #[schema(required = true)]
+    protection_warnings: Option<Vec<String>>,
     /// Operations incident state for this POP: ok, degraded, unknown or
     /// not_evaluated (standby, dry run, or before the first reconciliation pass).
     operations: OperationsHealth,
@@ -616,7 +619,16 @@ pub async fn health_detail(
 
     let deadline = tokio::time::Instant::now() + crate::bgp::GUARDED_RPC_DEADLINE;
     let health_pop = state.settings.pop.clone();
-    let (peers, daemon, database_reads, scrubbers, withdrawal_backlog, automation, operations) = tokio::join!(
+    let (
+        peers,
+        daemon,
+        database_reads,
+        scrubbers,
+        withdrawal_backlog,
+        automation,
+        operations,
+        protection_warnings,
+    ) = tokio::join!(
         observe_peers(&state),
         observe_daemon_health(&state),
         // Another binary can migrate a shared database while this one is
@@ -638,7 +650,8 @@ pub async fn health_detail(
         },
         tokio::time::timeout_at(deadline, observe_withdrawal_backlog(&state)),
         super::automation::observe(&state, &principal, deadline),
-        tokio::time::timeout_at(deadline, observe_operations(&state, deadline))
+        tokio::time::timeout_at(deadline, observe_operations(&state, deadline)),
+        state.protection_warnings(deadline)
     );
     let (applied, active_counts) = match database_reads {
         Ok(Ok((applied, counts))) => (
@@ -880,6 +893,7 @@ pub async fn health_detail(
         withdrawal_backlog,
         automation,
         router_sessions: peers.router_sessions,
+        protection_warnings,
         playbook_ttl_warnings: playbooks
             .ttl_issues(&state.settings)
             .into_iter()

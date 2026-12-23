@@ -261,6 +261,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
       ) : null}
       {review.notice ? <p role="status" className="text-xs text-muted-foreground">{review.notice}</p> : null}
       {review.dialog}
+      {doc.protectionDialog}
       <PlaybookTest ref={test} draft={() => current.current} loaded={data} busy={doc.busy || checking || review.busy} />
       {view === "form" ? (
         <PlaybookEditor key={version} {...props} seed={seed} onDraft={receive} customers={inventory?.customers} inventoryLoading={isLoading} sources={detectorSources(correlation?.config).matchSources} />

@@ -318,6 +318,16 @@ async fn main() -> anyhow::Result<()> {
         None => state,
     };
 
+    let deadline = tokio::time::Instant::now() + prefixd::bgp::GUARDED_RPC_DEADLINE;
+    match state.protection_warnings(deadline).await {
+        Some(warnings) => {
+            for warning in warnings {
+                tracing::warn!("{warning}");
+            }
+        }
+        None => tracing::warn!("customer protection coverage unknown: safelist unavailable"),
+    }
+
     // Recover durable diversion obligations before accepting manual mutations.
     prefixd::scrubber::ScrubberController::check_startup(&state).await?;
     if state.settings.scrubber.enabled {
