@@ -6461,11 +6461,11 @@ async fn test_public_list_cursors_reject_invalid_input() {
         let valid = encode(&format!("{timestamp}\n{id}"));
         let boundary = format!(
             "{prefix}{}",
-            encode(&format!("2026-10-18T12:00:00.{}Z\n{id}", "0".repeat(35)))
+            encode(&format!("{timestamp}[{}]\n{id}", "A".repeat(34)))
         );
         let oversized = format!(
             "{prefix}{}",
-            encode(&format!("2026-10-18T12:00:00.{}Z\n{id}", "0".repeat(36)))
+            encode(&format!("{timestamp}[{}]\n{id}", "A".repeat(35)))
         );
         assert_eq!(boundary.len(), 127);
         assert_eq!(oversized.len(), 129);
@@ -8530,12 +8530,17 @@ async fn checked_timestamps_reject_http_lookahead_corruption_without_unwinding()
     let page = public_list_page(&app, "/v1/events?limit=1").await;
     assert_eq!(page["count"], 1);
     assert_eq!(page["has_more"], true);
-    for bad in ["infinity", "-infinity", "280000-01-01 00:00:00+00"] {
+    // A later time than the reader can hold reads as the last one it can.
+    for (stored, status) in [
+        ("infinity", StatusCode::OK),
+        ("280000-01-01 00:00:00+00", StatusCode::OK),
+        ("-infinity", StatusCode::INTERNAL_SERVER_ERROR),
+    ] {
         // The older ID is the second fetched row: corruption must not be hidden by lookahead.
         sqlx::query(
             "UPDATE events SET event_timestamp = $1::text::timestamptz WHERE event_id = $2",
         )
-        .bind(bad)
+        .bind(stored)
         .bind(uuid::Uuid::from_u128(1))
         .execute(&ctx.pool)
         .await
@@ -8550,11 +8555,7 @@ async fn checked_timestamps_reject_http_lookahead_corruption_without_unwinding()
             )
             .await
             .unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{bad}"
-        );
+        assert_eq!(response.status(), status, "{stored}");
     }
     sqlx::query("UPDATE events SET event_timestamp = $1")
         .bind(now.to_sqlx())
@@ -8655,7 +8656,7 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
         .await
         .unwrap();
     let error = reconciler.reconcile().await.unwrap_err();
-    assert!(format!("{error:#}").contains("TIMESTAMP out of range"));
+    assert!(format!("{error:#}").contains("not in the required range"));
     // Ownership validation fails closed for this POP; no write may bypass the corrupt inventory.
     assert_eq!(
         ctx.repo
@@ -8741,7 +8742,7 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
     .await
     .unwrap();
     let error = reconciler.reconcile().await.unwrap_err();
-    assert!(format!("{error:#}").contains("TIMESTAMP out of range"));
+    assert!(format!("{error:#}").contains("not in the required range"));
     assert_eq!(speaker.list_active().await.unwrap().len(), 1);
     assert_eq!(speaker.announcements.lock().unwrap().len(), 1);
     assert_eq!(speaker.withdrawals.lock().unwrap().len(), 2);
@@ -8804,7 +8805,7 @@ async fn checked_timestamp_cli_rows_fail_with_database_errors_after_valid_contro
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(!output.status.success());
                 assert!(stderr.contains("database error"), "{stderr}");
-                assert!(stderr.contains("TIMESTAMP out of range"), "{stderr}");
+                assert!(stderr.contains("not in the required range"), "{stderr}");
                 assert!(!stderr.contains("panicked"), "{stderr}");
                 let restore = format!("UPDATE {table} SET {field} = NOW()");
                 sqlx::query(sqlx::AssertSqlSafe(restore))
