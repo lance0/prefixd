@@ -232,8 +232,9 @@ pub struct EventResponse {
     /// Every mitigation this request created, extended or withdrew, in admission
     /// order; the first equals `mitigation_id` (ADR 028).
     pub mitigation_ids: Vec<Uuid>,
-    /// Mitigations an unban left as they were, because another attack still
-    /// needs them. Omitted when there are none.
+    /// Mitigations an unban left as they were: another open attack still needs
+    /// them, or the report that changed them last has no stored end. Omitted when
+    /// there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kept_mitigation_ids: Vec<Uuid>,
     /// Outcome of each rule policy produced for a ban, in admission order.
@@ -1636,7 +1637,7 @@ struct UnbanSets {
     ids: Vec<Uuid>,
     /// Whether one of them is deferred.
     deferred: bool,
-    /// The rules it left as they were for another attack.
+    /// The rules it left as they were.
     kept: Vec<Uuid>,
 }
 
@@ -5604,7 +5605,7 @@ pub struct BatchEventResult {
     /// Every mitigation the event created, extended or withdrew; see `EventResponse`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     mitigation_ids: Vec<Uuid>,
-    /// Mitigations an unban left as they were for another attack.
+    /// Mitigations an unban left as they were; see `EventResponse`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     kept_mitigation_ids: Vec<Uuid>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -5834,10 +5835,12 @@ pub async fn require_active_controller(
 
 // Error handling
 
-/// Logs a database driver failure once, where its public text replaces it in
-/// an answer. The display text stays in the log for diagnosis. A budget timeout
-/// was already logged with its operation, phase and cause. Only a lifecycle
-/// phase logs it; a caller outside a phase must log it itself.
+/// Logs a database failure once, where its public text replaces it in an
+/// answer. The display text stays in the log for diagnosis; value-bearing
+/// driver messages are reduced to SQLSTATE and table, column and constraint
+/// names. A budget timeout was already logged with its operation, phase and
+/// cause. Only a lifecycle phase logs it; a caller outside a phase must log it
+/// itself.
 pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
     match error {
         PrefixdError::Database(_) | PrefixdError::SafelistCommitUnknown(_) => {

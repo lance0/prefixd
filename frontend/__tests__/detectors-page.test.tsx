@@ -1,7 +1,7 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react"
-import { beforeEach, describe, expect, it } from "vitest"
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import CorrelationPage from "@/app/(dashboard)/correlation/page"
-import type { CorrelationConfig, Event } from "@/lib/api"
+import type { CorrelationConfig, DetectorWatch, Event, SourceConfig } from "@/lib/api"
 import { recentEvent } from "./support/correlation"
 import { inDetails } from "./support/config-drafts"
 import { serveDetectorReads } from "./support/detectors"
@@ -26,11 +26,26 @@ const reports: Event[] = [{ ...recentEvent, event_id: "e-2" }, { ...recentEvent,
 const serve = (own: Partial<CorrelationConfig> = {}) => controller.route("GET", CORRELATION, () => json({ config: { ...config, ...own }, loaded_at: "2026-12-23T08:00:00Z", revision: "rev-a" }))
 const playbooks = (list: object[]) => controller.route("GET", "/v1/config/playbooks", () => json({ playbooks: list, total_playbooks: list.length, loaded_at: "2026-12-23T08:00:00Z", revision: "p" }))
 
+const HEALTH = {
+  status: "healthy", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 300, bgp_sessions: {},
+  active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials", bgp_session_up: false,
+}
+const WATCH = (own: Partial<DetectorWatch> = {}): DetectorWatch => ({
+  source: "fastnetmon", interval_seconds: 90, watch_elapsed_seconds: 30, last_heartbeat_age_seconds: 12,
+  liveness: "current", traffic: "not_monitored", traffic_age_seconds: null, reset_reason: null, ...own,
+})
+const serveHealth = (watches?: DetectorWatch[]) => controller.route("GET", "/v1/health/detail", () => json({
+  ...HEALTH, detector_watches: watches,
+}))
+const source = (own: Partial<SourceConfig> = {}): SourceConfig => ({ weight: 1, type: "detector", confidence_mapping: {}, ...own })
+const heartbeatDetails = () => within(details()).getByRole("region", { name: "Heartbeat" })
+
 beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("admin"))
   windowWidth(1440)
   serve()
   serveDetectorReads(controller, reports)
+  serveHealth([])
   playbooks([])
 })
 
@@ -186,6 +201,245 @@ describe("the details of a detector", () => {
   it("say when nobody has the name", async () => {
     await open("/correlation?id=gone")
     expect(details()).toHaveTextContent("No detector with this name is set up")
+  })
+})
+
+describe("detector heartbeats", () => {
+  const watched = (own: Partial<SourceConfig> = {}) => source({ heartbeat_interval_seconds: 90, ...own })
+
+  it.each([
+    { controller: "current", watches: [] },
+    { controller: "legacy", watches: undefined },
+  ])("leaves the report-only view intact without watches on a $controller controller", async ({ watches }) => {
+    serveHealth(watches)
+    await open("/correlation?id=fastnetmon")
+
+    expect(details()).toHaveTextContent("Last report")
+    expect(screen.queryByText("Last heartbeat")).not.toBeInTheDocument()
+    expect(row("fastnetmon")).not.toHaveTextContent(/heartbeat/i)
+    expect(within(details()).queryByRole("region", { name: "Heartbeat" })).not.toBeInTheDocument()
+    expect(screen.getByText(/silence alone is no fault/)).toBeVisible()
+  })
+
+  it("keeps a configured watch visible when the first health read fails", async () => {
+    serve({ sources: { fastnetmon: watched() } })
+    controller.route("GET", "/v1/health/detail", () => failure(503))
+    await open("/correlation?id=fastnetmon")
+
+    expect(screen.getByText("Last heartbeat")).toBeInTheDocument()
+    expect(row("fastnetmon")).toHaveTextContent("Last heartbeat: Not known")
+    expect(heartbeatDetails()).toHaveTextContent("The controller's health could not be read or is old.")
+    expect(screen.queryByText(/silence alone is no fault/)).not.toBeInTheDocument()
+  })
+
+  it("lists watched detectors that never called in and shows each heartbeat state next to the last report", async () => {
+    serve({
+      sources: {
+        fastnetmon: watched({ confidence_mapping: { ban: 0.9 }, heartbeat_traffic: true }),
+        netflow: watched({ weight: 0.5, heartbeat_interval_seconds: 60, heartbeat_traffic: true }),
+        silent: watched({ heartbeat_interval_seconds: 60 }),
+        quiet: watched({ heartbeat_interval_seconds: 60 }),
+        standby: watched({ heartbeat_interval_seconds: 60, heartbeat_traffic: true }),
+        blind: watched({ heartbeat_interval_seconds: 60 }),
+        configonly: watched({ heartbeat_interval_seconds: 60, heartbeat_traffic: true }),
+        idle: source(),
+      },
+      webhook_adapters: [],
+    })
+    serveDetectorReads(controller, [recentEvent])
+    serveHealth([
+      WATCH({ traffic: "current", traffic_age_seconds: 20 }),
+      WATCH({ source: "netflow", interval_seconds: 60, watch_elapsed_seconds: 10, last_heartbeat_age_seconds: null, liveness: "waiting", traffic: "waiting" }),
+      WATCH({ source: "silent", interval_seconds: 60, watch_elapsed_seconds: 150, last_heartbeat_age_seconds: 120, liveness: "silent", traffic: "unobserved", traffic_age_seconds: 40 }),
+      WATCH({ source: "quiet", interval_seconds: 60, watch_elapsed_seconds: 20, last_heartbeat_age_seconds: 5 }),
+      WATCH({ source: "standby", interval_seconds: 60, watch_elapsed_seconds: null, last_heartbeat_age_seconds: null, liveness: "unknown", traffic: "unobserved", reset_reason: "standby" }),
+      WATCH({ source: "blind", interval_seconds: 60, watch_elapsed_seconds: null, last_heartbeat_age_seconds: null, liveness: "unknown", traffic: "unobserved", reset_reason: "credential_store_unavailable" }),
+    ])
+    await open("/correlation?id=fastnetmon")
+    await waitFor(() => expect(heartbeatDetails()).toHaveTextContent(/Checked in 12.s ago/))
+
+    expect(row("fastnetmon")).toHaveTextContent(/12.s ago/)
+    expect(row("fastnetmon")).toHaveTextContent(/Traffic 20.s ago/)
+    expect(row("fastnetmon")).toHaveTextContent("In 24 hours: 1")
+    expect(row("fastnetmon")).not.toHaveTextContent(/No beat yet|Silent/)
+    expect(row("netflow")).toHaveTextContent("No beat yet")
+    expect(row("netflow")).toHaveTextContent("Traffic: none yet")
+    expect(row("netflow")).not.toHaveTextContent(/Silent/)
+    expect(row("silent")).toHaveTextContent(/Silent for 2.min/)
+    expect(row("silent")).toHaveTextContent("Traffic: not observed")
+    expect(row("quiet")).toHaveTextContent(/5.s ago/)
+    expect(row("quiet")).toHaveTextContent("No report stored")
+    expect(row("quiet")).toHaveTextContent(/Last heartbeat: 5.s ago/)
+    expect(row("quiet")).not.toHaveTextContent(/Silent|No beat yet/)
+    expect(row("standby")).toHaveTextContent("Not known")
+    expect(row("blind")).toHaveTextContent("Not known")
+    expect(row("configonly")).toHaveTextContent("Not active yet")
+    expect(row("idle")).toHaveTextContent("Off")
+
+    // The heartbeat is separate from the last report, and says how long the watch and controller have run.
+    expect(details()).toHaveTextContent(/Last report/)
+    const fastnetmonHeartbeat = heartbeatDetails()
+    expect(fastnetmonHeartbeat).toHaveTextContent(/Checked in 12.s ago/)
+    expect(fastnetmonHeartbeat).toHaveTextContent(/A beat at least every 1.min 30.s/)
+    expect(fastnetmonHeartbeat).toHaveTextContent(/Last progress 20.s ago/)
+    expect(fastnetmonHeartbeat).toHaveTextContent(/Watch time\s*30.s/)
+    expect(fastnetmonHeartbeat).toHaveTextContent(/Controller uptime\s*5m/)
+    expect(fastnetmonHeartbeat.querySelector('[data-tone="ok"]')).toBeInTheDocument()
+    expect(screen.getByText(/No attack reports can mean a quiet link/)).toBeVisible()
+
+    fireEvent.click(itemButton("netflow"))
+    expect(heartbeatDetails()).toHaveTextContent("No beat yet")
+    expect(heartbeatDetails()).toHaveTextContent("Waiting for the first traffic progress")
+    expect(heartbeatDetails()).not.toHaveTextContent(/Last progress/)
+
+    fireEvent.click(itemButton("quiet"))
+    expect(heartbeatDetails()).toHaveTextContent(/Checked in 5.s ago/)
+    expect(heartbeatDetails().querySelector('[data-tone="ok"]')).toBeInTheDocument()
+
+    fireEvent.click(itemButton("silent"))
+    expect(heartbeatDetails()).toHaveTextContent(/Silent for 2.min/)
+    expect(heartbeatDetails()).toHaveTextContent("Not observed")
+    expect(heartbeatDetails()).toHaveTextContent(/Last progress was 40.s ago/)
+    expect(heartbeatDetails()).toHaveTextContent("Not checked while the detector is silent.")
+    expect(heartbeatDetails().querySelector('[data-tone="ok"]')).not.toBeInTheDocument()
+
+    fireEvent.click(itemButton("standby"))
+    expect(heartbeatDetails()).toHaveTextContent("This controller is on standby. Watches start over after a takeover; no earlier beat counts.")
+    expect(heartbeatDetails()).toHaveTextContent("Starts over after reset")
+    expect(heartbeatDetails().querySelector('[data-tone="ok"]')).not.toBeInTheDocument()
+
+    fireEvent.click(itemButton("blind"))
+    expect(heartbeatDetails()).toHaveTextContent(/token store/)
+
+    fireEvent.click(itemButton("configonly"))
+    expect(heartbeatDetails()).toHaveTextContent("Watch not active yet")
+    expect(heartbeatDetails()).toHaveTextContent("A heartbeat is configured, but the controller has not listed this watch.")
+
+    fireEvent.click(itemButton("idle"))
+    expect(heartbeatDetails()).toHaveTextContent("Not watched")
+    expect(heartbeatDetails()).toHaveTextContent("No heartbeat is set for this detector.")
+  })
+
+  it("shows stale traffic while the detector still beats", async () => {
+    serve({
+      sources: {
+        staling: watched({ heartbeat_traffic: true }),
+        staleStart: watched({ heartbeat_traffic: true }),
+      },
+      webhook_adapters: [],
+    })
+    serveDetectorReads(controller, [])
+    serveHealth([
+      WATCH({ source: "staling", traffic: "stale", traffic_age_seconds: 130 }),
+      WATCH({ source: "staleStart", traffic: "stale", traffic_age_seconds: null }),
+    ])
+    await open("/correlation?id=staling")
+    await waitFor(() => expect(row("staling")).toHaveTextContent(/12.s ago/))
+    await waitFor(() => expect(heartbeatDetails()).toHaveTextContent(/No traffic progress for 2.min 10.s/))
+
+    expect(row("staling")).toHaveTextContent(/12.s ago/)
+    expect(row("staling")).not.toHaveTextContent(/Silent/)
+    expect(row("staling")).toHaveTextContent(/Traffic: no progress for 2.min 10.s/)
+    expect(heartbeatDetails()).toHaveTextContent(/No traffic progress for 2.min 10.s/)
+    expect(within(heartbeatDetails()).getByText(/No traffic progress for 2.min 10.s/)).toHaveClass("text-warning")
+
+    expect(row("staleStart")).toHaveTextContent("Traffic: no progress since start")
+    fireEvent.click(itemButton("staleStart"))
+    expect(heartbeatDetails()).toHaveTextContent("No traffic progress since the watch started")
+    expect(within(heartbeatDetails()).getByText("No traffic progress since the watch started")).toHaveClass("text-warning")
+    expect(heartbeatDetails()).not.toHaveTextContent(/Last progress|No traffic progress for \d/)
+  })
+
+  it("lists a watched source that health reports but the controls and reports do not have", async () => {
+    serve({ sources: { netflow: config.sources.netflow }, webhook_adapters: [] })
+    serveDetectorReads(controller, [])
+    serveHealth([WATCH({ source: "mystery", watch_elapsed_seconds: 10, last_heartbeat_age_seconds: null, liveness: "waiting" })])
+    await open("/correlation?id=mystery")
+    await waitFor(() => expect(itemIds()).toContain("mystery"))
+    await waitFor(() => expect(heartbeatDetails()).toHaveTextContent("No beat yet"))
+
+    expect(itemIds()).toContain("mystery")
+    expect(row("mystery")).toHaveTextContent("No beat yet")
+    expect(heartbeatDetails()).toHaveTextContent("No beat yet")
+    expect(screen.queryByText("No detector with this name is set up")).not.toBeInTheDocument()
+  })
+
+  it("says not available for an older controller without detector watches", async () => {
+    serve({ sources: { fastnetmon: watched(), netflow: config.sources.netflow }, webhook_adapters: [] })
+    serveHealth(undefined)
+    await open("/correlation?id=fastnetmon")
+    await waitFor(() => expect(heartbeatDetails()).toHaveTextContent("Not available"))
+
+    expect(row("fastnetmon")).toHaveTextContent("Not available")
+    expect(row("fastnetmon")).not.toHaveTextContent(/\bOff\b|healthy/)
+    expect(heartbeatDetails()).toHaveTextContent("Not available")
+    expect(heartbeatDetails()).toHaveTextContent("This controller does not report detector heartbeats.")
+    expect(heartbeatDetails().querySelector('[data-tone="ok"]')).not.toBeInTheDocument()
+  })
+
+  it("does not take a watch record with a missing field for current", async () => {
+    serve({ sources: { fastnetmon: watched() }, webhook_adapters: [] })
+    controller.route("GET", "/v1/health/detail", () => json({
+      ...HEALTH, detector_watches: [{ ...WATCH(), last_heartbeat_age_seconds: undefined }],
+    }))
+    await open("/correlation?id=fastnetmon")
+    await waitFor(() => expect(heartbeatDetails()).toHaveTextContent("The controller reported a watch that this page cannot read."))
+
+    expect(row("fastnetmon")).toHaveTextContent("Not known")
+    expect(heartbeatDetails()).toHaveTextContent("The controller reported a watch that this page cannot read.")
+    expect(heartbeatDetails().querySelector('[data-tone="ok"]')).not.toBeInTheDocument()
+  })
+
+  it("stops showing a heartbeat as current after its health read fails, and restores it on recovery", async () => {
+    serve({ sources: { fastnetmon: watched({ heartbeat_traffic: true }) }, webhook_adapters: [] })
+    serveHealth([WATCH({ traffic: "current", traffic_age_seconds: 20 })])
+    const { mutate } = await open("/correlation?id=fastnetmon")
+    await waitFor(() => expect(heartbeatDetails()).toHaveTextContent(/Checked in 12.s ago/))
+    expect(heartbeatDetails()).toHaveTextContent(/Checked in 12.s ago/)
+    expect(heartbeatDetails().querySelector('[data-tone="ok"]')).toBeInTheDocument()
+
+    controller.route("GET", "/v1/health/detail", () => failure(503))
+    await mutate()("health-detail").catch(() => {})
+    await settle()
+    await settle()
+    const failed = heartbeatDetails()
+    expect(failed).toHaveTextContent("Not known")
+    expect(failed).toHaveTextContent("The controller's health could not be read or is old.")
+    expect(failed).not.toHaveTextContent(/Checked in|Last progress/)
+    expect(failed.querySelector('[data-tone="ok"]')).not.toBeInTheDocument()
+    expect(row("fastnetmon")).toHaveTextContent("Not known")
+    expect(row("fastnetmon")).not.toHaveTextContent(/12.s ago|Traffic 20/)
+
+    serveHealth([WATCH({ traffic: "current", traffic_age_seconds: 20 })])
+    await mutate()("health-detail")
+    await settle()
+    await settle()
+    expect(heartbeatDetails()).toHaveTextContent(/Checked in 12.s ago/)
+  })
+
+  it("stops showing a heartbeat as current when health is old with a prior good answer", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] })
+    try {
+      const flush = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(0) }) }
+      serve({ sources: { fastnetmon: watched() }, webhook_adapters: [] })
+      serveHealth([WATCH()])
+      renderApp(<CorrelationPage />, { url: "/correlation?id=fastnetmon" })
+      for (let turn = 0; turn < 8 && !screen.queryByText(/Checked in 12.s ago/); turn++) await flush()
+      expect(heartbeatDetails()).toHaveTextContent(/Checked in 12.s ago/)
+      expect(heartbeatDetails().querySelector('[data-tone="ok"]')).toBeInTheDocument()
+
+      // The next health read does not answer, so the earlier answer becomes old.
+      controller.route("GET", "/v1/health/detail", () => deferred<Response>().promise)
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000) })
+      await flush()
+      const old = heartbeatDetails()
+      expect(old).toHaveTextContent("Not known")
+      expect(old).not.toHaveTextContent(/Checked in/)
+      expect(old.querySelector('[data-tone="ok"]')).not.toBeInTheDocument()
+      expect(row("fastnetmon")).not.toHaveTextContent(/12.s ago/)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

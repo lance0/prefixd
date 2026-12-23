@@ -122,8 +122,31 @@ async fn fetch(client: &Client) -> Result<DoctorReport, CliError> {
                     .admin_state
                     .as_deref()
                     .is_some_and(|state| row.check != "peer" || !code(state))
+                || (row.source.is_some() != (row.check == "detector_heartbeat"))
         })
     {
+        return Err(invalid());
+    }
+    let mut detector_rows = report
+        .checks
+        .iter()
+        .filter(|row| row.check == "detector_heartbeat");
+    let mut previous = None;
+    for watch in report.detector_watches.as_deref().unwrap_or_default() {
+        let row = detector_rows.next().ok_or_else(invalid)?;
+        let (state, reason) = watch.doctor_verdict();
+        if !prefixd::domain::is_valid_token_source(&watch.source)
+            || previous.is_some_and(|name: &str| name >= watch.source.as_str())
+            || row.source.as_ref() != Some(&watch.source)
+            || reason == "detector_unavailable"
+            || row.state != state
+            || row.reason != reason
+        {
+            return Err(invalid());
+        }
+        previous = Some(watch.source.as_str());
+    }
+    if detector_rows.next().is_some() {
         return Err(invalid());
     }
     Ok(report)
@@ -155,16 +178,38 @@ fn table_text(report: &DoctorReport) -> String {
     .unwrap();
     writeln!(
         out,
+        "Controller uptime: {}",
+        report
+            .uptime_seconds
+            .map(|seconds| format!("{seconds}s"))
+            .unwrap_or_else(|| "unavailable".into())
+    )
+    .unwrap();
+    writeln!(
+        out,
         "Leased FlowSpec: {}  Result: {}",
         report.leased_flowspec,
         label(report.result)
     )
     .unwrap();
+    match report.detector_watches.as_deref() {
+        None => writeln!(out, "Detector watches: not available").unwrap(),
+        Some([]) => writeln!(out, "Detector watches: off").unwrap(),
+        Some(watches) => {
+            writeln!(out, "Detector watches:").unwrap();
+            for watch in watches {
+                writeln!(out, "{}", super::detector_watch_line(watch)).unwrap();
+            }
+        }
+    }
     writeln!(out, "STATE CHECK SUBJECT REASON").unwrap();
     for row in &report.checks {
         write!(out, "{} {}", label(row.state), human_text(&row.check)).unwrap();
         if let Some(peer) = &row.peer {
             write!(out, " {}", human_text(peer)).unwrap();
+        }
+        if let Some(source) = &row.source {
+            write!(out, " {}", human_text(source)).unwrap();
         }
         for s in [&row.family, &row.version].into_iter().flatten() {
             write!(out, " {}", human_text(s)).unwrap();
@@ -182,6 +227,7 @@ fn table_text(report: &DoctorReport) -> String {
             write!(out, " admin_state={}", human_text(admin_state)).unwrap();
         }
         if row.peer.is_none()
+            && row.source.is_none()
             && row.family.is_none()
             && row.mitigation_id.is_none()
             && row.version.is_none()
@@ -202,6 +248,14 @@ pub(super) async fn cmd_doctor(
     format: OutputFormat,
 ) -> Result<(), CliError> {
     let mut report = fetch(client).await?;
+    if report.detector_watches.is_none() {
+        report.checks.push(DoctorCheck::new(
+            "detector_heartbeat",
+            Unobserved,
+            "detector_unavailable",
+            None,
+        ));
+    }
     expected.sort_unstable();
     expected.dedup();
     for peer in expected {
@@ -250,6 +304,8 @@ mod tests {
             leased_flowspec: true,
             result: Pass,
             checks: vec![check],
+            detector_watches: Some(vec![]),
+            uptime_seconds: Some(43200),
         };
         let text = table_text(&report);
         assert!(
@@ -263,5 +319,40 @@ mod tests {
         for raw in ['\u{1b}', '\u{202e}', '\u{200b}', '\u{2066}', '\u{feff}'] {
             assert!(!text.contains(raw), "{raw:?} in {text:?}");
         }
+    }
+
+    #[test]
+    fn table_shows_source_and_controller_uptime_and_escapes_source() {
+        let mut check = DoctorCheck::new("detector_heartbeat", Fail, "detector_silent", None);
+        check.source = Some("fast\u{202e}mon\u{1b}\n".into());
+        let report = DoctorReport {
+            schema_version: 1,
+            pop: "pop-a".into(),
+            backend: "rustbgpd".into(),
+            mode: "enforced".into(),
+            checked_at: jiff::Timestamp::now(),
+            leased_flowspec: true,
+            result: Fail,
+            checks: vec![check],
+            detector_watches: Some(vec![]),
+            uptime_seconds: Some(90),
+        };
+        let text = table_text(&report);
+        assert!(text.contains("Controller uptime: 90s"), "{text}");
+        assert!(
+            text.contains("fail detector_heartbeat fast\\u{202e}mon\\u{1b}\\n detector_silent"),
+            "{text}"
+        );
+        for raw in ['\u{1b}', '\u{202e}'] {
+            assert!(!text.contains(raw), "{raw:?} in {text:?}");
+        }
+        let legacy = DoctorReport {
+            uptime_seconds: None,
+            ..report
+        };
+        assert!(
+            table_text(&legacy).contains("Controller uptime: unavailable"),
+            "{text}"
+        );
     }
 }

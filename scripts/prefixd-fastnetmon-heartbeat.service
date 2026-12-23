@@ -1,0 +1,22 @@
+[Unit]
+Description=Check FastNetMon Community and report one heartbeat to prefixd
+After=network-online.target fastnetmon.service
+
+[Service]
+Type=oneshot
+# Not /etc/prefixd: the controller account can write there, and this runs as root.
+EnvironmentFile=/etc/prefixd-heartbeat/env
+ExecStart=/usr/bin/python3 -I /usr/local/bin/prefixd-fastnetmon-heartbeat.py
+TimeoutStartSec=10s
+RuntimeDirectory=prefixd-fastnetmon-heartbeat
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0

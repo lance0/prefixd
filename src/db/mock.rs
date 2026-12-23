@@ -418,6 +418,10 @@ impl MockRepository {
         events: &'a [AttackEvent],
         unbans: &HashMap<Uuid, StoredUnban>,
     ) -> Option<&'a AttackEvent> {
+        // An empty ID is none.
+        ban.external_event_id
+            .as_deref()
+            .filter(|id| !id.is_empty())?;
         events
             .iter()
             .filter(|unban| {
@@ -480,6 +484,7 @@ impl MockRepository {
                         vector.unban_selects(m.vector)
                             && id
                                 .as_deref()
+                                .filter(|id| !id.is_empty())
                                 .is_none_or(|id| self.stored_unban(pop, source, id).is_none())
                     })
             });
@@ -543,7 +548,9 @@ impl MockRepository {
         let unbans = self.unban_replays.lock().unwrap();
         let ending: Vec<_> = (events.iter())
             .filter(|ban| {
-                ends(ban) && (attacks.get(&ban.event_id)).is_some_and(|a| a.ended.is_none())
+                ends(ban)
+                    && ban.ingested_at > unban.at - crate::domain::MAX_ATTACK_AGE
+                    && (attacks.get(&ban.event_id)).is_some_and(|a| a.ended.is_none())
             })
             .map(|ban| ban.event_id)
             .collect();
@@ -562,48 +569,51 @@ impl MockRepository {
         // Storing this unban ends the attack of its own ID too.
         let paired = |ban: &AttackEvent| {
             ban.source == unban.source
-                && ban.external_event_id.is_some()
+                && (ban.external_event_id.as_deref()).is_some_and(|id| !id.is_empty())
                 && ban.external_event_id == event.external_event_id
                 && ban.victim_ip == unban.victim_ip
                 && ban.ban_admission_pop.as_deref() == Some(&unban.pop)
         };
-        let open: Vec<_> = (events.iter())
-            .filter(|ban| {
-                (attacks.get(&ban.event_id)).is_some_and(|attack| {
-                    attack.mode == policy.mode
-                        && Self::attack_end(attack, ban, &events, &unbans).is_none()
-                }) && ban.ban_admission_pop.as_deref() == Some(&unban.pop)
-                    && policy.sources.contains(&ban.source)
-                    && ban.ingested_at > now - policy.max_age
-            })
-            .collect();
+        let current = |ban: &&AttackEvent| {
+            (attacks.get(&ban.event_id)).is_some_and(|attack| attack.mode == policy.mode)
+                && ban.ban_admission_pop.as_deref() == Some(&unban.pop)
+                && policy.sources.contains(&ban.source)
+                && ban.ingested_at > now - policy.max_age
+        };
+        let is_open = |ban: &AttackEvent| {
+            Self::attack_end(&attacks[&ban.event_id], ban, &events, &unbans).is_none()
+        };
+        let current: Vec<_> = events.iter().filter(current).collect();
+        let over = |ban: &AttackEvent| ending.contains(&ban.event_id) || paired(ban);
+        let lists = |ban: &AttackEvent, id: &Uuid| ban.outcome.outcome_mitigation_ids.contains(id);
+        let pending = |id: Uuid| {
+            let mut requests = withdrawals.iter();
+            requests.any(|w| w.mitigation_id == id && w.completed_at.is_none())
+        };
         let selected = rules.len();
         let added = mitigations.iter().filter(|rule| {
             let id = rule.mitigation_id;
+            let retry = rule.is_active() && pending(id);
             rule.pop == unban.pop
-                && is_live(rule, &withdrawals, now)
+                && (retry || is_live(rule, &withdrawals, now))
                 && creator(rule).is_some_and(|creator| creator.source == unban.source)
                 && !rules.contains(&id)
-                && open.iter().any(|attack| {
-                    ending.contains(&attack.event_id)
+                && current.iter().any(|ban| {
+                    over(ban)
                         && matches!(
-                            attack.outcome.outcome,
+                            ban.outcome.outcome,
                             crate::domain::EventOutcome::Mitigated
                                 | crate::domain::EventOutcome::Extended
                                 | crate::domain::EventOutcome::DryRun
                         )
-                        && attack.outcome.outcome_mitigation_ids.contains(&id)
+                        && lists(ban, &id)
+                        && (retry || is_open(ban))
                 })
         });
         let added: Vec<_> = added.map(|rule| rule.mitigation_id).collect();
         rules.extend(added);
-        let listed_by_another = |id: &Uuid| {
-            open.iter().any(|attack| {
-                !ending.contains(&attack.event_id)
-                    && !paired(attack)
-                    && attack.outcome.outcome_mitigation_ids.contains(id)
-            })
-        };
+        let listed_by_another =
+            |id: &Uuid| (current.iter()).any(|ban| !over(ban) && lists(ban, id) && is_open(ban));
         let last_writer_ended = |id: &Uuid| {
             let rule = (mitigations.iter()).find(|rule| rule.mitigation_id == *id);
             rule.is_some_and(|rule| {
@@ -617,9 +627,7 @@ impl MockRepository {
         };
         let kept = (rules.iter().enumerate())
             .filter(|(index, id)| {
-                let pending =
-                    |w: &WithdrawalRequest| w.mitigation_id == **id && w.completed_at.is_none();
-                !withdrawals.iter().any(pending)
+                !pending(**id)
                     && (listed_by_another(id) || (*index >= selected && !last_writer_ended(id)))
             })
             .map(|(_, id)| *id)
@@ -1817,12 +1825,12 @@ impl RepositoryTrait for MockRepository {
             }
             #[cfg(test)]
             run_once(&self.before_unban_commit);
-            // A controller that lost the fence since preparation must not
+            // A controller that lost the fence since preparation, or is late, must not
             // persist intent, an audit entry or a replay record.
             if let Some(guard) = guard {
                 let active = next_mitigations.iter();
                 let active = active.filter(|rule| rule.pop == pop && rule.is_active());
-                guard.enter_commit(active.cloned().collect())?;
+                guard.enter_commit(active.cloned().collect(), terms.deadline)?;
             }
             #[cfg(test)]
             if self
@@ -5336,6 +5344,42 @@ mod unban_plan_tests {
                 outcome.unwrap().committed();
             }
         }
+    }
+
+    /// As the PostgreSQL transaction does: when the time is over nothing is stored.
+    #[tokio::test(start_paused = true)]
+    async fn no_commit_starts_after_the_deadline() {
+        let repo = MockRepository::new();
+        let now = jiff::Timestamp::now();
+        let clock = crate::clock::ManualClock::new(now);
+        let rule = banned(&repo, now).await;
+        let event = unban();
+        let terms = UnbanTerms::fixture(&event, POP, &clock);
+        let fence = crate::fence::ControllerFence::new(true);
+        let left = terms.deadline - tokio::time::Instant::now();
+        let last = std::time::Duration::from_millis(1);
+        tokio::time::advance(left).await;
+        let guard = crate::domain::UnbanCommitGuard::new(&fence, fence.epoch().unwrap());
+        let late = repo.begin_unban_plan(&event, &terms, Some(&guard)).await;
+        assert!(matches!(late, Err(PrefixdError::DatabaseBudgetExceeded)));
+        assert!(guard.sent().is_none());
+        assert!(
+            repo.events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|e| e.event_id != event.event_id)
+        );
+        assert_eq!(
+            repo.get_mitigation(rule.mitigation_id).await.unwrap(),
+            Some(rule)
+        );
+
+        let terms = UnbanTerms::fixture(&event, POP, &clock);
+        tokio::time::advance(left - last).await;
+        let timely = repo.begin_unban_plan(&event, &terms, Some(&guard)).await;
+        timely.unwrap().committed();
+        assert!(guard.sent().is_some());
     }
 
     /// As the PostgreSQL transaction does: pending intent of another speaker

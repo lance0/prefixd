@@ -31,7 +31,7 @@ export const OUTCOMES: Record<EventOutcome, Outcome> = {
   no_active_mitigation: { label: "Nothing to withdraw", tone: "muted", sentence: "The detector ended the attack. No matching rule was withdrawn." },
   attack_already_ended: { label: "Attack already ended", tone: "muted", sentence: "The attack had already ended, so this report added no rule." },
   unban_deferred: { label: "Withdrawal held back", tone: "muted", sentence: "The detector ended the attack. The rule stays until its hold is over." },
-  rule_kept: { label: "Rule kept", tone: "muted", sentence: "The detector ended the attack. Its rule stays because another attack still needs it." },
+  rule_kept: { label: "Rule kept", tone: "muted", sentence: "The detector ended the attack. Its rule stays, mostly because another attack still needs it." },
   paused: { label: "Automation was paused", tone: "warn", sentence: "Automation was paused, so this report changed nothing." },
   not_recorded: { label: "Outcome not recorded", tone: "muted", sentence: "What came of this report was not recorded." },
 }

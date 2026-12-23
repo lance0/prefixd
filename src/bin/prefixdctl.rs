@@ -3,7 +3,7 @@
 
 use argon2::{Argon2, PasswordHasher};
 use clap::{Parser, Subcommand};
-use prefixd::error::ApiErrorCode;
+use prefixd::error::{ApiErrorCode, database_error_text};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
@@ -266,7 +266,7 @@ enum OperatorCommands {
 enum TokenCommands {
     /// Create a token and print its secret once
     Create {
-        /// Name, ^[a-z0-9][a-z0-9-]{0,57}$; never reused
+        /// Up to 58 lowercase letters, digits and hyphens, not starting with a hyphen; never reused
         #[arg(long)]
         name: String,
 
@@ -633,6 +633,12 @@ struct HealthResponse {
     /// Self-reported controller build identity; missing or unreadable parts read as unknown.
     #[serde(default)]
     build: prefixd::BuildIdentity,
+    /// Seconds since the controller (prefixd) started; null from an older controller.
+    #[serde(default, deserialize_with = "lenient")]
+    uptime_seconds: Option<u64>,
+    /// Configured detector watches; null from an older controller, [] when off.
+    #[serde(default, deserialize_with = "lenient")]
+    detector_watches: Option<Vec<prefixd::domain::WatchDetail>>,
 }
 
 /// An unreadable additive field reads as absent instead of hiding the health that loaded.
@@ -2472,6 +2478,13 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                 "Mode: {}",
                 human_text(health.mode.as_deref().unwrap_or("unavailable"))
             );
+            println!(
+                "Controller uptime: {}",
+                health
+                    .uptime_seconds
+                    .map(|seconds| format!("{seconds}s"))
+                    .unwrap_or_else(|| "unavailable".into())
+            );
             for warning in &health.playbook_ttl_warnings {
                 println!("Playbook TTL warning: {}", human_text(warning));
             }
@@ -2622,10 +2635,78 @@ async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliErro
                     println!();
                 }
             }
+            println!();
+            for line in detector_watch_lines(&health) {
+                println!("{line}");
+            }
         }
     }
 
     Ok(())
+}
+
+fn reset_reason_text(reason: &prefixd::domain::WatchReset) -> &'static str {
+    use prefixd::domain::WatchReset;
+    match reason {
+        WatchReset::Standby => "standby",
+        WatchReset::CredentialStoreUnavailable => "credential store unavailable",
+        WatchReset::FenceLost => "fence lost",
+    }
+}
+
+fn detector_watch_line(watch: &prefixd::domain::WatchDetail) -> String {
+    use prefixd::domain::{WatchLiveness, WatchTraffic};
+    let reset = watch.reset_reason.as_ref();
+    let liveness = match reset {
+        Some(reason) => format!("unknown ({})", reset_reason_text(reason)),
+        None => watch.liveness.as_str().into(),
+    };
+    let mut parts = vec![liveness];
+    if reset.is_some() {
+        parts.push("no heartbeat since reset".into());
+    } else {
+        match watch.last_heartbeat_age_seconds {
+            Some(age) => parts.push(format!("last heartbeat {age}s ago")),
+            None => parts.push("no heartbeat yet".into()),
+        }
+        if let Some(elapsed) = watch.watch_elapsed_seconds {
+            parts.push(format!("watched {elapsed}s"));
+        }
+    }
+    let blind = reset.is_some()
+        || matches!(
+            &watch.liveness,
+            WatchLiveness::Silent | WatchLiveness::Unknown
+        );
+    let traffic = match &watch.traffic {
+        WatchTraffic::NotMonitored => "not monitored".into(),
+        _ if blind => "unobserved".into(),
+        WatchTraffic::Waiting => "waiting (no progress yet)".into(),
+        WatchTraffic::Current => match watch.traffic_age_seconds {
+            Some(age) => format!("current (age {age}s)"),
+            None => "current".into(),
+        },
+        WatchTraffic::Stale => match watch.traffic_age_seconds {
+            Some(age) => format!("stale (age {age}s)"),
+            None => "stale (no progress reported)".into(),
+        },
+        WatchTraffic::Unobserved => "unobserved".into(),
+    };
+    parts.push(format!("traffic {traffic}"));
+    parts.push(format!("interval {}s", watch.interval_seconds));
+    format!("  {}: {}", human_text(&watch.source), parts.join(", "))
+}
+
+fn detector_watch_lines(health: &HealthResponse) -> Vec<String> {
+    match &health.detector_watches {
+        None => vec!["Detector watches: not available".into()],
+        Some(watches) if watches.is_empty() => vec!["Detector watches: off".into()],
+        Some(watches) => {
+            let mut lines = vec!["Detector watches:".to_string()];
+            lines.extend(watches.iter().map(detector_watch_line));
+            lines
+        }
+    }
 }
 
 fn manual_preview_warning(preview: &serde_json::Value) -> Option<&str> {
@@ -3742,7 +3823,7 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
 
     let pool = sqlx::PgPool::connect(&database_url)
         .await
-        .map_err(|e| format!("failed to connect to database: {}", e))?;
+        .map_err(|e| format!("failed to connect to database: {}", database_error_text(&e)))?;
 
     match cmd {
         OperatorCommands::Create {
@@ -3842,7 +3923,7 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
             )
             .fetch_all(&pool)
             .await
-            .map_err(|e| format!("database error: {}", e))?;
+            .map_err(|e| format!("database error: {}", database_error_text(&e)))?;
 
             match format {
                 OutputFormat::Json => {
@@ -3891,7 +3972,7 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), CliE
         std::env::var("DATABASE_URL").map_err(|_| "DATABASE_URL environment variable not set")?;
     let pool = sqlx::PgPool::connect(&database_url)
         .await
-        .map_err(|e| format!("failed to connect to database: {}", e))?;
+        .map_err(|e| format!("failed to connect to database: {}", database_error_text(&e)))?;
     let repo = prefixd::db::Repository::new(pool);
     let now = jiff::Timestamp::now();
     let when = |at: Option<jiff::Timestamp>, none: &str| {
@@ -3955,7 +4036,7 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), CliE
             let tokens = repo
                 .list_api_tokens(created_by.as_deref())
                 .await
-                .map_err(|e| format!("database error: {}", e))?;
+                .map_err(|e| e.to_string())?;
             match format {
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&tokens).unwrap());
@@ -4022,7 +4103,7 @@ async fn cmd_tokens(cmd: TokenCommands, format: OutputFormat) -> Result<(), CliE
             let token = repo
                 .get_api_token_by_hash(&hash)
                 .await
-                .map_err(|e| format!("database error: {}", e))?
+                .map_err(|e| e.to_string())?
                 .ok_or("unknown token: this database has no token with that secret")?;
             let status = if token.revoked_at.is_some() {
                 "revoked"
@@ -4062,7 +4143,7 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
 
     let pool = sqlx::PgPool::connect(&database_url)
         .await
-        .map_err(|e| format!("failed to connect to database: {}", e))?;
+        .map_err(|e| format!("failed to connect to database: {}", database_error_text(&e)))?;
 
     #[derive(sqlx::FromRow, Serialize)]
     struct MigrationRow {
@@ -4077,7 +4158,7 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
     )
     .fetch_one(&pool)
     .await
-    .map_err(|e| format!("database error: {}", e))?;
+    .map_err(|e| format!("database error: {}", database_error_text(&e)))?;
 
     if !has_table {
         println!("No schema_migrations table found. Run prefixd to initialize.");
@@ -4088,7 +4169,7 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
         sqlx::query_as("SELECT version, name, applied_at FROM schema_migrations ORDER BY version")
             .fetch_all(&pool)
             .await
-            .map_err(|e| format!("database error: {}", e))?;
+            .map_err(|e| format!("database error: {}", database_error_text(&e)))?;
 
     match format {
         OutputFormat::Json => {

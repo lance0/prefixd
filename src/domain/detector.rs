@@ -41,21 +41,49 @@ pub(crate) enum Refusal {
     TooSoon,
 }
 
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub(crate) struct WatchDetail {
-    source: String,
-    interval_seconds: u64,
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct WatchDetail {
+    pub source: String,
+    pub interval_seconds: u64,
     #[schema(required = true)]
-    watch_elapsed_seconds: Option<u64>,
+    pub watch_elapsed_seconds: Option<u64>,
     #[schema(required = true)]
-    last_heartbeat_age_seconds: Option<u64>,
-    liveness: &'static str,
-    traffic: &'static str,
+    pub last_heartbeat_age_seconds: Option<u64>,
+    pub liveness: WatchLiveness,
+    pub traffic: WatchTraffic,
     #[schema(required = true)]
-    traffic_age_seconds: Option<u64>,
+    pub traffic_age_seconds: Option<u64>,
     #[schema(required = true)]
-    reset_reason: Option<&'static str>,
+    pub reset_reason: Option<WatchReset>,
 }
+
+// The metric labels and CLI codes are the wire names, never source names.
+macro_rules! watch_codes {
+    ($name:ident { $($variant:ident => $code:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+        pub enum $name {
+            $(#[serde(rename = $code)] $variant),+
+        }
+        impl $name {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $code),+ }
+            }
+        }
+    };
+}
+
+watch_codes!(WatchLiveness {
+    Waiting => "waiting", Current => "current", Silent => "silent", Unknown => "unknown",
+});
+watch_codes!(WatchTraffic {
+    NotMonitored => "not_monitored", Waiting => "waiting", Current => "current",
+    Stale => "stale", Unobserved => "unobserved",
+});
+watch_codes!(WatchReset {
+    Standby => "standby", CredentialStoreUnavailable => "credential_store_unavailable",
+    FenceLost => "fence_lost",
+});
 
 impl Registry {
     fn reset(&mut self, start: Instant) {
@@ -132,16 +160,22 @@ impl Watches {
         fence: &ControllerFence,
         f: impl FnOnce(&mut Registry, Instant) -> T,
     ) -> T {
-        fence.with_observation_epoch(|epoch| {
-            let mut registry = self.0.lock().unwrap();
-            if epoch != registry.epoch {
-                registry.epoch = epoch;
-                registry.blind = false;
-                let elapsed = fence.active_duration();
-                registry.reset(Instant::now() - elapsed);
-            }
-            f(&mut registry, Instant::now())
-        })
+        fence.with_observation_epoch(|epoch| self.under_fence(fence, epoch, f))
+    }
+
+    fn under_fence<T>(
+        &self,
+        fence: &ControllerFence,
+        epoch: Option<u64>,
+        f: impl FnOnce(&mut Registry, Instant) -> T,
+    ) -> T {
+        let mut registry = self.0.lock().unwrap();
+        if epoch != registry.epoch {
+            registry.epoch = epoch;
+            registry.blind = false;
+            registry.reset(Instant::now() - fence.active_duration());
+        }
+        f(&mut registry, Instant::now())
     }
 
     pub(crate) fn configure(&self, fence: &ControllerFence, config: &CorrelationConfig) {
@@ -232,45 +266,92 @@ impl Watches {
 
     pub(crate) fn snapshot(&self, fence: &ControllerFence) -> (Option<u64>, Vec<WatchDetail>) {
         self.observe(fence, |registry, now| {
-            let reason = if registry.epoch.is_none() {
-                Some("standby")
-            } else if registry.blind {
-                Some("credential_store_unavailable")
+            (registry.epoch, registry.details(now, registry.reason()))
+        })
+    }
+
+    pub(crate) fn inspection(
+        &self,
+        fence: &ControllerFence,
+        started: Option<u64>,
+    ) -> (bool, Vec<WatchDetail>) {
+        self.observe(fence, |registry, now| {
+            let active = started.is_some() && started == registry.epoch;
+            let reason = if started.is_none() {
+                Some(WatchReset::Standby)
+            } else if !active {
+                Some(WatchReset::FenceLost)
             } else {
-                None
+                registry.reason()
             };
-            let rows = registry
-                .sources
-                .iter()
-                .map(|(name, watch)| watch.detail(name, now, reason))
-                .collect();
-            (registry.epoch, rows)
+            (active, registry.details(now, reason))
+        })
+    }
+
+    /// Called only inside the scrape's with_observation_epoch. Taking that
+    /// read lock again could deadlock behind a queued ownership change.
+    pub(crate) fn counts_under_fence(&self, fence: &ControllerFence, epoch: u64) -> WatchCounts {
+        self.under_fence(fence, Some(epoch), |registry, now| {
+            let mut counts = WatchCounts::default();
+            let reason = registry.reason();
+            for watch in registry.sources.values() {
+                let sample = watch.detail("", now, reason);
+                counts.live[sample.liveness as usize] += 1;
+                counts.traffic[sample.traffic as usize] += 1;
+            }
+            counts
         })
     }
 }
 
+#[derive(Default)]
+pub(crate) struct WatchCounts {
+    pub live: [usize; WatchLiveness::ALL.len()],
+    pub traffic: [usize; WatchTraffic::ALL.len()],
+}
+
+impl Registry {
+    fn reason(&self) -> Option<WatchReset> {
+        if self.epoch.is_none() {
+            Some(WatchReset::Standby)
+        } else {
+            self.blind.then_some(WatchReset::CredentialStoreUnavailable)
+        }
+    }
+
+    fn details(&self, now: Instant, reason: Option<WatchReset>) -> Vec<WatchDetail> {
+        self.sources
+            .iter()
+            .map(|(name, watch)| watch.detail(name, now, reason))
+            .collect()
+    }
+}
+
 impl Watch {
-    fn detail(&self, name: &str, now: Instant, reason: Option<&'static str>) -> WatchDetail {
+    fn detail(&self, name: &str, now: Instant, reason: Option<WatchReset>) -> WatchDetail {
         let elapsed = |start| now.duration_since(start).as_secs();
-        let last = self.last.map(elapsed);
+        let last = self.last.filter(|_| reason.is_none()).map(elapsed);
         let age = self
             .progress
+            .filter(|_| reason.is_none())
             .map(|(receipt, age)| age.saturating_add(elapsed(receipt)));
         let liveness = if reason.is_some() {
-            "unknown"
+            WatchLiveness::Unknown
         } else if last.unwrap_or_else(|| elapsed(self.start)) >= self.interval {
-            "silent"
+            WatchLiveness::Silent
         } else if last.is_some() {
-            "current"
+            WatchLiveness::Current
         } else {
-            "waiting"
+            WatchLiveness::Waiting
         };
         let traffic = match self.traffic_start {
-            None => "not_monitored",
-            Some(_) if reason.is_some() || liveness == "silent" => "unobserved",
-            Some(_) if age.is_some_and(|age| age < self.interval) => "current",
-            Some(start) if elapsed(start) < self.interval => "waiting",
-            Some(_) => "stale",
+            None => WatchTraffic::NotMonitored,
+            Some(_) if reason.is_some() || liveness == WatchLiveness::Silent => {
+                WatchTraffic::Unobserved
+            }
+            Some(_) if age.is_some_and(|age| age < self.interval) => WatchTraffic::Current,
+            Some(start) if elapsed(start) < self.interval => WatchTraffic::Waiting,
+            Some(_) => WatchTraffic::Stale,
         };
         WatchDetail {
             source: name.to_owned(),

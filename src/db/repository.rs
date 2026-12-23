@@ -74,7 +74,8 @@ macro_rules! unended_sql {
     };
 }
 
-/// A stored unban `u` with the ID and the victim of ban `e`. It ends the attack also
+/// A stored unban `u` with the ID and the victim of ban `e`. An empty ID is none and
+/// pairs nothing. It ends the attack also
 /// when it was stored first, up to `MAX_ATTACK_AGE` earlier, or in a transaction
 /// that did not see the ban (ADR 045). The address and the time are written so that
 /// no index fits them. With old statistics PostgreSQL chose one, and then read all
@@ -82,6 +83,7 @@ macro_rules! unended_sql {
 macro_rules! own_unban_sql {
     () => {
         "u.source = e.source AND u.external_event_id = e.external_event_id
+         AND e.external_event_id <> ''
          AND u.action = 'unban' AND u.unban_pop = e.ban_admission_pop
          AND u.unban_target_ids IS NOT NULL
          AND prefixd_victim_inet(u.victim_ip) IS NOT DISTINCT FROM prefixd_victim_inet(e.victim_ip)
@@ -113,6 +115,7 @@ macro_rules! live_rules_of_source_sql {
                  AND NOT EXISTS (
                    SELECT 1 FROM events u
                    WHERE u.source = $3 AND u.external_event_id = l.external_event_id
+                     AND l.external_event_id <> ''
                      AND u.action = 'unban' AND u.unban_pop = $2
                      AND u.unban_target_ids IS NOT NULL)))"
     };
@@ -155,16 +158,6 @@ macro_rules! current_attack_sql {
     () => {
         "e.ban_admission_pop = $2 AND e.attack_mode = $12 AND e.source = ANY($11)
          AND e.ingested_at > $13"
-    };
-}
-
-/// Ban `e` has the source, the victim and the ID ($15) of the unban that is being
-/// decided, so storing that unban ends its attack too. See `own_unban_sql`.
-macro_rules! this_unban_sql {
-    () => {
-        "(e.source = $3 AND e.external_event_id = $15 AND e.ban_admission_pop = $2
-          AND prefixd_victim_inet(e.victim_ip) IS NOT DISTINCT FROM prefixd_victim_inet($1))
-         IS TRUE"
     };
 }
 
@@ -659,7 +652,11 @@ impl Repository {
             .map_err(|error| match error {
                 // Not a ban's own data: a resend can succeed after a repair.
                 error @ (sqlx::Error::Decode(_) | sqlx::Error::ColumnDecode { .. }) => {
-                    tracing::error!(%pop, %error, "automation control row could not be decoded");
+                    tracing::error!(
+                        %pop,
+                        error = %crate::error::database_error_text(&error),
+                        "automation control row could not be decoded"
+                    );
                     PrefixdError::AutomationStateUnavailable(
                         "the automation pause state could not be read; see controller logs",
                     )
@@ -1135,7 +1132,11 @@ impl Repository {
             return Ok(AutomationControl::never_paused(pop));
         }
         AutomationControl::from_row(&row).map_err(|error| {
-            tracing::error!(%pop, %error, "automation control row could not be decoded");
+            tracing::error!(
+                %pop,
+                error = %crate::error::database_error_text(&error),
+                "automation control row could not be decoded"
+            );
             PrefixdError::AutomationStateUnavailable(
                 "the automation pause state could not be read; see controller logs",
             )
@@ -2035,23 +2036,41 @@ impl Repository {
         } else {
             concat!(
                 unban_selection_sql!(),
-                ", added AS (
-                     -- Live rules of this source that an ending attack holds and
-                     -- the selection above does not reach.
+                // Storing this unban also ends the ban with its ID ($15), whatever
+                // the vector of either is. See `own_unban_sql`.
+                ", over AS (
+                     SELECT event_id FROM ending
+                     UNION SELECT e.event_id FROM events e
+                     WHERE e.source = $3 AND e.external_event_id = $15
+                       AND e.external_event_id <> '' AND e.action = 'ban'
+                       AND e.ban_admission_pop = $2
+                       AND prefixd_victim_inet(e.victim_ip)
+                           IS NOT DISTINCT FROM prefixd_victim_inet($1)
+                 ), held AS (
+                     SELECT unnest(e.outcome_mitigation_ids) AS mitigation_id, ",
+                open_attack_sql!("$13"),
+                " AS open FROM events e
+                     -- IS TRUE keeps this a hash lookup. As a join it could compare
+                     -- each attack with each.
+                     WHERE (e.event_id IN (SELECT event_id FROM over)) IS TRUE
+                       AND e.outcome IN ('mitigated', 'extended', 'dry_run') AND ",
+                current_attack_sql!(),
+                "), added AS (
+                     -- Rules of this source that those attacks hold and the selection
+                     -- above does not reach. One with a pending withdrawal is only
+                     -- retried, also when that withdrawal has ended the attack.
                      SELECT m.mitigation_id, m.created_at FROM mitigations m
                      JOIN events c ON c.event_id = m.triggering_event_id
-                     WHERE m.pop = $2 AND c.source = $3 AND ",
-                live_rule_sql!("$14"),
-                "      AND m.mitigation_id IN (
-                           SELECT unnest(e.outcome_mitigation_ids) FROM events e
-                           WHERE e.event_id IN (SELECT event_id FROM ending)
-                             AND e.outcome IN ('mitigated', 'extended', 'dry_run')
-                             AND ",
-                current_attack_sql!(),
-                " AND ",
-                open_attack_sql!("$13"),
-                ")
+                     WHERE m.pop = $2 AND c.source = $3
                        AND m.mitigation_id NOT IN (SELECT mitigation_id FROM selected)
+                       AND (m.mitigation_id IN (SELECT mitigation_id FROM held WHERE open)
+                            AND ",
+                live_rule_sql!("$14"),
+                "           OR m.mitigation_id IN (SELECT mitigation_id FROM held)
+                            AND m.status IN ('active', 'escalated')
+                            AND EXISTS (SELECT 1 FROM withdrawal_requests w
+                                WHERE w.mitigation_id = m.mitigation_id
+                                  AND w.completed_at IS NULL))
                  ), considered AS (
                      SELECT mitigation_id, created_at, false AS added FROM selected
                      UNION ALL SELECT mitigation_id, created_at, true FROM added
@@ -2066,10 +2085,7 @@ impl Repository {
                  ), others AS (
                      -- Whatever its answer was, an unknown one too.
                      SELECT unnest(e.outcome_mitigation_ids) AS mitigation_id FROM listing e
-                     WHERE e.event_id NOT IN (SELECT event_id FROM ending)
-                       AND NOT ",
-                this_unban_sql!(),
-                " AND ",
+                     WHERE e.event_id NOT IN (SELECT event_id FROM over) AND ",
                 open_attack_sql!("$13"),
                 "
                  ), kept AS (
@@ -2083,16 +2099,14 @@ impl Repository {
                          -- Only a stored end proves that the last writer is done, not
                          -- its age, its source or that it is gone.
                          OR (r.added AND NOT (
-                             m.last_event_id IN (SELECT event_id FROM ending)
+                             m.last_event_id IN (SELECT event_id FROM over)
                              OR EXISTS (SELECT 1 FROM attack_ends a
                                         WHERE a.event_id = m.last_event_id)
                              OR EXISTS (SELECT 1 FROM events e
                                         WHERE e.event_id = m.last_event_id AND e.action = 'ban'
-                                          AND (",
-                this_unban_sql!(),
-                "                              OR EXISTS (SELECT 1 FROM events u WHERE ",
+                                          AND EXISTS (SELECT 1 FROM events u WHERE ",
                 own_unban_sql!(),
-                ")))
+                "))
                          )))
                  )
                  SELECT ARRAY(SELECT mitigation_id FROM considered
@@ -2710,10 +2724,10 @@ impl RepositoryTrait for Repository {
         .bind(now.to_sqlx())
         .execute(&mut *tx)
         .await?;
-        // A controller that lost the fence since the caller's turn began must not
-        // persist intent, an audit entry or a replay record.
+        // A controller that lost the fence since the caller's turn began, or one
+        // that is late, must not persist intent, an audit entry or a replay record.
         if let Some(guard) = guard {
-            guard.enter_commit(active)?;
+            guard.enter_commit(active, terms.deadline)?;
         }
         tx.commit().await?;
         Ok(crate::domain::UnbanPlanOutcome::Committed(
@@ -4887,14 +4901,20 @@ impl RepositoryTrait for Repository {
 
     async fn acknowledge_mitigations(&self, ids: &[Uuid], operator_id: &str) -> Result<Vec<Uuid>> {
         let now = Timestamp::now();
+        // Every writer of several rules locks them by ID first.
         let rows: Vec<(Uuid,)> = sqlx::query_as(
             r#"
-            UPDATE mitigations
+            WITH locked AS MATERIALIZED (
+                SELECT mitigation_id FROM mitigations
+                WHERE mitigation_id = ANY($3)
+                  AND acknowledged_at IS NULL
+                  AND status != 'rejected'
+                ORDER BY mitigation_id FOR UPDATE
+            )
+            UPDATE mitigations m
             SET acknowledged_at = $1, acknowledged_by = $2
-            WHERE mitigation_id = ANY($3)
-              AND acknowledged_at IS NULL
-              AND status != 'rejected'
-            RETURNING mitigation_id
+            FROM locked WHERE m.mitigation_id = locked.mitigation_id
+            RETURNING m.mitigation_id
             "#,
         )
         .bind(now.to_sqlx())
@@ -7697,6 +7717,85 @@ mod unban_plan_under_lock {
                 .unwrap()
                 .unwrap();
             assert_eq!(replay.target_ids, commit.targets, "{change}");
+        }
+    }
+
+    /// It waits for the rule with the lowest ID without holding another one, whatever
+    /// the order of the request or of the table is. Holding one could deadlock with an
+    /// unban, which locks rules by ID.
+    #[tokio::test]
+    async fn an_acknowledgment_locks_rules_by_id() {
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let repo = Repository::new(pool.clone());
+        let now = micros(Timestamp::now());
+        let [high, low] = [u128::MAX, 1].map(Uuid::from_u128);
+        for (id, port) in [(high, 53), (low, 123)] {
+            let mut rule = mitigation(now, "203.0.113.10");
+            rule.mitigation_id = id;
+            rule.match_criteria.dst_ports = vec![port];
+            rule.scope_hash = rule.match_criteria.scope_hash_for(rule.action_type);
+            repo.insert_mitigation(&rule).await.unwrap();
+        }
+        let mut other = hold_rule(&pool, low).await;
+        let ids = [high, low];
+        let acknowledge = repo.acknowledge_mitigations(&ids, "alice");
+        let mut done = while_waiting(&pool, "%acknowledged_at%", acknowledge, async {
+            sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE NOWAIT")
+                .bind(high)
+                .execute(&mut *other)
+                .await
+                .expect("the acknowledgment holds no later rule");
+            other.commit().await.unwrap();
+        })
+        .await
+        .unwrap();
+        done.sort_unstable();
+        assert_eq!(done, [low, high]);
+        // Already acknowledged.
+        let again = repo.acknowledge_mitigations(&ids, "bob").await.unwrap();
+        assert!(again.is_empty());
+    }
+
+    /// The caller's timeout polls the plan first, so an answer that is ready when
+    /// the time is over could still send COMMIT.
+    #[tokio::test]
+    async fn no_commit_starts_after_the_deadline() {
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let repo = Repository::new(pool.clone());
+        let now = micros(Timestamp::now());
+        let clock = crate::clock::ManualClock::new(now);
+        for late in [false, true] {
+            let victim = if late { "203.0.113.11" } else { "203.0.113.10" };
+            let rule = banned(&repo, now, victim, "detector").await;
+            let event = unban("detector", victim);
+            let fence = ControllerFence::new(true);
+            let guard = UnbanCommitGuard::new(&fence, fence.epoch().unwrap());
+            let writer = hold_rule(&pool, rule.mitigation_id).await;
+            let result = crate::db::postgres_server::with_frozen_client(async {
+                let terms = UnbanTerms::fixture(&event, POP, &clock);
+                let plan = repo.begin_unban_plan(&event, &terms, Some(&guard));
+                while_waiting(&pool, RULE_LOCK, plan, async {
+                    let left = terms.deadline - tokio::time::Instant::now();
+                    let short = std::time::Duration::from_millis(u64::from(!late));
+                    tokio::time::advance(left - short).await;
+                    writer.commit().await.unwrap();
+                })
+                .await
+            })
+            .await;
+            assert_eq!(guard.sent().is_none(), late, "{result:?}");
+            let external_id = event.external_event_id.as_deref().unwrap();
+            let stored = repo.find_unban_replay(POP, "detector", external_id).await;
+            assert_eq!(stored.unwrap().is_none(), late);
+            let current = repo.get_mitigation(rule.mitigation_id).await;
+            if late {
+                let error = result.unwrap_err();
+                assert!(matches!(error, PrefixdError::DatabaseBudgetExceeded));
+                assert_eq!(current.unwrap().unwrap(), rule);
+            } else {
+                let commit = result.unwrap().committed();
+                assert_eq!(commit.deferred_ids, [rule.mitigation_id]);
+            }
         }
     }
 

@@ -23,8 +23,8 @@ control-plane evidence.
 | **BGP FlowSpec IPv6** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end](qualification/junos-end-to-end-2026-12-20.md)) | Expected | Expected | Expected | Verified |
 | **Discard action** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Reported (GoBGP, no receipt) | Expected | Expected | Verified |
 | **Rate-limit (police) action** | Verified on vJunos ([receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end](qualification/junos-end-to-end-2026-12-20.md)); **not enforced** in cJunosEvolved container | Not working (under investigation) | Expected | Expected | Verified |
-| **Redirect-to-VRF** | Expected | Expected | Expected | Expected | Not supported |
-| **Redirect-to-IP** | Expected | Expected | Expected | Not supported | Not supported |
+| **Redirect-to-VRF** | Expected | Expected | Expected | Expected | Not usable with prefixd: VPN FlowSpec not negotiated ([receipt](qualification/redirect-frr-2026-12-23.md)) |
+| **Redirect-to-IP** | Expected | Expected | Expected | Not supported | IPv4 received, **not enforced**; IPv6 not recognized ([receipt](qualification/redirect-frr-2026-12-23.md)) |
 | **Reconciliation (re-announce)** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) | Expected | Expected | Expected | Verified |
 | **Withdraw** | Verified on vJunos ([end to end](qualification/junos-end-to-end-2026-12-20.md)) & cJunosEvolved ([receipt](qualification/junos-import-recipe-2026-12-20.md)) | Expected | Expected | Expected | Verified |
 | **TTL expiry** | Verified on vJunos with prefixd 0.30.0, up to one reconciliation interval late ([end to end](qualification/junos-end-to-end-2026-12-20.md)); newer versions normally remove a rule within about two seconds, not measured on Junos | Expected | Expected | Expected | Verified |
@@ -58,11 +58,13 @@ values per component: a rule with more makes it reset the session, so keep
 rules as a filter.
 prefixd keeps source-port and fragment matches in separate rules, which EOS
 requires, and matches only IsF (non-first fragments). Expect EOS to reject or
-ignore the IPv6 fragment rule. FRR installs filters only for discard and
-redirect actions.
+ignore the IPv6 fragment rule.
 
-The FRR column is control-plane receipt only. It holds for rustbgpd 0.77.0,
-0.78.0 and 0.79.0 and for GoBGP 4.10.0 with FRR 10.7.1 (see [FRR](#frr--verified-control-plane)).
+**The FRR column shows what FRR receives, not what it enforces.** FRR 10.7.1
+installed no filter for any action, discard included, so it dropped and
+redirected nothing ([redirect receipt](qualification/redirect-frr-2026-12-23.md)).
+The other cells hold for rustbgpd 0.77.0, 0.78.0 and 0.79.0 and for GoBGP 4.10.0
+(see [FRR](#frr--verified-control-plane)).
 The Nokia column is SR OS, which is untested. SR Linux does not support FlowSpec
 (see [SR Linux](#nokia-sr-linux--not-supported)).
 
@@ -73,7 +75,7 @@ The Nokia column is SR OS, which is untested. SR Linux does not support FlowSpec
 - **Not working** — Tested but not functioning; investigation ongoing
 - **Not supported** — Vendor/platform does not support this feature
 
-prefixd sends redirect-to-IP and redirect-to-VRF only for [manual scrubber diversion](../how-to/scrubber-diversion.md) ([ADR 030](../adr/030-scrubber-diversion.md)), and no router in this matrix has been tested with them. A GoBGP software peer has received both from prefixd ([VPN action receipt](qualification/vpn-flowspec-actions-2026-11-08.md)).
+prefixd sends redirect-to-IP and redirect-to-VRF only for [manual scrubber diversion](../how-to/scrubber-diversion.md) ([ADR 030](../adr/030-scrubber-diversion.md)). No router in this matrix has been shown to redirect packets for prefixd. A GoBGP software peer has received both from prefixd ([VPN action receipt](qualification/vpn-flowspec-actions-2026-11-08.md)).
 
 ## Before you open a FlowSpec session
 
@@ -516,9 +518,10 @@ restart. It is BGP-table evidence only.
 - FRR 10.7.1 accepts at most five values in one FlowSpec component. A rule with more (prefixd's earlier default `max_ports: 8` allowed eight source ports; the default is now 5) makes FRR send NOTIFICATION 3/9 and reset the session, dropping every route on it.
 - FRR's FlowSpec text and JSON omit the AND bit, so `>=1000 AND <=65535` and an OR list render alike.
 - With `local-install` set at runtime, FRR 10.7.1 in the lab container still reported every amplification rule `not installed in PBR`.
-- FRR FlowSpec support is control-plane only by default — it receives and installs routes in the BGP table but does not program iptables/nftables rules without additional configuration. The lab output shows `not installed in PBR`.
+- FRR 10.7.1 keeps FlowSpec rules in its BGP table and prepares policy-routing records, but its source has no code that installs the ipset and iptables parts on Linux. It reports `not installed in PBR`. Neither `pbrd`, `local-install` nor `pbr nexthop-resolve` changed that. After a withdrawal the prepared records and an `ip rule` stay until FRR restarts ([redirect receipt](qualification/redirect-frr-2026-12-23.md)).
+- FRR 10.7.1 does not recognize the IPv6 redirect-to-IP community that rustbgpd sends, and does not negotiate the VPN FlowSpec family that prefixd uses for redirect-to-VRF.
 - FRR renders discard as `FS:rate 0.000000` and IPv6 destinations with an offset, for example `2001:db8:113::10/128/off 0`.
-- Useful for protocol-level testing but not for dataplane enforcement without extra setup.
+- Use FRR to test the protocol, not to filter traffic.
 
 ### Cisco IOS-XR — Not Yet Tested
 

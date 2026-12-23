@@ -289,7 +289,7 @@ pub struct AlertmanagerAlertResult {
     /// Mitigation ID affected (if any)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mitigation_id: Option<Uuid>,
-    /// Mitigations an unban left as they were for another attack.
+    /// Mitigations an unban left as they were; see `EventResponse`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kept_mitigation_ids: Vec<Uuid>,
     /// Error message (if processing failed)
@@ -1282,7 +1282,7 @@ pub struct WebhookEventResult {
     pub event_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mitigation_id: Option<Uuid>,
-    /// Mitigations an unban left as they were for another attack.
+    /// Mitigations an unban left as they were; see `EventResponse`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub kept_mitigation_ids: Vec<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]

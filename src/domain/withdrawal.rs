@@ -487,9 +487,18 @@ impl<'a> UnbanCommitGuard<'a> {
     }
 
     /// The repository's last step before COMMIT. `active` is what the POP's
-    /// active rules are once it lands; empty when the unban changes none.
-    pub(crate) fn enter_commit(&self, active: Vec<Mitigation>) -> Result<()> {
+    /// active rules are once it lands; empty when the unban changes none. The
+    /// caller's timeout alone can let a COMMIT start after `deadline`: it polls
+    /// the plan first, which can find a database answer that waited.
+    pub(crate) fn enter_commit(
+        &self,
+        active: Vec<Mitigation>,
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
         self.ensure_held()?;
+        if tokio::time::Instant::now() >= deadline {
+            return Err(PrefixdError::DatabaseBudgetExceeded);
+        }
         let _ = self.sent.set(active);
         Ok(())
     }

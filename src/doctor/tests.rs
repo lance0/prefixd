@@ -150,6 +150,8 @@ pub(super) fn assert_reason(reason: &str) {
     const CODES: &str = "
         unsupported binding_mismatch read_failed timeout deadline_exceeded
         readable ready draining active standby fence_lost
+        detector_waiting detector_silent detector_current detector_traffic_waiting
+        detector_traffic_stale credential_store_unavailable detector_unavailable
         disabled not_renewing renewal_stopped renewal_overdue missing_generation
         no_generation live expired renewal_failing estimate_lapsed consumed
         healthy unhealthy list_peer_complete supported too_old unparsable

@@ -27,6 +27,7 @@ pub use attack::*;
 pub use automation::*;
 pub use blackhole::*;
 pub use destination::*;
+pub use detector::{WatchDetail, WatchLiveness, WatchReset, WatchTraffic};
 pub use directory::*;
 pub use event::*;
 pub use export_evidence::*;
