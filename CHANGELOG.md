@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Check notification quiet hours in dashboard preferences.** Saved hours
+  keep the same numbers but now follow the display time zone in each browser,
+  including daylight saving changes. Select UTC to keep the old schedule.
 - **[Use a fresh detector ID for each attack](docs/how-to/upgrading.md#late-detector-reports).**
   Accept `attack_already_ended` as a successful response and event outcome.
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
@@ -357,6 +360,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Turn off single-key shortcuts in display preferences.** Search still
+  opens with Ctrl+K or Command+K. The dashboard announces the sign-in check
+  and offers a retry if the controller cannot answer.
 - **Open all matching rules or reports from dashboard search.** Source-only
   rules show the source prefix instead of just `any`. Rule details explain
   why a lifetime cannot be extended. Viewers can see which actions need an

@@ -34,7 +34,7 @@ describe("a panel whose retry fails again", { timeout: 15_000 }, () => {
 
     while (reads.waiting() > 0) await reads.failAll()
 
-    const text = "How to sign in could not be read. Reload to try again."
+    const text = "How to sign in could not be read."
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(text))
 
     await act(async () => { void mutate()(() => true) })

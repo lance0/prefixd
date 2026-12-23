@@ -14,7 +14,7 @@ import { MenuButtons, Sidebar, useCollapsed } from "@/components/dashboard/sideb
 import { ViewSwitch, WallButton } from "@/components/dashboard/view-switch"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
-import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts"
+import { useKeyboardShortcuts, useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { addressesInNeed } from "@/hooks/use-now"
 import { usePermissions } from "@/hooks/use-permissions"
 import { openAddRule } from "@/lib/add-rule"
@@ -100,6 +100,7 @@ export function Shell({ children }: { children: ReactNode }) {
   const [searchOpen, setSearchOpen] = useState(false)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const { canWithdraw } = usePermissions()
+  const [singleKeys] = useSingleKeyShortcuts()
   const [collapsed, toggle] = useCollapsed()
   const bar = useBarHeight()
   const showShortcuts = () => setShortcutsOpen(true)
@@ -122,8 +123,8 @@ export function Shell({ children }: { children: ReactNode }) {
               {pathname === OVERVIEW.href ? <><ViewSwitch /><WallButton /></> : <span className="truncate font-medium">{section.label}</span>}
               <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
                 <LivePanel />
-                <Button variant="outline" onClick={() => setSearchOpen(true)} aria-keyshortcuts="/ Meta+K Control+K" className="w-44 justify-start px-2.5 font-normal text-muted-foreground max-lg:hidden">
-                  <SearchIcon />Search<Kbd aria-hidden="true" className="ml-auto">/</Kbd>
+                <Button variant="outline" onClick={() => setSearchOpen(true)} aria-keyshortcuts={singleKeys ? "/ Meta+K Control+K" : "Meta+K Control+K"} className="w-44 justify-start px-2.5 font-normal text-muted-foreground max-lg:hidden">
+                  <SearchIcon />Search{singleKeys ? <Kbd aria-hidden="true" className="ml-auto">/</Kbd> : null}
                 </Button>
                 <Button variant="ghost" size="icon" aria-label="Search" onClick={() => setSearchOpen(true)} className="text-muted-foreground lg:hidden"><SearchIcon /></Button>
                 {canWithdraw ? <Button data-add-rule onClick={() => openAddRule()} className="max-sm:size-10 max-sm:p-0"><Plus /><span className="max-sm:sr-only">Add rule</span></Button> : null}
