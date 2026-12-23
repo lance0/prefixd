@@ -141,7 +141,7 @@ the environment as well.
 | `-a, --api` | `PREFIXD_API` | API endpoint URL |
 | `-t, --token` | `PREFIXD_TOKEN` | API token (`prefixd_...`), sent as `Authorization: Bearer` |
 | `--token-file` | `PREFIXD_TOKEN_FILE` | File holding the API token on one line, such as `/dev/stdin`; a trailing newline is allowed |
-| `--session-cookie` | `PREFIXD_SESSION_COOKIE` | Cookie header from an authenticated Admin session |
+| `--session-cookie` | `PREFIXD_SESSION_COOKIE` | Cookie header from a signed-in session (Admin for identity management) |
 | `-f, --format` | - | Output format: `table` (default) or `json` |
 
 A token file holds one token on one line, at most 1 KiB. `/dev/stdin` on a
@@ -182,7 +182,25 @@ PREFIXD_TOKEN to an API token`, so a stale shell gets a clear message instead of
 a bare 401.
 
 HTTP command examples below assume an operator token in the file that
-`PREFIXD_TOKEN_FILE` names. The CLI does not perform session login.
+`PREFIXD_TOKEN_FILE` names. The CLI does not perform session login; use
+`--session-cookie` or `PREFIXD_SESSION_COOKIE` for a session-only command.
+
+### Required access
+
+Roles are the minimum role or higher. An admin token acts as Admin and an
+operator token as Operator; a Viewer needs a session. The bootstrap
+`.prefixd/cli.token` is an Operator token.
+
+| Command | Minimum access |
+|---------|----------------|
+| `status`, `peers`, `doctor`, `inventory coverage`, `speaker list-routes`, `mitigations list`, `mitigations get`, `events list`, `signal-groups list`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`, `diversions get`, `update verify` | Viewer |
+| `mitigations preview`, `mitigations extend`, `mitigations withdraw`, `events preview`, `audit list` | Operator |
+| `mitigations create` | Operator for a global or VPN destination rule; Admin for `--source-only` |
+| `safelist add`, `safelist remove`, `reload`, `scrubbers arm`, `diversions preview`, `diversions create`, `diversions withdraw` | Admin |
+| `send-corroborator` | Ingest token bound to `--source`, or Admin; an Operator or Viewer token gets `403` |
+| `operators create`, `operators list`, `tokens create`, `tokens list`, `tokens revoke`, `tokens verify`, `migrations`, `rollback` | Local PostgreSQL access; no API token or HTTP role |
+| `version` | Local; no API call |
+| `update check` | Public `GET /v1/health`; no credential needed |
 
 ---
 
@@ -859,8 +877,9 @@ prefixdctl mitigations create 203.0.113.10 --protocol udp --dst-ports 53 \
   --action police --rate-bps 8000000 --ttl-seconds 300 --reason "manual drill"
 ```
 
-`create` sends the same request to the admission preview first and POSTs
-creation only after the preview reports `admissible`. For global, VPN
+`preview` and `create` need the Operator role or higher; `create --source-only`
+needs Admin. `create` sends the same request to the admission preview first and
+POSTs creation only after the preview reports `admissible`. For global, VPN
 destination and source-only requests, `preview` and `create` print the
 controller's `failed_check` and public `reason` on a refused or unavailable
 preview when the error code matches the outcome. `create` sends no creation
@@ -1383,6 +1402,9 @@ inventory, the safelist, the prefix or the reason changes the digest; preview
 again and confirm the new digest. Editing a configuration file does not. Older controllers do not ask.
 
 ### Remove from Safelist
+
+Requires an Admin token or session; an Operator or Viewer token gets `403`
+(exit code 4).
 
 ```bash
 prefixdctl safelist remove 10.0.0.1/32
