@@ -77,8 +77,8 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
 
       // The form can be open over a page with unsaved changes.
       if (confirmLeave(href)) router.push(href)
-    } catch (e) {
-      const error = e instanceof Error ? e : new Error("Failed to create blackhole")
+    } catch (error_) {
+      const error = error_ instanceof Error ? error_ : new Error("Failed to create blackhole")
       setError(requestOutcomeUnknown(error) ? REQUEST_OUTCOME_UNKNOWN_MESSAGE : apiErrorMessage(error))
     } finally {
       setIsSubmitting(false)

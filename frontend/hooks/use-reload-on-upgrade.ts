@@ -24,9 +24,11 @@ export function useReloadOnUpgrade() {
     const left = new AbortController()
 
     // `performance.now()` is the age of the page, so nothing has to be remembered over the load.
-    const timer = setInterval(async () => {
+    const attempt = async () => {
       if (performance.now() > YOUNG_MS && await reloadWhenUp(left.signal)) clearInterval(timer)
-    }, SETTLED_MS)
+    }
+
+    const timer = setInterval(() => { void attempt() }, SETTLED_MS)
 
     return () => {
       left.abort()

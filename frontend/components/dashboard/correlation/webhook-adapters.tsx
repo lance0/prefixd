@@ -163,8 +163,8 @@ export function WebhookAdaptersEditor({ locked = false }: { locked?: boolean }) 
       )
 
       if (!saved) report()
-    } catch (e) {
-      report(e instanceof Error ? e : new Error("Failed to save"))
+    } catch (error_) {
+      report(error_ instanceof Error ? error_ : new Error("Failed to save"))
     }
   }
 
@@ -421,9 +421,9 @@ function AdapterDialog({
 
     try {
       await onSubmit(form)
-    } catch (e) {
+    } catch (error) {
       // A refused save keeps the editor open with the controller's reasons.
-      setRefused(e instanceof Error ? serverErrors(e) : ["Failed to update webhook adapters"])
+      setRefused(error instanceof Error ? serverErrors(error) : ["Failed to update webhook adapters"])
     }
   }
 
@@ -676,7 +676,7 @@ function FieldMapEditor({
   value: WebhookFieldMap
   onChange: (v: WebhookFieldMap) => void
 }) {
-  const entries: Array<[keyof WebhookFieldMap, string, boolean]> = [
+  const entries: [keyof WebhookFieldMap, string, boolean][] = [
     ["victim_ip", 'REQUIRED; e.g. "$.target.ip"', true],
     ["vector", 'Optional; e.g. "$.alert_type"', false],
     ["timestamp", 'Optional RFC3339 string', false],

@@ -20,7 +20,7 @@ describe("operator evidence formatting", () => {
     expect(formatTimeRemaining("not-a-date", now)).toBe("Unavailable")
   })
 
-  it.each([[0, "0s"], [59, "59s"], [60, "1m"], [3600, "1h 0m"], [86400, "1d 0h"], [-1, "unavailable"], [NaN, "unavailable"]])("formats controller uptime %s", (value, label) => {
+  it.each([[0, "0s"], [59, "59s"], [60, "1m"], [3600, "1h 0m"], [86400, "1d 0h"], [-1, "unavailable"], [Number.NaN, "unavailable"]])("formats controller uptime %s", (value, label) => {
     expect(formatControllerUptime(value)).toBe(label)
   })
 })

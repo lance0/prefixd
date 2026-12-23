@@ -1,5 +1,5 @@
 import * as yaml from "js-yaml"
-import { ApiError } from "@/lib/api"
+import { ApiError, type JsonValue } from "@/lib/api"
 
 export type ConflictReason = "version_changed" | "file_changed" | "restart_required"
 
@@ -18,7 +18,7 @@ export function conflictReasonOf(error: Error): ConflictReason | null {
 
 /** YAML with every field the API sent; null fields, which it sends for unset options, are left out unless preserved. */
 export function toYaml<T>(value: T, { preserveNulls = false }: { preserveNulls?: boolean } = {}): string {
-  return yaml.dump(JSON.parse(JSON.stringify(value, (_key, entry) => preserveNulls ? entry : entry ?? undefined)), { lineWidth: 120, noRefs: true })
+  return yaml.dump(JSON.parse(JSON.stringify(value, (_key, entry: JsonValue | undefined) => preserveNulls ? entry : entry ?? undefined)), { lineWidth: 120, noRefs: true })
 }
 
 export interface DiffLine {

@@ -34,10 +34,10 @@ export function parseDestination(value: string): Destination | null {
       const halves = canonical.split("::")
       const left = halves[0] ? halves[0].split(":") : []
       const right = halves[1] ? halves[1].split(":") : []
-      const groups = halves.length === 1 ? left : [...left, ...Array(8 - left.length - right.length).fill("0"), ...right]
+      const groups = halves.length === 1 ? left : [...left, ...Array<string>(8 - left.length - right.length).fill("0"), ...right]
 
       if (groups.length !== 8) return null
-      bytes = groups.flatMap((group) => [parseInt(group, 16) >> 8, parseInt(group, 16) & 255])
+      bytes = groups.flatMap((group) => [Number.parseInt(group, 16) >> 8, Number.parseInt(group, 16) & 255])
       ipv6 = true
     } catch {
       return null

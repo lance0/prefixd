@@ -884,6 +884,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   standby, `prefixd_flowspec_export_read_errors` no longer stays at 1 or more
   because of an inventory failure; a stored route whose own read failed still
   counts.
+- **Development only: the dashboard is linted with
+  [Cloudflare's shared Oxlint rules](https://github.com/cloudflare/oxlint-config).**
+  `@cloudflare/oxlint-config` 0.3.0 and `tsrs` 7.1.0 replace the vendored
+  anti-slop plugin and `@oxlint/plugins`. `bun run lint` now also uses type
+  information, so it reports promises that nobody handles.
 
 ### Fixed
 

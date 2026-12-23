@@ -42,7 +42,7 @@ describe("browser display timezone", () => {
     const container = document.createElement("div")
     container.innerHTML = renderToString(tree)
     expect(container.textContent).toContain("UTC: 01 Nov 06:30:00 UTC")
-    document.body.appendChild(container)
+    document.body.append(container)
     const onRecoverableError = vi.fn()
     let hydrated: ReturnType<typeof hydrateRoot> | undefined
 

@@ -1,7 +1,8 @@
 "use client"
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from "react"
-import useSWR, { useSWRConfig, type Arguments } from "swr"
+import { useSWRConfig, type Arguments } from "swr"
+import { useSWR } from "@/hooks/use-swr"
 import { toast } from "@/components/ui/toast"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
 import { getNotificationPreferences, invalidateMitigationRequestCache, type NotificationPreferences } from "@/lib/api"
@@ -36,7 +37,8 @@ const WS_TO_ALERT_EVENT = new Map([
 
 /** The resource an SWR key names: a string key itself, or the first element of a tuple key. */
 function swrResource(key: Arguments): string | null {
-  const first: Arguments = Array.isArray(key) ? key[0] : key
+  // SAFETY: an SWR key is a value or a tuple of values.
+  const first = (Array.isArray(key) ? key[0] : key) as Arguments
 
   return first && !(first instanceof Object) ? String(first) : null
 }
@@ -232,7 +234,8 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
         if (wsRef.current !== ws) return
 
         try {
-          const message: WsMessage = JSON.parse(event.data)
+          // SAFETY: only the controller sends on this feed, and it sends text.
+          const message = JSON.parse(event.data as string) as WsMessage
           setLastMessage(message)
 
           const prefs = notifPrefsRef.current
@@ -282,16 +285,16 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
 
             // Invalidate all mitigation-related keys (including those with params)
             refresh((key) => swrResource(key) === "live-rules" || (swrResource(key)?.startsWith("mitigations") ?? false))
-            mutate("stats")
+            void mutate("stats")
           }
 
           if (message.type === "diversion_updated" || message.type === "scrubber_updated") {
-            mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
+            void mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
           }
 
           if (message.type === "operations_incident" && message.incident) {
             const incident = message.incident
-            mutate("health-detail")
+            void mutate("health-detail")
             const raise = operationsToastRaised(operationsCausesRef.current.get(incident.incident_id), incident)
 
             if (incident.status === "resolved") operationsCausesRef.current.delete(incident.incident_id)
@@ -305,15 +308,15 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
               }
             }
           }
-        } catch (e) {
-          console.error("Failed to parse WebSocket message:", e)
+        } catch (error) {
+          console.error("Failed to parse WebSocket message:", error)
         }
       }
 
       ws.onclose = usePolling
       ws.onerror = usePolling
-    } catch (e) {
-      console.error("Failed to create WebSocket:", e)
+    } catch (error) {
+      console.error("Failed to create WebSocket:", error)
       setConnectionState("polling")
       scheduleReconnect()
     }

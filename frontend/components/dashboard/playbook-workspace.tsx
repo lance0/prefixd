@@ -70,11 +70,13 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
     currentRevision: () => draftRevision.current,
   })
 
+  const { close: closeReview } = review
+
   const invalidateCheck = useCallback(() => {
     checkGeneration.current += 1
     setChecking(false)
-    review.close()
-  }, [review.close])
+    closeReview()
+  }, [closeReview])
 
   useReloadBoundary(invalidateCheck)
   const { data: inventory, isLoading } = useConfigInventory()
@@ -89,8 +91,8 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
     setChecking(false)
 
     // An edit supersedes a save review and its confirmation.
-    review.close()
-  }, [review.close])
+    closeReview()
+  }, [closeReview])
 
   useEffect(() => {
     // A reload or another writer supersedes a running check and its confirmation.
@@ -140,16 +142,16 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
           toast.success("Playbooks saved and reloaded")
 
           return { saved: true }
-        } catch (cause) {
-          if (cause instanceof ApiError && cause.code === "takeover_unconfirmed" && cause.observeSwitches) {
+        } catch (error) {
+          if (error instanceof ApiError && error.code === "takeover_unconfirmed" && error.observeSwitches) {
             return {
-              switchReports: cause.observeSwitches,
+              switchReports: error.observeSwitches,
               switchNotice: "What may take over changed before the save. Review the new list and confirm again.",
-              switchError: serverErrors(cause).join("; "),
+              switchError: serverErrors(error).join("; "),
             }
           }
 
-          throw cause
+          throw error
         }
       }
 
@@ -168,14 +170,14 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
 
         try {
           checked = await updatePlaybooks(playbooks, revision, { checkOnly: true })
-        } catch (cause) {
+        } catch (error) {
           if (!current()) return false
 
-          if (await doc.refuse(cause)) return false
+          if (await doc.refuse(error)) return false
 
           if (!current()) return false
 
-          throw cause
+          throw error
         } finally {
           if (token === checkGeneration.current) setChecking(false)
         }

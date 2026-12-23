@@ -59,8 +59,8 @@ async function settleLogout(response: Deferred<Response>, result: Response | Err
     await response.promise.catch(() => {})
   })
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0))
-    await new Promise((resolve) => setTimeout(resolve, 0))
+    await new Promise((resolve) => { setTimeout(resolve, 0) })
+    await new Promise((resolve) => { setTimeout(resolve, 0) })
   })
 }
 

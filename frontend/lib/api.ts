@@ -991,10 +991,9 @@ export interface AddSafelistResponse {
   withdrawal_error?: string
 }
 
-async function fetchApi<T>(endpoint: string, options?: RequestInit): Promise<T> {
+async function fetchApi<T>(endpoint: string, options?: Omit<RequestInit, "headers">): Promise<T> {
   const headers: HeadersInit = {
     "Content-Type": "application/json",
-    ...options?.headers,
   }
 
   const url = `${API_BASE}${endpoint}`
@@ -1469,10 +1468,9 @@ function parseWithdrawalErrorBody(
 }
 
 /** Read a withdrawal response without collapsing status and body into a bare error. */
-async function fetchWithdrawalResponse(endpoint: string, init: RequestInit): Promise<RawWithdrawalResponse> {
+async function fetchWithdrawalResponse(endpoint: string, init: Omit<RequestInit, "headers">): Promise<RawWithdrawalResponse> {
   const headers: HeadersInit = {
     "Content-Type": "application/json",
-    ...init.headers,
   }
 
   let res: Response
@@ -1498,7 +1496,8 @@ async function fetchWithdrawalResponse(endpoint: string, init: RequestInit): Pro
   if (!text.trim()) return { kind: "response", status: res.status, body: undefined }
 
   try {
-    const body: JsonValue = JSON.parse(text)
+    // SAFETY: JSON.parse returns a JSON value; readers check each field.
+    const body = JSON.parse(text) as JsonValue
 
     if (isRecord(body)) checkSession(res.status, body.code)
 
@@ -1686,10 +1685,10 @@ function admissionCandidate(value: JsonValue | undefined): FlowSpecAdmissionPrev
 
   const scope = value.scope
   const action = value.action
-  const scopeKeys = ["dst_prefix", "src_prefix", "protocol", "dst_ports", "src_ports", "fragment", "packet_length", "scope"]
+  const scopeKeys = new Set(["dst_prefix", "src_prefix", "protocol", "dst_ports", "src_ports", "fragment", "packet_length", "scope"])
 
   // A future match component must not be silently dropped from an operator preview.
-  if (Object.keys(scope).some((key) => !scopeKeys.includes(key)) ||
+  if (Object.keys(scope).some((key) => !scopeKeys.has(key)) ||
     Object.keys(action).some((key) => key !== "action_type" && key !== "rate_bps" && key !== "dscp") ||
     !isText(scope.dst_prefix) || (!scope.dst_prefix && !sourceOnly) ||
     !(scope.src_prefix === undefined || scope.src_prefix === null || isText(scope.src_prefix)) ||
@@ -1807,7 +1806,7 @@ async function previewAdmission(path: string, request: FlowSpecAdmissionRequest)
       method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request), signal,
     })
   } catch (error) {
-    if (signal.aborted) throw new Error(REQUEST_TIMEOUT_READ)
+    if (signal.aborted) throw new Error(REQUEST_TIMEOUT_READ, { cause: error })
     throw error
   }
 
@@ -1815,7 +1814,8 @@ async function previewAdmission(path: string, request: FlowSpecAdmissionRequest)
   let result: FlowSpecAdmissionPreview | null = null
 
   try {
-    const value: JsonValue = JSON.parse(body)
+    // SAFETY: JSON.parse returns a JSON value; the parser checks each field.
+    const value = JSON.parse(body) as JsonValue
     result = parseFlowSpecAdmissionPreview(value, response.status)
   } catch {
     // A proxy, authentication boundary or old controller may return plain text.
@@ -1902,7 +1902,7 @@ export async function createMitigation(request: CreateFlowSpecRequest): Promise<
       health = await getHealthDetail()
     } catch (error) {
       const reason = error instanceof Error ? apiErrorMessage(error) : "capability check failed"
-      throw new Error(`Could not check source prefix support: ${reason}`)
+      throw new Error(`Could not check source prefix support: ${reason}`, { cause: error })
     }
 
     if (health.speaker?.capabilities.flowspec_match?.source_prefix !== true) {
