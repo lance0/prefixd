@@ -109,6 +109,16 @@ case "$args" in
             postgres18-data) [[ -z "${FAKE_PG18_VOLUME:-}" ]] || echo "$expected" ;;
         esac ;;
     *" ps "*) [[ -n "${FAKE_STOPPED:-}" ]] || echo 0123456789ab ;;
+    *"exec -T prefixd-rustbgpd bash -c "*|*"exec -T prefixd-gobgp bash -c "*)
+        if [[ -n "${FAKE_HEALTH_STARTING:-}" ]]; then
+            count=0
+            [[ -f "$FAKE_LOG.health" ]] && count=$(<"$FAKE_LOG.health")
+            if (( count < FAKE_HEALTH_STARTING )); then
+                echo $((count + 1)) > "$FAKE_LOG.health"
+                exit 1
+            fi
+        fi
+        exit 0 ;;
     *"operators list"*)
         [[ -z "${FAKE_LIST_FAIL:-}" ]] || { echo "error: database error" >&2; exit 1; }
         if [[ -n "${FAKE_ADMIN:-}" ]]; then
@@ -360,6 +370,17 @@ class Bootstrap(Harness):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.calls("create"), self.calls())
         self.assertEqual(self.files(), [])
+
+    def test_waits_for_controller_liveness_before_reading_the_database(self):
+        result = self.run_script("rustbgpd", health_starting="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        health = [i for i, call in enumerate(calls) if "bash -c" in call]
+        self.assertEqual(len(health), 2, calls)
+        listed = [i for i, call in enumerate(calls) if "operators list" in call]
+        self.assertEqual(len(listed), 1, calls)
+        self.assertLess(health[-1], listed[0], calls)
+        self.assertTrue(all("--profile rustbgpd" in calls[i] for i in health))
 
     def test_second_mint_failure_keeps_the_first_and_a_rerun_finishes(self):
         result = self.run_script("rustbgpd", fail_on="cli")

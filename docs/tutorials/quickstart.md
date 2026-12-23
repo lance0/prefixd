@@ -8,7 +8,11 @@ or JavaScript toolchain is needed. For a production install,
 and pin its image digests before starting. See
 [image publication](../how-to/deployment.md#image-publication-and-selection)
 for the architectures each release publishes. Run commands from the repository
-root.
+root. To follow a released version, check out its tag after cloning
+(`git fetch --tags && git checkout <tag>`); the stack then uses that tag's
+configuration and image pins. On a clean machine, these steps took about two
+minutes from the clone to a rule at the speaker
+([dated run](../reference/qualification/cold-start-2026-12-23.md)).
 
 ## Start and log in
 
@@ -27,9 +31,11 @@ Start the stack:
 ```bash
 docker compose --profile rustbgpd up -d --pull always --no-build
 docker compose --profile rustbgpd ps
-curl http://localhost/v1/health
 scripts/compose-bootstrap.sh rustbgpd
 ```
+
+The script waits until the controller has started, which can take a few
+seconds.
 
 Then open the dashboard at <http://localhost> in a browser, for example with
 `xdg-open http://localhost` on Linux or `open http://localhost` on macOS.
@@ -123,7 +129,9 @@ To rehearse against a stack that already enforces, follow
 
 Set `mode: dry-run` on line 2 of `configs/prefixd.yaml`, then recreate the
 controller so it reads the edited file, wait up to two minutes for it to answer
-`/v1/health`, and confirm the mode before sending anything:
+`/v1/health`, and confirm the mode before sending anything. The recreate
+command pauses for about 5 seconds while the controller runs its configured
+shutdown drain; the wait starts after it returns.
 
 ```bash
 docker compose --profile rustbgpd up -d --no-build --force-recreate --no-deps prefixd-rustbgpd
@@ -347,6 +355,8 @@ docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-gobgp prefixdctl
 
 The rehearsal works the same way, on a fresh stack only: edit
 `configs/prefixd-gobgp.yaml`, recreate `prefixd-gobgp`, and run the CLI there.
+Use `--profile gobgp` and `prefixd-gobgp` wherever the rustbgpd commands above
+name `--profile rustbgpd` and `prefixd-rustbgpd`.
 
 The controller shares GoBGP's network namespace; management listens only on
 `127.0.0.1:50051`. Recreate both together if that namespace owner is recreated:

@@ -192,6 +192,53 @@ async fn udp_ban(app: &Router) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
+async fn manual_preview_creation_and_extension_use_running_timers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = settings(AuthMode::None);
+    settings.mode = prefixd::config::OperationMode::Enforced;
+    settings.timers.min_ttl_seconds = 90;
+    settings.timers.max_ttl_seconds = 900;
+    let f = fixture_at(AuthMode::None, dir.path(), settings);
+    let (_, config, _) = get(&f.app, "/v1/config/settings", &[]).await;
+    for (key, value) in [("min_ttl_seconds", 90), ("max_ttl_seconds", 900)] {
+        assert_eq!(config["settings"]["timers"][key], value);
+        assert!(config["settings"]["guardrails"].get(key).is_none());
+    }
+    let request = |ttl| {
+        json!({"victim_ip":"203.0.113.10", "protocol":"udp", "dst_ports":[53],
+        "action":"discard", "ttl_seconds":ttl, "reason":"manual timer check"})
+    };
+    for path in ["/v1/mitigations/preview", "/v1/mitigations"] {
+        for ttl in [60, 1200] {
+            let (status, body, _, _) = send(&f.app, "POST", path, &[], Some(request(ttl))).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["code"], "ttl_out_of_bounds", "{body}");
+        }
+    }
+    assert_eq!(f.repo.count_active_global().await.unwrap(), 0);
+    let (status, body, _, _) =
+        send(&f.app, "POST", "/v1/mitigations", &[], Some(request(90))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["mitigation_id"].as_str().unwrap();
+    let path = format!("/v1/mitigations/{id}/extend");
+    let saved = f.repo.get_mitigation(id.parse().unwrap()).await.unwrap();
+    for ttl in [60, 1200, 900] {
+        let input = json!({"ttl_seconds":ttl, "reason":"timer check"});
+        let (status, body, _, _) = send(&f.app, "POST", &path, &[], Some(input)).await;
+        if ttl == 900 {
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["extended"], true);
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["code"], "ttl_out_of_bounds");
+            assert_eq!(
+                f.repo.get_mitigation(id.parse().unwrap()).await.unwrap(),
+                saved
+            );
+        }
+    }
+}
+#[tokio::test]
 async fn incompatible_startup_ttls_leave_admission_guarded_and_show_in_health() {
     let mut warnings = Vec::new();
     for (ttl, lifetime, code, setting) in [
@@ -206,7 +253,6 @@ async fn incompatible_startup_ttls_leave_admission_guarded_and_show_in_health() 
         let dir = tempfile::tempdir().unwrap();
         let mut settings = settings(AuthMode::None);
         settings.mode = prefixd::config::OperationMode::Enforced;
-        settings.guardrails.max_ttl_seconds = None;
         settings.guardrails.max_lifetime_seconds = lifetime;
         let mut books =
             prefixd::config::Playbooks::from_yaml(include_str!("../configs/playbooks.yaml"))
@@ -227,6 +273,73 @@ async fn incompatible_startup_ttls_leave_admission_guarded_and_show_in_health() 
 }
 
 #[tokio::test]
+async fn removed_ttl_overrides_block_startup_check_and_atomic_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prefixd.yaml");
+    let settings = settings(AuthMode::None);
+    common::reload::complete(dir.path(), &settings);
+    let clean = std::fs::read_to_string(&path).unwrap();
+    let f = fixture_at(AuthMode::None, dir.path(), settings);
+    let mut changed = common::test_playbooks();
+    changed.playbooks[0].steps[0].ttl_seconds = 150;
+    std::fs::write(
+        dir.path().join("playbooks.yaml"),
+        serde_saphyr::to_string(&changed).unwrap(),
+    )
+    .unwrap();
+    for keys in [
+        "min_ttl_seconds: 30",
+        "max_ttl_seconds: 900",
+        "min_ttl_seconds: 30\n  max_ttl_seconds: 1800",
+        "min_ttl_seconds: 60\n  max_ttl_seconds: 900",
+        "max_ttl_seconds: secret-canary",
+        // A sequence key in unrelated YAML cannot hide the old limit.
+        "max_ttl_seconds: 900\n  metadata: {[a, b]: true}",
+    ] {
+        let yaml = clean.replace("guardrails:", &format!("guardrails:\n  {keys}"));
+        std::fs::write(&path, yaml).unwrap();
+        let refused = |message: &str| {
+            for key in ["min_ttl_seconds", "max_ttl_seconds"] {
+                let hint = format!("remove `guardrails.{key}`: move its value to `timers.{key}`");
+                assert_eq!(message.contains(&hint), keys.contains(key), "{message}");
+            }
+            assert!(!message.contains("secret-canary"));
+        };
+        for args in [None, Some("--check")] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_prefixd"))
+                .args(args)
+                .arg("--config")
+                .arg(dir.path())
+                .env_remove("DATABASE_URL")
+                .output()
+                .unwrap();
+            assert!(!output.status.success());
+            refused(&String::from_utf8_lossy(&output.stderr));
+        }
+        // The controller logs the detailed refusal. The HTTP response never
+        // echoes loader text for a file that can contain secrets.
+        refused(&f.state.reload_config().await.unwrap_err().to_string());
+        let (status, body, text, _) = send(&f.app, "POST", "/v1/config/reload", &[], None).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+        assert_eq!(body["code"], "config_invalid");
+        assert_eq!(
+            body["error"],
+            "reload failed: prefixd.yaml is invalid; running configuration unchanged; see controller log"
+        );
+        assert_eq!(
+            f.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
+            120
+        );
+    }
+    std::fs::write(path, clean).unwrap();
+    reload_ok(&f.app).await;
+    assert_eq!(
+        f.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
+        150
+    );
+}
+
+#[tokio::test]
 async fn incompatible_ttl_never_replaces_running_playbooks() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("playbooks.yaml");
@@ -243,7 +356,7 @@ async fn incompatible_ttl_never_replaces_running_playbooks() {
         body["check_only"] = json!(check);
         let (status, _, text, _) = send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
-        assert!(text.contains("guardrails.max_ttl_seconds 1800 (running limit; a change in prefixd.yaml needs a restart)"), "{text}");
+        assert!(text.contains("timers.max_ttl_seconds 1800 (running limit; a change in prefixd.yaml needs a restart)"), "{text}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);
     }
@@ -259,7 +372,7 @@ async fn incompatible_ttl_never_replaces_running_playbooks() {
             "with limits from prefixd.yaml on disk",
         ),
     ] {
-        settings.guardrails.max_ttl_seconds = Some(cap);
+        settings.timers.max_ttl_seconds = cap;
         std::fs::write(
             dir.path().join("prefixd.yaml"),
             serde_saphyr::to_string(&settings).unwrap(),
@@ -268,7 +381,7 @@ async fn incompatible_ttl_never_replaces_running_playbooks() {
         std::fs::write(&path, serde_saphyr::to_string(&books).unwrap()).unwrap();
         let (status, _, text, _) = send(&fixture.app, "POST", "/v1/config/reload", &[], None).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
-        assert!(text.contains("guardrails.max_ttl_seconds"), "{text}");
+        assert!(text.contains("timers.max_ttl_seconds"), "{text}");
         assert!(text.contains(source), "{text}");
         assert_eq!(text.contains("running limit;"), cap == 2100, "{text}");
         assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);

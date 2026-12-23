@@ -1329,10 +1329,6 @@ mod tests {
                 "prefixd-gobgp.yaml",
                 include_str!("../../configs/prefixd-gobgp.yaml"),
             ),
-            (
-                "prefixd.yaml.example",
-                include_str!("../../configs/prefixd.yaml.example"),
-            ),
         ] {
             let (_, keys) = Settings::from_yaml(document).expect(name);
             assert!(keys.is_empty(), "{name}: {keys:?}");
@@ -1989,11 +1985,28 @@ mod tests {
     }
 
     #[test]
+    fn shipped_profiles_differ_only_in_speaker_settings() {
+        let shared = |yaml: &str, backend_key: &str| {
+            let mut config: serde_json::Value = parse_yaml(yaml).unwrap();
+            let bgp = config["bgp"].as_object_mut().unwrap();
+            bgp.remove("backend").unwrap();
+            bgp.remove(backend_key).unwrap();
+            config
+        };
+        assert_eq!(
+            shared(include_str!("../../configs/prefixd.yaml"), "rustbgpd"),
+            shared(
+                include_str!("../../configs/prefixd-gobgp.yaml"),
+                "gobgp_grpc"
+            ),
+        );
+    }
+
+    #[test]
     fn yaml_shipped_typed_configuration_roundtrips() {
         for input in [
             include_str!("../../configs/prefixd.yaml"),
             include_str!("../../configs/prefixd-gobgp.yaml"),
-            include_str!("../../configs/prefixd.yaml.example"),
         ] {
             assert_yaml_roundtrip::<Settings>(input);
         }

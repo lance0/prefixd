@@ -372,7 +372,7 @@ async fn static_refusals_and_prefix_conflict() {
     let f = loaded(|s, _| {
         s.guardrails.allow_detector_prefix = true;
         s.guardrails.detector_prefix_sources = vec!["sample".into()];
-        s.guardrails.min_ttl_seconds = Some(180);
+        s.timers.min_ttl_seconds = 180;
     });
     let host = preview(&f, &sample()).await;
     assert_eq!(host["policy"]["status"], "selected");
@@ -555,6 +555,24 @@ fn checks(report: &Value) -> Vec<(&str, Option<&str>)> {
 async fn ban_route(f: &Fixture, mut event: Value, status: StatusCode) -> Value {
     event["timestamp"] = json!(chrono::Utc::now());
     post(f, "/v1/events", event, status).await
+}
+
+#[tokio::test]
+async fn timer_bounds_apply_to_every_rule_in_preview_and_ingest() {
+    let _guard = METRICS_TEST_LOCK.lock().await;
+    for ttl in [60, 1200] {
+        let f = loaded(|s, books| {
+            s.timers.min_ttl_seconds = 90;
+            s.timers.max_ttl_seconds = 900;
+            books.playbooks[1].steps[0].ttl_seconds = ttl;
+        });
+        let event = json!({"source":"sample","vector":"udp_amplification","victim_ip":VICTIM,"top_src_ports":[53]});
+        let report = preview(&f, &event).await;
+        assert_eq!(checks(&report), [("refused", Some("ttl_out_of_bounds")); 2]);
+        let answer = ban_route(&f, event, StatusCode::UNPROCESSABLE_ENTITY).await;
+        assert_eq!(answer["code"], "ttl_out_of_bounds");
+        assert!(rows(&f).await.is_empty());
+    }
 }
 
 #[tokio::test]

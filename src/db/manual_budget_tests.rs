@@ -37,7 +37,7 @@ fn manual_settings() -> Settings {
     .unwrap();
     settings.safelist.prefixes.clear();
     settings.guardrails.dst_prefix_minlen = 22;
-    settings.guardrails.min_ttl_seconds = Some(1);
+    settings.timers.min_ttl_seconds = 1;
     settings.guardrails.allow_src_prefix_match = true;
     settings.quotas.max_new_per_minute = 100;
     settings.blackhole.enabled = true;

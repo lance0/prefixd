@@ -86,11 +86,14 @@ Upgrade the controller before relying on confirmation in the dashboard or
 entries too. Startup warns but still loads a valid empty inventory.
 
 Alert on exit 12 from `prefixdctl reload` or `prefixdctl safelist add`, or
-HTTP `409 protection_loss_unconfirmed`. Check the [affected addresses and
-customers](../reference/configuration.md#protection-loss) before using the
-printed retry command. Do not feed the digest back automatically. If a
-reload was unintended, repair the files **before restarting**. The running
-configuration stayed unchanged, but a restart reads the edited files.
+HTTP `409 protection_loss_unconfirmed`. Both commands require an Admin token
+or session; the `.prefixd/cli.token` that `scripts/compose-bootstrap.sh` writes
+is an Operator token and gets `403` (exit code 4), not exit 12. Check the
+[affected addresses and customers](../reference/configuration.md#protection-loss)
+before using the printed retry command. Do not feed the digest back
+automatically. If a reload was unintended, repair the files **before
+restarting**. The running configuration stayed unchanged, but a restart reads
+the edited files.
 
 Check every POP sharing the database before adding a safelist entry. The
 entry applies to all of them, but the estimate uses only the local inventory.
@@ -118,8 +121,13 @@ initial delay. Rate-limit responses wait at least one second even with
 `flock` and `sha256sum` and [prepare the runtime directory and log](detectors/fastnetmon.md#installation)
 for the service account before relying on
 [long retries](detectors/fastnetmon.md#delivery-during-a-restart).
-Monitor `short delivery` and budget errors. Overflow still gets up to three
-attempts. `logger` is optional for delivery. Wanguard does not
+The script now waits for earlier unbans at the same address, even across
+directions. Overflow limits HTTP attempts, not the wait for earlier reports.
+If ordering is unavailable or the budget expires before the first attempt,
+the script warns and tries a ban once, but refuses an unban. Monitor
+`short delivery`, `sending one unordered ban` and delivery errors. Compare
+the detector's ban list with active rules after any unordered or failed delivery.
+`logger` is optional for delivery. Wanguard does not
 retry: check active anomalies after the restart.
 
 ## Safelist on takeover
@@ -287,6 +295,13 @@ the remaining lease. `remaining_seconds` is an estimate, not a guarantee;
 not just a live session. The default 60-second lease renews about every 20
 seconds, so only about 40 seconds may remain when you begin.
 
+[Migration lock waits](#database-schema-version-and-downgrade) alone can
+outlast that lease. On the upgrade from 0.30.0, migrations 030, 032 and 033
+need `ACCESS EXCLUSIVE` on `events`, `mitigations` and `signal_groups`,
+respectively. With one contested lock per migration and success late on each
+fifth attempt, waits and backoff together can approach 52.5 seconds, before
+DDL execution or the separate wait for the migration advisory lock.
+
 If time is short or unknown, postpone and resume inputs on the old stack.
 If the lease lapses, rustbgpd removes
 the rules until prefixd restores still-eligible intent. A rule past its TTL
@@ -351,6 +366,49 @@ to a fresh database.** The old binary refuses schema 35. A restore can
 reactivate rules withdrawn after the dump and lose newer pauses and token
 revocations. [Isolate detectors and reconcile against the speaker before
 reconnecting](#schema-029-is-one-way).
+
+To restore that backup with Compose, stop every controller and restore the
+dump into a fresh database on the running server. Include any override files
+the deployment uses before `docker-compose.restore.yml` in `COMPOSE_FILE`
+(omit `docker-compose.override.yml` when the deployment has none). For GoBGP,
+use `prefixd-gobgp` instead of `prefixd-rustbgpd` in the override and
+commands.
+
+```bash
+dc exec -T postgres createdb -U prefixd prefixd_restored &&
+dc exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U prefixd -d prefixd_restored \
+  < "$backup/final.sql" &&
+dc exec -T postgres psql -X -U prefixd -d prefixd_restored \
+  -c 'SELECT max(version) AS schema FROM schema_migrations'
+```
+
+Expect schema **28**; drop `prefixd_restored` and restore again if it differs.
+Put back the configuration saved before the upgrade, including the named
+volume. The older controller refuses alert events it does not know, such as
+`event.not_owned`. Write the older images and the restored connection string into
+`docker-compose.restore.yml`, then start the older controller and dashboard
+without touching the migrated database or the speaker:
+
+```yaml
+services:
+  prefixd-rustbgpd:
+    image: ghcr.io/lance0/prefixd:0.30.0
+    environment:
+      DATABASE_URL: postgres://prefixd:${POSTGRES_PASSWORD}@postgres:5432/prefixd_restored
+  dashboard:
+    image: ghcr.io/lance0/prefixd-dashboard:0.30.0
+```
+
+```bash
+export COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.restore.yml
+dc up -d --no-deps --no-build --wait --wait-timeout 90 prefixd-rustbgpd &&
+dc up -d --no-deps --no-build dashboard
+```
+
+Verify readiness, schema 28, tokens, login, alert configuration, dashboard and
+the active rule IDs, deadlines and speaker routes against the saved database
+before reconnecting detectors. Before the next upgrade attempt, decide which
+database to keep and remove `docker-compose.restore.yml` from `COMPOSE_FILE`.
 
 ### Update the clients
 
@@ -623,6 +681,30 @@ withdrawn rules or lose pending deletions.
 
 ## After 0.30.0
 
+### FlowSpec TTL bounds
+
+In `prefixd.yaml`, move `guardrails.min_ttl_seconds` and
+`guardrails.max_ttl_seconds` to `timers`. Replace the matching timer value
+with the old override, which took precedence. Leave the other timer alone
+if only one bound was overridden. Delete both old keys, even if the values
+already match. For example, if the timer maximum was 1800 and the override
+was 900, set `max_ttl_seconds: 900` under `timers`.
+
+Startup, `prefixd --check` and reload refuse either old key rather than
+silently changing the limits. A refused reload leaves the running configuration
+unchanged. The HTTP 422 response points to the controller log, which names
+each old key and its replacement without printing values.
+Run `prefixd --check --config /etc/prefixd` before restarting.
+Upgrade the dashboard with the controller and read the bounds from `timers`
+in `GET /v1/config/settings`. The separate `blackhole.max_ttl_seconds` and
+`guardrails.max_lifetime_seconds` limits have not moved.
+
+For new installations, use `configs/prefixd.yaml` instead of the removed
+`prefixd.yaml.example`. **Set `mode: dry-run` before starting a trial.**
+The Compose file's main configuration uses enforced mode, leases FlowSpec
+rules and sets `http.secure_cookies: false` for plain HTTP. Remove that
+cookie setting when serving the dashboard over HTTPS.
+
 ### Customer policy profiles
 
 Remove `policy_profile` from each customer in `inventory.yaml`. The setting
@@ -702,7 +784,7 @@ them at runtime has no effect. No Compose changes are required.
 Upgrade the controller before using the new [audit filters](../reference/api.md#list-audit-entries)
 with `prefixdctl audit list`. Older controllers ignore unknown filters and
 can return more entries than requested.
-Allow two additional database connections per controller for audit searches.
+Include searches and observations in the [PostgreSQL connection budget](../reference/configuration.md#postgresql-connection-budget).
 Handle `503` by retrying later with a narrower time range.
 
 [Reinstall the bundled script](detectors/fastnetmon.md#installation) on each
@@ -785,6 +867,11 @@ with mode `0600`, preserve an existing file's mode, keep a new file at `0600`,
 and replace a `.bak` copy through a private temporary file without changing
 the old backup in place. A save makes the controller's user the file owner
 and its primary group the group owner unless the directory is setgid.
+
+On Compose, `/etc/prefixd` is the `prefixd-config` named volume and
+`prefixd.yaml` is the bind-mounted `configs/prefixd.yaml`; run the inspection
+inside the controller (`dc exec prefixd-rustbgpd stat ...`) and set the
+volume directory's group and setgid bit from a container that mounts it.
 
 Inspect existing files and backups on every controller, then preserve
 operator group access by setting the config directory's group and setgid bit:
@@ -1116,9 +1203,8 @@ The table stays empty until a playbook observes. Then prefixd
 [keeps up to 200,000 rows and 30 days](../reference/configuration.md#observe-a-playbook-before-enforcing-it)
 for each POP, which takes up to about 400 MB.
 
-Each controller can now open **two more PostgreSQL connections** than
-`storage.max_connections` plus its fence connection. They are named
-`prefixd-observe`. Check the limit of the server or pooler before the upgrade.
+Check the server or pooler limit against the [combined connection budget](../reference/configuration.md#postgresql-connection-budget)
+before upgrading. Observations and audit searches use separate pools.
 
 ### Playbooks that only observe
 
@@ -3717,10 +3803,13 @@ For any other release that adds a migration:
   backup, below, not starting the previous binary against the migrated
   database.
 
-A migration waits at most 2 seconds per attempt for its table locks, so queries
-queued behind its `ACCESS EXCLUSIVE` request wait a bounded time. After 5
-attempts with backoff, about 20 seconds, it rolls back and the start fails with
-the migration's version and name. A long transaction holding a lock on a table
+The controller allows 300 seconds to acquire the migration advisory lock.
+Each migration then has a 2-second timeout **per lock acquisition**, not per
+file. A lock timeout rolls back that attempt. With one blocked lock per
+attempt, five attempts can spend 10 seconds waiting plus just under 7.5
+seconds in backoff. Multiple locks and execution time can add more. A fifth
+timeout stops startup with the migration's version and name. A long
+transaction holding a lock on a table
 that the migration's file under `migrations/` alters is the usual cause. This
 query lists the sessions holding table locks, oldest transaction first, and
 works after the start has failed:

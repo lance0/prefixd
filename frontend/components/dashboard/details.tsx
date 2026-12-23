@@ -209,6 +209,19 @@ export function Statement({ icon, lead, rest }: { icon: ReactNode; lead: ReactNo
   )
 }
 
+/** What the page says about the address in its search box. It stands there before it has something to say, so that a screen reader hears it. */
+export function Answer({ children }: { children: ReactNode }) {
+  return <div role="status" className="grid gap-2 rounded-xl border bg-card px-4 py-3.5 empty:hidden">{children}</div>
+}
+
+/** Below an answer from a list that could not be read again. */
+export const OldAnswer = () => <p className="pl-6.5 text-pretty text-warning">This is from an earlier read, so it can have changed.</p>
+
+/** The links below an answer. */
+export function AnswerLinks({ children }: { children: ReactNode }) {
+  return <p className="flex flex-wrap gap-x-5 gap-y-1 pl-6.5">{children}</p>
+}
+
 export function Fact({ icon: Icon, label, children }: { icon: LucideIcon; label: string; children: ReactNode }) {
   return (
     <div className="grid grid-cols-[7.5rem_1fr] items-start gap-3 py-1.5">
