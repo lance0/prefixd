@@ -4148,10 +4148,10 @@ async fn test_mitigation_cursor_rejects_invalid_superseded_and_oversized_values(
     let timestamp = "2026-10-18T12:00:00Z";
     let id = "00000000-0000-0000-0000-000000000001";
     let encode = |value: &str| URL_SAFE_NO_PAD.encode(value.as_bytes());
-    // Chrono accepts RFC 3339 fractions beyond nanoseconds and ignores the extra zeros.
-    // These otherwise valid payloads isolate the encoded-input length guard.
-    let boundary_timestamp = format!("2026-10-18T12:00:00.{}Z", "0".repeat(35));
-    let oversized_timestamp = format!("2026-10-18T12:00:00.{}Z", "0".repeat(36));
+    // The parser ignores a zone name after the offset. These otherwise valid
+    // payloads isolate the encoded-input length guard.
+    let boundary_timestamp = format!("{timestamp}[{}]", "A".repeat(34));
+    let oversized_timestamp = format!("{timestamp}[{}]", "A".repeat(35));
     for value in [&boundary_timestamp, &oversized_timestamp] {
         assert_eq!(
             value.parse::<jiff::Timestamp>().unwrap(),

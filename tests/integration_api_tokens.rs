@@ -928,8 +928,9 @@ async fn token_management_needs_an_admin_session() {
     // An expiry beyond the cap is a validation error, and one outside the
     // timestamp range is a client error; neither panics.
     for (expires_at, expected) in [
-        ("9999-12-31T00:00:00Z", StatusCode::BAD_REQUEST),
-        ("+262142-12-31T23:59:59Z", StatusCode::BAD_REQUEST),
+        ("9999-12-30T22:00:00Z", StatusCode::BAD_REQUEST),
+        ("9999-12-31T00:00:00Z", StatusCode::UNPROCESSABLE_ENTITY),
+        ("+262142-12-31T23:59:59Z", StatusCode::UNPROCESSABLE_ENTITY),
         ("+999999-01-01T00:00:00Z", StatusCode::UNPROCESSABLE_ENTITY),
     ] {
         let (status, _, body) = send(
@@ -2549,7 +2550,7 @@ async fn rotate_token_requires_an_explicit_expiry_and_forbids_binding_overrides(
     for body in [
         json!({"name":"Bad-Name","expires_at":null}),
         json!({"name":"new","expires_at":"2000-01-01T00:00:00Z"}),
-        json!({"name":"new","expires_at":"9999-12-31T00:00:00Z"}),
+        json!({"name":"new","expires_at":"9999-12-30T00:00:00Z"}),
     ] {
         assert_eq!(
             rotate(&f.app, "old", &headers, &body).await.0,

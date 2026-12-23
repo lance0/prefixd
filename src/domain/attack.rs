@@ -205,10 +205,17 @@ impl AttackPolicy {
         SignedDuration::from_secs(age.police.max(age.discard).into())
     }
 
+    /// When `row` closes if no end arrives. A time that cannot be held is one that
+    /// never comes.
+    pub fn closes_at(&self, row: &AttackRow) -> Timestamp {
+        let limit = row.ingested_at.checked_add(self.max_age);
+        limit.unwrap_or(Timestamp::MAX)
+    }
+
     /// The end that `row` reached but may not have stored yet. An attack whose
     /// source is off is ended even if nothing ever stores it.
     pub fn due_end(&self, row: &AttackRow, now: Timestamp) -> Option<AttackEnding> {
-        let limit = row.ingested_at + self.max_age;
+        let limit = self.closes_at(row);
         let (end, at) = if row.ended_at.is_some() {
             return None;
         } else if limit <= now {
@@ -288,7 +295,7 @@ impl AttackView {
             rules_refused: row.rules_refused,
             rules_live: row.rules_live,
             rule_expires_at: row.live_until,
-            closes_at: row.ingested_at + policy.max_age,
+            closes_at: policy.closes_at(&row),
             ended_at,
             ended_by,
         })
@@ -354,6 +361,22 @@ mod tests {
             assert_eq!(row.coverage(), coverage, "{outcome:?}");
             assert_eq!(row.needs_attention(), attention, "{outcome:?}");
         }
+    }
+
+    #[test]
+    fn an_attack_at_the_last_possible_time_stays_open() {
+        let policy = AttackPolicy {
+            mode: OperationMode::Enforced,
+            max_age: SignedDuration::from_hours(1),
+            sources: ["fastnetmon".to_string()].into(),
+        };
+        let mut last = row(EventOutcome::Mitigated, 1, 1, 0);
+        last.ingested_at = "9999-12-30T21:59:59Z".parse().unwrap();
+        let now = last.ingested_at;
+        assert_eq!(policy.due_end(&last, now), None);
+        let view = AttackView::new(last, &policy, &HashSet::new(), now).unwrap();
+        assert_eq!(view.state, AttackState::Open);
+        assert_eq!(view.closes_at, Timestamp::MAX);
     }
 
     #[test]
