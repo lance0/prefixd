@@ -2,10 +2,13 @@
 
 import { useCallback, useMemo, useState } from "react"
 import { usePathname, useSearchParams } from "next/navigation"
+import { searchProblem } from "@/lib/search-text"
 
 export interface UrlFilters<K extends string> {
   /** The value of each filter; "" is not set. */
   values: Record<K, string>
+  /** Why nothing can be shown for these values, or null. The page then asks for nothing and shows no rows, because leaving the filter out would show more than the address says. */
+  refusal: string | null
   /** At least one filter differs from how the page opens. */
   isFiltered: boolean
   /** Changes some filters. `isStep` false replaces the last step of the history, for a word that is still being typed. */
@@ -22,16 +25,18 @@ export interface UrlFilters<K extends string> {
 /**
  * The filters of a list and the open item in the address of the page, so that
  * a reload, a link and Back have them. `defaults` are left out of the address;
- * a filter without one is "". Give `names` and `defaults` as constants.
+ * a filter without one is "". `choices` are all values of a filter that the page
+ * itself works out; the controller refuses what it does not know. Give all three
+ * as constants.
  *
  * Next.js syncs the history with `useSearchParams`, so nothing here loads a route.
  */
-export function useUrlFilters<K extends string>(names: readonly K[], defaults: Partial<Record<K, string>> = NO_DEFAULTS): UrlFilters<K> {
+export function useUrlFilters<K extends string>(names: readonly K[], defaults: Partial<Record<K, string>> = NO_DEFAULTS, choices: Partial<Record<K, readonly { value: string }[]>> = NO_DEFAULTS): UrlFilters<K> {
   const params = useSearchParams()
   const pathname = usePathname()
 
   // SAFETY: it has every name as a key.
-  const values = useMemo(() => Object.fromEntries(names.map((name) => [name, params.get(name) ?? defaults[name] ?? ""])) as Record<K, string>, [names, defaults, params])
+  const values = useMemo(() => Object.fromEntries(names.map((name) => [name, params.get(name) || (defaults[name] ?? "")])) as Record<K, string>, [names, defaults, params])
 
   const write = useCallback((changes: Partial<Record<string, string | null>>, isStep: boolean) => {
     // Not from the last render, which can be older than the last change.
@@ -64,7 +69,12 @@ export function useUrlFilters<K extends string>(names: readonly K[], defaults: P
 
   const select = useCallback((id: string | null) => write({ id }, false), [write])
 
+  const unknown = names.find((name) => choices[name]?.every(({ value }) => value !== values[name]))
+  const search = names.find((name) => name === "q")
+  const problem = search === undefined ? null : searchProblem(values[search])
+
   return {
+    refusal: problem ?? (unknown === undefined ? null : `The address of this page has “${values[unknown]}” for the filter “${unknown}”, which is not one of its choices.`),
     values, change, clear, cleared, select, selected: params.get("id"),
     isFiltered: names.some((name) => values[name] !== (defaults[name] ?? "")),
   }

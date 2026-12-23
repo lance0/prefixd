@@ -136,7 +136,9 @@ function parseTakeover(value: JsonValue | undefined): ObserveSwitchTakeover | nu
 }
 
 function parseSwitchedRule(value: JsonValue | undefined): SwitchedRule | null {
-  if (!isRecord(value) || !isText(value.mitigation_id) || !isText(value.victim_ip) || !isText(value.action_type) || !isText(value.expires_at)) return null
+  if (!isRecord(value) || !isText(value.mitigation_id) || !isText(value.victim_ip) || !isText(value.expires_at)) return null
+
+  if (value.action_type !== "police" && value.action_type !== "discard" && value.action_type !== "mark" && value.action_type !== "blackhole") return null
 
   if (value.rate_bps !== null && !isWholeNumber(value.rate_bps)) return null
 
@@ -320,7 +322,7 @@ export class ApiError extends Error {
 }
 
 export const STANDBY_MESSAGE =
-  "Controller standby. This controller cannot change mitigations; retry against the active controller."
+  "Controller standby. This controller cannot change rules; retry against the active controller."
 
 export const FENCE_LOST_MESSAGE =
   "Controller lost the fence for this request; retry against the active controller."
@@ -834,13 +836,6 @@ export async function checkWithdrawalById(id: string): Promise<WithdrawalRead> {
   }
 }
 
-export interface PaginatedResponse<T> {
-  count: number
-  next_cursor: string | null
-  has_more: boolean
-  items: T[]
-}
-
 export interface Event {
   event_id: string
   external_event_id: string | null
@@ -866,6 +861,20 @@ export interface Event {
   port_coverage?: { omitted: number[]; refused: number[]; unknown: number[]; port_zero_reported?: boolean } | null
   /** What the detector sent beside the fields above. `_prefixd` is the controller's own. */
   raw_details?: JsonValue
+  /** The attack that this ban opened. Null for none, absent from older controllers. */
+  attack?: Attack | null
+}
+
+export interface Attack {
+  state: "open" | "ended" | "unknown"
+  /** Absent once ended. */
+  coverage?: "all" | "some" | "none" | "unknown"
+  rules_refused: number
+  rules_live: number
+  rule_expires_at?: string
+  closes_at: string
+  ended_at?: string
+  ended_by?: string
 }
 
 export interface EventDirection {
@@ -888,7 +897,7 @@ export function eventDirection({ raw_details: raw }: Pick<Event, "raw_details">)
 export const EVENT_OUTCOMES = [
   "mitigated", "extended", "dry_run", "guardrail_rejected", "safelisted", "no_playbook",
   "not_owned", "outgoing_only", "awaiting_corroboration", "conflict", "failed", "withdrawn",
-  "no_active_mitigation", "unban_deferred", "paused", "not_recorded",
+  "no_active_mitigation", "attack_already_ended", "unban_deferred", "paused", "not_recorded",
 ] as const
 
 export type EventOutcome = (typeof EVENT_OUTCOMES)[number]
@@ -1432,7 +1441,7 @@ export interface SpeakerRoutesResponse {
 }
 
 /**
- * Never shares an in-flight read: the evidence ladder stamps each read with its
+ * Never shares an in-flight read: the evidence for rules stamps each read with its
  * start time, and a shared older request would carry a later stamp.
  */
 export async function getSpeakerRoutes(): Promise<SpeakerRoutesResponse> {
@@ -2182,25 +2191,6 @@ export async function bulkWithdrawMitigations(ids: string[], reason: string): Pr
   return { outcome: "unknown", error: withdrawalUnknownOutcomeMessage(ids.length) }
 }
 
-export interface BulkAcknowledgeResult {
-  mitigation_id: string
-  status: string
-  error?: string
-}
-
-export interface BulkAcknowledgeResponse {
-  acknowledged: number
-  failed: number
-  results: BulkAcknowledgeResult[]
-}
-
-export async function bulkAcknowledgeMitigations(ids: string[]): Promise<BulkAcknowledgeResponse> {
-  return fetchApi<BulkAcknowledgeResponse>("/v1/mitigations/acknowledge", {
-    method: "POST",
-    body: JSON.stringify({ mitigation_ids: ids }),
-  })
-}
-
 export interface EventsResponse {
   events: Event[]
   count: number
@@ -2214,6 +2204,8 @@ export interface EventQuery {
   vector?: string
   /** Comma-separated outcomes. */
   outcome?: string
+  /** Only open attacks, by comma-separated coverage. */
+  attack?: string
   limit?: number
   cursor?: string
   start?: string
@@ -2231,7 +2223,7 @@ export async function getEvents(params?: EventQuery): Promise<EventsResponse> {
 
   if (params?.end) searchParams.set("end", params.end)
 
-  for (const name of ["q", "source", "vector", "outcome"] as const) {
+  for (const name of ["q", "source", "vector", "outcome", "attack"] as const) {
     if (params?.[name] !== undefined) searchParams.set(name, params[name])
   }
 
@@ -2515,6 +2507,8 @@ export interface ReloadResponse {
   observe_switches?: ObserveSwitchReport[]
   /** The file moved several playbooks or also changed others, so the switch list may be incomplete. */
   observe_switches_incomplete?: boolean
+  /** Limit issues the next start would only warn about. */
+  warnings?: string[]
   /** Address and customer protection counts for the applied reload; absent from older controllers. */
   protection?: ProtectionLossImpact
   timestamp: string
@@ -2587,6 +2581,8 @@ export function reloadStatus(outcome: ReloadResponse | Error): ReloadStatus {
   const notes: string[] = []
 
   if (outcome.restart_required.length > 0) notes.push(`restart required for ${outcome.restart_required.join(", ")}`)
+
+  for (const warning of outcome.warnings ?? []) notes.push(warning)
 
   const switches = outcome.observe_switches ?? []
 
@@ -2875,7 +2871,7 @@ export interface ObserveSwitchTakeover {
 export interface SwitchedRule {
   mitigation_id: string
   victim_ip: string
-  action_type: string
+  action_type: Mitigation["action_type"]
   rate_bps: number | null
   expires_at: string
 }
@@ -2907,6 +2903,8 @@ export interface ConfigPlaybooksResponse {
   revision: string
   /** Present when the save or check moves an enforced playbook to observe. */
   observe_switches?: ObserveSwitchReport[]
+  /** Limit issues that only warn, such as unreadable next-start limits. */
+  warnings?: string[]
 }
 
 // Editors save against these answers, so a read must not join one that started before a save.
@@ -3282,6 +3280,8 @@ export interface SourceConfig {
   confidence_mapping: Record<string, number>
   mode?: SourceMode
   match_dimensions?: MatchDimension[]
+  /** The source reports the end of each attack. Missing or null means off. */
+  reports_end?: boolean | null
 }
 
 export interface WebhookFieldMap {
@@ -3334,12 +3334,6 @@ export interface CorrelationConfigResponse {
 
 export async function getCorrelationConfigResponse(): Promise<CorrelationConfigResponse> {
   return fetchApi<CorrelationConfigResponse>("/v1/config/correlation", UNSHARED)
-}
-
-export async function getCorrelationConfig(): Promise<CorrelationConfig> {
-  const resp = await getCorrelationConfigResponse()
-
-  return resp.config
 }
 
 export async function updateCorrelationConfig(config: CorrelationConfig, revision: string): Promise<CorrelationConfigResponse> {

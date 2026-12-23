@@ -6,6 +6,7 @@ use axum::http::{Request, StatusCode};
 use tower::ServiceExt;
 
 use common::TestContext;
+use common::postgres_server::EVENT_WAIT;
 use prefixd::clock::Clock;
 use prefixd::domain::MitigationStatus;
 
@@ -194,7 +195,7 @@ async fn test_safelist_prefix_overlap_postgres_mock_parity() {
 async fn test_cli_operator_list_matches_shipped_schema() {
     async fn list(ctx: &TestContext, format: &str) -> String {
         let output = tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            EVENT_WAIT,
             tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
                 .args(["--format", format, "operators", "list"])
                 .env(
@@ -207,7 +208,7 @@ async fn test_cli_operator_list_matches_shipped_schema() {
                 .output(),
         )
         .await
-        .expect("CLI operator list completes within 15 seconds")
+        .expect("CLI operator list completes")
         .expect("run CLI operator list");
         assert!(
             output.status.success(),
@@ -1718,6 +1719,7 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         raw_details: None,
         outcome: Default::default(),
         ban_admission_pop: None,
+        attack_mode: None,
     };
 
     let event_two = AttackEvent {
@@ -1738,6 +1740,7 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         raw_details: None,
         outcome: Default::default(),
         ban_admission_pop: None,
+        attack_mode: None,
     };
 
     ctx.repo
@@ -2145,7 +2148,7 @@ async fn ban_after_signal_group_window_mitigates_without_a_sweep() {
 }
 
 async fn wait_for_group_writers(ctx: &TestContext, count: i64) {
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(EVENT_WAIT, async {
         loop {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
@@ -2519,6 +2522,7 @@ async fn test_signal_group_add_events_and_list() {
         raw_details: None,
         outcome: Default::default(),
         ban_admission_pop: None,
+        attack_mode: None,
     };
     let event2 = AttackEvent {
         event_id: uuid::Uuid::new_v4(),
@@ -2538,6 +2542,7 @@ async fn test_signal_group_add_events_and_list() {
         raw_details: None,
         outcome: Default::default(),
         ban_admission_pop: None,
+        attack_mode: None,
     };
 
     ctx.repo.insert_event(&event1).await.unwrap();
@@ -3850,7 +3855,8 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
          VALUES ('retention-pop', true, 3, now(), 'noc', 'bad detector');
          INSERT INTO automation_paused_events (pop, revision, event_id)
          VALUES ('retention-pop', 1, '00000000-0000-4000-8000-0000000000e1'),
-                ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e2');",
+                ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e2');
+         INSERT INTO attack_ends SELECT event_id, now(), 'unban' FROM events;",
     )
     .execute(&context.pool)
     .await
@@ -3925,6 +3931,16 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
             "recent-ingestion"
         ]
     );
+    // The end of a deleted attack goes with its event.
+    let ends: Vec<Option<String>> = sqlx::query_scalar(
+        "SELECT external_event_id FROM attack_ends LEFT JOIN events USING (event_id)
+         ORDER BY external_event_id",
+    )
+    .fetch_all(&context.pool)
+    .await
+    .unwrap();
+    let events: Vec<_> = events.into_iter().map(Some).collect();
+    assert_eq!(ends, events);
     let paused: Vec<i64> = sqlx::query_scalar("SELECT revision FROM automation_paused_events")
         .fetch_all(&context.pool)
         .await
@@ -3972,7 +3988,7 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
         let pool = context.pool.clone();
         async move { sqlx::raw_sql(sql).execute(&pool).await }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    tokio::time::timeout(EVENT_WAIT, async {
         while !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
                  AND wait_event_type = 'Lock' AND query LIKE '%DELETE FROM events%')",
@@ -5581,7 +5597,7 @@ async fn test_creation_unconfirmed_intent_recovers_and_retires_without_reinjecti
             "creation must not compensate by deleting uncertain intent"
         );
         if kind == "detector" {
-            let message = tokio::time::timeout(std::time::Duration::from_secs(1), updates.recv())
+            let message = tokio::time::timeout(EVENT_WAIT, updates.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -5711,12 +5727,9 @@ async fn test_creation_persisted_before_rpc_survives_controller_cancellation() {
             app.oneshot(creation_request(kind, &ip, "controller-cancel"))
                 .await
         });
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            speaker.entered.notified(),
-        )
-        .await
-        .expect("creation reaches the controlled RPC handoff");
+        tokio::time::timeout(EVENT_WAIT, speaker.entered.notified())
+            .await
+            .expect("creation reaches the controlled RPC handoff");
         let owners = speaker
             .owners_at_rpc
             .lock()
@@ -6086,7 +6099,7 @@ async fn blocked_audit_searches(
     tokio::task::JoinSet<axum::response::Response>,
 ) {
     use std::sync::Arc;
-    use tokio::time::{Duration, timeout};
+    use tokio::time::timeout;
     let state = prefixd::AppState::with_pool(
         common::test_settings(),
         common::test_inventory(),
@@ -6136,7 +6149,7 @@ async fn blocked_audit_searches(
             .unwrap()
         });
     }
-    timeout(Duration::from_secs(2), async {
+    timeout(EVENT_WAIT, async {
         loop {
             let blocked: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM pg_stat_activity
@@ -6184,9 +6197,7 @@ async fn audit_filters_third_search_waits_for_a_slot() {
     let mut third = Box::pin(public_list_page(&app, "/v1/audit?target_type=mitigation"));
     assert!(futures_util::poll!(&mut third).is_pending());
     lock.rollback().await.unwrap();
-    let page = tokio::time::timeout(std::time::Duration::from_secs(2), third)
-        .await
-        .unwrap();
+    let page = tokio::time::timeout(EVENT_WAIT, third).await.unwrap();
     assert_eq!(page["count"], 2);
     while let Some(response) = searches.join_next().await {
         assert_eq!(response.unwrap().status(), StatusCode::OK);
@@ -6636,12 +6647,12 @@ async fn wait_quota_lock(pool: &sqlx::PgPool, admission: bool, waiters: i64) {
     } else {
         (7355, 2362)
     };
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(EVENT_WAIT, async {
         loop {
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND classid::bigint = $1 AND objid::bigint = $2 AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
                 .bind(class).bind(object).fetch_one(pool).await.unwrap();
             if count == waiters { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            tokio::task::yield_now().await;
         }
     }).await.expect("requests must reach the observed quota/insert lock before release");
 }
@@ -6653,8 +6664,9 @@ async fn quota_metrics_child(test_name: &str) -> Option<String> {
     if std::env::var(CHILD).ok().as_deref() == Some(test_name) {
         return Some(completion);
     }
+    // The child starts its own PostgreSQL server and may run several scenarios.
     let output = tokio::time::timeout(
-        std::time::Duration::from_secs(90),
+        std::time::Duration::from_secs(300),
         tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", test_name, "--test-threads=1", "--nocapture"])
             .env(CHILD, test_name)
@@ -6663,7 +6675,7 @@ async fn quota_metrics_child(test_name: &str) -> Option<String> {
             .output(),
     )
     .await
-    .expect("quota metrics child exceeded ninety seconds")
+    .expect("quota metrics child exceeded five minutes")
     .expect("quota metrics child output");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -6715,31 +6727,34 @@ async fn test_shared_quota_http_serializes_two_pop_admissions() {
                 .execute(&mut *gate)
                 .await
                 .unwrap();
-            let first = tokio::spawn(async move {
-                app_a
-                    .oneshot(creation_request(first_kind, "203.0.113.10", "quota-a"))
-                    .await
-                    .unwrap()
-            });
-            wait_quota_lock(&context.pool, false, 1).await;
-            let second = tokio::spawn(async move {
-                app_b
-                    .oneshot(creation_request(second_kind, "203.0.113.11", "quota-b"))
-                    .await
-                    .unwrap()
-            });
-            // The first request holds admission through INSERT; the second has completed
-            // readable preflight and is waiting for its fresh authoritative counts.
-            wait_quota_lock(&context.pool, true, 1).await;
-            assert_eq!(speaker_a.adds.load(SeqCst) + speaker_b.adds.load(SeqCst), 0);
-            assert_eq!(
-                (guardrails.get(), rejected_events.get()),
-                before,
-                "both requests passed preflight without rejection"
-            );
-            gate.commit().await.unwrap();
-            assert_eq!(first.await.unwrap().status(), first_status);
-            let rejected = second.await.unwrap();
+            let rejected = common::postgres_server::with_frozen_client(async {
+                let first = tokio::spawn(async move {
+                    app_a
+                        .oneshot(creation_request(first_kind, "203.0.113.10", "quota-a"))
+                        .await
+                        .unwrap()
+                });
+                wait_quota_lock(&context.pool, false, 1).await;
+                let second = tokio::spawn(async move {
+                    app_b
+                        .oneshot(creation_request(second_kind, "203.0.113.11", "quota-b"))
+                        .await
+                        .unwrap()
+                });
+                // The first request holds admission through INSERT; the second has completed
+                // readable preflight and is waiting for its fresh authoritative counts.
+                wait_quota_lock(&context.pool, true, 1).await;
+                assert_eq!(speaker_a.adds.load(SeqCst) + speaker_b.adds.load(SeqCst), 0);
+                assert_eq!(
+                    (guardrails.get(), rejected_events.get()),
+                    before,
+                    "both requests passed preflight without rejection"
+                );
+                gate.commit().await.unwrap();
+                assert_eq!(first.await.unwrap().status(), first_status);
+                second.await.unwrap()
+            })
+            .await;
             assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
             assert!(creation_json(rejected).await.to_string().contains(quota));
             assert_eq!(context.repo.count_active_global().await.unwrap(), 1);
@@ -7822,7 +7837,7 @@ async fn test_blackhole_startup_refuses_an_empty_safelist_in_the_binary() {
             .kill_on_drop(true);
         command
     };
-    let output = tokio::time::timeout(Duration::from_secs(15), command(&settings).output())
+    let output = tokio::time::timeout(EVENT_WAIT, command(&settings).output())
         .await
         .unwrap()
         .unwrap();
@@ -7841,7 +7856,7 @@ async fn test_blackhole_startup_refuses_an_empty_safelist_in_the_binary() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(EVENT_WAIT, async {
         while tokio::net::TcpStream::connect(listen).await.is_err() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -8185,7 +8200,7 @@ async fn test_shared_quota_one_connection_overrides_repeatable_read() {
 async fn assert_quota_cleanup(context: &TestContext, pool: &sqlx::PgPool, retained_rows: i64) {
     // Returning the HTTP result and completing SQLx's queued rollback are separate
     // events. Observe pool recovery and absence of the transaction lock/row.
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+    tokio::time::timeout(EVENT_WAIT, async {
         loop {
             let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND classid::bigint = 1886545528 AND objid::bigint = 1903522164 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())")
                 .fetch_one(&context.pool).await.unwrap();
@@ -8239,8 +8254,7 @@ async fn test_shared_quota_pool_wait_uses_whole_deadline() {
 #[tokio::test]
 async fn test_shared_quota_deadline_does_not_fail_a_slow_commit() {
     use prefixd::db::RepositoryTrait;
-    // Reads pg_locks without a database filter; keep its own server.
-    let context = TestContext::new_own_server().await;
+    let context = TestContext::new().await;
     // A deferred trigger runs inside COMMIT, so this commit takes 4s of server work.
     sqlx::raw_sql(
         "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(4); RETURN NULL; END $$;
@@ -8277,19 +8291,14 @@ async fn test_shared_quota_deadline_does_not_fail_a_slow_commit() {
             .await
     });
     wait_quota_lock(&context.pool, true, 1).await;
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    tokio::time::resume();
     gate.commit().await.unwrap();
     let result = admission.await.unwrap();
     // The row is committed either way; the caller must not be told it failed.
     // Wait for the admission transaction to end before reading its outcome.
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
-        loop {
-            let locks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pg_locks WHERE locktype = 'advisory' AND classid::bigint = 1886545528 AND objid::bigint = 1903522164")
-                .fetch_one(&context.pool).await.unwrap();
-            if locks == 0 { break; }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    }).await.expect("admission transaction must finish");
+    assert_quota_cleanup(&context, &context.pool, 1).await;
     let stored = context.repo.get_mitigation(id).await.unwrap();
     assert_eq!(stored.map(|m| m.status), Some(MitigationStatus::Active));
     result.expect("a committed admission must not be reported as failed");
@@ -8366,10 +8375,9 @@ async fn test_shared_quota_lock_wait_times_out_without_rpc_or_blocking_other_pop
     assert_eq!(speaker_a.adds.load(SeqCst), 0);
     // This controller still holds its lifecycle mutex during admission, but releases
     // it after the bounded failure. Do not claim zero local withdrawal interference.
-    let _released =
-        tokio::time::timeout(std::time::Duration::from_secs(1), a.mitigation_lock.lock())
-            .await
-            .unwrap();
+    let _released = tokio::time::timeout(EVENT_WAIT, a.mitigation_lock.lock())
+        .await
+        .unwrap();
     gate.commit().await.unwrap();
     assert_eq!(
         context
@@ -8466,7 +8474,7 @@ async fn test_shared_quota_statement_timeout_and_cancellation_roll_back() {
                 .await
                 .unwrap()
         });
-        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        tokio::time::timeout(EVENT_WAIT, async {
             loop {
                 let sleeping: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep' AND query LIKE '%INSERT INTO mitigations%')")
                     .fetch_one(&context.pool).await.unwrap();
@@ -10075,7 +10083,7 @@ mod api_tokens {
                 .unwrap();
             let reading =
                 tokio::spawn(async move { view.api_token_expiry_counts("pop-a", now).await });
-            timeout(StdDuration::from_secs(3), async {
+            timeout(EVENT_WAIT, async {
                 loop {
                     let waiting: bool = sqlx::query_scalar(
                         "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
@@ -10238,7 +10246,7 @@ mod api_tokens {
         let wait = |name: &'static str| {
             let stamped = &stamped;
             async move {
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::time::timeout(EVENT_WAIT, async {
                     loop {
                         if let Some(at) = stamped(name).await {
                             return at;
@@ -10302,7 +10310,7 @@ mod api_tokens {
             // Wait for it and the handler's own connections to come back, so
             // the next token read does not find the three-slot pool full of
             // connections still being returned.
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::time::timeout(EVENT_WAIT, async {
                 while pool.num_idle() < pool.size() as usize {
                     tokio::task::yield_now().await;
                 }
@@ -10312,7 +10320,7 @@ mod api_tokens {
         }
         // An unrelated read on the same pool still gets a connection.
         tokio::time::timeout(
-            std::time::Duration::from_secs(5),
+            EVENT_WAIT,
             sqlx::query("SELECT count(*) FROM mitigations").execute(&pool),
         )
         .await
@@ -10329,7 +10337,7 @@ mod api_tokens {
         holder.rollback().await.unwrap();
         // Control: once the lock is gone, the next request stamps.
         assert_eq!(get(&app, &secret).await.0, StatusCode::OK);
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::time::timeout(EVENT_WAIT, async {
             while last_used(ctx.repo.as_ref(), &secret).await.is_none() {
                 tokio::task::yield_now().await;
             }
@@ -10384,7 +10392,7 @@ mod api_tokens {
 
     async fn cli(ctx: &TestContext, args: &[&str]) -> std::process::Output {
         tokio::time::timeout(
-            std::time::Duration::from_secs(15),
+            EVENT_WAIT,
             tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
                 .args(args)
                 .env(
@@ -10399,7 +10407,7 @@ mod api_tokens {
                 .output(),
         )
         .await
-        .expect("CLI completes within 15 seconds")
+        .expect("CLI completes")
         .expect("run the CLI")
     }
 
@@ -10430,13 +10438,10 @@ mod api_tokens {
                     .await
                     .unwrap();
                 drop(input);
-                let output = tokio::time::timeout(
-                    std::time::Duration::from_secs(15),
-                    child.wait_with_output(),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                let output = tokio::time::timeout(EVENT_WAIT, child.wait_with_output())
+                    .await
+                    .unwrap()
+                    .unwrap();
                 (
                     output.status.code(),
                     String::from_utf8(output.stdout).unwrap(),
@@ -10966,15 +10971,15 @@ mod api_tokens {
                 tokio::task::yield_now().await;
             }
         };
-        tokio::time::timeout(std::time::Duration::from_secs(20), wait)
+        tokio::time::timeout(EVENT_WAIT, wait)
             .await
             .unwrap_or_else(|_| panic!("never saw {count} blocked sessions"));
     }
 
     async fn done<T>(task: tokio::task::JoinHandle<T>) -> T {
-        tokio::time::timeout(std::time::Duration::from_secs(20), task)
+        tokio::time::timeout(EVENT_WAIT, task)
             .await
-            .expect("rotation task completes within 20 seconds")
+            .expect("rotation task completes")
             .expect("rotation task does not panic")
     }
 
@@ -11680,7 +11685,7 @@ async fn atomic_unban_targets(
 }
 
 async fn wait_for_unban_sql_wait(ctx: &TestContext, query: &str) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(EVENT_WAIT, async {
         loop {
             let waiting: bool = sqlx::query_scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1)",
@@ -11755,7 +11760,7 @@ async fn atomic_unban_empty_targets_keep_replay_lock_and_skip_inventory_postgres
         let event = event.clone();
         tokio::spawn(async move { repo.begin_unban(&event, "atomic-pop", &[]).await })
     };
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+    tokio::time::timeout(EVENT_WAIT, async {
         loop {
             assert!(!write.is_finished(), "empty unban must wait for its replay key before committing");
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query = 'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))')")
@@ -11775,7 +11780,7 @@ async fn atomic_unban_empty_targets_keep_replay_lock_and_skip_inventory_postgres
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let requests = tokio::time::timeout(std::time::Duration::from_secs(5), write)
+    let requests = tokio::time::timeout(EVENT_WAIT, write)
         .await
         .unwrap()
         .unwrap()
@@ -12214,7 +12219,7 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), newer)
+    let response = tokio::time::timeout(EVENT_WAIT, newer)
         .await
         .expect("newer ban finishes once the unban COMMIT is released")
         .unwrap()
@@ -12225,7 +12230,7 @@ async fn cancelled_http_unban_commit_blocks_a_newer_ban_without_replacing_intent
     assert_eq!(other_speaker.adds.load(SeqCst), 0);
     assert_eq!(other_speaker.deletes.load(SeqCst), 0);
     // It then finds the committed intent, so it cannot re-add or replace it.
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+    let response = tokio::time::timeout(EVENT_WAIT, waiting)
         .await
         .expect("the waiting ban finishes after the unban COMMIT")
         .unwrap()
@@ -12936,12 +12941,9 @@ async fn cancelled_deferral_commit_publishes_its_bound_under_the_lifecycle_lock_
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let _next_writer = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        f.state.mitigation_lock.lock(),
-    )
-    .await
-    .expect("the lock is released after the bounded commit");
+    let _next_writer = tokio::time::timeout(EVENT_WAIT, f.state.mitigation_lock.lock())
+        .await
+        .expect("the lock is released after the bounded commit");
     let deferred = hold_row(&f, id).await;
     assert!(deferred.deferred_by.is_some());
     assert_eq!(Some(deferred.expires_at), row.unban_hold_until);

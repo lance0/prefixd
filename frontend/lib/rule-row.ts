@@ -1,4 +1,4 @@
-import type { Mitigation } from "./api"
+import { withdrawalState, type Mitigation } from "./api"
 import type { Attack } from "./attack-rates"
 import { formatBps } from "./format"
 import type { RuleState, RuleStateId } from "./rule-state"
@@ -90,8 +90,9 @@ export function byUrgency(a: RuleRow, b: RuleRow): number {
   return LOUDEST_FIRST.indexOf(a.tone) - LOUDEST_FIRST.indexOf(b.tone) || a.start - b.start || a.id.localeCompare(b.id)
 }
 
+/** Not while a withdrawal is on its way, or when it is not known whether one is. */
 export function canEnd({ mitigation, state }: Pick<RuleRow, "mitigation" | "state">): boolean {
-  return state.group !== "ended" && state.group !== "withdrawing" && !mitigation.withdrawal_pending && (mitigation.status === "active" || mitigation.status === "escalated")
+  return state.group !== "ended" && state.group !== "withdrawing" && withdrawalState(mitigation) === "none" && (mitigation.status === "active" || mitigation.status === "escalated")
 }
 
 const VECTORS = new Map([
@@ -118,7 +119,9 @@ export function matchWords(rule: Mitigation): string {
   return `${name}${ports ? ` ${ports}` : ""}${more ? ", more conditions" : ""}`
 }
 
-export function actionWords(rule: Mitigation): string {
+export type RuleActionFields = Pick<Mitigation, "action_type" | "rate_bps" | "dscp">
+
+export function actionWords(rule: RuleActionFields): string {
   switch (rule.action_type) {
     case "police":
       return rule.rate_bps === null ? "Limit" : `Limit ${formatBps(rule.rate_bps)}`
@@ -137,6 +140,7 @@ const NO_RULE = new Map<string, string>([
   ["guardrail_rejected", "A limit refused it"], ["paused", "Automation is paused"], ["awaiting_corroboration", "Waiting for another detector"],
   ["failed", "The rule could not be added"], ["conflict", "Conflicts with another rule"], ["dry_run", "Dry run"],
   ["outgoing_only", "The address sends the attack"], ["mitigated", "Its rule has ended"], ["extended", "Its rule has ended"],
+  ["attack_already_ended", "The attack had already ended"],
 ])
 
 /** For an attack that is in no list of rules while that list is old or missing. */

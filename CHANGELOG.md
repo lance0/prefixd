@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Use a fresh detector ID for each attack](docs/how-to/upgrading.md#late-detector-reports).**
+  Accept `attack_already_ended` as a successful response and event outcome.
+- **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
+  It adds nullable columns and an index to `events` and the table `attack_ends`,
+  and blocks `events` while the index is built. Upgrade all controllers that
+  share the database together. A job with the
+  [retention SQL](docs/how-to/troubleshooting.md#database-growth)
+  needs its new last statement. Add `attack.unprotected` to explicit alert filters, and
+  remove it from filters and mutes before downgrading.
 - **[Move FlowSpec TTL bounds to timers](docs/how-to/upgrading.md#flowspec-ttl-bounds).**
   Move any `guardrails.min_ttl_seconds` or `guardrails.max_ttl_seconds`
   override to `timers` before upgrading. Startup, reload and `--check`
@@ -74,7 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
   the next plain `docker compose up -d` replaces the speaker. The minimum stays
   0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **Migrations 029–034 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–036 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -348,6 +357,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[See attacks that outlive their rule](docs/reference/configuration.md#open-attacks).**
+  With `reports_end: true` for a source, an attack stays open until its detector
+  ends it. The Reports page and `GET /v1/events` show open attacks and whether
+  their rules are live, `prefixd_open_attacks` counts them, and the new
+  `attack.unprotected` alert names those without a rule. New installs have the
+  setting for `fastnetmon` and `alertmanager`; upgrades leave it off. This
+  version only shows and alerts. It does not keep a rule alive past its TTL.
 - **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
   `prefixdctl inventory import netbox` previews tagged customers, prefixes,
   services and assets. `--output` publishes the file. Timers can reload
@@ -751,6 +767,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The CSV files have new columns after the old ones: `action`, `direction`,
     `outgoing_bps` and `outgoing_pps` for reports, `victim_ip` and `reason` for
     changes.
+- **The page of a rule looks like the other pages**, and says the same as the
+  details beside the list. State, facts and rate come first, then what is
+  proven, the export to each peer, what happened, why the rule was added, and
+  the rule in full. After a failed refresh, what was read before no longer
+  counts as proof of now. Each rule and each attack is judged by the read
+  that it comes from: another rule of the same report, or a rule in the history
+  of an address, reads **Out of date** when that read failed, and not when only
+  another one did. A rule that has ended stays ended.
+- **Open attacks show in more places.** The history of an address and the details
+  of a customer and of a detector say when an attack is still open and whether it
+  has a rule. The form to protect an address says that it ends the open attacks
+  on it at every location.
+- **The dashboard has one word for each thing.** A mitigation is a rule, a
+  signal group an attack, an event a report and a source a detector on every
+  page. What could not be loaded, could not be read again, is not known or is
+  empty reads the same everywhere.
+- **Messages about rules are one low line** that goes away after 5 seconds, one
+  for all rules at a time, with the address of a rule that ended. A rule that
+  is only extended, as each further report does, raises none.
+- **Rules is one list like the others**, with the details beside it.
+  - The filters for status, customer and location are in the address of the page.
+    Without a filter the list shows every rule that can still be in effect, so
+    also one that is being removed; its number is the one in the menu. Old links
+    keep working.
+  - **Add by hand** has the custom rule and the blackhole.
+  - Up to 100 rules can be selected and withdrawn together, also after **Load
+    more**. The buttons of a single rule moved from its row to its details, and
+    the five states of evidence are there under **What is proven**.
+  - Links from a customer, a playbook or a report open the rules of any status.
+- **A filter in the address that a list cannot use shows no rows.** An invalid
+  search in a link to Rules showed and exported every active rule. An unknown time
+  or **Show** choice did the same on Reports, Attacks, Changes, Customers, Access
+  and the history of an address. A search that is too long only because of its
+  spaces did so after a moment. The page now says why it is empty.
 - **Playbooks has the new look.** The list shows the playbooks in the order they
   are tried, each with the attack it answers and what it does, in one line.
   - The details of a playbook open beside the list and have their own address.
@@ -1064,6 +1114,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prepared plans. `GET /v1/stats`, `/v1/pops`, `/v1/stats/timeseries` and
   `/v1/ip/{ip}/history` OpenAPI responses now list `401` authentication
   required.
+- **Outgoing unbans no longer mark incoming observations without a stored
+  event.** Observed rules now keep the report direction even when the
+  enforced playbook refused the event before storage.
+- **Unreadable stored events no longer trigger endless webhook retries.**
+  Alertmanager and generic webhooks report `internal_error` in the failed
+  item and return `200` unless another item needs a retry. Check `failed`
+  even on success. Native batches still return `207` for rejected items.
+  If the speaker cannot list local routes before an unleased detector
+  blackhole, the item now requests a retry with `storage_unavailable`.
+- **Playbook saves, checks and reloads now check the limits the next start
+  will use.** A playbook that fits the running timers and blackhole limits but
+  not `prefixd.yaml` on disk is refused before it can prevent a restart, with
+  the message naming `after the next restart (prefixd.yaml)`. The next-start
+  check uses the configured backend's capabilities, keeping the running
+  speaker's where they are stricter for the same backend. A next-start refusal
+  becomes a warning when the running playbooks already have the same issue
+  under those limits, so playbooks can be repaired one at a time. FlowSpec TTL
+  conflicts only warn there, as at startup. If `prefixd.yaml` cannot be read or
+  parsed (including a FIFO or device), a save still succeeds and returns a
+  warning without the file's contents.
+- A late ban no longer creates or extends a rule after its matching unban
+  arrived first, including when the ban was waiting for a withdrawal.
+- Detector bans wait up to three seconds per request for pending withdrawals before admitting available rules.
+- Detector unbans release the rule lock between saved withdrawals and before
+  refusal audits. Each withdrawal limits database reads and write preparation
+  to five seconds total. The [13-second unban deadline](docs/reference/api.md)
+  covers all targets together. Unconfirmed withdrawals return
+  `503 withdrawal_incomplete` and reconciliation retries pending operations.
+  A completion COMMIT in progress can still hold the lock past the response.
+- **Standby takeover warns about lost customer protection.** After importing
+  the configured safelist, prefixd checks for customers whose addresses are
+  fully exempt in either address family. An unavailable check only logs a warning.
 - **Lost safelist COMMIT replies answer `500 mutation_outcome_unknown`.**
   Adding or removing a safelist entry now distinguishes a lost COMMIT reply
   from a failure before commit, which stays `500 internal_error`. The dashboard
@@ -1129,6 +1211,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a new attack is not known yet.
   When a detector ends an outgoing attack, an incoming one on the same address
   stays open, as its rule does.
+- **The title and the number of attacks on Overview, Live and the wall add up.**
+  Both count the same attacks: those that detectors report, that have a rule or
+  that wait for another detector. The title says how many have no rule, and how
+  many of those need a person. It left out the second group before.
 - **The dashboard shows a rule change at once.** After a withdrawal or a message
   from the live feed, it could show a list that it had asked for just before.
 - **Two rules that match the same traffic no longer make a ban partially

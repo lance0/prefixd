@@ -1,6 +1,7 @@
 mod protection;
 use crate::config::protection::Impact;
 pub use protection::ProtectionReview;
+pub(crate) use protection::warn_protection;
 
 use chrono::{DateTime, Utc};
 use std::ops::{Deref, DerefMut};
@@ -208,6 +209,14 @@ fn version_from_source<T>(
     let revision = key.revision(section, kind, &source.bytes);
     let path = config_dir.join(source.file);
     ConfigVersion::new(value, revision, Some(path))
+}
+
+/// Sources that a reload would turn on, and the configuration they are off in. Any
+/// change since can have opened attacks, also if it was undone.
+struct TurnedOn {
+    loaded_at: DateTime<Utc>,
+    off_at: DateTime<Utc>,
+    sources: std::collections::HashSet<String>,
 }
 
 impl AppState {
@@ -610,12 +619,15 @@ impl AppState {
         matches!(self.settings.mode, crate::config::OperationMode::DryRun)
     }
 
-    /// TTL conflicts with the running limits. The message says so because
-    /// `prefixd.yaml` on disk may already hold other ones.
-    pub(crate) fn running_ttl_errors(&self, books: &Playbooks) -> impl Iterator<Item = String> {
-        books.ttl_errors(&self.settings).map(|error| {
-            format!("{error} (running limit; a change in prefixd.yaml needs a restart)")
-        })
+    /// The limits the next start will use, read from `prefixd.yaml`. A read or
+    /// parse failure is a warning, never a refusal, and never quotes the file,
+    /// which holds secrets.
+    pub(crate) fn next_start_limits(&self) -> std::result::Result<Settings, String> {
+        const WARNING: &str = "prefixd.yaml could not be read or parsed; playbook limits after the next restart were not checked";
+        let content = crate::config::read_required(&self.config_dir.join("prefixd.yaml"))
+            .map_err(|_| WARNING.to_string())?;
+        let (settings, _) = Settings::from_yaml(&content).map_err(|_| WARNING.to_string())?;
+        Ok(settings)
     }
 
     pub fn playbooks_path(&self) -> PathBuf {
@@ -649,6 +661,33 @@ impl AppState {
         turn: &crate::fence::Turn,
         confirmation: Option<&str>,
     ) -> std::result::Result<ReloadReport, ReloadError> {
+        let mut ended = None;
+        loop {
+            // Every ban needs the locks that a reload holds, so the ends are
+            // stored between two attempts. The next one reads the files again.
+            let turned_on = match self.try_reload(turn, confirmation, ended.as_ref()).await? {
+                Ok(report) => return Ok(report),
+                Err(turned_on) => turned_on,
+            };
+            crate::scheduler::end_attacks_of_sources(
+                self,
+                turn,
+                &turned_on.sources,
+                turned_on.off_at,
+            )
+            .await?;
+            ended = Some(turned_on);
+        }
+    }
+
+    /// One attempt. It publishes nothing and returns the sources that it would turn
+    /// on, unless `ended` says that their earlier attacks were ended (ADR 045).
+    async fn try_reload(
+        &self,
+        turn: &crate::fence::Turn,
+        confirmation: Option<&str>,
+        ended: Option<&TurnedOn>,
+    ) -> std::result::Result<std::result::Result<ReloadReport, TurnedOn>, ReloadError> {
         let [main_file, inventory_file, playbooks_file] = crate::config::REQUIRED_FILES;
         let required = |name: &'static str| {
             crate::config::read_required(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
@@ -681,11 +720,6 @@ impl AppState {
         );
         let playbooks =
             Playbooks::from_yaml(&playbooks_content).map_err(|e| invalid(playbooks_file, e))?;
-        let mut errors = playbooks.check_settings(&self.settings, self.announcer.capabilities());
-        errors.extend(self.running_ttl_errors(&playbooks));
-        if !errors.is_empty() {
-            return Err(invalid(playbooks_file, errors.join("; ")));
-        }
         // Match the startup warning for each ignored key.
         let warn_unknown = |name: &str, keys: Vec<String>| {
             for key in keys {
@@ -702,17 +736,19 @@ impl AppState {
         if !errors.is_empty() {
             return Err(invalid(main_file, errors.join("; ")));
         }
-        // Timer and guardrail edits take effect only on restart. The candidate
-        // must also fit the file that will be used then.
-        let errors: Vec<_> = playbooks.ttl_errors(&settings).collect();
-        if !errors.is_empty() {
-            return Err(invalid(
-                playbooks_file,
-                format!(
-                    "with limits from {main_file} on disk: {}",
-                    errors.join("; ")
-                ),
-            ));
+        // Timer, guardrail and blackhole edits take effect only on restart.
+        // The candidate must also fit what the next start refuses, while a
+        // FlowSpec TTL conflict only warns there, as it does at startup. An
+        // issue the running limits already report is not repeated.
+        let checks = playbooks.check_limits_for(
+            &playbooks_guard,
+            &self.settings,
+            Some(&settings),
+            self.announcer.capabilities(),
+        );
+        let next_warnings = checks.next_start_warnings;
+        if !checks.errors.is_empty() {
+            return Err(invalid(playbooks_file, checks.errors.join("; ")));
         }
         warn_unknown(main_file, keys);
         let correlation_file = correlation_content
@@ -841,6 +877,23 @@ impl AppState {
                 return Err(ReloadError::Unconfirmed(review));
             }
         }
+        // A refused reload ends no attack, so this follows the review.
+        let turned_on = TurnedOn {
+            loaded_at: *self.correlation_loaded_at.read().await,
+            off_at: Utc::now(),
+            sources: crate::scheduler::sources_turned_on(
+                self,
+                &correlation_guard.value,
+                &correlation,
+            ),
+        };
+        let ended = ended.is_some_and(|ended| {
+            ended.loaded_at == turned_on.loaded_at && ended.sources == turned_on.sources
+        });
+        if !turned_on.sources.is_empty() && !ended {
+            return Ok(Err(turned_on));
+        }
+
         // Take the remaining guards, then publish without any further await.
         let mut inventory_loaded_at = self.inventory_loaded_at.write().await;
         let mut playbooks_loaded_at = self.playbooks_loaded_at.write().await;
@@ -855,6 +908,9 @@ impl AppState {
         *inventory_guard = inventory;
         *inventory_loaded_at = now;
         playbooks.log_warnings(&self.settings, &inventory_guard);
+        for warning in &next_warnings {
+            tracing::warn!(%warning, "playbook limit warning after the next restart");
+        }
         let mode_changes = playbooks_guard.mode_changes(&playbooks);
         let observe_switches = playbooks_guard.observe_switches(&playbooks, &mode_changes);
         let observe_switches_incomplete = playbooks_guard.mixes_a_switch(&playbooks);
@@ -903,14 +959,15 @@ impl AppState {
             // Key names only; values may hold secrets.
             tracing::warn!(keys = ?restart_required, "prefixd.yaml changes need a restart");
         }
-        Ok(ReloadReport {
+        Ok(Ok(ReloadReport {
             protection,
             reloaded,
             restart_required,
             mode_changes,
             observe_switches,
             observe_switches_incomplete,
-        })
+            warnings: checks.warnings,
+        }))
     }
 
     /// Compare file alerting with the running copy using the same serialized
@@ -971,6 +1028,9 @@ pub struct ReloadReport {
     pub observe_switches: Vec<crate::config::ObserveSwitch>,
     /// A `PUT` would refuse the same edit, so the list may lack something.
     pub observe_switches_incomplete: bool,
+    /// Limit issues for the running limits and issues the next start would
+    /// only warn about, each reported once.
+    pub warnings: Vec<String>,
 }
 
 /// Why a reload failed. Nothing was published either way.

@@ -1,12 +1,12 @@
 import { Suspense } from "react"
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
-import { ActionBadge } from "@/components/dashboard/action-badge"
 import { AddRuleForms } from "@/components/dashboard/add-rule"
 import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
-import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
+import { RulesView } from "@/components/dashboard/rules-view"
 import { DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type Mitigation } from "@/lib/api"
+import { addByHand } from "./support/list-page"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -57,15 +57,6 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe("blackhole action badge", () => {
-  it("uses the danger tone like discard, and police stays neutral", () => {
-    render(<><ActionBadge actionType="blackhole" /><ActionBadge actionType="discard" /><ActionBadge actionType="police" rateBps={1_000_000} /></>)
-    expect(screen.getByText("blackhole")).toHaveAttribute("data-tone", "danger")
-    expect(screen.getByText("discard")).toHaveAttribute("data-tone", "danger")
-    expect(screen.getByText(/police/)).not.toHaveAttribute("data-tone")
-  })
-})
-
 describe("blackhole detail", () => {
   it("shows the saved route and that all traffic is dropped, not a FlowSpec rule", async () => {
     signIn(controller, "credentials", operatorResponse("operator"))
@@ -77,14 +68,12 @@ describe("blackhole detail", () => {
         { url: `/mitigations/${blackhole.mitigation_id}` },
       )
     })
-    const card = await screen.findByTestId("blackhole-card")
-    expect(within(card).getByText("Blackhole route")).toBeInTheDocument()
-    expect(within(card).getByRole("note")).toHaveTextContent("All traffic to 203.0.113.10 is dropped")
-    expect(within(card).getByRole("note")).toHaveTextContent("not verified here")
+    const card = await screen.findByRole("region", { name: "Blackhole route" })
+    expect(card).toHaveTextContent("All traffic to 203.0.113.10 is dropped, including legitimate traffic.")
+    expect(card).toHaveTextContent("nobody checks that here")
     expect(within(card).getByText("192.0.2.66")).toBeInTheDocument()
-    expect(within(card).getByText("64512:7 65535:666")).toBeInTheDocument()
-    expect(within(card).getByText("64512:1:2")).toBeInTheDocument()
-    expect(screen.queryByText("FlowSpec rule")).not.toBeInTheDocument()
+    expect(within(card).getByText("64512:7 65535:666 64512:1:2")).toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "The rule in full" })).not.toBeInTheDocument()
     // Withdrawal keeps the existing confirmation.
     expect(screen.getByRole("button", { name: "Withdraw" })).toBeInTheDocument()
   })
@@ -98,16 +87,20 @@ describe("blackhole creation", () => {
   ] as const)("shows the blackhole control to %s only: %s", async (role, visible) => {
     signIn(controller, "credentials", operatorResponse(role))
     await act(async () => {
-      renderApp(<MitigationsContentLive />, { url: "/mitigations" })
+      renderApp(<RulesView />, { url: "/mitigations" })
     })
     await settle()
     await screen.findByText("203.0.113.10")
     await waitFor(() => expect(controller.calls("GET", "/v1/auth/me").length).toBeGreaterThan(0))
     await settle()
-    expect(screen.queryByRole("button", { name: "Blackhole an address" }) !== null).toBe(visible)
+    const menu = screen.queryByRole("button", { name: "Add by hand" })
+    expect(menu !== null).toBe(role !== "viewer")
 
+    if (!menu) return
+    fireEvent.click(menu)
     // An operator can add a FlowSpec rule, with no blackhole option.
-    if (role === "operator") expect(screen.getByRole("button", { name: "Add a custom rule" })).toBeInTheDocument()
+    expect(await screen.findByRole("menuitem", { name: /^Custom rule/ })).toBeInTheDocument()
+    expect(screen.queryByRole("menuitem", { name: /^Blackhole an address/ }) !== null).toBe(visible)
   })
 
   function fill(label: RegExp, value: string) {
@@ -140,11 +133,9 @@ describe("blackhole creation", () => {
     signIn(controller, "credentials", operatorResponse("admin"))
     let router: ReturnType<typeof renderApp>["router"] | undefined
     await act(async () => {
-      router = renderApp(<><MitigationsContentLive /><AddRuleForms /></>, { url: "/mitigations" }).router
+      router = renderApp(<><RulesView /><AddRuleForms /></>, { url: "/mitigations" }).router
     })
-    const trigger = await screen.findByRole("button", { name: "Blackhole an address" })
-    act(() => trigger.focus())
-    fireEvent.click(trigger)
+    await addByHand(/^Blackhole an address/)
     const dialog = await screen.findByRole("dialog", { name: "Blackhole an address" })
     // Focus moves into the dialog, and every control is reachable in reading order.
     await waitFor(() => expect(within(dialog).getByLabelText(/^Victim IP/)).toHaveFocus())

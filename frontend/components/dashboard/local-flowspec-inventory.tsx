@@ -1,18 +1,13 @@
 "use client"
 
 import { useSpeakerRoutes } from "@/hooks/use-api"
-import { apiErrorCode, type SpeakerRoutesResponse } from "@/lib/api"
+import { OBSERVATION_SCOPE_LABEL } from "@/hooks/use-speaker-evidence"
+import { apiErrorCode } from "@/lib/api"
 import { Button } from "@/components/ui/button"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { describeMatch } from "./flowspec-preview"
 import { EmptyState, ErrorState, LoadingRows } from "./states"
 import { Tag } from "./status-pill"
-
-const OBSERVATION_LABELS: Record<SpeakerRoutesResponse["observation_scope"], string> = {
-  retained_local_flow_spec_intent: "Retained local FlowSpec intent",
-  accepted_local_flow_spec_rib: "Accepted local FlowSpec RIB",
-  adapter_local_flow_spec: "Adapter-local FlowSpec",
-}
 
 export function LocalFlowSpecInventory() {
   const { data, error, isValidating, mutate } = useSpeakerRoutes()
@@ -22,35 +17,34 @@ export function LocalFlowSpecInventory() {
     <div>
       <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b px-4 py-3">
         <p className="max-w-[72ch] text-pretty text-muted-foreground">
-          Direct speaker observation, including untracked rules. Excludes blackholes.
-          This does not prove export, router receipt or enforcement.
+          Read directly from the speaker, also rules that prefixd does not know. Blackholes are left out.
+          This does not prove that a router got a rule or applies it.
         </p>
         <Button variant="outline" size="sm" disabled={isValidating} onClick={() => { void mutate() }}>
-          Refresh routes
+          Refresh
         </Button>
       </div>
       {error ? (
         <ErrorState
-          title={unsupported ? "Local FlowSpec observation unsupported" : "Unable to observe local FlowSpec routes"}
+          title={unsupported ? "This speaker cannot report its rules" : "The rules of the speaker could not be loaded"}
           detail={unsupported
-            ? "This speaker cannot report its local FlowSpec inventory. Route state is unknown."
-            : "The speaker inventory could not be refreshed. Route state is unknown; rules may still be present."}
+            ? "What it holds is unknown."
+            : "What the speaker holds is unknown. Rules may still be there."}
           onRetry={() => { void mutate() }}
-          retryLabel="Retry speaker observation"
         />
       ) : !data ? (
-        <LoadingRows label="Loading local FlowSpec routes" />
+        <LoadingRows label="Loading the rules of the speaker" />
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-xs">
             <Tag>{data.backend}</Tag>
-            <span>{OBSERVATION_LABELS[data.observation_scope]}</span>
-            <span className="text-muted-foreground tabular-nums">{data.routes.length} local {data.routes.length === 1 ? "route" : "routes"}</span>
+            <span>{OBSERVATION_SCOPE_LABEL[data.observation_scope]}</span>
+            <span className="text-muted-foreground tabular-nums">{data.routes.length} {data.routes.length === 1 ? "rule" : "rules"}</span>
           </div>
           {data.routes.length === 0 ? (
-            <EmptyState title="No local FlowSpec routes observed" description="The speaker returned a complete empty FlowSpec inventory. Blackholes and router enforcement are not observed here." />
+            <EmptyState title="The speaker holds no rules" description="It sent a complete, empty list. Blackholes are not part of it, and routers do not report what they apply." />
           ) : (
-            <Table aria-label="Observed local FlowSpec routes">
+            <Table aria-label="Rules of the speaker">
               <TableHeader>
                 <TableRow>
                   <TableHead>Destination</TableHead>

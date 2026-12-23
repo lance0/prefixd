@@ -246,7 +246,7 @@ export function AlertingConfigPanel({ header = plain, onDirtyChange }: AlertingC
         <Card className="gap-0 py-0">
           {error ? (
             <ErrorState
-              title="Unable to load the alerts"
+              title="The alerts could not be loaded"
               detail={apiErrorMessage(error, "What the controller uses is unchanged.")}
               onRetry={() => { void mutateAlerting() }}
             />

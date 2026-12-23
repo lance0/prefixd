@@ -6,7 +6,7 @@ import { Plus } from "lucide-react"
 import { ConfirmRemoval } from "@/components/dashboard/confirm-removal"
 import { EditorDialog, TextField } from "@/components/dashboard/correlation/editor-dialog"
 import { Answer, AnswerLinks, mainContent, OldAnswer, Statement } from "@/components/dashboard/details"
-import { Filters, TextFilter } from "@/components/dashboard/list"
+import { Filters, Refusal, TextFilter } from "@/components/dashboard/list"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
@@ -75,6 +75,7 @@ function Consequences({ network, existing }: { network: Network; existing: Safel
       <p className="font-medium">When you save this</p>
       {existing ? <p>It is protected already. Who, when and the reason are replaced.</p> : null}
       <p>From then on there is no new rule for it, at every location that shares this database.</p>
+      <p>This also ends the open attacks on it at every location, which Reports lists. Their traffic can go on. Removing the entry later does not open them again.</p>
       {!isKnown ? <p className="text-warning">How many live rules are withdrawn is not known, because the rules could not be read. Blackholes and rules for networks that overlap it are.</p> : ended.length === 0 ? <p>No live rule here is withdrawn.</p> : (
         <div><p className="font-medium text-warning">{rulesWords(ended.length)} here {ended.length === 1 ? "is" : "are"} withdrawn:</p><RuleLinks rules={ended} /></div>
       )}
@@ -246,7 +247,7 @@ function Entries({ entries, all, onRemove }: { entries: SafelistEntry[]; all: Sa
 export function ProtectedView() {
   const { data, error, mutate } = useSafelist()
   const { canManageSafelist } = usePermissions()
-  const { values: { q }, change, clear, cleared, isFiltered } = useUrlFilters(FILTERS)
+  const { values: { q }, refusal, change, clear, cleared, isFiltered } = useUrlFilters(FILTERS)
   const protection = useProtectionLossConfirmation()
   const [adding, setAdding] = useState<string | null>(null)
   const [isSaving, setIsSaving] = useState(false)
@@ -342,7 +343,7 @@ export function ProtectedView() {
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
-      <PageHeader {...TITLE} actions={canManageSafelist ? <Button onClick={add("")}><Plus aria-hidden="true" />Protect an address</Button> : null} />
+      <PageHeader {...TITLE} actions={canManageSafelist ? <Button variant="outline" onClick={add("")}><Plus aria-hidden="true" />Protect an address</Button> : null} />
       {adding === null ? null : <AddDialog prefix={adding} entries={error ? NO_ENTRIES : entries} busy={isSaving || protection.busy} refused={refused} onSave={save} onChange={() => setRefused(null)} onClose={() => setAdding(null)} finalFocus={() => (from.current?.isConnected ? from.current : mainContent())} />}
       {protection.dialog}
       {saved ? <SavedNotice saved={saved} /> : null}
@@ -357,9 +358,9 @@ export function ProtectedView() {
           <Answer>{asked ? <ProtectionAnswer isOld={error !== undefined} text={q} asked={asked} entries={entries} onAdd={canManageSafelist ? <button type="button" onClick={add(q)} className={LINK}>Protect it</button> : null} /> : null}</Answer>
         </>
       ) : null}
-      {asked && data && shown.length === 0 ? null : (
+      {data && refusal !== null ? <Card className="py-0"><Refusal onClear={clear}>{refusal}</Refusal></Card> : asked && data && shown.length === 0 ? null : (
         <Card className="gap-0 py-0">
-          {!data ? (error ? <ErrorState title="Unable to load the protected addresses" detail={apiErrorMessage(error, "They stay in force. This page just can't show them.")} onRetry={retry} /> : <LoadingRows label="Loading the protected addresses" />) : (
+          {!data ? (error ? <ErrorState title="The protected addresses could not be loaded" detail={apiErrorMessage(error, "They stay in force. This page just can't show them.")} onRetry={retry} /> : <LoadingRows label="Loading the protected addresses" />) : (
             <>
               <div className="flex min-h-12 items-center border-b px-4 py-2"><p>{isFiltered ? `${number(shown.length)} of ` : ""}{number(entries.length)} {entries.length === 1 ? "entry" : "entries"}</p></div>
               {entries.length === 0 ? <EmptyState title="No address is protected" description="Every address of a customer can get a rule. Add at least the loopbacks and link addresses of the routers." />

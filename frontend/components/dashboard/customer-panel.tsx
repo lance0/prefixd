@@ -4,7 +4,7 @@ import Link from "next/link"
 import { CircleDashed, Shield } from "lucide-react"
 import { Heading, Id, MoreLink, PanelFrame, Several, Statement, type PanelProps } from "@/components/dashboard/details"
 import { addressHref } from "@/components/dashboard/event-detail-panel"
-import { ReportRate, ReportResult } from "@/components/dashboard/report-parts"
+import { ReportRate, ReportState } from "@/components/dashboard/report-parts"
 import { Ago, RuleEnd, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
 import type { CustomerFacts } from "@/components/dashboard/use-customers"
 import { useConfigPlaybooks, useDiversions } from "@/hooks/use-api"
@@ -63,7 +63,7 @@ function Reports({ id, facts: { reports, isCut, span, isLoading } }: { id: strin
                     {all.length > 1 ? <Link href={addressHref(report.victim_ip) ?? ""} title="History of this address" className="rounded-sm text-muted-foreground underline-offset-4 hover:underline">{number(all.length)} reports</Link> : null}
                   </span>
                   <span className="text-right text-muted-foreground"><Ago at={report.ingested_at} /></span>
-                  <span className="min-w-0 text-muted-foreground"><ReportResult event={report} className="inline-flex" /></span>
+                  <span className="min-w-0 text-muted-foreground"><ReportState event={report} className="inline-flex" /></span>
                   <span className="text-right text-muted-foreground"><ReportRate event={report} /></span>
                 </li>
               )
@@ -145,7 +145,7 @@ export function CustomerPanel({ customer: { customer_id: id, name, prefixes, ser
       <Services services={services} />
       <Playbooks id={id} />
       <nav aria-label="More about this customer" className="space-y-1.5">
-        <MoreLink icon={Shield} href={`/mitigations?ip=${encodeURIComponent(id)}`}>Search the rules for {id}</MoreLink>
+        <MoreLink icon={Shield} href={`/mitigations?status=all&customer=${encodeURIComponent(id)}`}>Rules of this customer</MoreLink>
       </nav>
     </PanelFrame>
   )

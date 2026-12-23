@@ -905,7 +905,7 @@ async fn safelist_lost_commit_reply_and_lost_fence_do_not_claim_rollback() {
                 .await
                 .unwrap()
         );
-        let (status, body) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        let (status, body) = tokio::time::timeout(EVENT_WAIT, &mut call)
             .await
             .expect("terminated COMMIT returns");
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
@@ -1028,7 +1028,7 @@ async fn safelist_delete_lost_commit_reply_answers_unknown_outcome() {
             .await
             .unwrap()
     );
-    let (status, body) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+    let (status, body) = tokio::time::timeout(EVENT_WAIT, &mut call)
         .await
         .expect("terminated COMMIT returns");
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
@@ -1422,7 +1422,7 @@ async fn safelist_batch_lost_commit_reply_keeps_durable_intent_and_logs_two_erro
             .await
             .unwrap()
     );
-    let (status, body) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+    let (status, body) = tokio::time::timeout(EVENT_WAIT, &mut call)
         .await
         .expect("terminated batch COMMIT returns");
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -1516,7 +1516,7 @@ async fn safelist_batch_lost_fence_does_not_log_an_error() {
     state.fence.set(false);
     state.fence.set(true);
     blocker.commit().await.unwrap();
-    let (status, body) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+    let (status, body) = tokio::time::timeout(EVENT_WAIT, &mut call)
         .await
         .expect("lost-fence batch returns");
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -2042,9 +2042,7 @@ async fn reload_blocked_on_safelist_does_not_hold_config_readers() {
         "{result:?}"
     );
     blocker.rollback().await.unwrap();
-    let (status, body) = tokio::time::timeout(Duration::from_secs(5), ban)
-        .await
-        .unwrap();
+    let (status, body) = tokio::time::timeout(EVENT_WAIT, ban).await.unwrap();
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert!(body["mitigation_id"].is_string(), "{body}");
     original_pool_settings(&single).await;
@@ -2061,7 +2059,7 @@ async fn reload_reads_inventory_before_waiting_for_the_lifecycle_lock() {
 
     let held = state.mitigation_lock.lock().await;
     std::fs::write(dir.path().join("inventory.yaml"), "customers: [\n").unwrap();
-    let result = tokio::time::timeout(Duration::from_secs(2), state.reload_config()).await;
+    let result = tokio::time::timeout(EVENT_WAIT, state.reload_config()).await;
     drop(held);
     match result {
         Ok(Err(crate::ReloadError::Invalid { file, .. })) => {

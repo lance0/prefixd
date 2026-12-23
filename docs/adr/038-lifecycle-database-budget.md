@@ -5,7 +5,7 @@
 Accepted 2026-12-20. Implemented for detector bans and correlation, manual
 FlowSpec, VPN destination, source-only and blackhole creation, operator
 withdrawals, lifetime extensions, scheduler mutations, safelist additions and
-the scrubber. Detector unbans remain design only.
+the scrubber. The 2026-12-23 amendment covers detector unbans.
 
 ## Context
 
@@ -242,6 +242,39 @@ both timers as storage outages. The post-checkout refusal in
 `credential_read` is a credential-store error, not `PoolTimedOut`. This
 changes neither the deadlines nor the commit boundary. In particular, a
 session write deadline includes commit and does not establish rollback.
+
+### 2026-12-23 amendment: detector unbans
+
+Give planning five seconds including queueing, lookup and the existing
+uncertain commit boundary. Release the mutex after publishing the lease bound
+and queueing observation. The plan transaction records the attack end.
+
+For each saved operation, reacquire the mutex and reread pending intent and
+owners before deleting. Keep the mutex through completion. Otherwise a retry
+could finish and a new ban could claim the route between validation and the
+old delete. Skip operations that another turn finished. Write the event
+outcome and refusal audit outside the mutex.
+
+Give the sender 13 seconds per unban: planning, then one five-second database
+budget including one second reserved for finishing, and one three-second
+delete for each target the request starts. Each running target keeps its own
+full budget even when the waiting request reaches its deadline; the request
+stops waiting there, and the operation finishes under the lock as it does when
+a client leaves. Before starting another target, the request reserves two
+seconds inside that deadline for the event outcome and any refusal audit. If
+the last delete finishes after the deadline, that end work gets a further
+short grace, so the whole answer stays below 14 seconds. Stop on the first
+unconfirmed operation. Reconciliation retries pending operations with its own
+budget.
+
+A detector ban can acquire the mutex between withdrawal turns. The first
+pending owner starts one three-second window for the entire HTTP request.
+During that window a ban that finds a pending owner releases the mutex
+before storage or correlation, backs off and repeats from deduplication.
+Each acquisition gets the normal five-second database
+budget. The wait limits retries, not mutex acquisition or the response.
+After the wait, admit available siblings and report missing rules as above.
+A stuck withdrawal must not prevent protection on other ports.
 
 ## Consequences
 

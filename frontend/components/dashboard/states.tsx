@@ -1,7 +1,9 @@
 import type { ReactNode } from "react"
+import { TriangleAlert } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useTimeFormat } from "@/components/time-zone-provider"
+import { cn } from "@/lib/utils"
 
 // Shared list states. A failed read must never look like an empty list, so
 // "no data", "could not load" and "loaded earlier" are separate components.
@@ -28,31 +30,29 @@ export function EmptyState({ title, description, action }: EmptyStateProps) {
 }
 
 interface ErrorStateProps {
-  /** What failed, e.g. "Unable to load mitigations". */
+  /** What failed, e.g. "The rules could not be loaded". */
   title: string
   /** What it means and what to do; never imply that no data exists. */
   detail?: string
   onRetry?: () => void
-  retryLabel?: string
 }
 
 /** Nothing was ever loaded. Once something was, keep it on screen under a `StaleState`. */
-export function ErrorState({ title, detail, onRetry, retryLabel = "Retry" }: ErrorStateProps) {
+export function ErrorState({ title, detail, onRetry }: ErrorStateProps) {
   return (
-    <div role="alert" className={BLOCK}>
-      <p className="font-medium text-destructive">{title}</p>
-      {detail ? <p className="max-w-[68ch] mt-0.5 text-pretty text-muted-foreground">{detail}</p> : null}
-      {onRetry ? (
-        <div className="pt-4">
-          <Button variant="outline" size="sm" onClick={onRetry}>{retryLabel}</Button>
-        </div>
-      ) : null}
+    <div role="alert" className={cn(BLOCK, "flex gap-3")}>
+      <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-destructive" />
+      <div className="min-w-0">
+        <p className="font-medium">{title}</p>
+        {detail ? <p className="max-w-[68ch] mt-0.5 text-pretty text-muted-foreground first-letter:uppercase">{detail}</p> : null}
+        {onRetry ? <Button variant="outline" size="sm" onClick={onRetry} className="mt-4">Retry</Button> : null}
+      </div>
     </div>
   )
 }
 
 interface StaleStateProps {
-  /** What could not be read again, e.g. "The reports could not be refreshed." */
+  /** What could not be read again, e.g. "The reports could not be read again." */
   title: string
   /** When the content below was read; null when that is not known. */
   readAt: string | null

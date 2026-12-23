@@ -154,7 +154,8 @@ const lastOpen = new WeakMap<Event[], { now: number; open: Event[] }>()
 /**
  * The reports of attacks that a detector made in the last 15 minutes and has not
  * called off since. A report counts whatever came of it, also without a recorded
- * outcome, and only the same detector can call its own attack off.
+ * outcome, and only the same detector can call its own attack off. A late report
+ * of an attack that had already ended does not open one.
  */
 export function openReports(events: Event[], now: number): Event[] {
   const last = lastOpen.get(events)
@@ -173,8 +174,9 @@ export function openReports(events: Event[], now: number): Event[] {
   let open: Event[] = []
 
   for (const { event } of oldestFirst) {
-    if (event.action === "ban") open.push(event)
-    else {
+    if (event.action === "ban") {
+      if (event.outcome !== "attack_already_ended") open.push(event)
+    } else {
       const ended = endedBy(event, open)
       open = open.filter((ban) => !ended.has(ban))
     }
@@ -188,13 +190,14 @@ export function openReports(events: Event[], now: number): Event[] {
 /** The controller found that the address sends the attack, so it is not attacked and gets no rule. */
 export const isOutgoing = ({ outcome }: Pick<Event, "outcome">) => outcome === "outgoing_only"
 
-export function reportedAddresses(events: Event[], now: number): Set<string> {
-  return new Set(openReports(events, now).flatMap((ban) => (isOutgoing(ban) ? [] : [ban.victim_ip])))
-}
+/** One attack is one kind of attack on, or from, one address. */
+export const attackKey = ({ victim_ip, vector }: { victim_ip: string; vector: string }) => `${victim_ip} ${vector}`
 
-export function sendingAddresses(events: Event[], now: number): Set<string> {
-  return new Set(openReports(events, now).flatMap((ban) => (isOutgoing(ban) ? [ban.victim_ip] : [])))
-}
+/** The open attacks on addresses, by key. */
+export const reportedAttacks = (events: Event[], now: number) => new Set(openReports(events, now).flatMap((ban) => (isOutgoing(ban) ? [] : [attackKey(ban)])))
+
+/** The open attacks that come from addresses, by key. */
+export const sendingAttacks = (events: Event[], now: number) => new Set(openReports(events, now).flatMap((ban) => (isOutgoing(ban) ? [attackKey(ban)] : [])))
 
 const MADE_A_RULE: ReadonlySet<string> = new Set(["mitigated", "extended", "dry_run"])
 
@@ -235,7 +238,7 @@ export function mergeRefusals(reports: Event[], refusals: ReportPage & { receive
 /** The latest report of each open attack that was refused a rule and has none. */
 export function refusedAttacks(events: Event[], liveRules: Pick<Mitigation, "victim_ip" | "vector">[], now: number): Event[] {
   // The oldest come first, so the latest one stays.
-  const latest = new Map(openReports(events, now).map((report) => [`${report.victim_ip} ${report.vector}`, report]))
+  const latest = new Map(openReports(events, now).map((report) => [attackKey(report), report]))
 
   return [...latest.values()].filter((report) => REFUSED.has(report.outcome ?? "")
     // In a conflict another rule for the address can have the traffic already.
@@ -245,6 +248,9 @@ export function refusedAttacks(events: Event[], liveRules: Pick<Mitigation, "vic
 /** One line of the Now page: a live rule, or a waiting attack that has none. */
 export interface NowRow {
   address: string
+  vector: string
+  /** False for a waiting attack. */
+  isRule: boolean
   origin: ReturnType<typeof ruleOrigin>
   group: RuleGroup
 }
@@ -257,32 +263,63 @@ export type NowTitle =
   | {
       state: "current"
       rows: NowRow[]
-      /** From `reportedAddresses`; also those that have a rule. */
-      reported: ReadonlySet<string>
-      /** From `sendingAddresses`. */
-      sending?: ReadonlySet<string>
-      /** Reported addresses whose rule can be newer than `rows`. */
-      due?: ReadonlySet<string>
+      /** Of the same `rows`. */
+      counts: AttackCounts
       /** True only when the groups are loaded and `reportsCover` the last 15 minutes. */
       reportsKnown: boolean
     }
 
-const NOBODY: ReadonlySet<string> = new Set()
+/** The attacks of now. The title and the number of attacks use the same ones, so that they add up: `on` is `covered`, `late` and `without` together. */
+export interface AttackCounts {
+  on: number
+  onAddresses: number
+  /** They have a rule. */
+  covered: number
+  /** Their rule can be newer than the list of rules. */
+  late: number
+  without: number
+  /** How many of `without` wait for a person. */
+  needing: number
+  /** Attacks that an address sends. They get no rule. */
+  from: number
+  fromAddresses: number
+}
+
+const addressesOf = (keys: Iterable<string>) => new Set(Array.from(keys, (key) => key.split(" ")[0])).size
+
+/** `reported`, `sending` and `due` hold keys. An attack whose detectors are silent still counts while it has a rule or waits for one. */
+export function countAttacks({ rows, reported, sending, due }: { rows: NowRow[]; reported: ReadonlySet<string>; sending: ReadonlySet<string>; due: ReadonlySet<string> }): AttackCounts {
+  const live = rows.filter(({ group }) => group !== "ended").map((row) => ({ ...row, key: attackKey({ victim_ip: row.address, vector: row.vector }) }))
+  const on = new Set([...live.flatMap(({ key, origin }) => (origin === "detector" ? [key] : [])), ...reported])
+  const ruled = new Set(live.flatMap(({ key, isRule }) => (isRule ? [key] : [])))
+  const open = [...on].filter((key) => !ruled.has(key))
+  const without = new Set(open.filter((key) => !due.has(key)))
+
+  return {
+    on: on.size, onAddresses: addressesOf(on), covered: on.size - open.length, late: open.length - without.size, without: without.size,
+    needing: new Set(live.flatMap(({ key, group }) => (group === "needs_you" && without.has(key) ? [key] : []))).size,
+    from: sending.size, fromAddresses: addressesOf(sending),
+  }
+}
 
 function addressWords(count: number): string {
   return `${count} address${count === 1 ? "" : "es"}`
 }
 
-function needWords(rows: NowRow[], attacked: ReadonlySet<string>): string | null {
-  const needing = new Set(rows.flatMap((row) => (row.group === "needs_you" ? [row.address] : [])))
+/** How many attacks have no rule, and how many of those need a person. */
+function withoutWords({ on, late, without, needing }: AttackCounts): string | null {
+  if (without === 0) return on === 1 && late === 1 ? "Its rule is not known yet." : null
 
-  if (needing.size === 0) return null
+  if (on === 1) return needing === 1 ? "It has no rule and needs you." : "It has no rule."
+  const lead = without === on ? "None of them has a rule" : `${countWords(without)} ${without === 1 ? "has" : "have"} no rule`
 
-  if (needing.size > 1 && needing.size === attacked.size && [...needing].every((address) => attacked.has(address))) {
-    return needing.size === 2 ? "Both need you." : `All ${needing.size} need you.`
-  }
+  if (needing === 0) return `${lead}.`
 
-  return `${countWords(needing.size)} need${needing.size === 1 ? "s" : ""} you.`
+  if (without === 1) return `${lead} and needs you.`
+
+  if (needing === without) return `${lead}, and ${needing === 2 ? "both" : `all ${needing}`} need you.`
+
+  return `${lead}, and ${countWords(needing).toLowerCase()} of them need${needing === 1 ? "s" : ""} you.`
 }
 
 /** Rules that no loaded report explains. Says "by hand" only when that is known of each. */
@@ -306,30 +343,25 @@ export function nowTitle(view: NowTitle): string {
     return `Last known at ${view.at}. ${attacked.size > 0 ? `Attacks were reported on ${addressWords(attacked.size)}.` : others}`
   }
 
-  const { reportsKnown, sending = NOBODY, due = NOBODY } = view
-  const attacksOn = (count: number, where: "on" | "from") => `${count === 1 && reportsKnown ? "An attack is" : "Attacks"} reported ${where} ${reportsKnown ? "" : "at least "}${addressWords(count)}.`
-  const from = sending.size > 0 ? attacksOn(sending.size, "from") : null
-  const reported = new Set([...attacked, ...view.reported])
+  const { reportsKnown, counts } = view
 
-  if (reported.size > 0) {
-    // A waiting attack is a row of its own and says there that it has no rule.
-    const listed = new Set(live.map((row) => row.address))
-    const unlisted = [...reported].filter((address) => !listed.has(address))
-    const missing = unlisted.filter((address) => !due.has(address)).length
+  const attacksOn = (count: number, addresses: number, where: "on" | "from") => {
+    const least = reportsKnown ? "" : "at least "
 
-    const without = missing === 0
-      ? reported.size === 1 && unlisted.length === 1 ? "Its rule is not known yet." : null
-      : missing === reported.size
-        ? missing === 1 ? "It has no rule." : "None of them has a rule."
-        : `${countWords(missing)} ${missing === 1 ? "has" : "have"} no rule.`
-
-    return [attacksOn(reported.size, "on"), without, needWords(live, reported), from].filter(Boolean).join(" ")
+    // One attack on each address is the usual case. Otherwise both numbers are there, because what follows counts attacks.
+    return count === addresses
+      ? `${count === 1 && reportsKnown ? "An attack is" : "Attacks"} reported ${where} ${least}${addressWords(count)}.`
+      : `${reportsKnown ? "" : "At least "}${count} attacks reported ${where} ${addressWords(addresses)}.`
   }
 
-  const none = from ?? (reportsKnown ? "No attacks reported." : "Whether attacks are reported is unknown.")
-  const needing = live.filter((row) => row.group === "needs_you").length
+  const from = counts.from > 0 ? attacksOn(counts.from, counts.fromAddresses, "from") : null
+  const troubled = live.filter((row) => row.isRule && row.group === "needs_you").length
+  const trouble = troubled > 0 ? `${countWords(troubled)} rule${troubled === 1 ? " needs" : "s need"} you.` : null
 
-  if (needing > 0) return `${none} ${countWords(needing)} rule${needing === 1 ? " needs" : "s need"} you.`
+  if (counts.on > 0) return [attacksOn(counts.on, counts.onAddresses, "on"), withoutWords(counts), trouble, from].filter(Boolean).join(" ")
+  const none = from ?? (reportsKnown ? "No attacks reported." : "Whether attacks are reported is unknown.")
+
+  if (trouble) return `${none} ${trouble}`
   const active = live.filter((row) => row.group === "held" || row.group === "not_confirmed")
 
   return active.length > 0 ? `${none} ${otherRules(active, "is", "are")}` : none

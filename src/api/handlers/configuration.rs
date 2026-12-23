@@ -101,6 +101,11 @@ pub struct ReloadResponse {
     /// The file switched more than one playbook or also changed others, so
     /// `observe_switches` may lack a playbook or something that takes over.
     observe_switches_incomplete: bool,
+    /// Limit issues for the running limits and issues the next start would
+    /// only warn about, each reported once; a next-start issue whose text the
+    /// running limits already report is not repeated.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     /// Reload timestamp
     timestamp: String,
 }
@@ -235,6 +240,7 @@ pub async fn reload_config(
                 restart_required: report.restart_required,
                 observe_switches: report_switches(report.observe_switches, &[], live.as_deref()),
                 observe_switches_incomplete: report.observe_switches_incomplete,
+                warnings: report.warnings,
                 timestamp: chrono::Utc::now().to_rfc3339(),
             })
             .into_response())
@@ -417,6 +423,13 @@ pub struct ConfigPlaybooksResponse {
     /// their reports instead. Omitted from a `GET`, and when there is none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     observe_switches: Vec<SwitchReport>,
+    /// Limit issues for the running limits and issues the next start would
+    /// only warn about, each reported once; a next-start issue whose text the
+    /// running limits already report is not repeated. Also holds a
+    /// `prefixd.yaml` that could not be read for the next-start check.
+    /// Omitted from a `GET`, and when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 #[utoipa::path(
@@ -451,13 +464,20 @@ pub async fn get_config_playbooks(
         loaded_at,
         revision,
         observe_switches: Vec::new(),
+        warnings: Vec::new(),
     }))
 }
 
 /// Everything a playbook save checks about its content, shared with event
 /// preview: the validator, the rule opt-ins and speaker capability (ADR 028) and
-/// the blackhole enablement, TTL cap and lease gate (ADR 027). Empty = valid.
-pub(super) fn check_playbooks(state: &AppState, books: &crate::config::Playbooks) -> Vec<String> {
+/// the blackhole enablement, TTL cap and lease gate (ADR 027), against both the
+/// running limits and those in `prefixd.yaml` for the next start. Warnings are
+/// the next-start issues that only warn and a `prefixd.yaml` that could not be
+/// read. No errors = valid.
+pub(super) async fn check_playbooks(
+    state: &AppState,
+    books: &crate::config::Playbooks,
+) -> (Vec<String>, Vec<String>) {
     // A NUL name is refused before any error can copy the name into a context.
     let nul_names: Vec<String> = books
         .playbooks
@@ -467,7 +487,7 @@ pub(super) fn check_playbooks(state: &AppState, books: &crate::config::Playbooks
         .map(|(i, _)| format!("playbook[{i}]: name must not contain a NUL character"))
         .collect();
     if !nul_names.is_empty() {
-        return nul_names;
+        return (nul_names, Vec::new());
     }
     // Other errors repeat the name, once per step or later playbook, so a huge
     // one would multiply. Report it alone, without the name.
@@ -479,12 +499,27 @@ pub(super) fn check_playbooks(state: &AppState, books: &crate::config::Playbooks
         .map(|(i, _)| format!("playbook[{i}]: name exceeds 128 bytes"))
         .collect();
     if !long_names.is_empty() {
-        return long_names;
+        return (long_names, Vec::new());
     }
     let mut errors = books.validate();
-    errors.extend(books.check_settings(&state.settings, state.announcer.capabilities()));
-    errors.extend(state.running_ttl_errors(books));
-    errors
+    let mut warnings = Vec::new();
+    let next = match state.next_start_limits() {
+        Ok(settings) => Some(settings),
+        Err(warning) => {
+            warnings.push(warning);
+            None
+        }
+    };
+    let running = state.playbooks.read().await;
+    let checks = books.check_limits_for(
+        &running,
+        &state.settings,
+        next.as_ref(),
+        state.announcer.capabilities(),
+    );
+    errors.extend(checks.errors);
+    warnings.extend(checks.warnings);
+    (errors, warnings)
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -568,7 +603,7 @@ pub async fn update_playbooks(
         let loaded_at = *state.playbooks_loaded_at.read().await;
         (guard.value.clone(), loaded_at)
     };
-    let mut errors = check_playbooks(&state, &new_playbooks);
+    let (mut errors, warnings) = check_playbooks(&state, &new_playbooks).await;
     errors.extend(new_playbooks.missing_mode_errors(&running));
     if running.mixes_a_switch(&new_playbooks) {
         errors.push(
@@ -595,6 +630,7 @@ pub async fn update_playbooks(
             loaded_at: loaded_at.to_rfc3339(),
             revision,
             observe_switches,
+            warnings,
         })
         .into_response());
     }
@@ -672,6 +708,7 @@ pub async fn update_playbooks(
         loaded_at: loaded_at.to_rfc3339(),
         revision,
         observe_switches,
+        warnings,
     })
     .into_response())
 }
@@ -969,7 +1006,7 @@ pub struct UpdateCorrelationRequest {
         (status = 403, description = "Insufficient permissions"),
         (status = 409, description = "Revision conflict; details.reason is version_changed, file_changed or restart_required; nothing was written", body = ErrorResponse),
         (status = 500, description = "The config could not be checked or saved; the configuration was not changed", body = ErrorResponse),
-        (status = 503, description = "The controller is in standby or lost the fence before saving; nothing was written", body = ErrorResponse)
+        (status = 503, description = "The controller is in standby or lost the fence before saving, or `reports_end` was turned on for a source and the end of its earlier attacks could not be stored; the configuration was not changed", body = ErrorResponse)
     )
 )]
 pub async fn update_correlation_config(
@@ -1004,26 +1041,43 @@ pub async fn update_correlation_config(
 
     // Hold the write guard across save and publish, as reload does, so a
     // concurrent reload cannot publish the file this edit replaced.
-    let mut correlation_guard = state.correlation_config.write().await;
     let correlation_path = state.correlation_path();
-    if let Err(error) = state.check_config_revision(
-        "correlation",
-        &revision,
-        &correlation_guard,
-        &correlation_path,
-    ) {
-        return Ok(config_revision_refused("correlation", error));
-    }
+    let mut ended = None;
+    let mut correlation_guard = loop {
+        let guard = state.correlation_config.write().await;
+        if let Err(error) =
+            state.check_config_revision("correlation", &revision, &guard, &correlation_path)
+        {
+            return Ok(config_revision_refused("correlation", error));
+        }
 
-    // Validate config
-    let errors = new_config.validate(&state.settings.ingest_authorization());
-    if !errors.is_empty() {
-        return Ok(validation_failed(errors));
-    }
+        // Validate config
+        let errors = new_config.validate(&state.settings.ingest_authorization());
+        if !errors.is_empty() {
+            return Ok(validation_failed(errors));
+        }
 
-    if let Err(error) = turn.ensure_request() {
-        return Ok(AppError(error).into_response());
-    }
+        if let Err(error) = turn.ensure_request() {
+            return Ok(AppError(error).into_response());
+        }
+        let turned_on = crate::scheduler::sources_turned_on(&state, &guard.value, &new_config);
+        let loaded_at = *state.correlation_loaded_at.read().await;
+        // A change since then can have opened attacks, also if it was undone.
+        if ended == Some(loaded_at) || turned_on.is_empty() {
+            break guard;
+        }
+        let off_at = chrono::Utc::now();
+        // Not under the guard: every ban reads this configuration. The checks
+        // above then run again.
+        drop(guard);
+        if let Err(error) =
+            crate::scheduler::end_attacks_of_sources(&state, &turn, &turned_on, off_at).await
+        {
+            tracing::warn!(target: "prefixd::api::handlers", %error, "the earlier attacks of a source to be turned on were not ended");
+            return Ok(AppError(error).into_response());
+        }
+        ended = Some(loaded_at);
+    };
 
     // Atomic save to correlation.yaml
     let bytes = match new_config.save_with_bytes(&correlation_path) {

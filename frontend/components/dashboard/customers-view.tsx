@@ -5,7 +5,7 @@ import Link from "next/link"
 import { CustomerPanel, NoCustomerPanel } from "@/components/dashboard/customer-panel"
 import { Answer, AnswerLinks, elementOf, OldAnswer, Statement, WithDetails } from "@/components/dashboard/details"
 import { addressHref } from "@/components/dashboard/event-detail-panel"
-import { Filters, ItemRow, Name, SelectFilter, TextFilter, type Option } from "@/components/dashboard/list"
+import { Filters, ItemRow, Name, Refusal, SelectFilter, TextFilter, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Ago, StatusDot, StatusIcon } from "@/components/dashboard/rule-parts"
 import { EmptyState, ErrorState, LoadingRows, StaleState } from "@/components/dashboard/states"
@@ -25,6 +25,7 @@ import { cn } from "@/lib/utils"
 const TITLE = { title: "Customers", note: "Which addresses belong to whom. An address that is not listed here gets no rule from a report." }
 const FILTERS = ["q", "show"] as const
 const SHOW_OPTIONS: Option[] = [{ value: "", label: "All customers" }, { value: "active", label: "With active rules" }, { value: "gaps", label: "Without prefixes" }]
+const CHOICES = { show: SHOW_OPTIONS }
 const COLUMNS = "@2xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1.2fr)_minmax(0,.7fr)_minmax(0,.9fr)]"
 const PAGE = 100
 const NO_RULES = new Map<string, never>()
@@ -53,7 +54,7 @@ export function CustomersView() {
         <div className="grid gap-4">
           {header}
           <Card className="gap-0 py-0">
-            {error ? <ErrorState title="Unable to load the customers" detail={apiErrorMessage(error, "The controller still uses the ones it has.")} onRetry={retry} /> : <LoadingRows label="Loading the customers" rows={5} />}
+            {error ? <ErrorState title="The customers could not be loaded" detail={apiErrorMessage(error, "The controller still uses the ones it has.")} onRetry={retry} /> : <LoadingRows label="Loading the customers" rows={5} />}
           </Card>
         </div>
       )}
@@ -81,7 +82,7 @@ function Loaded({ data, header, canReload, onRetry }: LoadedProps) {
   const { customers } = data
   const { formatMoment } = useTimeFormat()
   const facts = useCustomers(customers)
-  const { values: { q, show }, change, clear, cleared, isFiltered, selected, select } = useUrlFilters(FILTERS)
+  const { values: { q, show }, refusal, change, clear, cleared, isFiltered, selected, select } = useUrlFilters(FILTERS, undefined, CHOICES)
   const [shown, setShown] = useState({ for: `${q} ${show}`, rows: PAGE })
   const byName = useMemo(() => customers.toSorted((a, b) => a.name.localeCompare(b.name)), [customers])
   const texts = useMemo(() => textsOf(byName), [byName])
@@ -118,7 +119,8 @@ function Loaded({ data, header, canReload, onRetry }: LoadedProps) {
         <SelectFilter label="Show" value={show} options={SHOW_OPTIONS} onChange={(value) => change({ show: value })} />
       </Filters>
       <Answer>{owner && asked ? <OwnerAnswer isOld={onRetry !== null} text={q} asked={asked} owner={owner} onSelect={select} /> : null}</Answer>
-      {owner?.kind === "none" ? null : (
+      {refusal === null ? null : <Card className="py-0"><Refusal onClear={clear}>{refusal}</Refusal></Card>}
+      {refusal !== null || owner?.kind === "none" ? null : (
         <Card className="gap-0 py-0">
           <div className="flex min-h-12 flex-wrap items-center gap-x-1.5 border-b px-4 py-2">
             <p>

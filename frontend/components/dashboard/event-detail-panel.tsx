@@ -1,6 +1,6 @@
 "use client"
 
-import { ArrowDownLeft, ArrowUpRight, CalendarClock, CalendarPlus, Crosshair, Eye, Fingerprint, Gauge, History, ListTree, Network, Radar, ScrollText, Shield, Zap } from "lucide-react"
+import { Activity, ArrowDownLeft, ArrowUpRight, CalendarClock, CalendarPlus, Crosshair, Eye, Fingerprint, Gauge, History, ListTree, Network, Radar, ScrollText, Shield, Zap } from "lucide-react"
 import Link from "next/link"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { Fact, Heading, Id, MoreLink, PanelFrame, Statement, UnloadedPanel, type PanelProps } from "@/components/dashboard/details"
@@ -8,11 +8,11 @@ import { StatusIcon } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useEvents, useObservedRules } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { eventDirection, type Event } from "@/lib/api"
+import { eventDirection, type Attack, type Event } from "@/lib/api"
 import { isConfidence } from "@/lib/confidence"
 import { formatBps, formatPps } from "@/lib/format"
 import { observedWords, playbookHref } from "@/lib/playbook-words"
-import { outcomeOf } from "@/lib/report"
+import { attackOf, outcomeOf } from "@/lib/report"
 import { protocolName, vectorName } from "@/lib/rule-row"
 
 function parsePorts(portsJson: string): number[] {
@@ -74,6 +74,25 @@ function PortGaps({ event }: { event: Event }) {
   )
 }
 
+function AttackFact({ attack, isOld }: { attack: Attack; isOld: boolean }) {
+  const { formatTime } = useTimeFormat()
+
+  // That it has ended does not change any more.
+  if (isOld && attack.state !== "ended") return <Fact icon={Activity} label="Attack now">Not known<span className="block text-muted-foreground">It was open when this report was last read.</span></Fact>
+
+  return (
+    <Fact icon={Activity} label="Attack now">
+      <span className="flex gap-2"><StatusIcon tone={attackOf(attack).tone} className="mt-0.5" />{attackOf(attack).sentence}</span>
+      {attack.rules_refused > 0 ? <span className="block text-muted-foreground tabular-nums">Rules refused: {attack.rules_refused}</span> : null}
+      <span className="block text-muted-foreground">
+        {attack.ended_at ? <>Ended <time dateTime={attack.ended_at} className="tabular-nums">{formatTime(attack.ended_at)}</time></>
+          : attack.rule_expires_at ? <>Its next rule ends <time dateTime={attack.rule_expires_at} className="tabular-nums">{formatTime(attack.rule_expires_at)}</time></>
+            : "Add a rule by hand if it still needs one."}
+      </span>
+    </Fact>
+  )
+}
+
 /** What the playbooks that only observe would have done. Nothing is there when there was none. */
 function Observed({ id }: { id: string }) {
   const { data, error } = useObservedRules(id)
@@ -109,16 +128,16 @@ export function AddressLinks({ address, own }: { address: string; own?: "history
   const query = encodeURIComponent(address)
 
   return (
-    <nav aria-label="More about this address" className="space-y-1.5">
+    <nav aria-label={own ? `More about ${address}` : "More about this address"} className="space-y-1.5">
       {history && own !== "history" ? <MoreLink icon={History} href={history}>History of this address</MoreLink> : null}
-      <MoreLink icon={Shield} href={`/mitigations?ip=${query}`}>Rules for this address</MoreLink>
+      <MoreLink icon={Shield} href={`/mitigations?status=all&q=${query}`}>Rules for this address</MoreLink>
       {isOperator && own !== "changes" ? <MoreLink icon={ScrollText} href={`/audit-log?q=${query}`}>Changes about this address</MoreLink> : null}
     </nav>
   )
 }
 
-/** One report, with everything that it says and what came of it. */
-export function EventDetailPanel({ event, Title, onClose }: PanelProps & { event: Event }) {
+/** One report, with everything that it says and what came of it. `isOld` when it could not be read again. */
+export function EventDetailPanel({ event, isOld = false, Title, onClose }: PanelProps & { event: Event; isOld?: boolean }) {
   const { formatTime } = useTimeFormat()
   const { tone, sentence } = outcomeOf(event)
   const ports = parsePorts(event.top_dst_ports_json)
@@ -135,6 +154,7 @@ export function EventDetailPanel({ event, Title, onClose }: PanelProps & { event
             {rules.map((id) => <Link key={id} href={`/mitigations/${id}`} className="block rounded-sm font-mono text-xs leading-5 underline underline-offset-4">{id}</Link>)}
           </Fact>
         ) : null}
+        {event.attack ? <AttackFact attack={event.attack} isOld={isOld} /> : null}
         <PortGaps event={event} />
         <Fact icon={Crosshair} label="Attack">{vectorName(event.vector)}</Fact>
         <Fact icon={Radar} label="Detector"><bdi>{event.source}</bdi></Fact>
@@ -188,12 +208,12 @@ interface EventPanelByIdProps extends PanelProps {
 
 /** A report that is in no loaded list, such as from a link. */
 export function EventPanelById({ id, address, Title, onClose }: EventPanelByIdProps) {
-  const { data, error, mutate } = useEvents({ q: id, limit: 1 })
+  const { data, error, isOld, mutate } = useEvents({ q: id, limit: 1 })
   const event = data?.events.find(({ event_id }) => event_id === id.toLowerCase())
 
   if (event && address !== undefined && !isSameAddress(event.victim_ip, address)) return <OtherAddressPanel id={id} name="report" address={event.victim_ip} Title={Title} onClose={onClose} />
 
-  if (event) return <EventDetailPanel event={event} Title={Title} onClose={onClose} />
+  if (event) return <EventDetailPanel event={event} isOld={isOld} Title={Title} onClose={onClose} />
 
   return (
     <UnloadedPanel

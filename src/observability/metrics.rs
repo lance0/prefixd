@@ -86,6 +86,13 @@ pub(crate) static RUSTBGPD_READ_ABORTS: Lazy<CounterVec> = Lazy::new(|| {
 });
 
 // Event metrics
+pub static ATTACK_ALREADY_ENDED: Lazy<Counter> = Lazy::new(|| {
+    register_counter!(
+        "prefixd_attack_already_ended_total",
+        "Bans recorded after the matching detector unban, excluding replays"
+    )
+    .unwrap()
+});
 pub static OUTGOING_ONLY: Lazy<Counter> = Lazy::new(|| {
     register_counter!(
         "prefixd_outgoing_only_total",
@@ -1023,6 +1030,23 @@ pub(crate) fn gather_controller_metrics(
             .set(f64::from(sample.paused));
         families.extend(gauge.collect());
     }
+    // Absent until read and after a failed read: 0 always means "none open".
+    if let Some(counts) = snapshot.attacks {
+        let gauge = prometheus::GaugeVec::new(
+            prometheus::Opts::new(
+                "prefixd_open_attacks",
+                "Open attacks at this POP by the state of their rules, from the last read",
+            ),
+            &["pop", "coverage"],
+        )
+        .expect("valid open attacks gauge");
+        for (coverage, count) in counts {
+            gauge
+                .with_label_values(&[state.settings.pop.as_str(), coverage.as_str()])
+                .set(count as f64);
+        }
+        families.extend(gauge.collect());
+    }
     encode_metrics(&families)
 }
 
@@ -1055,6 +1079,7 @@ pub fn init_metrics(pop: &str) {
     Lazy::force(&RUSTBGPD_READ_ABORTS);
     Lazy::force(&EVENTS_INGESTED);
     Lazy::force(&OUTGOING_ONLY);
+    Lazy::force(&ATTACK_ALREADY_ENDED);
     // Give increase() a baseline before the first missing prefix is reported.
     for source in BUILTIN_SOURCES.iter().copied().chain(["other"]) {
         EVENTS_NOT_OWNED.with_label_values(&[source]);

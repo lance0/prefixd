@@ -131,7 +131,7 @@ async fn blocked_candidate(pool: &sqlx::PgPool, stage: Stage, checkout: usize, o
         let mut pass = std::pin::pin!(run(stage, &scheduler));
         tokio::select! {
             result = &mut pass => panic!("{stage:?} never reached {operation}: {result:?}"),
-            gate = tokio::time::timeout(Duration::from_secs(5), entered.notified()) => gate.unwrap(),
+            gate = tokio::time::timeout(EVENT_WAIT, entered.notified()) => gate.unwrap(),
         }
         let mut waiter = std::pin::pin!(state.mitigation_lock.lock());
         assert!(futures_util::poll!(&mut waiter).is_pending());
@@ -149,7 +149,7 @@ async fn blocked_candidate(pool: &sqlx::PgPool, stage: Stage, checkout: usize, o
             "{stage:?}: first turn did not release the guard"
         );
         drop(granted);
-        let error = tokio::time::timeout(Duration::from_secs(5), &mut pass)
+        let error = tokio::time::timeout(EVENT_WAIT, &mut pass)
             .await
             .unwrap()
             .unwrap_err();

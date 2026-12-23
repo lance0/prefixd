@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { FlowSpecRuleDialog, validateRule, toRequest, type RuleForm } from "@/components/dashboard/flowspec-rule-dialog"
 import { createSourceOnlyVpn, createVpnFlowSpec, DEFAULT_REQUEST_TIMEOUT_MS, parseFlowSpecAdmissionPreview, type JsonValue, type VpnScopeSnapshot } from "@/lib/api"
-import { compactDestinationPorts, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
+import { formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
 import { inToast, deferred, json, renderApp, settle, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -284,12 +284,5 @@ describe("VPN marking", () => {
     controller.route("POST", "/v1/vpn/mitigations", () => json({ mitigation_id: "mark" }))
     await createVpnFlowSpec("TRANSIT", { ...rule, action: "mark", dscp: 0 })
     expect(JSON.parse(controller.calls("POST", "/v1/vpn/mitigations")[0].body ?? "").rule).toMatchObject({ action: "mark", dscp: 0 })
-  })
-})
-
-describe("compact destination ports", () => {
-  it("shows three ports in full and counts the rest past three", () => {
-    expect(compactDestinationPorts([53, 123, 389])).toBe("53, 123, 389")
-    expect(compactDestinationPorts([53, 123, 389, 1900])).toBe("53, 123, 389 +1")
   })
 })

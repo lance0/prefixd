@@ -150,9 +150,17 @@ async fn configured(
         PgConnectOptions::from_str(&ctx.state.settings.storage.connection_string).unwrap();
     let key = fence_lock_key(&binding.owner());
     let (fence, task) = if fenced {
-        let (fence, task) = start_controller(options, key, prefixes, poll, check)
-            .await
-            .unwrap();
+        let (fence, task) = start_controller(
+            options,
+            key,
+            prefixes,
+            ctx.repo.clone(),
+            Arc::new(test_inventory()),
+            poll,
+            check,
+        )
+        .await
+        .unwrap();
         (fence, Some(task))
     } else {
         (Arc::new(ControllerFence::new(true)), None)
@@ -291,6 +299,49 @@ async fn standby_takes_over_within_the_poll_interval_when_the_active_instance_di
 
 const EXEMPT: &str = "203.0.113.10/32";
 
+async fn open_attack(ctx: &TestContext, victim: &str) {
+    sqlx::query(
+        "INSERT INTO events (event_id, source, event_timestamp, ingested_at, victim_ip, vector,
+                             action, attack_mode)
+         VALUES (gen_random_uuid(), 'fence_test', now(), now(), $1, 'syn_flood', 'ban', 'enforced')",
+    )
+    .bind(victim)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+}
+
+async fn ended_by(ctx: &TestContext, victim: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT ended_by FROM events LEFT JOIN attack_ends USING (event_id)
+         WHERE victim_ip = $1 AND attack_mode IS NOT NULL",
+    )
+    .bind(victim)
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap()
+}
+
+/// The import waits for no event: the controller starts although one is held.
+#[tokio::test]
+async fn the_first_import_ends_attacks_and_waits_for_no_event() {
+    let ctx = TestContext::new().await;
+    open_attack(&ctx, "203.0.113.10").await;
+    open_attack(&ctx, "203.0.113.11").await;
+    let mut holder = ctx.pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM events FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let active = configured(&ctx, true, SLOW, SLOW, &[EXEMPT.into()]).await;
+    assert!(active.fence.is_active());
+    assert!(ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
+    let end = ended_by(&ctx, "203.0.113.10").await;
+    assert_eq!(end.as_deref(), Some("safelist"));
+    assert_eq!(ended_by(&ctx, "203.0.113.11").await, None);
+    holder.rollback().await.unwrap();
+}
+
 #[tokio::test]
 async fn takeover_respects_removals_since_standby_start_only() {
     let ctx = TestContext::new().await;
@@ -314,9 +365,17 @@ async fn takeover_respects_removals_since_standby_start_only() {
             .unwrap()
     );
     assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    open_attack(&ctx, "203.0.113.10").await;
+    open_attack(&ctx, "192.0.2.1").await;
     active.task.take().unwrap().abort();
     standby.wait_until(true, Duration::from_secs(8)).await;
     assert!(ctx.repo.is_safelisted("192.0.2.1").await.unwrap());
+    // An imported entry ends its attack; one that was not imported again ends none.
+    assert_eq!(
+        ended_by(&ctx, "192.0.2.1").await.as_deref(),
+        Some("safelist")
+    );
+    assert_eq!(ended_by(&ctx, "203.0.113.10").await, None);
     assert_eq!(standby.ingest().await, StatusCode::ACCEPTED);
     assert!(standby.mutations() > 0);
     assert!(!ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
@@ -470,6 +529,66 @@ async fn takeover_waits_for_open_safelist_delete_and_does_not_reimport() {
     assert!(standby.mutations() > 0);
 }
 
+async fn promotion_logs(already_stored: bool, invalid: bool) -> String {
+    let ctx = TestContext::new().await;
+    let mut active = start(&ctx, true, SLOW, SLOW).await;
+    let prefix = "203.0.113.0/24";
+    if already_stored {
+        ctx.repo
+            .insert_safelist(prefix, "operator", None)
+            .await
+            .unwrap();
+    }
+    let logs = common::log_capture::CapturedLogs::default();
+    let _guard = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    let standby = configured(
+        &ctx,
+        true,
+        Duration::from_millis(100),
+        SLOW,
+        &[prefix.into()],
+    )
+    .await;
+    assert!(!standby.fence.is_active());
+    if invalid {
+        ctx.repo
+            .insert_safelist("invalid", "operator", None)
+            .await
+            .unwrap();
+    }
+    active.task.take().unwrap().abort();
+    standby.wait_until(true, Duration::from_secs(2)).await;
+    logs.text()
+}
+
+#[tokio::test]
+async fn promotion_warns_once_for_new_or_existing_customer_exemption() {
+    for stored in [false, true] {
+        let logs = promotion_logs(stored, false).await;
+        assert_eq!(
+            logs.matches("safelist covers all addresses of 1 customer")
+                .count(),
+            1,
+            "{logs}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn promotion_warns_but_still_activates_on_invalid_stored_prefix() {
+    let logs = promotion_logs(false, true).await;
+    assert!(logs.contains("invalid stored safelist prefix"), "{logs}");
+    assert!(
+        logs.contains("customer protection coverage unknown"),
+        "{logs}"
+    );
+}
+
 #[tokio::test]
 async fn failed_initial_import_never_serves_a_partial_safelist() {
     let ctx = TestContext::new().await;
@@ -496,6 +615,8 @@ async fn failed_initial_import_never_serves_a_partial_safelist() {
             options,
             key,
             &["192.0.2.1/32".into(), EXEMPT.into()],
+            ctx.repo.clone(),
+            Arc::new(test_inventory()),
             SLOW,
             SLOW
         )

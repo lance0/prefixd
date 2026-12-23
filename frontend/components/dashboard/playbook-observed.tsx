@@ -62,7 +62,7 @@ export function PlaybookObserved({ name }: { name: string }) {
       {error && data ? <StaleState title="The records could not be read again." readAt={data.readAt} onRetry={retry} /> : null}
       {data ? <Totals name={name} totals={data.totals} records={records} />
         : error && apiErrorCode(error) === "route_not_found" ? <Statement icon={<CircleDashed aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />} lead="This controller keeps no such records" rest="A newer version of prefixd records what an observing playbook would have done." />
-          : error ? <ErrorState title="The records could not be read" detail={apiErrorMessage(error, "This says nothing about what the playbook would have done.")} onRetry={retry} />
+          : error ? <ErrorState title="The records could not be loaded" detail={apiErrorMessage(error, "This says nothing about what the playbook would have done.")} onRetry={retry} />
             : <div role="status" aria-label="Loading the records" className="space-y-3"><Skeleton className="h-10" /><Skeleton className="h-32" /></div>}
     </section>
   )
@@ -165,7 +165,7 @@ function Version({ version, records }: { version: ObservedVersion; records: List
       <div>
         <Heading>Rules it would have made, extended or tried</Heading>
         {error && rows ? <StaleState title="The rules could not be read again." readAt={readAt} onRetry={retry} /> : null}
-        {groups === null ? (error ? <ErrorState title="The rules could not be read" detail={apiErrorMessage(error)} onRetry={retry} /> : <Skeleton className="h-24" />)
+        {groups === null ? (error ? <ErrorState title="The rules could not be loaded" detail={apiErrorMessage(error)} onRetry={retry} /> : <Skeleton className="h-24" />)
           : groups.length === 0 ? <p className="text-muted-foreground">{hasMore ? "None of its records is among the newest ones that are loaded." : "None of its records is there any more."}</p>
             : <ul className="divide-y">{groups.map(({ key, newest, reports }) => <Observation key={key} record={newest} reports={reports} />)}</ul>}
         {rows && hasMore ? <OlderRecords list={records} /> : null}

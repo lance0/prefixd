@@ -298,8 +298,8 @@ For an [outgoing-only ban](#outgoing-reports), `policy.status` is
 
 A draft goes through the same content checks as that `PUT`, including the
 guardrail settings and what the speaker supports. A draft the `PUT` would refuse
-gets `400` with the same `details.errors`. It needs no `revision`, and it is not
-saved, audited or kept. A draft with missing, null or empty `playbooks` is an
+gets `400` with the same `details.errors`; it returns no `warnings`. It needs no
+`revision`, and it is not saved, audited or kept. A draft with missing, null or empty `playbooks` is an
 error: the preview never falls back to the loaded playbooks. Only an Admin can
 save, but an Operator can test a draft.
 
@@ -404,7 +404,7 @@ Content-Type: application/json
 | `top_dst_ports` | array | no | Destination ports in detector priority order. The event keeps the list as sent. `0` reports fragments or unknown ports, never a rule port. See [destination ports and splitting](#destination-ports-and-splitting) for service filtering, limits and omissions |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
-| `event_id` | string | no | External event ID. A ban's ID deduplicates retries and replays per source. An unban's ID identifies the unban: a resend of an ID the source already sent on the same POP reuses that unban's targets |
+| `event_id` | string | no | Use one ID per attack: if only the end was stored, reusing its ID for the same source, POP and destination within 24 hours suppresses the new ban. A ban's ID deduplicates retries per source. A repeated unban ID on the same POP reuses its original targets |
 | `raw_details` | JSON | no | Detector payload for forensics; `_prefixd` is reserved |
 
 #### Outgoing reports
@@ -437,8 +437,10 @@ Rules that stay active still expire at their TTL.
 Outgoing, undirected and pre-upgrade reports allow normal withdrawal.
 An extension between selection and commit invalidates the plan. An exact
 episode resolution uses the episode ID instead of direction. An incoming
-or undirected unban works as before. Each observation uses its own event;
-without that event, the ordinary unban mark applies.
+or undirected unban works as before. An outgoing victim-wide unban skips
+incoming observations even when the ban was refused before event storage.
+An observation without a direction still uses its event's direction, if
+available. Without either, the ordinary unban mark applies.
 
 `GET /v1/events` shows the controller's `raw_details._prefixd` object with
 `direction`, `outgoing_pps` and `outgoing_bps` when direction was supplied.
@@ -536,10 +538,29 @@ renew the rule again.
 
 ### Interrupted ban retries
 
+Detector bans share one wait of up to three seconds per request, starting
+at the first pending withdrawal. Reports with no pending rule proceed
+without waiting. A partial `202` names the missing rules. Resending
+the same ID cannot add them. If all rules are still pending, retry
+`503 ban_admission_changed` with the same ID (the rejected item in a batch
+`207`). Manual creation still returns `409` for a pending withdrawal.
+
 Ban deduplication is per source and external `event_id`. An `outgoing_only`
 resend on the original POP returns the original `202` without another alert.
-Otherwise a final outcome or
-any durably admitted mitigation returns `409` on resend. That response adds
+A ban whose matching unban was already stored returns `202` with status
+`attack_already_ended`, `reason: "matching unban already received"` and no
+mitigation IDs. A resend gets the same answer. This includes retries of
+unfinished bans with no admitted rule. The match uses a nonempty ID, source,
+POP and canonical destination. The unban can precede the original ban receipt
+by at most 24 hours. A retry also stops if an unban already closed that
+stored attack, even with a different ID or no ID. Paused and outgoing-only
+reports keep their own answers.
+This applies on every ingest route, even in dry-run and with `reports_end`
+off. The report creates or extends no rule and contributes to no signal group.
+Alertmanager and webhook envelopes count it as processed, not failed.
+
+Otherwise a final outcome or any durably admitted mitigation returns `409`
+on resend. That response adds
 `event_outcome`, containing `outcome`, `outcome_reason`, `port_coverage` and
 `outcome_mitigation_ids`; these are historical local intent, not proof of
 current speaker or router state.
@@ -553,8 +574,8 @@ different POPs. A failed attempt with no admitted mitigation can retry;
 a final refusal cannot. If the selected mitigation changes or starts withdrawal
 while extension waits on storage, or ownership is still pending withdrawal, the
 response is `503` and the unapplied event can retry after cleanup. If no rule
-was admitted, the ranked error applies (the first `503`, else the first other
-5xx, else the first 4xx, in admission order), so a server error takes precedence
+was admitted, the ranked error applies (the first retryable failure, else the
+first server error, else the first refusal, in admission order). A server error takes precedence
 over an earlier rule's permanent refusal and recovery remains possible. Once
 any rule commits, a partial multi-rule admission is terminal for that ID, and
 retries neither extend those rules nor create remaining ones. Unconfirmed
@@ -885,6 +906,14 @@ Check the active mitigations. `POST /v1/events/batch` answers `207` instead and
 marks the item `rejected`; send that item again. A controller that loses its
 fence also returns `503`. A stored row that cannot be decoded returns `500` from
 `POST /v1/events` and `POST /v1/signals/fastnetmon`, and a resend does not help.
+A failed local route read before an unleased detector blackhole returns
+`503 storage_unavailable`: no rule was added, so resend the same event ID.
+The native batch still returns `207`. Alertmanager and generic webhooks count
+`internal_error` in `failed` but return `200` unless another item needs a retry.
+Inspect failed items even on `200`; repair unreadable data before resending.
+An unban whose rule or withdrawal cannot be read, an unreadable automation pause
+state and an unavailable blackhole inventory keep asking for a resend: the rule is
+still active, or a report could be lost, until the cause is repaired.
 
 A sender without an `event_id` can resend after `503` too. Each attempt is a new
 event, which can be stored again and counts again in correlation, but it never
@@ -1004,11 +1033,25 @@ keeps no state.
 - **Partial failure.** The unban event, POP, accepted targets and their immutable
   withdrawal intents commit together before any delete. A storage read or write
   failure returns `503` and leaves no partial unban. Definitive refusals, such
-  as another live owner, stay outside the accepted set. The first delete that fails,
-  whether the speaker refused it, it timed out or its outcome is otherwise
-  unknown, stops the unban, so a failing or wedged speaker holds the
-  lifecycle lock for one bounded attempt. The answer is then `503`, and every
-  unfinished intent stays pending for reconciliation and the resend. If every
+  as another live owner, stay outside the accepted set.
+- **Time limits.** Each unban has 13 seconds from the start of planning for
+  waiting for its withdrawals, not per rule or per HTTP batch. That allows
+  five seconds to queue, select and save the plan (including FastNetMon
+  hostgroup lookup). Each saved operation takes the
+  lifecycle lock separately. It gets five seconds of database reads and write
+  preparation combined, including one second reserved for finishing, and one
+  three-second speaker attempt, whether or not the waiting request still has
+  time. The request stops waiting at its 13-second deadline; a running delete
+  or completion COMMIT keeps the lock until it returns. Before starting
+  another target, two seconds of the deadline are reserved for the event
+  outcome and any refusal audit; a last delete that finishes after the
+  deadline gets a short grace for that work, so the whole answer stays below
+  14 seconds, under the bundled sender's 15-second timeout.
+  The first failed or unconfirmed withdrawal or exhaustion of the window
+  stops dispatch with `503 withdrawal_incomplete`, after storing the event
+  outcome and any refusal audit. Reconciliation finishes outstanding
+  operations. A permanent refusal remains the answer when every other target
+  is settled. Batch and webhook responses keep their per-item results. If every
   delete completed but an intent could not be recorded (`409`, for example
   because another live mitigation owns the same rule), the answer is that
   `409`, although the others were withdrawn; the conflict needs an operator,
@@ -1017,7 +1060,10 @@ keeps no state.
   this POP reuses that unban's stored targets and never selects again: a
   resend after a committed `503` or a dropped request completes the original
   persisted intents, preserving their operation, actor, rule and speaker target, and a replayed unban cannot withdraw a mitigation
-  a later ban created. A resend that names another victim gets `409`. The
+  a later ban created. A ban admitted before selection can be selected.
+  While a withdrawal is pending, admission cannot reuse that rule. If
+  reconciliation finishes first and a ban reuses the route, the old unban
+  skips the settled operation. A resend that names another victim gets `409`. The
   same `event_id` on another POP is that POP's own unban. If storage rolled
   back before commit, the resend selects against current state. An active
   historical target without a saved withdrawal intent returns `409` for
@@ -1132,11 +1178,11 @@ add reports `"announcement_outcome": "unconfirmed"` as above.
 |--------|--------|
 | 400 | Invalid request body, or a VPN default scope refuses a blackhole |
 | 401 | Authentication required |
-| 409 | Duplicate event, or in enforced mode the rule is owned by a dry-run mitigation (when every rule is refused before admission, the event is not stored); for a blackhole, a pending withdrawal or an untracked local route at the prefix; for a FlowSpec rule, another injection owner, or none, holding its match at the speaker |
+| 409 | Duplicate event, or in enforced mode the rule is owned by a dry-run mitigation (when every rule is refused before admission, the event is not stored); for a blackhole, an untracked local route at the prefix; for a FlowSpec rule, another injection owner, or none, holding its match at the speaker |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, blackhole source allowlist, VPN scope capability and victim checks, etc.) |
 | 429 | Rate limited |
 | 500 | An unexpected server error, such as a stored row that cannot be decoded |
-| 503 | A ban failed on the database, a mitigation or pending withdrawal changed during admission, the controller is in standby or draining, or an unban is incomplete. Resend the same event ID |
+| 503 | Database or local blackhole inventory unavailable (`storage_unavailable`), admission changed (`ban_admission_changed`), controller in standby or draining, or unban incomplete. Resend the same event ID |
 
 A refused event that was stored records its [outcome](#event-outcomes). A
 guardrail or conflict refusal of a valid event, stored or not, also writes a
@@ -1178,8 +1224,9 @@ sequentially through validation, deduplication, policy evaluation, event
 storage, correlation and guardrails, then admission and announcement. Partial
 success: if some events fail, the rest are still processed. Each result's
 `status` is the event response status: `accepted`, `extended`,
-`accepted_no_mitigation`, `accepted_no_playbook`, `awaiting_corroboration` or
-`rejected`. A result carries the same `reason` as `/v1/events`; empty `mitigation_ids` are omitted as before.
+`accepted_no_mitigation`, `accepted_no_playbook`, `awaiting_corroboration`,
+`attack_already_ended`, `paused`, `outgoing_only`, an unban status or `rejected`.
+A result carries the same `reason` as `/v1/events`; empty `mitigation_ids` are omitted as before.
 
 **Response (all accepted — 202):**
 
@@ -1251,6 +1298,7 @@ Authorization: Bearer <token>
 | `source` | string | Exact case-sensitive source, 1–256 UTF-8 bytes without NUL; omit for all sources. `All` and `all` are literal identifiers. |
 | `vector` | string | Exact case-sensitive vector, 1–256 UTF-8 bytes without NUL; omit for all vectors. |
 | `outcome` | string | Comma-separated exact [outcomes](#event-outcomes); every token must be valid and nonempty. `not_recorded` matches events without a recorded outcome. Omit for every outcome. |
+| `attack` | string | Only [open attacks](#open-attacks) of this POP with one of these comma-separated coverages: `all`, `some`, `none`, `unknown`; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule. |
 | `limit` | integer | Max results (default 100, max 1000) |
 | `cursor` | string | Opaque `e1` continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
@@ -1311,7 +1359,15 @@ also retains loaded rows for the app lifetime. Large-history memory and
       "outcome": "mitigated",
       "outcome_reason": null,
       "port_coverage": {"omitted": [], "refused": [], "unknown": []},
-      "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"]
+      "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"],
+      "attack": {
+        "state": "open",
+        "coverage": "all",
+        "rules_refused": 0,
+        "rules_live": 1,
+        "rule_expires_at": "2026-01-18T10:32:00Z",
+        "closes_at": "2026-01-18T16:30:00Z"
+      }
     }
   ],
   "count": 1,
@@ -1325,6 +1381,27 @@ any repeats; `"[]"` means no ports were reported.
 
 `top_src_ports_json` appears only on events whose detector sent
 `top_src_ports`, in the detector's order (`"[]"` when it sent an empty list).
+
+#### Open attacks
+
+`attack` describes the attack that a ban opened when its source has
+[`reports_end: true`](configuration.md#open-attacks). It is computed when the
+list is read. It shows what prefixd wants installed, not what a router enforces.
+This version only shows and alerts; it keeps no rule alive.
+
+| Field | Meaning |
+|-------|---------|
+| `state` | `open`, `ended`, or `unknown` when the ban has no final answer: its outcome is `not_recorded` or `failed` |
+| `coverage` | `all`: every rule is live and none was refused. `some`: at least one rule is live. `none`: no rule is live. `unknown`: as for `state`. Absent once ended |
+| `rules_refused` | Rules refused when the ban was answered |
+| `rules_live` | Rules that are active, before their deadline and without a pending withdrawal |
+| `rule_expires_at` | The earliest deadline of the live rules; absent without one |
+| `closes_at` | When the attack closes if no end arrives |
+| `ended_at`, `ended_by` | Once ended: the time, and `unban`, `withdrawal`, `safelist`, `setting`, `max_age` or `mode` |
+
+`attack` is `null` for an event that opened no attack, for an event of another
+POP, and for a ban whose processing may still run. A standby controller shows
+`null` instead of `unknown`, and `attack=unknown` matches nothing there.
 
 #### Event outcomes
 
@@ -1364,6 +1441,7 @@ The same field appears in [IP history](#ip-history) and the duplicate ban's
 | `no_playbook` | No playbook matched the event, or the matching playbook has no usable step |
 | `not_owned` | The destination is not in the inventory |
 | `outgoing_only` | [Outgoing report](#outgoing-reports) stored without a destination rule |
+| `attack_already_ended` | A detector end was already stored. No rule was created or extended. The audit names the ban and, for a matching ID, the unban |
 | `awaiting_corroboration` | Corroboration not met: recorded in a signal group below its effective source count or confidence threshold at ingestion, with the reason in `outcome_reason` and no mitigation. Final for this event ID; a later event that meets the thresholds has its own outcome |
 | `conflict` | Refused because a dry-run simulation, a manual mark, another injection owner or an ownership change holds the match |
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
@@ -1547,6 +1625,7 @@ event, pass its `event_id`.
       "external_event_id": "fnm-1234",
       "source": "fastnetmon",
       "victim_ip": "203.0.113.10",
+      "direction": "incoming",
       "vector": "udp_flood",
       "observed_at": "2026-12-22T14:05:00.123456Z",
       "checked_at": "2026-12-22T14:05:00.131870Z",
@@ -1620,6 +1699,8 @@ event, pass its `event_id`.
   empty, when policy refused before it made a rule.
 - `playbook_hash` changes when the playbook is edited, not when it is renamed or
   switched.
+- `direction` is `incoming`, `outgoing` or null for an older observation or
+  a report without a recognized direction.
 - `unban_reported_at` is when a matching unban report of the same source arrived.
   It does not say that the rule would have ended: a hold keeps it until the hold
   ends, and another report of the same source that extended the rule can have kept
@@ -1695,11 +1776,10 @@ The `mitigations`, `count`, `next_cursor` and `has_more` response fields are unc
 A persisted row that cannot be decoded fails the entire page with `500`, including
 a corrupt lookahead row; it is never silently omitted or reported as end of history.
 
-`count` is this page's row count, not a global total. The dashboard requests 20-row
-pages in this order, sends search and filters to the server, and renders
-one page at a time. Standard SWR caching retains visited pages for the app
-lifetime, with polling and shared WebSocket updates. Large-history memory
-qualification remains open.
+`count` is this page's row count, not a global total. The dashboard loads the
+newest rows in this order, sends search and filters to the server, and adds older
+rows to the same list on demand, up to the newest 1,000. It says when there are
+older ones.
 
 `withdrawal_pending` has three states. It is absent from responses that did not
 read the withdrawal ledger, including mitigation create, extend and withdraw
@@ -1734,13 +1814,17 @@ the row and pending request in one query and returns the same three-state field.
 
 The search input checks UTF-8 bytes before submitting typed or deep-linked
 queries. An invalid draft stays visible with an accessible error while results
-keep the last valid query; CSV export is disabled until the draft is valid.
+and the CSV export keep the last valid query. Every filter is in the address of
+the page, so a reload, Back and a shared link keep it. Without a status in the
+address, the page asks for `active`, `escalated` and `withdrawing`, the rules that
+can still be in effect; `status=all` in the address asks for every status.
 Customer choices come from the current configured inventory;
 POP choices come from `/v1/pops`. Empty choices and the reserved lowercase POP
 identifier `all` are omitted; the API treats `pop=all` as the global listing scope.
 An identifier named `All` remains an exact filter. Search can still find historical
 customer IDs.
-Selection and select-all apply to the current page. The bulk action reads
+Selection and select-all apply to the loaded rows, up to the 100 targets that one
+request takes. The bulk action reads
 `Withdraw selected (N)`, and its confirmation lists the selected targets with
 their scope, action and expiry from the snapshot taken when it opened. A
 background refresh does not rewrite that snapshot; a row whose target ended or
@@ -3081,6 +3165,7 @@ Alertmanager maps no destination ports, and its per-alert results carry no
 | `accepted_no_mitigation` | Victim outside the effective inventory; no mitigation |
 | `accepted_no_playbook` | Policy produced no action |
 | `awaiting_corroboration` | Recorded in a signal group below its effective source count or confidence threshold; no mitigation created or extended, and `reason` names the failed comparisons |
+| `attack_already_ended` | The resolve for this fingerprint, `startsAt` and destination was already stored. A new start time identifies a new firing |
 | `duplicate` | This fingerprint and `startsAt` firing was already processed |
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
 | `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
@@ -3098,7 +3183,7 @@ produces `503`.
 | 400 | Malformed payload (invalid JSON, wrong version, empty alerts) |
 | 401 | Authentication required |
 | 403 | The credential is not bound to `alertmanager` |
-| 503 | A ban or unban encountered a server error, including pending withdrawal; the body still lists every alert. A resend retries unapplied events and deduplicates admitted ones |
+| 503 | At least one item needs a retry, for example a pending withdrawal or unavailable storage. The body lists every alert. `internal_error` alone leaves the response at `200` |
 
 > **Note:** Alertmanager will not retry 4xx errors, so malformed payloads return 400 to prevent infinite retry loops.
 
@@ -3344,9 +3429,10 @@ nonce, and only the event ID makes a replay a duplicate. An HMAC adapter
 refuses an unban with no event ID as that item's `error`, counted in `failed`,
 and processes the rest of the payload, so every unban it runs has an ID a
 replay reuses its original targets by. An unban reports
-`withdrawn`, `unban_deferred` or `no_active_mitigation`. Any ban or unban that encounters a
-server error is an `error` counted in `failed`, and the response is `503` so
-the sender resends. The body includes every item. Configure `fields.source_id`
+`withdrawn`, `unban_deferred` or `no_active_mitigation`. A failed ban or unban
+is an `error` counted in `failed`. Only a retryable item triggers `503`.
+For example, `storage_unavailable` asks for a resend, but `internal_error`
+does not. The body includes every item. Configure `fields.source_id`
 to supply a stable event ID: resending then deduplicates admitted bans and
 retries unapplied ones. A ban without an ID has no replay identity and is
 evaluated as a new event on every resend. Client and policy refusals keep the
@@ -3355,7 +3441,7 @@ items with `status: "error"` include `code`, for example `validation_failed`,
 `safelisted`, `storage_unavailable` or `withdrawal_incomplete`. A mapping
 configuration error uses `config_invalid`. An item code carries no HTTP status
 of its own: a `config_invalid` item sits inside the `200` envelope (or `503`
-when another item hit a server error), not a `422`. FastNetMon and corroborator
+when another item needs a retry), not a `422`. FastNetMon and corroborator
 requests return a single [standard error](#error-responses) on failure.
 
 **Response:**
@@ -4519,6 +4605,7 @@ its own POP, and a token that is bound to another POP is refused.
 | `active_mitigations` | Mitigations still active at this POP |
 | `expiring_soon` | Active mitigations that expire within 15 minutes |
 | `deferred_unbans` | Active mitigations whose detector unban waits for the end of its hold |
+| `unprotected_attacks_total`, `unprotected_attacks` | Rules of [open attacks](#open-attacks) that ended during this pause; the list has the 100 that ended last. Each entry has `event_id`, `source`, `victim_ip`, `vector`, `opened_at`, `mitigation_id` and `rule_ended_at`, and the `match`, `action_type` and `rate_bps` that a manual mitigation needs. A rule past its deadline counts as ended |
 | `notice` | What resume does not do |
 
 Resume does not act on the listed events. An attack that is still running under
@@ -4887,6 +4974,10 @@ rule. The rule reports `ttl_out_of_bounds` just as on creation.
 `observing_playbooks` lists the loaded playbooks that only
 [observe](configuration.md#observe-a-playbook-before-enforcing-it) and install
 no rules. It does not change `status`.
+
+`open_attacks` has `sources`, which maps each source to its effective
+[`reports_end`](configuration.md#open-attacks), and `max_age_seconds` with
+`police` and `discard`. It does not change `status`.
 
 `automation` is this POP's [pause state](#automation-pause): `active`, `paused`
 or `unknown` when the read failed. A pause is a choice, not a fault: it does not
@@ -5504,11 +5595,21 @@ adds `observe_switches`, one entry per playbook:
   writes nothing. To save, send every such takeover in `confirm_takeover`,
   exactly as reported:
   `[{"playbook": "udp_flood_large", "takes_over": "udp_flood_default", "action": "discard"}]`.
-- A FlowSpec TTL outside the running limits in the first step of an enforced
-  playbook returns `400 validation_failed`, including on a draft preview.
-  Reload checks both running and on-disk limits and returns `422` on conflict.
-  Neither failure replaces the running playbooks. Observing playbooks only
-  warn.
+- Playbook saves, checks and reload check both the running limits and the
+  limits in `prefixd.yaml` for the next start, using the configured backend's
+  capabilities for the next start and the running speaker's when those are
+  stricter for the same backend. A refusal names which set failed (`running
+  limit` or `after the next restart (prefixd.yaml)`). An issue the running
+  limits already report is not repeated for the next start. A next-start
+  refusal is a warning instead when the running playbooks already have the
+  same issue under those limits, so a repair one playbook at a time or an
+  unrelated edit is not blocked while the file has lower limits; a save that
+  adds a new issue is refused. A FlowSpec TTL conflict is refused against the
+  running limits; the next-start check warns about it, as startup does. Saves
+  and checks return `warnings` for limit issues that only warn under the
+  running or next-start limits, and when `prefixd.yaml` cannot be read or
+  parsed for that check, without quoting the file; the save still succeeds.
+  A draft preview refuses the same errors but returns no warnings.
 - With `"check_only": true`, the request runs the same checks and returns
   `observe_switches`, but saves and audits nothing. `playbooks`, `revision`
   and `loaded_at` are then the running ones. It needs the same Admin role as a save.
@@ -5807,7 +5908,12 @@ Validation rules (rejected with 400 on failure):
 - `default_weight` must be >= 0.0
 - `confidence_decay_half_life_seconds` must be <= 10 × `window_seconds`
 - Per-source `mode=corroborating` requires a non-empty `match_dimensions`; `mode=primary` requires empty `match_dimensions`
+- Per-source `reports_end: true` is refused for a corroborating source, `fastnetmon-hostgroup`, and a webhook adapter without `fields.source_id` and `fields.action`
 - Webhook adapter `name` must match `^[a-z0-9][a-z0-9-]{0,63}$` and be unique
+
+Turning `reports_end` on first ends the [attacks](#open-attacks) of that source
+that are still open from the last time it was on. If that cannot be stored, the
+request answers `503` and nothing is saved.
 
 **Response:** Same shape as `GET /v1/config/correlation`, with `loaded_at` set to the update timestamp and `revision` set to the new file's revision.
 
@@ -5925,6 +6031,14 @@ alerting keeps the running copy and reports the `alerting` keys in
 `restart_required`; alerting `PUT`s then return `409 conflict_config_revision`
 with `details.reason: "restart_required"`. Add `alerting.yaml` and reload, or
 restart the controller, to recover.
+
+`warnings` lists limit issues for the running limits and issues the next start
+would only warn about, such as a FlowSpec playbook TTL outside the running or
+`prefixd.yaml` limits; a next-start issue whose text the running limits already
+report is not repeated, and a next-start refusal that the running playbooks
+already have under those limits is reported as a warning. It is omitted when
+empty. A playbook that the next start would refuse fails the reload with `422`
+unless that refusal is such an existing issue.
 
 `observe_switches` lists the playbooks this reload moved from enforce to
 observe, in the shape described under [Update Playbooks](#update-playbooks). A
@@ -6245,6 +6359,9 @@ scrapes. Default Compose does not publish that listener; nginx and the dashboard
 proxy do not forward metrics. Prometheus scrapes `prefixd:8080` internally.
 See [monitoring access](../how-to/deployment.md#monitoring).
 
+`prefixd_attack_already_ended_total` counts confirmed `attack_already_ended`
+decisions without labels. A resend does not increment it.
+
 `prefixd_outgoing_only_total` counts newly stored [outgoing-only bans](#outgoing-reports)
 without labels. A resend does not increment it. A lost database reply at
 commit can leave a stored event uncounted; use the events list for the record.
@@ -6424,6 +6541,7 @@ Scrapes and health requests do not run the observations.
 | `prefixd_withdrawal_sample_success` | Latest pending-request read succeeded (`1`) or failed (`0`), including timeout, unavailable spare connection or target mismatch. |
 | `prefixd_withdrawal_last_success_timestamp_seconds` | Unix time of the last successful read. |
 | `prefixd_automation_paused{pop}` | Automatic mitigations are [paused](#automation-pause) (`1`) or were read as active (`0`). Absent on a standby controller, before the first read and after a failed read: no series is unknown, not active. |
+| `prefixd_open_attacks{pop,coverage}` | [Open attacks](#open-attacks) by `coverage`: `all`, `some`, `none` or `unknown`. Read every five seconds. Absent on a standby controller, before the first read and after a failed read, so zero always means none. Only `unknown` is absent while a long-running ban or a slow read hides whether attacks without an answer are unknown. |
 | `prefixd_withdrawals_pending` | Incomplete withdrawal requests for this POP, including local-only work. An unban on hold does not count until it becomes a request. |
 | `prefixd_withdrawal_oldest_age_seconds` | Age at the last successful read, zero for an empty queue or a future oldest request. Absent until a successful read starts after the first completed reconciliation pass of this tenure. |
 | `prefixd_speaker_observation_supported` | `1` if the reconciler could attempt a peer-session read, `0` if unsupported. Not a success flag. |
@@ -6736,16 +6854,16 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `upstream_unreachable` | 502 | Sent only by the dashboard proxy when it cannot reach the controller; the controller never emits it |
 | `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only `5xx` route other than `503`, which keeps its own status |
 | `mutation_outcome_unknown` | 500 | Mutation may have committed; refresh before retrying |
-| `storage_unavailable` | 503 | Database could not complete the request; fixed message |
+| `storage_unavailable` | 503 | Database work failed, or the speaker's local blackhole inventory was unavailable before detector admission. Retry with the same event ID |
 | `unavailable` | 503 | Status-derived fallback for a status-only 503 route |
 | `lookup_unavailable` | 503 | Required read, lookup or safety check was unavailable |
 | `standby` | 503 | This controller does not hold the POP fence; another controller may be active |
 | `fence_lost` | 503 | Request's fence tenure ended during work |
 | `shutting_down` | 503 | Controller is shutting down |
-| `ban_admission_changed` | 503 | Mitigation changed during detector admission; resend event |
+| `ban_admission_changed` | 503 | Pending withdrawal or mitigation changed during detector admission; resend event |
 | `automation_changed` | 503 | Automation pause/resume raced a ban; resend event |
 | `automation_state_unavailable` | 503 | Automation state could not be read or confirmed |
-| `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; [retry with the original ID](#retrying-after-a-connection-error) |
+| `withdrawal_incomplete` | 503 | Detector unban completion unconfirmed. [Retry with the original ID](#retrying-after-a-connection-error); without one, check current intent before retrying |
 | `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
 | `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
 | `conflict` | 409 | Fallback for a status-only 409; no route emits it today. Also the code of an internal operations-incident race that no route returns |

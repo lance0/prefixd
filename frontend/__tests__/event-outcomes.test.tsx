@@ -2,8 +2,8 @@ import { choose } from "./support/native-select"
 import { fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it } from "vitest"
 import { EventsContentLive } from "@/components/dashboard/events-content-live"
-import { EVENT_OUTCOMES, type Event } from "@/lib/api"
-import { outcomeOf, OUTCOMES, REPORT_CSV, reportCsvRow } from "@/lib/report"
+import { EVENT_OUTCOMES, type Attack, type Event } from "@/lib/api"
+import { attackOf, outcomeOf, OUTCOMES, REPORT_CSV, reportCsvRow } from "@/lib/report"
 import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 import { itemButton, itemIds, windowWidth } from "./support/list-page"
 
@@ -149,12 +149,55 @@ describe("event outcomes", () => {
     await waitFor(() => expect(itemIds()).toHaveLength(4))
   })
 
+  it("shows open attacks and why one has no rule, and filters on them", async () => {
+    const attack = { state: "open", rules_refused: 0, rules_live: 1, closes_at: "2026-11-14T06:00:00Z" } as const
+
+    const attacks: [Attack | null, string | null][] = [
+      [{ ...attack, coverage: "all", rule_expires_at: "2026-11-14T00:02:00Z" }, "Attack open"],
+      [{ ...attack, coverage: "some", rules_refused: 1 }, "Attack open, rules missing"],
+      [{ ...attack, coverage: "none", rules_live: 0 }, "Attack open, no rule"],
+      [{ ...attack, state: "unknown", coverage: "unknown" }, "Attack open, rule unknown"],
+      [{ ...attack, state: "ended", ended_at: "2026-11-14T00:01:00Z", ended_by: "unban" }, "Attack ended"],
+      [null, null],
+    ]
+
+    const events = attacks.map(([value], index) => ({ ...rows[0], event_id: `event-${index}`, attack: value }))
+    controller.route("GET", "/v1/events", () => json({ events, count: events.length, has_more: false, next_cursor: null }))
+    renderEvents()
+    await waitFor(() => itemButton("event-0"))
+
+    for (const [index, [, label]] of attacks.entries()) {
+      const row = within(rowOf(`event-${index}`))
+
+      if (label) expect(row.getAllByText(label)[0]).toBeVisible()
+      else expect(row.queryByText(/^Attack (open|ended)/)).not.toBeInTheDocument()
+    }
+
+    let panel = await openReport("event-2")
+    expect(panel.getByText("This attack is still open and has no live rule.")).toBeVisible()
+    expect(panel.getByText("Add a rule by hand if it still needs one.")).toBeVisible()
+    panel = await openReport("event-1")
+    expect(panel.getByText("Rules refused: 1")).toBeVisible()
+    panel = await openReport("event-4")
+    expect(panel.getByText("The detector ended this attack.")).toBeVisible()
+    // An open attack is never shown as good.
+    expect(attacks.map(([value]) => value && attackOf(value).tone)).toEqual(["muted", "warn", "bad", "bad", "muted", null])
+
+    const filter = screen.getByRole("combobox", { name: "Open attacks" })
+
+    for (const [name, asked] of [["Open without a rule", "none,unknown"], ["Open attacks", "all,some,none,unknown"]] as const) {
+      await choose(filter, name)
+      await waitFor(() => expect(controller.calls("GET", "/v1/events").at(-1)!.query.get("attack")).toBe(asked))
+    }
+  })
+
   it("has words for every outcome, offers each in the filter, and reads an unknown one as not recorded", async () => {
     expect(EVENT_OUTCOMES.map((outcome) => outcomeOf({ outcome }).tone)).toEqual([
-      "muted", "muted", "muted", "bad", "warn", "warn", "warn", "warn", "muted", "bad", "bad", "muted", "muted", "muted", "warn", "muted",
+      "muted", "muted", "muted", "bad", "warn", "warn", "warn", "warn", "muted", "bad", "bad", "muted", "muted", "muted", "muted", "warn", "muted",
     ])
     // The rule stays installed until the hold ends, so a deferral is neither a failure nor a withdrawal.
     expect(outcomeOf({ outcome: "unban_deferred" })).toMatchObject({ label: "Withdrawal held back", tone: "muted" })
+    expect(outcomeOf({ outcome: "attack_already_ended" })).toMatchObject({ label: "Attack already ended", tone: "muted", sentence: "The attack had already ended, so this report added no rule." })
     expect(outcomeOf({ outcome: "something_new" as "failed" })).toBe(OUTCOMES.not_recorded)
     // A rule that was added is no proof of enforcement, so nothing here may look good.
     expect(Object.values(OUTCOMES).map(({ tone }) => tone)).not.toContain("ok")
@@ -162,6 +205,23 @@ describe("event outcomes", () => {
     renderEvents()
     const options = within(await screen.findByRole("combobox", { name: "Result" })).getAllByRole<HTMLOptionElement>("option").map(({ value }) => value)
     expect(options).toEqual(expect.arrayContaining([...EVENT_OUTCOMES]))
+  })
+
+  it("shows a late report of an ended attack in the history, details and export", async () => {
+    const late: Event = {
+      ...base, event_id: "late", victim_ip: "203.0.113.50", outcome: "attack_already_ended",
+      outcome_reason: "matching unban already received", outcome_mitigation_ids: [],
+    }
+
+    controller.route("GET", "/v1/events", () => json({ events: [late], count: 1, has_more: false, next_cursor: null }))
+    renderEvents()
+    const panel = await openReport("late")
+    expect(rowOf("late")).toHaveTextContent("Attack already ended")
+    expect(panel.getByText("The attack had already ended, so this report added no rule.")).toBeInTheDocument()
+    expect(panel.getByText("matching unban already received")).toBeInTheDocument()
+
+    const row = Object.fromEntries(reportCsvRow(late).map((value, index) => [REPORT_CSV[index], value]))
+    expect(row).toMatchObject({ outcome: "attack_already_ended", outcome_reason: "matching unban already received" })
   })
 
   it("shows what an address sends for an outgoing attack, and that it has no rule on purpose", async () => {

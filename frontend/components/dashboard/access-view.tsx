@@ -8,7 +8,7 @@ import { DirectoryPanel, PersonPanel, TokenPanel, type Tokens } from "@/componen
 import { AddPersonDialog, PasswordDialog } from "@/components/dashboard/account-dialogs"
 import { Block } from "@/components/dashboard/block"
 import { detailsOrTitle, elementOf, UnloadedPanel, WithDetails } from "@/components/dashboard/details"
-import { Filters, ItemRow, Name, SelectFilter, TextFilter, type Option } from "@/components/dashboard/list"
+import { Filters, ItemRow, Name, Refusal, SelectFilter, TextFilter, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Ago, StatusDot, StatusIcon } from "@/components/dashboard/rule-parts"
 import { EmptyState, ErrorState, LoadingRows, StaleState } from "@/components/dashboard/states"
@@ -31,6 +31,7 @@ import { cn } from "@/lib/utils"
 const TITLE = { title: "Access", note: "Who can sign in, and which programs have a token." }
 const FILTERS = ["q", "show"] as const
 const SHOW_OPTIONS: Option[] = [{ value: "", label: "All access" }, { value: "change", label: "Can change rules" }, { value: "idle", label: "No use recorded for 30 days" }]
+const CHOICES = { show: SHOW_OPTIONS }
 const PEOPLE_COLUMNS = "@2xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1.3fr)_minmax(0,.8fr)_minmax(0,1fr)]"
 const TOKEN_COLUMNS = "@2xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1.3fr)_minmax(0,.8fr)_minmax(0,1fr)]"
 const PAGE = 25
@@ -71,7 +72,7 @@ const NO_ACCOUNTS: SsoAccount[] = []
 function Access() {
   const { operator } = useAuth()
   const { canManageIdentity } = usePermissions()
-  const { values: { q, show }, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS)
+  const { values: { q, show }, refusal, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS, undefined, CHOICES)
   const people = useOperators()
   const directory = useSsoAccounts(canManageIdentity)
   const list = useApiTokens(canManageIdentity)
@@ -157,7 +158,7 @@ function Access() {
   const shownTokens = rows?.filter((row) => {
     const { name, scope, source, pop, created_by: by, created_at: created, last_used_at: used } = row.token
 
-    return has(name, scope, source, pop, by) && (show === "" || works(row)) && (show !== "change" || scope !== "ingest") && (show !== "idle" || isIdle(used, created, now))
+    return refusal === null && has(name, scope, source, pop, by) && (show === "" || works(row)) && (show !== "change" || scope !== "ingest") && (show !== "idle" || isIdle(used, created, now))
   })
 
   const person = sorted.find((one) => one.operator_id === selected)
@@ -203,68 +204,72 @@ function Access() {
         <SelectFilter isWide label="Show" value={show} options={SHOW_OPTIONS} onChange={(value) => change({ show: value })} />
       </Filters>
 
-      <Block
-        title="People"
-        note={people.data && sorted.length > 0 ? listText.format(ROLES.flatMap(({ value, label }) => (count(value) > 0 ? [several(count(value), label.toLowerCase())] : []))) : null}
-        action={canManageIdentity ? <Button variant="outline" size="sm" onClick={() => begin({ kind: "add" })}><Plus aria-hidden="true" />Add person</Button> : null}
-      >
-        {!canManageIdentity ? <p className="border-b px-4 py-3 text-pretty text-muted-foreground">Creating or deleting an account and setting a password need a signed-in Admin session. Without one, use <span className="font-mono text-[13px]">prefixdctl operators</span> on the host of the controller.</p> : null}
-        {people.data && people.error ? <Stale what="accounts" onRetry={() => { void people.mutate() }} /> : null}
-        {!people.data ? (people.error ? <ErrorState title="Unable to load operators" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void people.mutate() }} /> : <LoadingRows label="Loading operators" />)
-          : sorted.length === 0 ? <EmptyState title="No operators configured" description="Create an operator account to give someone access to this dashboard." />
-            : shownPeople.length === 0 ? <EmptyState title="No person matches" description={show === "idle" && q === "" ? "Each account has a sign-in recorded in the last 30 days, or is newer than that." : undefined} />
-              : (
-                <Paged key={`${q} ${show}`} what="people" ids={shownPeople.map((one) => one.operator_id)}>
-                  {(limit) => (
-                    <>
-                      <ColumnNames columns={PEOPLE_COLUMNS} names={["Name", "Role", canManageIdentity ? "Working tokens" : "", "Last sign-in"]} />
-                      <ul aria-label="People">
-                        {shownPeople.slice(0, limit).map(({ operator_id: id, username, role, last_login_at: last }) => {
-                          const made = rows?.filter((row) => row.token.created_by === username)
-                          const own = made?.filter(works).length
-                          const ended = (made?.length ?? 0) - (own ?? 0)
-                          const signIn = last ? <Ago at={last} /> : "None recorded"
-
-                          return (
-                            <ItemRow key={id} id={id} columns={PEOPLE_COLUMNS} isSelected={selected === id} onSelect={select} name={<Name>{username}</Name>} below={<span className="contents">{operator?.id === id ? "This is you" : null}</span>}>
-                              <span><span className="sr-only">Role: </span>{roleOf(role).label}</span>
-                              <span className="text-muted-foreground tabular-nums @max-2xl:hidden">{canManageIdentity ? <><span className="sr-only">Working tokens: </span>{own === undefined ? list.isLoading ? "…" : "Not known" : own === 0 ? ended > 0 ? `None, ${number(ended)} ended` : "None" : number(own)}</> : null}</span>
-                              <span className="text-muted-foreground @max-2xl:col-span-2 @max-2xl:text-[13px]"><span className="@2xl:sr-only">Last sign-in: </span>{signIn}</span>
-                            </ItemRow>
-                          )
-                        })}
-                      </ul>
-                    </>
-                  )}
-                </Paged>
-              )}
-      </Block>
-
-      {canManageIdentity ? <Directory query={directory} shown={shownAccounts} isForChanges={show === "change"} me={operator?.id} selected={selected} onSelect={select} /> : null}
-
-      {canManageIdentity ? (
-        <div ref={heading} className="scroll-mt-[calc(var(--bar)+1rem)]">
+      {refusal === null ? (
+        <>
           <Block
-            title="API tokens"
-            note="For detectors and other programs"
-            action={<Button variant="outline" size="sm" onClick={() => begin({ kind: "create" })}><Plus aria-hidden="true" />Create token</Button>}
+            title="People"
+            note={people.data && sorted.length > 0 ? listText.format(ROLES.flatMap(({ value, label }) => (count(value) > 0 ? [several(count(value), label.toLowerCase())] : []))) : null}
+            action={canManageIdentity ? <Button variant="outline" size="sm" onClick={() => begin({ kind: "add" })}><Plus aria-hidden="true" />Add person</Button> : null}
           >
-            {list.isLoading ? <LoadingRows label="Loading API tokens" />
-              : !shownTokens || !rows ? <ErrorState title="Unable to load API tokens" detail="Tokens keep working; this view could not be refreshed. Retry before creating or revoking one." onRetry={() => { void list.mutate() }} />
-                : rows.length === 0 ? <EmptyState title="No API tokens" description="Create one token per detector and per automation. A token is shown once, when it is created." />
-                  : <TokenRows key={`${q} ${show}`} rows={shownTokens} isSearch={isFiltered} isIdleList={show === "idle" && q === ""} tokens={tokens} selected={selected} onSelect={select} />}
-            {rows && rows.length > 0 || signed.length > 0 ? (
-              <p className="border-t px-4 py-3 text-pretty text-muted-foreground">
-                {rows && rows.length > 0 ? "Last use is approximate. No recorded use does not mean a token is unused. " : null}
-                {signed.length > 0 ? <>
-                  {listText.formatToParts(signed.map(({ name }) => name)).map(({ type, value }, index) => (type === "element" ? <Link key={value} href={`/correlation?id=${encodeURIComponent(value)}`} className={cn("font-mono text-[13px]", LINK)}>{value}</Link> : <span key={index}>{value}</span>))}{" "}
-                  {signed.length === 1 ? "has" : "have"} no token: each message is signed with a secret from the environment of the controller.
-                </> : null}
-              </p>
-            ) : null}
+            {!canManageIdentity ? <p className="border-b px-4 py-3 text-pretty text-muted-foreground">Creating or deleting an account and setting a password need a signed-in Admin session. Without one, use <span className="font-mono text-[13px]">prefixdctl operators</span> on the host of the controller.</p> : null}
+            {people.data && people.error ? <Stale what="accounts" onRetry={() => { void people.mutate() }} /> : null}
+            {!people.data ? (people.error ? <ErrorState title="The accounts could not be loaded" detail="Nothing about the accounts changed." onRetry={() => { void people.mutate() }} /> : <LoadingRows label="Loading operators" />)
+              : sorted.length === 0 ? <EmptyState title="No accounts" description="Add an account to give someone access to this dashboard." />
+                : shownPeople.length === 0 ? <EmptyState title="No person matches" description={show === "idle" && q === "" ? "Each account has a sign-in recorded in the last 30 days, or is newer than that." : undefined} />
+                  : (
+                    <Paged key={`${q} ${show}`} what="people" ids={shownPeople.map((one) => one.operator_id)}>
+                      {(limit) => (
+                        <>
+                          <ColumnNames columns={PEOPLE_COLUMNS} names={["Name", "Role", canManageIdentity ? "Working tokens" : "", "Last sign-in"]} />
+                          <ul aria-label="People">
+                            {shownPeople.slice(0, limit).map(({ operator_id: id, username, role, last_login_at: last }) => {
+                              const made = rows?.filter((row) => row.token.created_by === username)
+                              const own = made?.filter(works).length
+                              const ended = (made?.length ?? 0) - (own ?? 0)
+                              const signIn = last ? <Ago at={last} /> : "None recorded"
+
+                              return (
+                                <ItemRow key={id} id={id} columns={PEOPLE_COLUMNS} isSelected={selected === id} onSelect={select} name={<Name>{username}</Name>} below={<span className="contents">{operator?.id === id ? "This is you" : null}</span>}>
+                                  <span><span className="sr-only">Role: </span>{roleOf(role).label}</span>
+                                  <span className="text-muted-foreground tabular-nums @max-2xl:hidden">{canManageIdentity ? <><span className="sr-only">Working tokens: </span>{own === undefined ? list.isLoading ? "…" : "Not known" : own === 0 ? ended > 0 ? `None, ${number(ended)} ended` : "None" : number(own)}</> : null}</span>
+                                  <span className="text-muted-foreground @max-2xl:col-span-2 @max-2xl:text-[13px]"><span className="@2xl:sr-only">Last sign-in: </span>{signIn}</span>
+                                </ItemRow>
+                              )
+                            })}
+                          </ul>
+                        </>
+                      )}
+                    </Paged>
+                  )}
           </Block>
-        </div>
-      ) : null}
+
+          {canManageIdentity ? <Directory query={directory} shown={shownAccounts} isForChanges={show === "change"} me={operator?.id} selected={selected} onSelect={select} /> : null}
+
+          {canManageIdentity ? (
+            <div ref={heading} className="scroll-mt-[calc(var(--bar)+1rem)]">
+              <Block
+                title="API tokens"
+                note="For detectors and other programs"
+                action={<Button variant="outline" size="sm" onClick={() => begin({ kind: "create" })}><Plus aria-hidden="true" />Create token</Button>}
+              >
+                {list.isLoading ? <LoadingRows label="Loading API tokens" />
+                  : !shownTokens || !rows ? <ErrorState title="The API tokens could not be loaded" detail="They keep working. Retry before you add or revoke one." onRetry={() => { void list.mutate() }} />
+                    : rows.length === 0 ? <EmptyState title="No API tokens" description="Create one token per detector and per automation. A token is shown once, when it is created." />
+                      : <TokenRows key={`${q} ${show}`} rows={shownTokens} isSearch={isFiltered} isIdleList={show === "idle" && q === ""} tokens={tokens} selected={selected} onSelect={select} />}
+                {rows && rows.length > 0 || signed.length > 0 ? (
+                  <p className="border-t px-4 py-3 text-pretty text-muted-foreground">
+                    {rows && rows.length > 0 ? "Last use is approximate. No recorded use does not mean a token is unused. " : null}
+                    {signed.length > 0 ? <>
+                      {listText.formatToParts(signed.map(({ name }) => name)).map(({ type, value }, index) => (type === "element" ? <Link key={value} href={`/correlation?id=${encodeURIComponent(value)}`} className={cn("font-mono text-[13px]", LINK)}>{value}</Link> : <span key={index}>{value}</span>))}{" "}
+                      {signed.length === 1 ? "has" : "have"} no token: each message is signed with a secret from the environment of the controller.
+                    </> : null}
+                  </p>
+                ) : null}
+              </Block>
+            </div>
+          ) : null}
+        </>
+      ) : <Card className="py-0"><Refusal onClear={clear}>{refusal}</Refusal></Card>}
 
       {open?.kind === "add" ? <AddPersonDialog onClose={close} finalFocus={goBack} refresh={() => { void people.mutate().catch(() => { /* The list says that it is old. */ }) }} onDone={async (name) => { close(); setDone(<p><span className="font-medium">{name}</span> can sign in now.</p>); await people.mutate().catch(() => { /* The list says that it is old. */ }) }} /> : null}
       {open?.kind === "password" ? <PasswordDialog person={open.person} isMe={operator?.id === open.person.operator_id} onClose={close} finalFocus={goBack} onDone={async (name) => { close(); setDone(<p>The password of <span className="font-medium">{name}</span> is changed, and every session of the account has ended.</p>) }} /> : null}
@@ -358,7 +363,7 @@ function TokenNews({ rows = [], hidden, receivedAt, now, isOld, onRetry, onSelec
         <div className="flex gap-2.5">
           <StatusIcon tone="warn" className="mt-0.5" />
           <div>
-            <p className="font-medium">This token list is stale. It could not be refreshed.</p>
+            <p className="font-medium">The list of tokens is from an earlier read.</p>
             <p className="text-muted-foreground">Last received {receivedAt ? formatTime(receivedAt, now) : MISSING}. Tokens may have been used, created or revoked since, so a missing warning does not mean all is well.</p>
             <Button variant="outline" size="sm" className="mt-2" onClick={onRetry}>Retry</Button>
           </div>
@@ -438,7 +443,7 @@ function Directory({ query: { data: accounts, error, mutate }, shown, isForChang
     <Block title="Directory accounts" note="People who signed in with SSO; each sign-in brings the role" action={null}>
       {accounts && error ? <Stale what="directory accounts" onRetry={() => { void mutate() }} /> : null}
       {isForChanges && shown.length > 0 ? <p className="border-b px-4 py-3 text-pretty text-muted-foreground">Whether these people can change rules is not known here, because the directory gives the role with each sign-in.</p> : null}
-      {!accounts ? (error ? <ErrorState title="Unable to load directory accounts" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void mutate() }} /> : <LoadingRows label="Loading directory accounts" />)
+      {!accounts ? (error ? <ErrorState title="The directory accounts could not be loaded" detail="Nothing about the accounts changed." onRetry={() => { void mutate() }} /> : <LoadingRows label="Loading directory accounts" />)
         : accounts.length === 0 ? <EmptyState title="No directory accounts" description="An account appears here the first time someone signs in with SSO." />
           : shown.length === 0 ? <EmptyState title="No directory account matches" />
             : (

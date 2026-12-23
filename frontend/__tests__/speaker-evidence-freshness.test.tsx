@@ -1,6 +1,6 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it } from "vitest"
-import { buildEvidenceLadder, useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
+import { speakerEvidence, useSpeakerEvidence } from "@/hooks/use-speaker-evidence"
 import type { Mitigation, SpeakerRoutesResponse } from "@/lib/api"
 import { appWrapper, deferred, json, useFakeController } from "./support/fake-controller"
 
@@ -19,7 +19,7 @@ const empty: SpeakerRoutesResponse = { backend: "rustbgpd", read_at: "2026-10-18
 
 afterEach(cleanup)
 
-describe("ladder speaker evidence freshness", () => {
+describe("freshness of the speaker evidence", () => {
   it("never marks a new row Failed from a read sent before the row appeared, and reads again at once", async () => {
     const second = deferred<Response>()
     let reads = 0
@@ -28,19 +28,18 @@ describe("ladder speaker evidence freshness", () => {
 
     const { wrapper } = appWrapper({ withoutAuth: true })
     const noRows: Mitigation[] = []
-    const { result, rerender } = renderHook(({ rows }) => useLadderSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
-    const observed = () => buildEvidenceLadder(row, result.current).find((rung) => rung.id === "observed")!
+    const { result, rerender } = renderHook(({ rows }) => useSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
+    const observed = () => speakerEvidence(row, result.current.speaker, result.current.controllerPop)
 
     await waitFor(() => expect(result.current.speaker.state).toBe("ready"))
     await waitFor(() => expect(result.current.controllerPop).toBe("iad1"))
 
     rerender({ rows: [row] })
     await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(2))
-    expect(observed().state).toBe("not_yet")
-    expect(observed().detail).toBe("The last speaker read predates this row's current version.")
+    expect(observed()).toBe("not_yet")
 
     second.resolve(json(empty))
-    await waitFor(() => expect(observed().state).toBe("failed"))
+    await waitFor(() => expect(observed()).toBe("failed"))
   })
 
   it("never lets a read already in flight when a row appears cover that row", async () => {
@@ -58,8 +57,8 @@ describe("ladder speaker evidence freshness", () => {
     })
 
     const noRows: Mitigation[] = []
-    const { result, rerender } = renderHook(({ rows }) => useLadderSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
-    const observed = () => buildEvidenceLadder(row, result.current).find((rung) => rung.id === "observed")!
+    const { result, rerender } = renderHook(({ rows }) => useSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
+    const observed = () => speakerEvidence(row, result.current.speaker, result.current.controllerPop)
 
     await waitFor(() => expect(result.current.controllerPop).toBe("iad1"))
     expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(1)
@@ -72,10 +71,10 @@ describe("ladder speaker evidence freshness", () => {
       await first.promise
     })
     await waitFor(() => expect(discarded).toBe(true))
-    expect(observed().state).toBe("not_yet")
+    expect(observed()).toBe("not_yet")
 
     second.resolve(json(empty))
-    await waitFor(() => expect(observed().state).toBe("failed"))
+    await waitFor(() => expect(observed()).toBe("failed"))
   })
 
   it("keeps an earlier read for the rule state when only the end moved, but never one from before the rule", async () => {
@@ -86,7 +85,7 @@ describe("ladder speaker evidence freshness", () => {
 
     const { wrapper } = appWrapper({ withoutAuth: true })
     const noRows: Mitigation[] = []
-    const { result, rerender } = renderHook(({ rows }) => useLadderSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
+    const { result, rerender } = renderHook(({ rows }) => useSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
 
     await waitFor(() => expect(result.current.speaker.state).toBe("ready"))
     rerender({ rows: [row] })
@@ -111,7 +110,7 @@ describe("ladder speaker evidence freshness", () => {
     const { wrapper } = appWrapper({ withoutAuth: true })
     const noRows: Mitigation[] = []
     const pending: Mitigation = { ...row, status: "pending" }
-    const { result, rerender } = renderHook(({ rows }) => useLadderSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
+    const { result, rerender } = renderHook(({ rows }) => useSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
 
     await waitFor(() => expect(result.current.controllerPop).toBe("iad1"))
     await waitFor(() => expect(result.current.speaker.state).toBe("ready"))
@@ -121,6 +120,6 @@ describe("ladder speaker evidence freshness", () => {
 
     rerender({ rows: [row] })
     await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(3))
-    expect(buildEvidenceLadder(row, result.current).find((rung) => rung.id === "observed")!.state).toBe("not_yet")
+    expect(speakerEvidence(row, result.current.speaker, result.current.controllerPop)).toBe("not_yet")
   })
 })

@@ -6,9 +6,10 @@ import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { AddRuleForms } from "@/components/dashboard/add-rule"
 import { FlowSpecRuleDialog, toRequest, validateRule, type RuleForm } from "@/components/dashboard/flowspec-rule-dialog"
 import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
-import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
+import { RulesView } from "@/components/dashboard/rules-view"
 import { createMitigation, DEFAULT_REQUEST_TIMEOUT_MS, FENCE_LOST_MESSAGE, STANDBY_MESSAGE } from "@/lib/api"
 import { deferred, json, operatorResponse, renderApp, settle, signIn, timeoutWithTestClock, useFakeController } from "./support/fake-controller"
+import { addByHand, itemButton, itemIds } from "./support/list-page"
 import {
   createdAt, fragmentRule, installAmplificationEnvironment, lengthRule, rule, sourcePortRule, validForm,
 } from "./support/amplification-surfaces"
@@ -29,13 +30,11 @@ describe("amplification match display", () => {
         { url: `/mitigations/${sourcePortRule.mitigation_id}` },
       )
     })
-    await screen.findByText("FlowSpec rule")
-    expect(screen.getByText("Source prefix").nextSibling).toHaveTextContent("198.51.100.0/24")
-    expect(screen.getByText("Source ports").nextSibling).toHaveTextContent("123, 389, 1900, 3702, 5353, 11211")
-    expect(screen.getByText("Matches").parentElement).toHaveTextContent("Matches UDP from 198.51.100.0/24 src 123, 389, 1900, 3702, 5353, 11211 → 203.0.113.10")
-    expect(screen.getByText(/source-port 123,389,1900,3702,5353,11211 then discard/)).toBeInTheDocument()
+    const inFull = await screen.findByRole("region", { name: "The rule in full" })
+    expect(inFull).toHaveTextContent("UDP from 198.51.100.0/24 src 123, 389, 1900, 3702, 5353, 11211 to 203.0.113.10")
+    expect(inFull).toHaveTextContent("source-port 123,389,1900,3702,5353,11211 then discard")
 
-    const siblings = await screen.findByTestId("sibling-rules")
+    const siblings = await screen.findByRole("region", { name: "Other rules from the same report" })
     expect(controller.calls("GET", "/v1/mitigations").some((call) => call.query.get("victim_ip") === "203.0.113.10")).toBe(true)
     // Only the rule with the same triggering event is a sibling.
     expect(within(siblings).getByRole("link", { name: "UDP non-first fragments" })).toHaveAttribute("href", `/mitigations/${fragmentRule.mitigation_id}`)
@@ -53,10 +52,10 @@ describe("amplification match display", () => {
         { url: `/mitigations/${lengthRule.mitigation_id}` },
       )
     })
-    await screen.findByText("FlowSpec rule")
-    expect(screen.getByText("Packet length").nextSibling).toHaveTextContent("1000–65535 bytes")
-    expect(screen.getByText(/packet-length 1000-65535/)).toBeInTheDocument()
-    expect(screen.queryByText("Fragments")).not.toBeInTheDocument()
+    const inFull = await screen.findByRole("region", { name: "The rule in full" })
+    expect(inFull).toHaveTextContent("length 1000–65535 B to")
+    expect(inFull).toHaveTextContent("packet-length 1000-65535")
+    expect(inFull).not.toHaveTextContent("fragment")
   })
 
   it("shows TCP flags on the detail page, in the summary and in the rule", async () => {
@@ -75,10 +74,9 @@ describe("amplification match display", () => {
         { url: `/mitigations/${synRule.mitigation_id}` },
       )
     })
-    await screen.findByText("FlowSpec rule")
-    expect(screen.getByText("TCP flags").nextSibling).toHaveTextContent("SYN !ACK")
-    expect(screen.getByText("Matches").parentElement).toHaveTextContent("Matches TCP dst 443 flags SYN !ACK")
-    expect(screen.getByText(/destination-port 443 tcp-flags SYN !ACK then discard/)).toBeInTheDocument()
+    const inFull = await screen.findByRole("region", { name: "The rule in full" })
+    expect(inFull).toHaveTextContent("TCP dst 443 flags SYN !ACK to")
+    expect(inFull).toHaveTextContent("destination-port 443 tcp-flags SYN !ACK then discard")
     expect(describeMatch({ protocol: 6, dst_ports: [], tcp_flags: { set: ["ack", "syn"] }, src_prefix: "203.0.113.1/32", action_type: "discard" }))
       .toBe("TCP from 203.0.113.1/32 flags SYN+ACK")
     expect(describeMatch({ protocol: 6, dst_ports: [], action_type: "discard" })).toBe("all TCP")
@@ -269,11 +267,9 @@ describe("manual rule dialog", () => {
     signIn(controller, "credentials", operatorResponse("operator"))
     let router: ReturnType<typeof renderApp>["router"] | undefined
     await act(async () => {
-      router = renderApp(<><MitigationsContentLive /><AddRuleForms /></>, { url: "/mitigations" }).router
+      router = renderApp(<><RulesView /><AddRuleForms /></>, { url: "/mitigations" }).router
     })
-    const trigger = await screen.findByRole("button", { name: "Add a custom rule" })
-    act(() => trigger.focus())
-    fireEvent.click(trigger)
+    await addByHand(/^Custom rule/)
     const dialog = await screen.findByRole("dialog", { name: "Add a custom rule" })
     // Focus moves into the dialog, and every control is reachable in reading order.
     await waitFor(() => expect(within(dialog).getByLabelText(/^Destination IP or CIDR/)).toHaveFocus())
@@ -338,16 +334,20 @@ describe("manual rule dialog", () => {
     const subnetRule = rule("cidr-rule", { victim_ip: "203.0.112.0/22", dst_prefix: "203.0.112.0/22", dst_ports: [443] })
     controller.route("GET", "/v1/mitigations", () => json({ mitigations: [subnetRule], count: 1, has_more: false, next_cursor: null }))
     signIn(controller, "credentials", operatorResponse("operator"))
-    const list = renderApp(<MitigationsContentLive />, { url: "/mitigations" })
-    expect(await screen.findByRole("link", { name: "203.0.112.0/22" })).toHaveAttribute("href", "/mitigations/cidr-rule")
+    const list = renderApp(<RulesView />, { url: "/mitigations" })
+    await waitFor(() => expect(itemIds()).toEqual(["cidr-rule"]))
+    fireEvent.click(itemButton("cidr-rule"))
+    // No address of its own, so no history: the link goes to the rule.
+    expect(await screen.findByRole("link", { name: "Open the full page" })).toHaveAttribute("href", "/mitigations/cidr-rule")
+    expect(document.querySelector('a[href*="ip-history?ip=203.0"]')).toBeNull()
     list.unmount()
     controller.route("GET", "/v1/mitigations/cidr-rule", () => json(subnetRule))
     controller.route("GET", "/v1/reports/incident", () => new Response("# Exact CIDR incident", { headers: { "Content-Type": "text/markdown" } }))
     await act(async () => {
       renderApp(<Suspense fallback={<p>Loading...</p>}><MitigationDetailPage params={Promise.resolve({ id: "cidr-rule" })} /></Suspense>, { url: "/mitigations/cidr-rule" })
     })
-    await screen.findByText("FlowSpec rule")
-    expect(screen.getByText(/Individual addresses|individual addresses/)).toHaveTextContent("not aggregated")
+    const inFull = await screen.findByRole("region", { name: "The rule in full" })
+    expect(inFull).toHaveTextContent("Reports and rules for single addresses in it are not part of them.")
     expect(document.querySelector('a[href*="ip-history?ip=203.0"]')).toBeNull()
     fireEvent.click(screen.getByRole("button", { name: "Report" }))
     await screen.findByText("# Exact CIDR incident")
