@@ -47,17 +47,18 @@ describe("the list and its details", () => {
   })
 
   it("says what is set, that later steps never happen, and where to go on", async () => {
-    controller.route("GET", "/v1/config/correlation", () => json({ config: { enabled: true, min_sources: 1, confidence_threshold: 0.5, webhook_adapters: [] }, loaded_at: "2026-12-22T08:00:00Z", revision: "c" }))
+    controller.route("GET", "/v1/config/correlation", () => json({ config: { enabled: true, min_sources: 1, confidence_threshold: 0.5, confidence_decay_half_life_seconds: 300, webhook_adapters: [] }, loaded_at: "2026-12-22T08:00:00Z", revision: "c" }))
     await open("/config?id=big")
     await settle()
     expect(details()).toHaveTextContent(/Size5.Gbps or more5,000,000,000 bps/)
     expect(details()).toHaveTextContent("Detectorfastnetmon")
     expect(details()).toHaveTextContent("2 detectors and 50% confidenceSet for this playbook")
-    expect(details()).toHaveTextContent(/stays for 1.min after the last report/)
+    expect(details()).toHaveTextContent(/If the attack ends, its rule stays for 1.min after the last report, but not past its own time/)
+    expect(details()).toHaveTextContent(/half after 5.min/)
     expect(within(details()).getAllByText("Not used today")).toHaveLength(1)
     expect(within(details()).queryByText("Customer")).not.toBeInTheDocument()
     expect(screen.getByRole("link", { name: "Reports of UDP flood by fastnetmon" })).toHaveAttribute("href", "/events?vector=udp_flood&source=fastnetmon")
-    expect(screen.getByRole("link", { name: "Rules for UDP flood" })).toHaveAttribute("href", "/mitigations?ip=udp_flood")
+    expect(screen.getByRole("link", { name: "Search the rules for UDP flood" })).toHaveAttribute("href", "/mitigations?ip=udp_flood")
   })
 
   it("says that a playbook from a link is gone", async () => {
@@ -86,8 +87,21 @@ describe("the form", () => {
     const form = screen.getByRole("region", { name: "Edit edge" })
     expect(form).toHaveFocus()
     expect(form.closest("li")).toBe(screen.getAllByRole("listitem").find((item) => item.textContent?.startsWith("2")))
+    button("Done").focus()
     fireEvent.click(button("Done"))
     expect(details()).toHaveTextContent("edge")
+    expect(itemButton("edge")).toHaveFocus()
+  })
+
+  it("lets the next step take the place of the first one", async () => {
+    setupConfig(file([{ ...big, steps: [big.steps[0], { ...big.steps[1], require_confidence_at_least: 0.9, require_persistence_seconds: 60 }] }]))
+    await open()
+    editPlaybook("big")
+    fireEvent.click(button("Remove step 1, so that step 2 is used"))
+    expect(screen.getByLabelText("Rate (bps)")).toHaveValue(1_000_000)
+    // The conditions of a later step are refused on the first one.
+    expect(button("Save all")).toBeEnabled()
+    expect(screen.queryByRole("button", { name: /^Remove step/ })).not.toBeInTheDocument()
   })
 
   it("marks the field that has to be put right", async () => {
@@ -144,6 +158,26 @@ describe("the form", () => {
     expect(itemButton("big").closest("li")).not.toHaveTextContent(message)
     expect(screen.getByRole("region", { name: "Unsaved changes" })).toHaveTextContent("Another problem")
     expect(screen.getAllByText(message)).toHaveLength(1)
+  })
+
+  it("tests the draft from its form, whatever was tested before", async () => {
+    await open()
+    fireEvent.click(button("Test a report"))
+    fireEvent.click(screen.getByRole("radio", { name: "Loaded playbooks" }))
+    fireEvent.change(within(details()).getByLabelText("Detector"), { target: { value: "fastnetmon" } })
+    editPlaybook("edge")
+    fireEvent.click(button("Test this draft"))
+    expect(screen.getByRole("radio", { name: "Your draft" })).toBeChecked()
+    expect(within(details()).getByLabelText("Detector")).toHaveValue("fastnetmon")
+  })
+
+  it("tells a playbook without a name from one that is named like its place", async () => {
+    setupConfig(file([playbook("#3"), playbook("edge")]))
+    await open()
+    fireEvent.click(button("Add playbook"))
+    fireEvent.click(button("Done"))
+    expect(itemIds()).toEqual(["#3", "edge", "##3"])
+    expect(details()).toHaveTextContent("No nameNumber 3 of 3")
   })
 
   it("closes for a new playbook without a name, and finds it again", async () => {

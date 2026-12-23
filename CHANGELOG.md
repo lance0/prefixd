@@ -710,7 +710,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Playbooks has the new look.** The list shows the playbooks in the order they
   are tried, each with the attack it answers and what it does, in one line.
   - The details of a playbook open beside the list and have their own address.
-    They show its conditions, all steps and links to reports and rules of that
+    They show its conditions, all steps and links to reports and rules for that
     kind of attack. Rules, reports and attacks link to the playbook.
   - An observing playbook shows
     [what it would have done](docs/reference/configuration.md#observe-a-playbook-before-enforcing-it)

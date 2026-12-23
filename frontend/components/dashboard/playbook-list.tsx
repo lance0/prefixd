@@ -17,11 +17,18 @@ import { playbookMode, samePlaybook } from "@/lib/playbook-mode"
 import { thenWords, whenWords } from "@/lib/playbook-words"
 import { cn } from "@/lib/utils"
 
-/** What stands for each playbook in the address: its name, or its place while a draft has no name for it or has it twice. */
+/** What stands for each playbook in the address: its name, or its place while a draft has no name for it or has it twice. A name can look like a place. */
 export function playbookIds(playbooks: ConfigPlaybook[]): string[] {
   const names = playbooks.map(({ name }) => name)
 
-  return names.map((name, index) => (name && names.indexOf(name) === index ? name : `#${index + 1}`))
+  return names.map((name, index) => {
+    if (name && names.indexOf(name) === index) return name
+    let place = `#${index + 1}`
+
+    while (names.includes(place)) place = `#${place}`
+
+    return place
+  })
 }
 
 /** Whether it acts. What only observes stands out, because nothing comes of it. */
@@ -144,6 +151,7 @@ function PlaybookRows({ playbooks, keys, ids, selected, onSelect, editing, below
                 <span className="mt-0.5 flex min-w-0 items-center gap-3 text-muted-foreground @2xl:hidden">
                   <span className="truncate">{then}</span>{isObserving ? <Mode isObserving className="ml-auto shrink-0" /> : null}
                 </span>
+                <Name className="mt-0.5 block font-mono text-xs text-muted-foreground @4xl:hidden">{name}</Name>
               </span>
               <span className="flex min-w-0 items-center gap-2.5 text-muted-foreground @max-2xl:hidden">
                 <ArrowRight aria-hidden="true" className="size-3.5 shrink-0" /><span className={cn("truncate", !isObserving && "text-foreground")}>{then}</span>

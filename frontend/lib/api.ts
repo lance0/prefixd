@@ -2326,6 +2326,10 @@ export interface ObservedRule {
   match_criteria: { dst_prefix: string; protocol: number | null; dst_ports: number[]; src_ports?: number[]; fragment?: FragmentMatch | null; packet_length?: PacketLengthRange | null } | null
   action_type: Mitigation["action_type"] | null
   rate_bps: number | null
+  /** For one that would apply. An extended rule keeps its own action and rate, which are the effective ones. */
+  effect: "create" | "extend" | null
+  effective_action_type: Mitigation["action_type"] | null
+  effective_rate_bps: number | null
 }
 
 interface ObservedRulesQuery {

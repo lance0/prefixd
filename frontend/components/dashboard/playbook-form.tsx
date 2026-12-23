@@ -195,8 +195,9 @@ export function PlaybookForm({ playbook, itemId, saving, canClose, test, custome
           ))}
         </ol>
         <Button variant="outline" size="sm" disabled={saving} onClick={() => onChange({ ...playbook, steps: [...steps, newStep()] })}><Plus aria-hidden="true" />Add step</Button>
+        {later.length > 0 ? <Button variant="ghost" size="sm" disabled={saving} onClick={() => onChange({ ...playbook, steps: later.map((step, place) => (place === 0 ? { ...step, require_confidence_at_least: undefined, require_persistence_seconds: undefined } : step)) })}>Remove step 1, so that step 2 is used</Button> : null}
       </More>
-      {hasOther ? <p className="border-t pt-3 text-pretty text-muted-foreground">It has its own settings for detectors, confidence or the time after an attack. They are kept; change them in the YAML view.</p> : null}
+      {hasOther ? <p className="border-t pt-3 text-pretty text-muted-foreground">It has its own settings for detectors, confidence or the hold after an attack. They are kept; change them in the YAML view.</p> : null}
       {errors}
       <div className="flex items-center gap-2 border-t pt-4">
         <Button variant="secondary" size="sm" disabled={saving || !canClose} onClick={onDone}>Done</Button>

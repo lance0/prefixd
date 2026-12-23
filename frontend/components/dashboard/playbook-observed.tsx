@@ -70,7 +70,7 @@ export function PlaybookObserved({ name }: { name: string }) {
 
 function Totals({ name, totals, records }: { name: string; totals: ObservedTotals; records: ListState<ObservedRule> }) {
   const { formatMoment, formatTime } = useTimeFormat()
-  const { current, others } = versionsOf(totals, name)
+  const { current, others, isUnclear } = versionsOf(totals, name)
   const { oldest_kept: oldest } = totals
 
   return (
@@ -78,14 +78,14 @@ function Totals({ name, totals, records }: { name: string; totals: ObservedTotal
       {current ? <Version version={current} records={records} /> : (
         <Statement
           icon={<CircleDashed aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />}
-          lead={others.length > 0 ? "No records for this version in this time" : "No records in this time"}
-          rest="prefixd makes one when a report matches this playbook. Under heavy load some can be missing."
+          lead={isUnclear ? "It is not known which version observes now" : others.length > 0 ? "No records for this version in this time" : "No records in this time"}
+          rest={isUnclear ? "Another playbook uses the settings of an earlier version. All versions are below." : "prefixd makes one when a report matches this playbook. Under heavy load some can be missing."}
         />
       )}
       {others.length > 0 || totals.has_more ? (
         <div>
-          <Heading>Other versions</Heading>
-          <p className="mb-2 text-pretty text-muted-foreground">Recorded under this name, but with other settings, so they are not counted above.</p>
+          <Heading>{isUnclear ? "Versions" : "Other versions"}</Heading>
+          <p className="mb-2 text-pretty text-muted-foreground">{isUnclear ? "Each was recorded under this name, with other settings." : "Recorded under this name, but with other settings, so they are not counted above."}</p>
           <ul className="space-y-1.5">
             {others.map((version) => (
               <li key={version.playbook_hash} className="flex items-baseline justify-between gap-3">
@@ -133,7 +133,9 @@ function Counts({ items }: { items: [string, number][] }) {
 
 function Version({ version, records }: { version: ObservedVersion; records: ListState<ObservedRule> }) {
   const { results, refusals, added_rules: added, added_rule_seconds: seconds, playbook_hash: hash } = version
-  const { rows, hasMore, error, readAt, retry } = records
+  const { hasMore, error, readAt, retry } = records
+  // Those for the time that was chosen before are no answer to this one.
+  const rows = records.isOld ? undefined : records.rows
   const groups = rows ? groupRecords(rows, hash) : null
   const addresses = new Set((rows ?? []).flatMap((row) => (row.playbook_hash === hash ? [row.victim_ip] : []))).size
   const [codes, outcomes] = [refusals, version.real_outcomes].map((counts) => Object.entries(counts).toSorted(([, a], [, b]) => b - a))
@@ -161,7 +163,7 @@ function Version({ version, records }: { version: ObservedVersion; records: List
         </div>
       ) : null}
       <div>
-        <Heading>Rules it would have made or tried</Heading>
+        <Heading>Rules it would have made, extended or tried</Heading>
         {error && rows ? <StaleState title="The rules could not be read again." readAt={readAt} onRetry={retry} /> : null}
         {groups === null ? (error ? <ErrorState title="The rules could not be read" detail={apiErrorMessage(error)} onRetry={retry} /> : <Skeleton className="h-24" />)
           : groups.length === 0 ? <p className="text-muted-foreground">{hasMore ? "None of its records is among the newest ones that are loaded." : "None of its records is there any more."}</p>

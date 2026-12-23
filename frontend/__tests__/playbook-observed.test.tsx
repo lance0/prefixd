@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, within } from "@testing-library/react"
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import type { ObservedRule, ObservedTotals, ObservedVersion } from "@/lib/api"
@@ -29,7 +29,7 @@ const totals = (changes: Partial<ObservedTotals> = {}): ObservedTotals => ({
 
 const record = (n: number, changes: Partial<ObservedRule> = {}): ObservedRule => ({
   observation_id: `o${n}`, sequence: n, event_id: `event-${n}`, victim_ip: "203.0.113.10", observed_at: "2026-12-22T08:00:00Z", playbook: "trial", playbook_hash: "now",
-  scope_hash: "s1", result: "would_apply", code: null, reason: null, match_criteria: { dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53] }, action_type: "discard", rate_bps: null, ...changes,
+  scope_hash: "s1", result: "would_apply", code: null, reason: null, match_criteria: { dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53] }, action_type: "discard", rate_bps: null, effect: "create", effective_action_type: "discard", effective_rate_bps: null, ...changes,
 })
 
 let answer: ObservedTotals
@@ -88,6 +88,33 @@ describe("what an observing playbook would have done", () => {
     expect(await screen.findByText("No records for this version in this time")).toBeVisible()
     expect(screen.getByText("Would have answered 7 of 12 reports")).toBeVisible()
     expect(section()).not.toHaveTextContent("It would have answered")
+  })
+
+  it("does not say which version observes when another playbook has the settings of an earlier one", async () => {
+    answer = totals({ playbooks: [version({ playbook_hash: "before", events: 40, real_outcomes: { mitigated: 30 } }), version()] })
+    await open()
+    expect(screen.getByText("It is not known which version observes now")).toBeVisible()
+    expect(section()).not.toHaveTextContent("It would have answered")
+    expect(screen.getByText("Would have answered 30 of 40 reports")).toBeVisible()
+    expect(screen.getByText("Would have answered 7 of 12 reports")).toBeVisible()
+  })
+
+  it("names the rule that would have been live, not the one that was asked for", async () => {
+    records = [record(5, { effect: "extend", effective_action_type: "police", effective_rate_bps: 5e6 }), record(4)]
+    await open()
+    expect(screen.getByText(/^Would have extended a rule: limit to 5.Mbps$/)).toBeVisible()
+    expect(screen.getByText("Would have dropped it")).toBeVisible()
+  })
+
+  it("does not show the rules of the time before beside the new totals", async () => {
+    await open()
+    expect(screen.getByText("2001:db8::7")).toBeVisible()
+    controller.route("GET", RULES, () => new Promise<Response>(() => {}))
+    fireEvent.change(screen.getByLabelText("Time of the records"), { target: { value: "24h" } })
+    await waitFor(() => expect(controller.calls("GET", RULES)).toHaveLength(2))
+    expect(section()).toHaveTextContent("It would have answered 7 of 12 reports.")
+    expect(screen.queryByText("2001:db8::7")).not.toBeInTheDocument()
+    expect(line("Addresses")).toHaveTextContent("…")
   })
 
   it("says when the count is not exact, the list is cut off and the records are younger than the time", async () => {

@@ -158,7 +158,14 @@ export function usePlaybookTest({ draft, loaded, busy = false }: { draft?: () =>
   }
 
   return {
-    openFrom, setOpenFrom, text, edit, kind, hasDraft: draft !== undefined, outcome, pending, busy, invalidate,
+    openFrom, text, edit, kind, hasDraft: draft !== undefined, outcome, pending, busy, invalidate,
+    setOpenFrom: (next) => {
+      setOpenFrom(next)
+
+      if (next !== "test:form" || kind === "draft") return
+      setKind("draft")
+      invalidate()
+    },
     setKind: (next) => { setKind(next); invalidate() },
     submit: (event) => { void submit(event) },
   }
@@ -370,7 +377,7 @@ function Rules({ label, rules }: { label: string; rules: PreviewRule[] }) {
             <p className="font-medium">{thenWords({ steps: [{ action: rule.action_type, rate_bps: rule.rate_bps, ttl_seconds: rule.ttl_seconds }] })}</p>
             <p className="font-mono text-[13px] wrap-anywhere">{match.dst_prefix} {describeMatch({ ...match, action_type: rule.action_type })}</p>
             {rule.rate_bps === null ? null : <p className="text-muted-foreground tabular-nums">{rule.rate_bps.toLocaleString("en-US")} bps</p>}
-            {rule.unban_hold_seconds > 0 ? <p className="text-muted-foreground">Stays for {secondsWords(rule.unban_hold_seconds)} after the last report</p> : null}
+            {rule.unban_hold_seconds > 0 ? <p className="text-muted-foreground">If the attack ends, it stays for {secondsWords(rule.unban_hold_seconds)} after the last report, but not past its own time</p> : null}
             {scope ? <p className="text-muted-foreground wrap-anywhere">{formatRoutingScope(scope)}</p> : null}
             <p className={check.className}>{check.label}{rule.code ? `: ${words(rule.code)}` : null}</p>
           </li>

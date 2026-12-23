@@ -129,11 +129,15 @@ export function answeredBy({ events, real_outcomes: outcomes }: Pick<ObservedVer
   return { count: Math.min(sum, events), isExact: !("failed" in outcomes) || counts.length === 1 }
 }
 
-/** The policy that observes under this name now, and what was recorded for others. Null: nothing for it in this time. */
-export function versionsOf({ playbooks, observing_without_records: without }: { playbooks: ObservedVersion[]; observing_without_records: string[] }, name: string): { current: ObservedVersion | null; others: ObservedVersion[] } {
-  const current = without.includes(name) ? null : playbooks.find((version) => version.observing) ?? null
+/**
+ * The policy that observes under this name now, and what was recorded for others. Null: nothing for it in this time.
+ * A version counts as observing when any playbook has its policy, so with two of them nobody knows which one it is.
+ */
+export function versionsOf({ playbooks, observing_without_records: without }: { playbooks: ObservedVersion[]; observing_without_records: string[] }, name: string): { current: ObservedVersion | null; others: ObservedVersion[]; isUnclear: boolean } {
+  const observing = without.includes(name) ? [] : playbooks.filter((version) => version.observing)
+  const current = observing.length === 1 ? observing[0] : null
 
-  return { current, others: playbooks.filter((version) => version !== current) }
+  return { current, others: playbooks.filter((version) => version !== current), isUnclear: observing.length > 1 }
 }
 
 export interface ObservedGroup {
@@ -143,18 +147,22 @@ export interface ObservedGroup {
   reports: number
 }
 
-/** The records of one policy by rule and result, the newest first. A detector that repeats its report makes one record each time. */
+/** The records of one policy by rule and what would have come of it, the newest first. A detector that repeats its report makes one record each time. */
 export function groupRecords(records: ObservedRule[], hash: string): ObservedGroup[] {
   const own = records.filter((record) => record.playbook_hash === hash)
-  const byRule = Map.groupBy(own, ({ victim_ip: address, scope_hash: scope, result, code }) => `${address} ${scope} ${result} ${code ?? ""}`)
+  const byRule = Map.groupBy(own, (record) => `${record.victim_ip} ${record.scope_hash} ${observedWords(record)} ${record.code ?? ""}`)
 
   return Array.from(byRule, ([key, same]) => ({ key, newest: same[0], reports: new Set(same.map(({ event_id: id }) => id)).size }))
 }
 
-/** What would have come of one report. */
-export function observedWords({ result, action_type: action, rate_bps: rate }: Pick<ObservedRule, "result" | "action_type" | "rate_bps">): string {
+/** What would have come of one report. An extended rule keeps its own action and rate. */
+export function observedWords(record: Pick<ObservedRule, "result" | "action_type" | "rate_bps" | "effect" | "effective_action_type" | "effective_rate_bps">): string {
+  const { result, action_type: action, rate_bps: rate } = record
+
   switch (result) {
     case "would_apply":
+      if (record.effect === "extend") return `Would have extended a rule${record.effective_action_type ? `: ${actionWords(record.effective_action_type, record.effective_rate_bps)}` : ""}`
+
       return action === "police" && rate !== null ? `Would have limited it to ${formatBps(rate)}`
         : action === "discard" ? "Would have dropped it" : action === "blackhole" ? "Would have blackholed the address" : "Would have made a rule"
     case "refused":

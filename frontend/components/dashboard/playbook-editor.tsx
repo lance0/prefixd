@@ -1,12 +1,13 @@
 "use client"
 
-import { useCallback, useLayoutEffect, useMemo, useState, type ReactNode, type Ref } from "react"
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react"
 import { AlertCircle, ArrowDown, ArrowUp, Pencil, Plus, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { useUrlFilters } from "@/hooks/use-url-filters"
 import { serverErrors, type ConfigCustomer, type ConfigPlaybook, type ConfigPlaybooksResponse } from "@/lib/api"
 import { toYaml } from "@/lib/config-revision"
 import { PLAYBOOK_ACTIONS, samePlaybook, VECTORS, withExplicitModes } from "@/lib/playbook-mode"
+import { elementOf } from "./details"
 import { PlaybookForm, type DraftPlaybook, type DraftStep } from "./playbook-form"
 import { PlaybooksView, playbookIds, TestButton } from "./playbook-list"
 import { inventoryMismatch, validFloor } from "./playbook-match"
@@ -241,6 +242,14 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, loaded, seed, onDr
   }, [apiDraft, errors, invalidFloor, onDraft])
   useLayoutEffect(() => onDirtyChange?.(hasChanges), [hasChanges, onDirtyChange])
 
+  const returnTo = useRef<string | null>(null)
+
+  // The form went away with the button that had the focus, so its row gets it.
+  useLayoutEffect(() => {
+    if (returnTo.current !== null) elementOf(returnTo.current)?.focus()
+    returnTo.current = null
+  }, [editingId])
+
   function edit(id: string) {
     select(null)
     setEditingId(id)
@@ -327,7 +336,7 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, loaded, seed, onDr
         sources={sources}
         newStep={emptyStep}
         onChange={(changed) => { if (!saving) setDraft((previous) => previous.map((item) => (item._id === changed._id ? changed : item))) }}
-        onDone={() => { setEditingId(null); select(ids[index]) }}
+        onDone={() => { returnTo.current = ids[index]; setEditingId(null); select(ids[index]) }}
         errors={refused}
       />
     )

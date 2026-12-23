@@ -1934,8 +1934,8 @@ playbook enforces.
 
 **In the dashboard**, **Playbooks** lists the playbooks in the order they are
 tried, each with the attack it answers and what its first step does. Selecting
-one shows its conditions, all steps and links to reports and rules of that kind
-of attack. Those links select by attack type, not by playbook. Admins can edit,
+one shows its conditions, all steps, a link to the reports of that kind of attack
+and a search of the rules for it. Neither selects by playbook. Admins can edit,
 move and remove a playbook there. Its form has a **Mode** choice: **Observe** or
 **Enforce**. A new playbook starts at **Observe** and an existing one keeps its
 mode. Every save sends `mode` for every playbook. Operators and Viewers see the

@@ -44,7 +44,7 @@ function AnswerFacts({ playbook }: { playbook: ConfigPlaybook }) {
         {service ? <Fact icon={Server} label="Service">{id(service, byId.get(`${customer} ${service}`))}</Fact> : null}
         {match.require_top_ports ? <Fact icon={ListTree} label="Ports">Only reports that name destination ports</Fact> : null}
         <NeedsFact playbook={playbook} />
-        {hold == null ? null : <Fact icon={Clock} label="After the end">{hold === 0 ? "The rule ends with the attack" : `The rule stays for ${secondsWords(hold)} after the last report, also when the attack ended`}</Fact>}
+        {hold == null ? null : <Fact icon={Clock} label="Hold">{hold === 0 ? "Off for this playbook" : `If the attack ends, its rule stays for ${secondsWords(hold)} after the last report, but not past its own time`}</Fact>}
       </dl>
       {inventory && inventoryMismatch(match, inventory.customers) ? <p className="mt-1.5 text-pretty text-warning">The inventory has no such customer or service, so it matches nothing.</p> : null}
     </section>
@@ -82,6 +82,8 @@ function NeedsFact({ playbook }: { playbook: ConfigPlaybook }) {
   const { correlation } = playbook
   const isOwn = correlation?.min_sources != null || correlation?.confidence_threshold != null
 
+  const halfLife = correlation?.confidence_decay_half_life_seconds ?? data?.config.confidence_decay_half_life_seconds
+
   // The same rule as for an attack, which an observing playbook never has.
   const needs = resolveCorroborationRequirement({ playbookName: playbook.name, playbooks: [{ ...playbook, mode: "enforce" }], correlationConfig: error ? undefined : data?.config })
 
@@ -91,7 +93,7 @@ function NeedsFact({ playbook }: { playbook: ConfigPlaybook }) {
         <>{needs.minSources === 1 ? "One detector" : `${needs.minSources} detectors`}{needs.confidenceThreshold > 0 ? ` and ${formatConfidence(needs.confidenceThreshold)} confidence` : ""}<span className="block text-muted-foreground">{isOwn ? "Set for this playbook" : "As set for all detectors"}</span></>
       ) : needs.kind === "correlation_off" ? <>One report<span className="block text-muted-foreground">Correlation is off{isOwn ? ", so its own setting does nothing" : ""}</span></>
         : <span className="text-muted-foreground">Not known{isOwn ? ". It has its own setting" : ""}</span>}
-      {correlation?.confidence_decay_half_life_seconds ? <span className="block text-muted-foreground">Older reports count less: half after {secondsWords(correlation.confidence_decay_half_life_seconds)}</span> : null}
+      {needs.kind === "known" && halfLife ? <span className="block text-muted-foreground">Older reports count less: half after {secondsWords(halfLife)}</span> : null}
     </Fact>
   )
 }
@@ -133,7 +135,7 @@ export function PlaybookPanel({ playbook, index, total, actions, isDraft = false
       {isObserving ? <PlaybookObserved key={name} name={name} /> : null}
       <nav aria-label="More about this playbook" className="space-y-1.5">
         <MoreLink icon={Radar} href={`/events?vector=${vector}${match.source ? `&source=${encodeURIComponent(match.source)}` : ""}`}>Reports of {attack}{match.source ? ` by ${match.source}` : ""}</MoreLink>
-        <MoreLink icon={Shield} href={`/mitigations?ip=${vector}`}>Rules for {attack}</MoreLink>
+        <MoreLink icon={Shield} href={`/mitigations?ip=${vector}`}>Search the rules for {attack}</MoreLink>
         {isOperator ? <MoreLink icon={ScrollText} href="/audit-log?action=update_playbooks">Changes to the playbooks</MoreLink> : null}
       </nav>
     </PanelFrame>
