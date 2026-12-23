@@ -552,8 +552,11 @@ async fn quota_gauge_matches_guardrails_and_admission_usage() {
     let mut quotas = state.settings.quotas.clone();
     quotas.max_active_per_pop = flow_pop as u32;
     quotas.max_active_global = 999;
-    let guardrails =
-        crate::guardrails::Guardrails::new(state.settings.guardrails.clone(), quotas.clone());
+    let guardrails = crate::guardrails::Guardrails::with_timers(
+        state.settings.guardrails.clone(),
+        quotas.clone(),
+        &state.settings.timers,
+    );
     let error = guardrails
         .validate(&intent, repo.as_ref(), false)
         .await
@@ -571,8 +574,11 @@ async fn quota_gauge_matches_guardrails_and_admission_usage() {
 
     quotas.max_active_per_pop = flow_pop as u32 + 100;
     quotas.max_active_global = flow_global as u32;
-    let guardrails =
-        crate::guardrails::Guardrails::new(state.settings.guardrails.clone(), quotas.clone());
+    let guardrails = crate::guardrails::Guardrails::with_timers(
+        state.settings.guardrails.clone(),
+        quotas.clone(),
+        &state.settings.timers,
+    );
     let error = guardrails
         .validate(&intent, repo.as_ref(), false)
         .await

@@ -25,6 +25,9 @@ export function elementOf(id: string): HTMLElement | null {
   return all.find((element) => element.getClientRects().length > 0) ?? all[0] ?? null
 }
 
+/** For the focus when what opened a dialog is gone: the open details, or the page. */
+export const detailsOrTitle = () => document.querySelector<HTMLElement>("[data-panel] [aria-label='Close details']") ?? document.querySelector<HTMLElement>("h1")
+
 export const mainContent = () => document.getElementById("main-content")
 
 /** Dialogs and menus that are open, other than the details. */
@@ -209,6 +212,19 @@ export function Statement({ icon, lead, rest }: { icon: ReactNode; lead: ReactNo
   )
 }
 
+/** What the page says about the address in its search box. It stands there before it has something to say, so that a screen reader hears it. */
+export function Answer({ children }: { children: ReactNode }) {
+  return <div role="status" className="grid gap-2 rounded-xl border bg-card px-4 py-3.5 empty:hidden">{children}</div>
+}
+
+/** Below an answer from a list that could not be read again. */
+export const OldAnswer = () => <p className="pl-6.5 text-pretty text-warning">This is from an earlier read, so it can have changed.</p>
+
+/** The links below an answer. */
+export function AnswerLinks({ children }: { children: ReactNode }) {
+  return <p className="flex flex-wrap gap-x-5 gap-y-1 pl-6.5">{children}</p>
+}
+
 export function Fact({ icon: Icon, label, children }: { icon: LucideIcon; label: string; children: ReactNode }) {
   return (
     <div className="grid grid-cols-[7.5rem_1fr] items-start gap-3 py-1.5">
@@ -263,4 +279,18 @@ export function Path({ label, children }: { label: string; children: string }) {
 /** An identifier in full, with a button that copies it. */
 export function Id({ children, name }: { children: string; name: string }) {
   return <span className="flex items-start gap-1"><span className="min-w-0 font-mono text-xs leading-5 wrap-anywhere">{children}</span><CopyButton text={children} label={`Copy ${name}`} /></span>
+}
+
+const FIRST = 5
+
+/** The first ones, and the rest when somebody asks for them. */
+export function Several<T>({ all, first = FIRST, what, children }: { all: T[]; first?: number; what: string; children: (one: T, index: number) => ReactNode }) {
+  const [isOpen, setIsOpen] = useState(false)
+
+  return (
+    <>
+      <ul className="-mt-1">{(isOpen ? all : all.slice(0, first)).map(children)}</ul>
+      {all.length > first ? <button type="button" aria-expanded={isOpen} onClick={() => setIsOpen(!isOpen)} className="rounded-sm py-0.5 text-muted-foreground underline underline-offset-4 hover:text-foreground">{isOpen ? `Only the first ${first}` : `All ${all.length.toLocaleString("en-US")} ${what}`}</button> : null}
+    </>
+  )
 }

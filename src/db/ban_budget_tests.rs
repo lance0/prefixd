@@ -35,7 +35,7 @@ fn ban_settings() -> Settings {
     settings.bgp.rustbgpd = None;
     settings.safelist.prefixes.clear();
     settings.guardrails.dst_prefix_minlen = 24;
-    settings.guardrails.min_ttl_seconds = Some(1);
+    settings.timers.min_ttl_seconds = 1;
     settings.guardrails.max_ports = 1;
     settings.guardrails.allow_detector_prefix = true;
     settings.guardrails.detector_prefix_sources = vec!["detector-a".into()];
@@ -266,17 +266,54 @@ async fn expire<F: Future>(
     logs: &crate::test_support::CapturedLogs,
     held: Held,
 ) -> F::Output {
-    let polled = advance(call, time).await;
+    with_frozen_client(expire_frozen(call, time, (operation, phase), logs, held)).await
+}
+
+async fn expire_frozen<F: Future>(
+    call: &mut Pin<&mut F>,
+    time: Duration,
+    (operation, phase): (&str, &str),
+    logs: &crate::test_support::CapturedLogs,
+    held: Held,
+) -> F::Output {
+    tokio::time::advance(time).await;
+    let polled = futures_util::poll!(call.as_mut());
     assert_timeout(logs, operation, phase, "client_deadline");
     held.rollback().await.unwrap();
     match polled {
         Poll::Ready(output) => output,
-        Poll::Pending => finish(call).await,
+        Poll::Pending => call.await,
     }
 }
 
+async fn partial_admission<F: Future>(
+    ban: &Ban,
+    request: F,
+    logs: &crate::test_support::CapturedLogs,
+    held: Held,
+    pid: i32,
+) -> F::Output
+where
+    F::Output: std::fmt::Debug,
+{
+    // Earlier successful rules must not spend the final outcome's reserve.
+    with_frozen_client(async {
+        let mut call = std::pin::pin!(request);
+        until_blocked(ban, &mut call, pid, "%INSERT INTO mitigations%").await;
+        expire_frozen(
+            &mut call,
+            SPENDABLE,
+            ("admit_mitigation", "prepare"),
+            logs,
+            held,
+        )
+        .await
+    })
+    .await
+}
+
 async fn finish<F: Future>(call: &mut Pin<&mut F>) -> F::Output {
-    tokio::time::timeout(Duration::from_secs(5), call.as_mut())
+    tokio::time::timeout(EVENT_WAIT, call.as_mut())
         .await
         .expect("the ban finishes once nothing holds it")
 }
@@ -917,16 +954,21 @@ async fn ban_admission_and_extension_timeouts_are_retryable_and_keep_the_reserve
         "confidence": 0.95
     });
     let (logs, _capture) = capture_timeouts();
-    let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body));
-    until_blocked(&ban, &mut call, admit_pid, "%1886545528%").await;
-    let polled = advance(&mut call, Duration::from_millis(3_300)).await;
-    assert!(polled.is_pending(), "{polled:?}");
-    admit_held.rollback().await.unwrap();
-    until_blocked(&ban, &mut call, audit_pid, "%INSERT INTO audit_log%").await;
-    let polled = advance(&mut call, Duration::from_millis(800)).await;
-    assert!(polled.is_pending(), "the audit has the reserve: {polled:?}");
-    audit_held.rollback().await.unwrap();
-    let (status, answer) = finish(&mut call).await;
+    let (status, answer) = with_frozen_client(async {
+        let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body));
+        until_blocked(&ban, &mut call, admit_pid, "%1886545528%").await;
+        tokio::time::advance(Duration::from_millis(3_300)).await;
+        let polled = futures_util::poll!(&mut call);
+        assert!(polled.is_pending(), "{polled:?}");
+        admit_held.rollback().await.unwrap();
+        until_blocked(&ban, &mut call, audit_pid, "%INSERT INTO audit_log%").await;
+        tokio::time::advance(Duration::from_millis(800)).await;
+        let polled = futures_util::poll!(&mut call);
+        assert!(polled.is_pending(), "the audit has the reserve: {polled:?}");
+        audit_held.rollback().await.unwrap();
+        call.await
+    })
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     assert!(!logs.text().contains("timed out"), "{}", logs.text());
     settled(&ban).await;
@@ -1141,16 +1183,8 @@ async fn destination_partial_distinguishes_budget_failure_from_policy_omissions(
     let mut body = udp_event("destination-partial", "203.0.113.50");
     body["top_dst_ports"] = json!([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     let (logs, _capture) = capture_timeouts();
-    let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body));
-    until_blocked(&ban, &mut call, pid, "%INSERT INTO mitigations%").await;
-    let (status, answer) = expire(
-        &mut call,
-        SPENDABLE,
-        ("admit_mitigation", "prepare"),
-        &logs,
-        held,
-    )
-    .await;
+    let (status, answer) =
+        partial_admission(&ban, post(&ban.app, "/v1/events", body), &logs, held, pid).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     let notice = answer["warning"].as_str().unwrap();
     assert!(
@@ -1186,10 +1220,14 @@ async fn partial_ban_reports_its_missing_rule_and_stays_a_duplicate() {
     let (held, pid) = hold(&ban.pool, "SELECT pg_advisory_xact_lock(743, 6)").await;
     let body = amplification_event("partial", "203.0.113.50", &[123, 389, 1900]);
     let (logs, _capture) = capture_timeouts();
-    let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body.clone()));
-    until_blocked(&ban, &mut call, pid, "%INSERT INTO mitigations%").await;
-    let admit = ("admit_mitigation", "prepare");
-    let (status, answer) = expire(&mut call, SPENDABLE, admit, &logs, held).await;
+    let (status, answer) = partial_admission(
+        &ban,
+        post(&ban.app, "/v1/events", body.clone()),
+        &logs,
+        held,
+        pid,
+    )
+    .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     let outcomes = |answer: &Value| -> Vec<String> {
         let rules = answer["rules"].as_array().unwrap();

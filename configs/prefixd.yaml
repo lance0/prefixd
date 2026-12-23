@@ -69,7 +69,8 @@ safelist:
 # correlation block here, so configure it in exactly one place.
 
 shutdown:
-  drain_timeout_seconds: 30
+  # No load balancer drains the single Compose controller; raise this behind one.
+  drain_timeout_seconds: 5
 
 # Alert secrets use *_env keys that name environment variables; prefixd
 # does not expand ${VAR} placeholders.

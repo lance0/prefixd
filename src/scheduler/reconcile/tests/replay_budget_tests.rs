@@ -369,7 +369,7 @@ async fn wait_waiting(pool: &PgPool, pid: i32) {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), wait)
+    tokio::time::timeout(EVENT_WAIT, wait)
         .await
         .unwrap_or_else(|_| panic!("backend {pid} never waited for its lock"));
 }
@@ -409,7 +409,7 @@ async fn wait_blocked(pool: &PgPool, blocker: i32, what: &str) {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), wait)
+    tokio::time::timeout(EVENT_WAIT, wait)
         .await
         .unwrap_or_else(|_| panic!("scheduler never blocked on {what} ({blocker})"));
 }
@@ -432,7 +432,7 @@ async fn wait_app_idle(pool: &PgPool) {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(8), wait)
+    tokio::time::timeout(EVENT_WAIT, wait)
         .await
         .expect("scheduler connection returned to the pool");
 }
@@ -586,7 +586,7 @@ async fn reads_before_begin_fail_at_the_cumulative_cutoff() {
         for _ in 0..2 {
             running(
                 &mut call,
-                tokio::time::timeout(Duration::from_secs(5), f.reads.entered.notified()),
+                tokio::time::timeout(EVENT_WAIT, f.reads.entered.notified()),
                 "read before Begin",
             )
             .await
@@ -790,8 +790,7 @@ async fn slow_successful_rpc_leaves_finish_its_share() {
             "{kind:?}: Begin ended inside its pre-completion share"
         );
         row_lock.tx.rollback().await.unwrap();
-        let entered =
-            tokio::time::timeout(Duration::from_secs(5), f.speaker.delete_entered.notified());
+        let entered = tokio::time::timeout(EVENT_WAIT, f.speaker.delete_entered.notified());
         tokio::select! {
             done = &mut call => panic!("{kind:?}: pass finished before the delete: {done:?}"),
             result = entered => result.expect("the speaker delete starts"),
@@ -801,7 +800,7 @@ async fn slow_successful_rpc_leaves_finish_its_share() {
             "{kind:?}: the slow RPC was timed or debited"
         );
         f.speaker.release_delete.notify_one();
-        let result = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        let result = tokio::time::timeout(EVENT_WAIT, &mut call)
             .await
             .unwrap_or_else(|_| panic!("{kind:?}: Finish was cut off after the slow RPC"));
         result.unwrap_or_else(|error| {
@@ -923,7 +922,7 @@ async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit(
         // The outer pending read has finished; the outer active read is paused.
         running(
             &mut call,
-            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()),
+            tokio::time::timeout(EVENT_WAIT, gate.entered.notified()),
             "outer active read",
         )
         .await
@@ -956,7 +955,7 @@ async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit(
         // The first read under the lifecycle lock has finished; the second is paused.
         running(
             &mut call,
-            tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()),
+            tokio::time::timeout(EVENT_WAIT, gate.entered.notified()),
             "repair second read",
         )
         .await
@@ -971,7 +970,7 @@ async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit(
             .await
             .unwrap();
         assert!(terminated);
-        let completion_result = tokio::time::timeout(Duration::from_secs(5), completion)
+        let completion_result = tokio::time::timeout(EVENT_WAIT, completion)
             .await
             .expect("completion returns")
             .expect("completion task");
@@ -999,7 +998,7 @@ async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit(
         );
 
         gate.release.notify_one();
-        let result = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        let result = tokio::time::timeout(EVENT_WAIT, &mut call)
             .await
             .expect("repair pass returns");
         result.unwrap();
@@ -1062,7 +1061,7 @@ async fn lost_withdrawal_commit_reply_is_not_repeated_by_the_next_pass() {
             .await
             .unwrap();
         assert!(terminated);
-        let error = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        let error = tokio::time::timeout(EVENT_WAIT, &mut call)
             .await
             .unwrap_or_else(|_| panic!("finish={finish}: pass did not return after termination"));
         assert!(

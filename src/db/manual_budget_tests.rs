@@ -37,7 +37,7 @@ fn manual_settings() -> Settings {
     .unwrap();
     settings.safelist.prefixes.clear();
     settings.guardrails.dst_prefix_minlen = 22;
-    settings.guardrails.min_ttl_seconds = Some(1);
+    settings.timers.min_ttl_seconds = 1;
     settings.guardrails.allow_src_prefix_match = true;
     settings.quotas.max_new_per_minute = 100;
     settings.blackhole.enabled = true;
@@ -433,7 +433,7 @@ async fn wait_manual_lock(pool: &PgPool) {
             tokio::task::yield_now().await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(5), waiting)
+    tokio::time::timeout(EVENT_WAIT, waiting)
         .await
         .expect("the app waits for a lock");
 }
@@ -717,7 +717,7 @@ async fn manual_creation_that_outlives_its_fence_stores_and_sends_nothing() {
             state.fence.set(false);
             state.fence.set(true);
             blocker.rollback().await.unwrap();
-            let (status, answer) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+            let (status, answer) = tokio::time::timeout(EVENT_WAIT, &mut call)
                 .await
                 .expect("creation ends after the blocker");
             assert_eq!(
@@ -1056,34 +1056,31 @@ async fn manual_blackhole_reserve_lets_the_post_add_audit_finish() {
         .unwrap();
     let host = "203.0.113.82";
     let (logs, _capture) = capture_timeouts();
-    let mut call = std::pin::pin!(post(&app, "/v1/mitigations", blackhole_body(host)));
-    tokio::select! {
-        result = &mut call => panic!("admission never blocked: {result:?}"),
-        _ = wait_on_lock(&pool, admission_pid, MANUAL_APP, "%1886545528%") => {}
-    }
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(3_300)).await;
-    assert!(
-        futures_util::poll!(&mut call).is_pending(),
-        "blackhole admission preparation spent its reserved second"
-    );
-    tokio::time::resume();
-    admission_blocker.rollback().await.unwrap();
-    tokio::select! {
-        result = &mut call => panic!("post-add audit never blocked: {result:?}"),
-        _ = wait_on_lock(&pool, audit_pid, MANUAL_APP, "%INSERT INTO audit_log%") => {}
-    }
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_millis(800)).await;
-    assert!(
-        futures_util::poll!(&mut call).is_pending(),
-        "audit expired while using the reserved second"
-    );
-    tokio::time::resume();
-    audit_blocker.rollback().await.unwrap();
-    let (status, answer) = tokio::time::timeout(Duration::from_secs(5), &mut call)
-        .await
-        .expect("audit finishes after blocker release");
+    let (status, answer) = with_frozen_client(async {
+        let mut call = std::pin::pin!(post(&app, "/v1/mitigations", blackhole_body(host)));
+        tokio::select! {
+            result = &mut call => panic!("admission never blocked: {result:?}"),
+            _ = wait_on_lock(&pool, admission_pid, MANUAL_APP, "%1886545528%") => {}
+        }
+        tokio::time::advance(Duration::from_millis(3_300)).await;
+        assert!(
+            futures_util::poll!(&mut call).is_pending(),
+            "blackhole admission preparation spent its reserved second"
+        );
+        admission_blocker.rollback().await.unwrap();
+        tokio::select! {
+            result = &mut call => panic!("post-add audit never blocked: {result:?}"),
+            _ = wait_on_lock(&pool, audit_pid, MANUAL_APP, "%INSERT INTO audit_log%") => {}
+        }
+        tokio::time::advance(Duration::from_millis(800)).await;
+        assert!(
+            futures_util::poll!(&mut call).is_pending(),
+            "audit expired while using the reserved second"
+        );
+        audit_blocker.rollback().await.unwrap();
+        call.await
+    })
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
     let id: Uuid = answer["mitigation_id"].as_str().unwrap().parse().unwrap();
     assert!(
@@ -1154,7 +1151,7 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
         tokio::time::resume();
         assert!(early.is_pending(), "COMMIT was canceled: {early:?}");
         barrier.rollback().await.unwrap();
-        let (status, answer) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        let (status, answer) = tokio::time::timeout(EVENT_WAIT, &mut call)
             .await
             .expect("delayed COMMIT acknowledged");
         assert_eq!(status, StatusCode::CREATED, "{answer}");
@@ -1207,7 +1204,7 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
             .await
             .unwrap();
         assert!(terminated);
-        let (status, answer) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        let (status, answer) = tokio::time::timeout(EVENT_WAIT, &mut call)
             .await
             .expect("terminated COMMIT returns");
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
@@ -1288,7 +1285,7 @@ async fn manual_admission_commit_outlives_budget_and_a_lost_reply_is_unknown() {
             .await
             .unwrap();
         assert!(terminated);
-        let (status, answer) = tokio::time::timeout(Duration::from_secs(5), &mut call)
+        let (status, answer) = tokio::time::timeout(EVENT_WAIT, &mut call)
             .await
             .expect("terminated COMMIT returns");
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
@@ -1349,9 +1346,7 @@ async fn lost_withdrawal_commit_after_local_save_is_unknown_until_read_back() {
         .await
         .unwrap();
     assert!(terminated);
-    let (status, answer) = tokio::time::timeout(Duration::from_secs(5), &mut call)
-        .await
-        .unwrap();
+    let (status, answer) = tokio::time::timeout(EVENT_WAIT, &mut call).await.unwrap();
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
     assert_eq!(answer["withdrawal"], "unknown");
     assert_eq!(answer["code"], "withdrawal_unknown");

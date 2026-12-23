@@ -952,6 +952,7 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
 mod incident_evaluator_tests {
     use super::*;
     use crate::db::RepositoryTrait;
+    use crate::db::postgres_server::EVENT_WAIT;
     use crate::domain::OperationsIncident;
     use chrono::Utc;
 
@@ -2044,10 +2045,9 @@ mod incident_evaluator_tests {
         let service = Arc::clone(&*state.alerting.read().await);
         let (notified, queued) = (service.lock_notified().len(), evaluator.queued);
         let reload = state.alerting.write().await;
-        let result =
-            tokio::time::timeout(Duration::from_secs(5), evaluator.step(state, turn, stop))
-                .await
-                .expect("the evaluator step waited for alerting");
+        let result = tokio::time::timeout(EVENT_WAIT, evaluator.step(state, turn, stop))
+            .await
+            .expect("the evaluator step waited for alerting");
         drop(reload);
         let handed_off = notified_since(&service, notified, evaluator.queued - queued).await;
         (result, handed_off)
@@ -2059,7 +2059,7 @@ mod incident_evaluator_tests {
         from: usize,
         count: usize,
     ) -> Vec<crate::alerting::Alert> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(EVENT_WAIT, async {
             while service.lock_notified().len() < from + count {
                 tokio::task::yield_now().await;
             }
@@ -2069,8 +2069,8 @@ mod incident_evaluator_tests {
         service.lock_notified()[from..].to_vec()
     }
 
-    async fn delivered(sink: &mut Sink) -> (String, serde_json::Value) {
-        tokio::time::timeout(Duration::from_secs(5), sink.recv())
+    async fn delivered(sink: &mut Sink, limit: Duration) -> (String, serde_json::Value) {
+        tokio::time::timeout(limit, sink.recv())
             .await
             .expect("no alert was delivered")
             .expect("alert sink closed")
@@ -2080,7 +2080,7 @@ mod incident_evaluator_tests {
     /// delivery is final rather than late.
     async fn deliveries_finished(state: &AppState) {
         let service = Arc::clone(&*state.alerting.read().await);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(EVENT_WAIT, async {
             while Arc::strong_count(&service) > 2 {
                 tokio::task::yield_now().await;
             }
@@ -2127,7 +2127,7 @@ mod incident_evaluator_tests {
             step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
         result.unwrap();
         assert_eq!(handed_off.len(), 1, "open");
-        let (path, opened) = delivered(&mut sink).await;
+        let (path, opened) = delivered(&mut sink, EVENT_WAIT).await;
         assert_eq!(path, "/opted");
         assert_eq!(opened["event_type"], "operations.degraded");
         assert_eq!(opened["severity"], "warning");
@@ -2154,7 +2154,7 @@ mod incident_evaluator_tests {
             step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
         result.unwrap();
         assert_eq!(handed_off.len(), 1, "joining cause");
-        let (path, changed) = delivered(&mut sink).await;
+        let (path, changed) = delivered(&mut sink, EVENT_WAIT).await;
         assert_eq!(path, "/opted");
         assert_eq!(changed["event_type"], "operations.degraded");
         assert_eq!(changed["incident_id"], id.as_str());
@@ -2174,7 +2174,7 @@ mod incident_evaluator_tests {
             step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
         result.unwrap();
         assert_eq!(handed_off.len(), 1, "resolve");
-        let (path, recovered) = delivered(&mut sink).await;
+        let (path, recovered) = delivered(&mut sink, EVENT_WAIT).await;
         assert_eq!(path, "/opted");
         assert_eq!(recovered["event_type"], "operations.recovered");
         assert_eq!(recovered["severity"], "info");
@@ -2234,7 +2234,7 @@ mod incident_evaluator_tests {
             step_counting_handoffs(&mut evaluator, &state, &turn, &stop).await;
         result.unwrap();
         assert_eq!(handed_off.len(), 1);
-        let (_, recovered) = delivered(&mut sink).await;
+        let (_, recovered) = delivered(&mut sink, EVENT_WAIT).await;
         assert_eq!(recovered["event_type"], "operations.recovered");
         assert_eq!(recovered["incident_id"], previous.incident_id.to_string());
         deliveries_finished(&state).await;
@@ -2308,11 +2308,12 @@ mod incident_evaluator_tests {
                 .await
                 .expect("the step waited for a held destination")
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), accepted.recv())
+            tokio::time::timeout(EVENT_WAIT, accepted.recv())
                 .await
                 .expect("the held destination was not attempted")
                 .unwrap();
-            let (_, body) = delivered(&mut sink).await;
+            // Delivery must beat the held destination's ten-second HTTP timeout.
+            let (_, body) = delivered(&mut sink, Duration::from_secs(5)).await;
             assert_eq!(body["event_type"], "operations.degraded");
         }
     }

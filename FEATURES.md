@@ -193,10 +193,12 @@ Safety limits that prevent accidental broad impact.
 ### Example Configuration
 
 ```yaml
-guardrails:
-  require_ttl: true
+timers:
   min_ttl_seconds: 60
   max_ttl_seconds: 3600
+
+guardrails:
+  require_ttl: true
   dst_prefix_maxlen: 32      # /32 only for IPv4
   dst_prefix_maxlen_v6: 128  # /128 only for IPv6
   max_ports: 5
@@ -599,12 +601,13 @@ Real-time visibility into mitigation state:
 - **Rule** - Operator form for one manual FlowSpec rule, including source prefix, source ports, non-first fragments and packet length, with client checks that name the guardrail
 - **Reports** - Every stored detector report with its outcome and reason, incoming and outgoing rates, filters in the page address and CSV export
 - **One address** - The reports and rules of one address in one list, with customer context and incident report generation
-- **Scrubbers** - Profile readiness and arm state, re-arm, manual diversion preview, creation and withdrawal with a required reason (Admin for changes)
+- **Scrubbers** - What is diverted now and what happens next, readiness and arm state in words, re-arm, manual diversion preview, creation and withdrawal with a required reason (Admin for changes)
 - **Changes** - The audit log in plain words, filtered by the server, with every recorded detail and CSV export (Operator)
 - **Incident Reports** - Generate markdown reports from the pages of a rule or of one address (`GET /v1/reports/incident`). Summary, timeline, peak traffic, audit trail. Copy to clipboard or download .md
 - **Config** - Settings viewer, playbook editor (form + YAML), alerting editor, hot-reload controls. The YAML view edits `rules` steps losslessly; the form shows them read-only and keeps them unchanged. A save is refused if someone else changed the configuration since you opened it; the newer version is shown beside your draft, which you can copy before loading it. Test a report against the draft or the loaded playbooks before saving. An observing playbook shows what it would have done with stored reports
-- **Inventory** - Searchable customer/service/IP browser
-- **Admin** - User management, safelist CRUD, system health (tabbed layout)
+- **Customers** - Whose an address or a prefix is, and each customer's prefixes, services, active rules and last reports. Read-only, with a reload button for `inventory.yaml`
+- **Protected addresses** - The safelist: whether an address is on it and by which entry, adding with the live rules that it withdraws, removal (Admin for changes)
+- **Admin** - User management, system health, running settings and the FlowSpec rules on the speaker (tabbed layout)
 - **Embedded Charts** - 24h area chart on overview (PostgreSQL-backed timeseries with gap-filling)
 - **Linked history** - The details of a report, rule, attack or change link to the history of their address
 - **Light/dark mode** - Theme toggle with system preference detection

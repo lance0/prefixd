@@ -1,6 +1,6 @@
 "use client"
 
-import { Name } from "@/components/dashboard/list"
+import { ItemRow, Name } from "@/components/dashboard/list"
 import { Ago, StatusDot } from "@/components/dashboard/rule-parts"
 import { EmptyState } from "@/components/dashboard/states"
 import { Button } from "@/components/ui/button"
@@ -86,27 +86,16 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
               const trust = trustWords(row, config)
 
               return (
-                <li key={row.name} className="border-t first:border-t-0">
-                  <div
-                    onClick={() => onSelect(row.name)}
-                    className={cn("grid min-h-14 cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 px-4 py-2.5", COLUMNS, selected === row.name ? "bg-foreground/5" : "hover:bg-foreground/3")}
-                  >
-                    <span className="min-w-0">
-                      <button type="button" data-item={row.name} aria-current={selected === row.name || undefined} className="block max-w-full rounded-sm py-0.5 text-left font-medium">
-                        <Name>{row.name}</Name>
-                      </button>
-                      <span className="flex min-w-0 items-center gap-2 text-[13px] text-muted-foreground @max-2xl:mb-0.5">
-                        {mark === "Not set up" ? null : <span className="truncate">{kindWords(row)}</span>}
-                        {mark ? <span className="shrink-0 font-medium text-warning">{mark}</span> : null}
-                      </span>
-                    </span>
-                    <LastReport row={row} isLoading={isLoading} />
-                    <span className="col-span-2 text-[13px] text-muted-foreground @2xl:hidden">{count === "Not known" ? "Reports in 24 h not known" : `${count === "None" ? "No reports" : count} in 24 h`}, {trust === "Only confirms" ? "only confirms others" : `counts ${trust.toLowerCase()}`}</span>
-                    <span className="truncate tabular-nums @max-2xl:hidden"><span className="sr-only">In 24 hours: </span>{count}</span>
-                    <span className="truncate @max-2xl:hidden"><span className="sr-only">Counts: </span>{trust}</span>
-                    <span className="truncate text-muted-foreground @max-4xl:hidden"><span className="sr-only">Outgoing attacks: </span>{outgoingWords(row)}</span>
-                  </div>
-                </li>
+                <ItemRow
+                  key={row.name} id={row.name} columns={COLUMNS} isSelected={selected === row.name} onSelect={onSelect} name={<Name>{row.name}</Name>}
+                  below={<>{mark === "Not set up" ? null : <span className="truncate">{kindWords(row)}</span>}{mark ? <span className="shrink-0 font-medium text-warning">{mark}</span> : null}</>}
+                >
+                  <LastReport row={row} isLoading={isLoading} />
+                  <span className="col-span-2 text-[13px] text-muted-foreground @2xl:hidden">{count === "Not known" ? "Reports in 24 h not known" : `${count === "None" ? "No reports" : count} in 24 h`}, {trust === "Only confirms" ? "only confirms others" : `counts ${trust.toLowerCase()}`}</span>
+                  <span className="truncate tabular-nums @max-2xl:hidden"><span className="sr-only">In 24 hours: </span>{count}</span>
+                  <span className="truncate @max-2xl:hidden"><span className="sr-only">Counts: </span>{trust}</span>
+                  <span className="truncate text-muted-foreground @max-4xl:hidden"><span className="sr-only">Outgoing attacks: </span>{outgoingWords(row)}</span>
+                </ItemRow>
               )
             })}
           </ul>

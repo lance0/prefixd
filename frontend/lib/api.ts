@@ -480,6 +480,11 @@ export interface ScrubberDiversion {
   id: string
   /** The controller POP that owns this diversion. */
   pop: string
+  customer_id?: string
+  created_at?: string
+  /** Who started it, and why. */
+  actor?: string
+  reason?: string
   profile: { id: string; revision: string; scope?: string; return_leg?: ScrubberReturnLeg }
   rule: DiversionRule
   expires_at: string
@@ -2472,6 +2477,11 @@ export async function getAuditLog(params: AuditQuery = {}): Promise<AuditRespons
 
 export async function getSafelist(): Promise<SafelistEntry[]> {
   return fetchApi<SafelistEntry[]>("/v1/safelist")
+}
+
+/** For a read after a change: a shared request may have started before it. */
+export async function getSafelistFresh(): Promise<SafelistEntry[]> {
+  return fetchApi<SafelistEntry[]>("/v1/safelist", { cache: "no-store" })
 }
 
 export interface AddSafelistOptions {

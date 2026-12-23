@@ -3577,33 +3577,14 @@ async fn admit_ban(
                     }
                     guardrails.validate_rule(&intent, is_safelisted)?;
                 }
-                // A blackhole extension is capped at now + max_ttl_seconds.
-                if existing.action_type == ActionType::Blackhole {
-                    crate::guardrails::extend_blackhole(
-                        &state.settings.blackhole,
-                        &mut existing,
-                        intent.ttl_seconds,
-                        event.event_id,
-                        state.clock.now(),
-                        intent.unban_hold_seconds,
-                    )?;
-                    existing.deferred_by = None;
-                } else {
-                    let previous_expires_at = existing.expires_at;
-                    existing.extend_ttl(
-                        intent.ttl_seconds,
-                        event.event_id,
-                        state.clock.now(),
-                        intent.unban_hold_seconds,
-                    );
-                    existing.deferred_by = None;
-                    if existing.expires_at > previous_expires_at {
-                        crate::guardrails::validate_total_lifetime(
-                            existing.expires_at - existing.created_at,
-                            state.settings.guardrails.max_lifetime_seconds,
-                        )?;
-                    }
-                }
+                extend_detector_rule(
+                    &state,
+                    &mut existing,
+                    &intent,
+                    event.event_id,
+                    state.clock.now(),
+                )?;
+                existing.deferred_by = None;
                 if let Some(observing) = &mut trace.observing {
                     // Also right when the write fails: it undoes only what is stored.
                     observing.extended.push(Extension::of(&expected, &existing));
@@ -3997,6 +3978,39 @@ async fn admit_ban(
             warning,
         }),
     ))
+}
+
+/// Compute the same deadline for a live ban and an observing playbook.
+/// A restart can leave a live rule under a playbook whose TTL now only warns.
+fn extend_detector_rule(
+    state: &AppState,
+    rule: &mut Mitigation,
+    intent: &MitigationIntent,
+    event_id: Uuid,
+    now: DateTime<Utc>,
+) -> crate::error::Result<()> {
+    if rule.action_type == ActionType::Blackhole {
+        crate::guardrails::extend_blackhole(
+            &state.settings.blackhole,
+            rule,
+            intent.ttl_seconds,
+            event_id,
+            now,
+            intent.unban_hold_seconds,
+        )?;
+    } else {
+        crate::guardrails::TtlBounds::from_timers(&state.settings.timers)
+            .validate(intent.ttl_seconds)?;
+        let previous = rule.expires_at;
+        rule.extend_ttl(intent.ttl_seconds, event_id, now, intent.unban_hold_seconds);
+        if rule.expires_at > previous {
+            crate::guardrails::validate_total_lifetime(
+                rule.expires_at - rule.created_at,
+                state.settings.guardrails.max_lifetime_seconds,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// After an extension commits: raise the lease bound and tell the dashboard.
@@ -5841,7 +5855,7 @@ pub async fn require_active_controller(
 /// phase logs it; a caller outside a phase must log it itself.
 pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
     match error {
-        PrefixdError::Database(_) => {
+        PrefixdError::Database(_) | PrefixdError::SafelistCommitUnknown(_) => {
             tracing::error!(
                 error = %error,
                 sqlstate = error.sqlstate().as_deref(),
@@ -5869,9 +5883,9 @@ pub(crate) fn log_server_error(error: &PrefixdError, context: &'static str) {
         // A lifecycle phase already logged a budget timeout. A caller outside
         // a phase must log it itself.
         PrefixdError::Standby | PrefixdError::FenceLost | PrefixdError::DatabaseBudgetExceeded => {}
-        PrefixdError::Database(_) | PrefixdError::ReadStatementLimit(_) => {
-            log_database_error(error, context)
-        }
+        PrefixdError::Database(_)
+        | PrefixdError::ReadStatementLimit(_)
+        | PrefixdError::SafelistCommitUnknown(_) => log_database_error(error, context),
         _ => tracing::error!(error = %error, %context, "request failed"),
     }
 }

@@ -1,5 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { describe, expect, it } from "vitest"
+import AdminPage from "@/app/(dashboard)/admin/page"
 import InventoryPage from "@/app/(dashboard)/inventory/page"
 import { LocalFlowSpecInventory } from "@/components/dashboard/local-flowspec-inventory"
 import type { SpeakerRoutesResponse } from "@/lib/api"
@@ -143,7 +144,7 @@ describe("local FlowSpec inventory", () => {
     expect(screen.getByText("Full rule for 2001:db8::10/128").closest("details")).not.toHaveAttribute("open")
   })
 
-  it("keeps customer inventory usable for a viewer when speaker observation fails", async () => {
+  it("keeps the customers usable for a viewer while the speaker does not answer", async () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
     controller.route("GET", "/v1/speaker/routes", () => failure(502))
     controller.route("GET", "/v1/config/inventory", () => json({
@@ -151,21 +152,21 @@ describe("local FlowSpec inventory", () => {
       total_customers: 1, total_services: 0, total_assets: 0, loaded_at: "2026-10-23T03:00:00Z",
     }))
     renderApp(<InventoryPage />, { url: "/inventory" })
-    expect(await screen.findByRole("alert")).toHaveTextContent("Unable to observe local FlowSpec routes")
-    expect(await screen.findByRole("button", { name: "Customer A" })).toBeInTheDocument()
-    expect(screen.getByText("1 customers · 0 services · 0 IPs")).toBeInTheDocument()
-    fireEvent.change(screen.getByRole("textbox", { name: "Search inventory" }), { target: { value: "does-not-exist" } })
-    expect(screen.getByText("No matches found")).toBeInTheDocument()
-    await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(1))
+    expect(await screen.findByRole("button", { name: /Customer A/ })).toBeInTheDocument()
+    expect(screen.getByText("1 customer")).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText("Search customers"), { target: { value: "does-not-exist" } })
+    expect(await screen.findByText("No customer matches")).toBeInTheDocument()
+    // The rules on the speaker are read only when somebody opens them, on the page of the system.
+    expect(controller.calls("GET", "/v1/speaker/routes")).toHaveLength(0)
     expect(controller.requests.every(({ method }) => method === "GET")).toBe(true)
   })
 
-  it("keeps speaker observation usable when customer inventory fails", async () => {
+  it("shows the rules on the speaker on the page of the system, also when the rest of it fails", async () => {
     controller.route("GET", "/v1/speaker/routes", () => json(inventory()))
-    controller.route("GET", "/v1/config/inventory", () => failure(500))
-    renderApp(<InventoryPage />, { url: "/inventory", withoutAuth: true })
+    controller.route("GET", "/v1/health/detail", () => failure(500))
+    renderApp(<AdminPage />, { url: "/admin" })
+    fireEvent.click(await screen.findByRole("button", { name: "Show speaker rules" }))
     expect(await screen.findByRole("table", { name: "Observed local FlowSpec routes" })).toBeInTheDocument()
-    expect(await screen.findByRole("alert")).toHaveTextContent("Unable to load inventory")
     expect(screen.getByText("2 local routes")).toBeInTheDocument()
   })
 })

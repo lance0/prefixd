@@ -11,6 +11,7 @@ import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { openAddRule } from "@/lib/add-rule"
 import { formatConfidence } from "@/lib/confidence"
 import { ALL_PAGES, LIVE, pagesFor, WALL } from "@/lib/navigation"
+import { outcomeOf } from "@/lib/report"
 import { ruleWords } from "@/lib/rule-words"
 import { isSearchable, SEARCH_MAX_BYTES } from "@/lib/search-text"
 
@@ -144,7 +145,7 @@ function SearchBody({ close }: { close: () => void }) {
       items: (answered ? reports.data?.events ?? [] : []).map((report) => ({
         id: report.event_id,
         label: report.victim_ip,
-        content: <Line main={<Address>{report.victim_ip}</Address>} detail={`${plain(report.vector)}, ${report.source}`} end={<>Confidence <span>{formatConfidence(report.confidence)}</span></>} />,
+        content: <Line main={<Address>{report.victim_ip}</Address>} detail={`${plain(report.vector)}, ${report.source}, ${outcomeOf(report).label.toLowerCase()}`} end={<>Confidence <span>{formatConfidence(report.confidence)}</span></>} />,
         open: () => goTo(`/events?id=${encodeURIComponent(report.event_id)}`),
       })),
     },

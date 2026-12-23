@@ -16,34 +16,38 @@ function ipv4Bytes(value: string): number[] | null {
     : null
 }
 
+/** The 4 or 16 bytes of an address without a length, or null. */
+function addressBytes(address: string): number[] | null {
+  const ipv4 = ipv4Bytes(address)
+
+  if (ipv4) return ipv4
+
+  if (!address.includes(":") || !/^[0-9a-fA-F:.]+$/.test(address)) return null
+
+  try {
+    // URL validates IPv6 syntax and converts embedded IPv4 into hex groups.
+    const canonical = new URL(`http://[${address}]/`).hostname.slice(1, -1)
+    const halves = canonical.split("::")
+    const left = halves[0] ? halves[0].split(":") : []
+    const right = halves[1] ? halves[1].split(":") : []
+    const groups = halves.length === 1 ? left : [...left, ...Array<string>(8 - left.length - right.length).fill("0"), ...right]
+
+    return groups.length === 8 ? groups.flatMap((group) => [Number.parseInt(group, 16) >> 8, Number.parseInt(group, 16) & 255]) : null
+  } catch {
+    return null
+  }
+}
+
 /** Parse an IP or conventional CIDR without silently accepting host bits. */
 export function parseDestination(value: string): Destination | null {
   const [address, length, extra] = value.trim().split("/")
   const isCidr = length !== undefined
 
   if (extra !== undefined || (isCidr && !/^\d{1,3}$/.test(length))) return null
-  let bytes = ipv4Bytes(address)
-  let ipv6 = false
+  const bytes = addressBytes(address)
 
-  if (!bytes) {
-    if (!address.includes(":") || !/^[0-9a-fA-F:.]+$/.test(address)) return null
-
-    try {
-      // URL validates IPv6 syntax and converts embedded IPv4 into hex groups.
-      const canonical = new URL(`http://[${address}]/`).hostname.slice(1, -1)
-      const halves = canonical.split("::")
-      const left = halves[0] ? halves[0].split(":") : []
-      const right = halves[1] ? halves[1].split(":") : []
-      const groups = halves.length === 1 ? left : [...left, ...Array<string>(8 - left.length - right.length).fill("0"), ...right]
-
-      if (groups.length !== 8) return null
-      bytes = groups.flatMap((group) => [Number.parseInt(group, 16) >> 8, Number.parseInt(group, 16) & 255])
-      ipv6 = true
-    } catch {
-      return null
-    }
-  }
-
+  if (!bytes) return null
+  const ipv6 = bytes.length === 16
   const maxLength = ipv6 ? 128 : 32
   const prefixLength = isCidr ? Number(length) : maxLength
 
@@ -62,6 +66,45 @@ export function parseDestination(value: string): Destination | null {
     : network.join(".")
 
   return { prefix: `${networkAddress}/${prefixLength}`, prefixLength, maxLength, ipv6, isCidr, networkAligned }
+}
+
+/** A network as a number, to compare many of them. One address is a network of its own. */
+export interface Network {
+  ipv6: boolean
+  /** The bits of the network, without those of the host. */
+  bits: bigint
+  length: number
+}
+
+export const widthOf = ({ ipv6 }: Pick<Network, "ipv6">) => (ipv6 ? 128 : 32)
+
+/** Host bits are ignored, as the controller does when it compares networks. */
+export function parseNetwork(value: string): Network | null {
+  const [address, length, extra] = value.trim().split("/")
+  const bytes = extra === undefined && (length === undefined || /^\d{1,3}$/.test(length)) ? addressBytes(address) : null
+
+  if (!bytes) return null
+  const width = bytes.length * 8
+  const kept = length === undefined ? width : Number(length)
+
+  if (kept > width) return null
+  let bits = BigInt(0)
+
+  for (let index = 0; index < bytes.length; index += 4) bits = (bits << BigInt(32)) | BigInt(((bytes[index] << 24) | (bytes[index + 1] << 16) | (bytes[index + 2] << 8) | bytes[index + 3]) >>> 0)
+
+  return { ipv6: width === 128, bits: bits >> BigInt(width - kept), length: kept }
+}
+
+/** Whether all of `inner` is in `outer`. */
+export const containsNetwork = (outer: Network, inner: Network) => outer.ipv6 === inner.ipv6 && outer.length <= inner.length && inner.bits >> BigInt(inner.length - outer.length) === outer.bits
+
+export const overlap = (a: Network, b: Network) => containsNetwork(a, b) || containsNetwork(b, a)
+
+/** An IPv4 address in its IPv6 form is stored and compared as the IPv4 address. */
+export function withoutMapping(network: Network): Network {
+  return network.ipv6 && network.length >= 96 && network.bits >> BigInt(network.length - 96) === BigInt(0xffff)
+    ? { ipv6: false, bits: network.bits & ((BigInt(1) << BigInt(network.length - 96)) - BigInt(1)), length: network.length - 96 }
+    : network
 }
 
 /** Keep CIDRs on their mitigation details, never substitute a base-IP history. */

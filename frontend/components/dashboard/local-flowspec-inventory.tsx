@@ -19,15 +19,12 @@ export function LocalFlowSpecInventory() {
   const unsupported = apiErrorCode(error) === "speaker_observation_unsupported"
 
   return (
-    <section aria-labelledby="local-flowspec-heading" className="overflow-hidden rounded-md border bg-card">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b px-4 py-3">
-        <div className="space-y-1">
-          <h2 id="local-flowspec-heading" className="text-sm font-semibold">Local FlowSpec routes</h2>
-          <p className="text-xs text-muted-foreground">
-            Direct speaker observation, including untracked rules. Excludes blackholes.
-            This does not prove export, router receipt or enforcement.
-          </p>
-        </div>
+    <div>
+      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 border-b px-4 py-3">
+        <p className="max-w-[72ch] text-pretty text-muted-foreground">
+          Direct speaker observation, including untracked rules. Excludes blackholes.
+          This does not prove export, router receipt or enforcement.
+        </p>
         <Button variant="outline" size="sm" disabled={isValidating} onClick={() => { void mutate() }}>
           Refresh routes
         </Button>
@@ -96,6 +93,6 @@ export function LocalFlowSpecInventory() {
           </p>
         </>
       )}
-    </section>
+    </div>
   )
 }
