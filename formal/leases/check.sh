@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp "$here/Leases.tla" "$work/"
+cd "$work"
+
+run() {
+    local scenario=$1 fault=${2:-none} rule=${3:-} status=0 expected=0
+    local message='Model checking completed. No error has been found.' flags=(-coverage 1)
+    sed -e "s/^Case = .*/Case = \"$scenario\"/" -e "s/^Fault = .*/Fault = \"$fault\"/" \
+        -e "s/^Interval = .*/Interval = $interval/" -e "s/^Window = .*/Window = $window/" \
+        -e "s/^Original = .*/Original = $original/" "$here/Leases.cfg" > run.cfg
+    if [[ -n $rule ]]; then
+        sed -i '/^INVARIANT /d' run.cfg
+        echo "INVARIANT $rule" >> run.cfg
+        expected=12
+        message="Error: Invariant $rule is violated."
+        flags=(-workers 1)
+    fi
+    echo "$scenario: $fault $rule"
+    timeout "$limit" bash "$here/../tlc.sh" "${flags[@]}" -config run.cfg Leases > run.log 2>&1 || status=$?
+    if [[ $status != "$expected" ]] || ! grep -Fxq "$message" run.log; then
+        cat run.log >&2
+        exit 1
+    fi
+    if [[ -z $rule ]]; then
+        grep -E 'states generated, .*distinct states found|Finished in' run.log | tail -2
+        awk '/^<.* line .* of module Leases.*>:/ && $NF ~ /:[1-9][0-9]*$/ {print substr($1,2)}' run.log >> covered
+    else
+        echo "$fault" >> caught
+        if [[ ${SHOW_TRACES:-0} == 1 ]]; then cat run.log; fi
+    fi
+}
+
+interval=2 window=1 original=9 limit=120
+if [[ ${1:-} == deep ]]; then interval=4 window=4 original=13 limit=600; fi
+for scenario in healthy shared outage extension withdraw speaker restart late standby handoff; do
+    run "$scenario"
+done
+sed -n '/^Next ==/,/^$/p' Leases.tla | grep -oE '[A-Z][A-Za-z]+' | grep -vx Next | sort -u > actions
+missing=$(sort -u covered | comm -23 actions -)
+if [[ -n $missing ]]; then echo "Uncovered: $missing" >&2; exit 1; fi
+echo "Covered $(wc -l < actions) actions"
+if [[ ${1:-} == deep ]]; then exit; fi
+
+# One mutation per run. The two historical faults must keep a route alive.
+run outage cutoff OutageBound
+run restart startup LoopBound
+run restart overdue StartupStop
+run outage 'rpc budget' Gone
+run extension 'unknown write' Published
+run outage 'failed read' Published
+run healthy watermark Continuous
+run shared 'owner maximum' Continuous
+run late generation Local
+run speaker incarnation CurrentPair
+run outage live NoRevival
+run standby replace Fresh
+run standby replace Restored
+
+# Unmutated design: require both ADR 036 limits and positive histories.
+run late none LateLimit
+run standby none StandbyLimit
+run healthy none NoRenewal
+run healthy none NoOverlap
+run handoff none NoTakeover
+run handoff none NoFormer
+run outage none NoShort
+run outage none NoLong
+run late none NoRecovery
+run standby none NoRecovery
+run restart none NoLoop
+run speaker none NoRepair
+
+grep -oE 'On\("[a-z ]+"\)' Leases.tla | cut -d'"' -f2 | sort -u > switches
+missing=$(sort -u caught | comm -23 switches -)
+if [[ -n $missing ]]; then echo "Missing controls: $missing" >&2; exit 1; fi
+echo "Covered $(wc -l < switches) guards"
