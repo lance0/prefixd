@@ -85,11 +85,11 @@ function StepFields({ step, index, saving, describedBy, onChange }: StepFieldsPr
       )}
       {step.action === "police" ? (
         <Field id={`${id}-rate`} label="Rate (bps)" help={step.rate_bps && step.rate_bps > 0 ? formatBps(step.rate_bps) : undefined}>
-          <Input id={`${id}-rate`} type="number" min={1} readOnly={saving} value={step.rate_bps ?? ""} aria-describedby={`${id}-rate-help`} onChange={(event) => onChange({ ...step, rate_bps: number(event.target.value) })} />
+          <Input id={`${id}-rate`} type="number" min={1} readOnly={saving} aria-invalid={!step.rate_bps || step.rate_bps < 0 || undefined} value={step.rate_bps ?? ""} aria-describedby={`${id}-rate-help`} onChange={(event) => onChange({ ...step, rate_bps: number(event.target.value) })} />
         </Field>
       ) : null}
       <Field id={`${id}-ttl`} label="TTL (seconds)" help={step.ttl_seconds > 0 ? secondsWords(step.ttl_seconds) : undefined}>
-        <Input id={`${id}-ttl`} type="number" min={1} max={86400} readOnly={saving} aria-label={`Step ${index + 1} TTL (seconds)`} aria-describedby={`${id}-ttl-help`} value={step.ttl_seconds} onChange={(event) => onChange({ ...step, ttl_seconds: Number(event.target.value) || 0 })} />
+        <Input id={`${id}-ttl`} type="number" min={1} max={86400} readOnly={saving} aria-invalid={!(step.ttl_seconds >= 1 && step.ttl_seconds <= 86400) || undefined} aria-label={`Step ${index + 1} TTL (seconds)`} aria-describedby={`${id}-ttl-help`} value={step.ttl_seconds} onChange={(event) => onChange({ ...step, ttl_seconds: Number(event.target.value) || 0 })} />
       </Field>
       {isFirst ? null : (
         <>

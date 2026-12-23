@@ -90,6 +90,19 @@ describe("the form", () => {
     expect(details()).toHaveTextContent("edge")
   })
 
+  it("marks the field that has to be put right", async () => {
+    await open()
+    editPlaybook("edge")
+    const [rate, ttl] = [screen.getByLabelText("Rate (bps)"), screen.getByLabelText("Step 1 TTL (seconds)")]
+    expect(rate).toBeValid()
+    expect(ttl).toBeValid()
+    fireEvent.change(rate, { target: { value: "" } })
+    fireEvent.change(ttl, { target: { value: "86401" } })
+    expect(rate).toBeInvalid()
+    expect(ttl).toHaveAttribute("aria-invalid", "true")
+    expect(button("Save all")).toBeDisabled()
+  })
+
   it("opens what is seldom set only when something in it is, and names it when it is closed", async () => {
     await open()
     editPlaybook("edge")
