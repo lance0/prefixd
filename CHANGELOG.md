@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table while the index is built. Upgrade all controllers that share the
   database together. Add `attack.unprotected` to explicit alert filters, and
   remove it from filters and mutes before downgrading.
+- **[Replace the FastNetMon notify script](docs/how-to/upgrading.md#fastnetmon-restart-retries).**
+  Remove `EVENT_POST_ATTEMPTS` to use the full ten-minute retry window.
+- **[Check FlowSpec playbook TTLs](docs/how-to/upgrading.md#check-flowspec-playbook-ttls).**
+  Run the new `prefixd --check` before upgrading. An enforced playbook whose
+  first step is outside admission limits now blocks reload and save. Startup
+  warns instead.
 - **[Route uncovered address warnings](docs/how-to/upgrading.md#uncovered-address-warnings).**
   Add `event.not_owned` to explicit alert filters. Unfiltered destinations
   receive it automatically. Remove it from filters and mutes before downgrading.
@@ -904,6 +910,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- FastNetMon Community retries bans and unbans through controller restarts
+  and gateway failures. An unban cancels matching waiting bans, except
+  that outgoing unbans preserve incoming bans.
+  Large packet dumps no longer exceed the command-line limit. Source
+  port counts use the full dump even when the recorded text is truncated.
+- Report FlowSpec playbook TTL conflicts in `prefixdctl status` and
+  authenticated health detail. The FastNetMon guide now pairs the police
+  step with a timer limit that permits it.
 - **[Outgoing reports](docs/reference/api.md#outgoing-reports) no longer limit
   the sender** when incoming traffic is below a tenth of outgoing traffic in
   both packets and bits. Check the warning: FastNetMon Community may not

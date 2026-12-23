@@ -75,6 +75,8 @@ pub struct HealthResponse {
     /// Which detector sources keep their attacks open until the detector ends
     /// them (ADR 045), and for how long at most.
     open_attacks: OpenAttackSettings,
+    /// Playbooks whose FlowSpec first step is outside the running TTL limits.
+    playbook_ttl_warnings: Vec<String>,
     /// Operations incident state for this POP: ok, degraded, unknown or
     /// not_evaluated (standby, dry run, or before the first reconciliation pass).
     operations: OperationsHealth,
@@ -854,6 +856,14 @@ pub async fn health_detail(
         "degraded"
     };
 
+    // Before the playbooks guard: reload takes these two in this order.
+    let correlation = state.correlation_config.read().await;
+    let open_attacks = OpenAttackSettings {
+        sources: correlation.reports_end_by_source(),
+        max_age_seconds: state.settings.timers.open_attack_max_age_seconds,
+    };
+    drop(correlation);
+    let playbooks = state.playbooks.read().await;
     Ok(Json(HealthResponse {
         status: status.into(),
         mode: state.settings.mode.as_str(),
@@ -890,15 +900,14 @@ pub async fn health_detail(
         withdrawal_backlog,
         automation,
         router_sessions: peers.router_sessions,
-        open_attacks: OpenAttackSettings {
-            sources: state
-                .correlation_config
-                .read()
-                .await
-                .reports_end_by_source(),
-            max_age_seconds: state.settings.timers.open_attack_max_age_seconds,
-        },
-        observing_playbooks: (state.playbooks.read().await.observing())
+        open_attacks,
+        playbook_ttl_warnings: playbooks
+            .ttl_issues(&state.settings)
+            .into_iter()
+            .map(|(_, message)| message)
+            .collect(),
+        observing_playbooks: playbooks
+            .observing()
             .map(|book| book.name.clone())
             .collect(),
         operations,

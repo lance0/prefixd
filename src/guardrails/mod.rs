@@ -89,13 +89,37 @@ pub(crate) fn validate_total_lifetime(
     Ok(())
 }
 
+pub(crate) struct TtlBounds {
+    min: u32,
+    max: u32,
+}
+
+impl TtlBounds {
+    pub(crate) fn resolve(config: &GuardrailsConfig, timers: &TimersConfig) -> Self {
+        Self {
+            min: config.min_ttl_seconds.unwrap_or(timers.min_ttl_seconds),
+            max: config.max_ttl_seconds.unwrap_or(timers.max_ttl_seconds),
+        }
+    }
+
+    pub(crate) fn validate(&self, ttl: u32) -> Result<()> {
+        if ttl > 0 && (ttl < self.min || ttl > self.max) {
+            return Err(PrefixdError::GuardrailViolation(
+                GuardrailError::TtlOutOfBounds {
+                    ttl,
+                    min: self.min,
+                    max: self.max,
+                },
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct Guardrails {
     config: GuardrailsConfig,
     quotas: QuotasConfig,
-    /// Resolved min TTL (from guardrails config or timers fallback)
-    min_ttl: u32,
-    /// Resolved max TTL (from guardrails config or timers fallback)
-    max_ttl: u32,
+    ttl: TtlBounds,
 }
 
 impl Guardrails {
@@ -105,25 +129,22 @@ impl Guardrails {
         quotas: QuotasConfig,
         timers: &TimersConfig,
     ) -> Self {
-        let min_ttl = config.min_ttl_seconds.unwrap_or(timers.min_ttl_seconds);
-        let max_ttl = config.max_ttl_seconds.unwrap_or(timers.max_ttl_seconds);
         Self {
+            ttl: TtlBounds::resolve(&config, timers),
             config,
             quotas,
-            min_ttl,
-            max_ttl,
         }
     }
 
     /// Create guardrails with config-only TTL bounds (for tests)
     pub fn new(config: GuardrailsConfig, quotas: QuotasConfig) -> Self {
-        let min_ttl = config.min_ttl_seconds.unwrap_or(0);
-        let max_ttl = config.max_ttl_seconds.unwrap_or(u32::MAX);
         Self {
+            ttl: TtlBounds {
+                min: config.min_ttl_seconds.unwrap_or(0),
+                max: config.max_ttl_seconds.unwrap_or(u32::MAX),
+            },
             config,
             quotas,
-            min_ttl,
-            max_ttl,
         }
     }
 
@@ -194,30 +215,19 @@ impl Guardrails {
             ));
         }
 
-        // Use resolved TTL bounds (from guardrails config or timers fallback)
-        if ttl > 0 && (ttl < self.min_ttl || ttl > self.max_ttl) {
-            return Err(PrefixdError::GuardrailViolation(
-                GuardrailError::TtlOutOfBounds {
-                    ttl,
-                    min: self.min_ttl,
-                    max: self.max_ttl,
-                },
-            ));
-        }
-
-        Ok(())
+        self.ttl.validate(ttl)
     }
 
     pub(crate) fn validate_remaining_ttl(&self, remaining: chrono::Duration) -> Result<()> {
         if remaining <= chrono::Duration::zero()
-            || remaining < chrono::Duration::seconds(self.min_ttl.into())
-            || remaining > chrono::Duration::seconds(self.max_ttl.into())
+            || remaining < chrono::Duration::seconds(self.ttl.min.into())
+            || remaining > chrono::Duration::seconds(self.ttl.max.into())
         {
             return Err(PrefixdError::GuardrailViolation(
                 GuardrailError::TtlOutOfBounds {
                     ttl: u32::try_from(remaining.num_seconds()).unwrap_or_default(),
-                    min: self.min_ttl,
-                    max: self.max_ttl,
+                    min: self.ttl.min,
+                    max: self.ttl.max,
                 },
             ));
         }

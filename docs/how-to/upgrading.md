@@ -36,6 +36,43 @@ alerting configuration and from saved `muted_events`. Review any list that would
 become empty: it can widen delivery. Older versions ignore `reports_end` and
 `timers.open_attack_max_age_seconds` with a warning.
 
+## FastNetMon restart retries
+
+On each Community host, replace the script at `notify_script_path` after
+upgrading the controller. For the standard path:
+
+```bash
+sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
+```
+
+Keep the detector running. Existing calls do not gain the new behavior.
+In `/etc/default/prefixd`, remove `EVENT_POST_ATTEMPTS` to avoid cutting
+the ten-minute budget short. `EVENT_POST_DELAY_SECONDS` now sets the
+initial delay. Rate-limit responses wait at least one second even with
+`EVENT_RETRY_AFTER_MAX_SECONDS=0`. Allow nine minutes for a restart at the defaults. Check
+`flock` and `sha256sum` and [prepare the runtime directory and log](detectors/fastnetmon.md#installation)
+for the service account before relying on
+[long retries](detectors/fastnetmon.md#delivery-during-a-restart).
+Monitor `short delivery` and budget errors. Overflow still gets up to three
+attempts. `logger` is optional for delivery. Wanguard does not
+retry: check active anomalies after the restart.
+
+## Check FlowSpec playbook TTLs
+
+Before upgrading, run the new binary's `prefixd --check --config /etc/prefixd`
+against the files for each POP. A first step with a FlowSpec TTL outside the
+admission limits now fails, naming the playbook, step, value and setting.
+Later steps never run, so their TTLs are not checked against these limits.
+Shorten or lengthen the step to fit, or review capacity before raising the
+limit. For FastNetMon Community,
+[check the ban window and quotas](detectors/fastnetmon.md#cover-the-community-ban-window).
+
+An enforced conflict blocks reload and dashboard saves. Reload checks the
+candidate playbooks against both the running limits and `prefixd.yaml` on
+disk. Restart to apply changed limits. Startup still serves other playbooks:
+`prefixdctl status` and the log warn about conflicts, and admission still
+refuses an affected rule. Observing steps warn without blocking a save.
+
 ## Uncovered address warnings
 
 Unfiltered alert destinations now receive `event.not_owned` for bans outside

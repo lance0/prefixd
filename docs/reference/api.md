@@ -4813,6 +4813,10 @@ non-dry-run mitigations for this POP, `status` does not change, but
 exist but none is Established. Standby reports `standby` with empty `reasons`;
 dry-run and no-peer configurations do not add `router_session_down`.
 
+`playbook_ttl_warnings` lists strings naming loaded playbooks whose FlowSpec
+first step would fail the running TTL or total lifetime limits, including
+observing playbooks. These warnings do not change `status` or readiness.
+
 `observing_playbooks` lists the loaded playbooks that only
 [observe](configuration.md#observe-a-playbook-before-enforcing-it) and install
 no rules. It does not change `status`.
@@ -5436,6 +5440,11 @@ adds `observe_switches`, one entry per playbook:
   writes nothing. To save, send every such takeover in `confirm_takeover`,
   exactly as reported:
   `[{"playbook": "udp_flood_large", "takes_over": "udp_flood_default", "action": "discard"}]`.
+- A FlowSpec TTL outside the running limits in the first step of an enforced
+  playbook returns `400 validation_failed`, including on a draft preview.
+  Reload checks both running and on-disk limits and returns `422` on conflict.
+  Neither failure replaces the running playbooks. Observing playbooks only
+  warn.
 - With `"check_only": true`, the request runs the same checks and returns
   `observe_switches`, but saves and audits nothing. `playbooks`, `revision`
   and `loaded_at` are then the running ones. It needs the same Admin role as a save.
