@@ -2531,6 +2531,8 @@ export interface ReloadResponse {
   observe_switches?: ObserveSwitchReport[]
   /** The file moved several playbooks or also changed others, so the switch list may be incomplete. */
   observe_switches_incomplete?: boolean
+  /** Limit issues the next start would only warn about. */
+  warnings?: string[]
   /** Address and customer protection counts for the applied reload; absent from older controllers. */
   protection?: ProtectionLossImpact
   timestamp: string
@@ -2603,6 +2605,8 @@ export function reloadStatus(outcome: ReloadResponse | Error): ReloadStatus {
   const notes: string[] = []
 
   if (outcome.restart_required.length > 0) notes.push(`restart required for ${outcome.restart_required.join(", ")}`)
+
+  for (const warning of outcome.warnings ?? []) notes.push(warning)
 
   const switches = outcome.observe_switches ?? []
 
@@ -2923,6 +2927,8 @@ export interface ConfigPlaybooksResponse {
   revision: string
   /** Present when the save or check moves an enforced playbook to observe. */
   observe_switches?: ObserveSwitchReport[]
+  /** Limit issues that only warn, such as unreadable next-start limits. */
+  warnings?: string[]
 }
 
 // Editors save against these answers, so a read must not join one that started before a save.

@@ -220,7 +220,8 @@ async fn main() -> anyhow::Result<()> {
     // settings or the lease gate refuse (ADR 027).
     let playbook_errors = config
         .playbooks
-        .check_settings(&config.settings, announcer.capabilities());
+        .check_limits(&config.settings, announcer.capabilities())
+        .refused;
     if !playbook_errors.is_empty() {
         anyhow::bail!("playbooks.yaml: {}", playbook_errors.join("; "));
     }

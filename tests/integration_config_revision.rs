@@ -360,36 +360,56 @@ async fn incompatible_ttl_never_replaces_running_playbooks() {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);
     }
-    for (cap, books, source) in [
-        (
-            2100,
-            draft,
-            "1800 (running limit; a change in prefixd.yaml needs a restart)",
-        ),
-        (
-            100,
-            base_value(PLAYBOOKS),
-            "with limits from prefixd.yaml on disk",
-        ),
-    ] {
-        settings.timers.max_ttl_seconds = cap;
-        std::fs::write(
-            dir.path().join("prefixd.yaml"),
-            serde_saphyr::to_string(&settings).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(&path, serde_saphyr::to_string(&books).unwrap()).unwrap();
-        let (status, _, text, _) = send(&fixture.app, "POST", "/v1/config/reload", &[], None).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
-        assert!(text.contains("timers.max_ttl_seconds"), "{text}");
-        assert!(text.contains(source), "{text}");
-        assert_eq!(text.contains("running limit;"), cap == 2100, "{text}");
-        assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);
-        assert_eq!(
-            fixture.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
-            120
-        );
-    }
+    settings.timers.max_ttl_seconds = 2100;
+    std::fs::write(
+        dir.path().join("prefixd.yaml"),
+        serde_saphyr::to_string(&settings).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&path, serde_saphyr::to_string(&draft).unwrap()).unwrap();
+    let (status, _, text, _) = send(&fixture.app, "POST", "/v1/config/reload", &[], None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert!(text.contains("timers.max_ttl_seconds"), "{text}");
+    assert!(
+        text.contains("1800 (running limit; a change in prefixd.yaml needs a restart)"),
+        "{text}"
+    );
+    assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);
+    assert_eq!(
+        fixture.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
+        120
+    );
+    // A TTL conflict against the next start only warns, as it does at startup.
+    settings.timers.max_ttl_seconds = 100;
+    std::fs::write(
+        dir.path().join("prefixd.yaml"),
+        serde_saphyr::to_string(&settings).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &path,
+        serde_saphyr::to_string(&base_value(PLAYBOOKS)).unwrap(),
+    )
+    .unwrap();
+    let (status, report, text, _) =
+        send(&fixture.app, "POST", "/v1/config/reload", &[], None).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| {
+                let warning = warning.as_str().unwrap();
+                warning.contains("after the next restart (prefixd.yaml):")
+                    && warning.contains("timers.max_ttl_seconds 100")
+            }),
+        "{report}"
+    );
+    assert_eq!(
+        fixture.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
+        120
+    );
     let mut books = common::test_playbooks();
     books.playbooks[0].steps[0].ttl_seconds = 100;
     std::fs::write(&path, serde_saphyr::to_string(&books).unwrap()).unwrap();
@@ -399,6 +419,273 @@ async fn incompatible_ttl_never_replaces_running_playbooks() {
         fixture.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
         100
     );
+}
+
+fn blackhole_draft(ttl_seconds: u32, unban_hold_seconds: u32) -> Value {
+    json!({
+        "playbooks": [{
+            "name": "rtbh",
+            "match": {"vector": "udp_flood"},
+            "unban_hold_seconds": unban_hold_seconds,
+            "steps": [{"action": "blackhole", "ttl_seconds": ttl_seconds}]
+        }]
+    })
+}
+
+#[tokio::test]
+async fn blackhole_limits_after_the_next_restart_refuse_save_check_preview_and_reload() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut running = settings(AuthMode::None);
+    running.blackhole.enabled = true;
+    running.blackhole.next_hop_ipv4 = Some("192.0.2.1".parse().unwrap());
+    running.blackhole.max_ttl_seconds = 600;
+    let mut next = running.clone();
+    next.blackhole.max_ttl_seconds = 300;
+    std::fs::write(
+        dir.path().join("prefixd.yaml"),
+        serde_saphyr::to_string(&next).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("inventory.yaml"),
+        serde_saphyr::to_string(&common::test_inventory()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("playbooks.yaml"),
+        serde_saphyr::to_string(&common::test_playbooks()).unwrap(),
+    )
+    .unwrap();
+    let fixture = fixture_at(AuthMode::None, dir.path(), running);
+    let rev = revision(&fixture.app, PLAYBOOKS, &[]).await;
+    let original = std::fs::read(dir.path().join("playbooks.yaml")).unwrap();
+    let draft = blackhole_draft(450, 400);
+    for check_only in [true, false] {
+        let mut body = put_value(PLAYBOOKS, draft.clone(), &rev);
+        if check_only {
+            body["check_only"] = json!(true);
+        }
+        let (status, response, text, _) =
+            send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{check_only}: {text}");
+        let errors = response["details"]["errors"].as_array().unwrap();
+        assert!(
+            errors.iter().any(|error| {
+                let error = error.as_str().unwrap();
+                error.contains("after the next restart (prefixd.yaml):")
+                    && error.contains("ttl_seconds 450 exceeds blackhole.max_ttl_seconds 300")
+            }),
+            "{response}"
+        );
+        assert!(
+            errors.iter().any(|error| {
+                error.as_str().unwrap().contains(
+                    "after the next restart (prefixd.yaml): playbook \"rtbh\": unban_hold_seconds 400 exceeds blackhole.max_ttl_seconds 300",
+                )
+            }),
+            "{response}"
+        );
+        assert!(!text.contains("running limit"), "{text}");
+    }
+    assert_eq!(
+        std::fs::read(dir.path().join("playbooks.yaml")).unwrap(),
+        original
+    );
+    assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);
+
+    let preview = json!({
+        "event": {"source": "fastnetmon", "victim_ip": "203.0.113.10", "vector": "udp_flood"},
+        "policy": {"kind": "draft", "playbooks": draft["playbooks"]}
+    });
+    let (status, response, text, _) = send(
+        &fixture.app,
+        "POST",
+        "/v1/events/preview",
+        &[],
+        Some(preview),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(
+        response["details"]["errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|error| error
+                .as_str()
+                .unwrap()
+                .contains("after the next restart (prefixd.yaml):")),
+        "{response}"
+    );
+
+    let books: prefixd::config::Playbooks = serde_json::from_value(draft).unwrap();
+    std::fs::write(
+        dir.path().join("playbooks.yaml"),
+        serde_saphyr::to_string(&books).unwrap(),
+    )
+    .unwrap();
+    let (status, response, text, _) =
+        send(&fixture.app, "POST", "/v1/config/reload", &[], None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert!(
+        text.contains("after the next restart (prefixd.yaml):"),
+        "{text}"
+    );
+    assert!(text.contains("blackhole.max_ttl_seconds 300"), "{text}");
+    assert_eq!(response["code"], "config_invalid", "{response}");
+    assert_eq!(revision(&fixture.app, PLAYBOOKS, &[]).await, rev);
+}
+
+#[tokio::test]
+async fn lowering_a_blackhole_limit_works_in_either_order_without_restart() {
+    for disk_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut running = settings(AuthMode::None);
+        running.blackhole.enabled = true;
+        running.blackhole.next_hop_ipv4 = Some("192.0.2.1".parse().unwrap());
+        running.blackhole.max_ttl_seconds = 600;
+        let mut disk = running.clone();
+        disk.blackhole.max_ttl_seconds = if disk_first { 300 } else { 600 };
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&disk).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("inventory.yaml"),
+            serde_saphyr::to_string(&common::test_inventory()).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("playbooks.yaml"),
+            serde_saphyr::to_string(&common::test_playbooks()).unwrap(),
+        )
+        .unwrap();
+        let fixture = fixture_at(AuthMode::None, dir.path(), running);
+        let rev = revision(&fixture.app, PLAYBOOKS, &[]).await;
+        let body = put_value(PLAYBOOKS, blackhole_draft(250, 200), &rev);
+        let (status, response, text, _) =
+            send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "disk_first={disk_first}: {text}");
+        assert_eq!(response["warnings"], Value::Null, "{response}");
+        if !disk_first {
+            disk.blackhole.max_ttl_seconds = 300;
+            std::fs::write(
+                dir.path().join("prefixd.yaml"),
+                serde_saphyr::to_string(&disk).unwrap(),
+            )
+            .unwrap();
+        }
+        let report = reload_ok(&fixture.app).await;
+        assert_eq!(report.get("warnings"), None, "{report}");
+        assert_eq!(
+            fixture.state.playbooks.read().await.playbooks[0].steps[0].ttl_seconds,
+            250
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_prefixd_warns_on_playbook_check_and_save_without_blocking() {
+    const SECRET: &str = "postgres://operator:secret-canary@db.invalid/prefixd";
+    let dir = tempfile::tempdir().unwrap();
+    let running = settings(AuthMode::None);
+    std::fs::write(
+        dir.path().join("prefixd.yaml"),
+        format!("timers:\n  max_ttl_seconds: [\"{SECRET}\"\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("inventory.yaml"),
+        serde_saphyr::to_string(&common::test_inventory()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("playbooks.yaml"),
+        serde_saphyr::to_string(&common::test_playbooks()).unwrap(),
+    )
+    .unwrap();
+    let fixture = fixture_at(AuthMode::None, dir.path(), running);
+    let rev = revision(&fixture.app, PLAYBOOKS, &[]).await;
+    let mut draft = base_value(PLAYBOOKS);
+    draft["playbooks"][0]["name"] = json!("edited");
+    for (check_only, revision) in [(true, rev.clone()), (false, rev)] {
+        let mut body = put_value(PLAYBOOKS, draft.clone(), &revision);
+        if check_only {
+            body["check_only"] = json!(true);
+        }
+        let (status, response, text, _) =
+            send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{check_only}: {text}");
+        let warnings = response["warnings"].as_array().unwrap();
+        assert!(
+            warnings.iter().any(|warning| warning
+                .as_str()
+                .unwrap()
+                .contains("prefixd.yaml could not be read or parsed")),
+            "{response}"
+        );
+        assert!(!text.contains(SECRET), "{text}");
+    }
+    std::fs::remove_file(dir.path().join("prefixd.yaml")).unwrap();
+    let rev = revision(&fixture.app, PLAYBOOKS, &[]).await;
+    draft["playbooks"][0]["name"] = json!("edited again");
+    let mut body = put_value(PLAYBOOKS, draft, &rev);
+    body["check_only"] = json!(true);
+    let (status, response, text, _) = send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        response["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("prefixd.yaml could not be read or parsed"),
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn bad_ttl_after_the_next_restart_only_warns_on_save_and_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let running = settings(AuthMode::None);
+    let mut disk = running.clone();
+    disk.timers.max_ttl_seconds = 100;
+    std::fs::write(
+        dir.path().join("prefixd.yaml"),
+        serde_saphyr::to_string(&disk).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("inventory.yaml"),
+        serde_saphyr::to_string(&common::test_inventory()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("playbooks.yaml"),
+        serde_saphyr::to_string(&common::test_playbooks()).unwrap(),
+    )
+    .unwrap();
+    let fixture = fixture_at(AuthMode::None, dir.path(), running);
+    let rev = revision(&fixture.app, PLAYBOOKS, &[]).await;
+    let mut draft = base_value(PLAYBOOKS);
+    draft["playbooks"][0]["name"] = json!("edited");
+    for check_only in [true, false] {
+        let mut body = put_value(PLAYBOOKS, draft.clone(), &rev);
+        if check_only {
+            body["check_only"] = json!(true);
+        }
+        let (status, response, text, _) =
+            send(&fixture.app, "PUT", PLAYBOOKS, &[], Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{check_only}: {text}");
+        let warnings = response["warnings"].as_array().unwrap();
+        assert!(
+            warnings.iter().any(|warning| {
+                let warning = warning.as_str().unwrap();
+                warning.contains("after the next restart (prefixd.yaml):")
+                    && warning.contains("timers.max_ttl_seconds 100")
+            }),
+            "{response}"
+        );
+    }
 }
 
 #[tokio::test]

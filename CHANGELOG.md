@@ -1050,6 +1050,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Playbook saves, checks and reloads now check the limits the next start
+  will use.** A playbook that fits the running timers and blackhole limits but
+  not `prefixd.yaml` on disk is refused before it can prevent a restart, with
+  the message naming `after the next restart (prefixd.yaml)`. FlowSpec TTL
+  conflicts only warn there, as at startup. If `prefixd.yaml` cannot be read or
+  parsed, a save still succeeds and returns a warning without the file's
+  contents.
 - **Lost safelist COMMIT replies answer `500 mutation_outcome_unknown`.**
   Adding or removing a safelist entry now distinguishes a lost COMMIT reply
   from a failure before commit, which stays `500 internal_error`. The dashboard

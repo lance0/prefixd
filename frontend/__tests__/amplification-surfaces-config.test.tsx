@@ -77,6 +77,17 @@ describe("playbook editors with rules and blackhole steps", () => {
     expect(within(alert).getByText(refusal)).toBeInTheDocument()
   })
 
+  it("shows a next-start limit refusal as sent", async () => {
+    const refusal = 'after the next restart (prefixd.yaml): playbook "rtbh" blackhole step ttl_seconds 450 exceeds blackhole.max_ttl_seconds 300'
+    controller.route("PUT", "/v1/config/playbooks", () => json({ code: "validation_failed", error: "validation failed", details: { errors: [refusal] } }, 400))
+    renderApp(<PlaybookYamlEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
+    fireEvent.change(screen.getByRole("textbox", { name: "Playbooks YAML" }), { target: { value: `${yamlText()}\n` } })
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }))
+
+    const alert = await screen.findByRole("alert")
+    expect(within(alert).getByText(refusal)).toBeInTheDocument()
+  })
+
   it("flags a blackhole step in an amplification playbook before saving", () => {
     renderApp(<PlaybookYamlEditor playbooks={loaded} onSave={savePlaybooks} saving={false} />, { withoutAuth: true })
     const draft = "playbooks:\n  - name: amp\n    mode: enforce\n    match:\n      vector: udp_amplification\n    steps:\n      - action: blackhole\n        ttl_seconds: 600\n"

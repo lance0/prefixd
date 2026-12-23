@@ -682,6 +682,20 @@ pub struct AppConfig {
     startup_sources: Option<StartupConfigSources>,
 }
 
+/// The speaker checks `--check` and preflight can run without a live speaker.
+fn permissive_speaker() -> crate::bgp::SpeakerCapabilities {
+    crate::bgp::SpeakerCapabilities {
+        rule_reader: false,
+        peer_observer: false,
+        daemon_health: false,
+        blackhole: false,
+        blackhole_lease: true,
+        blackhole_export: false,
+        flowspec_export: false,
+        flowspec_match: crate::bgp::FlowSpecMatchSupport::ALL,
+    }
+}
+
 impl AppConfig {
     /// Load and validate every file startup reads. Fails with every load
     /// error, one per line.
@@ -764,18 +778,18 @@ impl AppConfig {
         }
         if let Some(playbooks) = &loaded.playbooks {
             let path = config_dir.join("playbooks.yaml");
-            for (observing, issue) in playbooks.ttl_issues(settings) {
-                let messages = if observing {
-                    &mut check.warnings
-                } else {
-                    &mut check.errors
-                };
-                messages.push(format!("{}: {issue}", path.display()));
-            }
-            check.warnings.extend(
-                playbooks
-                    .prefix_scope_warnings(&settings.guardrails)
+            let limits = playbooks.check_limits(settings, permissive_speaker());
+            check.errors.extend(
+                limits
+                    .ttl
                     .into_iter()
+                    .map(|issue| format!("{}: {issue}", path.display())),
+            );
+            check.warnings.extend(
+                limits
+                    .warnings
+                    .into_iter()
+                    .chain(playbooks.prefix_scope_warnings(&settings.guardrails))
                     .chain(playbooks.unexecuted_steps_warnings())
                     .chain(playbooks.catch_all_warnings())
                     .chain(playbooks.observe_warnings())
@@ -785,7 +799,6 @@ impl AppConfig {
                             .iter()
                             .flat_map(|inventory| playbooks.inventory_warnings(inventory)),
                     )
-                    .chain(playbooks.unban_hold_warnings(settings))
                     .map(|warning| format!("{}: {warning}", path.display())),
             );
         }
@@ -863,21 +876,12 @@ impl AppConfig {
         if let Err(error) = crate::scrubber::ScrubberController::new(settings) {
             push(error.to_string());
         }
-        let permissive = crate::bgp::SpeakerCapabilities {
-            rule_reader: false,
-            peer_observer: false,
-            daemon_health: false,
-            blackhole: false,
-            blackhole_lease: true,
-            blackhole_export: false,
-            flowspec_export: false,
-            flowspec_match: crate::bgp::FlowSpecMatchSupport::ALL,
-        };
         if let Some(playbooks) = playbooks {
             let path = config_dir.join("playbooks.yaml");
             errors.extend(
                 playbooks
-                    .check_settings(settings, permissive)
+                    .check_limits(settings, permissive_speaker())
+                    .refused
                     .into_iter()
                     .map(|error| format!("{}: {error}", path.display())),
             );

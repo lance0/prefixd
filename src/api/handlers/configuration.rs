@@ -101,6 +101,9 @@ pub struct ReloadResponse {
     /// The file switched more than one playbook or also changed others, so
     /// `observe_switches` may lack a playbook or something that takes over.
     observe_switches_incomplete: bool,
+    /// Limit issues the next start would only warn about.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     /// Reload timestamp
     timestamp: String,
 }
@@ -235,6 +238,7 @@ pub async fn reload_config(
                 restart_required: report.restart_required,
                 observe_switches: report_switches(report.observe_switches, &[], live.as_deref()),
                 observe_switches_incomplete: report.observe_switches_incomplete,
+                warnings: report.warnings,
                 timestamp: chrono::Utc::now().to_rfc3339(),
             })
             .into_response())
@@ -417,6 +421,10 @@ pub struct ConfigPlaybooksResponse {
     /// their reports instead. Omitted from a `GET`, and when there is none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     observe_switches: Vec<SwitchReport>,
+    /// Limit issues that only warn, such as the next-start limits not being
+    /// readable. Omitted from a `GET`, and when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 #[utoipa::path(
@@ -451,13 +459,20 @@ pub async fn get_config_playbooks(
         loaded_at,
         revision,
         observe_switches: Vec::new(),
+        warnings: Vec::new(),
     }))
 }
 
 /// Everything a playbook save checks about its content, shared with event
 /// preview: the validator, the rule opt-ins and speaker capability (ADR 028) and
-/// the blackhole enablement, TTL cap and lease gate (ADR 027). Empty = valid.
-pub(super) fn check_playbooks(state: &AppState, books: &crate::config::Playbooks) -> Vec<String> {
+/// the blackhole enablement, TTL cap and lease gate (ADR 027), against both the
+/// running limits and those in `prefixd.yaml` for the next start. Warnings are
+/// the next-start issues that only warn and a `prefixd.yaml` that could not be
+/// read. No errors = valid.
+pub(super) fn check_playbooks(
+    state: &AppState,
+    books: &crate::config::Playbooks,
+) -> (Vec<String>, Vec<String>) {
     // A NUL name is refused before any error can copy the name into a context.
     let nul_names: Vec<String> = books
         .playbooks
@@ -467,7 +482,7 @@ pub(super) fn check_playbooks(state: &AppState, books: &crate::config::Playbooks
         .map(|(i, _)| format!("playbook[{i}]: name must not contain a NUL character"))
         .collect();
     if !nul_names.is_empty() {
-        return nul_names;
+        return (nul_names, Vec::new());
     }
     // Other errors repeat the name, once per step or later playbook, so a huge
     // one would multiply. Report it alone, without the name.
@@ -479,12 +494,21 @@ pub(super) fn check_playbooks(state: &AppState, books: &crate::config::Playbooks
         .map(|(i, _)| format!("playbook[{i}]: name exceeds 128 bytes"))
         .collect();
     if !long_names.is_empty() {
-        return long_names;
+        return (long_names, Vec::new());
     }
     let mut errors = books.validate();
-    errors.extend(books.check_settings(&state.settings, state.announcer.capabilities()));
-    errors.extend(state.running_ttl_errors(books));
-    errors
+    let running = state.running_limits(books);
+    errors.extend(running.running_errors());
+    let mut warnings: Vec<String> = running.running_warnings().collect();
+    match state.next_start_limits() {
+        Ok(settings) => {
+            let next = books.check_limits(&settings, state.announcer.capabilities());
+            errors.extend(next.next_start_errors());
+            warnings.extend(next.next_start_warnings());
+        }
+        Err(warning) => warnings.push(warning),
+    }
+    (errors, warnings)
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -568,7 +592,7 @@ pub async fn update_playbooks(
         let loaded_at = *state.playbooks_loaded_at.read().await;
         (guard.value.clone(), loaded_at)
     };
-    let mut errors = check_playbooks(&state, &new_playbooks);
+    let (mut errors, warnings) = check_playbooks(&state, &new_playbooks);
     errors.extend(new_playbooks.missing_mode_errors(&running));
     if running.mixes_a_switch(&new_playbooks) {
         errors.push(
@@ -595,6 +619,7 @@ pub async fn update_playbooks(
             loaded_at: loaded_at.to_rfc3339(),
             revision,
             observe_switches,
+            warnings,
         })
         .into_response());
     }
@@ -672,6 +697,7 @@ pub async fn update_playbooks(
         loaded_at: loaded_at.to_rfc3339(),
         revision,
         observe_switches,
+        warnings,
     })
     .into_response())
 }

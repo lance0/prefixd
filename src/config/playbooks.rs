@@ -410,6 +410,64 @@ impl PlaybookRule {
     }
 }
 
+/// Every playbook check against one set of settings and speaker capabilities.
+/// Callers label the set they used: startup-fatal refusals, FlowSpec TTL
+/// conflicts that startup only warns about but admission refuses, and issues
+/// that only warn at startup.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PlaybookLimits {
+    /// Refused at startup: match settings, VPN scope, blackhole gate and holds.
+    pub refused: Vec<String>,
+    /// Enforced FlowSpec TTL conflicts with admission limits.
+    pub ttl: Vec<String>,
+    /// Observing TTL conflicts and inherited unban holds; warnings at startup.
+    pub warnings: Vec<String>,
+}
+
+impl PlaybookLimits {
+    /// Refusals for a check against the running limits.
+    pub fn running_errors(&self) -> impl Iterator<Item = String> + '_ {
+        self.refused
+            .iter()
+            .chain(&self.ttl)
+            .map(String::as_str)
+            .map(running_limit_message)
+    }
+
+    /// Warnings for a check against the running limits.
+    pub fn running_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.warnings
+            .iter()
+            .map(String::as_str)
+            .map(running_limit_message)
+    }
+
+    /// Refusals for what the next start would refuse.
+    pub fn next_start_errors(&self) -> impl Iterator<Item = String> + '_ {
+        self.refused
+            .iter()
+            .map(String::as_str)
+            .map(next_start_limit_message)
+    }
+
+    /// Warnings for what the next start would only warn about.
+    pub fn next_start_warnings(&self) -> impl Iterator<Item = String> + '_ {
+        self.ttl
+            .iter()
+            .chain(&self.warnings)
+            .map(String::as_str)
+            .map(next_start_limit_message)
+    }
+}
+
+fn running_limit_message(error: &str) -> String {
+    format!("{error} (running limit; a change in prefixd.yaml needs a restart)")
+}
+
+fn next_start_limit_message(error: &str) -> String {
+    format!("after the next restart (prefixd.yaml): {error}")
+}
+
 impl Playbooks {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self> {
         Self::from_yaml(&std::fs::read_to_string(path)?)
@@ -465,6 +523,32 @@ impl Playbooks {
         errors
     }
 
+    /// The one place every playbook limit check is collected: settings- and
+    /// speaker-dependent refusals, admission TTL conflicts, and startup-only
+    /// warnings. Startup, `--check`, reload and the dashboard save and check
+    /// all use this instead of calling the pieces separately.
+    pub fn check_limits(
+        &self,
+        settings: &crate::config::Settings,
+        speaker: crate::bgp::SpeakerCapabilities,
+    ) -> PlaybookLimits {
+        let mut ttl = Vec::new();
+        let mut warnings = Vec::new();
+        for (observing, issue) in self.ttl_issues(settings) {
+            if observing {
+                warnings.push(issue);
+            } else {
+                ttl.push(issue);
+            }
+        }
+        warnings.extend(self.unban_hold_warnings(settings));
+        PlaybookLimits {
+            refused: self.check_settings(settings, speaker),
+            ttl,
+            warnings,
+        }
+    }
+
     /// Checks the step admission selects; later steps never run. Each narrowed
     /// rule inherits its step's TTL, so the step is reported once.
     pub(crate) fn ttl_issues(&self, settings: &crate::config::Settings) -> Vec<(bool, String)> {
@@ -509,15 +593,6 @@ impl Playbooks {
             }
         }
         issues
-    }
-
-    pub(crate) fn ttl_errors(
-        &self,
-        settings: &crate::config::Settings,
-    ) -> impl Iterator<Item = String> {
-        self.ttl_issues(settings)
-            .into_iter()
-            .filter_map(|(observing, issue)| (!observing).then_some(issue))
     }
 
     /// A playbook override must fit the only step that runs, and a blackhole

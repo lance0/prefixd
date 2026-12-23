@@ -5534,11 +5534,13 @@ adds `observe_switches`, one entry per playbook:
   writes nothing. To save, send every such takeover in `confirm_takeover`,
   exactly as reported:
   `[{"playbook": "udp_flood_large", "takes_over": "udp_flood_default", "action": "discard"}]`.
-- A FlowSpec TTL outside the running limits in the first step of an enforced
-  playbook returns `400 validation_failed`, including on a draft preview.
-  Reload checks both running and on-disk limits and returns `422` on conflict.
-  Neither failure replaces the running playbooks. Observing playbooks only
-  warn.
+- Playbook saves, drafts and reload check both the running limits and the
+  limits in `prefixd.yaml` for the next start. A refusal names which set failed
+  (`running limit` or `after the next restart (prefixd.yaml)`). A FlowSpec TTL
+  conflict is refused against the running limits; the next-start check warns
+  about it, as startup does. A save or draft check also returns `warnings` when
+  `prefixd.yaml` cannot be read or parsed for that check, without quoting the
+  file; the save still succeeds.
 - With `"check_only": true`, the request runs the same checks and returns
   `observe_switches`, but saves and audits nothing. `playbooks`, `revision`
   and `loaded_at` are then the running ones. It needs the same Admin role as a save.
@@ -5960,6 +5962,10 @@ alerting keeps the running copy and reports the `alerting` keys in
 `restart_required`; alerting `PUT`s then return `409 conflict_config_revision`
 with `details.reason: "restart_required"`. Add `alerting.yaml` and reload, or
 restart the controller, to recover.
+
+`warnings` lists limit issues the next start would only warn about, such as a
+FlowSpec playbook TTL outside the limits in `prefixd.yaml`; it is omitted when
+empty. A playbook that the next start would refuse fails the reload with `422`.
 
 `observe_switches` lists the playbooks this reload moved from enforce to
 observe, in the shape described under [Update Playbooks](#update-playbooks). A

@@ -362,7 +362,7 @@ async fn report(state: &AppState, body: &str) -> Result<EventPreview, Failure> {
         PreviewPolicy::Draft { playbooks } => {
             let mut draft = Playbooks { playbooks };
             check_count(&draft)?;
-            let errors = check_playbooks(state, &draft);
+            let (errors, _warnings) = check_playbooks(state, &draft);
             if !errors.is_empty() {
                 return Err(Failure::Invalid(errors));
             }

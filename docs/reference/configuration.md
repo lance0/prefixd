@@ -2240,6 +2240,14 @@ dry-run mode. An observing playbook only warns. Startup warns about these
 FlowSpec conflicts instead of disabling other playbooks. For a detector
 that reports only once, [cover its ban window](../how-to/detectors/fastnetmon.md#cover-the-community-ban-window).
 
+Reload and playbook saves also check the limits the next start will use in
+`prefixd.yaml` (`timers`, `guardrails` and `blackhole`), and refuse a playbook
+the next start would refuse. Failures say whether the running limits or
+`after the next restart (prefixd.yaml)` failed. A FlowSpec TTL conflict only
+warns there, as it does at startup. When `prefixd.yaml` cannot be read or
+parsed, the save still succeeds and returns a warning; reload already requires
+`prefixd.yaml`.
+
 Startup, reload, `--check` and `PUT` also warn about a `discard` or `blackhole`
 playbook that sets no constraint besides `vector` and `scope`, because it
 answers an attack of any size. The shipped `icmp_flood_discard` is one. Add
