@@ -1,11 +1,13 @@
 "use client"
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from "react"
+import Link from "next/link"
 import { useSWRConfig, type Arguments } from "swr"
 import { useSWR } from "@/hooks/use-swr"
 import { toast } from "@/components/ui/toast"
 import { useTimeZone } from "@/components/time-zone-provider"
 import { displayHour } from "@/lib/format"
+import { STALE_AFTER_MS } from "@/lib/freshness"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
 import { getNotificationPreferences, invalidateMitigationRequestCache, type NotificationPreferences } from "@/lib/api"
 import { useHealth } from "@/hooks/use-api"
@@ -119,6 +121,46 @@ function reconnectDelay(attempt: number): number {
   return Math.min(RECONNECT_STEP_MS * attempt, RECONNECT_CAP_MS - RECONNECT_STEP_MS) + Math.random() * RECONNECT_STEP_MS
 }
 
+interface RuleCounts { added: number; ended: number }
+
+type GapSummary = { kind: "counts"; counts: RuleCounts } | { kind: "unknown" }
+
+interface PendingGap {
+  /** Active rule IDs known when the first gap started, or null when they were not known. */
+  before: Set<string> | null
+  /** Raised by each further gap so an answer to an older one is ignored. */
+  epoch: number
+}
+
+/** The active rule IDs in the cached answer, or null when that answer is missing, failed or old: changes since then may be from before the gap. */
+function activeRuleIds(item: { data?: LiveRules; error?: unknown } | undefined): Set<string> | null {
+  if (!item || item.error !== undefined || !item.data || !Array.isArray(item.data.mitigations)) return null
+  if (!(performance.now() - item.data.receivedAt <= STALE_AFTER_MS)) return null
+
+  return new Set(item.data.mitigations.map((rule) => rule.mitigation_id))
+}
+
+/** Each part follows the visibility of the rule message it stands for. An ended rule cannot be split into expired and withdrawn. */
+function visibleRuleCounts(
+  counts: RuleCounts,
+  prefs: NotificationPreferences | undefined,
+  timeZone: string
+): RuleCounts {
+  const added = shouldShowAlertEvent("mitigation.created", prefs, timeZone) ? counts.added : 0
+  const ended = shouldShowAlertEvent("mitigation.withdrawn", prefs, timeZone) && shouldShowAlertEvent("mitigation.expired", prefs, timeZone) ? counts.ended : 0
+
+  return { added, ended }
+}
+
+function ruleSummaryText({ added, ended }: RuleCounts): string | null {
+  const parts: string[] = []
+
+  if (added > 0) parts.push(`${added} ${added === 1 ? "rule" : "rules"} added`)
+  if (ended > 0) parts.push(added > 0 ? `${ended} ended` : `${ended} ${ended === 1 ? "rule" : "rules"} ended`)
+
+  return parts.length ? `While the connection was lost: ${parts.join(", ")}.` : null
+}
+
 /** Resources the live feed reports on. */
 function isLiveKey(key: Arguments): boolean {
   const k = swrResource(key)
@@ -148,6 +190,10 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
   const stoppedRef = useRef(false)
   /** The feed failed or was closed since it was last open, so frames may have been missed. */
   const gapRef = useRef(false)
+  /** This provider has opened the feed at least once; failures before that are not a lost connection. */
+  const everOpenedRef = useRef(false)
+  const pendingGapRef = useRef<PendingGap | null>(null)
+  const gapEpochRef = useRef(0)
   const reconnectTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const connectionTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const { mutate, cache } = useSWRConfig()
@@ -167,6 +213,59 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
   const operationsCausesRef = useRef(new Map<string, string[]>())
   useEffect(() => { notifications.current = { prefs: notifPrefs, timeZone } }, [notifPrefs, timeZone])
 
+  const beginGap = useCallback((compare: boolean) => {
+    if (!compare) return
+
+    const epoch = ++gapEpochRef.current
+
+    if (pendingGapRef.current) pendingGapRef.current.epoch = epoch
+    else pendingGapRef.current = { before: activeRuleIds(cache.get("live-rules") as { data?: LiveRules; error?: unknown } | undefined), epoch }
+  }, [cache])
+
+  const showGapSummary = useCallback((summary: GapSummary) => {
+    if (quiet || document.querySelector("[data-shows-rules]")) return
+
+    const { prefs, timeZone } = notifications.current
+    let text: string | null
+
+    if (summary.kind === "unknown") {
+      const anyVisible = shouldShowAlertEvent("mitigation.created", prefs, timeZone)
+        || (shouldShowAlertEvent("mitigation.withdrawn", prefs, timeZone) && shouldShowAlertEvent("mitigation.expired", prefs, timeZone))
+
+      text = anyVisible ? "Rules may have changed while the connection was lost." : null
+    } else {
+      text = ruleSummaryText(visibleRuleCounts(summary.counts, prefs, timeZone))
+    }
+
+    if (text) toast.info(text, { subject: "rules", brief: true, description: <Link href="/mitigations" className="underline underline-offset-2">Rules</Link> })
+  }, [quiet])
+
+  const settleGap = useCallback(async (pending: PendingGap, startedAt: number, live: Promise<unknown>) => {
+    const epoch = pending.epoch
+    await live.catch(() => undefined)
+
+    if (pendingGapRef.current !== pending || pending.epoch !== epoch) return
+    pendingGapRef.current = null
+
+    const item = cache.get("live-rules") as { data?: LiveRules; error?: unknown } | undefined
+    const rules = item?.error === undefined ? item?.data : undefined
+    const current = rules !== undefined && typeof rules.requestedAt === "number" && rules.requestedAt >= startedAt && Array.isArray(rules.mitigations)
+
+    if (!pending.before || !rules || !current) {
+      showGapSummary({ kind: "unknown" })
+
+      return
+    }
+
+    const after = new Set(rules.mitigations.map((rule) => rule.mitigation_id))
+    const counts = { added: 0, ended: 0 }
+
+    for (const id of after) if (!pending.before.has(id)) counts.added++
+    for (const id of pending.before) if (!after.has(id)) counts.ended++
+
+    if (counts.added > 0 || counts.ended > 0) showGapSummary({ kind: "counts", counts })
+  }, [cache, showGapSummary])
+
   const openSocket = useCallback(() => {
     if (stoppedRef.current) return
 
@@ -181,10 +280,21 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
 
     setConnectionState(reconnectAttemptsRef.current === 0 ? "connecting" : "polling")
 
-    const refresh = (matches: (key: Arguments) => boolean) => {
+    const refresh = (matches: (key: Arguments) => boolean, awaitLive = false) => {
       // A list that is still on its way can be from before the change that the feed reports.
       invalidateMitigationRequestCache()
-      void mutate(matches)
+
+      if (!awaitLive) {
+        void mutate(matches)
+
+        return null
+      }
+
+      const startedAt = performance.now()
+      const live = mutate("live-rules")
+      void mutate((key) => swrResource(key) !== "live-rules" && matches(key))
+
+      return { startedAt, live }
     }
 
     // Browsers report a refused upgrade (401 included) exactly like an outage, so every failure
@@ -192,6 +302,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
     // RequireAuth drops this provider.
     const scheduleReconnect = () => {
       gapRef.current = true
+      beginGap(everOpenedRef.current)
       reconnectAttemptsRef.current++
       reconnectTimeoutRef.current = setTimeout(() => {
         reconnectTimeoutRef.current = null
@@ -241,12 +352,16 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
 
         setConnectionState("connected")
         openedAt = performance.now()
+        everOpenedRef.current = true
 
         // Panels that hold an error may wait 30 seconds for their next read, so refresh once now.
-        // Missed frames are gone: this updates the data and raises no toasts.
+        // Missed frames are gone: this updates the data; only the rule change summary is raised.
         if (gapRef.current) {
           gapRef.current = false
-          refresh(isLiveKey)
+          const pending = pendingGapRef.current
+          const work = refresh(isLiveKey, pending !== null)
+
+          if (pending && work) void settleGap(pending, work.startedAt, work.live)
         }
       }
 
@@ -263,8 +378,11 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
 
           // Handle resync_required by invalidating SWR caches
           if (message.type === "resync_required") {
-            refresh(isLiveKey)
+            beginGap(true)
+            const pending = pendingGapRef.current
+            const work = refresh(isLiveKey, true)
 
+            if (pending && work) void settleGap(pending, work.startedAt, work.live)
             if (showToast) toast.info("Some live updates were missed, so all is read again")
           }
 
@@ -322,7 +440,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
       setConnectionState("polling")
       scheduleReconnect()
     }
-  }, [mutate, cache, quiet])
+  }, [mutate, cache, quiet, beginGap, settleGap])
 
   const connect = useCallback(() => {
     stoppedRef.current = false
@@ -333,7 +451,10 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
     stoppedRef.current = true
 
     // Closing a feed that never opened, as StrictMode's remount does, misses nothing.
-    if (wsRef.current?.readyState === WebSocket.OPEN) gapRef.current = true
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      gapRef.current = true
+      beginGap(everOpenedRef.current)
+    }
 
     if (reconnectTimeoutRef.current) {
       clearTimeout(reconnectTimeoutRef.current)
@@ -350,7 +471,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
     wsRef.current = null
     ws?.close()
     setConnectionState("polling")
-  }, [])
+  }, [beginGap])
 
   // Auto-connect on mount
   useEffect(() => {
