@@ -329,7 +329,9 @@ dc exec -T postgres psql -X -U prefixd -d prefixd_restored \
 ```
 
 Expect schema **28**; drop `prefixd_restored` and restore again if it differs.
-Write the older images and the restored connection string into
+Put back the configuration saved before the upgrade, including the named
+volume. The older controller refuses alert events it does not know, such as
+`event.not_owned`. Write the older images and the restored connection string into
 `docker-compose.restore.yml`, then start the older controller and dashboard
 without touching the migrated database or the speaker:
 
@@ -351,7 +353,8 @@ dc up -d --no-deps --no-build dashboard
 
 Verify readiness, schema 28, tokens, login, alert configuration, dashboard and
 the active rule IDs, deadlines and speaker routes against the saved database
-before reconnecting detectors.
+before reconnecting detectors. Before the next upgrade attempt, decide which
+database to keep and remove `docker-compose.restore.yml` from `COMPOSE_FILE`.
 
 ### Update the clients
 
