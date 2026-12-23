@@ -15,7 +15,7 @@ pub struct Inventory {
     ip_index_v6: HashMap<Ipv6Addr, (String, Option<String>, Option<String>)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Customer {
     pub customer_id: String,
     pub name: String,
@@ -24,7 +24,7 @@ pub struct Customer {
     pub services: Vec<Service>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Service {
     pub service_id: String,
     pub name: String,
@@ -34,7 +34,7 @@ pub struct Service {
     pub allowed_ports: AllowedPorts,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct Asset {
     pub ip: String,
     #[serde(default)]
@@ -43,7 +43,7 @@ pub struct Asset {
     pub interface: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AllowedPorts {
     #[serde(default)]
     pub udp: Vec<u16>,

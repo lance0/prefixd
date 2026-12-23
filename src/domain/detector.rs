@@ -62,7 +62,7 @@ macro_rules! watch_codes {
     ($name:ident { $($variant:ident => $code:literal),+ $(,)? }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
         pub enum $name {
-            $(#[serde(rename = $code)] $variant),+
+            $(#[serde(rename = $code)] #[schema(rename = $code)] $variant),+
         }
         impl $name {
             pub const ALL: &'static [Self] = &[$(Self::$variant),+];
