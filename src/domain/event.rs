@@ -371,6 +371,8 @@ pub enum EventOutcome {
     /// `unban_deferred` after the rule is withdrawn; the mitigation's status
     /// is authoritative.
     UnbanDeferred,
+    /// The detector's matching unban was already stored before admission.
+    AttackAlreadyEnded,
     /// Explicit outgoing report with little incoming traffic in both units.
     OutgoingOnly,
     /// A ban received while automatic mitigations were paused at this POP
@@ -383,7 +385,8 @@ pub enum EventOutcome {
 }
 
 impl EventOutcome {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
+        Self::AttackAlreadyEnded,
         Self::OutgoingOnly,
         Self::Mitigated,
         Self::Extended,
@@ -418,6 +421,7 @@ impl EventOutcome {
             Self::NoActiveMitigation => "no_active_mitigation",
             Self::UnbanDeferred => "unban_deferred",
             Self::Paused => "paused",
+            Self::AttackAlreadyEnded => "attack_already_ended",
             Self::OutgoingOnly => "outgoing_only",
             Self::NotRecorded => "not_recorded",
         }
@@ -543,6 +547,22 @@ impl EventOutcomeRecord {
 }
 
 impl AttackEvent {
+    pub(crate) fn recoverable(&self) -> bool {
+        matches!(
+            self.outcome.outcome,
+            EventOutcome::NotRecorded | EventOutcome::Failed
+        ) && self.outcome.outcome_mitigation_ids.is_empty()
+    }
+
+    pub(crate) fn already_ended(&mut self) {
+        self.attack_mode = None;
+        self.outcome = EventOutcomeRecord::new(
+            EventOutcome::AttackAlreadyEnded,
+            Some("matching unban already received".into()),
+            Vec::new(),
+        );
+    }
+
     pub fn from_input(input: AttackEventInput) -> Self {
         // Every route builds its event here, so every stored victim has one
         // spelling. An invalid value is kept for the caller's validation to refuse.

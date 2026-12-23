@@ -575,11 +575,9 @@ async fn day(db: &Db, clock: DateTime<Utc>, on: bool) -> (Vec<String>, Vec<Value
         .filter_map(|event| event.external_event_id)
         .collect();
     ids.sort();
-    // Off records nothing. On records each ban with an ID that was not paused
-    // and not outgoing only.
-    let e1 = "e1:2026-12-22T00:00:00.000000000Z";
+    // Paused, outgoing-only and already ended bans never open attacks.
     let bans = [
-        "a1", "a2", "b1", "c1", "c2", "c3", "c4", "c5", "c7", e1, "f1", "g1", "h1", "i1",
+        "a1", "a2", "b1", "c1", "c2", "c3", "c4", "c5", "c7", "f1", "g1", "h1", "i1",
     ];
     assert_eq!(ids, if on { bans.as_slice() } else { &[] });
     (short, log)
@@ -644,7 +642,7 @@ async fn the_setting_changes_no_rule_answer_or_speaker_call(on: Db, off: Db) {
             "resume: 200 active",
             "paused repeat: 409 duplicate_event",
             "resolved first: 200 no_active_mitigation",
-            "its ban: 200 accepted",
+            "its ban: 200 attack_already_ended",
             "hostgroup end: 202 no_active_mitigation",
             fails,
             "recovers: 202 accepted",
@@ -781,11 +779,10 @@ async fn each_end_survives_its_undo(db: Db) {
     w.event(pair("u5")).await;
     // A repeat of the ban, a late answer to it and a new attack reopen nothing.
     w.event(ban("u1")).await;
-    w.event(ban("u3")).await;
+    let (_, retry) = w.event(ban("u3")).await;
+    assert_eq!(retry["status"], "attack_already_ended", "{retry}");
+    assert!(w.attack("u3").await.is_none());
     w.event(ban("u6")).await;
-    let recovered = w.attack("u3").await.unwrap();
-    assert_eq!(recovered.outcome, EventOutcome::Mitigated);
-    assert_eq!(recovered.ended_by.as_deref(), Some("unban"));
     // Nor does a replayed unban end the attack that came after it.
     w.event(report("u-end", "unban")).await;
     assert_eq!(w.ended_by("u6").await, None);
@@ -829,12 +826,8 @@ async fn each_end_survives_its_undo(db: Db) {
         let (status, answer) = w.call("POST", "/v1/signals/fastnetmon", host.clone()).await;
         assert!(status.is_success(), "{id} {action}: {answer}");
     }
-    for id in ["json-a", "json-b"] {
-        let attack = w.attack(id).await.unwrap();
-        assert_eq!(attack.ended_by.as_deref(), Some("unban"), "{id}");
-    }
-    // B still gets its rule, as before.
-    assert_eq!(w.attack("json-b").await.unwrap().rules_live, 1);
+    assert_eq!(w.ended_by("json-a").await.as_deref(), Some("unban"));
+    assert!(w.attack("json-b").await.is_none());
 
     // Alertmanager ends by its exact ID only, also before the ban.
     let manager = "/v1/signals/alertmanager";
@@ -846,14 +839,18 @@ async fn each_end_survives_its_undo(db: Db) {
         w.call("POST", manager, alertmanager(id, status, "203.0.113.71"))
             .await;
     }
-    for (id, ended) in [("m1", true), ("m2", false), ("m3", true)] {
+    assert!(
+        w.attack_from("alertmanager", "m3:2026-12-22T00:00:00.000000000Z")
+            .await
+            .is_none()
+    );
+    for (id, ended) in [("m1", true), ("m2", false)] {
         let id = format!("{id}:2026-12-22T00:00:00.000000000Z");
         let attack = w.attack_from("alertmanager", &id).await.unwrap();
         assert_eq!(attack.ended_at.is_some(), ended, "{id}: {attack:?}");
-        assert_eq!(
-            attack.rules_live > 0,
-            id.starts_with("m3") || !ended || attack.rules_live > 0
-        );
+        if !ended {
+            assert!(attack.rules_live > 0);
+        }
     }
 
     // A person withdraws one rule of a pair: the other still protects. Then both.
@@ -932,6 +929,56 @@ async fn each_end_survives_its_undo(db: Db) {
     assert_eq!(w.open().await, []);
 }
 
+/// An unban ends an unanswered stored attack even without a matching ID.
+async fn only_a_detector_end_stops_recovery(db: Db) {
+    let w = World::new(&db, |_| {});
+    for (i, id) in ["different", "", "no-end"].iter().enumerate() {
+        let victim = format!("203.0.113.{}", 70 + i);
+        let input = ban_for(&format!("failed-{i}"), &victim);
+        if i == 1 {
+            db.fail_answers(true).await;
+        }
+        db.fail_bans(true).await;
+        assert!(w.event(input.clone()).await.0.is_server_error());
+        db.fail_bans(false).await;
+        if i == 1 {
+            db.fail_answers(false).await;
+        }
+        let attack = w.attack(&format!("failed-{i}")).await.unwrap();
+        assert!(!attack.answered());
+        if i < 2 {
+            let mut end = report(id, "unban");
+            end["victim_ip"] = json!(victim);
+            if i == 1 {
+                end["event_id"] = Value::Null;
+            }
+            assert_eq!(w.event(end).await.0, StatusCode::ACCEPTED);
+        } else {
+            w.state
+                .repo
+                .end_attacks(&[(attack.event_id, AttackEnd::MaxAge, w.clock.now())], None)
+                .await
+                .unwrap();
+        }
+        let (status, answer) = w.event(input.clone()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(answer["event_id"], json!(attack.event_id));
+        if i < 2 {
+            assert_eq!(answer["status"], "attack_already_ended");
+            assert_eq!(w.event(input).await.1, answer);
+            assert!(w.rules().await.is_empty());
+            assert!(w.open().await.is_empty());
+            assert!(w.listed("?attack=all,some,none,unknown").await.is_empty());
+            assert_eq!(w.listed("?outcome=attack_already_ended").await.len(), i + 1);
+            w.settle().await;
+            assert!(w.metrics().iter().all(|line| line.ends_with(" 0")));
+        } else {
+            assert_eq!(answer["status"], "accepted", "{answer}");
+            assert_eq!(w.rules().await.len(), 1);
+        }
+    }
+}
+
 /// An unban and a ban of one ID belong together only for the same address, and
 /// only if the unban is not older than the ban by more than a day.
 async fn an_unban_pairs_only_with_its_own_ban(db: Db) {
@@ -940,10 +987,10 @@ async fn an_unban_pairs_only_with_its_own_ban(db: Db) {
     w.event(ban_for("moved", "203.0.113.20")).await;
     assert_eq!(w.ended_by("moved").await, None);
     // Received shortly before its ban, almost a day before, and over a day before.
-    for (id, seconds, end) in [
-        ("early", 0, Some("unban")),
-        ("old", 86_390, Some("unban")),
-        ("older", 86_401, None),
+    for (id, seconds, late) in [
+        ("early", 0, true),
+        ("old", 86_390, true),
+        ("older", 86_401, false),
     ] {
         w.event(report(id, "unban")).await;
         match &db {
@@ -958,8 +1005,10 @@ async fn an_unban_pairs_only_with_its_own_ban(db: Db) {
                 .unwrap();
             }
         }
-        w.event(ban(id)).await;
-        assert_eq!(w.ended_by(id).await.as_deref(), end, "{id}");
+        let (status, answer) = w.event(ban(id)).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(answer["status"] == "attack_already_ended", late, "{answer}");
+        assert_eq!(w.attack(id).await.is_none(), late, "{id}");
     }
 
     // A resolve of the same alert for another address selects no rule either.
@@ -1672,7 +1721,7 @@ macro_rules! on_both {
             a_commit_in_flight_still_orders_a_ban_and_its_end(&pool).await;
             println!("the replay lock stays held");
             reset(&pool).await;
-            a_ban_never_waits_for_an_unban_of_its_id(&pool).await;
+            an_unresolved_unban_refuses_admission(&pool).await;
             println!("a backlog");
             reset(&pool).await;
             a_backlog_shrinks_and_hides_no_current_attack(&pool).await;
@@ -1688,6 +1737,7 @@ macro_rules! on_both {
 on_both!(
     every_route_opens_an_attack_once_and_none_without_an_id,
     each_end_survives_its_undo,
+    only_a_detector_end_stops_recovery,
     an_unban_pairs_only_with_its_own_ban,
     each_end_covers_a_ban_without_an_answer,
     the_stored_answer_decides_the_state,
@@ -1960,16 +2010,19 @@ async fn a_commit_in_flight_still_orders_a_ban_and_its_end(pool: &PgPool) {
         let successor = World::at(&db, w.clock.clone(), |_| {});
         let next = successor.event(report("same", second));
         tokio::pin!(next);
-        let mut early = None;
-        tokio::select! {
-            answer = &mut next => early = Some(answer),
-            _ = second_commit(pool) => {}
+        if first == "unban" {
+            tokio::select! {
+                answer = &mut next => panic!("ban overtook COMMIT: {answer:?}"),
+                _ = lock_waiter(pool, "%pg_advisory_xact_lock(hashtextextended%") => {}
+            }
+        } else {
+            tokio::select! {
+                answer = &mut next => panic!("unban skipped COMMIT: {answer:?}"),
+                _ = second_commit(pool) => {}
+            }
         }
         holder.rollback().await.unwrap();
-        let (status, answer) = match early {
-            Some(answer) => answer,
-            None => next.await,
-        };
+        let (status, answer) = next.await;
         assert!(status.is_success(), "{second}: {answer}");
         // This waits for the whole unban.
         let unban = (w.state.repo).find_unban_replay("iad1", FNM, "same");
@@ -1979,8 +2032,13 @@ async fn a_commit_in_flight_still_orders_a_ban_and_its_end(pool: &PgPool) {
             "DROP TRIGGER hold_commit ON events; DROP FUNCTION hold_commit()",
         )
         .await;
-        let ended = w.ended_by("same").await;
-        assert_eq!(ended.as_deref(), Some("unban"), "{first} first");
+        if first == "unban" {
+            assert_eq!(answer["status"], "attack_already_ended");
+            assert!(w.attack("same").await.is_none());
+            assert!(w.rules().await.is_empty());
+        } else {
+            assert_eq!(w.ended_by("same").await.as_deref(), Some("unban"));
+        }
     }
 }
 
@@ -2001,9 +2059,8 @@ async fn second_commit(pool: &PgPool) {
     }
 }
 
-/// While an unban of the same ID holds its lock, a ban is answered at once, with
-/// the setting on as with it off.
-async fn a_ban_never_waits_for_an_unban_of_its_id(pool: &PgPool) {
+/// Cancel the waiting read, then deliver the end before retrying the ban.
+async fn an_unresolved_unban_refuses_admission(pool: &PgPool) {
     let db = Db::Postgres(pool.clone());
     let mut holder = pool.begin().await.unwrap();
     let key = serde_json::to_string(&("prefixd:unban", "iad1", FNM, "same")).unwrap();
@@ -2012,17 +2069,36 @@ async fn a_ban_never_waits_for_an_unban_of_its_id(pool: &PgPool) {
         .execute(&mut *holder)
         .await
         .unwrap();
-    let mut answers = Vec::new();
-    for on in [&[][..], &[FNM]] {
-        reset(pool).await;
-        let w = World::new(&db, |s| s.correlation = correlation(on));
-        let (status, mut answer) = w.event(ban("same")).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
-        assert_eq!(w.attack("same").await.is_some(), !on.is_empty());
-        normalize(&mut answer, &mut Vec::new());
-        answers.push(answer);
-    }
-    assert_eq!(answers[0], answers[1]);
+    let w = World::new(&db, |s| s.correlation = correlation(&[]));
+    let request = w.event(ban("same"));
+    tokio::pin!(request);
+    let pid = tokio::select! {
+        answer = &mut request => panic!("ban skipped the replay lock: {answer:?}"),
+        pid = lock_waiter(pool, "%pg_advisory_xact_lock(hashtextextended%") => pid,
+    };
+    sqlx::query("SELECT pg_cancel_backend($1)")
+        .bind(pid)
+        .execute(pool)
+        .await
+        .unwrap();
+    let (status, body) = request.await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(w.listed("").await.is_empty());
+    holder.rollback().await.unwrap();
+    assert_eq!(
+        w.event(report("same", "unban")).await.0,
+        StatusCode::ACCEPTED
+    );
+    // A failed audit must roll back the whole answer.
+    Db::sql(pool, "ALTER TABLE audit_log RENAME TO unavailable_audit").await;
+    let (status, body) = w.event(ban("same")).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    Db::sql(pool, "ALTER TABLE unavailable_audit RENAME TO audit_log").await;
+    assert_eq!(w.listed("").await.len(), 1);
+    let (status, body) = w.event(ban("same")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "attack_already_ended");
+    assert!(w.rules().await.is_empty());
 }
 
 /// `count` stored attacks of FastNetMon.

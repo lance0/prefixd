@@ -224,9 +224,9 @@ pub struct EventResponse {
     pub event_id: Uuid,
     /// External event ID from the detector
     pub external_event_id: Option<String>,
-    /// Processing status
+    /// Processing status, including `attack_already_ended` for a late ban.
     pub status: String,
-    /// Unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
+    /// Why an attack already ended, unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
     /// that only renewed another playbook's rule while its own playbook waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -1357,7 +1357,7 @@ async fn publish_mitigation_created(
 
 fn withdrawal_repo(state: &AppState) -> crate::error::Result<Arc<dyn crate::db::RepositoryTrait>> {
     // An unsaved request needs an operator retry. Once saved, reconciliation
-    // can finish it, so reserve just the last second for completion.
+    // can finish it, so reserve the last second for completion.
     state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
         None,
         std::time::Duration::from_secs(1),
@@ -1440,7 +1440,15 @@ pub(crate) async fn handle_unban(
     input: AttackEventInput,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     let turn = state.fence.begin_turn().map_err(AppError)?;
-    handle_unban_with_selection(state, grant, input, UnbanSelection::Victim, turn).await
+    handle_unban_with_selection(
+        state,
+        grant,
+        input,
+        UnbanSelection::Victim,
+        turn,
+        tokio::time::Instant::now(),
+    )
+    .await
 }
 
 pub(crate) enum UnbanSelection {
@@ -1457,12 +1465,17 @@ pub(crate) async fn handle_unban_with_selection(
     mut input: AttackEventInput,
     selection: UnbanSelection,
     turn: Turn,
+    start: tokio::time::Instant,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // Every unban path (single, batch, signal adapters) routes through here.
+    let deadline = start + UNBAN_REQUEST_TIMEOUT;
+    let lookup = start + UNBAN_STORAGE_TIMEOUT;
     let input = input.validated().map_err(AppError)?;
     reject_corroborating_source(
-        &*state.correlation_config.read().await,
+        &*tokio::time::timeout_at(lookup, state.correlation_config.read())
+            .await
+            .map_err(|_| AppError(PrefixdError::UnbanStorageUnavailable))?,
         &input.source,
         &input.action,
     )?;
@@ -1471,17 +1484,19 @@ pub(crate) async fn handle_unban_with_selection(
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
 
     let (vector, episode) = (input.vector, matches!(selection, UnbanSelection::Episode));
-    let mitigation_guard = state.mitigation_lock.clone().lock_owned().await;
-    let binding = state.verified_speaker_binding().map_err(AppError)?;
     // A controller that lost the fence decides nothing, not even a refusal.
     let failed = |error| {
         let error = turn.ensure().err().unwrap_or(error);
         unban_storage_error(grant, error)
     };
-    // One deadline for every read. Only reads run under it, so cancelling the
-    // plan leaves nothing half done; no speaker change ever does.
-    let deadline = tokio::time::Instant::now() + UNBAN_STORAGE_TIMEOUT;
-    let plan = bounded_unban_reads(&state, deadline, |repo| {
+    // Queueing and selection spend the same five seconds as saving the plan.
+    let mitigation_guard =
+        tokio::time::timeout_at(lookup, state.mitigation_lock.clone().lock_owned())
+            .await
+            .map_err(|_| failed(PrefixdError::DatabaseBudgetExceeded))?;
+    turn.ensure().map_err(AppError)?;
+    let binding = state.verified_speaker_binding().map_err(AppError)?;
+    let plan = bounded_unban_reads(&state, lookup, |repo| {
         let state = &state;
         async move {
             plan_unban(
@@ -1509,15 +1524,15 @@ pub(crate) async fn handle_unban_with_selection(
         outgoing,
     } = match plan {
         UnbanDecision::Replay(replay) => {
-            return answer_unban_replay(&state, replay, &turn).await;
+            drop(mitigation_guard);
+            return answer_unban_replay(&state, replay, &turn, deadline).await;
         }
         UnbanDecision::Plan(plan) => *plan,
     };
     // Everything above only reads and stays cancellable. From here the commit
     // and the renewal bound it lowers belong to a task that also owns the
     // lifecycle guard: a client that disconnects cannot release the lock or
-    // skip the bound after PostgreSQL commits. The guard comes back for the
-    // deletes below, or drops with the task's result if nobody is waiting.
+    // skip the bound after PostgreSQL commits. Each delete takes its own turn.
     let commit = {
         let (event, targets, turn) = (event.clone(), targets.clone(), turn.clone());
         let ends = crate::domain::ObservedUnban {
@@ -1531,7 +1546,7 @@ pub(crate) async fn handle_unban_with_selection(
         };
         move |state: Arc<AppState>| async move {
             let outcome = commit_unban_plan(
-                &state, &event, &prepared, &deferrals, &targets, owners, &ends, &turn,
+                &state, &event, &prepared, &deferrals, &targets, owners, &ends, &turn, lookup,
             )
             .await?;
             // Here, so a client that disconnects cannot lose the mark. A replay
@@ -1539,19 +1554,23 @@ pub(crate) async fn handle_unban_with_selection(
             if matches!(outcome, crate::domain::UnbanPlanOutcome::Committed(_)) {
                 state.observer.queue_unban(turn, || ends);
             }
-            Ok((outcome, mitigation_guard))
+            drop(mitigation_guard);
+            Ok(outcome)
         }
     };
-    let (outcome, _mitigation_guard) =
-        crate::api::detached(&state, commit).await.map_err(failed)?;
+    let outcome = crate::api::detached(&state, commit).await.map_err(failed)?;
     let commit = match outcome {
         crate::domain::UnbanPlanOutcome::Committed(commit) => commit,
         // Another controller recorded the same event after this plan's lookup.
         // Drop the plan and answer from the stored decision.
         crate::domain::UnbanPlanOutcome::AlreadyRecorded(original) => {
-            let deadline = tokio::time::Instant::now() + UNBAN_STORAGE_TIMEOUT;
+            let replay_deadline =
+                (tokio::time::Instant::now() + UNBAN_STORAGE_TIMEOUT).min(deadline);
+            let guard = tokio::time::timeout_at(replay_deadline, state.mitigation_lock.lock())
+                .await
+                .map_err(|_| failed(PrefixdError::DatabaseBudgetExceeded))?;
             let replay =
-                bounded_unban_reads(&state, deadline, |repo| {
+                bounded_unban_reads(&state, replay_deadline, |repo| {
                     let (state, event) = (&state, &event);
                     async move {
                         read_unban_replay(state, repo.as_ref(), &event.victim_ip, original).await
@@ -1559,23 +1578,36 @@ pub(crate) async fn handle_unban_with_selection(
                 })
                 .await
                 .map_err(failed)?;
-            return answer_unban_replay(&state, replay, &turn).await;
+            drop(guard);
+            return answer_unban_replay(&state, replay, &turn, deadline).await;
         }
     };
     let any_deferred = !commit.deferred_ids.is_empty();
     let (ids, failure) = complete_unban_targets(
         &state,
         event.event_id,
-        &targets,
-        &commit.requests,
+        UnbanTargets {
+            ids: targets,
+            requests: commit.requests,
+            deferred: any_deferred,
+        },
         refusal,
-        any_deferred,
         &turn,
+        deadline,
     )
     .await
     .map_err(AppError)?;
     if let Some(error) = failure {
-        audit_refusal(&state, grant, &event, &error, None, true, &turn).await;
+        if let Some(entry) = build_refusal_audit(grant, &event, &error, None, true) {
+            write_refusal_audits(
+                &state,
+                event.event_id,
+                &[entry],
+                &turn,
+                unban_end_deadline(deadline),
+            )
+            .await;
+        }
         // The audit write can wait too.
         turn.ensure().map_err(AppError)?;
         return Err(AppError(error));
@@ -1721,9 +1753,10 @@ async fn read_unban_replay(
 }
 
 async fn answer_unban_replay(
-    state: &AppState,
+    state: &Arc<AppState>,
     replay: UnbanReplayPlan,
     turn: &Turn,
+    deadline: tokio::time::Instant,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     let UnbanReplayPlan {
         original,
@@ -1733,11 +1766,14 @@ async fn answer_unban_replay(
     let (ids, failure) = complete_unban_targets(
         state,
         original.event_id,
-        &original.target_ids,
-        &requests,
+        UnbanTargets {
+            ids: original.target_ids,
+            requests,
+            deferred: any_deferred,
+        },
         None,
-        any_deferred,
         turn,
+        deadline,
     )
     .await
     .map_err(AppError)?;
@@ -1894,9 +1930,27 @@ async fn plan_unban(
     })))
 }
 
-/// Bounds an unban's reads and, separately, its transaction with the COMMIT, so
-/// a stalled database cannot hold the lifecycle mutex or the request.
+/// One budget for planning, including the original uncertain-COMMIT boundary.
 const UNBAN_STORAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Lookup plus one full withdrawal (5 s database + 3 s speaker). The plan
+/// transaction and the request's wait share it. The bundled sender waits 15 s.
+const UNBAN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(13);
+
+/// End work (event outcome, then any refusal audit) is reserved inside the
+/// request deadline before starting a new target. If the last delete finishes
+/// after the deadline, that work is bounded by a short grace that keeps the
+/// whole answer below 14 s.
+const UNBAN_END_RESERVE: std::time::Duration = std::time::Duration::from_secs(2);
+const UNBAN_END_GRACE: std::time::Duration = std::time::Duration::from_millis(900);
+
+fn unban_end_deadline(deadline: tokio::time::Instant) -> tokio::time::Instant {
+    if tokio::time::Instant::now() < deadline {
+        deadline
+    } else {
+        deadline + UNBAN_END_GRACE
+    }
+}
 
 /// Commit one unban plan, then publish the lease bound its deferrals lower.
 /// The caller runs this detached and holds the lifecycle mutex throughout.
@@ -1920,13 +1974,14 @@ async fn commit_unban_plan(
     mut owners: Vec<Mitigation>,
     ends: &crate::domain::ObservedUnban,
     turn: &Turn,
+    deadline: tokio::time::Instant,
 ) -> crate::error::Result<crate::domain::UnbanPlanOutcome> {
     use crate::domain::UnbanPlanOutcome;
     let pop = state.settings.pop.as_str();
     let (fence, epoch) = turn.held();
     let guard = crate::domain::UnbanCommitGuard::new(fence, epoch);
-    let result = tokio::time::timeout(
-        UNBAN_STORAGE_TIMEOUT,
+    let result = tokio::time::timeout_at(
+        deadline,
         state.repo.begin_unban_plan(
             event,
             pop,
@@ -1985,54 +2040,107 @@ async fn commit_unban_plan(
     Ok(outcome)
 }
 
+struct UnbanTargets {
+    ids: Vec<Uuid>,
+    requests: Vec<crate::domain::WithdrawalRequest>,
+    deferred: bool,
+}
+
 /// All intents and the replay record are committed. Stop after one failed
 /// bounded delete; reconciliation and resends use the same persisted requests.
 ///
 /// `Standby` when `turn` has ended: what is left, and the event's write-once
 /// outcome, belong to the controller that holds the fence now.
 async fn complete_unban_targets(
-    state: &AppState,
+    state: &Arc<AppState>,
     event_id: Uuid,
-    stored: &[Uuid],
-    requests: &[crate::domain::WithdrawalRequest],
+    targets: UnbanTargets,
     refusal: Option<PrefixdError>,
-    deferred: bool,
     turn: &Turn,
+    deadline: tokio::time::Instant,
 ) -> crate::error::Result<(Vec<Uuid>, Option<PrefixdError>)> {
-    let ids = stored.to_vec();
+    use tokio::time::{Instant, timeout_at};
+
+    let UnbanTargets {
+        ids,
+        requests,
+        deferred,
+    } = targets;
+    let total = requests.len();
     let mut failure = None;
-    for (completed, request) in requests.iter().enumerate() {
+    let deadline_failure = |completed: usize| {
+        PrefixdError::WithdrawalIncomplete(format!(
+            "{completed} of {total} deletes completed; the rest are pending: unban deadline elapsed"
+        ))
+    };
+    let start_by = deadline - UNBAN_END_RESERVE;
+    for (completed, request) in requests.into_iter().enumerate() {
         turn.ensure()?;
-        match complete_withdrawal(state, state.repo.as_ref(), request, turn).await {
-            Ok(mitigation) => {
+        // Queueing for this turn must leave the end reserve intact. A ready
+        // lock can win timeout_at even when the waiter wakes past the cutoff.
+        let Ok(guard) = timeout_at(start_by, state.mitigation_lock.clone().lock_owned()).await
+        else {
+            failure = Some(deadline_failure(completed));
+            break;
+        };
+        turn.ensure()?;
+        if Instant::now() > start_by {
+            failure = Some(deadline_failure(completed));
+            break;
+        }
+        let mitigation_id = request.mitigation_id;
+        let attempt = async {
+            let repo = withdrawal_repo(state)?;
+            let turn = turn.clone();
+            // The HTTP waiter can time out, but must not cancel a delete or
+            // COMMIT. The running operation keeps its own full database budget;
+            // only this operation owns the guard, never the next one.
+            crate::api::detached(state, move |state| async move {
+                let _guard = guard;
+                complete_withdrawal(&state, repo.as_ref(), &request, &turn).await
+            })
+            .await
+        };
+        match timeout_at(deadline, attempt).await {
+            Err(_) => {
+                tracing::warn!(%event_id, %mitigation_id, "detector unban deadline elapsed");
+                failure = Some(deadline_failure(completed));
+                break;
+            }
+            Ok(Err(PrefixdError::Conflict { message, .. }))
+                if message == crate::domain::WITHDRAWAL_NO_LONGER_PENDING =>
+            {
+                // Reconciliation or a resend finished this operation between turns.
+            }
+            Ok(Ok(mitigation)) => {
                 tracing::info!(mitigation_id = %mitigation.mitigation_id,
                     victim_ip = %mitigation.victim_ip, "withdrew mitigation via detector unban");
             }
-            Err(error) => {
-                tracing::warn!(mitigation_id = %request.mitigation_id, %error,
+            Ok(Err(error)) => {
+                tracing::warn!(%mitigation_id, %error,
                     "detector unban delete failed; it and the rest stay pending");
                 failure = Some(PrefixdError::WithdrawalIncomplete(format!(
-                    "{completed} of {} deletes completed; the rest are pending: {}",
-                    requests.len(),
+                    "{completed} of {total} deletes completed; the rest are pending: {}",
                     error.public_message()
                 )));
                 break;
             }
         }
     }
+    turn.ensure()?;
     let failure = failure.or(refusal);
     let record = match &failure {
-        Some(error) => EventOutcomeRecord::from_error(error, ids.clone()),
-        None if deferred => EventOutcomeRecord::new(EventOutcome::UnbanDeferred, None, ids.clone()),
+        Some(error) => EventOutcomeRecord::from_error(error, ids),
+        None if deferred => EventOutcomeRecord::new(EventOutcome::UnbanDeferred, None, ids),
         None if ids.is_empty() => {
-            EventOutcomeRecord::new(EventOutcome::NoActiveMitigation, None, Vec::new())
+            EventOutcomeRecord::new(EventOutcome::NoActiveMitigation, None, ids)
         }
-        None => EventOutcomeRecord::new(EventOutcome::Withdrawn, None, ids.clone()),
+        None => EventOutcomeRecord::new(EventOutcome::Withdrawn, None, ids),
     };
     // Write-once: a resend fills an outcome the first attempt never wrote.
-    // An unban has no shared budget; this limit also covers the write's COMMIT.
-    if tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+    let end_deadline = unban_end_deadline(deadline);
+    if timeout_at(
+        end_deadline.min(Instant::now() + UNBAN_STORAGE_TIMEOUT),
         record_event_outcome(state.repo.as_ref(), event_id, &record, turn),
     )
     .await
@@ -2041,10 +2149,8 @@ async fn complete_unban_targets(
         tracing::error!(%event_id, outcome = record.outcome.as_str(),
             "event outcome recording deadline elapsed; admission evidence is retained");
     }
-    // Whatever that write did, a controller that lost the fence meanwhile
-    // neither answers nor audits a refusal.
     turn.ensure()?;
-    Ok((ids, failure))
+    Ok((record.outcome_mitigation_ids, failure))
 }
 
 /// A `mode: corroborating` source must never create a mitigation by itself (ADR 021).
@@ -2081,6 +2187,8 @@ type BanPolicy = (
 #[derive(Default)]
 struct BanTrace {
     event: Option<AttackEvent>,
+    wait_until: Option<tokio::time::Instant>,
+    waiting_for_withdrawal: bool,
     stored: bool,
     /// The guardrail label of a detector prefix refusal before storage.
     refusal: Option<String>,
@@ -2113,7 +2221,7 @@ pub(crate) async fn handle_ban(
     grant: &crate::api::auth::SourceGrant,
     input: AttackEventInput,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
-    handle_ban_with_adapter(state, grant, input, BanMapping::Direct).await
+    handle_ban_with_adapter(state, grant, input, BanMapping::Direct, &mut None).await
 }
 
 /// Scoring inputs captured before waiting for the lifecycle lock.
@@ -2155,36 +2263,55 @@ async fn handle_ban_with_adapter(
     grant: &crate::api::auth::SourceGrant,
     mut input: AttackEventInput,
     adapter: BanMapping<'_>,
+    wait_until: &mut Option<tokio::time::Instant>,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     input.source = grant.source().to_string();
     // One turn for every rule of this event, begun before its first read.
     let turn = state.fence.begin_turn().map_err(AppError)?;
-    // Keep dedup, admission and the final outcome under one lifecycle lock.
-    let mitigation_guard = state.mitigation_lock.lock().await;
+    let mut mitigation_guard = state.mitigation_lock.lock().await;
     turn.ensure().map_err(AppError)?;
-    // One 5 s database budget across all reads, correlation, event insert,
-    // admissions and extensions; reserve 1 s for blackhole add audit and the
-    // final outcome write (ADR 038).
-    let repo = state
-        .repo
-        .clone()
-        .for_lifecycle(crate::db::DbBudget::new(
-            None,
-            std::time::Duration::from_secs(1),
-        ))
-        .map_err(AppError)?;
-    let mut trace = BanTrace::default();
-    let result = admit_ban(
-        state.clone(),
-        repo.as_ref(),
-        grant,
-        input,
-        adapter,
-        &mut trace,
-        &turn,
-    )
-    .await
-    .map_err(|AppError(error)| AppError(ban_storage_error(error)));
+    let mut input = AttackEvent::from_input(input.validated().map_err(AppError)?);
+    let mut delay = std::time::Duration::from_millis(25);
+    let (repo, mut trace, result) = loop {
+        let repo = state
+            .repo
+            .clone()
+            .for_lifecycle(crate::db::DbBudget::new(
+                None,
+                std::time::Duration::from_secs(1),
+            ))
+            .map_err(AppError)?;
+        let mut trace = BanTrace {
+            wait_until: *wait_until,
+            ..Default::default()
+        };
+        let result = admit_ban(
+            state.clone(),
+            repo.as_ref(),
+            grant,
+            input,
+            &adapter,
+            &mut trace,
+            &turn,
+        )
+        .await
+        .map_err(|AppError(error)| AppError(ban_storage_error(error)));
+        if !trace.waiting_for_withdrawal {
+            break (repo, trace, result);
+        }
+        // A withdrawal needs this lock. Discard this read-only decision and
+        // repeat dedup too: another sender may admit the event in the gap.
+        input = trace.event.take().expect("pending owner has an event");
+        drop(trace);
+        drop(mitigation_guard);
+        // Only the first pending owner starts the request's shared wait.
+        let now = tokio::time::Instant::now();
+        let deadline = *wait_until.get_or_insert_with(|| now + std::time::Duration::from_secs(3));
+        tokio::time::sleep_until(deadline.min(now + delay)).await;
+        delay = (delay * 2).min(std::time::Duration::from_millis(250));
+        mitigation_guard = state.mitigation_lock.lock().await;
+        turn.ensure().map_err(AppError)?;
+    };
     let (Some(event), Some(policy)) = (&trace.event, &trace.policy) else {
         return result;
     };
@@ -2286,7 +2413,14 @@ async fn handle_ban_with_adapter(
         }
         trace.refusal_audits.push(entry);
     }
-    write_refusal_audits(&state, event.event_id, &trace.refusal_audits, &turn).await;
+    write_refusal_audits(
+        &state,
+        event.event_id,
+        &trace.refusal_audits,
+        &turn,
+        tokio::time::Instant::now() + REFUSAL_AUDIT_TIMEOUT,
+    )
+    .await;
     // A committed mitigation, also one already retired, and a committed paused
     // event keep their answer whatever happens to the fence. A refusal, or a
     // decision to do nothing, read in a turn that ended is not this controller's
@@ -2295,7 +2429,10 @@ async fn handle_ban_with_adapter(
         Ok((_, Json(response))) => {
             response.mitigation_ids.is_empty()
                 && !trace.paused
-                && response.status != "outgoing_only"
+                && !matches!(
+                    response.status.as_str(),
+                    "outgoing_only" | "attack_already_ended"
+                )
         }
         Err(AppError(error)) => {
             trace.retired.is_none()
@@ -2446,29 +2583,6 @@ fn ban_failure_rank(error: &PrefixdError) -> u8 {
     }
 }
 
-/// Audit an unban's guardrail or conflict refusal; other errors are not
-/// refusals. A controller whose turn ended refuses nothing.
-async fn audit_refusal(
-    state: &AppState,
-    grant: &crate::api::auth::SourceGrant,
-    event: &AttackEvent,
-    error: &PrefixdError,
-    label: Option<&str>,
-    stored: bool,
-    turn: &Turn,
-) {
-    if turn.ensure().is_err() {
-        return;
-    }
-    let Some(entry) = build_refusal_audit(grant, event, error, label, stored) else {
-        return;
-    };
-    if let Err(audit_error) = state.repo.insert_audit(&entry).await {
-        tracing::error!(event_id = %event.event_id, error = %audit_error,
-            "failed to audit refused event");
-    }
-}
-
 /// The audit entry for a guardrail or conflict refusal of a detector event;
 /// other errors are not refusals. `label` is a detector prefix refusal's
 /// guardrail reason.
@@ -2507,12 +2621,13 @@ async fn write_refusal_audits(
     event_id: Uuid,
     entries: &[crate::observability::AuditEntry],
     turn: &Turn,
+    deadline: tokio::time::Instant,
 ) {
     if entries.is_empty() || turn.ensure().is_err() {
         return;
     }
     let started = tokio::time::Instant::now();
-    let deadline = started + REFUSAL_AUDIT_TIMEOUT;
+    let deadline = deadline.min(started + REFUSAL_AUDIT_TIMEOUT);
     let mut written = 0;
     let write = async {
         let repo = state.repo.clone().for_lifecycle(crate::db::DbBudget::new(
@@ -2596,11 +2711,11 @@ async fn finish_paused_ban(
     ))
 }
 
-fn outgoing_answer(event: AttackEvent) -> (StatusCode, Json<EventResponse>) {
+fn recorded_ban_answer(event: AttackEvent) -> (StatusCode, Json<EventResponse>) {
     let mut response = EventResponse::new(
         event.event_id,
         event.external_event_id,
-        "outgoing_only",
+        event.outcome.outcome.as_str(),
         None,
     );
     response.reason = event.outcome.outcome_reason;
@@ -2611,14 +2726,13 @@ async fn admit_ban(
     state: Arc<AppState>,
     repo: &dyn crate::db::RepositoryTrait,
     grant: &crate::api::auth::SourceGrant,
-    input: AttackEventInput,
-    adapter: BanMapping<'_>,
+    input: AttackEvent,
+    adapter: &BanMapping<'_>,
     trace: &mut BanTrace,
     turn: &Turn,
 ) -> Result<(StatusCode, Json<EventResponse>), AppError> {
     // Every ban path (single, batch, signal adapters) routes through here.
-    let input = input.validated().map_err(AppError)?;
-    // Read once, so a save that lands during the ban applies to the next event.
+    // One policy snapshot per acquisition, including a recheck after a withdrawal.
     // Both guards at once, in the order reload takes them.
     let (snapshot, observers) = {
         let playbooks = state.playbooks.read().await;
@@ -2637,12 +2751,16 @@ async fn admit_ban(
     state.verified_speaker_binding().map_err(AppError)?;
     // The pause state comes with the dedup lookup (ADR 039). An error here is
     // unknown, so nothing is stored and the detector resends.
-    let (automation, previous) = repo
-        .begin_ban_admission(
-            &state.settings.pop,
-            &input.source,
-            input.event_id.as_deref(),
-        )
+    let mut input = input;
+    input.ingested_at = Utc::now();
+    input.ban_admission_pop = Some(state.settings.pop.clone());
+    let crate::db::BanAdmission {
+        control: automation,
+        previous,
+        end,
+        outgoing,
+    } = repo
+        .begin_ban_admission(&state.settings.pop, &input)
         .await
         .map_err(AppError)?;
     let retry = previous.is_some();
@@ -2657,14 +2775,13 @@ async fn admit_ban(
                 "ban event belongs to another POP; retry on its original POP or use a new event ID for a separate admission",
             )));
         }
-        if event.outcome.outcome == EventOutcome::OutgoingOnly {
-            return Ok(outgoing_answer(event));
-        }
-        if !matches!(
+        if matches!(
             event.outcome.outcome,
-            EventOutcome::NotRecorded | EventOutcome::Failed
-        ) || !event.outcome.outcome_mitigation_ids.is_empty()
-        {
+            EventOutcome::OutgoingOnly | EventOutcome::AttackAlreadyEnded
+        ) {
+            return Ok(recorded_ban_answer(event));
+        }
+        if !event.recoverable() {
             crate::observability::metrics::EVENTS_REJECTED
                 .with_label_values(&[input.source.as_str(), "duplicate"])
                 .inc();
@@ -2684,8 +2801,8 @@ async fn admit_ban(
         trace.stored = true;
         event
     } else {
-        let mut event = AttackEvent::from_input(input);
-        event.ban_admission_pop = Some(state.settings.pop.clone());
+        let mut event = input;
+        event.attack_mode = None;
         // ADR 045: without an ID, a replay could open the same attack forever.
         // An outgoing-only report and a paused ban below open none.
         if correlation_config.reports_end(&event.source)
@@ -2737,11 +2854,38 @@ async fn admit_ban(
         ));
     }
     drop(inventory);
+    if let Some(end) = end {
+        if state.is_shutting_down() {
+            return Err(AppError(PrefixdError::ShuttingDown));
+        }
+        event.already_ended();
+        let unban = match end {
+            crate::db::DetectorEnd::Paired(id) => Some(id),
+            crate::db::DetectorEnd::Recorded => None,
+        };
+        let audit = crate::observability::AuditEntry::attack_already_ended(
+            &event,
+            (grant.actor_type(), grant.actor_id()),
+            unban,
+        );
+        // Only this transaction may finalize the original row, including on error.
+        trace.stored = false;
+        repo.store_ended_ban(&event, retry, &audit, Some(turn.held()))
+            .await
+            .map_err(AppError)?;
+        crate::observability::metrics::ATTACK_ALREADY_ENDED.inc();
+        if !retry {
+            crate::observability::metrics::EVENTS_INGESTED
+                .with_label_values(&[&event.source, &event.vector])
+                .inc();
+        }
+        return Ok(recorded_ban_answer(event));
+    }
     trace.observing = observers.filter(|_| is_owned).and_then(|reserved| {
         let now = state.clock.now();
         Observing::begin(reserved, &event, context.as_ref(), correlation_config, now)
     });
-    if !retry && let Some(reason) = event.outgoing_only() {
+    if let Some(reason) = outgoing {
         if state.is_shutting_down() {
             return Err(AppError(PrefixdError::ShuttingDown));
         }
@@ -2768,7 +2912,7 @@ async fn admit_ban(
             None,
             vec![],
         ));
-        return Ok(outgoing_answer(event));
+        return Ok(recorded_ban_answer(event));
     }
     let policy = PolicyEngine::for_detector(playbooks.clone(), &state.settings);
     // Up to the owner reads below, every refusal comes from what was read so far.
@@ -2845,6 +2989,17 @@ async fn admit_ban(
     if let Ok(decision) = &decision {
         for selected in &decision.intents {
             let owner = rule_owner(&state, repo, &selected.intent).await;
+            // Give a queued withdrawal a turn before storage or correlation.
+            // After the wait, admit free siblings and report missing rules.
+            if matches!(owner, Err(PrefixdError::BanAdmissionChanged))
+                && trace
+                    .wait_until
+                    .is_none_or(|end| tokio::time::Instant::now() < end)
+            {
+                turn.ensure().map_err(AppError)?;
+                trace.waiting_for_withdrawal = true;
+                return Err(AppError(PrefixdError::BanAdmissionChanged));
+            }
             owners.push(owner.map_err(ban_storage_error));
         }
         if owners.iter().all(Result::is_err) {
@@ -4389,7 +4544,7 @@ fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Resul
         ("q" = Option<String>, Query, description = "Literal case-insensitive substring of IP or event UUID; maximum 256 UTF-8 bytes, no NUL. Empty matches every row."),
         ("source" = Option<String>, Query, description = "Exact case-sensitive source, 1-256 UTF-8 bytes without NUL; omit for every source. All and all are literal identifiers."),
         ("vector" = Option<String>, Query, description = "Exact case-sensitive vector, 1-256 UTF-8 bytes without NUL; omit for every vector."),
-        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
+        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, attack_already_ended, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
         ("attack" = Option<String>, Query, description = "Only open attacks at this controller's POP whose rules are in one of these comma-separated states: all, some, none, unknown; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100, max 1000)"),
         ("cursor" = Option<String>, Query, description = "Opaque e1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
@@ -5562,6 +5717,7 @@ pub async fn ingest_events_batch(
     let mut accepted = 0u32;
     let mut rejected = 0u32;
 
+    let mut wait_until = None;
     for (index, (item, grant)) in items.into_iter().zip(grants).enumerate() {
         let input = match item {
             Ok(input) => input.0,
@@ -5605,7 +5761,16 @@ pub async fn ingest_events_batch(
         let action = input.action.clone();
         let result = match action.as_str() {
             "unban" => handle_unban(state.clone(), &grant, input).await,
-            "ban" => handle_ban(state.clone(), &grant, input).await,
+            "ban" => {
+                handle_ban_with_adapter(
+                    state.clone(),
+                    &grant,
+                    input,
+                    BanMapping::Direct,
+                    &mut wait_until,
+                )
+                .await
+            }
             _ => Err(AppError(PrefixdError::InvalidRequest(
                 "unknown action; expected 'ban' or 'unban'".into(),
             ))),
@@ -9020,6 +9185,82 @@ playbooks:
             assert_eq!(f.repo.count_active_global().await.unwrap(), 1);
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn stuck_withdrawal_admits_free_sibling_after_wait_with_original_inputs() {
+            let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+                .lock()
+                .await;
+            let f = fixture(OperationMode::Enforced, |_, _| {});
+            let seed = fixture_on(
+                f.repo.clone(),
+                f.speaker.clone(),
+                OperationMode::Enforced,
+                |_, books| {
+                    books.playbooks[1].steps[0].rules.truncate(1);
+                },
+            );
+            let first = ban(&seed, event("seed", "udp_amplification", Some(&[53])))
+                .await
+                .unwrap();
+            let rule = get(&f, first.mitigation_ids[0]).await;
+            let request = crate::domain::WithdrawalRequest::new(
+                &rule,
+                false,
+                "operator",
+                "test",
+                "stuck".into(),
+                false,
+            )
+            .unwrap();
+
+            let pause = Arc::new(MockPause::default());
+            *f.repo.after_event_insert.lock().unwrap() = Some(pause.clone());
+            let interrupted = spawn_ban(&f, event("restart", "udp_amplification", Some(&[53])));
+            entered(&pause).await;
+            let original = stored(&f, "restart").await;
+            interrupted.abort();
+            assert!(interrupted.await.unwrap_err().is_cancelled());
+            f.repo.begin_withdrawal(&request, None).await.unwrap();
+
+            let mut changed = event("restart", "udp_flood", None);
+            changed.victim_ip = "203.0.113.11".into();
+            let start = tokio::time::Instant::now();
+            let mut retry = std::pin::pin!(ban(&f, changed.clone()));
+            assert!(futures_util::poll!(&mut retry).is_pending());
+            assert!(f.state.mitigation_lock.try_lock().is_ok());
+            let answer = tokio::time::timeout(Duration::from_secs(4), &mut retry)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                (Duration::from_secs(3)..Duration::from_millis(3100)).contains(&start.elapsed())
+            );
+            assert_eq!(answer.event_id, original.event_id);
+            assert_eq!(
+                outcomes(&answer),
+                [RuleOutcome::Rejected, RuleOutcome::Created]
+            );
+            assert_eq!(
+                answer.rules[0].code,
+                Some(crate::error::ApiErrorCode::BanAdmissionChanged)
+            );
+            assert!(answer.warning.unwrap().contains("missing rules"));
+            let sibling = get(&f, answer.mitigation_ids[0]).await;
+            assert_eq!(sibling.victim_ip, original.victim_ip);
+            assert_eq!(sibling.triggering_event_id, original.event_id);
+            let completed = stored(&f, "restart").await;
+            assert_eq!(completed.ingested_at, original.ingested_at);
+            assert_eq!(
+                completed.outcome.outcome_mitigation_ids,
+                [sibling.mitigation_id]
+            );
+            assert_eq!(
+                duplicate(ban(&f, changed).await.unwrap_err()),
+                completed.outcome
+            );
+            assert_eq!(f.speaker.announced_count().await, 2);
+        }
+
         async fn permanent_first_transient_later(pending_owner: bool) {
             let f = fixture(OperationMode::Enforced, |_, _| {});
             let input = event("mixed-retry", "udp_amplification", Some(&[53]));
@@ -9066,8 +9307,23 @@ playbooks:
                 f.repo.fail_quota_reads.store(true, SeqCst);
                 None
             };
-            let error = ban(&f, input.clone()).await.unwrap_err();
-            assert!(error.status_code().is_server_error(), "{error}");
+            let mut retry = std::pin::pin!(ban(&f, input.clone()));
+            if pending_owner {
+                tokio::time::pause();
+                assert!(futures_util::poll!(&mut retry).is_pending());
+                assert!(f.state.mitigation_lock.try_lock().is_ok());
+                let started = tokio::time::Instant::now();
+                let error = tokio::time::timeout(Duration::from_secs(4), &mut retry)
+                    .await
+                    .expect("pending withdrawal wait must end")
+                    .unwrap_err();
+                assert!(matches!(error, PrefixdError::BanAdmissionChanged));
+                assert!(started.elapsed() >= Duration::from_secs(3));
+                tokio::time::resume();
+            } else {
+                let error = retry.await.unwrap_err();
+                assert!(error.status_code().is_server_error(), "{error}");
+            }
             let failed = stored(&f, "mixed-retry").await;
             assert_eq!(failed.event_id, original.event_id);
             assert_eq!(failed.outcome.outcome, EventOutcome::Failed);

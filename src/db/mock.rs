@@ -391,20 +391,27 @@ impl MockRepository {
         unbans: &HashMap<Uuid, StoredUnban>,
     ) -> Option<(DateTime<Utc>, crate::domain::AttackEnd)> {
         attack.ended.or_else(|| {
-            events
-                .iter()
-                .filter(|unban| {
-                    unban.source == ban.source
-                        && unban.external_event_id == ban.external_event_id
-                        && unban.victim_ip == ban.victim_ip
-                        && unban.ingested_at >= ban.ingested_at - crate::domain::MAX_ATTACK_AGE
-                        && (unbans.get(&unban.event_id)).is_some_and(|stored| {
-                            Some(&stored.pop) == ban.ban_admission_pop.as_ref()
-                        })
-                })
+            Self::own_unban(ban, events, unbans)
                 .map(|unban| (unban.ingested_at, crate::domain::AttackEnd::Unban))
-                .min_by_key(|(at, _)| *at)
         })
+    }
+
+    fn own_unban<'a>(
+        ban: &AttackEvent,
+        events: &'a [AttackEvent],
+        unbans: &HashMap<Uuid, StoredUnban>,
+    ) -> Option<&'a AttackEvent> {
+        events
+            .iter()
+            .filter(|unban| {
+                unban.source == ban.source
+                    && unban.external_event_id == ban.external_event_id
+                    && unban.victim_ip == ban.victim_ip
+                    && unban.ingested_at >= ban.ingested_at - crate::domain::MAX_ATTACK_AGE
+                    && (unbans.get(&unban.event_id))
+                        .is_some_and(|stored| Some(&stored.pop) == ban.ban_admission_pop.as_ref())
+            })
+            .min_by_key(|unban| unban.ingested_at)
     }
 
     /// End every open attack that `ends` selects.
@@ -1995,14 +2002,67 @@ impl RepositoryTrait for MockRepository {
     async fn begin_ban_admission(
         &self,
         pop: &str,
-        source: &str,
-        external_id: Option<&str>,
-    ) -> Result<(AutomationControl, Option<AttackEvent>)> {
-        let previous = match external_id {
-            Some(id) => self.find_ban_event_by_external_id(source, id).await?,
+        input: &AttackEvent,
+    ) -> Result<super::BanAdmission> {
+        use super::DetectorEnd;
+        let previous = match input.external_event_id.as_deref() {
+            Some(id) => {
+                self.find_ban_event_by_external_id(&input.source, id)
+                    .await?
+            }
             None => None,
         };
-        Ok((self.automation_row(pop), previous))
+        let outgoing = previous.is_none().then(|| input.outgoing_only()).flatten();
+        let mut admission = super::BanAdmission {
+            control: self.automation_row(pop),
+            previous,
+            outgoing,
+            end: None,
+        };
+        if let Some(event) = admission.candidate(input) {
+            let events = self.events.lock().unwrap();
+            let unban = Self::own_unban(event, &events, &self.unban_replays.lock().unwrap())
+                .map(|row| row.event_id);
+            admission.end = if let Some(id) = unban {
+                Some(DetectorEnd::Paired(id))
+            } else {
+                self.attacks
+                    .lock()
+                    .unwrap()
+                    .get(&event.event_id)
+                    .and_then(|attack| {
+                        matches!(attack.ended, Some((_, crate::domain::AttackEnd::Unban)))
+                            .then_some(DetectorEnd::Recorded)
+                    })
+            };
+        }
+        Ok(admission)
+    }
+
+    async fn store_ended_ban(
+        &self,
+        event: &AttackEvent,
+        stored: bool,
+        audit: &AuditEntry,
+        fence: Option<crate::fence::HeldEpoch<'_>>,
+    ) -> Result<()> {
+        if let Some((fence, epoch)) = fence {
+            fence.ensure_epoch(epoch)?;
+        }
+        let mut events = self.events.lock().unwrap();
+        if stored {
+            let row = events
+                .iter_mut()
+                .find(|row| row.event_id == event.event_id && row.recoverable())
+                .ok_or(PrefixdError::BanAdmissionChanged)?;
+            row.outcome = event.outcome.clone();
+            row.attack_mode = None;
+            self.attacks.lock().unwrap().remove(&event.event_id);
+        } else {
+            events.push(event.clone());
+        }
+        self.audit.lock().unwrap().push(audit.clone());
+        Ok(())
     }
 
     async fn store_paused_ban(
