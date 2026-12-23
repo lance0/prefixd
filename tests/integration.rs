@@ -13537,17 +13537,28 @@ mod manual_protocol {
                 limit: 10,
                 ..Default::default()
             };
-            for (index, (port, expected_port)) in [
-                (serde_json::json!(0), Some(0_u16)),
-                (serde_json::json!(65535), Some(65535)),
-                (serde_json::json!(-1), None),
-                (serde_json::json!(65536), None),
-                (serde_json::json!(1.5), None),
-                (serde_json::json!("53"), None),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            let cases: Vec<(serde_json::Value, Option<u16>, Option<Vec<u16>>)> = if manual {
+                vec![
+                    (serde_json::json!(0), Some(0), Some(vec![0])),
+                    (serde_json::json!(65535), Some(65535), Some(vec![65535])),
+                    (serde_json::json!(-1), None, None),
+                    (serde_json::json!(65536), None, None),
+                    (serde_json::json!(1.5), None, None),
+                    (serde_json::json!("53"), None, None),
+                ]
+            } else {
+                // Port 0 in a detector report means fragments or unknown, so
+                // the rule is portless while the event keeps the report.
+                vec![
+                    (serde_json::json!(0), Some(0), Some(vec![])),
+                    (serde_json::json!(65535), Some(65535), Some(vec![65535])),
+                    (serde_json::json!(-1), None, None),
+                    (serde_json::json!(65536), None, None),
+                    (serde_json::json!(1.5), None, None),
+                    (serde_json::json!("53"), None, None),
+                ]
+            };
+            for (index, (port, raw_port, expected_ports)) in cases.into_iter().enumerate() {
                 let before = repo
                     .list_mitigations(None, None, None, None, &params)
                     .await
@@ -13586,7 +13597,7 @@ mod manual_protocol {
                     .await
                     .unwrap();
                 let saved_events = repo.list_events(&event_params).await.unwrap();
-                if let Some(port) = expected_port {
+                if let Some(ports) = expected_ports {
                     assert_eq!(
                         response.status(),
                         if manual {
@@ -13601,16 +13612,17 @@ mod manual_protocol {
                         before_events.len() + usize::from(!manual)
                     );
                     if !manual {
+                        let raw = raw_port.unwrap();
                         assert!(
                             saved_events
                                 .iter()
-                                .any(|event| event.top_dst_ports() == [port])
+                                .any(|event| event.top_dst_ports() == [raw])
                         );
                     }
                     assert!(
                         saved
                             .iter()
-                            .any(|mitigation| mitigation.match_criteria.dst_ports == [port])
+                            .any(|mitigation| mitigation.match_criteria.dst_ports == ports)
                     );
                     assert!(
                         speaker
@@ -13619,7 +13631,7 @@ mod manual_protocol {
                             .await
                             .unwrap()
                             .iter()
-                            .any(|rule| rule.nlri.dst_ports == [port])
+                            .any(|rule| rule.nlri.dst_ports == ports)
                     );
                     assert_eq!(speaker.mutations.load(SeqCst), mutations + 1);
                 } else {
@@ -14869,6 +14881,319 @@ async fn test_openapi_creation_outcome_is_optional_and_manual_accepted_is_docume
                 "schema={name}"
             );
         }
+    }
+}
+
+mod port_zero_reports {
+    use super::*;
+    use prefixd::config::{EventScope, PlaybookMode};
+    use serde_json::{Value, json};
+
+    fn app_settings() -> Settings {
+        let mut settings = test_settings();
+        settings.mode = prefixd::config::OperationMode::Enforced;
+        let mut adapter = super::basic_webhook_adapter("ports");
+        adapter.fields.top_dst_ports = Some("$.ports".into());
+        settings.correlation.webhook_adapters = vec![adapter];
+        settings
+    }
+
+    fn app_with(
+        settings: Settings,
+        playbooks: Playbooks,
+        inventory: Inventory,
+    ) -> (axum::Router, Arc<MockRepository>, Arc<MockAnnouncer>) {
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(MockAnnouncer::new());
+        let state = AppState::new(
+            settings,
+            inventory,
+            playbooks,
+            repo.clone(),
+            speaker.clone(),
+            ".".into(),
+        )
+        .unwrap();
+        (create_test_router(state), repo, speaker)
+    }
+
+    async fn call(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json");
+        if body.is_none() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                builder
+                    .body(Body::from(body.map_or_else(String::new, |b| b.to_string())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    fn ban(id: &str, victim: &str, ports: &[u16]) -> Value {
+        json!({
+            "event_id": id, "timestamp": "2026-12-23T00:00:00Z", "source": "fastnetmon",
+            "victim_ip": victim, "vector": "udp_flood", "pps": 50000, "bps": 100000000,
+            "top_dst_ports": ports, "confidence": 0.9
+        })
+    }
+
+    async fn stored(repo: &MockRepository, event_id: &str) -> prefixd::domain::AttackEvent {
+        repo.list_events(&prefixd::db::ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.event_id.to_string() == event_id)
+        .unwrap()
+    }
+
+    async fn assert_fragment_gap(repo: &MockRepository, event_id: &str, ports: &[u16]) {
+        let event = stored(repo, event_id).await;
+        assert_eq!(event.top_dst_ports(), ports);
+        let reason = event.outcome.outcome_reason.as_deref().unwrap_or_default();
+        assert!(
+            reason.contains("fragments were reported as port 0"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("do not cover non-first fragments"),
+            "{reason}"
+        );
+        let coverage = event.outcome.port_coverage.as_ref().unwrap();
+        assert!(coverage.fragments_reported);
+        assert!(
+            coverage.omitted.is_empty()
+                && coverage.refused.is_empty()
+                && coverage.unknown.is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn port_zero_is_filtered_on_single_batch_and_webhook_ingest() {
+        let (app, repo, _speaker) = app_with(app_settings(), test_playbooks(), test_inventory());
+        // A report containing only port 0 behaves like no reported ports, while
+        // the stored event keeps the report.
+        let (status, answer) = call(
+            &app,
+            "POST",
+            "/v1/events",
+            Some(ban("zero", "203.0.113.12", &[0])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(answer["rules"][0]["scope"]["dst_ports"], json!([]));
+        assert!(answer["warning"].is_null(), "{answer}");
+        let zero_event = stored(&repo, answer["event_id"].as_str().unwrap()).await;
+        assert_eq!(zero_event.top_dst_ports(), [0]);
+        assert!(zero_event.outcome.port_coverage.is_none());
+        let (status, none) = call(
+            &app,
+            "POST",
+            "/v1/events",
+            Some(ban("none", "203.0.113.12", &[])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{none}");
+        assert_eq!(answer["rules"][0]["scope"], none["rules"][0]["scope"]);
+
+        let routes = [
+            (
+                "single",
+                "/v1/events",
+                ban("single", "203.0.113.12", &[0, 4500]),
+                None,
+            ),
+            (
+                "batch",
+                "/v1/events/batch",
+                json!({"events": [ban("batch", "203.0.113.12", &[0, 4500])]}),
+                Some("results"),
+            ),
+            (
+                "webhook",
+                "/v1/signals/webhook/ports",
+                json!({"id": "webhook", "ip": "203.0.113.12", "vector": "udp_flood",
+                       "ports": [0, 4500], "score": 0.9}),
+                Some("results"),
+            ),
+        ];
+        for (name, uri, body, list) in routes {
+            let (status, answer) = call(&app, "POST", uri, Some(body)).await;
+            assert!(status.is_success(), "{name}: {answer}");
+            let result = match list {
+                Some(list) => &answer[list][0],
+                None => &answer,
+            };
+            assert_eq!(
+                result["rules"].as_array().unwrap().len(),
+                1,
+                "{name}: {result}"
+            );
+            assert_eq!(
+                result["rules"][0]["scope"]["dst_ports"],
+                json!([4500]),
+                "{name}: {result}"
+            );
+            assert!(
+                result["warning"]
+                    .as_str()
+                    .unwrap()
+                    .contains("fragments were reported as port 0"),
+                "{name}: {result}"
+            );
+            let event_id = result["event_id"].as_str().unwrap();
+            assert_fragment_gap(&repo, event_id, &[0, 4500]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn discard_refuses_port_zero_like_no_ports_and_prefix_police_covers_it() {
+        let mut playbooks = test_playbooks();
+        playbooks.playbooks[0].steps[0].action = Some(PlaybookAction::Discard);
+        playbooks.playbooks[0].steps[0].rate_bps = None;
+        let (app, _repo, _speaker) = app_with(app_settings(), playbooks, test_inventory());
+        for ports in [vec![0], vec![], vec![0, 0]] {
+            let (status, answer) = call(
+                &app,
+                "POST",
+                "/v1/events",
+                Some(ban("discard", "203.0.113.12", &ports)),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{ports:?}: {answer}"
+            );
+            assert_eq!(
+                answer["code"], "destination_ports_required",
+                "{ports:?}: {answer}"
+            );
+        }
+
+        let mut settings = app_settings();
+        settings.guardrails.allow_detector_prefix = true;
+        settings.guardrails.detector_prefix_sources = vec!["fastnetmon".into()];
+        settings.guardrails.dst_prefix_minlen = 24;
+        let mut playbooks = test_playbooks();
+        let book = &mut playbooks.playbooks[0];
+        book.name = "carpet_police".into();
+        book.match_criteria.scope = EventScope::Prefix;
+        book.match_criteria.require_top_ports = false;
+        let (app, repo, _speaker) = app_with(settings, playbooks, test_inventory());
+        let (status, zero) = call(
+            &app,
+            "POST",
+            "/v1/events",
+            Some(ban("prefix-zero", "203.0.113.0/24", &[0])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{zero}");
+        let (status, none) = call(
+            &app,
+            "POST",
+            "/v1/events",
+            Some(ban("prefix-none", "203.0.113.0/24", &[])),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{none}");
+        assert_eq!(zero["rules"][0]["scope"], none["rules"][0]["scope"]);
+        assert_eq!(zero["rules"][0]["scope"]["dst_ports"], json!([]));
+        assert_eq!(
+            stored(&repo, zero["event_id"].as_str().unwrap())
+                .await
+                .top_dst_ports(),
+            [0]
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_and_observing_playbook_filter_port_zero_the_same_way() {
+        let mut observing = test_playbooks().playbooks.remove(0);
+        observing.name = "observe_discard".into();
+        observing.mode = Some(PlaybookMode::Observe);
+        observing.steps[0].action = Some(PlaybookAction::Discard);
+        observing.steps[0].rate_bps = None;
+        let enforced = test_playbooks().playbooks.remove(0);
+        let settings = app_settings();
+        let (app, _repo, _speaker) = app_with(
+            settings,
+            Playbooks {
+                playbooks: vec![observing, enforced],
+            },
+            test_inventory(),
+        );
+        let preview = async |ports: &[u16]| {
+            call(
+                &app,
+                "POST",
+                "/v1/events/preview",
+                Some(json!({
+                    "event": {
+                        "source": "fastnetmon", "victim_ip": "203.0.113.12",
+                        "vector": "udp_flood", "top_dst_ports": ports, "confidence": 0.9
+                    },
+                    "policy": {"kind": "loaded"}
+                })),
+            )
+            .await
+        };
+        let (status, zero) = preview(&[0]).await;
+        assert_eq!(status, StatusCode::OK, "{zero}");
+        let (status, none) = preview(&[]).await;
+        assert_eq!(status, StatusCode::OK, "{none}");
+        assert_eq!(zero["policy"]["rules"], none["policy"]["rules"]);
+        assert_eq!(
+            zero["policy"]["rules"][0]["match_criteria"]["dst_ports"],
+            json!([])
+        );
+        assert_eq!(
+            zero["policy"]["observed"][0]["code"],
+            "destination_ports_required"
+        );
+        assert_eq!(
+            zero["policy"]["observed"][0]["code"],
+            none["policy"]["observed"][0]["code"]
+        );
+
+        let (status, fragments) = preview(&[0, 4500]).await;
+        assert_eq!(status, StatusCode::OK, "{fragments}");
+        assert_eq!(
+            fragments["policy"]["rules"][0]["match_criteria"]["dst_ports"],
+            json!([4500])
+        );
+        assert_eq!(fragments["policy"]["fragments_reported"], json!(true));
+        assert_eq!(fragments["policy"]["observed"][0]["status"], "selected");
+        assert_eq!(
+            fragments["policy"]["observed"][0]["rules"][0]["match_criteria"]["dst_ports"],
+            json!([4500])
+        );
+        assert_eq!(
+            fragments["policy"]["observed"][0]["fragments_reported"],
+            json!(true)
+        );
     }
 }
 

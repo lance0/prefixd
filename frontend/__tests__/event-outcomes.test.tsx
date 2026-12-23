@@ -69,6 +69,22 @@ describe("event outcomes", () => {
     expect(dialog.getAllByText(/^(Omitted by policy|Refused|Unknown \(server error\)):/).map(el => el.textContent)).toEqual(labels)
   })
 
+  it("shows reported fragments as a destination coverage gap", async () => {
+    const events = [{
+      ...rows[0], outcome: "mitigated",
+      port_coverage: { omitted: [], refused: [], unknown: [], fragments_reported: true },
+      outcome_reason: "Controller explanation",
+    }]
+    controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))
+    renderEvents()
+    await screen.findByText("Controller explanation")
+    const [, affected] = screen.getAllByRole("row")
+    expect(within(affected).getByText("Partial port coverage")).toBeVisible()
+    fireEvent.click(within(affected).getByRole("button", { name: "View event details" }))
+    const dialog = within(await screen.findByRole("dialog"))
+    expect(dialog.getByText("Fragments reported as port 0: destination-port rules do not cover non-first fragments")).toBeVisible()
+  })
+
   it.each(["safelisted", "guardrail_rejected", "conflict"] as const)("keeps %s port refusals in the detail only", async outcome => {
     const events = [{ ...rows[1], outcome, port_coverage: { omitted: [], refused: [53], unknown: [] } }]
     controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))

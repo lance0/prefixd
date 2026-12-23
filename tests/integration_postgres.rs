@@ -13703,8 +13703,18 @@ mod destination_chunks {
         }
 
         async fn post_event(&self, id: &str, action: &str, ports: &[u16]) -> (StatusCode, Value) {
+            self.post_event_on("203.0.113.10", id, action, ports).await
+        }
+
+        async fn post_event_on(
+            &self,
+            victim: &str,
+            id: &str,
+            action: &str,
+            ports: &[u16],
+        ) -> (StatusCode, Value) {
             let body = json!({"event_id":id,"timestamp":self.clock.now(),"source":"fastnetmon",
-                "victim_ip":"203.0.113.10","vector":"udp_flood","action":action,
+                "victim_ip":victim,"vector":"udp_flood","action":action,
                 "top_dst_ports":ports,"confidence":0.99});
             let response = self
                 .app
@@ -13742,6 +13752,203 @@ mod destination_chunks {
         let f = Fixture::new(1).await;
         f.event("none", "ban", &[]).await;
         f.assert_coverage("none", Value::Null).await;
+    }
+    #[tokio::test]
+    async fn port_zero_is_filtered_and_stored_as_a_fragment_gap() {
+        let f = Fixture::new(2).await;
+        let portless = f
+            .post_event_on("203.0.113.12", "zero-only", "ban", &[0])
+            .await;
+        assert_eq!(portless.0, StatusCode::ACCEPTED, "{}", portless.1);
+        assert_eq!(portless.1["rules"][0]["scope"]["dst_ports"], json!([]));
+        assert!(portless.1["warning"].is_null(), "{}", portless.1);
+        let (reported, coverage): (String, Option<Value>) = sqlx::query_as(
+            "SELECT top_dst_ports_json, port_coverage FROM events WHERE external_event_id = 'zero-only'",
+        )
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(reported, "[0]");
+        assert_eq!(coverage, None);
+        let empty = f
+            .post_event_on("203.0.113.12", "no-ports", "ban", &[])
+            .await;
+        assert_eq!(empty.0, StatusCode::ACCEPTED, "{}", empty.1);
+        assert_eq!(
+            portless.1["rules"][0]["scope"],
+            empty.1["rules"][0]["scope"]
+        );
+
+        let fragments = f
+            .post_event_on("203.0.113.12", "fragments", "ban", &[0, 4500])
+            .await;
+        assert_eq!(fragments.0, StatusCode::ACCEPTED, "{}", fragments.1);
+        assert_eq!(fragments.1["rules"][0]["scope"]["dst_ports"], json!([4500]));
+        assert!(
+            fragments.1["warning"]
+                .as_str()
+                .unwrap()
+                .contains("fragments were reported as port 0"),
+            "{}",
+            fragments.1
+        );
+        let expected = json!({
+            "omitted": [], "refused": [], "unknown": [], "fragments_reported": true
+        });
+        let (reported, outcome, reason, coverage): (String, String, String, Option<Value>) =
+            sqlx::query_as(
+                "SELECT top_dst_ports_json, outcome, outcome_reason, port_coverage
+                 FROM events WHERE external_event_id = 'fragments'",
+            )
+            .fetch_one(&f.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(reported, "[0,4500]");
+        assert_eq!(outcome, "mitigated");
+        assert!(
+            reason.contains("fragments were reported as port 0"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("do not cover non-first fragments"),
+            "{reason}"
+        );
+        assert_eq!(coverage, Some(expected.clone()));
+        let listed = f
+            .app
+            .clone()
+            .oneshot(Request::get("/v1/events").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = creation_json(listed).await;
+        let event = body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["external_event_id"] == "fragments")
+            .unwrap();
+        assert_eq!(event["top_dst_ports_json"], "[0,4500]");
+        assert_eq!(event["port_coverage"], expected);
+        let rules = f.speaker.list_active().await.unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().all(|rule| !rule.nlri.dst_ports.contains(&0)));
+    }
+
+    #[tokio::test]
+    async fn legacy_port_zero_rules_still_expire_and_withdraw_unchanged() {
+        use prefixd::domain::{Mitigation, MitigationIntent, mitigation_rule};
+        use prefixd::scheduler::ReconciliationLoop;
+
+        let f = Fixture::new(4).await;
+        let now = f.clock.now();
+        let intent = |prefix: &str, ttl_seconds: u32| MitigationIntent {
+            event_id: uuid::Uuid::new_v4(),
+            customer_id: Some("cust_integration".into()),
+            service_id: None,
+            pop: "test-pop".into(),
+            match_criteria: prefixd::domain::MatchCriteria {
+                dst_prefix: prefix.into(),
+                protocol: Some(17),
+                dst_ports: vec![0],
+                ..Default::default()
+            },
+            action_type: prefixd::domain::ActionType::Police,
+            action_params: prefixd::domain::ActionParams {
+                rate_bps: Some(10_000_000),
+                ..Default::default()
+            },
+            ttl_seconds,
+            unban_hold_seconds: 0,
+            reason: "legacy port zero rule".into(),
+        };
+        let start = now - chrono::Duration::seconds(120);
+        let mut expired = Mitigation::from_intent_at(
+            intent("203.0.113.12/32", 60),
+            "203.0.113.12".into(),
+            prefixd::domain::AttackVector::UdpFlood,
+            start,
+        );
+        expired.activate_at(start);
+        expired.origin_mode = Some(OperationMode::Enforced);
+        f.db.repo.insert_mitigation(&expired).await.unwrap();
+        f.speaker
+            .announce(
+                &mitigation_rule(&expired).unwrap(),
+                common::authority::auth(),
+            )
+            .await
+            .unwrap();
+        let reconciler = ReconciliationLoop::new(
+            f.db.repo.clone(),
+            f.speaker.clone(),
+            30,
+            false,
+            common::authority::fence(),
+        )
+        .with_clock(f.clock.clone());
+        reconciler.reconcile().await.unwrap();
+        let stored =
+            f.db.repo
+                .get_mitigation(expired.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.status, MitigationStatus::Expired);
+        assert_eq!(stored.match_criteria.dst_ports, [0]);
+        assert!(
+            !f.speaker
+                .list_active()
+                .await
+                .unwrap()
+                .iter()
+                .any(|rule| rule.nlri.dst_prefix == "203.0.113.12/32")
+        );
+
+        let mut active = Mitigation::from_intent_at(
+            intent("203.0.113.13/32", 600),
+            "203.0.113.13".into(),
+            prefixd::domain::AttackVector::UdpFlood,
+            now,
+        );
+        active.activate_at(now);
+        active.origin_mode = Some(OperationMode::Enforced);
+        f.db.repo.insert_mitigation(&active).await.unwrap();
+        let rule = mitigation_rule(&active).unwrap();
+        f.speaker
+            .announce(&rule, common::authority::auth())
+            .await
+            .unwrap();
+        let response = f
+            .app
+            .clone()
+            .oneshot(
+                Request::post(format!("/v1/mitigations/{}/withdraw", active.mitigation_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"operator_id":"operator","reason":"withdraw legacy port zero"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored =
+            f.db.repo
+                .get_mitigation(active.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.status, MitigationStatus::Withdrawn);
+        assert_eq!(stored.match_criteria.dst_ports, [0]);
+        assert!(
+            !f.speaker
+                .list_active()
+                .await
+                .unwrap()
+                .iter()
+                .any(|active_rule| active_rule.nlri_hash() == rule.nlri_hash())
+        );
     }
 
     #[tokio::test]

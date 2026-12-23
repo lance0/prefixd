@@ -1,5 +1,19 @@
 # Upgrade Guide
 
+## Destination port 0
+
+Detector reports with `0` in `top_dst_ports` no longer create a rule for
+destination port 0. Flow records use 0 for fragment tails or unknown ports, and
+routers do not match port components against non-first fragments. Policy
+removes 0 before service allowed-port filtering, the eight-port limit and rule
+splitting, so a report of only 0 behaves like no ports: a UDP police step matches
+protocol only, and discard is refused with `destination_ports_required`. The
+stored event keeps the reported list, and `port_coverage.fragments_reported`
+marks a destination-port rule that cannot cover the reported fragments.
+
+Existing rules already made from port 0 are not rewritten or repaired. They
+expire or can be withdrawn normally. Manual rules on port 0 remain allowed.
+
 ## FastNetMon restart retries
 
 On each Community host, replace the script at `notify_script_path` after
