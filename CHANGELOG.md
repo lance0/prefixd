@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Upgrade notes
 
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
-  It adds nullable columns and an index to `events` and blocks writes to that
-  table while the index is built. Upgrade all controllers that share the
+  It adds nullable columns and an index to `events` and blocks that table while
+  the index is built. Upgrade all controllers that share the
   database together. Add `attack.unprotected` to explicit alert filters, and
   remove it from filters and mutes before downgrading.
 - **[Replace the FastNetMon notify script](docs/how-to/upgrading.md#fastnetmon-restart-retries).**

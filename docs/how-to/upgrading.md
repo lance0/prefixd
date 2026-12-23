@@ -9,8 +9,10 @@ change, with the feature on or off.
 
 **Migration.** Migration 035 adds four nullable columns and one partial index to
 `events`. It rewrites no rows, but it reads the table once to build the index
-and blocks writes to `events` meanwhile. LOCKTIME It is one-way: older binaries
-refuse schema 35. Back up first, and upgrade all controllers that share the
+and blocks all other reads and writes of `events` meanwhile. With one million
+events (558 MB) in memory on PostgreSQL 16 that took 0.2 seconds; from a slow
+disk, allow for reading the whole table. It is one-way: older binaries refuse
+schema 35. Back up first, and upgrade all controllers that share the
 database together. To go back, restore the backup using the
 [database downgrade procedure](#database-schema-version-and-downgrade).
 
