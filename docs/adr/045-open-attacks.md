@@ -166,7 +166,10 @@ while acquiring control. A failed lookup stops admission with 503.
 **Known limit.** If the first ban was never stored but its end was, recycling
 its ID for the same destination within a day suppresses the new attack. Use a
 fresh ID for each attack. The Community script uses separate IDs, so its end
-cannot match a late ban. An unmatched total-hostgroup end is not stored;
+cannot match a late ban. An unban with another ID or none shares no lock with the
+ban, so a retry of a failed ban that runs while that unban's COMMIT is still in
+flight can create a rule, which ends at its TTL. Closing this would make every
+unban wait for ban events, which section 3 avoids. An unmatched total-hostgroup end is not stored;
 `fastnetmon-hostgroup` cannot enable the setting until that changes and a live
 pair shows one `attack_uuid`.
 
