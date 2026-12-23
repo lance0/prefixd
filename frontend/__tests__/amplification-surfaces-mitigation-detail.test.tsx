@@ -330,6 +330,31 @@ describe("manual rule dialog", () => {
     expect(JSON.parse(controller.calls("POST", "/v1/mitigations")[0].body ?? "")).toMatchObject({ victim_ip: "203.0.112.0/22", protocol: "udp", dst_ports: [443], action: "police", rate_bps: 8_000_000, ttl_seconds: 300 })
   })
 
+  it("names the source on the panel and page without offering history for any destination", async () => {
+    const source = rule("source", { victim_ip: "any", dst_prefix: "", src_prefix: "198.51.100.0/24" })
+    const name = "198.51.100.0/24 → any"
+    signIn(controller, "credentials", operatorResponse("operator"))
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [source], count: 1, has_more: false, next_cursor: null }))
+    controller.route("GET", "/v1/mitigations/source", () => json(source))
+    const list = renderApp(<RulesView />, { url: "/mitigations?id=source" })
+    expect(await screen.findByRole("heading", { level: 2, name })).toBeVisible()
+    expect(screen.queryByRole("link", { name: "History of this address" })).toBeNull()
+    list.unmount()
+    renderApp(<Suspense><MitigationDetailPage params={Promise.resolve({ id: "source" })} /></Suspense>, { url: "/mitigations/source" })
+    expect(await screen.findByRole("heading", { level: 1, name })).toBeVisible()
+  })
+
+  it("explains viewer access on Rules and in details while keeping host history available", async () => {
+    signIn(controller, "credentials", operatorResponse("viewer"))
+    controller.route("GET", `/v1/mitigations/${sourcePortRule.mitigation_id}`, () => json(sourcePortRule))
+    renderApp(<RulesView />, { url: "/mitigations" })
+    expect(await screen.findByText(/Only an operator or admin can add or change rules/)).toBeVisible()
+    fireEvent.click(itemButton(sourcePortRule.mitigation_id))
+    expect(await screen.findByText("Only an operator or admin can change this rule.")).toBeVisible()
+    expect(screen.getByRole("link", { name: "History of this address" })).toHaveAttribute("href", "/ip-history?ip=203.0.113.10")
+    expect(screen.queryByRole("button", { name: "Withdraw" })).toBeNull()
+  })
+
   it("keeps subnet list links and incident reports on the exact CIDR", async () => {
     const subnetRule = rule("cidr-rule", { victim_ip: "203.0.112.0/22", dst_prefix: "203.0.112.0/22", dst_ports: [443] })
     controller.route("GET", "/v1/mitigations", () => json({ mitigations: [subnetRule], count: 1, has_more: false, next_cursor: null }))
@@ -337,7 +362,7 @@ describe("manual rule dialog", () => {
     const list = renderApp(<RulesView />, { url: "/mitigations" })
     await waitFor(() => expect(itemIds()).toEqual(["cidr-rule"]))
     fireEvent.click(itemButton("cidr-rule"))
-    // No address of its own, so no history: the link goes to the rule.
+    expect(screen.queryByRole("link", { name: "History of this address" })).toBeNull()
     expect(await screen.findByRole("link", { name: "Open the full page" })).toHaveAttribute("href", "/mitigations/cidr-rule")
     expect(document.querySelector('a[href*="ip-history?ip=203.0"]')).toBeNull()
     list.unmount()

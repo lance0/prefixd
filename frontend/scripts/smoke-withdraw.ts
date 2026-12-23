@@ -221,7 +221,8 @@ async function run() {
   assert.equal(entry.actor_type, "operator")
   assert.equal(entry.actor_id, username)
   assert.equal(entry.details.reason, `${username}: ${reason}`)
-  assert.match(entry.details.operation_id ?? "", uuid)
+  assert.ok(entry.details.operation_id, "a requested withdrawal must have an operation ID")
+  assert.match(entry.details.operation_id, uuid)
   await save("audit.json", {
     audit_id: entry.audit_id, timestamp: entry.timestamp, actor_type: entry.actor_type,
     actor_id: entry.actor_id, action: entry.action, target_type: entry.target_type,

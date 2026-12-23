@@ -26,8 +26,9 @@ describe("manual destination parsing", () => {
     expect(parseDestination(input)).toBeNull()
   })
 
-  it("keeps CIDRs on mitigation details and bare hosts on IP history", () => {
-    expect(mitigationTargetHref({ victim_ip: "203.0.112.0/22", mitigation_id: "rule" })).toBe("/mitigations/rule")
-    expect(mitigationTargetHref({ victim_ip: "203.0.113.10", mitigation_id: "rule" })).toBe("/ip-history?ip=203.0.113.10")
+  it("links only single destinations to address history", () => {
+    expect(mitigationTargetHref({ victim_ip: "203.0.112.0/22" })).toBeNull()
+    expect(mitigationTargetHref({ victim_ip: "any" })).toBeNull()
+    expect(mitigationTargetHref({ victim_ip: "203.0.113.10" })).toBe("/ip-history?ip=203.0.113.10")
   })
 })

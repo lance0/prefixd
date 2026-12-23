@@ -21,7 +21,7 @@ import { addSafelist, apiErrorMessage, getSafelistFresh, removeSafelist, request
 import { controllerNow } from "@/lib/controller-clock"
 import { parseNetwork, widthOf, withoutMapping, type Network } from "@/lib/destination"
 import { effectsOf, protectionOf } from "@/lib/safelist"
-import { actionWords } from "@/lib/rule-row"
+import { actionWords, ruleAddress } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 
 const TITLE = { title: "Protected addresses", note: "Addresses that must never get a rule, such as routers and other parts of the network itself. In the API and the files this is the safelist." }
@@ -58,7 +58,7 @@ function SavedNotice({ saved: { prefix, withdrawn, warning } }: { saved: Saved }
 function RuleLinks({ rules }: { rules: Mitigation[] }) {
   return (
     <ul className="mt-0.5">
-      {rules.slice(0, 3).map((rule) => <li key={rule.mitigation_id}><Link href={`/mitigations/${rule.mitigation_id}`} target="_blank" className={`${MONO} wrap-anywhere ${LINK}`}>{rule.victim_ip === "any" ? `${rule.src_prefix} → any` : rule.victim_ip}<span className="sr-only"> (opens in a new tab)</span></Link> <span className="text-muted-foreground">{actionWords(rule)}</span></li>)}
+      {rules.slice(0, 3).map((rule) => <li key={rule.mitigation_id}><Link href={`/mitigations/${rule.mitigation_id}`} target="_blank" className={`${MONO} wrap-anywhere ${LINK}`}>{ruleAddress(rule)}<span className="sr-only"> (opens in a new tab)</span></Link> <span className="text-muted-foreground">{actionWords(rule)}</span></li>)}
       {rules.length > 3 ? <li className="text-muted-foreground">and {number(rules.length - 3)} more</li> : null}
     </ul>
   )
