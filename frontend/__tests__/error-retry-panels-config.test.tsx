@@ -1,9 +1,7 @@
 import { describe, it } from "vitest"
 import type { ReactElement } from "react"
+import CorrelationPage from "@/app/(dashboard)/correlation/page"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
-import { CacheTab } from "@/components/dashboard/correlation/cache-tab"
-import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
-import { SignalsTab } from "@/components/dashboard/correlation/signals-tab"
 import { useFakeController } from "./support/fake-controller"
 import { installErrorRetryEnvironment, runRetryPanelTest } from "./support/error-retry-panels"
 
@@ -13,9 +11,7 @@ installErrorRetryEnvironment()
 
 const views: [string, number, () => ReactElement, string?][] = [
   ["alerting configuration", 1, () => <AlertingConfigPanel />],
-  ["corroborator cache", 1, () => <CacheTab />],
-  ["correlation settings, adapters and overrides", 3, () => <ConfigTab />],
-  ["signal sources and recent groups", 2, () => <SignalsTab />],
+  ["detectors", 1, () => <CorrelationPage />, "/correlation"],
 ]
 
 describe("a panel whose retry fails again", { timeout: 15_000 }, () => {

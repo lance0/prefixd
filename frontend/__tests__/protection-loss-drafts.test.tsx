@@ -11,6 +11,8 @@ import {
   useFakeController,
 } from "./support/fake-controller"
 import { ALERTING, installConfigDrafts } from "./support/config-drafts"
+import { editDestination } from "./support/detectors"
+import { windowWidth } from "./support/list-page"
 
 const controller = useFakeController()
 
@@ -74,11 +76,11 @@ describe("config draft reload protection loss", () => {
       error: "configuration changed",
       details: { reason: "file_changed" },
     }, 409))
+    windowWidth(1440)
     renderApp(<ConfigPage />, { url: "/config?tab=alerting" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit Slack destination 1" }))
+    await editDestination("slack-1")
     fireEvent.change(screen.getByLabelText("Channel (legacy only)"), { target: { value: "#mine" } })
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     confirmSaveReview()
     expect(await screen.findByText("This configuration file was edited on disk.")).toBeVisible()
 
