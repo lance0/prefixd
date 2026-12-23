@@ -117,6 +117,26 @@ it("discards an in-flight test result when configuration is saved", async () => 
 })
 
 describe("alerting panel options", () => {
+  it.each(["event.not_owned", "event.outgoing_only"])("adds %s globally and removes it from an explicit destination filter", async (event) => {
+    const saved = [{ ...destinations[0]!, events: ["mitigation.expired", event] }]
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: saved, events: ["mitigation.created"], revision: "alerting-rev-1" }))
+    controller.route("PUT", "/v1/config/alerting", () => json({ destinations: saved, events: [], revision: "alerting-rev-2" }))
+    renderApp(<AlertingConfigPanel />)
+    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+    fireEvent.click(screen.getByRole("checkbox", { name: event }))
+    fireEvent.click(screen.getByRole("button", { name: "Edit PagerDuty destination 1" }))
+    const filters = within(screen.getByRole("group", { name: "Per-Destination Events" }))
+    const toggle = filters.getByRole("checkbox", { name: event })
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
+    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0]!.body))
+    expect(body.events).toEqual(["mitigation.created", event])
+    expect(body.destinations[0].events).toEqual(["mitigation.expired"])
+  })
+
   it("offers only the events prefixd sends", async () => {
     controller.route("GET", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-1" }))
     renderApp(<AlertingConfigPanel />)
