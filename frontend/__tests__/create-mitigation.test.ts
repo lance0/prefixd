@@ -19,7 +19,7 @@ function parsePorts(input: string): number[] | null {
   const parts = input.split(",").map((s) => s.trim())
   const parsed = parts.map(Number)
 
-  if (parsed.some((n) => isNaN(n) || n < 1 || n > 65535)) return null
+  if (parsed.some((n) => Number.isNaN(n) || n < 1 || n > 65535)) return null
 
   if (parsed.length > 8) return null
 

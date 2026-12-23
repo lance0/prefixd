@@ -698,7 +698,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     setPendingPreview(undefined)
     const generation = ++admissionGeneration.current
     const vpn = form.sourceOnly || scopeName !== "global"
-    let preview: FlowSpecAdmissionPreview | null = null
+    let preview: FlowSpecAdmissionPreview | null
 
     try {
       preview = await requestPreview()

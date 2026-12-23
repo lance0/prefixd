@@ -70,11 +70,13 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
     currentRevision: () => draftRevision.current,
   })
 
+  const { close: closeReview } = review
+
   const invalidateCheck = useCallback(() => {
     checkGeneration.current += 1
     setChecking(false)
-    review.close()
-  }, [review.close])
+    closeReview()
+  }, [closeReview])
 
   useReloadBoundary(invalidateCheck)
   const { data: inventory, isLoading } = useConfigInventory()
@@ -89,8 +91,8 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
     setChecking(false)
 
     // An edit supersedes a save review and its confirmation.
-    review.close()
-  }, [review.close])
+    closeReview()
+  }, [closeReview])
 
   useEffect(() => {
     // A reload or another writer supersedes a running check and its confirmation.

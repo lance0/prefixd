@@ -52,7 +52,7 @@ describe("export evidence card", () => {
     function ChooseTimeZone() {
       const { setTimeZone } = useTimeZone()
 
-      return <button onClick={() => setTimeZone("America/New_York")}>Choose New York</button>
+      return <button type="button" onClick={() => setTimeZone("America/New_York")}>Choose New York</button>
     }
 
     const saved = localStorage.getItem(TIME_ZONE_STORAGE_KEY)

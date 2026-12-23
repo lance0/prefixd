@@ -695,7 +695,7 @@ function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus, source
           {attempt.conflict ? (
             <>
               The earlier request for <strong>{attempt.name}</strong> probably succeeded: its name is already used and its secret is lost.
-              Confirm the token's creator and rotation audit, then revoke it if it is yours before issuing under a new name.
+              Confirm the token&apos;s creator and rotation audit, then revoke it if it is yours before issuing under a new name.
             </>
           ) : (
             <>
