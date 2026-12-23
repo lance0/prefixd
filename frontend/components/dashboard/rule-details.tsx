@@ -174,7 +174,7 @@ export function RuleActions({ row, onChanged, hasKeys = false }: { row: RuleRow;
       {mitigation.dst_prefix ? <Button variant="outline" size="sm" onClick={makeReport}><FileText aria-hidden="true" />Report</Button> : null}
       <IncidentReportDialog
         markdown={report?.markdown ?? null}
-        filename={`incident-${mitigation.victim_ip.replace(/[/:]/g, "-")}-${mitigation.mitigation_id.slice(0, 8)}.md`}
+        filename={`incident-${mitigation.victim_ip.replaceAll(/[/:]/g, "-")}-${mitigation.mitigation_id.slice(0, 8)}.md`}
         open={report !== null}
         onOpenChange={(open) => { if (!open) setReport(null) }}
         loading={report?.loading ?? false}

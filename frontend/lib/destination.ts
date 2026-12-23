@@ -37,7 +37,7 @@ export function parseDestination(value: string): Destination | null {
       const groups = halves.length === 1 ? left : [...left, ...Array(8 - left.length - right.length).fill("0"), ...right]
 
       if (groups.length !== 8) return null
-      bytes = groups.flatMap((group) => [parseInt(group, 16) >> 8, parseInt(group, 16) & 255])
+      bytes = groups.flatMap((group) => [Number.parseInt(group, 16) >> 8, Number.parseInt(group, 16) & 255])
       ipv6 = true
     } catch {
       return null

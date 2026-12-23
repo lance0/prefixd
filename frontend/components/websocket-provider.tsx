@@ -305,15 +305,15 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
               }
             }
           }
-        } catch (e) {
-          console.error("Failed to parse WebSocket message:", e)
+        } catch (error) {
+          console.error("Failed to parse WebSocket message:", error)
         }
       }
 
       ws.onclose = usePolling
       ws.onerror = usePolling
-    } catch (e) {
-      console.error("Failed to create WebSocket:", e)
+    } catch (error) {
+      console.error("Failed to create WebSocket:", error)
       setConnectionState("polling")
       scheduleReconnect()
     }

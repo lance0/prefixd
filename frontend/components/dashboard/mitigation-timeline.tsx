@@ -23,7 +23,7 @@ const ACTION_LABELS = new Map([
 const AUDIT_LIMIT = 1000
 
 function actionLabel(action: string) {
-  return ACTION_LABELS.get(action) ?? action.replace(/_/g, " ")
+  return ACTION_LABELS.get(action) ?? action.replaceAll('_', " ")
 }
 
 function Step({ label, time, now, hollow = false, children }: {

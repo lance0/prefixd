@@ -82,7 +82,7 @@ it("shows no result on draft cards after the saved configuration changes under t
   const app = renderApp(<AlertingConfigPanel />)
   fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
   // Another operator removes PagerDuty while this draft is open.
-  saved = [destinations[1]!]
+  saved = [destinations[1]]
   await act(async () => {
     await app.mutate()("alerting-config")
   })
@@ -183,7 +183,7 @@ describe("alerting panel operational incidents", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
     confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
-    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0]!.body))
+    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0].body))
     expect(body.destinations[0].operations).toBe(true)
     // The other destination is unchanged: no key, not `false`.
     expect(body.destinations[1]).not.toHaveProperty("operations")
@@ -191,7 +191,7 @@ describe("alerting panel operational incidents", () => {
 
   it("shows the opt-in and removes it cleanly when unchecked", async () => {
     // The saved key comes first, so unchecking and checking again moves it to the end.
-    const opted: AlertingDestination[] = [{ operations: true, ...destinations[0]! }, destinations[1]!]
+    const opted: AlertingDestination[] = [{ operations: true, ...destinations[0] }, destinations[1]]
     controller.route("GET", "/v1/config/alerting", () => json({ destinations: opted, events: [], revision: "alerting-rev-1" }))
     controller.route("PUT", "/v1/config/alerting", () => json({ destinations, events: [], revision: "alerting-rev-2" }))
     renderApp(<AlertingConfigPanel />)
@@ -212,13 +212,13 @@ describe("alerting panel operational incidents", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
     confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
-    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0]!.body))
+    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0].body))
     expect(body.destinations[0]).not.toHaveProperty("operations")
   })
 
   it("marks an opted-in destination in the read-only view", async () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
-    const opted: AlertingDestination[] = [{ ...destinations[0]!, operations: true }, destinations[1]!]
+    const opted: AlertingDestination[] = [{ ...destinations[0], operations: true }, destinations[1]]
     controller.route("GET", "/v1/config/alerting", () => json({ destinations: opted, events: [], revision: "alerting-rev-1" }))
     renderApp(<AlertingConfigPanel />)
     await screen.findByText("PagerDuty")

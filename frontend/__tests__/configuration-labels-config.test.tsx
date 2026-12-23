@@ -57,7 +57,7 @@ describe("operator configuration accessible names", () => {
     expect(dialog.getByRole("button", { name: "customer_id" })).toBeVisible()
   })
 
-  const destinations: Array<{ destination: AlertingDestination; label: string; fields: string[] }> = [
+  const destinations: { destination: AlertingDestination; label: string; fields: string[] }[] = [
     { destination: { type: "slack", webhook_url: "***", channel: "#alerts" }, label: "Slack", fields: ["Webhook URL", "Channel (legacy only)"] },
     { destination: { type: "discord", webhook_url: "***" }, label: "Discord", fields: ["Webhook URL"] },
     { destination: { type: "teams", webhook_url: "***" }, label: "Microsoft Teams", fields: ["Webhook URL"] },
@@ -110,7 +110,7 @@ describe("operator configuration accessible names", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
     confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
-    expect(JSON.parse(controller.calls("PUT", "/v1/config/alerting")[0]!.body!)).toEqual({ destinations: [{ ...destinations[0], events_url: "https://example.net/changed" }, destinations[1]], events: [], revision: "alerting-rev-1" })
+    expect(JSON.parse(controller.calls("PUT", "/v1/config/alerting")[0].body!)).toEqual({ destinations: [{ ...destinations[0], events_url: "https://example.net/changed" }, destinations[1]], events: [], revision: "alerting-rev-1" })
   })
 
   it("keeps unsaved matchers and inventory choices across form and YAML switches", async () => {

@@ -1686,10 +1686,10 @@ function admissionCandidate(value: JsonValue | undefined): FlowSpecAdmissionPrev
 
   const scope = value.scope
   const action = value.action
-  const scopeKeys = ["dst_prefix", "src_prefix", "protocol", "dst_ports", "src_ports", "fragment", "packet_length", "scope"]
+  const scopeKeys = new Set(["dst_prefix", "src_prefix", "protocol", "dst_ports", "src_ports", "fragment", "packet_length", "scope"])
 
   // A future match component must not be silently dropped from an operator preview.
-  if (Object.keys(scope).some((key) => !scopeKeys.includes(key)) ||
+  if (Object.keys(scope).some((key) => !scopeKeys.has(key)) ||
     Object.keys(action).some((key) => key !== "action_type" && key !== "rate_bps" && key !== "dscp") ||
     !isText(scope.dst_prefix) || (!scope.dst_prefix && !sourceOnly) ||
     !(scope.src_prefix === undefined || scope.src_prefix === null || isText(scope.src_prefix)) ||
@@ -1807,7 +1807,7 @@ async function previewAdmission(path: string, request: FlowSpecAdmissionRequest)
       method: "POST", credentials: "include", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request), signal,
     })
   } catch (error) {
-    if (signal.aborted) throw new Error(REQUEST_TIMEOUT_READ)
+    if (signal.aborted) throw new Error(REQUEST_TIMEOUT_READ, { cause: error })
     throw error
   }
 
@@ -1902,7 +1902,7 @@ export async function createMitigation(request: CreateFlowSpecRequest): Promise<
       health = await getHealthDetail()
     } catch (error) {
       const reason = error instanceof Error ? apiErrorMessage(error) : "capability check failed"
-      throw new Error(`Could not check source prefix support: ${reason}`)
+      throw new Error(`Could not check source prefix support: ${reason}`, { cause: error })
     }
 
     if (health.speaker?.capabilities.flowspec_match?.source_prefix !== true) {

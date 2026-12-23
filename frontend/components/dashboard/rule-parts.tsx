@@ -91,7 +91,7 @@ export function RuleRate({ row, attack, reportsAreKnown }: { row: RuleRow; attac
 export function Spark({ attack, color, className }: { attack: Attack; color: string; className?: string }) {
   const { times, bps, unrated } = attack
   const top = Math.max(1, ...bps)
-  const whole = Math.max(1, times[times.length - 1] - times[0])
+  const whole = Math.max(1, times.at(-1) - times[0])
   let line = ""
   let fill = ""
 

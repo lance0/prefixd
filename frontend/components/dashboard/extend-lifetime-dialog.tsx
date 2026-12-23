@@ -40,7 +40,7 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
   const timers = object(settings?.timers)
 
   const nonnegativeInteger = (value: JsonValue | undefined) =>
-    Number.isInteger(value) && Number(value) >= 0 ? Number(value) : NaN
+    Number.isInteger(value) && Number(value) >= 0 ? Number(value) : Number.NaN
 
   const minimum = Math.max(1, nonnegativeInteger(guardrails.min_ttl_seconds ?? timers.min_ttl_seconds))
   const sourceOnly = mitigation.dst_prefix === ""
@@ -84,9 +84,9 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
       await refresh()
       toast.success(result.extended ? "Saved lifetime extended" : "Existing expiry already meets the requested lifetime; no change recorded")
       setOpen(false)
-    } catch (cause) {
+    } catch (error_) {
       await refresh()
-      const error = cause instanceof Error ? cause : new Error("Failed to update lifetime")
+      const error = error_ instanceof Error ? error_ : new Error("Failed to update lifetime")
 
       if (requestOutcomeUnknown(error)) {
         setError("Could not confirm the lifetime update; the outcome is unknown. Refresh the mitigation and audit before retrying; the update may have been saved.")

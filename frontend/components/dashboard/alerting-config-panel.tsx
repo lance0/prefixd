@@ -517,8 +517,8 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
           return { saved: true }
         },
       })
-    } catch (e) {
-      const error = e instanceof Error ? e : new Error("Failed to save alerting config")
+    } catch (error_) {
+      const error = error_ instanceof Error ? error_ : new Error("Failed to save alerting config")
 
       toast.error(serverErrors(error).join("; "), { subject: "alerting" })
     }
@@ -534,8 +534,8 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
       const response = await testAlerting()
 
       if (generation === testGeneration.current) setTestResults(response.results)
-    } catch (e) {
-      if (generation === testGeneration.current) setTestError(e instanceof Error ? apiErrorMessage(e) : "Test failed")
+    } catch (error_) {
+      if (generation === testGeneration.current) setTestError(error_ instanceof Error ? apiErrorMessage(error_) : "Test failed")
     } finally {
       setTesting(false)
     }
@@ -664,7 +664,7 @@ export function AlertingConfigPanel({ onDirtyChange }: { onDirtyChange?: (dirty:
   }
 
   // Editable mode
-  const destinations = isEditing ? draft! : readOnlyDestinations
+  const destinations = isEditing ? draft : readOnlyDestinations
   const events = isEditing ? draftEvents! : data.events
 
   return (

@@ -1,4 +1,5 @@
-import { NextRequest, NextResponse } from "next/server"
+import type { NextRequest} from "next/server";
+import { NextResponse } from "next/server"
 
 export const dynamic = "force-dynamic"
 
@@ -13,7 +14,7 @@ function upstreamPath(path: string[], search = ""): string {
 }
 
 // The browser visits these directly, so it needs their redirects and cookies.
-const SSO_ROUTES = ["/v1/auth/oidc/login", "/v1/auth/oidc/callback"]
+const SSO_ROUTES = new Set(["/v1/auth/oidc/login", "/v1/auth/oidc/callback"])
 
 const KNOWN_ERRORS = [
   "ECONNREFUSED", "ECONNRESET", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "EPIPE", "ETIMEDOUT",
@@ -46,7 +47,7 @@ async function proxyRequest(request: NextRequest, path: string) {
     }
 
     const response = await fetch(url, {
-      redirect: SSO_ROUTES.includes(url.pathname) ? "manual" : "follow",
+      redirect: SSO_ROUTES.has(url.pathname) ? "manual" : "follow",
       method: request.method,
       headers,
       body: request.body,
@@ -73,7 +74,7 @@ async function proxyRequest(request: NextRequest, path: string) {
     console.error("Proxy request failed:", error instanceof Error ? errorCode(error) : "unknown")
 
     // A fixed location: nothing from the request is copied into it.
-    if (SSO_ROUTES.includes(path.split("?")[0])) {
+    if (SSO_ROUTES.has(path.split("?")[0])) {
       return new NextResponse(null, {
         status: 303,
         headers: { location: "/login?sso_error=internal_error", "cache-control": "no-store" },

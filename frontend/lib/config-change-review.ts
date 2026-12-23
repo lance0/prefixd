@@ -12,7 +12,7 @@ type ReviewDestination = AlertingDestination & { _id?: string; _source?: number 
 
 type AlertingReview = { destinations: ReviewDestination[]; events: string[] }
 
-export type DestinationIds = { before: Array<string | undefined>; after: Array<string | undefined> }
+export type DestinationIds = { before: (string | undefined)[]; after: (string | undefined)[] }
 
 function snapshotJson(value: ConfigSnapshot): JsonValue {
   // SAFETY: configuration snapshots contain only JSON-compatible values.
@@ -26,7 +26,7 @@ function isJsonRecord(value: JsonValue): value is JsonRecord {
 function orderedJson(_key: string, value: JsonValue | undefined): JsonValue | undefined {
   if (value instanceof Object && !Array.isArray(value)) {
     // SAFETY: JSON.stringify supplies JSON-compatible values, so object entries are named fields.
-    const record = value as JsonRecord
+    const record = value
     const ordered: JsonRecord = {}
 
     for (const key of Object.keys(record).sort()) {
@@ -92,8 +92,8 @@ function normalizeReviewPair(left: JsonValue, right: JsonValue, options: Normali
     for (const key of keys) {
       const before = left[key]
       const after = right[key]
-      const hasLeft = Object.prototype.hasOwnProperty.call(left, key) && before !== undefined
-      const hasRight = Object.prototype.hasOwnProperty.call(right, key) && after !== undefined
+      const hasLeft = Object.hasOwn(left, key) && before !== undefined
+      const hasRight = Object.hasOwn(right, key) && after !== undefined
 
       if (!hasLeft && !hasRight) continue
 
@@ -276,7 +276,7 @@ function changedSecrets(before: AlertingDestination, after: AlertingDestination)
 
 function compareDestinations(before: ReviewDestination[], after: ReviewDestination[], ids?: DestinationIds) {
   const beforeUsed = new Set<number>()
-  const pairs: Array<{ beforeIndex: number; afterIndex: number }> = []
+  const pairs: { beforeIndex: number; afterIndex: number }[] = []
 
   if (ids) {
     const beforeById = new Map<string, number>()
@@ -319,8 +319,8 @@ function compareDestinations(before: ReviewDestination[], after: ReviewDestinati
     }
   }
 
-  const added: Array<{ dest: ReviewDestination; index: number }> = []
-  const removed: Array<{ dest: ReviewDestination; index: number }> = []
+  const added: { dest: ReviewDestination; index: number }[] = []
+  const removed: { dest: ReviewDestination; index: number }[] = []
 
   for (const [index, dest] of after.entries()) {
     if (!pairs.some((pair) => pair.afterIndex === index)) added.push({ dest, index })

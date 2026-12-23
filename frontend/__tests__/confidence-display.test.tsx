@@ -38,7 +38,7 @@ beforeEach(() => {
 describe("confidence fraction formatting", () => {
   it.each([
     [undefined, "Unavailable"], [null, "Unavailable"],
-    [NaN, "Invalid"], [Infinity, "Invalid"], [-Infinity, "Invalid"],
+    [Number.NaN, "Invalid"], [Infinity, "Invalid"], [-Infinity, "Invalid"],
     [-0.1, "Invalid"], [1.1, "Invalid"],
     [0, "0%"], [0.499, "50%"], [0.5, "50%"], [0.799, "80%"],
     [0.8, "80%"], [0.95, "95%"], [1, "100%"],
@@ -56,7 +56,7 @@ describe("confidence fraction formatting", () => {
     expect(screen.getByText(formatConfidence(value))).toBeInTheDocument()
   })
 
-  it.each([undefined, null, NaN, Infinity, -0.1, 1.1])("does not draw a zero bar for unavailable or invalid %s", (value) => {
+  it.each([undefined, null, Number.NaN, Infinity, -0.1, 1.1])("does not draw a zero bar for unavailable or invalid %s", (value) => {
     render(<ConfidenceBar value={value} />)
     expect(screen.queryByRole("meter")).not.toBeInTheDocument()
     expect(screen.getByText(formatConfidence(value))).toBeInTheDocument()
@@ -78,7 +78,7 @@ describe("confidence display callers", () => {
   it.each([
     [0, "0%", "Low"], [0.499, "50%", "Low"], [0.5, "50%", "Medium"],
     [0.799, "80%", "Medium"], [0.8, "80%", "High"], [0.95, "95%", "High"],
-    [1, "100%", "High"], [null, "Unavailable", null], [NaN, "Invalid", null],
+    [1, "100%", "High"], [null, "Unavailable", null], [Number.NaN, "Invalid", null],
   ])("shows detail confidence %s with raw fraction classification", (confidence, label, level) => {
     render(<EventDetailPanel event={{ ...event, confidence }} onClose={vi.fn()} />)
     const confidenceCard = screen.getByText("Confidence").closest<HTMLElement>('[data-slot="card"]')!

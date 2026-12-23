@@ -81,7 +81,7 @@ export function GroupsTab() {
   const { data, error, isLoading, size, setSize, mutate } = useSignalGroupsPaginated(filterParams)
 
   const groups = data ? data.flatMap((page) => page.groups) : []
-  const hasMore = data ? data[data.length - 1]?.has_more ?? false : false
+  const hasMore = data ? data.at(-1)?.has_more ?? false : false
   // A background poll also validates; only a requested page that has not arrived is loading more.
   const isLoadingMore = !error && size > (data?.length ?? 0)
 
@@ -160,7 +160,7 @@ export function GroupsTab() {
                       {group.victim_ip}
                     </Link>
                   </TableCell>
-                  <TableCell className="text-muted-foreground">{group.vector.replace(/_/g, " ")}</TableCell>
+                  <TableCell className="text-muted-foreground">{group.vector.replaceAll('_', " ")}</TableCell>
                   <TableCell numeric>
                     <ConfidenceDisplay confidence={group.derived_confidence} />
                   </TableCell>

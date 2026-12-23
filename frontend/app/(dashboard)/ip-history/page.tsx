@@ -188,7 +188,7 @@ export default function IpHistoryPage() {
                           <>
                             <AlertTriangle className="size-3.5 text-muted-foreground" aria-hidden="true" />
                             <span className="text-sm font-medium">Event</span>
-                            <Tag>{entry.data.vector.replace(/_/g, " ")}</Tag>
+                            <Tag>{entry.data.vector.replaceAll('_', " ")}</Tag>
                           </>
                         ) : (
                           <>
@@ -210,7 +210,7 @@ export default function IpHistoryPage() {
                           </>
                         ) : (
                           <>
-                            {entry.data.vector.replace(/_/g, " ")}
+                            {entry.data.vector.replaceAll('_', " ")}
                             {entry.data.withdrawn_at && <> · withdrawn {formatTime(entry.data.withdrawn_at)}</>}
                           </>
                         )}

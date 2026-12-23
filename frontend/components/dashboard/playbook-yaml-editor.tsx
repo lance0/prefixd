@@ -66,8 +66,8 @@ function parseYaml(text: string): ParsedPlaybooks {
     // SAFETY: CORE_SCHEMA constructs only null, booleans, numbers, strings, sequences and
     // mappings (merge keys only combine mappings); an empty document loads as undefined.
     document = yaml.load(text, { schema: PLAYBOOK_YAML_SCHEMA }) as JsonValue | undefined
-  } catch (e) {
-    return { error: `YAML parse error: ${e instanceof Error ? e.message : String(e)}` }
+  } catch (error) {
+    return { error: `YAML parse error: ${error instanceof Error ? error.message : String(error)}` }
   }
 
   // Only `playbooks` is sent, so any other top-level key would be dropped without a word.
@@ -213,8 +213,8 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
 
     try {
       await onSave(parsed)
-    } catch (e) {
-      setSaveErrors(e instanceof Error ? serverErrors(e) : ["Failed to save playbooks"])
+    } catch (error_) {
+      setSaveErrors(error_ instanceof Error ? serverErrors(error_) : ["Failed to save playbooks"])
     }
   }, [parsed, onSave])
 

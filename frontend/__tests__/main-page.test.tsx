@@ -148,11 +148,11 @@ describe.each(views)("the %s", (view) => {
   it("does not take keys that are typed into a field or a dialog", async () => {
     await open(view)
     await item("203.0.113.1")
-    const field = document.body.appendChild(document.createElement("input"))
+    const field = document.body.append(document.createElement("input"))
     field.focus()
     press("j")
     field.remove()
-    const dialog = document.body.appendChild(document.createElement("div"))
+    const dialog = document.body.append(document.createElement("div"))
     dialog.setAttribute("role", "dialog")
     dialog.setAttribute("data-open", "")
     press("j")

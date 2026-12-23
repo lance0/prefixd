@@ -181,7 +181,7 @@ function validatePlaybooks(playbooks: ConfigPlaybook[]): string[] {
 
       if (
         step.action === "police" &&
-        (!Number.isFinite(step.rate_bps ?? NaN) || !step.rate_bps || step.rate_bps <= 0)
+        (!Number.isFinite(step.rate_bps ?? Number.NaN) || !step.rate_bps || step.rate_bps <= 0)
       ) {
         errors.push(`${sctx}: police action requires rate > 0`)
       }
@@ -520,8 +520,8 @@ export function PlaybookEditor({ playbooks: initialPlaybooks, seed, onDraft, onD
 
     try {
       if ((await onSave(apiDraft)) !== false) setEditingIndex(null)
-    } catch (e) {
-      setRefusal({ draft, errors: e instanceof Error ? serverErrors(e) : ["Failed to save playbooks"] })
+    } catch (error) {
+      setRefusal({ draft, errors: error instanceof Error ? serverErrors(error) : ["Failed to save playbooks"] })
     }
   }, [apiDraft, draft, onSave])
 
