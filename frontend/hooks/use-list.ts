@@ -72,7 +72,7 @@ function keepRows<T extends object>(rows: T[], known: T[], idOf: (row: T) => str
  * asks for all of them at once, so a row that changed or came late is right the next
  * time, wherever it stands. `query` is what the filters ask for, or null to ask for nothing.
  */
-export function useList<T extends object>(source: ListSource<T>, query: object | null): ListState<T> {
+export function useList<T extends object>(source: ListSource<T>, query: object | null): ListState<T> & { interval: number } {
   const { cache } = useSWRConfig()
   const key = query === null ? null : [source.name, "list", JSON.stringify(query)]
   const of = unstable_serialize(key)
@@ -91,14 +91,16 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
   const loaded = () => cache.get(of)?.data as Loaded<T> | undefined
   const sizeOf = (known: Loaded<T> | undefined) => known?.size ?? PAGE_ROWS
 
+  // A number, because with a new function SWR would begin to wait again each time that something is drawn.
+  const interval = source.interval ?? refreshInterval(sizeOf(loaded()))
+
   const { data, error, mutate } = useSWR(key, () => read(sizeOf(loaded()), loaded()), {
-    // A number, because with a new function SWR would begin to wait again each time that something is drawn.
-    refreshInterval: source.interval ?? refreshInterval(sizeOf(loaded())), revalidateOnFocus: true, keepPreviousData: true,
+    refreshInterval: interval, revalidateOnFocus: true, keepPreviousData: true,
   })
 
   const isOld = data !== undefined && data.of !== of
   // Rows for other filters are no answer to these ones.
-  const shown = isOld && error ? undefined : data
+  const shown = key === null || (isOld && error) ? undefined : data
   const state = more?.of === of ? more.state : "idle"
 
   const loadMore = async () => {
@@ -124,6 +126,6 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
 
   return {
     rows: shown?.rows, isOld: shown !== undefined && isOld, hasMore: shown?.has_more ?? false, isFull: (shown?.size ?? 0) >= MOST_ROWS,
-    error, readAt: shown?.readAt ?? null, retry: () => { void mutate() }, loadMore, more: state,
+    error, readAt: shown?.readAt ?? null, retry: () => { void mutate() }, loadMore, more: state, interval,
   }
 }

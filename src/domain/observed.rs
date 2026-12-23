@@ -81,6 +81,8 @@ pub struct ObservedRule {
     pub external_event_id: Option<String>,
     pub source: String,
     pub victim_ip: String,
+    /// Normalized report direction. Null for older rows or an unspecified direction.
+    pub direction: Option<super::Direction>,
     /// The vector the rule would have recorded, after any amplification fallback.
     pub vector: AttackVector,
     /// When prefixd began to admit the event's rules. For an event that ended

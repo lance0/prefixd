@@ -1188,6 +1188,43 @@ pub struct SpeakerCapabilities {
     pub flowspec_match: FlowSpecMatchSupport,
 }
 
+impl SpeakerCapabilities {
+    /// The capabilities shared with another speaker: each capability and
+    /// match component is present only if both report it. Used where live and
+    /// configured capabilities for the same backend may differ.
+    pub fn stricter(self, other: Self) -> Self {
+        let matches = |mine: bool, theirs: bool| mine && theirs;
+        Self {
+            rule_reader: self.rule_reader && other.rule_reader,
+            peer_observer: self.peer_observer && other.peer_observer,
+            daemon_health: self.daemon_health && other.daemon_health,
+            blackhole: self.blackhole && other.blackhole,
+            blackhole_lease: self.blackhole_lease && other.blackhole_lease,
+            blackhole_export: self.blackhole_export && other.blackhole_export,
+            flowspec_export: self.flowspec_export && other.flowspec_export,
+            flowspec_match: FlowSpecMatchSupport {
+                source_prefix: matches(
+                    self.flowspec_match.source_prefix,
+                    other.flowspec_match.source_prefix,
+                ),
+                source_ports: matches(
+                    self.flowspec_match.source_ports,
+                    other.flowspec_match.source_ports,
+                ),
+                fragment: matches(self.flowspec_match.fragment, other.flowspec_match.fragment),
+                packet_length: matches(
+                    self.flowspec_match.packet_length,
+                    other.flowspec_match.packet_length,
+                ),
+                tcp_flags: matches(
+                    self.flowspec_match.tcp_flags,
+                    other.flowspec_match.tcp_flags,
+                ),
+            },
+        }
+    }
+}
+
 impl dyn FlowSpecAnnouncer + '_ {
     pub fn capabilities(&self) -> SpeakerCapabilities {
         SpeakerCapabilities {

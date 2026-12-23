@@ -4,7 +4,7 @@ import { useMemo } from "react"
 import Link from "next/link"
 import { WithDetails } from "@/components/dashboard/details"
 import { EventDetailPanel, EventPanelById } from "@/components/dashboard/event-detail-panel"
-import { ExportButton, Filters, List, Name, SelectFilter, SinceFilter, sinceTime, TextFilter, type Column, type Option } from "@/components/dashboard/list"
+import { ExportButton, Filters, List, Name, SelectFilter, SINCE_OPTIONS, SinceFilter, sinceTime, TextFilter, type Column, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { AttackNow, Confidence, ReportRate, ReportResult } from "@/components/dashboard/report-parts"
 import { Address } from "@/components/dashboard/rule-parts"
@@ -19,6 +19,7 @@ import { OUTCOMES, REFUSED_OUTCOMES, REPORT_CSV, reportCsvRow } from "@/lib/repo
 import { VECTOR_OPTIONS, vectorName, type Names } from "@/lib/rule-row"
 
 const FILTERS = ["q", "outcome", "attack", "vector", "source", "since"] as const
+const CHOICES = { since: SINCE_OPTIONS }
 
 const OPEN_ATTACK_OPTIONS: Option[] = [
   { value: "", label: "All reports" }, { value: "all,some,none,unknown", label: "Open attacks" }, { value: "none,unknown", label: "Open without a rule" },
@@ -62,12 +63,12 @@ const columnsOf = (names: Names): Column<Event>[] => [
 
 /** Every report that was stored, and what came of it. */
 export function EventsContentLive() {
-  const { values, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS)
+  const { values, refusal, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS, undefined, CHOICES)
   const { isOperator } = usePermissions()
   const { data: correlation } = useCorrelationConfig()
   const names = useNames()
   const columns = useMemo(() => columnsOf(names), [names])
-  const list = useList(sourceOf(values), values)
+  const list = useList(sourceOf(values), refusal === null ? values : null)
   const shown = list.rows?.find((event) => event.event_id === selected)
 
   const detectors = [...new Set([...detectorSources(correlation?.config).matchSources, ...(list.rows ?? []).map(({ source }) => source)])].toSorted()
@@ -88,7 +89,7 @@ export function EventsContentLive() {
         <SinceFilter value={values.since} onChange={(since) => change({ since })} />
       </Filters>
       <List
-        name="reports" list={list} columns={columns} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={isFiltered ? clear : null}
+        name="reports" list={list} columns={columns} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
         empty={{ title: "No reports are stored", detail: "They appear here as soon as a detector sends one." }}
         failure={(error) => apiErrorMessage(error, "Detectors can still send reports.")}
         elsewhere="A filter can find them, and the export has them all."

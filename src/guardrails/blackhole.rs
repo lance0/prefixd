@@ -354,37 +354,55 @@ pub fn check_blackhole_playbooks(
     blackhole_lease: bool,
     playbooks: &Playbooks,
 ) -> Result<()> {
+    match blackhole_playbook_errors(settings, blackhole_lease, playbooks)
+        .into_iter()
+        .next()
+    {
+        Some(message) => Err(PrefixdError::Config(message)),
+        None => Ok(()),
+    }
+}
+
+/// One refusal per playbook with a blackhole step that its settings or the
+/// speaker's lease capability refuse, in playbook order.
+pub fn blackhole_playbook_errors(
+    settings: &Settings,
+    blackhole_lease: bool,
+    playbooks: &Playbooks,
+) -> Vec<String> {
     let config = &settings.blackhole;
+    let mut errors = Vec::new();
     for playbook in &playbooks.playbooks {
+        let name = &playbook.name;
         for step in &playbook.steps {
             if step.action != Some(PlaybookAction::Blackhole) {
                 continue;
             }
-            let name = &playbook.name;
             if !config.enabled {
-                return Err(PrefixdError::Config(format!(
+                errors.push(format!(
                     "playbook {name:?} has a blackhole step, but blackhole.enabled is false"
-                )));
-            }
-            if step.ttl_seconds > config.max_ttl_seconds {
-                return Err(PrefixdError::Config(format!(
+                ));
+            } else if step.ttl_seconds > config.max_ttl_seconds {
+                errors.push(format!(
                     "playbook {name:?} blackhole step ttl_seconds {} exceeds blackhole.max_ttl_seconds {}",
                     step.ttl_seconds, config.max_ttl_seconds
-                )));
-            }
-            if settings.mode == OperationMode::Enforced
+                ));
+            } else if settings.mode == OperationMode::Enforced
                 && !(config.leased && blackhole_lease)
                 && config.detector_sources.is_empty()
             {
-                return Err(PrefixdError::Config(format!(
+                errors.push(format!(
                     "playbook {name:?} has a blackhole step, but enforced blackholes need blackhole.leased \
                      and a speaker providing the rustbgpd injection lease; enable blackhole.leased or list \
                      the detectors in blackhole.detector_sources to run detector blackholes unleased"
-                )));
+                ));
+            } else {
+                continue;
             }
+            break;
         }
     }
-    Ok(())
+    errors
 }
 
 /// Enforced detector blackholes may run without the injection lease: the lease
@@ -648,7 +666,18 @@ async fn admit_blackhole_with(
                 .owner()
                 .into();
         } else {
-            refuse_untracked_route(speaker, prefix).await?;
+            // A failed or interrupted inventory read can recover on resend.
+            // A confirmed route conflict still refuses the ban.
+            refuse_untracked_route(speaker, prefix).await.map_err(|error| {
+                if matches!(actor, CreationActor::Detector { .. })
+                    && error.code() == crate::error::ApiErrorCode::InternalError
+                {
+                    tracing::warn!(%prefix, "blackhole inventory unavailable before detector admission");
+                    PrefixdError::BlackholeInventoryUnavailable
+                } else {
+                    error
+                }
+            })?;
         }
     }
     turn.ensure()?;

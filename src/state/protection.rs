@@ -78,6 +78,41 @@ impl Snapshot {
     }
 }
 
+/// Check the committed list off the lock session. Bound the calculation too:
+/// a large inventory must not hold up promotion beyond the read budget.
+pub(crate) async fn warn_protection(
+    repo: std::sync::Arc<dyn RepositoryTrait>,
+    inventory: std::sync::Arc<Inventory>,
+    previous: Option<Vec<IpNet>>,
+    budget: std::time::Duration,
+) -> Option<Vec<IpNet>> {
+    let deadline = Instant::now() + budget;
+    let check = async {
+        let repo = repo.for_bounded_reads(deadline).ok()?;
+        let mut snapshot = Snapshot::read(repo.as_ref()).await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            // Upserts change timestamps and SQL row order, not coverage.
+            snapshot.networks.sort_unstable();
+            let warnings = if previous.as_ref() == Some(&snapshot.networks) {
+                Vec::new()
+            } else {
+                crate::config::protection_warnings(&snapshot.coverage(&inventory))
+            };
+            (warnings, snapshot.networks)
+        })
+        .await
+        .ok()
+    };
+    let Ok(Some((warnings, networks))) = timeout_at(deadline, check).await else {
+        tracing::warn!("customer protection coverage unknown: safelist unavailable");
+        return None;
+    };
+    for warning in warnings {
+        tracing::warn!("{warning}");
+    }
+    Some(networks)
+}
+
 impl AppState {
     /// Called with the lifecycle lock held, before the fenced upsert.
     pub(crate) async fn review_safelist(

@@ -1,7 +1,8 @@
+import { addByHand, itemButton, itemIds } from "./support/list-page"
 import { choose } from "./support/native-select"
 import { act, fireEvent, renderHook, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
+import { RulesView } from "@/components/dashboard/rules-view"
 import { playbookPrefill } from "@/components/dashboard/flowspec-rule-dialog"
 import { useKeyboardShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { useState, type ReactNode } from "react"
@@ -60,10 +61,9 @@ function AddRule() {
 
 async function openAs(role: "admin" | "operator" | "viewer", url = "/mitigations") {
   signIn(controller, "credentials", operatorResponse(role))
-  const initialSearch = new URL(url, "http://dashboard.test").searchParams.get("ip")
   let handles!: ReturnType<typeof renderApp>
   await act(async () => {
-    handles = renderApp(<><AddRule /><MitigationsContentLive initialSearch={initialSearch} /><AddRuleForms /></>, { url })
+    handles = renderApp(<><AddRule /><RulesView /><AddRuleForms /></>, { url })
   })
   await waitFor(() => expect(controller.calls("GET", "/v1/auth/me").length).toBeGreaterThan(0))
   await settle()
@@ -199,16 +199,16 @@ describe("mitigate now", { timeout: 10_000 }, () => {
 
   it("is not offered to a viewer, even from the mitigate link", async () => {
     await openAs("viewer", "/mitigations?mitigate=true")
-    expect(screen.queryByRole("button", { name: "Add a custom rule" })).not.toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "Add by hand" })).not.toBeInTheDocument()
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
     expect(controller.calls("GET", "/v1/config/playbooks")).toHaveLength(0)
   })
 
   it("consumes a mitigate link without dropping filters or leaving it in history", async () => {
-    const { router } = await openAs("operator", "/mitigations?ip=203.0.113.10&mitigate=true")
+    const { router } = await openAs("operator", "/mitigations?q=203.0.113.10&status=all&mitigate=true")
     expect(await screen.findByRole("dialog", { name: "Add rule" })).toBeInTheDocument()
-    expect(screen.getByLabelText("Search mitigations")).toHaveValue("203.0.113.10")
-    expect(router.replace).toHaveBeenCalledWith("/mitigations?ip=203.0.113.10", { scroll: false })
+    expect(screen.getByLabelText("Search rules")).toHaveValue("203.0.113.10")
+    expect(router.replace).toHaveBeenCalledWith("/mitigations?q=203.0.113.10&status=all", { scroll: false })
     expect(router.push).not.toHaveBeenCalled()
   })
 
@@ -377,9 +377,9 @@ function Shortcuts({ children }: { children?: ReactNode }) {
 describe("mitigate now shortcut", () => {
   it.each(["n", "search"])("reopens from %s without resetting the search or adding history", async (trigger) => {
     signIn(controller, "credentials", operatorResponse("operator"))
-    const { router } = renderApp(<Shortcuts><AddRule /><MitigationsContentLive /></Shortcuts>, { url: "/mitigations" })
+    const { router } = renderApp(<Shortcuts><AddRule /><RulesView /></Shortcuts>, { url: "/mitigations" })
     await screen.findByRole("button", { name: "Add rule" })
-    const search = screen.getByLabelText("Search mitigations")
+    const search = screen.getByLabelText("Search rules")
     fireEvent.change(search, { target: { value: "203.0.113.10" } })
 
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -393,7 +393,7 @@ describe("mitigate now shortcut", () => {
       const dialog = await screen.findByRole("dialog", { name: "Add rule" })
       fireEvent.keyDown(dialog, { key: "Escape" })
       await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
-      expect(screen.getByLabelText("Search mitigations")).toHaveValue("203.0.113.10")
+      expect(screen.getByLabelText("Search rules")).toHaveValue("203.0.113.10")
     }
 
     expect(router.push).not.toHaveBeenCalled()
@@ -425,7 +425,7 @@ describe("mitigate now shortcut", () => {
 
 async function renderShortcutPage() {
   signIn(controller, "credentials", operatorResponse("operator"))
-  const handles = renderApp(<Shortcuts><AddRule /><MitigationsContentLive /></Shortcuts>, { url: "/mitigations" })
+  const handles = renderApp(<Shortcuts><AddRule /><RulesView /></Shortcuts>, { url: "/mitigations" })
   await screen.findByRole("button", { name: "Add rule" })
   await settle()
 
@@ -436,7 +436,7 @@ describe("mitigate now dialog stacking and focus", () => {
   it.each([{ key: "n" }, { key: "k", ctrlKey: true }, { key: "k", metaKey: true }])("keeps the rule dialog in control for %o", async (shortcut) => {
     await renderShortcutPage()
 
-    fireEvent.click(screen.getByRole("button", { name: "Add a custom rule" }))
+    await addByHand(/^Custom rule/)
     const dialog = await screen.findByRole("dialog", { name: "Add a custom rule" })
     const cancel = within(dialog).getByRole("button", { name: "Cancel" })
 
@@ -453,7 +453,9 @@ describe("mitigate now dialog stacking and focus", () => {
     controller.route("GET", "/v1/mitigations", () => json({ mitigations: [created], count: 1, next_cursor: null, has_more: false }))
     await renderShortcutPage()
 
-    fireEvent.click((await screen.findAllByRole("button", { name: "Withdraw mitigation" }))[0])
+    await waitFor(() => expect(itemIds()).toHaveLength(1))
+    fireEvent.click(itemButton(created.mitigation_id))
+    fireEvent.click(await screen.findByRole("button", { name: /^Withdraw/ }))
     const alert = await screen.findByRole("alertdialog", { name: /^Withdraw the rule for / })
     const cancel = within(alert).getByRole("button", { name: "Keep rule" })
 
@@ -501,7 +503,7 @@ describe("mitigate now dialog stacking and focus", () => {
 
   it("returns focus to the invoking control after n closes", async () => {
     await renderShortcutPage()
-    const filter = screen.getByRole("button", { name: "Refresh mitigations" })
+    const filter = screen.getByRole("button", { name: "Add by hand" })
 
     act(() => filter.focus())
     expect(filter).toHaveFocus()

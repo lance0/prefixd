@@ -145,7 +145,7 @@ export function CustomerPanel({ customer: { customer_id: id, name, prefixes, ser
       <Services services={services} />
       <Playbooks id={id} />
       <nav aria-label="More about this customer" className="space-y-1.5">
-        <MoreLink icon={Shield} href={`/mitigations?ip=${encodeURIComponent(id)}`}>Search the rules for {id}</MoreLink>
+        <MoreLink icon={Shield} href={`/mitigations?status=all&customer=${encodeURIComponent(id)}`}>Rules of this customer</MoreLink>
       </nav>
     </PanelFrame>
   )

@@ -198,6 +198,41 @@ async fn post_json(app: &Router, uri: &str, body: &Value) -> (StatusCode, Value)
     (status, json)
 }
 
+#[tokio::test]
+async fn unreadable_stored_bans_do_not_request_a_batch_resend() {
+    let ctx = common::TestContext::new().await;
+    ctx.state.correlation_config.write().await.webhook_adapters = vec![webhook_adapter("rows")];
+    let app = create_test_router(ctx.state.clone());
+    let requests = [
+        (
+            "/v1/signals/alertmanager",
+            alertmanager_payload(&[alert("damaged", "firing")]),
+        ),
+        (
+            "/v1/signals/webhook/rows",
+            json!({"id":"damaged", "ip":"203.0.113.11", "vector":"udp_flood", "score":0.9}),
+        ),
+    ];
+    for (path, payload) in &requests {
+        let (_, body) = post_json(&app, path, payload).await;
+        assert_eq!(body["processed"], 1, "{path}: {body}");
+    }
+    let changed = sqlx::query("UPDATE events SET port_coverage = 'false'::jsonb")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 2);
+    for (path, payload) in requests {
+        let (status, body) = post_json(&app, path, &payload).await;
+        assert_eq!(
+            body["results"][0]["code"], "internal_error",
+            "{path}: {body}"
+        );
+        assert_eq!(body["failed"], 1, "{body}");
+        assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    }
+}
+
 /// Alertmanager keeps its 200 envelope: a validation failure carries
 /// `validation_failed`, and a processed alert omits `code`.
 #[tokio::test]

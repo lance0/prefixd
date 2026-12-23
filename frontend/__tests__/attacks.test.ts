@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { EVENT_OUTCOMES, type Event, type SignalGroup } from "@/lib/api"
 import { nowTitle, reportedAddresses, reportsCover, ruleIsDue, ruleOrigin, sendingAddresses, waitingAttack, type NowRow } from "@/lib/attacks"
+import { noRuleWords } from "@/lib/rule-row"
 import type { CorroborationRequirement } from "@/lib/corroboration"
 
 const now = Date.parse("2026-12-01T12:00:00Z")
@@ -83,10 +84,17 @@ describe("reported addresses", () => {
   const unban = { action: "unban", outcome: "no_active_mitigation", ingested_at: at(-20) } as const
   const here = ["198.51.100.40"]
 
-  it("counts a report whatever came of it, but not one of an address that sends the attack", () => {
-    for (const outcome of EVENT_OUTCOMES) expect(reported({ outcome }), outcome).toEqual(outcome === "outgoing_only" ? [] : here)
+  it("counts a report whatever came of it, but not one of an address that sends the attack or an attack that had already ended", () => {
+    for (const outcome of EVENT_OUTCOMES) expect(reported({ outcome }), outcome).toEqual(outcome === "outgoing_only" || outcome === "attack_already_ended" ? [] : here)
     expect(reported({ outcome: undefined })).toEqual(here)
     expect(reported({ outcome: "not_recorded" }, { ...ban, outcome: "mitigated" })).toEqual(here)
+  })
+
+  it("does not count a late report of an ended attack as open, and says why it has no rule", () => {
+    const late = { ...event, outcome: "attack_already_ended" as const, outcome_reason: "matching unban already received" }
+    expect(reported(late)).toEqual([])
+    expect([...sendingAddresses([late], now)]).toEqual([])
+    expect(noRuleWords({ last: late }, false)).toBe("The attack had already ended")
   })
 
   it("lists the addresses that send an attack apart", () => {
