@@ -167,7 +167,7 @@ function OwnerAnswer({ isOld, text, asked, owner, onSelect }: { isOld: boolean; 
   const safelist = useSafelist()
   const isHost = asked.length === widthOf(asked)
   const address = <span className="font-mono text-[13px] wrap-anywhere">{text}</span>
-  const protection = safelist.data && !safelist.error ? protectionOf(safelist.data, asked) : null
+  const protection = safelist.data && !safelist.isOld ? protectionOf(safelist.data, asked) : null
   const open = ({ customer_id: id, name }: ConfigCustomer) => <button type="button" data-opens={id} onClick={() => onSelect(id)} className={LINK}>{name}</button>
 
   return (

@@ -23,11 +23,12 @@ import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { MOST_ROWS, PAGE_ROWS, type ListState } from "@/hooks/use-list"
 import { useNames } from "@/hooks/use-overview"
 import { useUrlFilters } from "@/hooks/use-url-filters"
+import { steadyState } from "@/hooks/use-now"
 import { apiErrorCode, apiErrorMessage, apiErrorStatus, getIncidentReport, isNotFound, liveMitigationStatus, type Event, type IpHistoryEvent, type IpHistoryResponse, type Mitigation } from "@/lib/api"
 import { attackKey } from "@/lib/attack-rates"
 import { controllerNow } from "@/lib/controller-clock"
 import { actionWords, ENDED, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
-import { ruleState, forRecord } from "@/lib/rule-state"
+import { forRecord } from "@/lib/rule-state"
 import { cn } from "@/lib/utils"
 
 const FILTERS = ["ip", "show"] as const
@@ -83,7 +84,7 @@ function useHistory(address: string, show: string, selected: string | null) {
     // The history does not say whether the removal of an ended rule is still pending.
     const isOver = (listed.status === "withdrawn" || listed.status === "expired") && listed.withdrawal_pending === undefined
 
-    return ruleRow(listed, isOver ? ENDED : ruleState(listed, forRecord(context, isFromOld)), names)
+    return ruleRow(listed, isOver ? ENDED : steadyState(listed, forRecord(context, isFromOld)), names)
   }
 
   if (asked) {
@@ -111,7 +112,7 @@ function useHistory(address: string, show: string, selected: string | null) {
   useEffect(() => { if (long.data) goOn() }, [long.data])
 
   const list: ListState<Entry> = {
-    rows, isOld: false, hasMore: isCut && "maybe", isFull: limit === MOST_ROWS, error, readAt: read?.at ?? null, retry: () => { void mutate() },
+    rows, isOld: false, hasMore: isCut && "maybe", isFull: limit === MOST_ROWS, error, isStale: isOld, readAt: read?.at ?? null, retry: () => { void mutate() },
     more: !isLong || long.data ? "idle" : long.error ? "failed" : "loading",
     loadMore: async () => {
       const last = rows?.at(-1)
