@@ -235,7 +235,7 @@ function Access() {
               )}
       </Block>
 
-      {canManageIdentity ? <Directory query={directory} shown={shownAccounts} me={operator?.id} selected={selected} onSelect={select} /> : null}
+      {canManageIdentity ? <Directory query={directory} shown={shownAccounts} isForChanges={show === "change"} me={operator?.id} selected={selected} onSelect={select} /> : null}
 
       {canManageIdentity ? (
         <div ref={heading} className="scroll-mt-[calc(var(--bar)+1rem)]">
@@ -261,7 +261,7 @@ function Access() {
         </div>
       ) : null}
 
-      {open?.kind === "add" ? <AddPersonDialog onClose={close} finalFocus={goBack} onDone={async (name) => { close(); setDone(<p><span className="font-medium">{name}</span> can sign in now.</p>); await people.mutate().catch(() => { /* The list says that it is old. */ }) }} /> : null}
+      {open?.kind === "add" ? <AddPersonDialog onClose={close} finalFocus={goBack} refresh={() => { void people.mutate().catch(() => { /* The list says that it is old. */ }) }} onDone={async (name) => { close(); setDone(<p><span className="font-medium">{name}</span> can sign in now.</p>); await people.mutate().catch(() => { /* The list says that it is old. */ }) }} /> : null}
       {open?.kind === "password" ? <PasswordDialog person={open.person} isMe={operator?.id === open.person.operator_id} onClose={close} finalFocus={goBack} onDone={async (name) => { close(); setDone(<p>The password of <span className="font-medium">{name}</span> is changed, and every session of the account has ended.</p>) }} /> : null}
       {open?.kind === "create" || open?.kind === "rotate" ? (
         <IssueTokenDialog
@@ -416,13 +416,15 @@ function TokenRows({ rows: all, isSearch, isIdleList, tokens: { now, isOld }, se
 interface DirectoryProps {
   query: ReturnType<typeof useSsoAccounts>
   shown: SsoAccount[]
+  /** Only who can change rules is asked for, and nobody knows that of these accounts. */
+  isForChanges: boolean
   me: string | undefined
   selected: string | null
   onSelect: (id: string) => void
 }
 
 /** Directory accounts and their permanent audit IDs. Without SSO they are hidden, unless some from an earlier setup are left. */
-function Directory({ query: { data: accounts, error, mutate }, shown, me, selected, onSelect }: DirectoryProps) {
+function Directory({ query: { data: accounts, error, mutate }, shown, isForChanges, me, selected, onSelect }: DirectoryProps) {
   const { data: health } = useHealth()
 
   if (!health?.oidc_enabled && !accounts?.length) return null
@@ -430,6 +432,7 @@ function Directory({ query: { data: accounts, error, mutate }, shown, me, select
   return (
     <Block title="Directory accounts" note="People who signed in with SSO; each sign-in brings the role" action={null}>
       {accounts && error ? <Stale what="directory accounts" onRetry={() => { void mutate() }} /> : null}
+      {isForChanges && shown.length > 0 ? <p className="border-b px-4 py-3 text-pretty text-muted-foreground">Whether these people can change rules is not known here, because the directory gives the role with each sign-in.</p> : null}
       {!accounts ? (error ? <ErrorState title="Unable to load directory accounts" detail="Accounts are unchanged; this view could not be refreshed. Retry to reload." onRetry={() => { void mutate() }} /> : <LoadingRows label="Loading directory accounts" />)
         : accounts.length === 0 ? <EmptyState title="No directory accounts" description="An account appears here the first time someone signs in with SSO." />
           : shown.length === 0 ? <EmptyState title="No directory account matches" />

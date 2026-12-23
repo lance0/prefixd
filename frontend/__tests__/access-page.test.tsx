@@ -76,6 +76,16 @@ describe("who has access", () => {
     expect(screen.getByRole("combobox", { name: "Show" })).toHaveValue("change")
   })
 
+  it("says that the roles of directory accounts are not known, instead of listing them as an answer", async () => {
+    accounts = [{ account_id: "dir", actor: "oidc:dir", issuer: "https://sso.example.org", subject: "sub", display_name: "dora", first_login_at: ago(9), last_login_at: ago(1), deleted_at: null }]
+    await renderAccess("/admin?tab=users&show=change")
+    const directory = await screen.findByRole("region", { name: "Directory accounts" })
+    expect(directory).toHaveTextContent("Whether these people can change rules is not known here")
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }))
+    await waitFor(() => expect(directory).not.toHaveTextContent("is not known here"))
+    expect(directory).toHaveTextContent("dora")
+  })
+
   it("answers what nobody used for 30 days, without those that are newer", async () => {
     await renderAccess("/admin?tab=users&show=idle")
     await waitFor(() => expect(itemIds()).toEqual(["omar-id", "scripts-token"]))
@@ -235,6 +245,22 @@ it.each([
   fireEvent.change(dialog.getByLabelText(method === "POST" ? "Password" : "New password"), { target: { value: "long-enough" } })
   fireEvent.click(dialog.getByRole("button", { name: action }))
   expect(await dialog.findByRole("alert")).toHaveTextContent(words)
+})
+
+it("reads the people again when the answer to a new one got lost", async () => {
+  controller.route("POST", "/v1/operators", () => {
+    people = [...people, person("nora", "operator", { last_login_at: null })]
+
+    return failure(504)
+  })
+  await renderAccess()
+  fireEvent.click(screen.getByRole("button", { name: "Add person" }))
+  const dialog = within(await screen.findByRole("dialog"))
+  fireEvent.change(dialog.getByLabelText("Username"), { target: { value: "nora" } })
+  fireEvent.change(dialog.getByLabelText("Password"), { target: { value: "long-enough" } })
+  fireEvent.click(dialog.getByRole("button", { name: "Add" }))
+  expect(await dialog.findByRole("alert")).toHaveTextContent("the account may be there already")
+  await waitFor(() => expect(itemIds()).toContain("nora-id"))
 })
 
 describe("without an admin session", () => {

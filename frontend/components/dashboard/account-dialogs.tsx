@@ -24,8 +24,8 @@ const tooShort = (password: string) => (password !== "" && password.length < MIN
 /** A lost answer is no refusal: it says what to look at instead. */
 const orLost = (words: string) => (error: Error) => { throw requestOutcomeUnknown(error) ? new Error(words) : error }
 
-/** A new local account. */
-export function AddPersonDialog({ onDone, ...props }: AccountDialogProps) {
+/** A new local account. `refresh` reads the list again when an answer got lost. */
+export function AddPersonDialog({ onDone, refresh, ...props }: AccountDialogProps & { refresh: () => void }) {
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
   const [role, setRole] = useState<Role>("operator")
@@ -37,6 +37,10 @@ export function AddPersonDialog({ onDone, ...props }: AccountDialogProps) {
 
     try {
       await createOperator(name, password, role).catch(orLost("The answer got lost, so the account may be there already. Close this and look at the list before you try again."))
+    } catch (error) {
+      // Also a refused name can mean that somebody else just added it.
+      refresh()
+      throw error
     } finally {
       setBusy(false)
     }
