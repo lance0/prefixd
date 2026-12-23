@@ -1,0 +1,10 @@
+# Templates only. Keep the major, image index and image VOLUME together.
+services:
+  pg16:
+    image: postgres:16.16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
+    volumes:
+      - postgres-data:/var/lib/postgresql/data:nocopy
+  pg18:
+    image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    volumes:
+      - postgres18-data:/var/lib/postgresql:nocopy

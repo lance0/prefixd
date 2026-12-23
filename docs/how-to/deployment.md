@@ -675,18 +675,35 @@ We publish configuration to paste only for a router we have tested. See [Router 
 
 ### Docker (Included)
 
-The `docker-compose.yml` includes PostgreSQL:
+`scripts/compose-bootstrap.sh env rustbgpd` (or `gobgp`) selects PostgreSQL
+18 on a fresh project. For manual setup, put `PREFIXD_POSTGRES_MAJOR=18` in
+`.env` before starting. Without that line Compose selects 16, including for
+a password-only manual setup. Keep the line with the project, not in your shell.
 
-```yaml
-postgres:
-  image: postgres:16-alpine
-  environment:
-    POSTGRES_DB: prefixd
-    POSTGRES_USER: prefixd
-    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env; scripts/compose-bootstrap.sh env rustbgpd|gobgp generates one}
-  volumes:
-    - postgres-data:/var/lib/postgresql/data
-```
+| Major | Named volume | Data directory |
+| --- | --- | --- |
+| 16 | `postgres-data` | `/var/lib/postgresql/data` |
+| 18 | `postgres18-data` | `/var/lib/postgresql/18/docker` |
+
+18 mounts the parent `/var/lib/postgresql`. Both versions also inspect the
+volumes read-only before startup. Keep `docker-compose.postgres.yml` and
+`scripts/postgres-guard.sh` with `docker-compose.yml`. The templates pin
+both images so checkout updates bring minor fixes without changing majors.
+16 stays supported through its [last upstream release](https://www.postgresql.org/support/versioning/)
+on November 9, 2028. [Move an existing 16 database](upgrading.md#postgresql-16-to-18)
+before then. Changing the selector alone does not transfer data.
+
+Existing clusters can keep their bind mounts and `PGDATA`. Only mounts at or
+below `/var/lib/postgresql` or the configured `PGDATA` count as PostgreSQL
+storage; an init script, certificate or configuration file does not. If an
+override changes PostgreSQL storage, bootstrap requires the password in `.env`
+and leaves an absent major selector unset (16). For a new installation with
+custom storage, choose the major explicitly and mount the **same directory twice**: for
+16, at `/var/lib/postgresql/data` and read-only at `/pg16`; for 18, at
+`/var/lib/postgresql` and read-only at `/pg18`. Keep the opposite major's
+read-only mount, too. Use the default `PGDATA` and no nested mounts during
+initialization or restore. Keep both read-only views pointed at the real
+storage before switching majors so the guard can see the other cluster.
 
 There is no default password: Compose refuses to start until `.env` sets
 `POSTGRES_PASSWORD`. `scripts/compose-bootstrap.sh env rustbgpd` (or `gobgp`)

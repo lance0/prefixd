@@ -20,6 +20,7 @@ const OVERRIDES: &[&str] = &[
     "PREFIXD_IMAGE",
     "PREFIXD_DASHBOARD_IMAGE",
     "PREFIXD_RUSTBGPD_IMAGE",
+    "PREFIXD_POSTGRES_MAJOR",
     "POSTGRES_PASSWORD",
     "DOCKER_CONTEXT",
     "DOCKER_HOST",
@@ -209,8 +210,7 @@ fn any_shadows(entries: &[Value], target: &str) -> bool {
 }
 
 // An image VOLUME outside the rendered mounts (an anonymous volume) shows as
-// drift here. postgres 18 moves its VOLUME path to /var/lib/postgresql, so a
-// postgres 18 upgrade must move the rendered mount in the same change.
+// drift here, including PostgreSQL storage outside the selected named volume.
 fn expected_mounts(config: &Value, wanted: &Value) -> Result<MountSet, &'static str> {
     let mut mounts = MountSet::new();
     let volumes = &wanted["volumes"];
@@ -1050,20 +1050,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let secret = "private-compose-canary";
         let cwd = dir.path();
-        std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join(BASE),
-            cwd.join(BASE),
-        )
-        .unwrap();
-        for profile in ["rustbgpd", "gobgp"] {
+        let copy_model = |to: &Path| {
+            for file in [BASE, "docker-compose.postgres.yml"] {
+                std::fs::copy(
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
+                    to.join(file),
+                )
+                .unwrap();
+            }
+        };
+        copy_model(cwd);
+        for (profile, major) in [
+            ("rustbgpd", 16),
+            ("gobgp", 16),
+            ("rustbgpd", 18),
+            ("gobgp", 18),
+        ] {
             let env = format!(
-                "POSTGRES_PASSWORD={secret}\nCOMPOSE_PROJECT_NAME=prefixd\nCOMPOSE_PROFILES={profile}\n"
+                "POSTGRES_PASSWORD={secret}\nCOMPOSE_PROJECT_NAME=prefixd\nCOMPOSE_PROFILES={profile}\nPREFIXD_POSTGRES_MAJOR={major}\n"
             );
             std::fs::write(cwd.join(".env"), &env).unwrap();
             let p = project(&env).unwrap();
             let mut config = render(cwd, &p).await.unwrap();
             assert_eq!(project_name(&config), Ok("prefixd"));
             assert!(config["services"]["postgres"]["environment"]["POSTGRES_PASSWORD"] == secret);
+            let db = &config["services"]["postgres"];
+            let (source, target) = if major == 16 {
+                ("postgres-data", "/var/lib/postgresql/data")
+            } else {
+                ("postgres18-data", "/var/lib/postgresql")
+            };
+            assert!(mounted(db, source, target));
+            assert_eq!(
+                expected_mounts(&config, db).unwrap(),
+                observed_mounts(&Value::Array(inspect_mounts(&config, "postgres"))).unwrap()
+            );
             validate(&config, &p, "0.30.0").unwrap();
             let ctrl = format!("prefixd-{profile}");
             config["services"][&ctrl]["entrypoint"] = serde_json::json!(["prefixd"]);
@@ -1085,7 +1106,7 @@ mod tests {
         // Without COMPOSE_PROJECT_NAME, Compose normalizes the directory name.
         let checkout = dir.path().join("PrefixD-0.29.1");
         std::fs::create_dir(&checkout).unwrap();
-        std::fs::copy(cwd.join(BASE), checkout.join(BASE)).unwrap();
+        copy_model(&checkout);
         let env = format!("POSTGRES_PASSWORD={secret}\nCOMPOSE_PROFILES=rustbgpd\n");
         std::fs::write(checkout.join(".env"), &env).unwrap();
         let p = project(&env).unwrap();
