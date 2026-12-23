@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useId, useRef, type ReactNode } from "react"
-import { ChevronRight, Plus, Trash2 } from "lucide-react"
+import { Plus, Trash2 } from "lucide-react"
 import { TestButton } from "@/components/dashboard/playbook-list"
 import type { PlaybookTest } from "@/components/dashboard/playbook-test"
 import { Button } from "@/components/ui/button"
@@ -12,7 +12,7 @@ import { formatBps } from "@/lib/format"
 import { MODE_SENTENCES, PLAYBOOK_ACTIONS, PLAYBOOK_MODES, playbookMode, VECTORS } from "@/lib/playbook-mode"
 import { partWords, secondsWords } from "@/lib/playbook-words"
 import { vectorName } from "@/lib/rule-row"
-import { Field } from "./form-parts"
+import { Choice, Field, More } from "./form-parts"
 import { MoreFields, SizeFields, moreConditions, type FloorText } from "./playbook-match"
 
 export type DraftStep = PlaybookStep & { _id: string }
@@ -21,20 +21,7 @@ export type DraftPlaybook = Omit<ConfigPlaybook, "steps"> & { _id: string; _floo
 
 const ACTION_WORDS: Record<typeof PLAYBOOK_ACTIONS[number], string> = { police: "Limit to a rate", discard: "Drop", blackhole: "Blackhole the address" }
 
-/** What is seldom set. It is open when something in it is, and its closed line names that. */
-function More({ title, set, isOpen = set !== "", children }: { title: string; set: string; isOpen?: boolean; children: ReactNode }) {
-  const wasOpen = useRef(isOpen)
-
-  return (
-    <details open={wasOpen.current} className="group border-t pt-3">
-      <summary className="flex w-fit max-w-full cursor-pointer list-none items-center gap-1.5 rounded-sm font-medium [&::-webkit-details-marker]:hidden">
-        <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground transition-transform group-open:rotate-90 motion-reduce:transition-none" />
-        {title}<span className="truncate font-normal text-muted-foreground group-open:hidden">{set}</span>
-      </summary>
-      <div className="space-y-3.5 pt-3.5 pb-1">{children}</div>
-    </details>
-  )
-}
+const MODES = PLAYBOOK_MODES.map((value) => ({ value, label: value === "observe" ? "Observe" : "Enforce", sentence: MODE_SENTENCES[value] }))
 
 function Rules({ rules }: { rules: PlaybookRule[] }) {
   return (
@@ -105,37 +92,6 @@ function StepFields({ step, index, saving, describedBy, onChange }: StepFieldsPr
   )
 }
 
-function ModeFields({ playbook, saving, onChange }: Pick<PlaybookFormProps, "playbook" | "saving" | "onChange">) {
-  const id = useId()
-
-  return (
-    <fieldset>
-      <legend className="mb-1.5 font-medium">Mode</legend>
-      <div className="grid gap-2 @xl:grid-cols-2">
-        {PLAYBOOK_MODES.map((option) => (
-          <label key={option} htmlFor={`${id}-${option}`} className="flex cursor-pointer items-start gap-2.5 rounded-lg border p-3 hover:bg-foreground/3 has-checked:border-foreground/40 has-checked:bg-foreground/3">
-            <input
-              id={`${id}-${option}`}
-              type="radio"
-              name={`${id}-mode`}
-              checked={playbookMode(playbook) === option}
-              disabled={saving}
-              aria-labelledby={`${id}-${option}-name`}
-              aria-describedby={`${id}-${option}-sentence`}
-              onChange={() => onChange({ ...playbook, mode: option })}
-              className="mt-0.5 size-4 shrink-0 accent-primary"
-            />
-            <span className="min-w-0">
-              <span id={`${id}-${option}-name`} className="block font-medium">{option === "observe" ? "Observe" : "Enforce"}</span>
-              <span id={`${id}-${option}-sentence`} className="block text-pretty text-muted-foreground">{MODE_SENTENCES[option]}</span>
-            </span>
-          </label>
-        ))}
-      </div>
-    </fieldset>
-  )
-}
-
 interface PlaybookFormProps {
   playbook: DraftPlaybook
   /** Its ID in the list. The form gets the focus in the place of its row. */
@@ -179,7 +135,7 @@ export function PlaybookForm({ playbook, itemId, saving, canClose, test, custome
       </div>
       <SizeFields saving={saving} match={match} text={playbook._floors} onChange={(changed, _floors) => onChange({ ...playbook, match: changed, _floors })} />
       {first ? <StepFields step={first} index={0} saving={saving} onChange={setStep} /> : null}
-      <ModeFields playbook={playbook} saving={saving} onChange={onChange} />
+      <Choice legend="Mode" value={playbookMode(playbook)} options={MODES} disabled={saving} onChange={(mode) => onChange({ ...playbook, mode })} />
       <More title="More conditions" set={moreConditions(match).join(", ")}>
         <MoreFields saving={saving} match={match} customers={customers} loading={inventoryLoading} sources={sources} onChange={(changed) => onChange({ ...playbook, match: changed })} />
         {match.scope === "prefix" ? <p className="text-muted-foreground">It answers reports about a whole network, not one address. Change that in the YAML view.</p> : null}
