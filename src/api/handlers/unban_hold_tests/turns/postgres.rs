@@ -7,7 +7,7 @@ use crate::bgp::FaultyBlackholes;
 use crate::clock::ManualClock;
 use crate::config::{BgpMode, Inventory, OperationMode, Playbooks, Settings, parse_yaml};
 use crate::correlation::SourceConfig;
-use crate::db::postgres_server::SharedDatabase;
+use crate::db::postgres_server::{EVENT_WAIT, SharedDatabase};
 use crate::db::turn_tests::{lock_waiter, postgres};
 use crate::db::{Repository, RepositoryTrait};
 use crate::domain::{
@@ -23,7 +23,6 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use std::future::Future;
 use std::sync::Arc;
-use std::time::Duration;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -67,7 +66,7 @@ async fn pg_fixture(observe: bool) -> PgFixture {
     let (database, probe) = postgres().await;
     let pool = PgPoolOptions::new()
         .max_connections(8)
-        .acquire_timeout(Duration::from_secs(5))
+        .acquire_timeout(EVENT_WAIT)
         .connect_with(
             probe
                 .connect_options()
@@ -166,7 +165,7 @@ async fn send_owner_event(f: &PgFixture, action: &str, external_id: &str) -> (St
 }
 
 async fn within<T>(future: impl Future<Output = T>) -> T {
-    tokio::time::timeout(Duration::from_secs(10), future)
+    tokio::time::timeout(EVENT_WAIT, future)
         .await
         .expect("the handshaken request completes")
 }
