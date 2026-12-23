@@ -58,7 +58,7 @@ describe("the list and its details", () => {
     expect(within(details()).getAllByText("Not used today")).toHaveLength(1)
     expect(within(details()).queryByText("Customer")).not.toBeInTheDocument()
     expect(screen.getByRole("link", { name: "Reports of UDP flood by fastnetmon" })).toHaveAttribute("href", "/events?vector=udp_flood&source=fastnetmon")
-    expect(screen.getByRole("link", { name: "Search the rules for UDP flood" })).toHaveAttribute("href", "/mitigations?ip=udp_flood")
+    expect(screen.getByRole("link", { name: "Rules for UDP flood" })).toHaveAttribute("href", "/mitigations?status=all&q=udp_flood")
   })
 
   it("says that a playbook from a link is gone", async () => {

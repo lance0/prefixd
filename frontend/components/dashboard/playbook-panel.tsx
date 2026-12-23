@@ -135,7 +135,7 @@ export function PlaybookPanel({ playbook, index, total, actions, isDraft = false
       {isObserving ? <PlaybookObserved key={name} name={name} /> : null}
       <nav aria-label="More about this playbook" className="space-y-1.5">
         <MoreLink icon={Radar} href={`/events?vector=${vector}${match.source ? `&source=${encodeURIComponent(match.source)}` : ""}`}>Reports of {attack}{match.source ? ` by ${match.source}` : ""}</MoreLink>
-        <MoreLink icon={Shield} href={`/mitigations?ip=${vector}`}>Search the rules for {attack}</MoreLink>
+        <MoreLink icon={Shield} href={`/mitigations?status=all&q=${vector}`}>Rules for {attack}</MoreLink>
         {isOperator ? <MoreLink icon={ScrollText} href="/audit-log?action=update_playbooks">Changes to the playbooks</MoreLink> : null}
       </nav>
     </PanelFrame>

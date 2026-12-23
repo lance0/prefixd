@@ -2,18 +2,17 @@
 
 import { useDeferredValue, useMemo, useState, type CSSProperties } from "react"
 import { useRouter } from "next/navigation"
-import { elementOf, mainContent, WithDetails, type PanelProps } from "@/components/dashboard/details"
+import { mainContent, WithDetails, type PanelProps } from "@/components/dashboard/details"
 import { LiveView } from "@/components/dashboard/overview/live-view"
 import { OverviewView } from "@/components/dashboard/overview/overview-view"
 import { Needs, type Selection } from "@/components/dashboard/overview/parts"
-import { attackHref, AttackPanel, RulePanel } from "@/components/dashboard/rule-details"
+import { attackHref, AttackPanel, RulePanel, useRuleKeys } from "@/components/dashboard/rule-details"
 import { useView, type View } from "@/components/dashboard/view-switch"
-import { useWithdraw, WithdrawProvider } from "@/components/dashboard/withdraw-provider"
+import { WithdrawProvider } from "@/components/dashboard/withdraw-provider"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useOverview, type Need, type OverviewData } from "@/hooks/use-overview"
-import { usePermissions } from "@/hooks/use-permissions"
 import { attackKey, slotColor, type Attack } from "@/lib/attack-rates"
-import { canEnd, type RuleRow } from "@/lib/rule-row"
+import type { RuleRow } from "@/lib/rule-row"
 
 /** What the panel shows: a rule, or an attack that has none. */
 interface Subject {
@@ -84,10 +83,9 @@ function Content() {
   const deferred = useDeferredValue(data)
   const later = deferred.isSettled ? deferred : data
   const router = useRouter()
-  const withdraw = useWithdraw()
-  const { canWithdraw } = usePermissions()
   const [selected, setSelected] = useState<string | null>(null)
   const subject = useSubject(selected, data)
+  const onRuleKey = useRuleKeys(subject?.rule)
   const selection = useMemo((): Selection => ({ id: selected, select: setSelected }), [selected])
 
   // SAFETY: React passes custom properties on, but its types do not know them.
@@ -101,13 +99,6 @@ function Content() {
     </div>
   ))
 
-  function onOtherKey(key: string): boolean {
-    if (key !== "w" || !subject?.rule || !canWithdraw || !canEnd(subject.rule)) return false
-    withdraw(subject.rule.mitigation, elementOf(subject.id))
-
-    return true
-  }
-
   return (
     <WithDetails
       data-shows-rules
@@ -115,7 +106,7 @@ function Content() {
       onSelect={setSelected}
       panel={panel}
       onOpenPage={() => { if (subject) router.push(subject.rule ? `/mitigations/${subject.rule.id}` : attackHref(subject.address, subject.need)) }}
-      onOtherKey={onOtherKey}
+      onOtherKey={onRuleKey}
       isWide={view === "live"}
       className="pt-5"
     >
