@@ -611,9 +611,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     automation was paused. If that could not be read, the page says so.
   - **Overview** has the reported traffic, the attacks, the active rules and
     the connected routers as numbers, a chart by attack, and a table of rules.
-    **Live** is for a screen on a wall: the traffic across the whole page with a
+    **Live** has the traffic across the whole page with a
     marker for each added rule, a card for each attack, and the rules on a time
     line.
+  - **Wall mode**, a button on **Live** or `/?view=live&wall=1`, shows Live on a
+    whole screen in letters that can be read from across a room, and can stay
+    open for weeks. It has no menu and nothing on it changes anything. When the
+    connection is lost, data is old or the session has ended, it says so across
+    the screen, and it loads itself again after an upgrade.
   - A click, or `J` and `K`, opens the details of a rule beside the list with
     everything that its own page shows. `Enter` opens that page and `W`
     withdraws the rule.

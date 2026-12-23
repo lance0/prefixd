@@ -23,8 +23,16 @@ interface LiveRules {
   receivedAt: number
 }
 
-/** When the rules were last read, on the monotonic clock of the browser, also after the reading stopped. */
-export const useRulesReadAt = () => useSWR<LiveRules>("live-rules", null).data?.receivedAt ?? null
+/**
+ * When the rules were last read, on the monotonic clock of the browser, also after
+ * the reading stopped. It asks for nothing by itself. Still it needs the fetcher:
+ * SWR leaves a retry to the first hook of a key, and without one nothing is read.
+ */
+export function useRulesReadAt(): number | null {
+  const { data } = useSWR("live-rules", fetchLiveRules, { revalidateOnMount: false, revalidateOnFocus: false, revalidateOnReconnect: false })
+
+  return data?.receivedAt ?? null
+}
 
 let loaded = new Map<string, { text: string; mitigation: Mitigation }>()
 

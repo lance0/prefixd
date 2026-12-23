@@ -350,8 +350,8 @@ returning to it starts another attempt. Network and authentication
 failures can also interrupt a correctly proxied feed; browsers do not expose
 the failed handshake's HTTP status to the dashboard, so it retries a refused
 upgrade too. An ended session stops the feed when the next API request is
-refused and the dashboard returns to the login page. After an interruption, the
-dashboard refreshes the data the feed covers once.
+refused and the dashboard returns to the login page; wall mode stays and says
+**Signed out**. After an interruption, the dashboard refreshes the data the feed covers once.
 
 HTTP polling remains active in both modes. While the tab is visible and the API
 is reachable, mitigations (list and detail), events, stats, health and signal
@@ -368,6 +368,40 @@ until you return to the tab, retry or reload.
 A fresh status reflects only the dashboard's API responses; it does not prove
 router enforcement. Live event toasts are unavailable without the feed, and
 polling does not replay missed notifications.
+
+### A shared screen on the wall
+
+Wall mode shows the Live view on a whole screen, in letters that can be read
+from across a room: the traffic, the attacks and the rules, with the most urgent
+first. It has no menu and nothing on it changes anything. Open it with **Wall
+mode** at the top of **Live**, from Search, or directly:
+
+```text
+https://prefixd.example.net/?view=live&wall=1
+```
+
+It follows the theme of the browser, which is dark unless someone chose another.
+Add `&theme=light` or `&theme=dark` to set it for this screen only. `Esc` or
+**Leave wall mode**, which appears when the pointer moves, goes back to Live.
+
+For a screen that runs for weeks:
+
+- Sign in with an account that has only the **Viewer** role. Anyone at the
+  keyboard can leave wall mode and then has the rights of that account.
+- Start the browser in its kiosk mode with the address above, for example
+  `chromium --kiosk <address>`. After a prefixd upgrade the page loads itself
+  again, and a browser that is in full screen only through the button leaves it
+  then.
+- A sign-in lasts at most 30 days, also while the page is in use. Then the screen
+  says **Signed out**. After the next sign-in the browser returns to the wall.
+- Turn off the screen saver and the sleep settings of the computer and of the
+  display. Over HTTPS the page also asks the browser to keep the screen on; over
+  plain HTTP browsers do not offer that. Also turn off the memory saver of the
+  browser, or exclude the address from it.
+
+If the controller does not answer, or an answer is more than 15 seconds old, a
+message covers the middle of the screen with the time of the last good data. The
+screen recovers without help.
 
 ### Docker Compose
 
