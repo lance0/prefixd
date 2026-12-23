@@ -66,7 +66,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
-    command: ["/bin/sh", "-c", "while :; do python3 -I /heartbeat.py; sleep 30; done"]
+    command: ["/bin/sh", "-c", "while :; do timeout 10 python3 -I /heartbeat.py; sleep 30; done"]
     logging:
       driver: json-file
       options:

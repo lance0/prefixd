@@ -548,7 +548,8 @@ heartbeats. Run only one sender for this POP and source.
 
 Transfer the file securely to the collector. From the matching prefixd source
 checkout there, install the file and units. Replace the URL with the controller's
-HTTPS origin. The system trust store must verify the certificate. Plain HTTP
+HTTPS origin. If you set `heartbeat_traffic: true`, replace `off` with the
+counter you chose above; otherwise traffic turns stale on a healthy feed. The system trust store must verify the certificate. Plain HTTP
 is for literal loopback addresses and the isolated starter kit only.
 
 ```bash
@@ -589,8 +590,9 @@ and a heartbeat age that resets on each send. For failures, read
   since the last observed increase, including suspend time. Private state in
   `/run/prefixd-fastnetmon-heartbeat` advances even when delivery fails.
   Null does not erase previously received evidence on the controller.
-- Each run makes at most one POST with a two-second deadline. Only `204`
-  succeeds. No redirects, response body processing or immediate retries,
+- Each run makes at most one POST with a two-second deadline. A name lookup
+  that hangs can take longer; systemd ends the whole run after 10 seconds. Only
+  `204` succeeds. No redirects, response body processing or immediate retries,
   even on `429` or `503`. The next run takes a fresh sample.
 
 In a test environment, stop the feed alone: heartbeats stay current while

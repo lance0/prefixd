@@ -149,6 +149,7 @@ reads a root-only token and sends HTTP over the kit network.
    and add `FASTNETMON_CONF=./.prefixd/fastnetmon.conf` to `.env`. If a custom
    copy already exists, use that instead. In the copy replace `prometheus = off`
    with the [three loopback settings](../how-to/detectors/fastnetmon.md#choose-what-to-watch).
+   For the sFlow counter, also set `sflow = on` there.
    Do not publish port 9209.
 3. Copy the kit grant and start both services together. Recreating FastNetMon
    loses its ban list. Repeat this step after replacing the collector or token
@@ -165,6 +166,13 @@ loopback metrics as the [host timer](../how-to/detectors/fastnetmon.md#check-res
 It has separate temporary counter state. Stopping FastNetMon also stops
 the companion. Check that the watch turns silent after the gap, then start
 both again as above.
+
+If FastNetMon crashes, Docker restarts it without the companion, and the watch
+stays silent. Recreate only the companion, which keeps the collector's ban list:
+
+```bash
+docker compose --profile rustbgpd --profile heartbeat up -d --no-deps --force-recreate fastnetmon-heartbeat
+```
 
 To return to the default kit, clear the traffic checkbox and gap and save.
 Run `docker compose --profile rustbgpd --profile heartbeat rm -sfv fastnetmon-heartbeat`

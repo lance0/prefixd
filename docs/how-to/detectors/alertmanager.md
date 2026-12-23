@@ -50,8 +50,13 @@ Alertmanager path. The grant is an ordinary ingest token, not heartbeat-only;
 restrict the token file and revoke the token after exposure.
 
 Install the token as `/etc/alertmanager/prefixd-watchdog.token`, mode `0400`,
-owned by the Alertmanager service account. Add the watch to the correlation
-configuration in `configs/correlation.yaml` and run `prefixdctl reload` as Admin:
+owned by the Alertmanager service account. Add the source to the live
+correlation settings, next to the sources that are already there. In the
+dashboard, use **Settings → Detectors → Add detector** and set **Longest gap
+(seconds)** to `90`. Or edit the `correlation.yaml` the controller reads and run
+`prefixdctl reload` as Admin. In Compose that file is
+`/etc/prefixd/correlation.yaml` in the `prefixd-config` volume, not
+`configs/correlation.yaml` in the checkout:
 
 ```yaml
 sources:
@@ -118,6 +123,7 @@ receivers:
         timeout: 2s
         payload: {}
         http_config:
+          follow_redirects: false
           authorization:
             type: Bearer
             credentials_file: /etc/alertmanager/prefixd-watchdog.token
@@ -130,6 +136,7 @@ receivers:
       - url: https://prefixd.example.com/v1/signals/alertmanager
         send_resolved: true
         http_config:
+          follow_redirects: false
           authorization:
             type: Bearer
             credentials_file: /etc/alertmanager/prefixd-attack.token
@@ -155,6 +162,14 @@ route:
   [route traversal](https://github.com/prometheus/alertmanager/blob/v0.35.1/docs/configuration.md#L205-L212).
   Keep `send_resolved: false` only on this receiver. Attack reports still need
   their own token and `send_resolved: true` for `reports_end`.
+- If another receiver already gets Watchdog, such as an external dead man's
+  switch, set `continue: true` here and put its route directly after this one,
+  with the same matcher and without `continue`. That route keeps the alert away
+  from the attack receiver.
+- Keep `follow_redirects: false` on both receivers. Alertmanager
+  [follows redirects by default](https://github.com/prometheus/alertmanager/blob/v0.35.1/docs/configuration.md#L938-L939).
+  A redirected Watchdog could count as delivered without reaching prefixd, and
+  a redirect to plain HTTP on the same host would expose the token.
 - Use the empty mapping `payload: {}`. Alertmanager does not check the
   generated body against the prefixd schema. Unknown keys get `400`; bodies
   over 1024 bytes get `413`.
@@ -183,6 +198,13 @@ Check `prefixdctl status` for `alertmanager-watchdog: current` and watch
 the heartbeat age reset across two repeats. In a test environment, resolve
 Watchdog and keep ordinary alerts firing: the watch should turn `silent`
 after the maximum gap. Restore Watchdog and check for `current` again.
+
+The gap starts at the last heartbeat, not when Prometheus stops. Alertmanager
+keeps a firing alert until it expires, by default
+[four minutes](https://github.com/prometheus/prometheus/blob/3633f9285bfd15eb22404b45e8875e5a92dae9fa/rules/alerting.go#L634-L640)
+after Prometheus last sent it, and goes on sending heartbeats until then. A
+stopped Prometheus therefore shows as `silent` after about five and a half
+minutes with a gap of 90 seconds. A stopped Alertmanager shows after the gap.
 
 [Alertmanager treats 2xx as success and retries 5xx](https://github.com/prometheus/alertmanager/blob/v0.35.1/notify/util.go#L237-L294).
 For `401` or `403`, check the token, source, POP and watch. For `400`, `413`
