@@ -70,6 +70,7 @@ Follow a procedure for a specific task.
 | [Scrubber diversion](how-to/scrubber-diversion.md) | Configure disabled-by-default profiles, symmetric return legs, readiness, re-arm and guarded withdrawal. |
 | [VPN FlowSpec](how-to/vpn-flowspec.md) | Configure scopes, automatic defaults and guarded VPN diversion. |
 | [Extending mitigations](how-to/extending-mitigations.md) | Keep an existing FlowSpec rule for longer. |
+| [Failover, backup and restore](how-to/failover-and-backup.md) | Run a standby, test database recovery and compare restored intent with the speaker. |
 | [Upgrading and rollback](how-to/upgrading.md) | Back up state and apply version-specific upgrade procedures. |
 | [Troubleshooting](how-to/troubleshooting.md) | Diagnose API, mitigation and BGP problems. |
 | [Grafana and monitoring](how-to/grafana.md) | Set up dashboards and investigate operational metrics. |
