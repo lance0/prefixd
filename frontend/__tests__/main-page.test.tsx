@@ -411,6 +411,31 @@ describe("the rules table", () => {
   })
 })
 
+it("does not say that no rule ended before the ended rules are read", async () => {
+  controller.route("GET", "/v1/mitigations", ({ query }) => (query.get("status")?.includes("active") ? list("mitigations", live) : new Promise<Response>(() => {})))
+  await open("overview")
+  // The page waits a little for the answer before it shows itself without it.
+  fireEvent.click(await screen.findByRole("tab", { name: /^Ended this hour/ }, { timeout: 4_000 }))
+  await waitFor(() => expect(document.querySelector("[data-item]")).not.toBeInTheDocument())
+  expect(document.body).not.toHaveTextContent("No rule ended in the last hour")
+})
+
+it("does not say from an old list that an attack has no rule now", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+
+  try {
+    events.push(report("198.51.100.50", { outcome: "failed" }))
+    await open("overview")
+    expect(await screen.findByText(/^No rule\. /)).toBeInTheDocument()
+    controller.route("GET", "/v1/mitigations", () => failure(500))
+    await act(() => vi.advanceTimersByTimeAsync(25_000))
+    expect(await screen.findByText(/^No rule when last read\. /)).toBeInTheDocument()
+    expect(screen.queryByText(/^No rule\. /)).not.toBeInTheDocument()
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it("the Live view goes on with the rules when no reports arrive", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true })
 

@@ -227,6 +227,7 @@ class Profiles(unittest.TestCase):
         env["POSTGRES_PASSWORD"] = DB_PASSWORD
         with tempfile.TemporaryDirectory() as project:
             dotenv = Path(project) / ".env"
+            shutil.copy(ROOT / "docker-compose.postgres.yml", project)
 
             def services(*flags, shell=None):
                 run_env = env if shell is None else {**env, "COMPOSE_PROFILES": shell}
@@ -517,6 +518,7 @@ fi
             with self.subTest(profile=profile), tempfile.TemporaryDirectory() as temporary:
                 project = f"prefixd-inventory-test-{uuid.uuid4().hex}"
                 directory = Path(temporary)
+                shutil.copy(ROOT / "docker-compose.postgres.yml", directory)
                 configs = directory / "configs"
                 configs.mkdir()
                 for name in ("prefixd.yaml", "prefixd-gobgp.yaml"):
@@ -717,9 +719,15 @@ def disposable_checkout(case):
     env.pop("PREFIXD_TOKEN_DIR", None)
     env["COMPOSE_PROJECT_NAME"] = f"prefixd-quickstart-{uuid.uuid4().hex}"
     shutil.copy(ROOT / "docker-compose.yml", root)
+    shutil.copy(ROOT / "docker-compose.postgres.yml", root)
     shutil.copy(ROOT / "docker-compose.fastnetmon.yml", root)
     (root / "scripts").mkdir()
-    for script in ("compose-bootstrap.sh", "fastnetmon-demo.sh", "prefixd-fastnetmon.sh"):
+    for script in (
+        "compose-bootstrap.sh",
+        "postgres-guard.sh",
+        "fastnetmon-demo.sh",
+        "prefixd-fastnetmon.sh",
+    ):
         shutil.copy(ROOT / "scripts" / script, root / "scripts")
     for directory in ("configs", "grafana", "lab"):
         (root / directory).symlink_to(ROOT / directory)
@@ -974,7 +982,12 @@ class DirectRouter(unittest.TestCase):
         shutil.copytree(ROOT / "configs", self.root / "configs")
         (self.root / "scripts").mkdir()
         shutil.copy(ROOT / "scripts/compose-bootstrap.sh", self.root / "scripts")
-        for file in ("docker-compose.yml", "docker-compose.router.yml"):
+        shutil.copy(ROOT / "scripts/postgres-guard.sh", self.root / "scripts")
+        for file in (
+            "docker-compose.yml",
+            "docker-compose.postgres.yml",
+            "docker-compose.router.yml",
+        ):
             shutil.copy(ROOT / file, self.root)
 
         speaker = self.root / "configs/rustbgpd.toml"
@@ -997,7 +1010,19 @@ class DirectRouter(unittest.TestCase):
 
         # docker save drops digests, so the inner host uses plain tags.
         model = json.loads(
-            docker("compose", "--profile", "rustbgpd", "config", "--format", "json").stdout
+            docker(
+                "compose",
+                "--profile",
+                "rustbgpd",
+                "config",
+                "--format",
+                "json",
+                env={
+                    **os.environ,
+                    "POSTGRES_PASSWORD": DB_PASSWORD,
+                    "PREFIXD_POSTGRES_MAJOR": "18",
+                },
+            ).stdout
         )["services"]
         images = {service: f"{name}/{service}:test" for service in self.SERVICES}
         for service, tag in images.items():

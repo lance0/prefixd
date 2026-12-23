@@ -129,7 +129,7 @@ export function useNow(): NowView {
   // One list, because a call-off in one answer can end an attack in the other. Kept, so that it is gone through once a second.
   const known = useMemo(() => [...new Map([...latest, ...refusalEvents].map((event) => [event.event_id, event])).values()], [latest, refusalEvents])
   // A later report that settled the attack is not among the refusals, so all reports since then must be here.
-  const isLatest = (report: Event) => (read ? reportsCover(read, Date.parse(report.ingested_at)) : !reports.error)
+  const isLatest = (report: Event) => read !== undefined && reportsCover(read, Date.parse(report.ingested_at))
   const refused = refusedAttacks(known, rows, now).map((report) => (isLatest(report) ? report : { ...report, outcome: undefined }))
 
   const settled = [groups, correlation, playbooks, refusals].every(({ data, error }) => data || error) && (!needsReports || read || reports.error)

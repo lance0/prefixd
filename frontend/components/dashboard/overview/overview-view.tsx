@@ -175,7 +175,7 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
         </Tabs>
         <Button variant="ghost" size="sm" render={<Link href="/mitigations" />} nativeButton={false} role="link" className="text-muted-foreground">All rules</Button>
       </div>
-      {status === "loading" ? (
+      {status === "loading" || (isEnded && endedIs === "loading") ? (
         <div className="border-t">{[0, 1, 2, 3, 4].map((line) => <div key={line} className="flex h-12 items-center px-4 not-first:border-t"><Skeleton className="h-4 w-full" /></div>)}</div>
       ) : shown.length === 0 ? (
         <div className="flex min-h-60 flex-1 flex-col items-center justify-center border-t px-6 py-10 text-center text-balance">

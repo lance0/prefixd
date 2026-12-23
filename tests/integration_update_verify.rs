@@ -204,11 +204,13 @@ async fn authenticated_health_and_rendered_env_stay_private() {
         "COMPOSE_PROJECT_NAME=prefixd_verify_case\nCOMPOSE_PROFILES=rustbgpd\nPOSTGRES_PASSWORD={SECRET}\n"
     );
     fs::write(path.join(".env"), &env).unwrap();
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("docker-compose.yml"),
-        path.join("docker-compose.yml"),
-    )
-    .unwrap();
+    for file in ["docker-compose.yml", "docker-compose.postgres.yml"] {
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(file),
+            path.join(file),
+        )
+        .unwrap();
+    }
     fs::write(path.join("token"), SECRET).unwrap();
     // The signed hop starts at schema 27.
     let mismatch = "mismatch: observed";

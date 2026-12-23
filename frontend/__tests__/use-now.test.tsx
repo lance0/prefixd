@@ -146,6 +146,15 @@ describe("what is going on now", () => {
     expect(addressesInNeed(result.current)).toBeNull()
   })
 
+  it("does not give an outcome before the later reports are read", async () => {
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome")
+      ? json({ events: [report("198.51.100.40", "failed")], count: 1, next_cursor: null, has_more: false })
+      : new Promise<Response>(() => {})))
+    const { result } = show()
+    await waitFor(() => expect(result.current.refused).toHaveLength(1))
+    expect(result.current).toMatchObject({ attacks: "loading", refused: [{ victim_ip: "198.51.100.40", outcome: undefined }] })
+  })
+
   it("finds the later outcome of an attack behind hundreds of other reports", async () => {
     const others = Array.from({ length: 400 }, (_, index) => ({ ...report("203.0.113.9", "mitigated"), event_id: `other-${index}`, ingested_at: at(-2) }))
     events = [...others, { ...report("198.51.100.40", "safelisted"), event_id: "later", ingested_at: at(-3) }, report("198.51.100.40", "failed")]

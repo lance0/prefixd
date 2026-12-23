@@ -182,15 +182,18 @@ export function useOverview(): OverviewData {
     }
   }, [found])
 
+  // An old list of rules does not say that there is none now.
+  const isOld = status === "stale"
+
   const needs = useSteady<Need>([
     ...rules.flatMap((rule): Need[] => (rule.tone === "bad"
       ? [{ id: rule.id, tone: "bad", address: rule.address, vector: rule.mitigation.vector, problem: rule.state.problem ?? rule.label, detail: rule.state.detail, rule, group: null }]
       : [])),
     ...waiting.map(({ group, attack }): Need => ({
-      id: group.group_id, tone: "warn", address: group.victim_ip, vector: group.vector, problem: `No rule yet. ${attack.problem}`, detail: attack.detail, rule: null, group: group.group_id,
+      id: group.group_id, tone: "warn", address: group.victim_ip, vector: group.vector, problem: `${isOld ? "No rule when last read" : "No rule yet"}. ${attack.problem}`, detail: attack.detail, rule: null, group: group.group_id,
     })),
     ...refused.map((last): Need => ({
-      id: attackKey(last), tone: last.outcome === "failed" ? "bad" : "warn", address: last.victim_ip, vector: last.vector, problem: `No rule. ${noRuleWords({ last })}.`,
+      id: attackKey(last), tone: last.outcome === "failed" ? "bad" : "warn", address: last.victim_ip, vector: last.vector, problem: `${isOld ? "No rule when last read" : "No rule"}. ${noRuleWords({ last })}.`,
       detail: `Reported by ${last.source}.`, rule: null, group: null,
     })),
   ].toSorted((a, b) => Number(b.tone === "bad") - Number(a.tone === "bad")))
