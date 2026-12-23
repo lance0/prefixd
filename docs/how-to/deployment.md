@@ -913,23 +913,35 @@ sudo chown -R rustbgpd:rustbgpd /etc/prefixd
 prefixd accepts rustbgpd's socket only in a directory that is mode 0700 and
 owned by its UID. rustbgpd's unit creates `/var/lib/rustbgpd` with
 `StateDirectory=`, and systemd resets it to `StateDirectoryMode=` (0755 by
-default) on every start, so a `chmod` does not last. Install the shipped
+default) on every start, so a `chmod` does not last. The release tarball for
+your architecture carries the units under `systemd/`. Unpack it and install the
 [`prefixd.conf`](../../dist/systemd/rustbgpd.service.d/prefixd.conf) drop-in for
-rustbgpd, which sets `StateDirectoryMode=0700`:
+rustbgpd, which sets `StateDirectoryMode=0700` (use
+`prefixd-linux-arm64.tar.gz` on arm64):
 
 ```bash
-sudo install -D -m 0644 dist/systemd/rustbgpd.service.d/prefixd.conf \
+tar -xzf prefixd-linux-amd64.tar.gz systemd
+sudo install -D -m 0644 systemd/rustbgpd.service.d/prefixd.conf \
   /etc/systemd/system/rustbgpd.service.d/prefixd.conf
 ```
 
 ### Systemd Service
 
-The repository ships the unit as
-[`dist/systemd/prefixd.service`](../../dist/systemd/prefixd.service):
+The release tarball ships the unit as
+[`systemd/prefixd.service`](../../dist/systemd/prefixd.service). Unpack it and
+install the unit (use `prefixd-linux-arm64.tar.gz` on arm64):
 
 ```bash
-sudo install -m 0644 dist/systemd/prefixd.service /etc/systemd/system/prefixd.service
+tar -xzf prefixd-linux-amd64.tar.gz systemd
+sudo install -m 0644 systemd/prefixd.service /etc/systemd/system/prefixd.service
 ```
+
+Releases through v0.30.0 have no units in the tarball; use `dist/systemd/` from
+that release's source checkout.
+
+Keep local changes in a drop-in (`sudo systemctl edit prefixd`) and leave the
+installed unit as shipped, so an upgrade can replace it. See
+[Systemd units in the release tarball](upgrading.md#systemd-units-in-the-release-tarball).
 
 It starts after `network-online.target`, `postgresql.service` and
 `rustbgpd.service`. The speaker is ordered, not pulled in, so enable
@@ -982,14 +994,14 @@ sudo systemctl enable --now rustbgpd prefixd
 ```
 
 For [GoBGP](#bare-metal-gobgp) (`bgp.backend: gobgp`), add the shipped
-[`gobgp.conf`](../../dist/systemd/prefixd.service.d/gobgp.conf) drop-in. It
-orders prefixd after `gobgpd.service` and runs it as a separate `prefixd`
-user, which then owns `/etc/prefixd`:
+[`gobgp.conf`](../../dist/systemd/prefixd.service.d/gobgp.conf) drop-in from
+the unpacked tarball. It orders prefixd after `gobgpd.service` and runs it as a
+separate `prefixd` user, which then owns `/etc/prefixd`:
 
 ```bash
 sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin prefixd
 sudo chown -R prefixd:prefixd /etc/prefixd
-sudo install -D -m 0644 dist/systemd/prefixd.service.d/gobgp.conf \
+sudo install -D -m 0644 systemd/prefixd.service.d/gobgp.conf \
   /etc/systemd/system/prefixd.service.d/gobgp.conf
 sudo systemctl daemon-reload
 sudo systemctl enable prefixd

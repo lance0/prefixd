@@ -235,12 +235,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p staging release-assets
-          cp target/release/prefixd target/release/prefixdctl LICENSE staging/
+          cp target/release/prefixd target/release/prefixdctl staging/
           test "$(staging/prefixdctl --version)" = "prefixdctl $VERSION"
           test "$(staging/prefixd --version)" = "prefixd $VERSION"
           staging/prefixdctl version | grep -Fx "Local build: $CHANNEL ${SHA:0:12} clean"
           # Version-less name, so releases/latest/download/ URLs stay stable.
-          tar -C staging -czf "release-assets/prefixd-linux-${{ matrix.arch }}.tar.gz" prefixd prefixdctl LICENSE
+          scripts/release-tarball.sh target/release \
+            "release-assets/prefixd-linux-${{ matrix.arch }}.tar.gz"
 
       # One SBOM, from amd64. Fail if arm64 ever has a package that it would miss.
       - name: Generate SBOM
