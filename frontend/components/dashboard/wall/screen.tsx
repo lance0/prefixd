@@ -148,7 +148,7 @@ const NUMBERS_AND_CHART = 21
 const COVERAGE = 1.5
 
 /** A long IPv6 address takes two lines instead of losing its end. */
-const addressSize = (address: string, room: number) => (address.length <= room ? "text-lg leading-tight" : address.length <= room * 1.3 ? "text-sm" : "text-xs leading-tight")
+const addressSize = (address: string, room: number, long: string) => (address.length <= room ? "text-lg leading-tight" : address.length <= room * 1.3 ? "text-sm" : long)
 
 function Card({ item: { address, vector, rule, attack, need }, rulesAreKnown, color }: { item: WallAttack; rulesAreKnown: boolean; color: string }) {
   const bps = rateNow(attack)
@@ -156,7 +156,7 @@ function Card({ item: { address, vector, rule, attack, need }, rulesAreKnown, co
 
   return (
     <li className={cn("flex h-23 flex-col justify-between rounded-xl bg-card px-3.5 py-2.5 leading-tight ring-1 ring-foreground/10", isUrgent && "ring-[0.1875rem] ring-inset", isUrgent && (need?.tone === "warn" ? "ring-warning" : "ring-destructive"))}>
-      <div className="flex min-w-0 items-center gap-2.5"><span aria-hidden="true" className="size-3 shrink-0 rounded-sm" style={{ background: color }} /><Address className={cn("font-semibold wrap-anywhere", addressSize(address, 22))}>{address}</Address></div>
+      <div className="flex min-w-0 items-center gap-2.5"><span aria-hidden="true" className="size-3 shrink-0 rounded-sm" style={{ background: color }} /><Address className={cn("font-semibold wrap-anywhere", addressSize(address, 22, "text-sm leading-none"))}>{address}</Address></div>
       <div className="flex items-baseline justify-between gap-3">
         <span className="text-xl font-semibold tracking-tight whitespace-nowrap">{bps > 0 ? <BigRate bps={bps} unitClassName="text-base" /> : <span className="text-base font-normal tracking-normal text-muted-foreground">{attack ? <Ago at={attack.last.ingested_at} /> : "No rate"}</span>}</span>
         <span className="truncate text-muted-foreground">{vectorName(vector)}</span>
@@ -184,7 +184,7 @@ function LaneLine({ lane: { shown, rows }, start, end }: { lane: Lane; start: nu
 
   return (
     <li className="grid h-9.5 grid-cols-[minmax(0,10.5rem)_minmax(0,1fr)_7rem] items-center gap-4 border-t">
-      <span className="flex min-w-0 items-center gap-2.5"><StatusDot tone={shown.tone} className="size-2.5" /><Address className={cn("wrap-anywhere", addressSize(shown.address, 15), !isLive && "font-normal text-muted-foreground")}>{shown.address}</Address></span>
+      <span className="flex min-w-0 items-center gap-2.5"><StatusDot tone={shown.tone} className="size-2.5" /><Address className={cn("wrap-anywhere", addressSize(shown.address, 15, "text-xs leading-tight"), !isLive && "font-normal text-muted-foreground")}>{shown.address}</Address></span>
       <LaneBars rows={rows} start={start} end={end} />
       <span className="text-right text-base whitespace-nowrap">{!isLive ? <span className="text-muted-foreground">Ended <Ago at={shown.end} /></span> : shown.tone === "ok" ? <RuleEnd row={shown} /> : <StatusWord row={shown} />}</span>
     </li>
