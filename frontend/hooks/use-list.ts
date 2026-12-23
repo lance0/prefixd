@@ -82,7 +82,13 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
   const { cache } = useSWRConfig()
   const key = query === null ? null : [source.name, "list", JSON.stringify(query)]
   const of = unstable_serialize(key)
-  const [more, setMore] = useState<{ of: string; state: "loading" | "failed" } | null>(null)
+  const [more, setMore] = useState<{
+    of: string
+    state: ListState<T>["more"]
+    history?: Loaded<T>
+    pending?: Loaded<T>
+  } | null>(null)
+  if (more && more.of !== of) setMore(null)
   const shownNow = useRef(of)
 
   useEffect(() => { shownNow.current = of }, [of])
@@ -109,32 +115,28 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
   const isLate = useIsLate(data?.of ?? of, () => (data ? controllerNow() - Date.parse(data.readAt) - ((source.interval ?? refreshInterval(data.size)) - refreshInterval(0)) : 0))
   // Rows for other filters are no answer to these ones.
   const latest = key === null || (isOld && error) ? undefined : data
-  // SWR polls only the first page. Keep the reader's rows and cursor together, outside the cache.
-  const [history, setHistory] = useState<Loaded<T> | null>(null)
-  if (history && history.of !== of) {
-    setHistory(null)
-    setMore(null)
-  } else if (!history && !isOld && latest?.next !== undefined && latest.rows.length) {
-    setHistory(latest)
-  }
-  const shown = history ?? latest
+  // Freeze the cursor's base during the request. Only a successful append pins the history.
+  const history = more?.history
+  const shown = more?.pending ?? history ?? latest
   // A rolling time filter can also lose rows from the end without a new first row.
   const changed = history && latest && (latest.rows.length === 0 ||
     source.idOf(history.rows[0]) !== source.idOf(latest.rows[0]) ||
     (!latest.has_more && latest.rows.length !== history.rows.length))
-  const state = more?.of === of ? more.state : "idle"
+  const state = more?.state ?? "idle"
 
   const loadMore = async () => {
     if (!data || isOld || state === "loading") return null
-    const before = new Set((history ?? data).rows.map(source.idOf))
-    // Another list can be loading by now.
-    const settle = (next: typeof more) => setMore((last) => (last?.of === of ? next : last))
-    setMore({ of, state: "loading" })
+    const base = history ?? data
+    const before = new Set(base.rows.map(source.idOf))
+    const request = { of, state: "loading" as const, history, pending: base.next ? base : undefined }
+    // A filter change can retire this request, even if the reader later returns to the same filters.
+    const settle = (next: typeof more) => setMore((last) => (last === request ? next : last))
+    setMore(request)
 
     try {
-      if (history?.next) {
-        const page = await history.next()
-        const rows = history.rows.slice()
+      if (base.next) {
+        const page = await base.next()
+        const rows = base.rows.slice()
         for (const row of page.rows) {
           const id = source.idOf(row)
           if (!before.has(id)) {
@@ -142,9 +144,8 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
             rows.push(row)
           }
         }
-        setHistory((current) => current === history ? { ...history, ...page, rows } : current)
-        settle(null)
-        const first = rows[history.rows.length]
+        settle({ of, state: "idle", history: { ...base, ...page, rows } })
+        const first = rows[base.rows.length]
 
         return first && shownNow.current === of ? source.idOf(first) : null
       }
@@ -155,7 +156,7 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
 
       return next && shownNow.current === of ? source.idOf(next) : null
     } catch {
-      settle({ of, state: "failed" })
+      settle({ of, state: "failed", history })
 
       return null
     }
@@ -164,6 +165,6 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
   return {
     rows: shown?.rows, isOld: shown !== undefined && isOld, hasMore: shown?.has_more ?? false, isFull: !history && (shown?.size ?? 0) >= MOST_ROWS,
     error, readAt: latest?.readAt ?? null, isStale: error !== undefined || isLate, retry: () => { void mutate() }, loadMore, more: state,
-    showLatest: changed && state !== "loading" ? () => { setHistory(null); setMore(null) } : undefined,
+    showLatest: changed && state !== "loading" ? () => setMore(null) : undefined,
   }
 }

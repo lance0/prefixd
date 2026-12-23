@@ -2,7 +2,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import type { AuditEntry } from "@/lib/api"
 import { AuditLogContentLive } from "@/components/dashboard/audit-log-content-live"
-import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { deferred, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 import { itemButton, itemIds, typeAndEnter, windowWidth } from "./support/list-page"
 import { choose } from "./support/native-select"
 
@@ -99,25 +99,64 @@ describe("Changes", () => {
     expect(screen.queryByText(/the filter has only those/)).not.toBeInTheDocument()
   })
 
-  it("keeps the cursor and the reader's place when newer changes arrive", async () => {
+  function liveList(older: () => Response | Promise<Response>) {
     let first = entries.slice(0, 2)
     controller.route("GET", "/v1/audit", ({ query }) => query.has("cursor")
-      ? json({ entries: entries.slice(1), count: 3, next_cursor: null, has_more: false })
-      : json({ entries: first, count: 2, next_cursor: "a1.older", has_more: true }))
+      ? older()
+      : json({ entries: first, count: 2, next_cursor: `a1.${first[1].audit_id}`, has_more: true }))
     const app = renderApp(<AuditLogContentLive />, { url: "/audit-log?since=1h" })
+
+    return async () => {
+      first = [{ ...entries[0], audit_id: "a5" }, entries[0]]
+      await act(async () => { await app.mutate()((key) => Array.isArray(key) && key[0] === "audit" && key[1] === "list") })
+    }
+  }
+
+  it("shows new entries automatically before Load more", async () => {
+    const refresh = liveList(() => json({ entries: entries.slice(1), next_cursor: null, has_more: false }))
+    await waitFor(() => expect(itemIds()).toEqual(["a4", "a3"]))
+    await refresh()
+    expect(itemIds()).toEqual(["a5", "a4"])
+    expect(screen.queryByRole("button", { name: "Show latest changes" })).not.toBeInTheDocument()
+  })
+
+  it("keeps the cursor and the reader's place when newer changes arrive after Load more", async () => {
+    const refresh = liveList(() => json({ entries: entries.slice(1), count: 3, next_cursor: null, has_more: false }))
     const more = await screen.findByRole("button", { name: "Load more" })
     const initial = asked()
-    first = [{ ...entries[0], audit_id: "a5" }, entries[0]]
-    await act(async () => { await app.mutate()((key) => Array.isArray(key) && key[0] === "audit" && key[1] === "list") })
-    expect(itemIds()).toEqual(["a4", "a3"])
     more.focus()
     fireEvent.click(more)
-    await waitFor(() => expect(asked()).toEqual({ ...initial, cursor: "a1.older" }))
+    await waitFor(() => expect(asked()).toEqual({ ...initial, cursor: "a1.a3" }))
     await waitFor(() => expect(itemIds()).toEqual(["a4", "a3", "a2", "a1"]))
     await waitFor(() => expect(itemButton("a2")).toHaveFocus())
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument()
+    await refresh()
+    expect(itemIds()).toEqual(["a4", "a3", "a2", "a1"])
     fireEvent.click(screen.getByRole("button", { name: "Show latest changes" }))
     expect(itemIds()).toEqual(["a5", "a4"])
+  })
+
+  it("appends to the original page when a refresh lands during Load more", async () => {
+    const older = deferred<Response>()
+    const refresh = liveList(() => older.promise)
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(asked().cursor).toBe("a1.a3"))
+    await refresh()
+    expect(itemIds()).toEqual(["a4", "a3"])
+    older.resolve(json({ entries: entries.slice(2), count: 2, next_cursor: null, has_more: false }))
+    await waitFor(() => expect(itemIds()).toEqual(["a4", "a3", "a2", "a1"]))
+    fireEvent.click(screen.getByRole("button", { name: "Show latest changes" }))
+    expect(itemIds()).toEqual(["a5", "a4"])
+  })
+
+  it("keeps the first page live when Load more fails", async () => {
+    const refresh = liveList(() => json({ error: "unavailable" }, 503))
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }))
+    await screen.findByRole("alert")
+    await refresh()
+    expect(itemIds()).toEqual(["a5", "a4"])
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(asked().cursor).toBe("a1.a4"))
   })
 
   it("keeps loaded changes on failure and retries the same cursor", async () => {

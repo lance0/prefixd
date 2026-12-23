@@ -43,7 +43,7 @@ export function changeName(entry: AuditEntry): string {
   const { from_action: from, to_action: to } = entry.details
 
   return entry.action === "escalate" && typeof from === "string" && typeof to === "string"
-    ? `${ruleAction(from)} to ${ruleAction(to).toLowerCase()}`
+    ? `Escalated from ${ruleAction(from).toLowerCase()} to ${ruleAction(to).toLowerCase()}`
     : actionName(entry.action)
 }
 

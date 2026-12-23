@@ -148,7 +148,7 @@ describe("Mitigation timeline", () => {
   it("names both actions of an escalation", async () => {
     const change = entry("escalate", extendedAt, { actor_type: "system", actor_id: null }, { from_action: "police", to_action: "discard" })
     serve(() => json({ entries: [change], count: 1, next_cursor: null, has_more: false }))
-    expect(steps(await renderPage())).toContain("Limit to drop")
+    expect(steps(await renderPage())).toContain("Escalated from limit to drop")
   })
 
   it("shows the operation ID and ended lifetime of a withdrawal", async () => {
