@@ -186,6 +186,207 @@ fn assert_unrepresented<T: std::fmt::Debug>(read: prefixd::error::Result<T>) {
     }
 }
 
+/// Forward opaque TLS records. Freeze only the first connection, keeping both
+/// sockets open until prefixd closes its end. Later dials work normally.
+mod keepalive {
+    use super::*;
+    use std::time::Duration;
+    use tokio::{
+        io::{copy, copy_bidirectional, sink},
+        net::{TcpListener, TcpStream},
+        sync::oneshot,
+        task::JoinSet,
+        time::timeout,
+    };
+
+    struct Proxy {
+        endpoint: String,
+        freeze: oneshot::Sender<bool>,
+        frozen: oneshot::Receiver<()>,
+        closed: oneshot::Receiver<()>,
+        _tasks: JoinSet<()>,
+    }
+
+    impl Proxy {
+        async fn start(fixture: &fixture::Speaker) -> Self {
+            let target = fixture
+                .config
+                .endpoint
+                .strip_prefix("https://")
+                .unwrap()
+                .to_owned();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("https://{}", listener.local_addr().unwrap());
+            let (freeze, frozen) = oneshot::channel();
+            let (report, closed) = oneshot::channel();
+            let (ack, stopped) = oneshot::channel();
+            let mut tasks = JoinSet::new();
+            tasks.spawn(async move {
+                let mut links = JoinSet::new();
+                let mut first = Some((frozen, ack, report));
+                loop {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    let mut server = TcpStream::connect(&target).await.unwrap();
+                    let control = first.take();
+                    links.spawn(async move {
+                        if let Some((freeze, ack, report)) = control {
+                            let replies_only = tokio::select! {
+                                _ = copy_bidirectional(&mut client, &mut server) => return,
+                                mode = freeze => mode.unwrap(),
+                            };
+                            ack.send(()).unwrap();
+                            if replies_only {
+                                let _ = copy(&mut client, &mut server).await;
+                            } else {
+                                let _ = copy(&mut client, &mut sink()).await;
+                            }
+                            let _ = report.send(());
+                        } else {
+                            let _ = copy_bidirectional(&mut client, &mut server).await;
+                        }
+                    });
+                }
+            });
+            Self {
+                endpoint,
+                freeze,
+                frozen: stopped,
+                closed,
+                _tasks: tasks,
+            }
+        }
+
+        async fn connect(
+            &self,
+            fixture: &fixture::Speaker,
+        ) -> std::sync::Arc<dyn FlowSpecAnnouncer> {
+            let mut bgp = fixture_settings(fixture, "keepalive").bgp;
+            bgp.rustbgpd = Some(prefixd::config::RustBgpdConfig {
+                endpoint: self.endpoint.clone(),
+                leased_flowspec: true,
+                ..fixture.config.clone()
+            });
+            prefixd::bgp::speaker_factory(&bgp, Some(5)).await.unwrap()
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated pinned Linux Docker speaker; run scripts/test-rustbgpd.sh"]
+    async fn idle_tls_loss_preserves_the_shortest_lease() {
+        let fixture = fixture::Speaker::start_secure("mtls").await;
+        let mut proxy = Proxy::start(&fixture).await;
+        let speaker = proxy.connect(&fixture).await;
+        // Six idle ping intervals. Even a transparent reconnect fails this check:
+        // closure of the original link drops its report sender.
+        assert!(
+            timeout(Duration::from_secs(3), &mut proxy.closed)
+                .await
+                .is_err()
+        );
+        let owner = "prefixd.test.keepalive";
+        let leased = rule().with_owner(owner);
+        let generation = speaker
+            .announce_leased(&leased, 5, authority::auth())
+            .await
+            .unwrap();
+        let leases = speaker.injection_leases().unwrap();
+        let period = Duration::from_secs(5) / 3;
+        proxy.freeze.send(false).unwrap();
+        proxy.frozen.await.unwrap();
+        timeout(period, async {
+            // No RPC drives detection. The first renewal must redial.
+            proxy.closed.await.unwrap();
+            assert!(leases.renew_lease(owner, generation, 5).await.unwrap());
+        })
+        .await
+        .expect("idle connection survived a renewal period or renewal was late");
+        let current = leases.observe_lease(owner).await.unwrap().unwrap();
+        assert_eq!(current.generation, generation);
+        assert!(current.remaining_ms > 0);
+        let rows = speaker.reader().unwrap().list_active().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].owner, owner);
+        assert_eq!(rows[0].nlri_hash(), leased.nlri_hash());
+        fixture.container.rm().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated pinned Linux Docker speaker; run scripts/test-rustbgpd.sh"]
+    async fn lost_tls_add_reply_is_unconfirmed_until_reconciliation_reads_the_rule() {
+        use prefixd::{
+            db::{MockRepository, RepositoryTrait},
+            domain::{
+                ActionParams, ActionType, AttackVector, MatchCriteria, Mitigation,
+                MitigationIntent, SpeakerTarget, mitigation_rule,
+            },
+            observability::metrics,
+            scheduler::ReconciliationLoop,
+        };
+        let fixture = fixture::Speaker::start_secure("mtls").await;
+        let proxy = Proxy::start(&fixture).await;
+        let speaker = proxy.connect(&fixture).await;
+        let repo = std::sync::Arc::new(MockRepository::new());
+        let mut settings = fixture_settings(&fixture, "keepalive");
+        settings.bgp.rustbgpd.as_mut().unwrap().endpoint = proxy.endpoint.clone();
+        let binding = repo
+            .register_speaker_target(
+                &settings.pop,
+                &SpeakerTarget::from_config(&settings.bgp).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        let mut row = Mitigation::from_intent(
+            MitigationIntent {
+                event_id: uuid::Uuid::new_v4(),
+                customer_id: None,
+                service_id: None,
+                pop: settings.pop,
+                match_criteria: MatchCriteria {
+                    dst_prefix: "192.0.2.231/32".into(),
+                    protocol: Some(17),
+                    dst_ports: vec![53],
+                    ..Default::default()
+                },
+                action_type: ActionType::Discard,
+                action_params: ActionParams::default(),
+                ttl_seconds: 300,
+                reason: "lost response".into(),
+                unban_hold_seconds: 0,
+            },
+            "192.0.2.231".into(),
+            AttackVector::UdpFlood,
+        );
+        row.activate();
+        repo.insert_mitigation(&row).await.unwrap();
+        let wanted = mitigation_rule(&row).unwrap();
+        proxy.freeze.send(true).unwrap();
+        proxy.frozen.await.unwrap();
+        assert!(
+            speaker
+                .announce_bounded(&wanted, authority::auth())
+                .await
+                .is_err()
+        );
+        let rows = fixture.connect().await.list_active().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].nlri_hash(), wanted.nlri_hash());
+        let repairs = metrics::RECONCILIATION_REPAIRS.with_label_values(&["success"]);
+        let before = repairs.get();
+        ReconciliationLoop::new(repo, speaker.clone(), 30, false, authority::fence())
+            .with_speaker_binding(binding)
+            .reconcile()
+            .await
+            .unwrap();
+        assert_eq!(repairs.get(), before);
+        assert_eq!(
+            speaker.reader().unwrap().list_active().await.unwrap().len(),
+            1
+        );
+        fixture.container.rm().await.unwrap();
+    }
+}
+
 /// A speaker rolled back below the minimum is refused before any intent is read or written.
 #[tokio::test]
 #[ignore = "requires isolated pinned Linux Docker speaker; run scripts/test-rustbgpd.sh"]

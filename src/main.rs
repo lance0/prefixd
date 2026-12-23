@@ -201,9 +201,18 @@ async fn main() -> anyhow::Result<()> {
     } else {
         tracing::info!(owner = %owner, "controller fence acquired");
     }
+    let blackhole = &config.settings.blackhole;
+    let leased_flowspec = config
+        .settings
+        .bgp
+        .rustbgpd
+        .as_ref()
+        .is_some_and(|rustbgpd| rustbgpd.leased_flowspec);
+    let lease_seconds = ((blackhole.enabled && blackhole.leased) || leased_flowspec)
+        .then_some(blackhole.lease_seconds);
     let announcer: Arc<dyn prefixd::bgp::FlowSpecAnnouncer> =
         Arc::new(fence::FencedAnnouncer::new(
-            speaker_factory(&config.settings.bgp).await?,
+            speaker_factory(&config.settings.bgp, lease_seconds).await?,
             controller_fence.clone(),
         ));
 
@@ -228,15 +237,8 @@ async fn main() -> anyhow::Result<()> {
         .playbooks
         .log_warnings(&config.settings, &config.inventory);
     // Recover a live generation before admitting leased writes (ADR 027).
-    let blackhole = &config.settings.blackhole;
-    let leased_flowspec = config
-        .settings
-        .bgp
-        .rustbgpd
-        .as_ref()
-        .is_some_and(|rustbgpd| rustbgpd.leased_flowspec);
-    let lease = if (blackhole.enabled && blackhole.leased) || leased_flowspec {
-        let keeper = prefixd::domain::LeaseKeeper::new(owner.clone(), blackhole.lease_seconds)
+    let lease = if let Some(seconds) = lease_seconds {
+        let keeper = prefixd::domain::LeaseKeeper::new(owner.clone(), seconds)
             .with_reconcile_interval(config.settings.timers.reconciliation_interval_seconds)
             .with_fence(controller_fence.clone());
         // RenewLease is a speaker mutation, so dry-run never renews: leased

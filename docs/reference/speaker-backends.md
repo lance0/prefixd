@@ -314,6 +314,20 @@ credentials additionally needs `bearer_token_env` in prefixd. TLS fields are
 rejected on plaintext and Unix endpoints. Changing the socket path changes
 persistent target ownership; socket recreation and credential rotation do not.
 
+On HTTPS, prefixd sends HTTP/2 keepalive pings even when idle. Without leases
+the interval is 10 seconds and the reply timeout is 5 seconds. With leased
+FlowSpec or blackholes, the interval is one tenth of `blackhole.lease_seconds`
+(up to 10 seconds) and the timeout is half the interval. Some gRPC proxies
+close connections that ping too often (`too_many_pings`). Check the proxy's
+minimum interval and whether it allows idle pings.
+
+At the shortest lease (5 seconds), a silent drop takes up to 500 ms until
+the next ping plus 250 ms for its timeout, apart from scheduling delays.
+The next call opens a new connection. That leaves about 917 ms of one
+renewal period for a retry, TLS handshake and reply. A call already in flight
+can fail. A slow reconnect or a continuing outage can still let a lease
+expire. The controller logs loss on redial and recovery after the TLS handshake.
+
 Loopback TCP remains available for isolated local deployments with
 `endpoint: http://127.0.0.1:50051` and
 `bearer_token_env: PREFIXD_RUSTBGPD_TOKEN`. Set that environment variable to the
