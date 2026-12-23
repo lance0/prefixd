@@ -149,6 +149,25 @@ describe("event outcomes", () => {
     await waitFor(() => expect(itemIds()).toHaveLength(4))
   })
 
+  it("links each live action to its rule with that rule's deadline", async () => {
+    const rules = [
+      { mitigation_id: "drop", action_type: "discard", expires_at: "2026-11-14T00:02:00Z" },
+      { mitigation_id: "limit", action_type: "police", expires_at: "2026-11-14T00:04:10Z" },
+    ]
+    const attack = { state: "open", coverage: "all", rules_refused: 0, rules_live: 2, rules, rule_expires_at: rules[0].expires_at, closes_at: "2026-11-14T06:00:00Z" }
+    const events = [{ ...rows[0], attack, outcome_mitigation_ids: ["limit", "drop"] }]
+
+    controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))
+    renderEvents()
+    const panel = await openReport(rows[0].event_id)
+    const links = panel.getAllByRole("link", { name: /^(Drop|Limit), ends/ })
+
+    expect(links.map((link) => [link.getAttribute("href"), link.querySelector("time")?.dateTime])).toEqual([
+      ["/mitigations/drop", rules[0].expires_at],
+      ["/mitigations/limit", rules[1].expires_at],
+    ])
+  })
+
   it("shows open attacks and why one has no rule, and filters on them", async () => {
     const attack = { state: "open", rules_refused: 0, rules_live: 1, closes_at: "2026-11-14T06:00:00Z" } as const
 

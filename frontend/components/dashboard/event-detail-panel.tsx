@@ -13,7 +13,7 @@ import { isConfidence } from "@/lib/confidence"
 import { formatBps, formatPps } from "@/lib/format"
 import { observedWords, playbookHref } from "@/lib/playbook-words"
 import { attackOf, outcomeOf } from "@/lib/report"
-import { protocolName, vectorName } from "@/lib/rule-row"
+import { actionWords, protocolName, vectorName } from "@/lib/rule-row"
 
 function parsePorts(portsJson: string): number[] {
   try {
@@ -89,6 +89,12 @@ function AttackFact({ attack, isOld }: { attack: Attack; isOld: boolean }) {
           : attack.rule_expires_at ? <>Its next rule ends <time dateTime={attack.rule_expires_at} className="tabular-nums">{formatTime(attack.rule_expires_at)}</time></>
             : "Add a rule by hand if it still needs one."}
       </span>
+      {!isOld && attack.rules?.map((rule) => (
+        <Link key={rule.mitigation_id} href={`/mitigations/${rule.mitigation_id}`} className="block w-fit rounded-sm tabular-nums underline underline-offset-4">
+          {actionWords({ action_type: rule.action_type, rate_bps: null })}, ends <time dateTime={rule.expires_at}>{formatTime(rule.expires_at)}</time>
+        </Link>
+      ))}
+      {!isOld && attack.rules && attack.rules_live > attack.rules.length ? <span className="block text-muted-foreground">Showing {attack.rules.length} of {attack.rules_live} live rules</span> : null}
     </Fact>
   )
 }

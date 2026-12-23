@@ -3219,11 +3219,13 @@ impl RepositoryTrait for Repository {
                             COALESCE(e.attack_rules_refused, 0) AS rules_refused, ",
                     $end,
                     ",      cardinality(e.outcome_mitigation_ids)::bigint AS rules_linked,
-                            live.rules AS rules_live, live.until AS live_until
+                            live.rules_live, live.live_until, live.rules
                      FROM events e ",
                     $join,
                     " CROSS JOIN LATERAL (
-                         SELECT count(*) AS rules, min(m.expires_at) AS until
+                         SELECT count(*) AS rules_live, min(m.expires_at) AS live_until,
+                                (array_agg(ROW(m.mitigation_id, m.action_type, m.expires_at)
+                                           ORDER BY m.expires_at, m.mitigation_id))[1:20] AS rules
                          FROM mitigations m
                          WHERE m.mitigation_id = ANY(e.outcome_mitigation_ids)
                            AND ",
