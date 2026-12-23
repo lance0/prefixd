@@ -8,7 +8,7 @@ import { getEvents, type Event } from "@/lib/api"
 import { attackRates, MINUTE, REPORT_HOLDS_MS, type AttackRates } from "@/lib/attack-rates"
 import type { ReportPage } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
-import { STALE_AFTER_MS } from "@/lib/freshness"
+import { isLate } from "@/lib/freshness"
 
 export const HOUR = 60 * MINUTE
 
@@ -131,7 +131,7 @@ export function useAttackRates(windowMs: number): AttackRatesView {
   const data = useDeferredValue(latest)
   const readAt = data?.readAt ?? null
   // Between two answers the end moves with the clock; without answers it stays.
-  const isStale = useEverySecond(() => (data && performance.now() - data.receivedAt > STALE_AFTER_MS ? "yes" : "no")) === "yes"
+  const isStale = useEverySecond(() => (data && isLate(performance.now() - data.receivedAt, error !== undefined) ? "yes" : "no")) === "yes"
   const tick = useTick()
   const end = isStale && readAt !== null ? readAt : tick
   const page = data?.page

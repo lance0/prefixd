@@ -68,7 +68,7 @@ export function GroupsTab() {
   const { values, refusal, isFiltered, change, clear, selected, select } = useUrlFilters(FILTERS, DEFAULTS, CHOICES)
   const router = useRouter()
   const names = useNames()
-  const { data: open, error: openError } = useSignalGroups(OPEN_GROUPS)
+  const { data: open, isOld: openIsOld } = useSignalGroups(OPEN_GROUPS)
   const columns = useMemo(() => columnsOf(names), [names])
   const list = useList(sourceOf(values), refusal === null ? values : null)
 
@@ -79,7 +79,7 @@ export function GroupsTab() {
       onOpenPage={() => router.push(`/correlation/groups/${selected}`)}
       panel={selected === null ? null : (props) => <GroupPanel key={selected} id={selected} group={list.rows?.find((group) => group.group_id === selected)} {...props} />}
     >
-      <PageHeader title="Attacks" note={<>Reports of one attack from all detectors together.{openError ? " How many are open now is not known." : open ? ` ${open.has_more ? "More than " : ""}${open.count} ${open.count === 1 ? "is" : "are"} open now.` : ""}</>} />
+      <PageHeader title="Attacks" note={<>Reports of one attack from all detectors together.{openIsOld ? " How many are open now is not known." : open ? ` ${open.has_more ? "More than " : ""}${open.count} ${open.count === 1 ? "is" : "are"} open now.` : ""}</>} />
       <Filters onClear={isFiltered ? clear : null}>
         <SelectFilter label="Status" value={values.status} options={STATUS_OPTIONS} onChange={(status) => change({ status })} />
         <SelectFilter label="Attack" value={values.vector === "all" ? "" : values.vector} options={VECTOR_OPTIONS} onChange={(vector) => change({ vector })} />

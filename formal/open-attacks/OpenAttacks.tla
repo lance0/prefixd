@@ -4,7 +4,7 @@ CONSTANTS Shapes,   \* the source layouts to start from, see AllShapes
           Rules,    \* {1}, {1, 2} or {1, 2, 3}
           Kind,     \* rule 1: "flowspec", or "blackhole", or "manual"
           Budget,   \* operator changes, restarts and lost or failed commits together
-          TTL, MinTTL, Age, Life, LastBan, Horizon,
+          TTL, SecondTTL, MinTTL, Age, Life, LastBan, Horizon,
           Lease,    \* follow the lease bound
           Upgrade,  \* start with the release that records attacks but does not renew
           Witness,  \* record the first unban and count renewals, for the See properties
@@ -36,11 +36,12 @@ On(name) == Fault # name           \* this guard is in place
 Min(a, b) == IF a < b THEN a ELSE b
 Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 Least(S) == CHOOSE x \in S : \A y \in S : x <= y
+Step(a) == IF a = 2 /\ SecondTTL # 0 THEN SecondTTL ELSE TTL
 
 Idle == [k |-> "none", a |-> 0, r |-> 0, want |-> {}, clear |-> FALSE, plan |-> {}, kept |-> {}]
 NoUnban == [done |-> FALSE, kept |-> {}, held |-> {}, out |-> {}]
 Unsent == [op |-> "none", x |-> 0, r |-> 0, saw |-> {}, plan |-> NoUnban,
-           ans |-> "none", mode |-> FALSE, at |-> 0, dl |-> 0]
+           ans |-> "none", mode |-> FALSE, at |-> 0, dl |-> 0, step |-> 0]
 NewAttack == [ans |-> "new", mode |-> FALSE, recv |-> 0, list |-> {},
               ended |-> FALSE, over |-> FALSE]
 NoRule == [st |-> "none", by |-> 0, dl |-> 0, made |-> 0, last |-> 0, held |-> FALSE]
@@ -51,11 +52,11 @@ Init == s \in {[shape |-> x, now |-> 0, left |-> Budget,
                 THEN [NoRule EXCEPT !.st = "live", !.dl = TTL] ELSE NoRule],
     unb |-> [u \in Two |-> NoUnban], said |-> [u \in Two |-> NoUnban], entry |-> {},
     job |-> Idle, sent |-> Unsent, stale |-> 0, lease |-> 0, differs |-> FALSE,
-    renews |-> ~Upgrade, first |-> 0, grown |-> 0] : x \in Shapes}
+    renews |-> ~Upgrade, first |-> 0, grown |-> 0, choice |-> 0] : x \in Shapes}
 
 ---------------------------------------------------------------------------
-\* Stored facts. The ghost `over` says that a decision ended the attack,
-\* whatever is stored. Only the properties read it.
+\* The ghost `over` records decisions that must leave durable evidence,
+\* even if a fault loses the write. Turning a source off alone is not one.
 \* An end is a permanent row that the decision adds, with the ID of the event:
 \* `ended`. The event does not change. A stored unban with the ID of a ban is an
 \* end of that ban too, whichever of the two commits first.
@@ -128,18 +129,18 @@ BanStore ==
           \/ Sendable /\ s' = [Send(Done(s), "store", a, 0) EXCEPT !.sent.mode = mode]
 \* The release without renewal does not refuse a late retry, and an attack from
 \* a source without the setting has no age.
-Late(a) == On("late retry") /\ s.renews /\ s.att[a].mode /\ s.now + TTL > s.att[a].recv + Age
+Late(a) == On("late retry") /\ s.renews /\ s.att[a].mode /\ s.now + Step(a) > s.att[a].recv + Age
 CanLink(a, r) == s.job.clear /\ ~s.paused /\ s.policy /\ s.rule[r].st \in {"none", "live"} /\ ~Late(a)
-                 /\ ((Life > 0 /\ Live(r)) => s.now + TTL <= s.rule[r].made + Life)
+                 /\ ((Life > 0 /\ Live(r)) => s.now + Step(a) <= s.rule[r].made + Life)
 Link(t, a, r, at) ==
     LET by == IF t.rule[r].st = "none" THEN Src(a) ELSE t.rule[r].by
         last == IF by # 0 /\ s.shape.sends[by] = "alert" THEN a ELSE 0 IN   \* only its unban reads it
     [t EXCEPT !.att[a].list = @ \cup {r},
     !.att[a].recv = IF t.att[a].mode THEN @ ELSE at,    \* no age: its last admission
     !.rule[r] = IF @.st = "none"
-        THEN [NoRule EXCEPT !.st = "live", !.by = Src(a), !.dl = at + TTL,
+        THEN [NoRule EXCEPT !.st = "live", !.by = Src(a), !.dl = at + Step(a),
               !.made = IF Life > 0 THEN at ELSE 0, !.last = last]
-        ELSE [@ EXCEPT !.dl = Max({@, at + TTL}), !.last = last, !.held = FALSE]]
+        ELSE [@ EXCEPT !.dl = Max({@, at + Step(a)}), !.last = last, !.held = FALSE]]
 BanLink ==
     /\ Ban /\ Stored(s.job.a) /\ s.job.want # {}
     /\ LET a == s.job.a
@@ -168,7 +169,8 @@ BanAnswer ==
 \* have added one. If so it starts over. Then it adds its ends and decides, in that
 \* transaction. `saw` is the set of attacks its statements could see.
 Others(r, u, saw) == {b \in Two \ EndedBy(u, saw) : Lists(b, r) /\ (Open(b) \/ (On("unknown keeps") /\ Unknown(b)))}
-EndKnown(a, u, saw) == a # 0 /\ (a \in EndedBy(u, saw) \/ (s.att[a].mode /\ (HasEnd(a) \/ ~s.on[Src(a)])))
+EndKnown(a, u, saw) == a # 0 /\ (a \in EndedBy(u, saw) \/ HasEnd(a)
+    \/ (~On("stored end") /\ s.att[a].mode /\ ~s.on[Src(a)]))
 Kept(u, saw) == IF ~s.renews THEN {} ELSE {r \in Considered(u, saw) :
     \/ On("keep") /\ Others(r, u, saw) # {}
     \/ On("last writer") /\ r \notin Selected(u) /\ ~EndKnown(s.rule[r].last, u, saw)}
@@ -252,7 +254,7 @@ From(i) == {a \in Two : Src(a) = i}
 \* turn it on again first adds the ends. A save does not take the lifecycle lock.
 SettingOff ==
     /\ s.left > 0
-    /\ \E i \in Two : s.on[i] /\ s' = Spend(End([s EXCEPT !.on[i] = FALSE], From(i), FALSE))
+    /\ \E i \in Two : s.on[i] /\ s' = Spend([s EXCEPT !.on[i] = FALSE])
 SettingOn ==
     \E i \in Two : /\ ~s.on[i] /\ ~(i = 2 /\ s.shape.plain)
                   /\ s' = End([s EXCEPT !.on[i] = TRUE], From(i), On("setting end"))
@@ -273,7 +275,7 @@ Restart ==
         /\ LET new == [s EXCEPT !.job = Idle, !.policy = policy, !.lease = 0,
                        !.stale = IF wait THEN s.job.r ELSE 0,
                        !.on = [j \in Two |-> j # i /\ @[j]]]
-           IN s' = Spend(IF i = 0 THEN new ELSE End(new, From(i), FALSE))
+           IN s' = Spend(new)
 \* The release with renewal replaces the one without it.
 Upgraded == ~s.renews /\ Free /\ s' = [s EXCEPT !.renews = TRUE]
 ---------------------------------------------------------------------------
@@ -285,10 +287,20 @@ Holders(r) == {a \in Listed(r) :
     /\ s.att[a].ans \in {"open"} \cup (IF On("unknown holds") THEN {} ELSE {"missing"})
                               \cup (IF On("refused holds") THEN {} ELSE {"refused"})
     /\ On("setting") => s.on[Src(a)]}
+\* Attack numbers stand for UUID order. Rank before applying the rule-wide cap.
+Pick(H) ==
+    LET latest == Max({s.att[a].recv + Age : a \in H})
+        tied == {a \in H : ~On("latest stop") \/ s.att[a].recv + Age = latest}
+        shortest == Least({Step(a) : a \in tied})
+        ids == {a \in tied : ~On("shortest ttl") \/ Step(a) = shortest}
+    IN IF On("event order") THEN Least(ids) ELSE Max(ids)
+\* With no holder only a faulty post-lock check can write.
+RenewStep(r) == IF SecondTTL = 0 \/ Holders(r) = {} THEN TTL ELSE Step(Pick(Holders(r)))
 Stop(r) == LET last == Max({s.att[a].recv + Age : a \in Holders(r)})
            IN IF Life > 0 /\ On("lifetime") THEN Min(last, s.rule[r].made + Life) ELSE last
 NewDeadline(r) == IF ~On("step") THEN Stop(r)
-                  ELSE IF Holders(r) # {} /\ On("age") THEN Min(s.now + TTL, Stop(r)) ELSE s.now + TTL
+                  ELSE IF Holders(r) # {} /\ On("age") THEN Min(s.now + RenewStep(r), Stop(r))
+                  ELSE s.now + RenewStep(r)
 MayStored(r) ==    \* what the database can check
     /\ On("withdrawal") => Live(r)
     /\ s.rule[r].st # "none" /\ Holders(r) # {}
@@ -297,7 +309,7 @@ MayStored(r) ==    \* what the database can check
     /\ On("deferral") => ~s.rule[r].held
     /\ On("safelist") => ~s.safe
     /\ On("kind") => ~(r = 1 /\ Kind # "flowspec")
-    /\ On("half") => s.now + (TTL \div 2) >= s.rule[r].dl
+    /\ On("half") => s.now + (RenewStep(r) \div 2) >= s.rule[r].dl
     /\ On("later") => NewDeadline(r) > s.rule[r].dl
     /\ NewDeadline(r) # s.rule[r].dl
     /\ On("minimum") => NewDeadline(r) >= s.now + MinTTL
@@ -314,9 +326,11 @@ RenewCommit ==
     /\ s.job.k = "renew" /\ s.job.r \notin SentRules
     /\ LET r == s.job.r
            dl == NewDeadline(r)
-           late == [Send(Done(s), "renew", 0, r) EXCEPT !.sent.dl = dl]
+           decided == IF Witness /\ Holders(r) # {} THEN [Done(s) EXCEPT !.choice = Pick(Holders(r))]
+                      ELSE Done(s)
+           late == [Send(decided, "renew", 0, r) EXCEPT !.sent.dl = dl, !.sent.step = RenewStep(r)]
        IN IF May(r) \/ ~On("check again")
-          THEN \/ s' = Raise(Write(Done(s), r, dl), r)
+          THEN \/ s' = Raise(Write(decided, r, dl), r)
                \/ Sendable /\ s' = IF Lease /\ ~On("unknown lease") THEN [late EXCEPT !.lease = Max({@, dl})] ELSE late
                \/ s.left > 0 /\ s' = Spend(Done(s))
           ELSE s' = Done(s)
@@ -382,12 +396,19 @@ NotChanged == [][Renews(LAMBDA r : s.policy)]_s
 NotManual == [][Renews(LAMBDA r : ~(r = 1 /\ Kind # "flowspec"))]_s
 NeverShorter == [][Renews(LAMBDA r : NewDl(r) > s.rule[r].dl)]_s
 \* The new deadline is one step ahead, or the stop or the lifetime if that is less.
-RightDeadline == [][Renews(LAMBDA r : NewDl(r) = Least({s.now + TTL}
+\* Independent two-attack oracle. Equal stops and TTLs favor event 1.
+Expected(r) ==
+    IF 2 \notin Holding(r) THEN 1 ELSE IF 1 \notin Holding(r) THEN 2
+    ELSE IF s.att[1].recv > s.att[2].recv
+         \/ (s.att[1].recv = s.att[2].recv /\ Step(1) <= Step(2)) THEN 1 ELSE 2
+ExpectedStep(r) == IF SecondTTL = 0 THEN TTL ELSE Step(Expected(r))
+RightHolder == [][Witness => Renews(LAMBDA r : s'.choice = Expected(r))]_s
+RightDeadline == [][Renews(LAMBDA r : NewDl(r) = Least({s.now + ExpectedStep(r)}
     \cup {Max({0} \cup {s.att[a].recv + Age : a \in Holding(r)})}
     \cup (IF Life > 0 THEN {s.rule[r].made + Life} ELSE {})))]_s
 \* Each write moves the deadline by half a TTL, or to the stop, and is worth having.
 Paced == [][Renews(LAMBDA r : /\ NewDl(r) >= s.now + MinTTL
-                              /\ \/ NewDl(r) - s.rule[r].dl >= TTL - (TTL \div 2)
+                              /\ \/ NewDl(r) - s.rule[r].dl >= ExpectedStep(r) - (ExpectedStep(r) \div 2)
                                  \/ \E a \in Holding(r) : NewDl(r) = s.att[a].recv + Age
                                  \/ Life > 0 /\ NewDl(r) = s.rule[r].made + Life)]_s
 \* A process that lost its turn writes nothing.
@@ -397,7 +418,7 @@ NotWithoutTurn == [][(s.stale # 0 /\ s'.stale = 0) => s'.rule = s.rule]_s
 LandsAsDecided == [][LET r == s.sent.r IN
     (s.sent.op = "renew" /\ s'.sent = Unsent /\ s'.rule # s.rule) =>
         /\ s.rule[r].st = "live" /\ ~s.rule[r].held /\ s.rule[r].dl < s.sent.dl
-        /\ s.sent.dl <= s.sent.at + TTL
+        /\ s.sent.dl <= s.sent.at + s.sent.step
         /\ s'.rule[r] = [s.rule[r] EXCEPT !.dl = s.sent.dl]]_s
 LeaseRaisesStored == [][s'.lease > s.lease => \E r \in Rules : s'.rule[r].st = "live" /\ s'.lease <= s'.rule[r].dl]_s
 
@@ -406,7 +427,7 @@ SameAnswer == ~s.differs
 \* A replay changes no rule, no attack and no record.
 ReplayIdle == [][Replay => s'.rule = s.rule /\ s'.att = s.att /\ s'.unb = s.unb]_s
 EndsByStop == \A r \in Rules : Live(r) /\ ~(r = 1 /\ Kind = "manual")
-    => \E a \in Two : Lists(a, r) /\ s.rule[r].dl <= s.att[a].recv + IF s.att[a].mode THEN Age ELSE TTL
+    => \E a \in Two : Lists(a, r) /\ s.rule[r].dl <= s.att[a].recv + IF s.att[a].mode THEN Age ELSE Step(a)
 WithinLifetime == Life > 0 => \A r \in Rules : Live(r) => s.rule[r].dl <= s.rule[r].made + Life
 RulesEnd == <>[](\A r \in Rules : ~Live(r))
 
@@ -482,13 +503,13 @@ NoneLeft == [][Unbans(LAMBDA u, r : (s.rule[r].by = Src(u) /\ Else(u, r) = {}) =
 ResultTable == [][Decides(LAMBDA u, r, ends : (r \in Selected(u) \/ EndedBy(u, Visible) \cap Holding(r) # {}) =>
     IF s.rule[r].by # Src(u) \/ Else(u, r) # {} THEN ~ends
     ELSE \/ ends
-         \/ Exact(u) /\ LET l == s.rule[r].last IN ~(l \in EndedBy(u, Visible) \/ l = u \/ Gone(l)))]_s
+         \/ Exact(u) /\ LET l == s.rule[r].last IN ~(l \in EndedBy(u, Visible) \/ l = u \/ s.att[l].over))]_s
 AsDecided == [][Unbans(LAMBDA u, r : LET plan == IF Landing(u) THEN s.sent.plan ELSE s'.said[u] IN
     IF r \in plan.out THEN s'.rule[r].st = "withdrawing"
     ELSE IF r \in plan.held THEN s'.rule[r].held /\ s'.rule[r].dl <= s.rule[r].dl ELSE Same(r))]_s
 \* The report that wrote the rule last keeps its TTL.
 LastKeepsTTL == [][Unbans(LAMBDA u, r : (s.rule[r].by = Src(u) /\ Exact(u) /\ s.rule[r].last \notin {0, u}
-    /\ ~Gone(s.rule[r].last) /\ ~s.att[s.rule[r].last].over) => Same(r))]_s
+    /\ ~s.att[s.rule[r].last].over) => Same(r))]_s
 \* Explains why no trace needs the deferral guard.
 HeldHasNoHolder == \A r \in Rules : Live(r) /\ s.rule[r].held => Listing(r) = {}
 =============================================================================

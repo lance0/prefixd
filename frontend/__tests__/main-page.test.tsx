@@ -276,6 +276,20 @@ describe.each(views)("the %s", (view) => {
     }
   })
 
+  it("says that the ended rules are not known when they take too long to be read again", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+
+    try {
+      await open(view)
+      await item("203.0.113.1")
+      controller.route("GET", "/v1/mitigations", ({ query }) => (query.get("status")?.includes("active") ? list("mitigations", live) : deferred<Response>().promise))
+      await act(() => vi.advanceTimersByTimeAsync(25_000))
+      expect(screen.getByText(view === "overview" ? "Ended rules are unknown" : "The ended rules could not be loaded, so some can be missing.")).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("says when a part of the rates is missing", async () => {
     // The chart ends at the last full 10 seconds, so a report must be older than that to be on it.
     events = [report("203.0.113.1", { bps: null, ingested_at: at(-20) }), report("203.0.113.1", { event_id: "older", ingested_at: at(-600) })]

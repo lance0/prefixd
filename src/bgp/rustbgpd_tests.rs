@@ -1783,6 +1783,8 @@ async fn tls_client_connects_to_an_ipv6_literal() {
 
 #[tokio::test]
 async fn tls_channel_reconnects_after_the_speaker_restarts() {
+    let logs = CapturedLogs::default();
+    let _guard = capture(tracing_subscriber::fmt().with_writer(logs.clone()).finish());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let config = fixture_client(address);
@@ -1811,6 +1813,10 @@ async fn tls_channel_reconnects_after_the_speaker_restarts() {
     let mut second = TlsServer::start(policy(), listener, Fake::default());
     add_once(&speaker, RetryPolicy::Bounded).await.unwrap();
     assert!(second.handshakes.recv().await.unwrap().is_ok());
+    let text = logs.text();
+    assert_eq!(text.matches("rustbgpd TLS connection lost").count(), 1);
+    assert_eq!(text.matches("rustbgpd TLS connection restored").count(), 1);
+    assert!(!text.contains("test-secret"));
 }
 
 /// Forwards each connection to `target` until told to stall; from then on it

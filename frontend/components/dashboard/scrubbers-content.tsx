@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState } from "react"
 import { BookOpen } from "lucide-react"
-import { useSWR } from "@/hooks/use-swr"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { DiversionCard } from "@/components/dashboard/diversion-form"
@@ -11,9 +10,9 @@ import { PageHeader } from "@/components/dashboard/page-header"
 import { Ago } from "@/components/dashboard/rule-parts"
 import { EmptyState, ErrorState, LoadingRows, StaleState } from "@/components/dashboard/states"
 import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-dialog"
-import { useDiversions } from "@/hooks/use-api"
+import { useDiversions, useScrubbers } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { ApiError, apiErrorMessage, armScrubber, getScrubbers, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, withdrawDiversion, type ScrubberDiversion, type ScrubberProfiles } from "@/lib/api"
+import { ApiError, apiErrorMessage, armScrubber, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, withdrawDiversion, type ScrubberDiversion, type ScrubberProfiles } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { describeMatch, describeNlri, describeReturnLeg, describeTarget, scrubberWords } from "@/lib/diversion"
 
@@ -33,7 +32,7 @@ function Guide({ children }: { children: string }) {
 
 export function ScrubbersContent() {
   const permissions = usePermissions()
-  const profiles = useSWR("scrubber-profiles", getScrubbers, { refreshInterval: 5000 })
+  const profiles = useScrubbers()
   const diversions = useDiversions()
   const [isDiverting, setIsDiverting] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -98,9 +97,9 @@ export function ScrubbersContent() {
   const { data: scrubbers } = profiles
   const isOff = scrubbers?.enabled === false
   // Stale data after a failed refresh is unknown, not current.
-  const staleRefresh = (profiles.error && scrubbers) || (diversions.error && diversions.data)
+  const staleRefresh = (profiles.isOld && scrubbers) || (diversions.isOld && diversions.data)
   // Without a scrubber there is a list until it is known that nothing from before is diverted.
-  const hasList = !isOff || diversions.error !== undefined || diversions.data?.length !== 0
+  const hasList = !isOff || diversions.isOld || diversions.data?.length !== 0
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
@@ -112,7 +111,7 @@ export function ScrubbersContent() {
       {isDiverting && canMutate && scrubbers?.enabled ? (
         <DiversionCard
           profiles={scrubbers}
-          isOld={Boolean(profiles.error)}
+          isOld={profiles.isOld}
           busy={busy}
           action={action}
           onCreated={(saved) => { setIsDiverting(false); setMessage(saved); requestAnimationFrame(() => listTitle.current?.focus()) }}
@@ -134,8 +133,8 @@ export function ScrubbersContent() {
         <Card className="gap-0 py-0">
           <div className="flex min-h-12 items-center gap-1.5 border-b px-4 py-2"><h2 ref={listTitle} tabIndex={-1} className="font-medium outline-none">Diverted now</h2></div>
           {!diversions.data ? (diversions.error ? <ErrorState title="The diversions could not be loaded" detail="Traffic can be diverted. This page doesn't know." onRetry={() => { void diversions.mutate() }} /> : <LoadingRows label="Loading diversions" />)
-            : diversions.data.length === 0 ? (diversions.error ? <EmptyState title="Nothing was diverted when it was last read" description="That can have changed." /> : <EmptyState title="Nothing is diverted" description="No diversion of this controller is starting, running or ending." />)
-              : <DiversionRows rows={diversions.data} isOld={Boolean(diversions.error)} now={now} busy={busy} onWithdraw={canMutate ? (row, from) => { withdrawTrigger.current = from; setWithdrawError(""); setWithdrawTarget(row) } : null} />}
+            : diversions.data.length === 0 ? (diversions.isOld ? <EmptyState title="Nothing was diverted when it was last read" description="That can have changed." /> : <EmptyState title="Nothing is diverted" description="No diversion of this controller is starting, running or ending." />)
+              : <DiversionRows rows={diversions.data} isOld={diversions.isOld} now={now} busy={busy} onWithdraw={canMutate ? (row, from) => { withdrawTrigger.current = from; setWithdrawError(""); setWithdrawTarget(row) } : null} />}
           {(diversions.data ?? []).length > 0 ? <p className="border-t px-4 py-3 text-pretty text-muted-foreground">The speaker says what it has and what it sent. Neither proves that a router or the scrubber uses it.</p> : null}
         </Card>
       ) : null}
@@ -146,7 +145,7 @@ export function ScrubbersContent() {
           {scrubbers ? (
             <ul>
               {scrubbers.configuration.map((config) => {
-                const state = profiles.error ? undefined : scrubbers.profiles[config.id]
+                const state = profiles.isOld ? undefined : scrubbers.profiles[config.id]
                 const words = scrubberWords(state)
 
                 return (

@@ -7,7 +7,8 @@ import { useEverySecond } from "@/hooks/use-controller-now"
 import { refreshInterval, type ListPage } from "@/hooks/use-list"
 import * as api from "@/lib/api"
 import { controllerNow, recordControllerTime } from "@/lib/controller-clock"
-import { STALE_AFTER_MS } from "@/lib/freshness"
+import { useIsLate } from "@/hooks/use-data-freshness"
+import { hadTimeToAnswer } from "@/lib/freshness"
 
 const REFRESH_INTERVAL = 5000 // 5 seconds
 
@@ -60,11 +61,12 @@ function useReceiptFreshness(receivedAt: number | undefined, active: boolean) {
     return () => clearTimeout(timer)
   }, [active, receivedAt])
 
+  const hadTime = useEverySecond(() => (hadTimeToAnswer() ? 1 : 0)) === 1
   const receiptAge = healthReceiptAge(receivedAt, Math.max(now, performance.now()))
 
   return {
     receiptAge,
-    isStale: receivedAt !== undefined && (receiptAge === null || receiptAge >= SNAPSHOT_STALE_AFTER_MS),
+    isStale: hadTime && receivedAt !== undefined && (receiptAge === null || receiptAge >= SNAPSHOT_STALE_AFTER_MS),
   }
 }
 
@@ -154,9 +156,16 @@ function useOwnRead<Data>(key: Key, read: (() => Promise<Data>) | null, interval
 
   const { data, error, isLoading, mutate } = useSWR(key, fetcher, { refreshInterval: interval, revalidateOnFocus: true })
   // A longer time between two reads does not make the answer old. A read that takes long does, before it fails.
-  const isLate = useEverySecond(() => (performance.now() - (answeredAt.get(of) ?? -Infinity) - (interval - REFRESH_INTERVAL) > STALE_AFTER_MS ? 1 : 0))
+  const isLate = useIsLate(of, () => performance.now() - (answeredAt.get(of) ?? -Infinity) - (interval - REFRESH_INTERVAL))
 
-  return { data, error, isLoading, mutate, isOld: error !== undefined || (data !== undefined && isLate === 1) }
+  /** For an answer that a page has asked for itself, which `mutate` would leave as old as the one before. */
+  const put = (answer: Data) => {
+    answeredAt.set(of, performance.now())
+
+    return mutate(answer, { revalidate: false })
+  }
+
+  return { data, error, isLoading, mutate, put, isOld: error !== undefined || (data !== undefined && isLate) }
 }
 
 /** `null` fetches nothing, for a query that depends on data still loading. */
@@ -200,13 +209,7 @@ export function useWithdrawalCache() {
 }
 
 export function useSafelist() {
-  return useSWR(
-    "safelist",
-    api.getSafelist,
-    {
-      refreshInterval: REFRESH_INTERVAL,
-    }
-  )
+  return useOwnRead("safelist", api.getSafelist)
 }
 
 export function usePops() {
@@ -349,7 +352,11 @@ export function useAlertingConfig() {
 
 /** Outstanding scrubber diversions. The Scrubbers page and WebSocket refresh share this key. */
 export function useDiversions() {
-  return useSWR("scrubber-diversions", api.getDiversions, { refreshInterval: REFRESH_INTERVAL })
+  return useOwnRead("scrubber-diversions", api.getDiversions)
+}
+
+export function useScrubbers() {
+  return useOwnRead("scrubber-profiles", api.getScrubbers)
 }
 
 /** `limit` is for the reports and for the rules, each. */
@@ -379,12 +386,7 @@ export function useSignalGroups(params?: {
 }) {
   const key = params ? ["signal-groups", JSON.stringify(params)] : "signal-groups"
 
-  const fetcher = () => api.getSignalGroups(params)
-
-  return useSWR(key, fetcher, {
-    refreshInterval: REFRESH_INTERVAL,
-    revalidateOnFocus: true,
-  })
+  return useOwnRead(key, () => api.getSignalGroups(params))
 }
 
 export function useSignalGroupDetail(id: string | null) {
@@ -395,24 +397,29 @@ const DETECTOR_READS = { refreshInterval: 30_000, revalidateOnFocus: true }
 
 /** The newest reports of the last 24 hours, at most 1,000, and when that time began. */
 export function useDayOfReports() {
-  return useSWR("detector-day", async () => {
+  return useOwnRead("detector-day", async () => {
     const start = controllerNow() - 86_400_000
 
     return { start, ...await api.getEvents({ start: new Date(start).toISOString(), limit: 1000 }) }
-  }, DETECTOR_READS)
+  }, DETECTOR_READS.refreshInterval)
 }
 
 /** The newest stored report of each of these detectors, however old, or null. */
 export function useNewestReports(names: string[] | null) {
-  return useSWR(names && ["detector-newest", ...names], async () => {
+  const { data, error, isLoading, mutate } = useSWR(names && ["detector-newest", ...names], async () => {
     const found = await Promise.all((names ?? []).map(async (source) => [source, (await api.getEvents({ source, limit: 1 })).events.at(0) ?? null] as const))
 
-    return new Map(found)
+    return { reports: new Map(found), receivedAt: performance.now() }
   }, { ...DETECTOR_READS, keepPreviousData: true })
+
+  // What was read for other detectors stays until the next answer, so the time is a part of it.
+  const isLate = useIsLate(names?.join() ?? "", () => (names && data ? performance.now() - data.receivedAt - (DETECTOR_READS.refreshInterval - REFRESH_INTERVAL) : 0))
+
+  return { data: data?.reports, error, isLoading, mutate, isOld: error !== undefined || isLate }
 }
 
 export function useCorroboratorActivity() {
-  return useSWR("corroborator-activity", api.getCorroboratorActivity, DETECTOR_READS)
+  return useOwnRead("corroborator-activity", api.getCorroboratorActivity, DETECTOR_READS.refreshInterval)
 }
 
 export function useCorrelationConfig() {
@@ -433,12 +440,5 @@ export function useCachedCorroborators(params: {
 } | null = {}) {
   const key = params === null ? null : `cached-corroborators:${params.source ?? ""}:${params.limit ?? 100}`
 
-  return useSWR(
-    key,
-    () => api.getCachedCorroborators(params ?? {}),
-    {
-      refreshInterval: 30_000,
-      revalidateOnFocus: true,
-    },
-  )
+  return useOwnRead(key, () => api.getCachedCorroborators(params ?? {}), DETECTOR_READS.refreshInterval)
 }

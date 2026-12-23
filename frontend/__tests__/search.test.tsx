@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react"
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react"
 import { Search } from "@/components/dashboard/search"
 import { useAddRuleForm, openAddRule } from "@/lib/add-rule"
 import type { Event, Mitigation } from "@/lib/api"
@@ -185,6 +185,22 @@ describe("search", () => {
     expect(await screen.findByText("Rules could not be searched. There may be matches.")).toBeInTheDocument()
     expect(screen.queryByText("active")).not.toBeInTheDocument()
     expect(screen.getByText("out of date")).toBeInTheDocument()
+  })
+
+  it("does not give the state of a rule when the next read takes too long", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+
+    try {
+      serve()
+      renderApp(<Search open onOpenChange={vi.fn()} />)
+      fireEvent.change(field(), { target: { value: mitigation.victim_ip } })
+      expect(await screen.findByText("active")).toBeInTheDocument()
+      controller.route("GET", "/v1/mitigations", () => deferred<Response>().promise)
+      await act(() => vi.advanceTimersByTimeAsync(25_000))
+      expect(screen.getByText("out of date")).toBeInTheDocument()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it.each([
