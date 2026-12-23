@@ -921,7 +921,11 @@ mod deadlines {
             assert_eq!(speaker.inventory_families(), [3, 4, 13, 14]);
             service.stall_mutations.store(true, SeqCst);
             let caller = tokio::spawn(async move { operation(&speaker, &rule, kind).await });
-            service.mutation_entered.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), service.mutation_entered.notified())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("operation {kind}: no guarded call reached the speaker")
+                });
             tokio::time::pause();
             let started = tokio::time::Instant::now();
             let result = caller.await.unwrap();
@@ -1007,7 +1011,11 @@ mod deadlines {
                 let result = operation(&blocked_speaker, &rule, kind).await;
                 (result, tokio::time::Instant::now())
             });
-            service.mutation_entered.notified().await;
+            tokio::time::timeout(Duration::from_secs(5), service.mutation_entered.notified())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("operation {kind}: no guarded call reached the speaker")
+                });
             let unrelated_speaker = speaker.clone();
             let dispatch = Arc::new(Notify::new());
             let resume_dispatch = dispatch.clone();
@@ -1173,7 +1181,9 @@ mod deadlines {
                 }
             };
             let (result, started) = tokio::join!(call, async {
-                service.mutation_entered.notified().await;
+                tokio::time::timeout(Duration::from_secs(5), service.mutation_entered.notified())
+                    .await
+                    .unwrap_or_else(|_| panic!("{kind}: no guarded call reached the speaker"));
                 tokio::time::pause();
                 tokio::time::Instant::now()
             });
@@ -1223,7 +1233,9 @@ mod deadlines {
                 }
             };
             let control = async {
-                service.mutation_entered.notified().await;
+                tokio::time::timeout(Duration::from_secs(5), service.mutation_entered.notified())
+                    .await
+                    .unwrap_or_else(|_| panic!("{kind}: no guarded call reached the speaker"));
                 fence.set(false);
                 fence.set(true);
             };
