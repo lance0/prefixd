@@ -1,7 +1,8 @@
-import { act, fireEvent, screen } from "@testing-library/react"
+import { act, fireEvent, screen, waitFor } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import { GroupsTab } from "@/components/dashboard/correlation/groups-tab"
 import { failure, json, renderApp, useFakeController } from "./support/fake-controller"
+import { itemButton, itemIds } from "./support/list-page"
 import { correlationTools, sampleGroups, setupCorrelation } from "./support/correlation"
 
 const controller = useFakeController()
@@ -28,9 +29,7 @@ describe("GroupsTab", () => {
     [0.499, "50%", "text-warning"],
     [0.5, "50%", "text-foreground"],
     [0.799, "80%", "text-foreground"],
-    [0.8, "80%", "font-medium"],
-    [0.95, "95%", "font-medium"],
-    [1, "100%", "font-medium"],
+    [1, "100%", "text-foreground"],
     [null, "Unavailable", "text-muted-foreground"],
     [1.5, "Invalid", "text-muted-foreground"],
   ])("classifies confidence %s before rounding its label", async (confidence, label, color) => {
@@ -39,12 +38,22 @@ describe("GroupsTab", () => {
     expect(screen.getByText(label)).toHaveClass(color)
   })
 
-  it("renders empty state with clear-filters option", async () => {
+  it("says that no attack is open, and offers all of them", async () => {
     serveGroups([])
 
     await show(<GroupsTab />, "/v1/signal-groups")
 
-    expect(screen.getByText("No signal groups yet")).toBeInTheDocument()
+    expect(screen.getByText("No attack is open now")).toBeInTheDocument()
+    fireEvent.click(screen.getByRole("button", { name: "Show all attacks" }))
+    await waitFor(() => expect(controller.calls("GET", "/v1/signal-groups").some(({ query }) => query.get("limit") === "100" && !query.has("status"))).toBe(true))
+    expect(window.location.search).toBe("?status=all")
+  })
+
+  it("takes the filters of an old link and asks the server with them", async () => {
+    serveGroups(sampleGroups)
+    renderApp(<GroupsTab />, { url: "/correlation/groups?status=expired&vector=syn_flood" })
+    await waitFor(() => expect(controller.calls("GET", "/v1/signal-groups").some(({ query }) => query.get("status") === "expired" && query.get("vector") === "syn_flood")).toBe(true))
+    expect(screen.getByRole("combobox", { name: "Status" })).toHaveDisplayValue("Expired")
   })
 
   it("renders loading skeletons", async () => {
@@ -61,9 +70,9 @@ describe("GroupsTab", () => {
 
     await show(<GroupsTab />, "/v1/signal-groups")
 
-    expect(screen.getByRole("alert")).toHaveTextContent("Unable to load signal groups")
+    expect(screen.getByRole("alert")).toHaveTextContent("The open attacks could not be loaded")
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument()
-    expect(screen.queryByText("No signal groups yet")).not.toBeInTheDocument()
+    expect(screen.queryByText("No attack is open now")).not.toBeInTheDocument()
   })
 
   it("shows Load More button when has_more is true", async () => {
@@ -72,6 +81,38 @@ describe("GroupsTab", () => {
     await show(<GroupsTab />, "/v1/signal-groups")
 
     expect(screen.getByText("Load more")).toBeInTheDocument()
+  })
+
+  it("reads every loaded attack again, since an older one can have ended", async () => {
+    let ended = false
+
+    const groups = () => Array.from({ length: 150 }, (_, index) => ({
+      ...sampleGroups[0], group_id: `grp-${index}`, created_at: new Date(Date.UTC(2026, 9, 22) - index * 60_000).toISOString(), status: ended && index === 149 ? "resolved" : "open",
+    }))
+
+    controller.route("GET", "/v1/signal-groups", ({ query }) => {
+      const at = Number(query.get("cursor") ?? 0)
+      const page = groups().slice(at, at + Number(query.get("limit") ?? 100))
+      const hasMore = at + page.length < 150
+
+      return json({ groups: page, count: page.length, has_more: hasMore, next_cursor: hasMore ? String(at + page.length) : null })
+    })
+    vi.useFakeTimers()
+
+    try {
+      renderApp(<GroupsTab />, { url: "/correlation/groups?status=all" })
+      await act(() => vi.advanceTimersByTimeAsync(0))
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+      await act(() => vi.advanceTimersByTimeAsync(0))
+      expect(itemButton("grp-149").closest("tr")).toHaveTextContent("Corroborated")
+      ended = true
+      await act(() => vi.advanceTimersByTimeAsync(5000))
+      expect(itemIds()).toHaveLength(150)
+      expect(itemButton("grp-149").closest("tr")).toHaveTextContent("Resolved")
+    } finally {
+      vi.clearAllTimers()
+      vi.useRealTimers()
+    }
   })
 
   it("keeps Load more usable while a background poll revalidates loaded pages", async () => {
@@ -83,7 +124,7 @@ describe("GroupsTab", () => {
     vi.useFakeTimers()
 
     try {
-      renderApp(<GroupsTab />, { url: "/correlation" })
+      renderApp(<GroupsTab />, { url: "/correlation/groups" })
       await act(() => vi.advanceTimersByTimeAsync(0))
       fireEvent.click(screen.getByRole("button", { name: "Load more" }))
       await act(() => vi.advanceTimersByTimeAsync(0))
