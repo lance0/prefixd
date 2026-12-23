@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **[Route uncovered address warnings](docs/how-to/upgrading.md#uncovered-address-warnings).**
+  Add `event.not_owned` to explicit alert filters. Unfiltered destinations
+  receive it automatically. Remove it from filters and mutes before downgrading.
 - **[Upgrade controllers before the FastNetMon script](docs/how-to/upgrading.md#fastnetmon-outgoing-reports).**
   Check `min_bps` and `min_pps` against the new Community rates.
   Add `event.outgoing_only` to explicit alert filters. Before downgrading,
@@ -319,6 +322,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   announced IPv4 and IPv6 prefixes. The new `prefixd_events_not_owned_total`
   counter and [Prometheus warning](docs/how-to/grafana.md#bans-outside-customer-inventory)
   flag bans that matched no customer and created no rule.
+  Chat and pager destinations now receive `event.not_owned` for these bans,
+  grouped by detector and IPv4 /24 or IPv6 /48 for one hour.
 - **[See who created or ended a mitigation](docs/how-to/alerting.md#who-created-or-ended-a-mitigation).**
   Chat shows who acted, for example `By alice (operator)`. Webhooks and
   incident details include `actor_type` and `actor_id` with searchable names.

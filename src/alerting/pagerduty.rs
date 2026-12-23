@@ -67,13 +67,19 @@ pub fn build_payload(alert: &Alert, routing_key: &str) -> serde_json::Value {
         custom_details["pop"] = serde_json::json!(pop);
     }
     super::provider_details(alert, |key, value| custom_details[key] = value);
+    let mut summary = format!("{}: {}", alert.title, alert.message);
+    if alert.event_type == AlertEventType::NotOwned && summary.len() > 1024 {
+        custom_details["report"] = alert.message.as_str().into();
+        summary.truncate(summary.floor_char_boundary(1021));
+        summary.push('…');
+    }
 
     serde_json::json!({
         "routing_key": routing_key,
         "event_action": event_action,
         "dedup_key": dedup_key,
         "payload": {
-            "summary": format!("{}: {}", alert.title, alert.message),
+            "summary": summary,
             "source": alert.source,
             "severity": alert.severity.label(),
             "timestamp": alert.timestamp.to_rfc3339(),
