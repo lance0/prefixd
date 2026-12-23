@@ -2637,8 +2637,13 @@ the next startup would refuse.
 
 - Each process adds `safelist.prefixes` the first time it holds the controller
   fence, before accepting bans or reconciling. A standby waits until takeover.
-  Reconnecting does not repeat the import. Removing a prefix from the file
-  does not delete the stored entry; use `DELETE /v1/safelist/{prefix}`.
+  It skips prefixes deleted since it started, even if they remain in the
+  file. Reconnecting does not repeat the import. For permanent removal,
+  delete the stored entry with `DELETE /v1/safelist/{prefix}` and remove it
+  from every controller's file before restarting. With blackholes enabled,
+  startup requires at least one configured or stored entry.
+  If an import fails, check the log's `cause` and PostgreSQL `sqlstate`
+  (when available).
 - Before changing `pop`, the BGP speaker target or `mode`, follow the
   [upgrade guide](../how-to/upgrading.md#speaker-ownership-upgrade).
 - `restart_required` compares file contents only; it does not detect changed

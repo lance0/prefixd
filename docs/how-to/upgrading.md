@@ -1,14 +1,5 @@
 # Upgrade Guide
 
-## Safelist on takeover
-
-Keep `safelist.prefixes` consistent across controllers. A standby now adds
-its startup entries only on first takeover. If the import fails, the standby
-stays unready and retries. An initial lock holder still fails startup on
-import error. Check the stored safelist for entries added by older standbys:
-upgrading never removes them. With blackholes enabled, the stored safelist
-must already be nonempty for a standby to start.
-
 ## FastNetMon restart retries
 
 On each Community host, replace the script at `notify_script_path` after
@@ -29,6 +20,17 @@ for the service account before relying on
 Monitor `short delivery` and budget errors. Overflow still gets up to three
 attempts. `logger` is optional for delivery. Wanguard does not
 retry: check active anomalies after the restart.
+
+## Safelist on takeover
+
+Keep `safelist.prefixes` consistent across controllers. A standby now imports
+its startup list on first takeover, skipping entries deleted since it started.
+Keep the audit history intact while a standby waits. To keep an entry out
+after a restart, remove it from every configuration file as well.
+
+A failed import stops initial startup or leaves a standby unready until a
+retry succeeds. Check the stored safelist for entries added by older standbys:
+upgrading never removes them.
 
 ## Check FlowSpec playbook TTLs
 

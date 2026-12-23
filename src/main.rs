@@ -258,8 +258,12 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
-    prefixd::guardrails::check_blackhole_startup(blackhole, announcer.as_ref(), repo.as_ref())
-        .await?;
+    prefixd::guardrails::check_blackhole_startup(
+        &config.settings,
+        announcer.as_ref(),
+        repo.as_ref(),
+    )
+    .await?;
     let lease_rows = prefixd::guardrails::check_lease_startup_snapshot(
         &config.settings,
         announcer.as_ref(),

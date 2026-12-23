@@ -291,6 +291,37 @@ async fn standby_takes_over_within_the_poll_interval_when_the_active_instance_di
 const EXEMPT: &str = "203.0.113.10/32";
 
 #[tokio::test]
+async fn takeover_respects_removals_since_standby_start_only() {
+    let ctx = TestContext::new().await;
+    let poll = Duration::from_millis(200);
+    let other = "192.0.2.1/32";
+    let list = [EXEMPT.into(), other.into()];
+    let mut active = configured(&ctx, true, poll, SLOW, &list).await;
+    let epoch = active.fence.epoch().unwrap();
+    assert!(
+        ctx.repo
+            .remove_safelist_fenced(other, "operator", (&active.fence, epoch))
+            .await
+            .unwrap()
+    );
+    let standby = configured(&ctx, true, poll, SLOW, &list).await;
+    assert!(!standby.fence.is_active());
+    assert!(
+        ctx.repo
+            .remove_safelist_fenced(EXEMPT, "operator", (&active.fence, epoch))
+            .await
+            .unwrap()
+    );
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    active.task.take().unwrap().abort();
+    standby.wait_until(true, Duration::from_secs(8)).await;
+    assert!(ctx.repo.is_safelisted("192.0.2.1").await.unwrap());
+    assert_eq!(standby.ingest().await, StatusCode::ACCEPTED);
+    assert!(standby.mutations() > 0);
+    assert!(!ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
+}
+
+#[tokio::test]
 async fn configured_safelist_precedes_promotion_even_after_failed_import() {
     let ctx = TestContext::new().await;
     let mut active = start(&ctx, true, SLOW, SLOW).await;
@@ -359,10 +390,21 @@ async fn failed_initial_import_never_serves_a_partial_safelist() {
     let key = fence_lock_key(&binding(&ctx).await.owner());
     let options =
         PgConnectOptions::from_str(&ctx.state.settings.storage.connection_string).unwrap();
-    sqlx::query("ALTER TABLE safelist ADD CHECK (prefix <> '203.0.113.10/32')")
-        .execute(&ctx.pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        r#"ALTER TABLE safelist ADD CONSTRAINT "postgres://user:seed-password@db.example/db"
+           CHECK (prefix <> '203.0.113.10/32')"#,
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let logs = common::log_capture::CapturedLogs::default();
+    let guard = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
     assert!(
         start_controller(
             options,
@@ -374,6 +416,11 @@ async fn failed_initial_import_never_serves_a_partial_safelist() {
         .await
         .is_err()
     );
+    drop(guard);
+    let text = logs.text();
+    assert!(text.contains("sqlstate=\"23514\""), "{text}");
+    assert!(text.contains("check constraint violation"), "{text}");
+    assert!(!text.contains("seed-password") && !text.contains("postgres://"));
     assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
 }
 
@@ -587,6 +634,8 @@ async fn shutdown_signal_drains_readiness_while_the_fence_is_held() {
     let mut settings = ctx.state.settings.clone();
     settings.http.listen = format!("127.0.0.1:{port}");
     settings.shutdown.drain_timeout_seconds = 5;
+    settings.blackhole.enabled = true;
+    settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
     settings.safelist.prefixes = vec![EXEMPT.into()];
     let directory = tempfile::tempdir().unwrap();
     for (name, yaml) in [
