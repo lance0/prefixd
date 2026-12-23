@@ -7,6 +7,7 @@ import { useSWR } from "@/hooks/use-swr"
 import { toast } from "@/components/ui/toast"
 import { useTimeZone } from "@/components/time-zone-provider"
 import { displayHour } from "@/lib/format"
+import { STALE_AFTER_MS } from "@/lib/freshness"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
 import { getNotificationPreferences, invalidateMitigationRequestCache, type NotificationPreferences } from "@/lib/api"
 import { useHealth } from "@/hooks/use-api"
@@ -131,9 +132,10 @@ interface PendingGap {
   epoch: number
 }
 
-/** The active rule IDs in the cached answer, or null when that answer is missing or failed. */
+/** The active rule IDs in the cached answer, or null when that answer is missing, failed or old: changes since then may be from before the gap. */
 function activeRuleIds(item: { data?: LiveRules; error?: unknown } | undefined): Set<string> | null {
   if (!item || item.error !== undefined || !item.data || !Array.isArray(item.data.mitigations)) return null
+  if (!(performance.now() - item.data.receivedAt <= STALE_AFTER_MS)) return null
 
   return new Set(item.data.mitigations.map((rule) => rule.mitigation_id))
 }

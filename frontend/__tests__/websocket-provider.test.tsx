@@ -89,7 +89,7 @@ function CacheProbe({ swrKey }: { swrKey: Key }) {
     if (swrKey === "live-rules") {
       const answer = await (liveRulesReader ?? (() => liveRules))()
 
-      return "requestedAt" in answer ? answer : { ...answer, requestedAt: startedAt }
+      return { requestedAt: startedAt, receivedAt: performance.now(), ...answer }
     }
 
     return name
@@ -692,6 +692,17 @@ describe("WebSocketProvider reconnect summary", () => {
     await settle()
 
     expect(toasts()[0]).toHaveTextContent("While the connection was lost: 2 rules added.")
+  })
+
+  it("gives no numbers when the last answer before the gap is old", async () => {
+    const { socket } = await mountProvider({ mitigations: [rule("a")], receivedAt: -60_000 })
+    vi.useFakeTimers()
+    vi.spyOn(Math, "random").mockReturnValue(0)
+
+    await reconnectWith(socket, () => { liveRules = { mitigations: [rule("a"), rule("b")] } })
+
+    expect(toasts()[0]).toHaveTextContent("Rules may have changed while the connection was lost.")
+    expect(toasts()[0]).not.toHaveTextContent("added")
   })
 
   it("does not count a failed answer as an empty rule list", async () => {
