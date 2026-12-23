@@ -2,13 +2,16 @@ use super::*;
 use crate::db::{Repository, turn_tests::postgres};
 
 // The blocked server statement may still be unwinding when the client moves
-// to the next stage. Count each backend/query start only once.
+// to the next stage. Count each lock wait only once, by the time it began:
+// `query_start` can still be the previous statement's while the backend
+// already waits, and one wait then counts twice.
 async fn next_wait(pool: &sqlx::PgPool, blocker: i32, seen: &[String]) -> String {
     loop {
         let waiter = sqlx::query_scalar::<_, String>(
-            "SELECT pid::text || ':' || query_start::text FROM pg_stat_activity
-             WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))
-               AND NOT (pid::text || ':' || query_start::text = ANY($2))",
+            "SELECT pid::text || ':' || waitstart::text FROM pg_locks
+             WHERE NOT granted AND waitstart IS NOT NULL AND $1 = ANY(pg_blocking_pids(pid))
+               AND NOT (pid::text || ':' || waitstart::text = ANY($2))
+             LIMIT 1",
         )
         .bind(blocker)
         .bind(seen)
