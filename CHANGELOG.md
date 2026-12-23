@@ -890,7 +890,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - FastNetMon Community retries bans and unbans through controller restarts
-  and gateway failures. An unban cancels a waiting ban for the same address.
+  and gateway failures. An unban cancels matching waiting bans, except
+  that outgoing unbans preserve incoming bans.
+  Large packet dumps no longer exceed the command-line limit. Source
+  port counts use the full dump even when the recorded text is truncated.
 - **[Outgoing reports](docs/reference/api.md#outgoing-reports) no longer limit
   the sender** when incoming traffic is below a tenth of outgoing traffic in
   both packets and bits. Check the warning: FastNetMon Community may not

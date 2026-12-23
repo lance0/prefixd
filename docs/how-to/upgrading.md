@@ -12,10 +12,13 @@ sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastne
 Keep the detector running. Existing calls do not gain the new behavior.
 In `/etc/default/prefixd`, remove `EVENT_POST_ATTEMPTS` to avoid cutting
 the ten-minute budget short. `EVENT_POST_DELAY_SECONDS` now sets the
-initial delay. Allow nine minutes for a restart at the defaults. Check
-`flock`, `logger` and the service user's runtime directory before relying
-on [long retries](detectors/fastnetmon.md#delivery-during-a-restart).
-Monitor `short delivery`, capacity and budget errors. Wanguard does not
+initial delay. Rate-limit responses wait at least one second even with
+`EVENT_RETRY_AFTER_MAX_SECONDS=0`. Allow nine minutes for a restart at the defaults. Check
+`flock` and `sha256sum` and [prepare the runtime directory and log](detectors/fastnetmon.md#installation)
+for the service account before relying on
+[long retries](detectors/fastnetmon.md#delivery-during-a-restart).
+Monitor `short delivery` and budget errors. Overflow still gets up to three
+attempts. `logger` is optional for delivery. Wanguard does not
 retry: check active anomalies after the restart.
 
 ## Uncovered address warnings

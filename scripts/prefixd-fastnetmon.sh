@@ -162,15 +162,14 @@ uptime_seconds() {
     read -r uptime _ < /proc/uptime
     NOW=${uptime%%.*}
 }
-uptime_seconds
-DEADLINE=$((NOW + EVENT_RETRY_SECONDS))
 TICKET=""
 SHORT=0
 
 delivery_error() {
     local message="ERROR: $1 action=$API_ACTION victim=$IP event_id=$EVENT_ID"
     log "$message"
-    logger -p user.err -t prefixd-fastnetmon -- "$message" 2>/dev/null || true
+    logger -p user.err -t prefixd-fastnetmon -- "$message" 2>/dev/null ||
+        log "WARNING: logger failed; delivery error recorded locally"
     exit 1
 }
 
@@ -218,53 +217,80 @@ start_tick() {
 # Registration orders overlapping calls before either can wait for stdin.
 # Only this short scan is global. Never hold the registry over curl or sleep.
 register_call() {
-    local file pid tick action key count=0 limit=$EVENT_MAX_BANS
+    local file pid tick action key direction count=0 limit=$EVENT_MAX_BANS
+    local current=unknown
+    case "$DIRECTION" in
+        incoming|outgoing) current=$DIRECTION ;;
+    esac
     [[ $API_ACTION == unban ]] && limit=16
     flock -w 3 9 || return 1
     for file in "$STATE"/ticket.*; do
         [[ -f $file ]] || continue
-        IFS=. read -r _ pid tick action key _ <<< "${file##*/}"
+        IFS=. read -r _ pid tick action key direction _ <<< "${file##*/}"
         if ! start_tick "$pid" || [[ $TICK != "$tick" ]]; then
             rm -f -- "$file" || return 1
         elif [[ $action == "$API_ACTION" ]]; then
             count=$((count + 1))
         elif [[ $key == "$KEY" ]]; then
+            # An outgoing report can be advisory only. Never use it to
+            # cancel an incoming withdrawal or a pending incoming attack.
+            if [[ $current != "$direction" && ( $API_ACTION == ban || $current == outgoing ) ]]; then
+                continue
+            fi
             # Keep cancelled sleepers charged to their own pool until exit.
             : > "$file" || return 1
         fi
     done
     if (( count >= limit )); then
-        exec 9>&-
-        delivery_error "retry capacity exhausted"
+        # The limit is on long waits, not first attempts. Even an overflow
+        # unban has already cancelled older waiting bans.
+        return 2
     fi
     start_tick "$$" || return 1
-    TICKET="$STATE/ticket.$$.$TICK.$API_ACTION.$KEY.$EVENT_ID"
+    TICKET="$STATE/ticket.$$.$TICK.$API_ACTION.$KEY.$current.$EVENT_ID"
     printf '%s\n' "$EVENT_ID" > "$TICKET" || { TICKET=""; return 1; }
     trap 'rm -f -- "$TICKET"' EXIT
 }
 
+private_directory() {
+    [[ -d $1 ]] || mkdir -m 700 "$1" 2>/dev/null || [[ -d $1 ]] || return 1
+    [[ ! -L $1 && -O $1 && $(stat -c %a "$1") == 700 ]]
+}
+
 setup_delivery() {
-    local runtime=${XDG_RUNTIME_DIR:-/run}
+    local runtime=${XDG_RUNTIME_DIR:-/run} controller
     STATE="$runtime/prefixd-fastnetmon"
     [[ $runtime == /* && -d $runtime && ! -L $runtime ]] || return 1
     if [[ $runtime != /run ]]; then
         [[ -O $runtime && $(stat -c %a "$runtime") == 700 ]] || return 1
     fi
-    [[ -d $STATE ]] || mkdir -m 700 "$STATE" 2>/dev/null || [[ -d $STATE ]] || return 1
-    [[ ! -L $STATE && -O $STATE && $(stat -c %a "$STATE") == 700 ]] || return 1
+    private_directory "$STATE" || return 1
+    # Separate wrappers can post the same address to different controllers.
+    # Never store the endpoint itself (it may contain credentials).
+    controller=$(printf '%s' "$PREFIXD_API" | sha256sum) || return 1
+    controller=${controller%% *}
+    [[ $controller =~ ^[a-f0-9]{64}$ ]] || return 1
+    STATE="$STATE/$controller"
+    private_directory "$STATE" || return 1
     KEY=$(address_key) || return 1
     [[ $KEY =~ ^[a-f0-9]{32}$ ]] || return 1
     # Fixed lock files avoid an unlink/recreate race and unbounded disk use.
     exec 8>>"$STATE/send.${KEY: -2}" || return 1
+    SEND_LOCK=1
     exec 9>>"$STATE/registry" || return 1
     register_call
 }
-if ! setup_delivery 2>/dev/null; then
-    short_delivery "retry state or lock unavailable"
-fi
+SEND_LOCK=0
+SETUP_STATUS=0
+setup_delivery 2>/dev/null || SETUP_STATUS=$?
 exec 9>&-
-if ! logger --version >/dev/null 2>&1; then
-    short_delivery "logger unavailable"
+case $SETUP_STATUS in
+    0) ;;
+    2) short_delivery "long retry pool full" ;;
+    *) short_delivery "retry state or lock unavailable" ;;
+esac
+if ! command -v logger >/dev/null; then
+    log "WARNING: logger unavailable; delivery errors will only be logged locally"
 fi
 
 check_ticket() {
@@ -412,11 +438,18 @@ if [[ "$API_ACTION" == "ban" ]]; then
     SRC_PORTS_FIELD=""
     [[ -n "$SRC_PORTS" ]] && SRC_PORTS_FIELD="\"top_src_ports\":[$SRC_PORTS],"
     RATE_FIELDS=$(total_rates)
+    # Classify every sample first. Even six-byte JSON escapes for 64 Ki
+    # characters fit comfortably below both 1 MiB request limits.
+    RAW_JSON=$(printf '%s' "$RAW_DETAILS" | jq -Rs '
+        if length > 65536 then .[:65536] + "\n[truncated by prefixd-fastnetmon]" else . end
+    ')
+    unset RAW_DETAILS RAW_LOWER RAW_SIGNAL
     PAYLOAD="{\"event_id\":\"$EVENT_ID\",\"timestamp\":\"$TIMESTAMP\",\"source\":\"fastnetmon\",\
 \"victim_ip\":\"$IP\",$DIRECTION_FIELD\"vector\":\"$VECTOR\",$SRC_PORTS_FIELD\"action\":\"ban\",\
 $RATE_FIELDS\"confidence\":0.9,\
-\"raw_details\":{\"raw\":\"$(json_escape "$RAW_DETAILS")\",\
+\"raw_details\":{\"raw\":$RAW_JSON,\
 \"direction\":\"$(json_escape "$DIRECTION")\"}}"
+    unset RAW_JSON
 else
     UNBAN_PPS_FIELD=""
     [[ "$DIRECTION" != "outgoing" ]] && UNBAN_PPS_FIELD="\"pps\":$PPS,"
@@ -432,12 +465,26 @@ log "Sending $API_ACTION for $IP ($VECTOR, ${PPS} pps, event_id=$EVENT_ID)"
 # stable error `code` means the request was not processed or can safely be
 # resent: request_body_timeout, rate_limited (waiting its bounded
 # retry_after_seconds), retryable 503s, and gateway failures.
+# Registration orders notifications, but a slow dump is not a failed send.
+uptime_seconds
+DEADLINE=$((NOW + EVENT_RETRY_SECONDS))
 ATTEMPT=1
 DELAY=$EVENT_POST_DELAY_SECONDS
 while true; do
     check_ticket
-    if [[ -n $TICKET ]] && ! flock -w 3 8; then
-        short_delivery "send lock unavailable"
+    LOCKED=0
+    if (( SEND_LOCK )); then
+        uptime_seconds
+        WAIT=$((EVENT_MAX_TIME_SECONDS + 3))
+        (( WAIT <= DEADLINE - NOW )) || WAIT=$((DEADLINE - NOW))
+        (( WAIT > 0 )) || delivery_error "retry budget exhausted"
+        if flock -E 75 -w "$WAIT" 8; then
+            LOCKED=1
+        elif [[ $? == 75 ]]; then
+            log "WARNING: send lock still busy for $IP; sending without serialization"
+        else
+            short_delivery "send lock unavailable"
+        fi
     fi
     check_ticket
     uptime_seconds
@@ -446,16 +493,21 @@ while true; do
     MAX_TIME=$EVENT_MAX_TIME_SECONDS
     (( MAX_TIME <= REMAINING )) || MAX_TIME=$REMAINING
     CURL_STATUS=0
-    RESPONSE=$(curl_config | curl -q -sS -K - -w "\n%{http_code}" \
+    RESPONSE=$(curl_config | curl -sS -K - -w "\n%{http_code}" \
         --connect-timeout "$EVENT_CONNECT_TIMEOUT_SECONDS" \
         --max-time "$MAX_TIME" \
         -X POST "$PREFIXD_API/v1/events" \
         -H "Content-Type: application/json" \
-        --data-binary "$PAYLOAD" 2>&1) || CURL_STATUS=$?
-    if [[ -n $TICKET ]]; then
-        flock -u 8 || short_delivery "send unlock failed"
+        --data-binary @<(printf '%s' "$PAYLOAD") 2>&1) || CURL_STATUS=$?
+    if (( LOCKED )) && ! flock -u 8; then
+        exec 8>&-
+        SEND_LOCK=0
+        short_delivery "send unlock failed"
     fi
 
+    if (( CURL_STATUS == 126 || CURL_STATUS == 127 )); then
+        delivery_error "cannot execute curl (exit $CURL_STATUS)"
+    fi
     HTTP_CODE=${RESPONSE##*$'\n'}
     [[ $HTTP_CODE =~ ^[0-9]{3}$ ]] || HTTP_CODE=000
     BODY=$(printf '%s' "$RESPONSE" | sed '$d')
@@ -548,10 +600,21 @@ while true; do
             if [[ "$RATE_WAIT" =~ ^[0-9]+$ ]]; then
                 RETRY_DELAY="$RATE_WAIT"
             fi
+            # A zero server hint or local cap must not create a hot loop.
+            (( RETRY_DELAY >= 1 )) || RETRY_DELAY=1
         fi
     fi
     if (( ! RETRYABLE )); then
-        log "ERROR ($HTTP_CODE, code=${CODE:-none}, curl=$CURL_STATUS): event_id=$EVENT_ID"
+        DETAIL=$(jq -ers '
+            select(length == 1) | .[0] | objects
+            | (.error // .message) | strings
+            | gsub("[[:cntrl:]]"; "")
+        ' <<< "$BODY" 2>/dev/null || true)
+        # Redact before truncation so a partial credential cannot escape.
+        if [[ -n $TOKEN ]]; then
+            DETAIL=${DETAIL//"$TOKEN"/[redacted]}
+        fi
+        log "ERROR ($HTTP_CODE, code=${CODE:-none}, curl=$CURL_STATUS): event_id=$EVENT_ID ${DETAIL:0:300}"
         exit 1
     fi
     check_ticket

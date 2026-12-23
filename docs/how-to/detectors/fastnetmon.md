@@ -306,7 +306,22 @@ sudo install -m 0400 -o fastnetmon fnm-pop1.token /etc/prefixd/fastnetmon.token 
    only as `fastnetmon`. See [API tokens](../../reference/cli.md#api-tokens)
    for rotation and revocation.
 
-3. Configure the script in `/etc/default/prefixd`:
+3. Prepare the runtime directory and log. The upstream Community 1.2.9
+   unit runs as `fastnetmon`, which cannot create a directory directly in
+   `/run`. Check `systemctl show fastnetmon -p User -p Group` and substitute
+   the actual account and group below. The tmpfiles rule takes effect now
+   and at each boot without restarting FastNetMon.
+
+```bash
+echo 'd /run/prefixd-fastnetmon 0700 fastnetmon fastnetmon -' |
+  sudo tee /etc/tmpfiles.d/prefixd-fastnetmon.conf
+sudo systemd-tmpfiles --create /etc/tmpfiles.d/prefixd-fastnetmon.conf
+sudo touch /var/log/prefixd-fastnetmon.log
+sudo chown fastnetmon:fastnetmon /var/log/prefixd-fastnetmon.log
+sudo chmod 0600 /var/log/prefixd-fastnetmon.log
+```
+
+4. Configure the script in `/etc/default/prefixd`:
 
 ```bash
 # prefixd API endpoint, required: the HTTPS ingress in front of the controller
@@ -370,12 +385,22 @@ during admission.
 A `rate_limited` response waits `retry_after_seconds` when that field is a
 whole nonnegative number, clamped to `EVENT_RETRY_AFTER_MAX_SECONDS` (default
 15) so a server value cannot hold the notify call open for minutes. A
-missing or invalid `retry_after_seconds` uses the normal backoff.
+missing or invalid `retry_after_seconds` uses the normal backoff. A rate
+limit always waits at least one second, even with a zero hint or cap.
+
+The script reads the full attack dump to determine the vector, rates and
+source port shares. It sends the request body through a file descriptor,
+not on curl's command line. `raw_details.raw` keeps the first 65,536
+characters and appends `[truncated by prefixd-fastnetmon]` for longer
+dumps. This keeps the request below the controller and nginx limits of
+1 MiB even after JSON escaping. A local failure to execute curl (exit
+126 or 127) is final. Check the executable and service environment.
 
 ### Delivery during a restart
 
 Community starts a separate thread for each notification. The script keeps
-trying for `EVENT_RETRY_SECONDS` (600 seconds by default) from registration,
+trying for `EVENT_RETRY_SECONDS` (600 seconds by default) from the first
+send attempt, after reading the attack dump,
 including time spent on requests. An unban gets the same window because a
 lost unban can drop clean traffic until the rule expires. Allow time for the
 last wait and request: with the defaults, budget **nine minutes** for the
@@ -390,26 +415,34 @@ positive legacy `EVENT_POST_ATTEMPTS` still cuts retries short. Remove it
 to use the whole window. Use whole seconds, with positive timeouts and
 budget. A zero initial delay allows one immediate retry.
 
-Use one service user and one local runtime directory per controller.
-`flock` and `logger` from the base Linux utilities enable long retries.
-The script creates `/run/prefixd-fastnetmon` (or `prefixd-fastnetmon` under
-the user's `XDG_RUNTIME_DIR`) with mode 0700. It stores only transient
-tickets and lock files, not credentials or request bodies. The next call
-reclaims tickets left by dead scripts. A missing utility, unsafe directory
-or lock failure logs `short delivery` and falls back to at most three
-attempts. Check ownership and permissions if that happens. In that mode
-ordering and the restart window are not guaranteed.
+Use a single service user and consistent `PREFIXD_API` spelling per target.
+The script separates controllers by a hash of the URL. It stores transient
+tickets and locks, not credentials or request bodies, in the [private runtime
+directory](#installation). An exported `XDG_RUNTIME_DIR` overrides `/run`;
+it must belong to the service user and have mode 0700. Dead tickets are
+reclaimed on the next call. Missing `flock` or `sha256sum`, unsafe storage
+or a lock error logs `short delivery` and limits delivery to three attempts.
+Missing `logger` affects only syslog reporting, not delivery.
 
-At most `EVENT_MAX_BANS` bans (64 by default) and 16 unbans register at
-once. Additional calls log `retry capacity exhausted` and exit without
-posting. Compare the ban list with prefixd before creating missing rules.
+Each endpoint allows long waits for `EVENT_MAX_BANS` bans (64 by default)
+and 16 unbans. Additional calls log `long retry pool full` and still send
+up to three times, without a waiting ticket. An overflow unban still
+cancels older registered bans. If short retries fail, check `user.err` and
+compare the ban list with active rules. Short delivery does not guarantee
+ordering or the restart window.
 Raising the limit costs processes and detector threads. The shipped nginx
 does not rate-limit `/v1/events`; the shipped controller allows a burst of
 500 events, but rule quotas still apply and `422` is final.
 
 For one address, registration before reading the attack dump determines
-order. An unban cancels older waiting bans. A new ban cancels an older
-waiting unban. A request already sent cannot be recalled: even after curl
+order. Incoming and undirected unbans cancel all older waiting bans.
+An outgoing unban cancels only waiting outgoing bans. This is narrower
+than withdrawal of already stored rules without a direction. A new ban
+cancels only waiting unbans of the same direction: an outgoing report
+might create no rule at all. A busy send lock waits one request timeout plus three
+seconds within the remaining budget. After that the script warns and sends
+without serialization, keeping the long retry budget.
+A request already sent cannot be recalled: even after curl
 times out the controller can still commit it. Check active rules if requests
 overlap or time out. Stopping FastNetMon through systemd also stops waiting
 scripts; they do not resume when the service starts. Keep the detector
@@ -439,7 +472,7 @@ authorizing a new event ID. Check `GET /v1/mitigations`, not just the event. Poi
 controller, or at a load balancer that routes by `GET /v1/ready`; see
 [controller fence and rolling deploys](../upgrading.md#controller-fence-and-rolling-deploys).
 
-4. Configure FastNetMon to use the script. Edit `/etc/fastnetmon.conf`:
+5. Configure FastNetMon to use the script. Edit `/etc/fastnetmon.conf`:
 
 ```ini
 notify_script_path = /usr/local/bin/prefixd-fastnetmon.sh
@@ -447,7 +480,7 @@ notify_script_path = /usr/local/bin/prefixd-fastnetmon.sh
 
 `notify_script_path` is the only notify-script setting in FastNetMon Community. The script file must exist when FastNetMon starts, or notifications are disabled.
 
-5. Restart FastNetMon:
+6. Restart FastNetMon:
 
 ```bash
 sudo systemctl restart fastnetmon
@@ -611,7 +644,9 @@ can receive the script's events is upgraded.
    `no_active_mitigation`, which the script logs as `NO_MITIGATION` and treats
    as done. If a delete fails or its outcome is unknown, prefixd answers
    `503` with the withdrawal intent recorded; the script resends the same
-   event, and prefixd reuses the pending intent. An outgoing unban leaves a
+   event, and prefixd reuses the pending intent. If a gateway loses a
+   successful withdrawal response, resending the same ID returns `202
+   withdrawn` with the original targets. An outgoing unban leaves a
    live rule alone only when that rule's latest same-source event is
    explicitly `incoming`; if another source extended the rule, the triggering
    event decides. Rows from before the upgrade or without a direction
