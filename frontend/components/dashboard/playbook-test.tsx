@@ -287,7 +287,7 @@ function Report({ report }: { report: EventPreview }) {
 
   return (
     <div className="space-y-6">
-      {policy.rules.length > 0 || policy.omitted_dst_ports.length > 0 || policy.disallowed_dst_ports.length > 0 ? (
+      {policy.rules.length > 0 || policy.omitted_dst_ports.length > 0 || policy.disallowed_dst_ports.length > 0 || policy.port_zero_reported ? (
         <div className="space-y-2">
           {policy.rules.length > 0 ? <Rules label="Rules" rules={policy.rules} /> : null}
           {policy.omitted_dst_ports.length > 0 ? (
@@ -296,6 +296,7 @@ function Report({ report }: { report: EventPreview }) {
           {policy.disallowed_dst_ports.length > 0 ? (
             <p className="text-pretty text-warning wrap-anywhere">Destination ports not allowed for {policy.disallowed_protocol?.toUpperCase()} by this service&apos;s inventory: {policy.disallowed_dst_ports.join(", ")}</p>
           ) : null}
+          {policy.port_zero_reported ? <PortZero /> : null}
         </div>
       ) : null}
       <ObservedSection observed={policy.observed ?? []} />
@@ -320,6 +321,11 @@ function Report({ report }: { report: EventPreview }) {
   )
 }
 
+/** In the words of the details of a report. */
+function PortZero() {
+  return <p className="text-pretty text-warning">Port 0 was reported (fragments or unknown ports). <span className="block text-muted-foreground">Rules with destination ports don&apos;t cover later fragments.</span></p>
+}
+
 function ObservedSection({ observed }: { observed: NonNullable<EventPreview["policy"]["observed"]> }) {
   const id = useId()
 
@@ -337,6 +343,7 @@ function ObservedSection({ observed }: { observed: NonNullable<EventPreview["pol
             {entry.status === "selected" && entry.rules.length === 0 ? <p className="text-muted-foreground">Would make no rules.</p> : null}
             {entry.rules.length > 0 ? <Rules label={`Rules if ${entry.playbook} were enforced`} rules={entry.rules} /> : null}
             {entry.omitted_dst_ports.length > 0 ? <p className="text-pretty text-warning wrap-anywhere">Destination ports left out, over the limit: {entry.omitted_dst_ports.join(", ")}</p> : null}
+            {entry.port_zero_reported ? <PortZero /> : null}
           </div>
         ))}
       </div>

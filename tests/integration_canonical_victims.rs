@@ -381,6 +381,88 @@ async fn victim_filters_match_every_spelling() {
 }
 
 #[tokio::test]
+async fn history_and_incident_report_name_customer_for_mapped_spelling() {
+    let fixture = fixture(1).await;
+    let (status, body) = ban(
+        &fixture.app,
+        "events",
+        "::ffff:203.0.113.10",
+        "mapped-owner",
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let created = mitigations(&fixture.repo).await;
+    assert_eq!(created.len(), 1, "{body}");
+    for form in ["203.0.113.10", "::ffff:203.0.113.10"] {
+        let query = form.replace(':', "%3A");
+        let (status, body) = send(
+            &fixture.app,
+            "GET",
+            &format!("/v1/ip/{query}/history"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{form}: {body}");
+        assert_eq!(body["ip"], "203.0.113.10", "{form}: {body}");
+        assert_eq!(
+            body["customer"],
+            json!({
+                "customer_id": "canonical",
+                "name": "Canonical victims",
+                "policy_profile": "normal",
+            }),
+            "{form}: {body}"
+        );
+        assert!(body["service"].is_null(), "{form}: {body}");
+
+        let response = fixture
+            .app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v1/reports/incident?ip={query}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{form}");
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(
+            report.contains("- **Customer**: Canonical victims (`canonical`)"),
+            "{form}: {report}"
+        );
+        assert!(!report.contains("- **Service**:"), "{form}: {report}");
+    }
+
+    let response = fixture
+        .app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/v1/reports/incident?mitigation_id={}",
+                created[0].mitigation_id
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let report = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(
+        report.contains("- **Customer**: Canonical victims (`canonical`)"),
+        "{report}"
+    );
+    assert!(!report.contains("- **Service**:"), "{report}");
+}
+
+#[tokio::test]
 async fn unban_lookup_finds_a_canonical_mitigation_extended_by_a_padded_ban() {
     let fixture = fixture(1).await;
     let (status, body) = ban(&fixture.app, "alertmanager", CANONICAL_V6, "fp-1").await;
