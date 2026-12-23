@@ -15,10 +15,12 @@ beforeEach(() => {
 })
 
 async function open(query = "") {
-  renderLive(<AdminPage />, `/admin?tab=safelist${query}`)
+  const app = renderLive(<AdminPage />, `/admin?tab=safelist${query}`)
   await screen.findByRole("heading", { level: 1, name: "Protected addresses" })
   await settle()
   await settle()
+
+  return app
 }
 
 const answer = () => screen.getAllByRole("status").find((element) => element.className.includes("empty:hidden"))!
@@ -74,6 +76,19 @@ describe("the protected addresses", () => {
     await open("&q=203.0.113.20")
     expect(await screen.findByText("Unable to load the protected addresses")).toBeVisible()
     expect(screen.queryByText(/is not a protected address/)).not.toBeInTheDocument()
+  })
+})
+
+describe("a list that could not be read again", () => {
+  it("answers only for the past, and removes nothing from it", async () => {
+    const app = await open("&q=203.0.113.20")
+    expect(answer()).not.toHaveTextContent("This is from an earlier read")
+    controller.route("GET", "/v1/safelist", () => failure(503))
+    await act(async () => { await app.mutate()(() => true).catch(() => {}) })
+    await waitFor(() => expect(answer()).toHaveTextContent("This is from an earlier read, so it can have changed."))
+    typeAndEnter("Search protected addresses", "")
+    expect(lines()).toHaveLength(3)
+    expect(screen.queryByRole("button", { name: /^Remove/ })).not.toBeInTheDocument()
   })
 })
 
@@ -154,5 +169,13 @@ describe("removing an entry", () => {
     await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Stop protecting" })) })
     expect(await screen.findByRole("alert")).toHaveTextContent("192.0.2.1/32 could not be removed.")
     expect(screen.queryByText(/is no longer an entry/)).not.toBeInTheDocument()
+  })
+
+  it("does not say that it is still there when the answer got lost", async () => {
+    await open()
+    controller.route("DELETE", "/v1/safelist/192.0.2.1%2F32", () => new Response("gateway timeout", { status: 504 }))
+    const dialog = await removal("192.0.2.1/32")
+    await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Stop protecting" })) })
+    expect(await screen.findByRole("alert")).toHaveTextContent("Whether 192.0.2.1/32 was removed is not known.")
   })
 })

@@ -214,6 +214,9 @@ export function Answer({ children }: { children: ReactNode }) {
   return <div role="status" className="grid gap-2 rounded-xl border bg-card px-4 py-3.5 empty:hidden">{children}</div>
 }
 
+/** Below an answer from a list that could not be read again. */
+export const OldAnswer = () => <p className="pl-6.5 text-pretty text-warning">This is from an earlier read, so it can have changed.</p>
+
 /** The links below an answer. */
 export function AnswerLinks({ children }: { children: ReactNode }) {
   return <p className="flex flex-wrap gap-x-5 gap-y-1 pl-6.5">{children}</p>

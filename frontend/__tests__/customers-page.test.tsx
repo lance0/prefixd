@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it } from "vitest"
 import InventoryPage from "@/app/(dashboard)/inventory/page"
 import { failure, json, operatorResponse, settle, signIn, useFakeController } from "./support/fake-controller"
@@ -112,6 +112,14 @@ describe("whose an address is", () => {
     controller.route("GET", "/v1/safelist", () => failure(503))
     await open("/inventory?q=203.0.113.1")
     await waitFor(() => expect(answer()).toHaveTextContent("Whether it is a protected address is not known."))
+  })
+
+  it("answers only for the past when the customers could not be read again", async () => {
+    const app = await open("/inventory?q=192.0.2.77")
+    expect(answer()).not.toHaveTextContent("This is from an earlier read")
+    controller.route("GET", "/v1/config/inventory", () => failure(503))
+    await act(async () => { await app.mutate()(() => true).catch(() => {}) })
+    await waitFor(() => expect(answer()).toHaveTextContent("This is from an earlier read, so it can have changed."))
   })
 
   it("says what it means that nobody owns it", async () => {

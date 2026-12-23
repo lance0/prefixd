@@ -5,7 +5,7 @@ import Link from "next/link"
 import { Plus } from "lucide-react"
 import { ConfirmRemoval } from "@/components/dashboard/confirm-removal"
 import { EditorDialog, TextField } from "@/components/dashboard/correlation/editor-dialog"
-import { Answer, AnswerLinks, mainContent, Statement } from "@/components/dashboard/details"
+import { Answer, AnswerLinks, mainContent, OldAnswer, Statement } from "@/components/dashboard/details"
 import { Filters, TextFilter } from "@/components/dashboard/list"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { PageHeader } from "@/components/dashboard/page-header"
@@ -17,7 +17,7 @@ import { Card } from "@/components/ui/card"
 import { useSafelist } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useUrlFilters } from "@/hooks/use-url-filters"
-import { addSafelist, apiErrorMessage, removeSafelist, type Mitigation, type SafelistEntry } from "@/lib/api"
+import { addSafelist, apiErrorMessage, removeSafelist, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type Mitigation, type SafelistEntry } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { parseNetwork, widthOf, type Network } from "@/lib/destination"
 import { effectsOf, protectionOf } from "@/lib/safelist"
@@ -149,8 +149,16 @@ function RemoveButton({ entry, entries, onRemove }: { entry: SafelistEntry; entr
   )
 }
 
+function RemovalNotice({ prefix, error }: { prefix: string; error: Error | null }) {
+  const name = <span className={MONO}>{prefix}</span>
+
+  if (!error) return <p role="status">{name} is no longer an entry.</p>
+
+  return <p role="alert" className="text-pretty text-destructive">{requestOutcomeUnknown(error) ? <>Whether {name} was removed is not known. {REQUEST_OUTCOME_UNKNOWN_MESSAGE}</> : <>{name} could not be removed. {apiErrorMessage(error)}</>}</p>
+}
+
 /** Whether what was asked for is protected, and by which entry. */
-function ProtectionAnswer({ text, asked, entries, onAdd }: { text: string; asked: Network; entries: SafelistEntry[]; onAdd: ReactNode }) {
+function ProtectionAnswer({ isOld, text, asked, entries, onAdd }: { isOld: boolean; text: string; asked: Network; entries: SafelistEntry[]; onAdd: ReactNode }) {
   const { kind, entries: found } = protectionOf(entries, asked)
   const address = <span className={`${MONO} wrap-anywhere`}>{text}</span>
 
@@ -159,6 +167,7 @@ function ProtectionAnswer({ text, asked, entries, onAdd }: { text: string; asked
       {kind === "all" ? <Statement icon={<StatusIcon tone="ok" className="mt-0.5" />} lead={<>{address} is a protected address</>} rest={<>By <span className={`${MONO} whitespace-nowrap`}>{found[0].prefix}</span>{found[0].reason ? `, ${found[0].reason}` : ""}{found.length > 1 ? `, and ${number(found.length - 1)} more` : ""}. It gets no new rule.</>} />
         : kind === "part" ? <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={<>Only a part of {address} is protected</>} rest={`There is no new rule for all of it. The addresses outside of ${found.length === 1 ? "this entry" : `these ${number(found.length)} entries`} can get rules.`} />
           : <Statement icon={<StatusIcon tone="muted" className="mt-0.5" />} lead={<>{address} is not a protected address</>} rest="If it belongs to a customer, a report about it can make a rule." />}
+      {isOld ? <OldAnswer /> : null}
       <AnswerLinks>
         {kind === "all" ? null : onAdd}
         <Link href={`/inventory?q=${encodeURIComponent(text)}`} className={LINK}>Whose is it?</Link>
@@ -197,7 +206,7 @@ export function ProtectedView() {
   const [isSaving, setIsSaving] = useState(false)
   const [saved, setSaved] = useState<Saved | null>(null)
   const [refused, setRefused] = useState<string | null>(null)
-  const [removal, setRemoval] = useState<{ prefix: string; error: string | null } | null>(null)
+  const [removal, setRemoval] = useState<{ prefix: string; error: Error | null } | null>(null)
   const from = useRef<HTMLElement | null>(null)
   const entries = data ?? NO_ENTRIES
   const asked = useMemo(() => parseNetwork(q), [q])
@@ -226,7 +235,7 @@ export function ProtectedView() {
           void mutate().catch(() => {})
         },
         // It can also come after the question whether to lose the protection.
-        onError: (problem) => { setRefused(apiErrorMessage(problem)) },
+        onError: (problem) => { setRefused(requestOutcomeUnknown(problem) ? REQUEST_OUTCOME_UNKNOWN_MESSAGE : apiErrorMessage(problem)) },
       })
 
       return true
@@ -242,7 +251,7 @@ export function ProtectedView() {
       await removeSafelist(prefix)
       setRemoval({ prefix, error: null })
     } catch (error_) {
-      setRemoval({ prefix, error: error_ instanceof Error ? apiErrorMessage(error_) : "The controller did not answer." })
+      setRemoval({ prefix, error: error_ instanceof Error ? error_ : new Error(String(error_)) })
     }
 
     void mutate().catch(() => {})
@@ -253,17 +262,17 @@ export function ProtectedView() {
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">
       <PageHeader {...TITLE} actions={canManageSafelist ? <Button onClick={add("")}><Plus aria-hidden="true" />Protect an address</Button> : null} />
-      {adding === null ? null : <AddDialog prefix={adding} entries={entries} busy={isSaving || protection.busy} refused={refused} onSave={save} onChange={() => setRefused(null)} onClose={() => setAdding(null)} finalFocus={() => (from.current?.isConnected ? from.current : mainContent())} />}
+      {adding === null ? null : <AddDialog prefix={adding} entries={error ? NO_ENTRIES : entries} busy={isSaving || protection.busy} refused={refused} onSave={save} onChange={() => setRefused(null)} onClose={() => setAdding(null)} finalFocus={() => (from.current?.isConnected ? from.current : mainContent())} />}
       {protection.dialog}
       {saved ? <SavedNotice saved={saved} /> : null}
-      {removal ? removal.error === null ? <p role="status"><span className={MONO}>{removal.prefix}</span> is no longer an entry.</p> : <p role="alert" className="text-destructive"><span className={MONO}>{removal.prefix}</span> could not be removed. {removal.error}</p> : null}
+      {removal ? <RemovalNotice {...removal} /> : null}
       {data && error ? <StaleState title="The protected addresses could not be read again." readAt={null} onRetry={retry} /> : null}
       {data ? (
         <>
           <Filters onClear={isFiltered ? clear : null}>
             <TextFilter key={cleared} isWide label="Search protected addresses" placeholder="Is 192.0.2.1 protected?" value={q} onChange={(value, isStep) => change({ q: value }, isStep)} />
           </Filters>
-          <Answer>{asked ? <ProtectionAnswer text={q} asked={asked} entries={entries} onAdd={canManageSafelist ? <button type="button" onClick={add(q)} className={LINK}>Protect it</button> : null} /> : null}</Answer>
+          <Answer>{asked ? <ProtectionAnswer isOld={error !== undefined} text={q} asked={asked} entries={entries} onAdd={canManageSafelist ? <button type="button" onClick={add(q)} className={LINK}>Protect it</button> : null} /> : null}</Answer>
         </>
       ) : null}
       {asked && data && shown.length === 0 ? null : (
@@ -273,7 +282,7 @@ export function ProtectedView() {
               <div className="flex min-h-12 items-center border-b px-4 py-2"><p>{isFiltered ? `${number(shown.length)} of ` : ""}{number(entries.length)} {entries.length === 1 ? "entry" : "entries"}</p></div>
               {entries.length === 0 ? <EmptyState title="No address is protected" description="Every address of a customer can get a rule. Add at least the loopbacks and link addresses of the routers." />
                 : shown.length === 0 ? <EmptyState title="No entry matches" description="The search looks at prefixes, reasons and who added them." />
-                  : <Entries entries={shown} all={entries} onRemove={canManageSafelist ? remove : null} />}
+                  : <Entries entries={shown} all={entries} onRemove={canManageSafelist && !error ? remove : null} />}
               <p className="border-t px-4 py-3 text-pretty text-muted-foreground">They count at every location that shares this database. {canManageSafelist ? "" : "An admin can change them."}</p>
             </>
           )}

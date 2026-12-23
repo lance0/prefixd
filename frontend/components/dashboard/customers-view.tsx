@@ -3,7 +3,7 @@
 import { useMemo, useState, type ReactNode } from "react"
 import Link from "next/link"
 import { CustomerPanel, NoCustomerPanel } from "@/components/dashboard/customer-panel"
-import { Answer, AnswerLinks, elementOf, Statement, WithDetails } from "@/components/dashboard/details"
+import { Answer, AnswerLinks, elementOf, OldAnswer, Statement, WithDetails } from "@/components/dashboard/details"
 import { addressHref } from "@/components/dashboard/event-detail-panel"
 import { Filters, ItemRow, Name, SelectFilter, TextFilter, type Option } from "@/components/dashboard/list"
 import { PageHeader } from "@/components/dashboard/page-header"
@@ -117,7 +117,7 @@ function Loaded({ data, header, canReload, onRetry }: LoadedProps) {
         <TextFilter key={cleared} isWide label="Search customers" placeholder="Whose is 203.0.113.10?" value={q} onChange={(value, isStep) => change({ q: value }, isStep)} />
         <SelectFilter label="Show" value={show} options={SHOW_OPTIONS} onChange={(value) => change({ show: value })} />
       </Filters>
-      <Answer>{owner && asked ? <OwnerAnswer text={q} asked={asked} owner={owner} onSelect={select} /> : null}</Answer>
+      <Answer>{owner && asked ? <OwnerAnswer isOld={onRetry !== null} text={q} asked={asked} owner={owner} onSelect={select} /> : null}</Answer>
       {owner?.kind === "none" ? null : (
         <Card className="gap-0 py-0">
           <div className="flex min-h-12 flex-wrap items-center gap-x-1.5 border-b px-4 py-2">
@@ -161,7 +161,7 @@ function Loaded({ data, header, canReload, onRetry }: LoadedProps) {
 }
 
 /** Whose the address is, and what that means for a report about it. */
-function OwnerAnswer({ text, asked, owner, onSelect }: { text: string; asked: Network; owner: Owner; onSelect: (id: string) => void }) {
+function OwnerAnswer({ isOld, text, asked, owner, onSelect }: { isOld: boolean; text: string; asked: Network; owner: Owner; onSelect: (id: string) => void }) {
   const safelist = useSafelist()
   const isHost = asked.length === widthOf(asked)
   const address = <span className="font-mono text-[13px] wrap-anywhere">{text}</span>
@@ -195,6 +195,7 @@ function OwnerAnswer({ text, asked, owner, onSelect }: { text: string; asked: Ne
           rest={isHost ? "No customer lists it. A report about it makes no rule; only a person can add one." : "No customer has any of it. A report about it is refused, and a rule for it can't be added either."}
         />
       )}
+      {isOld ? <OldAnswer /> : null}
       {protection && protection.kind !== "none" ? (
         <p className="pl-6.5 text-pretty">{protection.kind === "all" ? "It is a protected address" : "A part of it is protected"} (<Link href={`/admin?tab=safelist&q=${encodeURIComponent(text)}`} className={cn("font-mono text-[13px] whitespace-nowrap", LINK)}>{protection.entries[0].prefix}</Link>), so {protection.kind === "all" ? "it gets no new rule at all" : "there is no new rule for all of it"}.</p>
       ) : protection ? null : <p className="pl-6.5 text-muted-foreground">Whether it is a protected address is not known{safelist.isLoading ? " yet" : ""}.</p>}
