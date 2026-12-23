@@ -110,6 +110,10 @@ hostname `sso.example.org` for the issuer. In a real deployment, use the
 dashboard's and issuer's hostnames and a certificate issued for the dashboard's
 hostname.
 
+The commands are for the `rustbgpd` profile. On a GoBGP install, write `gobgp`
+for `rustbgpd` in every `--profile` option and bootstrap command, `prefixd-gobgp`
+for `prefixd-rustbgpd`, and edit `configs/prefixd-gobgp.yaml`.
+
 1. **Prepare the stack.** Follow the quickstart through
    `scripts/compose-bootstrap.sh env rustbgpd`. Add the optional HTTPS and SSO
    overlay to `.env` in the repository root:
@@ -119,7 +123,11 @@ hostname.
    ```
 
    If `.env` already sets `COMPOSE_FILE`, append `:docker-compose.https.yml` to
-   that line instead. [`docker-compose.https.yml`](../../docker-compose.https.yml)
+   that line instead. Compose then reads only the files listed there: if you have
+   a `docker-compose.override.yml`, add `:docker-compose.override.yml` at the end
+   of the line, or its settings are lost.
+
+   [`docker-compose.https.yml`](../../docker-compose.https.yml)
    replaces the nginx configuration and host ports, mounts the certificate and
    key, and reads the client secret from `.prefixd/oidc.env` with Compose's raw
    `env_file` format. That format needs Docker Compose 2.30.0 or later; an older
@@ -192,8 +200,7 @@ hostname.
 
    If the issuer uses a private CA, follow
    [add a private CA with Compose](deployment.md#add-a-private-ca-with-compose)
-   before starting. For GoBGP, use `configs/prefixd-gobgp.yaml` and replace
-   `prefixd-rustbgpd` with `prefixd-gobgp` in the commands below.
+   before starting, and add its file to `COMPOSE_FILE` as in step 1.
 
 6. **Start prefixd and nginx.**
 

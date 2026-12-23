@@ -1066,21 +1066,65 @@ destinations and scrubbers have their own policy; see
 
 ### HTTPS via nginx (Recommended for Production)
 
-The most common production setup terminates TLS at nginx. This keeps certificate management in one place and leaves the internal Docker network unencrypted. [`configs/nginx-https.conf`](../../configs/nginx-https.conf) is the shipped configuration for this stack. It serves TLS 1.3 with HTTP/2, sends HSTS, redirects HTTP to HTTPS, proxies the dashboard, API and WebSocket feed, keeps the callback query out of logs with `Referrer-Policy: no-referrer`, exposes `/openapi.json`, and blocks `/metrics` on the public ingress. It answers as the default server with `server_name _`; set a `server_name` when other sites share the nginx instance.
+The most common production setup terminates TLS at nginx. This keeps certificate
+management in one place and leaves the internal Docker network unencrypted.
+[`configs/nginx-https.conf`](../../configs/nginx-https.conf) is the shipped
+configuration for this stack. It serves TLS 1.3 with HTTP/2, sends HSTS,
+redirects HTTP to HTTPS, proxies the dashboard, API and WebSocket feed, keeps
+the callback query out of logs with `Referrer-Policy: no-referrer`, exposes
+`/openapi.json`, and blocks `/metrics` on the public ingress. It answers as the
+default server with `server_name _`; set a `server_name` when other sites share
+the nginx instance.
 
-Its locations match [`configs/nginx.conf`](../../configs/nginx.conf) apart from HTTPS-only directives; `scripts/check-nginx-locations.py` checks that they stay aligned. The dashboard ends API requests itself: 60 seconds by default, 60 seconds plus 3 seconds per target, up to 290 seconds, for a bulk withdrawal, and 70 seconds for an alert destination test. The WebSocket route keeps the long read timeout for the live event feed. The `/api/prefixd/` and `/v1/` locations use a 600-second read timeout so nginx does not cut those requests off first and can still bound other clients. If you keep your own nginx configuration, add the `/api/prefixd/` location with the same read timeout; otherwise large bulk withdrawals are cut off after the proxy's 60-second default and shown as unknown. Splitting the WebSocket route is optional for your own configuration.
+Its locations match [`configs/nginx.conf`](../../configs/nginx.conf) apart from
+HTTPS-only directives; `scripts/check-nginx-locations.py` checks that they stay
+aligned. The dashboard ends API requests itself: 60 seconds by default, 60
+seconds plus 3 seconds per target, up to 290 seconds, for a bulk withdrawal, and
+70 seconds for an alert destination test. The WebSocket route keeps the long
+read timeout for the live event feed. The `/api/prefixd/` and `/v1/` locations
+use a 600-second read timeout so nginx does not cut those requests off first and
+can still bound other clients. If you keep your own nginx configuration, add the
+`/api/prefixd/` location with the same read timeout; otherwise large bulk
+withdrawals are cut off after the proxy's 60-second default and shown as
+unknown. Splitting the WebSocket route is optional for your own configuration.
 
-[`docker-compose.https.yml`](../../docker-compose.https.yml) enables the example. It replaces the nginx configuration, publishes HTTPS and HTTP on `${PREFIXD_HTTPS_PORT:-443}` and `${PREFIXD_HTTP_PORT:-80}`, mounts `.prefixd/tls/server.crt` and `.prefixd/tls/server.key` at `/etc/nginx/ssl/`, and loads `.prefixd/oidc.env` when present. Enable it in `.env`:
+[`docker-compose.https.yml`](../../docker-compose.https.yml) enables the
+example. It replaces the nginx configuration, publishes HTTPS and HTTP on
+`${PREFIXD_HTTPS_PORT:-443}` and `${PREFIXD_HTTP_PORT:-80}`, mounts
+`.prefixd/tls/server.crt` and `.prefixd/tls/server.key` at `/etc/nginx/ssl/`,
+and loads `.prefixd/oidc.env` when present. Enable it in `.env`:
 
 ```dotenv
 COMPOSE_FILE=docker-compose.yml:docker-compose.https.yml
 ```
 
-If `.env` already sets `COMPOSE_FILE`, append `:docker-compose.https.yml` to that line instead. The overlay uses Compose's raw `env_file` format, which requires Docker Compose 2.30.0 or later; older Compose refuses the file. `.prefixd/oidc.env` is optional for HTTPS without directory sign-in. When `http.auth.oidc` is configured and the file is missing, `prefixd --check` and startup refuse the missing secret.
+If `.env` already sets `COMPOSE_FILE`, append `:docker-compose.https.yml` to
+that line instead, and list an existing `docker-compose.override.yml` last:
+Compose reads only the files on that line. The overlay uses Compose's raw
+`env_file` format, which requires Docker Compose 2.30.0 or later; older Compose
+refuses the file. `.prefixd/oidc.env` is optional for HTTPS without directory
+sign-in. When `http.auth.oidc` is configured and the file is missing, `prefixd
+--check` and startup refuse the missing secret.
 
-Replace `.prefixd/tls/server.crt` and `.prefixd/tls/server.key` with a CA-issued certificate and key for the dashboard hostname, or change the paths in the overlay. For a local trial, the [Compose sign-in walkthrough](oidc.md#compose-install-step-by-step) generates a self-signed P-384 pair there. `.prefixd` is ignored by Git. The HTTP redirect assumes HTTPS on port 443; update `configs/nginx-https.conf` if moving HTTPS to another port. Once browsers reach prefixd over HTTPS, delete `secure_cookies: false` from `configs/prefixd.yaml` (or `configs/prefixd-gobgp.yaml` for the GoBGP profile) and restart the controller, so session cookies carry the `Secure` attribute.
+Replace `.prefixd/tls/server.crt` and `.prefixd/tls/server.key` with a CA-issued
+certificate and key for the dashboard hostname, or change the paths in the
+overlay. For a local trial, the [Compose sign-in
+walkthrough](oidc.md#compose-install-step-by-step) generates a self-signed P-384
+pair there. `.prefixd` is ignored by Git. The HTTP redirect assumes HTTPS on
+port 443; update `configs/nginx-https.conf` if moving HTTPS to another port.
+Once browsers reach prefixd over HTTPS, delete `secure_cookies: false` from
+`configs/prefixd.yaml` (or `configs/prefixd-gobgp.yaml` for the GoBGP profile)
+and restart the controller, so session cookies carry the `Secure` attribute.
 
-With nginx built against OpenSSL 3.5 or later, `configs/nginx-https.conf` matches the native listener: TLS 1.3 only, the same key exchange groups, and OpenSSL's default TLS 1.3 cipher suites, which are the same three suites. Check the OpenSSL version with `nginx -V`. An older OpenSSL does not know the ML-KEM groups and nginx refuses to start with them; use `ssl_ecdh_curve secp384r1;` until you can upgrade. That keeps P-384 but offers no post-quantum key exchange, so it does not match the native listener. FIPS-mode clients can use SecP256r1MLKEM768 or P-384. TLS 1.3 needs OpenSSL 1.1.1 or later. `ssl_ciphers` applies only to TLS 1.2 and earlier, so the configuration omits it.
+With nginx built against OpenSSL 3.5 or later, `configs/nginx-https.conf`
+matches the native listener: TLS 1.3 only, the same key exchange groups, and
+OpenSSL's default TLS 1.3 cipher suites, which are the same three suites. Check
+the OpenSSL version with `nginx -V`. An older OpenSSL does not know the ML-KEM
+groups and nginx refuses to start with them; use `ssl_ecdh_curve secp384r1;`
+until you can upgrade. That keeps P-384 but offers no post-quantum key exchange,
+so it does not match the native listener. FIPS-mode clients can use
+SecP256r1MLKEM768 or P-384. TLS 1.3 needs OpenSSL 1.1.1 or later. `ssl_ciphers`
+applies only to TLS 1.2 and earlier, so the configuration omits it.
 
 > **Let's Encrypt**: For automated certificate renewal, use certbot with the nginx plugin or mount certificates from an external certbot container.
 
