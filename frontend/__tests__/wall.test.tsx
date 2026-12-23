@@ -11,8 +11,8 @@ import type { Event, LocalFlowSpecRule, Mitigation, SignalGroup } from "@/lib/ap
 import type { Operator } from "@/lib/auth"
 import { RETURN_KEY, WALL } from "@/lib/navigation"
 import { page } from "@/lib/reload"
-import { howManyFit, lostOf, wallAttacks } from "@/lib/wall"
-import { failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { howManyFit, lostOf, needReason, wallAttacks } from "@/lib/wall"
+import { deferred, failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -332,6 +332,38 @@ describe("weeks alone", { timeout: 30_000 }, () => {
     expect(reload).toHaveBeenCalledOnce()
   })
 
+  it("tries again for a version whose page was not there the first time", async () => {
+    const reload = vi.spyOn(page, "reload").mockImplementation(() => {})
+    const version = (name: string) => controller.route("GET", "/v1/health", () => json({ status: "ok", version: name, auth_mode: "credentials" }))
+    open(WALL.href)
+    await settled()
+    version("next")
+    await pass(70_000)
+    // One of several servers still has the old version for a while.
+    version("test")
+    await pass(10_000)
+    controller.route("GET", "/", () => new Response("<!doctype html>"))
+    version("next")
+    await pass(70_000)
+    expect(reload).toHaveBeenCalledOnce()
+  })
+
+  it("does not load another page again after someone left the wall", async () => {
+    const reload = vi.spyOn(page, "reload").mockImplementation(() => {})
+    const answered = deferred<Response>()
+    controller.route("GET", "/", () => answered.promise)
+    const { unmount } = open(WALL.href)
+    await settled()
+    controller.route("GET", "/v1/health", () => json({ status: "ok", version: "next", auth_mode: "credentials" }))
+    await pass(70_000)
+    expect(controller.calls("GET", "/")).toHaveLength(1)
+    unmount()
+    answered.resolve(new Response("<!doctype html>"))
+    await pass(1_000)
+    expect(reload).not.toHaveBeenCalled()
+    expect(sessionStorage.getItem("prefixd-reloaded-for")).toBeNull()
+  })
+
   it("asks again for the screen to stay on when the browser took it back", async () => {
     const locks: { released: boolean; release: () => Promise<void> }[] = []
 
@@ -377,6 +409,13 @@ describe("the parts", () => {
 
   it("puts nothing into the list twice, and nothing that is over", () => {
     expect(wallAttacks({ attacks: [], needs: [], ruleOf: () => null })).toEqual([])
+  })
+
+  it("gives the reason of an attack without a report", () => {
+    const need: Omit<Parameters<typeof needReason>[0] & object, "problem"> = { id: "a", tone: "bad", address: "203.0.113.1", vector: "udp_flood", detail: null, rule: null, group: null }
+    expect(needReason({ ...need, problem: "No rule. The rule failed." })).toBe("The rule failed")
+    expect(needReason({ ...need, problem: "No rule yet. Waiting for a second detector." })).toBe("Waiting for a second detector")
+    expect(needReason(null)).toBe("The reason is not known")
   })
 
   it("does not call data old that never came", () => {

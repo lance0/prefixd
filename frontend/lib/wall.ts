@@ -36,6 +36,9 @@ export function wallAttacks({ attacks, needs, ruleOf }: Pick<OverviewData, "atta
   return [...reported, ...others].toSorted((a, b) => urgency(a) - urgency(b))
 }
 
+/** Why an attack has no rule, without the words "No rule" before it. */
+export const needReason = (need: Need | null) => need?.problem.replace(/^No rule[^.]*\. /, "").replace(/\.$/, "") ?? "The reason is not known"
+
 /** The height of "and 12 more", in `rem` like every size here. */
 export const MORE = 1.75
 

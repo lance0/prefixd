@@ -28,16 +28,24 @@ export function useReloadOnUpgrade() {
 
     if (version === first.current || version === reloadedFor()) return
 
-    const timer = setInterval(async () => {
+    const left = new AbortController()
+
+    // Only a load that happens counts, so that a failed attempt does not rule out the next one.
+    const remember = () => {
       try {
         window.sessionStorage.setItem(KEY, version)
       } catch {
         // Without it, the first answer after the load still has the new version.
       }
+    }
 
-      if (await reloadWhenUp()) clearInterval(timer)
+    const timer = setInterval(async () => {
+      if (await reloadWhenUp(left.signal, remember)) clearInterval(timer)
     }, SETTLED_MS)
 
-    return () => clearInterval(timer)
+    return () => {
+      left.abort()
+      clearInterval(timer)
+    }
   }, [version])
 }

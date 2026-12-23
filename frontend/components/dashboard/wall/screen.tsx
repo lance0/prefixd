@@ -21,7 +21,7 @@ import { controllerNow } from "@/lib/controller-clock"
 import { formatRelative } from "@/lib/format"
 import { actionWords, noRuleWords, vectorName } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
-import { howManyFit, lostOf, wallAttacks, type Lost, type WallAttack } from "@/lib/wall"
+import { howManyFit, lostOf, needReason, wallAttacks, type Lost, type WallAttack } from "@/lib/wall"
 
 /** What is old can still be read behind the message, all in the same gray, so that nobody takes it for the state now. */
 const OLD = "opacity-[0.56] grayscale [&_*]:text-foreground!"
@@ -171,7 +171,7 @@ function Card({ item: { address, vector, rule, attack, need }, rulesAreKnown, co
         ) : (
           <>
             <ShieldOff aria-hidden="true" className={cn("size-4 shrink-0", need?.tone === "bad" ? "text-destructive" : need ? "text-warning" : "text-muted-foreground")} />
-            <span className={cn("truncate text-sm tracking-tight", need ? cn("font-medium", need.tone === "bad" ? "text-destructive" : "text-warning") : "text-muted-foreground")}>{rulesAreKnown ? <><span className="sr-only">No rule. </span>{attack ? noRuleWords(attack) : "Waiting for another detector"}</> : "Rule not known"}</span>
+            <span className={cn("truncate text-sm tracking-tight", need ? cn("font-medium", need.tone === "bad" ? "text-destructive" : "text-warning") : "text-muted-foreground")}>{rulesAreKnown ? <><span className="sr-only">No rule. </span>{attack ? noRuleWords(attack) : needReason(need)}</> : "Rule not known"}</span>
           </>
         )}
       </div>
