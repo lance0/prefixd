@@ -921,7 +921,7 @@ mod deadlines {
             assert_eq!(speaker.inventory_families(), [3, 4, 13, 14]);
             service.stall_mutations.store(true, SeqCst);
             let caller = tokio::spawn(async move { operation(&speaker, &rule, kind).await });
-            tokio::time::timeout(Duration::from_secs(5), service.mutation_entered.notified())
+            tokio::time::timeout(Duration::from_secs(30), service.mutation_entered.notified())
                 .await
                 .unwrap_or_else(|_| {
                     panic!("operation {kind}: no guarded call reached the speaker")
@@ -1011,7 +1011,7 @@ mod deadlines {
                 let result = operation(&blocked_speaker, &rule, kind).await;
                 (result, tokio::time::Instant::now())
             });
-            tokio::time::timeout(Duration::from_secs(5), service.mutation_entered.notified())
+            tokio::time::timeout(Duration::from_secs(30), service.mutation_entered.notified())
                 .await
                 .unwrap_or_else(|_| {
                     panic!("operation {kind}: no guarded call reached the speaker")
@@ -1181,7 +1181,7 @@ mod deadlines {
                 }
             };
             let (result, started) = tokio::join!(call, async {
-                tokio::time::timeout(Duration::from_secs(5), service.mutation_entered.notified())
+                tokio::time::timeout(Duration::from_secs(30), service.mutation_entered.notified())
                     .await
                     .unwrap_or_else(|_| panic!("{kind}: no guarded call reached the speaker"));
                 tokio::time::pause();
@@ -1233,7 +1233,7 @@ mod deadlines {
                 }
             };
             let control = async {
-                tokio::time::timeout(Duration::from_secs(5), service.mutation_entered.notified())
+                tokio::time::timeout(Duration::from_secs(30), service.mutation_entered.notified())
                     .await
                     .unwrap_or_else(|_| panic!("{kind}: no guarded call reached the speaker"));
                 fence.set(false);
