@@ -1,6 +1,6 @@
 import type { ReactElement } from "react"
-import { fireEvent, screen, waitFor } from "@testing-library/react"
-import { beforeEach, describe, expect, it } from "vitest"
+import { act, fireEvent, screen, waitFor } from "@testing-library/react"
+import { beforeEach, describe, expect, it, vi } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import IpHistoryPage from "@/app/(dashboard)/ip-history/page"
 import { AuditLogContentLive } from "@/components/dashboard/audit-log-content-live"
@@ -9,7 +9,7 @@ import { CustomersView } from "@/components/dashboard/customers-view"
 import { EventsContentLive } from "@/components/dashboard/events-content-live"
 import { ProtectedView } from "@/components/dashboard/protected-view"
 import { RulesView } from "@/components/dashboard/rules-view"
-import { failure, json, operatorResponse, signIn, useFakeController } from "./support/fake-controller"
+import { failure, json, operatorResponse, settle, signIn, useFakeController } from "./support/fake-controller"
 import { at, customer, entry, renderLive, report, rule, serveInventory } from "./support/inventory"
 import { itemIds } from "./support/list-page"
 
@@ -110,4 +110,25 @@ it("still opens the rule of a link whose search is refused", async () => {
   controller.route("GET", "/v1/mitigations/one", () => json(rule("one", "203.0.113.10")))
   renderLive(<RulesView />, `/mitigations?q=${LONG}&id=one`)
   await waitFor(() => expect(screen.getByRole("complementary", { name: "Details" })).toHaveTextContent("203.0.113.10"))
+})
+
+describe("a text in the address that is only too long because of its spaces", () => {
+  it.each(["rules", "reports", "customers", "protected"])("is not cut to nothing for the %s, which would show every row", async (name) => {
+    const { page, url } = PAGES[name]
+    const spaces = " ".repeat(257)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    renderLive(page, `${url}q=${encodeURIComponent(spaces)}`)
+    await screen.findByText("Nothing is shown for these filters")
+    // Longer than the pause after which a filter goes to the address.
+    await act(() => vi.advanceTimersByTimeAsync(1_000))
+    vi.useRealTimers()
+    await settle()
+    expect(new URLSearchParams(window.location.search).get("q")).toBe(spaces)
+    expect(screen.getByRole("searchbox")).toHaveAccessibleDescription("This text is too long to search for. So nothing is shown.")
+    expect(shownRows()).toEqual([])
+
+    // An edit counts without the spaces around it.
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "   " } })
+    await waitFor(() => expect(shownRows()).not.toEqual([]))
+  })
 })

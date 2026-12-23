@@ -1,4 +1,4 @@
-import type { ScrubberDiversion, ScrubberState } from "@/lib/api"
+import type { Mitigation, ScrubberDiversion, ScrubberState } from "@/lib/api"
 
 // Event ingestion is not a frame type: event lists keep their API refresh.
 export type WsMessageType =
@@ -20,7 +20,7 @@ export interface WsMessage {
     customer_id: string | null
     victim_ip: string
     vector: string
-    action_type: string
+    action_type: Mitigation["action_type"]
     rate_bps: number | null
     created_at: string
     expires_at: string

@@ -136,7 +136,7 @@ function SearchBody({ close }: { close: () => void }) {
       items: (answered ? rules.data?.mitigations ?? [] : []).map((rule) => ({
         id: rule.mitigation_id,
         label: `${rule.victim_ip} ${rule.status}`,
-        content: <Line main={<Address>{rule.victim_ip}</Address>} detail={`${ruleWords(rule)}${rule.customer_id ? `, ${rule.customer_id}` : ""}`} end={rule.status} />,
+        content: <Line main={<Address>{rule.victim_ip}</Address>} detail={`${ruleWords(rule)}${rule.customer_id ? `, ${rule.customer_id}` : ""}`} end={rules.error ? "out of date" : rule.status} />,
         open: () => goTo(`/mitigations/${rule.mitigation_id}`),
       })),
     },

@@ -767,6 +767,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The CSV files have new columns after the old ones: `action`, `direction`,
     `outgoing_bps` and `outgoing_pps` for reports, `victim_ip` and `reason` for
     changes.
+- **The page of a rule looks like the other pages**, and says the same as the
+  details beside the list. State, facts and rate come first, then what is
+  proven, the export to each peer, what happened, why the rule was added, and
+  the rule in full. After a failed refresh, what was read before no longer
+  counts as proof of now. Each rule and each attack is judged by the read
+  that it comes from: another rule of the same report, or a rule in the history
+  of an address, reads **Out of date** when that read failed, and not when only
+  another one did. A rule that has ended stays ended.
+- **Open attacks show in more places.** The history of an address and the details
+  of a customer and of a detector say when an attack is still open and whether it
+  has a rule. The form to protect an address says that it ends the open attacks
+  on it at every location.
+- **The dashboard has one word for each thing.** A mitigation is a rule, a
+  signal group an attack, an event a report and a source a detector on every
+  page. What could not be loaded, could not be read again, is not known or is
+  empty reads the same everywhere.
+- **Messages about rules are one low line** that goes away after 5 seconds, one
+  for all rules at a time, with the address of a rule that ended. A rule that
+  is only extended, as each further report does, raises none.
 - **Rules is one list like the others**, with the details beside it.
   - The filters for status, customer and location are in the address of the page.
     Without a filter the list shows every rule that can still be in effect, so
@@ -780,7 +799,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A filter in the address that a list cannot use shows no rows.** An invalid
   search in a link to Rules showed and exported every active rule. An unknown time
   or **Show** choice did the same on Reports, Attacks, Changes, Customers, Access
-  and the history of an address. The page now says why it is empty.
+  and the history of an address. A search that is too long only because of its
+  spaces did so after a moment. The page now says why it is empty.
 - **Playbooks has the new look.** The list shows the playbooks in the order they
   are tried, each with the attack it answers and what it does, in one line.
   - The details of a playbook open beside the list and have their own address.
@@ -1172,6 +1192,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a new attack is not known yet.
   When a detector ends an outgoing attack, an incoming one on the same address
   stays open, as its rule does.
+- **The title and the number of attacks on Overview, Live and the wall add up.**
+  Both count the same attacks: those that detectors report, that have a rule or
+  that wait for another detector. The title says how many have no rule, and how
+  many of those need a person. It left out the second group before.
 - **The dashboard shows a rule change at once.** After a withdrawal or a message
   from the live feed, it could show a list that it had asked for just before.
 - **Two rules that match the same traffic no longer make a ban partially
