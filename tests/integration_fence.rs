@@ -354,13 +354,22 @@ async fn configured_safelist_precedes_promotion_even_after_failed_import() {
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 if let Some(waiter) = sqlx::query_scalar::<_, i32>(
-                    "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) AND pid IS DISTINCT FROM $2"
-                ).bind(pid).bind(previous).fetch_optional(&ctx.pool).await.unwrap() {
+                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                     AND $1 = ANY(pg_blocking_pids(pid)) AND pid IS DISTINCT FROM $2",
+                )
+                .bind(pid)
+                .bind(previous)
+                .fetch_optional(&ctx.pool)
+                .await
+                .unwrap()
+                {
                     return waiter;
                 }
                 tokio::task::yield_now().await;
             }
-        }).await.expect("import did not wait on the safelist")
+        })
+        .await
+        .expect("import did not wait on the safelist")
     };
     let first = waiting(None).await;
     assert_eq!(fence_holder(&ctx, &owner).await, Some(first));
