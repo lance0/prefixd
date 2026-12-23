@@ -2,10 +2,9 @@
 
 import { useEffect, useRef, useState } from "react"
 import { unstable_serialize, useSWRConfig } from "swr"
-import { useEverySecond } from "@/hooks/use-controller-now"
+import { useIsLate } from "@/hooks/use-data-freshness"
 import { useSWR } from "@/hooks/use-swr"
 import { controllerNow } from "@/lib/controller-clock"
-import { STALE_AFTER_MS } from "@/lib/freshness"
 
 /** Rows that are read at first, and how many more with each "Load more". */
 export const PAGE_ROWS = 100
@@ -104,7 +103,7 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
 
   const isOld = data !== undefined && data.of !== of
   // A longer list is read less often, which alone does not make it old. Rows for other filters go on aging, by how often they were read.
-  const isLate = useEverySecond(() => (data && controllerNow() - Date.parse(data.readAt) - ((source.interval ?? refreshInterval(data.size)) - refreshInterval(0)) > STALE_AFTER_MS ? 1 : 0)) === 1
+  const isLate = useIsLate(data?.of ?? of, () => (data ? controllerNow() - Date.parse(data.readAt) - ((source.interval ?? refreshInterval(data.size)) - refreshInterval(0)) : 0))
   // Rows for other filters are no answer to these ones.
   const shown = key === null || (isOld && error) ? undefined : data
   const state = more?.of === of ? more.state : "idle"

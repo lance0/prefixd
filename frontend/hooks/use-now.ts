@@ -15,7 +15,7 @@ import { attackKey } from "@/lib/attack-rates"
 import { mergeRefusals, RECENT_REPORT_MS, REFUSED_OR_OVER, refusedAttacks, reportsCover, waitingAttack, type WaitingAttack } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { resolveCorroborationRequirement } from "@/lib/corroboration"
-import { STALE_AFTER_MS } from "@/lib/freshness"
+import { hadTimeToAnswer, isLate } from "@/lib/freshness"
 import { rowsAreStale, ruleState, type RuleState, type RuleStateContext } from "@/lib/rule-state"
 
 const REFRESH_INTERVAL = 5_000
@@ -69,8 +69,11 @@ const lastStates = new WeakMap<Mitigation, RuleState>()
 
 /** The same object as long as the state says the same, so that a row draws again only for a change. */
 export function steadyState(mitigation: Mitigation, context: RuleStateContext): RuleState {
-  const found = ruleState(mitigation, context)
   const last = lastStates.get(mitigation)
+
+  // Until the answers had time to arrive, a rule that ended while nobody looked is not one that needs somebody.
+  if (last && !hadTimeToAnswer()) return last
+  const found = ruleState(mitigation, context)
 
   if (last && last.id === found.id && last.problem === found.problem && last.detail === found.detail && last.line === found.line) return last
   lastStates.set(mitigation, found)
@@ -135,7 +138,7 @@ export function useNow(): NowView {
   const needsReports = candidates.length > 0 || refusedAttacks(refusalEvents, rows, now).length > 0
   const reports = useReports(needsReports)
   // Kept from when they were needed before, they say nothing about now.
-  const read = reports.data && performance.now() - reports.data.receivedAt <= STALE_AFTER_MS ? reports.data.page : undefined
+  const read = reports.data && !isLate(performance.now() - reports.data.receivedAt, reports.error !== undefined) ? reports.data.page : undefined
   const latest = read?.events ?? NO_EVENTS
   const latestOf = useMemo(() => Map.groupBy(latest, attackKey), [latest])
   // One list, because a call-off in one answer can end an attack in the other. Kept, so that it is gone through once a second.
@@ -147,9 +150,9 @@ export function useNow(): NowView {
   const settled = [groups, correlation, playbooks, refusals].every(({ data, error }) => data || error) && (!needsReports || read || reports.error)
 
   const isComplete = groups.data !== undefined && !groups.isOld && !groups.data.has_more && correlation.data !== undefined && !correlation.error
-    && !(needsReports && reports.error) && refused.every((report) => report.outcome !== undefined) && refusals.data !== undefined && !refusals.error && performance.now() - refusals.data.receivedAt <= STALE_AFTER_MS && reportsCover(refusals.data, now - RECENT_REPORT_MS)
+    && !(needsReports && reports.error) && refused.every((report) => report.outcome !== undefined) && refusals.data !== undefined && !refusals.error && !isLate(performance.now() - refusals.data.receivedAt) && reportsCover(refusals.data, now - RECENT_REPORT_MS)
 
-  const freshness = { page, rowsAgeMs: list.data ? performance.now() - list.data.receivedAt : null }
+  const freshness = { page, rowsAgeMs: list.data ? performance.now() - list.data.receivedAt : null, rowsFailed: list.error !== undefined }
 
   const healthIsCurrent = health.data !== undefined && !health.error && !health.isStale
 

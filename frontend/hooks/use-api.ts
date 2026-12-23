@@ -7,7 +7,8 @@ import { useEverySecond } from "@/hooks/use-controller-now"
 import { refreshInterval, type ListPage } from "@/hooks/use-list"
 import * as api from "@/lib/api"
 import { controllerNow, recordControllerTime } from "@/lib/controller-clock"
-import { STALE_AFTER_MS } from "@/lib/freshness"
+import { useIsLate } from "@/hooks/use-data-freshness"
+import { hadTimeToAnswer } from "@/lib/freshness"
 
 const REFRESH_INTERVAL = 5000 // 5 seconds
 
@@ -60,11 +61,12 @@ function useReceiptFreshness(receivedAt: number | undefined, active: boolean) {
     return () => clearTimeout(timer)
   }, [active, receivedAt])
 
+  const hadTime = useEverySecond(() => (hadTimeToAnswer() ? 1 : 0)) === 1
   const receiptAge = healthReceiptAge(receivedAt, Math.max(now, performance.now()))
 
   return {
     receiptAge,
-    isStale: receivedAt !== undefined && (receiptAge === null || receiptAge >= SNAPSHOT_STALE_AFTER_MS),
+    isStale: hadTime && receivedAt !== undefined && (receiptAge === null || receiptAge >= SNAPSHOT_STALE_AFTER_MS),
   }
 }
 
@@ -154,7 +156,7 @@ function useOwnRead<Data>(key: Key, read: (() => Promise<Data>) | null, interval
 
   const { data, error, isLoading, mutate } = useSWR(key, fetcher, { refreshInterval: interval, revalidateOnFocus: true })
   // A longer time between two reads does not make the answer old. A read that takes long does, before it fails.
-  const isLate = useEverySecond(() => (performance.now() - (answeredAt.get(of) ?? -Infinity) - (interval - REFRESH_INTERVAL) > STALE_AFTER_MS ? 1 : 0))
+  const isLate = useIsLate(of, () => performance.now() - (answeredAt.get(of) ?? -Infinity) - (interval - REFRESH_INTERVAL))
 
   /** For an answer that a page has asked for itself, which `mutate` would leave as old as the one before. */
   const put = (answer: Data) => {
@@ -163,7 +165,7 @@ function useOwnRead<Data>(key: Key, read: (() => Promise<Data>) | null, interval
     return mutate(answer, { revalidate: false })
   }
 
-  return { data, error, isLoading, mutate, put, isOld: error !== undefined || (data !== undefined && isLate === 1) }
+  return { data, error, isLoading, mutate, put, isOld: error !== undefined || (data !== undefined && isLate) }
 }
 
 /** `null` fetches nothing, for a query that depends on data still loading. */
@@ -411,9 +413,9 @@ export function useNewestReports(names: string[] | null) {
   }, { ...DETECTOR_READS, keepPreviousData: true })
 
   // What was read for other detectors stays until the next answer, so the time is a part of it.
-  const isLate = useEverySecond(() => (names && data && performance.now() - data.receivedAt - (DETECTOR_READS.refreshInterval - REFRESH_INTERVAL) > STALE_AFTER_MS ? 1 : 0))
+  const isLate = useIsLate(names?.join() ?? "", () => (names && data ? performance.now() - data.receivedAt - (DETECTOR_READS.refreshInterval - REFRESH_INTERVAL) : 0))
 
-  return { data: data?.reports, error, isLoading, mutate, isOld: error !== undefined || isLate === 1 }
+  return { data: data?.reports, error, isLoading, mutate, isOld: error !== undefined || isLate }
 }
 
 export function useCorroboratorActivity() {

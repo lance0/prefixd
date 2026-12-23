@@ -1,14 +1,16 @@
-import { Suspense } from "react"
+import { Suspense, useState, type ReactElement } from "react"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
-import { beforeEach, describe, expect, it, vi } from "vitest"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
 import CorrelationPage from "@/app/(dashboard)/correlation/page"
 import InventoryPage from "@/app/(dashboard)/inventory/page"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
+import { ControllerStrip } from "@/components/dashboard/controller-strip"
 import { GroupsTab } from "@/components/dashboard/correlation/groups-tab"
 import { EventsContentLive } from "@/components/dashboard/events-content-live"
 import { RulesView } from "@/components/dashboard/rules-view"
 import { ScrubbersContent } from "@/components/dashboard/scrubbers-content"
+import { useNowView } from "@/components/dashboard/now-provider"
 import type { SignalGroup } from "@/lib/api"
 import { diversion } from "./support/diverted-indicator"
 import { serveDetectorReads } from "./support/detectors"
@@ -229,5 +231,92 @@ describe("a rule whose page answers while the live rules do not", () => {
     controller.route("GET", "/v1/mitigations", ({ query }) => (query.has("victim_ip") ? json({ mitigations: [], count: 0, next_cursor: null, has_more: false }) : deferred<Response>().promise))
     controller.route("GET", "/v1/speaker/routes", () => json({ backend: "mock", read_at: at(-700), observation_scope: "adapter_local_flow_spec", routes: [] }))
     expect(await openRule()).toHaveTextContent("Checking")
+  }))
+})
+
+describe("a page that comes back into view", () => {
+  const show = async (state: DocumentVisibilityState) => {
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue(state)
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")) })
+  }
+
+  let end = deferred<void>()
+
+  beforeEach(() => { end = deferred<void>() })
+  // The API client shares a request that is under way, also with the next test.
+  afterEach(() => { end.resolve() })
+
+  /** Every answer takes this long from now on. */
+  const delay = (ms: number) => {
+    const answer = globalThis.fetch
+    vi.stubGlobal("fetch", async (...request: Parameters<typeof fetch>) => {
+      await (ms === Infinity ? end.promise : new Promise((resolve) => { setTimeout(resolve, ms) }))
+
+      return answer(...request)
+    })
+  }
+
+  // The rule that ends while nobody looks must not be one that needs somebody for a moment. Then it turns out that it was extended.
+  const PLACES: [string, ReactElement, string, string, () => HTMLElement][] = [
+    ["Rules", <RulesView key="rules" />, "/mitigations", "The active rules could not be read again.", () => itemButton("one").closest("tr")!],
+    ["Protected addresses", <AdminPage key="admin" />, "/admin?tab=safelist", "The protected addresses could not be read again.", () => screen.getByRole("list", { name: "Protected addresses" })],
+  ]
+
+  const LiveRules = () => <output aria-label="Live rules">{useNowView().status}</output>
+
+  const leave = async (page: ReactElement, url: string) => {
+    let live = rule("one", ADDRESS, { expires_at: at(60) })
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [live], count: 1, next_cursor: null, has_more: false }))
+    renderLive(<><ControllerStrip /><LiveRules />{page}</>, url)
+    await wait(35)
+    await show("hidden")
+    await wait(100)
+    live = { ...live, expires_at: at(900), updated_at: at(-10) }
+  }
+
+  it.each(PLACES)("says nothing of a failed read while the answers are on their way (%s)", (_, page, url, banner, place) => clocked(async () => {
+    await leave(page, url)
+    delay(300)
+    await show("visible")
+
+    for (let step = 0; step < 10; step++) {
+      expect(screen.queryByText(banner)).not.toBeInTheDocument()
+      expect(screen.queryByText(/has not answered|Controller health is stale/)).not.toBeInTheDocument()
+      expect(place()).toHaveTextContent(url === "/mitigations" ? /^Active/ : /^192/)
+      expect(screen.getByLabelText("Live rules")).toHaveTextContent("current")
+      await act(() => vi.advanceTimersByTimeAsync(100))
+    }
+  })())
+
+  it.each(PLACES)("says so after 3 seconds without an answer (%s)", (_, page, url, banner) => clocked(async () => {
+    await leave(page, url)
+    delay(Infinity)
+    await show("visible")
+    await wait(2)
+    expect(screen.queryByText(banner)).not.toBeInTheDocument()
+    await wait(3)
+    expect(screen.getByText(banner)).toBeInTheDocument()
+    expect(screen.getByText(/has not answered/)).toBeInTheDocument()
+    expect(screen.getByLabelText("Live rules")).toHaveTextContent("stale")
+  })())
+
+  it("is no different for a list that somebody opens again", clocked(async () => {
+    const Tabs = () => {
+      const [isOpen, setIsOpen] = useState(true)
+
+      return <><button type="button" onClick={() => setIsOpen(!isOpen)}>Other page</button>{isOpen ? <GroupsTab /> : null}</>
+    }
+
+    renderLive(<Tabs />, "/correlation?tab=groups")
+    await waitFor(() => expect(itemButton("group")).toBeInTheDocument())
+    fireEvent.click(screen.getByRole("button", { name: "Other page" }))
+    await wait(60)
+    hang("/v1/signal-groups")
+    fireEvent.click(screen.getByRole("button", { name: "Other page" }))
+    expect(itemButton("group")).toBeInTheDocument()
+    await wait(2)
+    expect(screen.queryByText("The open attacks could not be read again.")).not.toBeInTheDocument()
+    await wait(3)
+    expect(screen.getByText("The open attacks could not be read again.")).toBeInTheDocument()
   }))
 })

@@ -784,6 +784,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   When a read gets no answer, what was read before stops counting as current
   within a minute, before the request itself fails: reports, attacks, rules in
   the search, diversions, scrubbers, protected addresses and detectors.
+  A page that comes back into view, or is opened again, waits 3 seconds for the
+  answers before it says that something could not be read.
 - **Messages about rules are one low line** that goes away after 5 seconds, one
   for all rules at a time, with the address of a rule that ended. A rule that
   is only extended, as each further report does, raises none.
