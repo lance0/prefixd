@@ -180,6 +180,108 @@ locked_tables!(
 );
 
 #[tokio::test]
+async fn cache_attached_lock_rolls_back_unattached_misses() {
+    let (_database, pool) = postgres().await;
+    let db = Arc::new(Repository::new(pool.clone()));
+    let now = chrono::Utc::now();
+    sqlx::query(
+        "INSERT INTO corroborating_signals (signal_id, source, weight, expires_at, attached_group_ids)
+         VALUES (gen_random_uuid(), 'miss', 1, $1, '{}'),
+                (gen_random_uuid(), 'hit', 1, $1, ARRAY[gen_random_uuid()])",
+    )
+    .bind(now)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut lock = pool.begin().await.unwrap();
+    let blocker = sqlx::query_scalar(
+        "SELECT pg_backend_pid() FROM corroborating_signals WHERE source = 'hit' FOR UPDATE",
+    )
+    .fetch_one(&mut *lock)
+    .await
+    .unwrap();
+    let pass = db
+        .clone()
+        .for_lifecycle(crate::db::DbBudget::new(None, Duration::ZERO))
+        .unwrap();
+    let mut sweep = std::pin::pin!(pass.delete_expired_corroborating_signals(now));
+    tokio::select! {
+        result = &mut sweep => panic!("sweep ended before the attached lock: {result:?}"),
+        _ = next_wait(&pool, blocker, &[]) => {}
+    }
+    assert!(matches!(
+        sweep.await,
+        Err(crate::error::PrefixdError::DatabaseBudgetExceeded)
+    ));
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM corroborating_signals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 2);
+    lock.rollback().await.unwrap();
+    let stats = db.delete_expired_corroborating_signals(now).await.unwrap();
+    assert_eq!(stats.unattached_expired, [("miss".into(), 1)].into());
+    assert_eq!(stats.attached_expired, 1);
+}
+
+#[tokio::test]
+async fn cache_backlog_drains_oldest_first_with_one_shared_limit() {
+    let (_database, pool) = postgres().await;
+    let db = Repository::new(pool.clone());
+    let now = chrono::Utc::now();
+    let batch = crate::db::EXPIRY_BATCH;
+    sqlx::query(
+        "INSERT INTO corroborating_signals (signal_id, source, weight, expires_at, attached_group_ids)
+         SELECT gen_random_uuid(), CASE WHEN n <= $2 THEN 'old' ELSE 'new' END, 1,
+                $1::timestamptz + (n - $2 - 3) * interval '1 second',
+                CASE WHEN n % 2 = 0 THEN ARRAY[gen_random_uuid()] ELSE '{}'::uuid[] END
+         FROM generate_series(1, $2::bigint + 5) n ORDER BY n DESC",
+    )
+    .bind(now)
+    .bind(batch)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let first = db.delete_expired_corroborating_signals(now).await.unwrap();
+    let half = batch as u64 / 2;
+    assert_eq!(first.unattached_expired, [("old".into(), half)].into());
+    assert_eq!(first.attached_expired, half);
+    assert_eq!(
+        db.count_cached_corroborators_by_source(now).await.unwrap(),
+        [("new".into(), 1)]
+    );
+    let second = db.delete_expired_corroborating_signals(now).await.unwrap();
+    assert_eq!(second.unattached_expired, [("new".into(), 2)].into());
+    assert_eq!(second.attached_expired, 1);
+    assert_eq!(
+        db.delete_expired_corroborating_signals(now).await.unwrap(),
+        Default::default()
+    );
+}
+
+#[tokio::test]
+async fn signal_group_backlog_commits_one_oldest_batch() {
+    let (_database, pool) = postgres().await;
+    let db = Repository::new(pool.clone());
+    sqlx::query(
+        "INSERT INTO signal_groups (group_id, victim_ip, vector, window_expires_at)
+         SELECT gen_random_uuid(), host(inet '2001:db8::' + n), 'batch_expiry',
+                now() - n * interval '1 second'
+         FROM generate_series(1, $1::bigint + 1) n",
+    )
+    .bind(crate::db::EXPIRY_BATCH)
+    .execute(&pool)
+    .await
+    .unwrap();
+    db.expire_signal_groups().await.unwrap();
+    let open = db.list_open_signal_groups().await.unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].victim_ip, "2001:db8::1");
+    db.expire_signal_groups().await.unwrap();
+    assert_eq!(db.count_open_groups().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn ten_thousand_active_rows() {
     let (_database, pool) = postgres().await;
     sqlx::raw_sql(r#"INSERT INTO mitigations (

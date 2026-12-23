@@ -25,6 +25,9 @@ use crate::domain::{
 use crate::error::{ConflictCause, GuardrailError, PrefixdError, Result, UnauthorizedCause};
 use crate::observability::{ActorType, AuditEntry, CreationActor, metrics::ROW_PARSE_ERRORS};
 
+/// One pass can commit this many expired groups and this many cache rows.
+pub(crate) const EXPIRY_BATCH: i64 = 10_000;
+
 pub(super) fn check_active_quota(quota_type: &str, current: u32, max: u32) -> Result<()> {
     check_room(quota_type, current, 1, max)
 }
@@ -5613,9 +5616,15 @@ impl RepositoryTrait for Repository {
                 let mut tx = db.write_transaction(3000, 4000).await?;
                 let expired = sqlx::query_as::<_, SignalGroupRow>(
                     "UPDATE signal_groups SET status = 'expired'
-             WHERE status = 'open' AND window_expires_at <= statement_timestamp()
-             RETURNING *",
+                     WHERE status = 'open' AND window_expires_at <= statement_timestamp()
+                       AND group_id IN (
+                           SELECT group_id FROM signal_groups
+                           WHERE status = 'open' AND window_expires_at <= statement_timestamp()
+                           ORDER BY window_expires_at, group_id LIMIT $1
+                       )
+                     RETURNING *",
                 )
+                .bind(EXPIRY_BATCH)
                 .fetch_all(&mut *tx)
                 .await?
                 .into_iter()
@@ -5633,6 +5642,9 @@ impl RepositoryTrait for Repository {
             None,
         )
         .await?;
+        if expired.len() == EXPIRY_BATCH as usize {
+            tracing::info!(expired = expired.len(), "full signal group expiry batch");
+        }
         for group in expired {
             super::record_group_timeout(&group);
         }
@@ -5897,8 +5909,10 @@ impl RepositoryTrait for Repository {
     ) -> Result<crate::db::traits::CorroboratorSweepStats> {
         // Commit both deletes together. If the attached sweep stalls, the
         // next pass can still count every unattached miss by source.
+        // Choose the oldest rows across both classes before filtering. The
+        // second delete takes the remaining slots from the same ordering.
         const OP: &str = "delete_expired_corroborating_signals";
-        let (tx, unattached_rows, attached) = self
+        let (tx, unattached_rows, attached, count) = self
             .prepare_write(OP, false, "cache sweep timed out", async |db| {
                 let mut tx = db.write_transaction(3000, 4000).await?;
                 let unattached_rows: Vec<(String, i64)> = sqlx::query_as(
@@ -5907,48 +5921,51 @@ impl RepositoryTrait for Repository {
                 DELETE FROM corroborating_signals
                 WHERE expires_at <= $1
                   AND cardinality(attached_group_ids) = 0
+                  AND signal_id IN (
+                      SELECT signal_id FROM corroborating_signals
+                      WHERE expires_at <= $1 ORDER BY expires_at, signal_id LIMIT $2
+                  )
                 RETURNING source
             )
             SELECT source, COUNT(*)::BIGINT AS n FROM deleted GROUP BY source
             "#,
                 )
                 .bind(now)
+                .bind(EXPIRY_BATCH)
                 .fetch_all(&mut *tx)
                 .await?;
-                let attached: (i64,) = sqlx::query_as(
-                    r#"
-            WITH deleted AS (
-                DELETE FROM corroborating_signals
-                WHERE expires_at <= $1
-                  AND cardinality(attached_group_ids) > 0
-                RETURNING signal_id
-            )
-            SELECT COUNT(*) FROM deleted
-            "#,
-                )
-                .bind(now)
-                .fetch_one(&mut *tx)
-                .await?;
-                Ok((tx, unattached_rows, attached))
+                let misses = unattached_rows.iter().map(|(_, n)| n).sum::<i64>();
+                let remaining = EXPIRY_BATCH - misses;
+                let attached = if remaining == 0 {
+                    0
+                } else {
+                    sqlx::query(
+                        "DELETE FROM corroborating_signals
+                         WHERE expires_at <= $1 AND cardinality(attached_group_ids) > 0
+                           AND signal_id IN (
+                               SELECT signal_id FROM corroborating_signals
+                               WHERE expires_at <= $1 ORDER BY expires_at, signal_id LIMIT $2
+                           )",
+                    )
+                    .bind(now)
+                    .bind(remaining)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                };
+                let count = misses as usize + attached as usize;
+                Ok((tx, unattached_rows, attached, count))
             })
             .await?;
-        let count = attached.0 + unattached_rows.iter().map(|(_, n)| n).sum::<i64>();
-        self.commit_prepared(
-            OP,
-            CommitContext::Batch {
-                count: count as usize,
-            },
-            tx,
-            None,
-        )
-        .await?;
+        self.commit_prepared(OP, CommitContext::Batch { count }, tx, None)
+            .await?;
         let unattached_expired = unattached_rows
             .into_iter()
             .map(|(source, n)| (source, n.max(0) as u64))
             .collect();
         Ok(crate::db::traits::CorroboratorSweepStats {
             unattached_expired,
-            attached_expired: attached.0.max(0) as u64,
+            attached_expired: attached,
         })
     }
 

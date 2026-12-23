@@ -1146,17 +1146,17 @@ impl ReconciliationLoop {
             .await?;
         let unattached_total = stats.unattached_total();
         let total = unattached_total + stats.attached_expired;
-        if total > 0 {
+        if total == crate::db::EXPIRY_BATCH as u64 {
             tracing::info!(
                 unattached_expired = unattached_total,
                 attached_expired = stats.attached_expired,
-                "swept expired corroborating signals from cache"
+                "swept full batch of expired corroborating signals from cache"
             );
-            for (source, count) in &stats.unattached_expired {
-                crate::observability::metrics::CORROBORATOR_EXPIRED_TOTAL
-                    .with_label_values(&[source.as_str()])
-                    .inc_by(*count as f64);
-            }
+        }
+        for (source, count) in &stats.unattached_expired {
+            crate::observability::metrics::CORROBORATOR_EXPIRED_TOTAL
+                .with_label_values(&[source.as_str()])
+                .inc_by(*count as f64);
         }
 
         // Refresh the cache_size gauge: zero out previous values for
