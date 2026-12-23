@@ -630,7 +630,7 @@ fn bounded_escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Coverage, Delta, Impact, Sample, bounded_escape};
-    use crate::config::{AllowedPorts, Asset, Customer, Inventory, PolicyProfile, Service};
+    use crate::config::{AllowedPorts, Asset, Customer, Inventory, Service};
     use ipnet::IpNet;
     use std::time::{Duration, Instant};
 
@@ -639,7 +639,6 @@ mod tests {
             customer_id: id.to_owned(),
             name: format!("{id} name"),
             prefixes: prefixes.iter().map(|prefix| (*prefix).to_owned()).collect(),
-            policy_profile: PolicyProfile::Normal,
             services: Vec::new(),
         }
     }
@@ -649,7 +648,6 @@ mod tests {
             customer_id: id.to_owned(),
             name: name.to_owned(),
             prefixes: prefixes.iter().map(|prefix| (*prefix).to_owned()).collect(),
-            policy_profile: PolicyProfile::Normal,
             services: Vec::new(),
         }
     }
@@ -659,7 +657,6 @@ mod tests {
             customer_id: id.to_owned(),
             name: format!("{id} name"),
             prefixes: Vec::new(),
-            policy_profile: PolicyProfile::Normal,
             services: vec![Service {
                 service_id: "service".to_owned(),
                 name: "Service".to_owned(),

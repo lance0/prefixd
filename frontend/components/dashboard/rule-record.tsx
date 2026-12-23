@@ -311,7 +311,6 @@ function CustomerCard({ mitigation }: { mitigation: Mitigation }) {
                 <span className="block font-mono text-xs text-muted-foreground">{service.service_id}</span>
               </Field>
             )}
-            <Field label="Policy profile"><Tag>{customer.policy_profile}</Tag></Field>
           </FieldList>
         ) : (
           <p className="text-sm text-muted-foreground">No customer context found in inventory.</p>

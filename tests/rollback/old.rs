@@ -374,7 +374,6 @@ shutdown:
     name: "Rollback fixture"
     prefixes:
       - "203.0.113.0/24"
-    policy_profile: normal
     services: []
 "#,
     )

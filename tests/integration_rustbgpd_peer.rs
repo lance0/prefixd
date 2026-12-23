@@ -940,7 +940,7 @@ async fn released_vpn_http_rules_reach_only_negotiated_peers_with_exact_scope() 
         AppState,
         api::create_test_router,
         bgp::FlowSpecReader,
-        config::{BgpMode, Customer, Inventory, OperationMode, Playbooks, PolicyProfile},
+        config::{BgpMode, Customer, Inventory, OperationMode, Playbooks},
         db::{MockRepository, RepositoryTrait},
         domain::{SpeakerTarget, VpnFlowSpecFamily, VpnFlowSpecIdentity},
     };
@@ -978,7 +978,6 @@ async fn released_vpn_http_rules_reach_only_negotiated_peers_with_exact_scope() 
         customer_id: "wire-pilot".into(),
         name: "Wire pilot".into(),
         prefixes: vec!["203.0.113.0/24".into(), "2001:db8:100::/48".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
     let state = AppState::new(
@@ -1198,7 +1197,7 @@ async fn released_vpn_five_actions_use_authenticated_admission_and_exact_peer_by
         AppState,
         api::create_test_router,
         bgp::{FlowSpecReader, GuardedFlowSpecSpeaker, PeerObserver},
-        config::{AuthMode, BgpMode, Customer, Inventory, OperationMode, Playbooks, PolicyProfile},
+        config::{AuthMode, BgpMode, Customer, Inventory, OperationMode, Playbooks},
         domain::{OperatorRole, SpeakerTarget, VpnFlowSpecFamily, VpnFlowSpecIdentity},
         fence::{ControllerFence, FencedAnnouncer},
         scrubber::ScrubberController,
@@ -1393,7 +1392,6 @@ async fn released_vpn_five_actions_use_authenticated_admission_and_exact_peer_by
         customer_id: "action-pilot".into(),
         name: "Action pilot".into(),
         prefixes: vec!["203.0.113.0/24".into(), "2001:db8:100::/48".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
     let state = AppState::with_pool(

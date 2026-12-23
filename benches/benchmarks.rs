@@ -14,7 +14,6 @@ fn test_inventory() -> Inventory {
             customer_id: format!("cust_{}", i),
             name: format!("Customer {}", i),
             prefixes: vec![format!("203.0.{}.0/24", i)],
-            policy_profile: prefixd::config::PolicyProfile::Normal,
             services: vec![Service {
                 service_id: format!("svc_{}", i),
                 name: "DNS".to_string(),
@@ -315,7 +314,6 @@ fn bench_inventory_scaling(c: &mut Criterion) {
                 customer_id: format!("cust_{}", i),
                 name: format!("Customer {}", i),
                 prefixes: vec![format!("203.{}.0.0/16", i % 256)],
-                policy_profile: prefixd::config::PolicyProfile::Normal,
                 services: vec![],
             });
         }

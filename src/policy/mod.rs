@@ -694,9 +694,7 @@ impl PolicyEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{
-        AllowedPorts, Playbook, PlaybookAction, PlaybookMatch, PlaybookStep, PolicyProfile,
-    };
+    use crate::config::{AllowedPorts, Playbook, PlaybookAction, PlaybookMatch, PlaybookStep};
     use crate::domain::{ActionType, AttackVector};
     use uuid::Uuid;
 
@@ -736,7 +734,6 @@ mod tests {
         IpContext {
             customer_id: customer_id.to_string(),
             customer_name: format!("Customer {}", customer_id),
-            policy_profile: PolicyProfile::Normal,
             service_id: Some("svc_1".to_string()),
             service_name: Some("Test Service".to_string()),
             interface: None,
@@ -2448,7 +2445,6 @@ playbooks:
             customer_id: "cust".into(),
             name: "Customer".into(),
             prefixes: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
-            policy_profile: PolicyProfile::Normal,
             services: vec![Service {
                 service_id: "svc_1".into(),
                 name: "Service".into(),
