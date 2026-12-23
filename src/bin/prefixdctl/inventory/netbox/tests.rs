@@ -463,6 +463,58 @@ fn service_asset_and_port_losses_are_independent() {
 }
 
 #[tokio::test]
+async fn new_binding_over_previously_covered_address_is_an_edit_but_new_prefix_binding_is_an_addition()
+ {
+    let old = customer(1, &[P]);
+    let mut next = old.clone();
+    next.services.push(
+        serde_json::from_value(json!({
+            "service_id": "nb-lab-s1",
+            "name": "DNS",
+            "assets": [{"ip": "192.0.2.53"}]
+        }))
+        .unwrap(),
+    );
+    let changes = diff::compare(
+        std::slice::from_ref(&old),
+        std::slice::from_ref(&next),
+        "nb-lab-",
+    );
+    assert!(changes.edit);
+    assert!(!changes.loss);
+
+    let mut fresh = old.clone();
+    fresh.prefixes.push("198.51.100.0/24".into());
+    fresh.services.push(
+        serde_json::from_value(json!({
+            "service_id": "nb-lab-s2",
+            "name": "Web",
+            "assets": [{"ip": "198.51.100.53"}]
+        }))
+        .unwrap(),
+    );
+    let changes = diff::compare(
+        std::slice::from_ref(&old),
+        std::slice::from_ref(&fresh),
+        "nb-lab-",
+    );
+    assert!(!changes.edit);
+    assert!(!changes.loss);
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = args(dir.path());
+    a.additions_only = true;
+    let old_text = yaml(&old);
+    fs::write(&a.file, &old_text).unwrap();
+    let err = apply(&offline(), &a, URL, vec![next], SECRET)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), 13);
+    assert!(err.message.contains("edits held"));
+    assert_eq!(fs::read_to_string(&a.file).unwrap(), old_text);
+}
+
+#[tokio::test]
 async fn timer_reloads_only_additions_and_restores_on_protection_refusal() {
     for status in [
         StatusCode::OK,
@@ -550,4 +602,83 @@ async fn timer_reloads_only_additions_and_restores_on_protection_refusal() {
         assert_eq!(posts.load(Ordering::Relaxed), 1);
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn reload_503_known_unchanged_codes_restore_and_other_503_stays_uncertain() {
+    for (code, restores) in [
+        (Some("standby"), true),
+        (Some("fence_lost"), true),
+        (Some("storage_unavailable"), true),
+        (Some("lookup_unavailable"), true),
+        (Some("unavailable"), false),
+        (None, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = args(dir.path());
+        a.additions_only = true;
+        a.reload = true;
+        let old_text = "customers: []\n";
+        fs::write(&a.file, old_text).unwrap();
+        let p = a.file.clone();
+        let body = match code {
+            Some(code) => json!({"code": code, "error": "nothing reloaded"}),
+            None => json!({"error": "nothing reloaded"}),
+        };
+        let app = Router::new()
+            .route(
+                "/v1/config/inventory",
+                get(move || async move { Json(Inventory::load(p).unwrap()) }),
+            )
+            .route(
+                "/v1/config/reload",
+                post(move || {
+                    let body = body.clone();
+                    async move { (StatusCode::SERVICE_UNAVAILABLE, Json(body)) }
+                }),
+            );
+        let sock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cl = Client::new(format!("http://{}", sock.local_addr().unwrap()), None).unwrap();
+        let server = tokio::spawn(async move { axum::serve(sock, app).await.unwrap() });
+        let err = apply(&cl, &a, URL, vec![customer(1, &[P])], SECRET)
+            .await
+            .unwrap_err();
+        let disk = fs::read_to_string(&a.file).unwrap();
+        if restores {
+            assert_eq!(disk, old_text, "{code:?}");
+            assert!(
+                err.message.contains("previous inventory restored"),
+                "{code:?}: {}",
+                err.message
+            );
+            assert!(
+                !err.message.contains("uncertain"),
+                "{code:?}: {}",
+                err.message
+            );
+        } else {
+            assert!(disk.contains(P), "{code:?}");
+            assert!(
+                err.message.contains("uncertain"),
+                "{code:?}: {}",
+                err.message
+            );
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn source_label_rejects_hyphen() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = args(dir.path());
+    a.source = "lab-1".into();
+    let err = super::run(&offline(), a, OutputFormat::Table)
+        .await
+        .unwrap_err();
+    assert!(
+        err.message.contains("lowercase letters and digits"),
+        "{}",
+        err.message
+    );
 }

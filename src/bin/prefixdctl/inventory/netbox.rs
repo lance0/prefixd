@@ -99,9 +99,9 @@ pub(super) async fn run(client: &Client, args: Args, format: OutputFormat) -> Re
         || !args
             .source
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
     {
-        return Err("use lowercase letters, digits or hyphens for NETBOX_SOURCE".into());
+        return Err("use lowercase letters and digits for NETBOX_SOURCE".into());
     }
     let url = env::var("NETBOX_URL").map_err(|_| "set NETBOX_URL to the HTTPS installation URL")?;
     let token = token()?;

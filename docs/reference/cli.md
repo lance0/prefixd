@@ -372,7 +372,7 @@ prefixdctl inventory import netbox [FILE] --output [--init | --additions-only [-
 
 Compare with `FILE` (default `inventory.yaml`) without writing. Use table
 output. Set `NETBOX_URL` to the HTTPS origin, `NETBOX_SOURCE` or `--source`
-to a stable label (lowercase letters, digits and hyphens), and exactly one of
+to a stable label (lowercase letters and digits only), and exactly one of
 `NETBOX_TOKEN_FILE` (private file) and `NETBOX_TOKEN` (v2 token). These settings
 are separate from controller authentication. NetBox 4.7 must allow two matching
 reads in five minutes. Each request has 30 seconds and 16 MiB; each scan has

@@ -26,7 +26,8 @@ Create a **write-disabled v2 token** for an account with unrestricted view
 rights on tenants, prefixes, IP addresses, IP ranges, services and related
 tags. Store the full `nbt_<key>.<token>` on one line in a private file (0600).
 Do not pass the token on the command line. Install the server CA in the trust
-store. Set the installation origin and a permanent source label:
+store. Set the installation origin and a permanent source label (lowercase
+letters and digits only; no hyphens):
 
 ```sh
 export NETBOX_URL=https://netbox.example.org

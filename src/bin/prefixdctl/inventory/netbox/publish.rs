@@ -1,5 +1,6 @@
 use super::super::super::{
-    protection_loss_or_http_error, reload_retry_command, response_error, response_json,
+    http_error_from_body, protection_loss_or_http_error, reload_retry_command, response_error,
+    response_json,
 };
 use super::{Args, CliError, Client, Inventory, OutputFormat, Value, previous};
 use std::{
@@ -117,6 +118,23 @@ async fn reload(client: &Client, text: &str) -> Result<Option<CliError>, CliErro
             )
             .await,
         ));
+    }
+    // A 503 with one of these codes proves the reload published nothing:
+    // standby and fence_lost come from fence checks before publication;
+    // storage_unavailable (also used for InvalidStoredSafelist) comes from the
+    // storage/safelist reads before publication; lookup_unavailable comes from
+    // API-token lookup before the handler. Nothing fallible follows the
+    // publication point, and audit failures do not change the response.
+    if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or_default();
+        if matches!(
+            body["code"].as_str(),
+            Some("standby" | "fence_lost" | "storage_unavailable" | "lookup_unavailable")
+        ) {
+            return Ok(Some(http_error_from_body(client, status, &body)));
+        }
+        return Err("controller did not acknowledge reload".into());
     }
     if !resp.status().is_success() {
         return Err("controller did not acknowledge reload".into());
