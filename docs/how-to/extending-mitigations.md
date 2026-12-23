@@ -1,6 +1,6 @@
 # Extend a FlowSpec mitigation
 
-Use **Extend lifetime** on a mitigation's detail page when the attack still
+Use **Extend lifetime** on the page of a rule when the attack still
 requires its existing filter. Operator or Admin access is required. The rule can
 have been created by a detector or an operator; this action always records the
 operator's identity and explanation.

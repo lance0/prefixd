@@ -10,11 +10,11 @@ import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
 import { useNowView } from "@/components/dashboard/now-provider"
-import { Proof } from "@/components/dashboard/proof"
 import { Ago, RuleEnd, StatusIcon } from "@/components/dashboard/rule-parts"
-import { RefreshFailureNotice, RuleRecord } from "@/components/dashboard/rule-record"
+import { RuleProof, RuleRecord } from "@/components/dashboard/rule-record"
 import { OriginTag } from "@/components/dashboard/status-pill"
 import { useCoverage } from "@/components/dashboard/overview/parts"
+import { StaleState } from "@/components/dashboard/states"
 import { useWithdraw } from "@/components/dashboard/withdraw-provider"
 import { WithdrawalPendingPill } from "@/components/dashboard/withdrawal-pending"
 import { useTimeFormat } from "@/components/time-zone-provider"
@@ -35,7 +35,7 @@ import { mitigationTargetHref } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
 import { playbookHref } from "@/lib/playbook-words"
 import { canEnd, noRuleWords, RULE_DUE, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
-import { heldNote } from "@/lib/rule-state"
+import { heldNote, forRecord } from "@/lib/rule-state"
 import { ruleWords } from "@/lib/rule-words"
 import { cn } from "@/lib/utils"
 
@@ -44,15 +44,24 @@ const AttackChart = dynamic(() => import("@/components/dashboard/rates-chart").t
   loading: () => <Skeleton className="h-33" />,
 })
 
-function useRowOf(): (mitigation: Mitigation) => RuleRow {
+/** `isOld` is about the read that the record comes from. */
+function useRowOf(): (mitigation: Mitigation, isOld: boolean) => RuleRow {
   const { context } = useNowView()
   const names = useNames()
 
-  return (mitigation) => ruleRow(mitigation, steadyState(mitigation, context), names)
+  return (mitigation, isOld) => ruleRow(mitigation, steadyState(mitigation, forRecord(context, isOld)), names)
 }
 
 /** The rule as every view shows it, from its record and what is known about the speaker now. */
-export const useRuleRow = (mitigation: Mitigation): RuleRow => useRowOf()(mitigation)
+export const useRuleRow = (mitigation: Mitigation, isOld: boolean): RuleRow => useRowOf()(mitigation, isOld)
+
+/** The rule's own record, which is newer than the list. Until it is read, the row is that of the list. */
+function useOwnRow<Listed extends RuleRow | null | undefined>(listed: Listed) {
+  const { data, error, isOld, mutate } = useMitigation(listed?.id ?? null)
+  const rowOf = useRowOf()
+
+  return { row: listed && data ? rowOf(data, isOld) : listed, isOld: data ? isOld : listed?.state.id === "stale", error, mutate }
+}
 
 /** The state in words. "Active" says what is known, and what routers leave out. */
 function StateText({ row }: { row: RuleRow }) {
@@ -62,7 +71,7 @@ function StateText({ row }: { row: RuleRow }) {
   const [lead, rest] = state.id === "held"
     ? ["The speaker holds this rule", heldNote(health, healthIsCurrent).text]
     : state.id === "ended"
-      ? ["This rule has ended", mitigation.status === "withdrawn" ? "It was withdrawn." : "Its time ran out."]
+      ? ["This rule has ended", mitigation.status === "withdrawn" ? "It was withdrawn." : "It expired."]
       : [state.problem ?? label, state.detail]
 
   return <Statement icon={<StatusIcon tone={tone} className="mt-0.5" />} lead={lead} rest={rest} />
@@ -79,7 +88,7 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
     <dl>
       <Fact icon={Zap} label="Rule">{ruleWords(mitigation)}</Fact>
       <Fact icon={Crosshair} label="Attack">{vectorName(mitigation.vector)}</Fact>
-      {row.service || row.customer ? <Fact icon={Server} label="Service">{row.service ?? row.customer}{row.service && row.customer ? <span className="block text-muted-foreground">{row.customer}</span> : null}</Fact> : null}
+      {row.service || row.customer ? <Fact icon={Server} label="Service">{row.service ?? null}{row.customer ? <span className={cn(row.service && "block text-muted-foreground")}>{mitigation.customer_id ? <Link href={`/inventory?id=${encodeURIComponent(mitigation.customer_id)}`} className="rounded-sm hover:underline">{row.customer}</Link> : row.customer}</span> : null}</Fact> : null}
       {attack ? <Fact icon={Radar} label="Reported by">{attack.detectors.join(", ")}<span className="block text-muted-foreground">Last report <Ago at={attack.last.ingested_at} /></span></Fact> : null}
       {playbook ? <Fact icon={NotebookText} label="Playbook"><Link href={playbookHref(playbook)} className="rounded-sm font-mono text-[13px] hover:underline">{playbook}</Link></Fact> : null}
       <Fact icon={CalendarPlus} label="Added">{formatMoment(mitigation.created_at)}</Fact>
@@ -165,15 +174,12 @@ export function RuleActions({ row, onChanged, hasKeys = false }: { row: RuleRow;
 
 /** The keys of an open `RulePanel`, for the page around it. */
 export function useRuleKeys(listed: RuleRow | null | undefined): (key: string) => boolean {
-  // As in the panel: the rule's own record is newer than the list, and decides for the button and for the key.
-  const { data } = useMitigation(listed?.id ?? null)
-  const rowOf = useRowOf()
+  // As in the panel, so that the key does what the button does.
+  const { row } = useOwnRow(listed)
   const withdraw = useWithdraw()
   const { canWithdraw } = usePermissions()
 
   return (key) => {
-    const row = listed && rowOf(data ?? listed.mitigation)
-
     if (key !== "w" || !row || !canWithdraw || !canEnd(row)) return false
     withdraw(row.mitigation, elementOf(row.id))
 
@@ -207,7 +213,6 @@ export function RuleTags({ mitigation }: { mitigation: Mitigation }) {
 
 /** State, facts and reports of a rule. On its page they stand side by side. */
 export function RuleSummary({ row, attack, isPage = false }: { row: RuleRow; attack: Attack | null; isPage?: boolean }) {
-  const { context } = useNowView()
   const { status, shortened } = useAttackRates(HOUR)
 
   // No reports of an attack are normal for a rule that was added by hand, but not when nobody could read them.
@@ -229,16 +234,13 @@ export function RuleSummary({ row, attack, isPage = false }: { row: RuleRow; att
       <div className="flex flex-wrap gap-2 empty:hidden"><RuleTags mitigation={row.mitigation} /></div>
       <RuleFacts row={row} attack={attack} />
       {reports}
-      <section aria-label="What is proven"><Heading>What is proven</Heading><Proof mitigation={row.mitigation} context={context} /></section>
     </>
   )
 }
 
 /** One rule beside a list, with all that its own page has. */
 export function RulePanel({ row: listed, attack, Title, onClose }: PanelProps & { row: RuleRow; attack: Attack | null }) {
-  // The list has the rule already; its own record is newer once it is read.
-  const { data, error } = useMitigation(listed.id)
-  const row = useRuleRow(data ?? listed.mitigation)
+  const { row, isOld, error, mutate } = useOwnRow(listed)
   const refresh = useRefreshRule(listed.id)
   const [isOpen, setOpen] = useState(false)
   const now = useEverySecond((time) => Math.floor(time / 15_000) * 15_000)
@@ -253,13 +255,14 @@ export function RulePanel({ row: listed, attack, Title, onClose }: PanelProps & 
       note={[vectorName(mitigation.vector), row.service ?? row.customer].filter(Boolean).join(" on ")}
       actions={<RuleActions row={row} onChanged={refresh} hasKeys />}
     >
-      {error ? <RefreshFailureNotice /> : null}
+      {error ? <StaleState title="This rule could not be read again." readAt={null} onRetry={() => { void mutate() }} /> : null}
       <RuleSummary row={row} attack={attack} />
+      <RuleProof mitigation={mitigation} level={undefined} isOld={isOld} />
       <div>
         <Button variant="outline" size="sm" aria-expanded={isOpen} onClick={() => setOpen(!isOpen)} className="w-full justify-between">
           Decision, history and full record<ChevronDown aria-hidden="true" className={cn("transition-transform", isOpen && "rotate-180")} />
         </Button>
-        {isOpen ? <div className="pt-4"><RuleRecord mitigation={mitigation} now={now} refreshFailed={Boolean(error)} isPage={false} /></div> : null}
+        {isOpen ? <div className="pt-4"><RuleRecord mitigation={mitigation} now={now} isOld={isOld} isPage={false} /></div> : null}
       </div>
       <MoreLink icon={History} href={mitigationTargetHref(mitigation)}>History of this address</MoreLink>
     </PanelFrame>

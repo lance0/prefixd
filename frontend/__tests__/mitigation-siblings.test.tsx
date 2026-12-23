@@ -59,13 +59,13 @@ async function renderDetail(siblings: Mitigation[] | Response | Promise<Response
   return handles!
 }
 
-describe("other rules from this event", () => {
+describe("other rules from the same report", () => {
   it("shows an error card with no list when the first lookup fails", async () => {
     await renderDetail(failure(500, "controller unavailable"))
 
-    const card = await screen.findByTestId("sibling-rules")
+    const card = await screen.findByRole("region", { name: "Other rules from the same report" })
     const alert = within(card).getByRole("alert")
-    expect(alert).toHaveTextContent("Could not load the other rules from this event.")
+    expect(alert).toHaveTextContent("The other rules could not be loaded")
     expect(within(card).queryByRole("list")).not.toBeInTheDocument()
     expect(within(card).queryByText(/Each rule is withdrawn on its own/)).not.toBeInTheDocument()
     expect(within(card).queryByText(/none/i)).not.toBeInTheDocument()
@@ -75,7 +75,7 @@ describe("other rules from this event", () => {
   it("keeps the sibling list and footnote when a later refresh fails", async () => {
     const sibling = { ...base, mitigation_id: "mit-2", dst_ports: [80] }
     await renderDetail([sibling])
-    const card = await screen.findByTestId("sibling-rules")
+    const card = await screen.findByRole("region", { name: "Other rules from the same report" })
     expect(within(card).getByRole("link", { name: "UDP dst 80" })).toBeInTheDocument()
 
     controller.route("GET", "/v1/mitigations", () => failure(502, "controller unavailable"))
@@ -83,23 +83,23 @@ describe("other rules from this event", () => {
       window.dispatchEvent(new Event("focus"))
     })
 
-    const refreshed = screen.getByTestId("sibling-rules")
-    expect(await within(refreshed).findByRole("alert")).toHaveTextContent("Could not refresh. This information may be out of date.")
+    const refreshed = screen.getByRole("region", { name: "Other rules from the same report" })
+    expect(await within(refreshed).findByText("The other rules could not be read again.")).toBeInTheDocument()
     expect(within(refreshed).getByRole("link", { name: "UDP dst 80" })).toBeInTheDocument()
     expect(within(refreshed).getByText("Each rule is withdrawn on its own.")).toBeInTheDocument()
   })
 
   it("shows only the refresh notice after an empty success followed by a refresh failure", async () => {
     await renderDetail([])
-    expect(screen.queryByTestId("sibling-rules")).not.toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "Other rules from the same report" })).not.toBeInTheDocument()
 
     controller.route("GET", "/v1/mitigations", () => failure(502, "controller unavailable"))
     await act(async () => {
       window.dispatchEvent(new Event("focus"))
     })
 
-    const card = await screen.findByTestId("sibling-rules")
-    expect(await within(card).findByRole("alert")).toHaveTextContent("Could not refresh. This information may be out of date.")
+    const card = await screen.findByRole("region", { name: "Other rules from the same report" })
+    expect(await within(card).findByText("The other rules could not be read again.")).toBeInTheDocument()
     expect(within(card).queryByRole("list")).not.toBeInTheDocument()
     expect(within(card).queryByText("Each rule is withdrawn on its own.")).not.toBeInTheDocument()
   })
@@ -108,7 +108,7 @@ describe("other rules from this event", () => {
     const response = deferred<Response>()
     await renderDetail(response.promise)
 
-    expect(screen.queryByTestId("sibling-rules")).not.toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "Other rules from the same report" })).not.toBeInTheDocument()
 
     await act(async () => {
       response.resolve(json({ mitigations: [], count: 0, next_cursor: null, has_more: false }))
@@ -117,7 +117,7 @@ describe("other rules from this event", () => {
     await settle()
 
     expect(screen.getByRole("heading", { level: 1, name: base.victim_ip })).toBeInTheDocument()
-    expect(screen.queryByTestId("sibling-rules")).not.toBeInTheDocument()
-    expect(screen.queryByText("Could not load the other rules from this event.")).not.toBeInTheDocument()
+    expect(screen.queryByRole("region", { name: "Other rules from the same report" })).not.toBeInTheDocument()
+    expect(screen.queryByText("The other rules could not be loaded")).not.toBeInTheDocument()
   })
 })

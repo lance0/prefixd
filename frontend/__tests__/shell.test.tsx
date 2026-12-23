@@ -150,8 +150,8 @@ describe("menu", () => {
 
 describe("what needs a person", () => {
   it.each([
-    [["203.0.113.1"], "Overview, 1 needs you", "Overview1"],
-    [["203.0.113.1", "203.0.113.2"], "Overview, 2 need you", "Overview2"],
+    [["203.0.113.1"], "Overview, 1 address needs you", "Overview1"],
+    [["203.0.113.1", "203.0.113.2"], "Overview, 2 addresses need you", "Overview2"],
     [[], "Overview", "Overview"],
   ])("counts %j on another page", async (addresses, name, shown) => {
     mitigations = addresses.map(missing)

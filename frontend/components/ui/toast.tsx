@@ -2,10 +2,11 @@
 
 import type { ReactNode } from "react"
 import { Toast as ToastPrimitive } from "@base-ui/react/toast"
+import { X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { cn } from "@/lib/utils"
 
-const manager = ToastPrimitive.createToastManager()
+const manager = ToastPrimitive.createToastManager<{ brief?: boolean }>()
 
 export interface ToastOptions {
   /** What the message is about; its title if left out. A newer message about it takes the place of the older one. */
@@ -13,7 +14,7 @@ export interface ToastOptions {
   description?: ReactNode
   /** The message goes away with a click, unless it `stays` to report on the same thing again. */
   action?: { label: string; onClick: () => void; stays?: boolean }
-  /** Goes away by itself after 5 seconds, even when it reports a problem. For news that is also on the page. */
+  /** One low line that goes away by itself after 5 seconds, even when it reports a problem. For news that is also on the page. */
   brief?: boolean
 }
 
@@ -29,6 +30,7 @@ function show(type: ToastType, title: string, { subject, description, action, br
     type,
     title,
     description,
+    data: { brief },
     timeout: stays ? 0 : 5000,
     priority: stays ? "high" : "low",
     actionProps: action && {
@@ -50,7 +52,7 @@ export const toast = {
 }
 
 function ToastList() {
-  const { toasts } = ToastPrimitive.useToastManager()
+  const { toasts } = ToastPrimitive.useToastManager<{ brief?: boolean }>()
 
   return toasts.map((item) => (
     <ToastPrimitive.Root
@@ -64,19 +66,19 @@ function ToastList() {
       aria-hidden={false}
       aria-live={item.priority === "high" ? "off" : undefined}
       data-slot="toast"
-      className="rounded-lg bg-popover p-4 text-sm text-popover-foreground shadow-lg ring-1 ring-foreground/10 data-ending-style:opacity-0 data-limited:hidden motion-safe:transition-opacity"
+      className={cn("rounded-lg bg-popover text-sm text-popover-foreground shadow-lg ring-1 ring-foreground/10 data-ending-style:opacity-0 data-limited:hidden motion-safe:transition-opacity", item.data?.brief ? "py-1.5 pr-1.5 pl-4" : "p-3 pl-4")}
     >
-      <ToastPrimitive.Content className="flex items-start gap-4">
-        <div className="min-w-0 flex-1 wrap-anywhere">
+      <ToastPrimitive.Content className={cn("flex gap-3", item.data?.brief ? "items-center" : "items-start")}>
+        <div className={cn("min-w-0 flex-1 wrap-anywhere", item.data?.brief ? "flex flex-wrap items-baseline gap-x-2" : "py-1")}>
           <ToastPrimitive.Title
             render={<p />}
-            className={cn("font-semibold", item.type === "error" && "text-destructive", item.type === "warning" && "text-warning")}
+            className={cn("font-medium", item.type === "error" && "text-destructive", item.type === "warning" && "text-warning")}
           />
           <ToastPrimitive.Description className="text-sm text-muted-foreground" />
         </div>
-        <div className="flex shrink-0 gap-2">
+        <div className="flex shrink-0 gap-1">
           <ToastPrimitive.Action render={<Button variant="outline" size="sm" />} />
-          <ToastPrimitive.Close aria-hidden={false} render={<Button variant="ghost" size="sm" />}>Dismiss</ToastPrimitive.Close>
+          <ToastPrimitive.Close aria-hidden={false} aria-label="Dismiss" render={<Button variant="ghost" size="icon-sm" className="text-muted-foreground" />}><X /></ToastPrimitive.Close>
         </div>
       </ToastPrimitive.Content>
     </ToastPrimitive.Root>

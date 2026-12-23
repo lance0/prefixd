@@ -99,8 +99,13 @@ async function measurePopups(page: Page): Promise<string[]> {
     try {
       await popup.first().waitFor({ timeout: 3_000 })
       popups += 1
-      // Let the 120 ms fade finish, so a transform does not move the box.
-      await page.waitForTimeout(200)
+      // Measured where it comes to rest: a transform moves the box, and a busy machine starts it late.
+      await popup.last().evaluate(async (element) => {
+        const end = performance.now() + 3_000
+
+        do await new Promise(requestAnimationFrame)
+        while (performance.now() < end && (element.hasAttribute("data-starting-style") || element.getAnimations().length > 0))
+      })
       const box = await popup.last().boundingBox()
       const { width, height } = page.viewportSize() ?? { width: 0, height: 0 }
       const wide = await popup.last().evaluate((element) => element.scrollWidth > element.clientWidth)

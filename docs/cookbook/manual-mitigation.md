@@ -141,7 +141,7 @@ across the whole destination, not a separate allowance per address. Withdrawal
 and expiry remove that exact rule. Safelisting a host inside it requests
 withdrawal of the entire rule; prefixd does not create split replacements.
 
-Use the mitigation detail page and its **Report** action for CIDRs. These show
+Use the page of the rule and its **Report** action for CIDRs. These show
 that exact target; host history and host events are not aggregated into a subnet
 report. The speaker read-back below establishes local state only. Before a
 controller downgrade, withdraw CIDR rules and finish pending withdrawals on
@@ -188,7 +188,7 @@ pending withdrawal. On an error, scripts must read `withdrawal`, not just
 the HTTP status. `not_saved` applies only to this attempt. For `unknown`,
 check the mitigation and audit before retrying. Do not recreate the rule.
 
-In the dashboard, **Withdraw** on a mitigation's detail page opens a
+In the dashboard, **Withdraw** on the page of a rule opens a
 confirmation dialog that requires a reason, then sends the same request.
 
 ## 6. Read the audit entry and confirm absence

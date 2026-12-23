@@ -142,7 +142,7 @@ async function run() {
   await page.goto(`${origin}${detailPath}`)
   const main = page.getByRole("main")
   await main.locator(`a[href="/ip-history?ip=${encodeURIComponent(fixture.victim_ip)}"]`).waitFor()
-  await main.getByText("active", { exact: true }).waitFor()
+  await main.getByText("Ends", { exact: true }).first().waitFor()
   const withdraw = main.getByRole("button", { name: "Withdraw", exact: true })
   assert(await withdraw.isEnabled())
   await save("active.json", {
@@ -198,7 +198,7 @@ async function run() {
   assert.equal(result.mitigation_id, mitigationId)
   assert.equal(result.status, "withdrawn")
   await dialog.waitFor({ state: "hidden" })
-  await main.getByText("withdrawn", { exact: true }).waitFor()
+  await main.getByText(/^This rule has ended/).waitFor()
   await page.screenshot({ path: resolve(outputDir, "withdrawn.png"), fullPage: true })
 
   stage = "verify persisted withdrawal and audit"

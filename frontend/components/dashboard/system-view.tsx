@@ -69,7 +69,7 @@ export function SystemView() {
           <Card className="gap-0 py-0">
             {error || isStale ? (
               <ErrorState
-                title={error ? "Unable to reach the controller" : "Health observation is stale"}
+                title={error ? "The controller could not be reached" : "Health observation is stale"}
                 detail="This does not mean the service is down. Its state, the speaker and the routers are not known now. Retrying automatically; retry now, or check that the controller is reachable."
                 onRetry={() => { void mutate() }}
               />
@@ -293,9 +293,9 @@ function Locations({ own }: { own: string | undefined }) {
 
   return (
     <Block title="Locations" note="Every location with a rule in this database">
-      {pops.error ? <ErrorState title="Unable to load POPs" onRetry={() => { void pops.mutate() }} />
-        : !pops.data ? <LoadingRows label="Loading POPs" rows={1} />
-          : pops.data.length === 0 ? <EmptyState title="No POPs reported" description="A POP is listed once a mitigation has been recorded for it in this database." />
+      {pops.error ? <ErrorState title="The locations could not be loaded" onRetry={() => { void pops.mutate() }} />
+        : !pops.data ? <LoadingRows label="Loading the locations" rows={1} />
+          : pops.data.length === 0 ? <EmptyState title="No location yet" description="A location is listed once this database has a rule for it." />
             : (
               <ul>
                 {pops.data.map(({ pop, active_mitigations: active }) => (
@@ -336,7 +336,7 @@ function Settings() {
   const { formatTime } = useTimeFormat()
   const { data, error, mutate } = useConfigSettings()
 
-  if (error) return <ErrorState title="Unable to load settings" detail={apiErrorMessage(error, "The controller keeps its running configuration; retry, or check that it is reachable.")} onRetry={() => { void mutate() }} />
+  if (error) return <ErrorState title="The settings could not be loaded" detail={apiErrorMessage(error, "The controller keeps its running configuration; retry, or check that it is reachable.")} onRetry={() => { void mutate() }} />
 
   if (!data) return <LoadingRows label="Loading settings" />
 

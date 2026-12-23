@@ -22,11 +22,16 @@ export function ReportResult({ event, className }: { event: Event; className?: s
 }
 
 /** Whether the attack goes on, for a detector that reports the end of each attack. */
-export function AttackNow({ event: { attack } }: { event: Event }) {
+export function AttackNow({ event: { attack }, className }: { event: Event; className?: string }) {
   if (!attack) return null
   const { label, tone } = attackOf(attack)
 
-  return <span className="flex min-w-0 items-center gap-2"><StatusDot tone={tone} /><span className={cn("truncate", tone === "bad" && "font-medium text-destructive")}>{label}</span></span>
+  return <span className={cn("flex min-w-0 items-center gap-2", className)}><StatusDot tone={tone} /><span className={cn("truncate", tone === "bad" && "font-medium text-destructive")}>{label}</span></span>
+}
+
+/** For a place with one line: that an attack goes on says more than what came of its report. */
+export function ReportState({ event, className }: { event: Event; className?: string }) {
+  return event.attack && event.attack.state !== "ended" ? <AttackNow event={event} className={className} /> : <ReportResult event={event} className={className} />
 }
 
 export function ReportRate({ event }: { event: ReportFacts }) {

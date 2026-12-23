@@ -403,7 +403,7 @@ describe("token rotation", { timeout: 10_000 }, () => {
     expect(screen.getByLabelText("Token")).toHaveValue(SECRET)
     fireEvent.click(screen.getByRole("button", { name: "Done" }))
     await waitFor(() => expect(opener).toHaveFocus())
-    expect(screen.getByText(/token list is stale/)).toBeInTheDocument()
+    expect(screen.getByText("The list of tokens is from an earlier read.")).toBeInTheDocument()
     await openRotation()
     expect(screen.getByLabelText("Replacement name")).toHaveValue("fnm-pop1-r1")
     expect(secretVisible()).toBe(false)
@@ -806,8 +806,7 @@ describe("token expiry warnings", { timeout: 10_000 }, () => {
 
     controller.route("GET", "/v1/tokens", () => failure(500))
     await advance(minute)
-    expect(notice()).toHaveTextContent("stale")
-    expect(notice()).toHaveTextContent("This token list is stale. It could not be refreshed.Last received 21 Dec 12:00:00 UTC.")
+    expect(notice()).toHaveTextContent("The list of tokens is from an earlier read.Last received 21 Dec 12:00:00 UTC.")
     expect(notice()).toHaveTextContent("a missing warning does not mean all is well")
     expect(row("fnm-pop1")).toHaveTextContent("State: Active when last read")
 
@@ -825,14 +824,14 @@ describe("token expiry warnings", { timeout: 10_000 }, () => {
     await renderTokens()
     // Waking from sleep: hours pass without a tick.
     await refocusAt(now + 3 * 60 * minute)
-    expect(notice()).toHaveTextContent("This token list is stale")
+    expect(notice()).toHaveTextContent("The list of tokens is from an earlier read.")
     expect(row("fnm-pop1")).toHaveTextContent("State: Active when last read")
   })
 
   it("offers a retry instead of an empty list when the first load fails", async () => {
     controller.route("GET", "/v1/tokens", () => failure(500))
     await renderTokens()
-    expect(screen.getByText("Unable to load API tokens")).toBeInTheDocument()
+    expect(screen.getByText("The API tokens could not be loaded")).toBeInTheDocument()
     expect(screen.queryByText("No API tokens")).not.toBeInTheDocument()
   })
 
