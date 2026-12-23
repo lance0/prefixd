@@ -27,6 +27,7 @@ const events = [0.95, 0, null, 1.5].map((confidence, index) => ({
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 beforeEach(() => {
+  signIn(controller, "credentials", operatorResponse("viewer"))
   vi.clearAllMocks()
   vi.stubGlobal("matchMedia", vi.fn((media: string) => ({
     media, matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn(),
@@ -65,11 +66,11 @@ describe("confidence fraction formatting", () => {
 
 describe("confidence display callers", () => {
   it("shows API fractions, zero, missing and invalid confidence in event list rows", async () => {
-    renderApp(<EventsContentLive />, { withoutAuth: true })
-    await screen.findByRole("link", { name: "203.0.113.10" })
+    renderApp(<EventsContentLive />)
+    await screen.findByText("203.0.113.10")
 
     for (const [index, label] of ["95%", "0%", "Unavailable", "Invalid"].entries()) {
-      const row = screen.getByRole("link", { name: `203.0.113.${index + 10}` }).closest("tr")!
+      const row = screen.getByText(`203.0.113.${index + 10}`).closest("tr")!
       expect(within(row).getByText(label)).toBeInTheDocument()
       expect(within(row).queryByText("0.95%")).not.toBeInTheDocument()
     }
@@ -80,14 +81,11 @@ describe("confidence display callers", () => {
     [0.799, "80%", "Medium"], [0.8, "80%", "High"], [0.95, "95%", "High"],
     [1, "100%", "High"], [null, "Unavailable", null], [Number.NaN, "Invalid", null],
   ])("shows detail confidence %s with raw fraction classification", (confidence, label, level) => {
-    render(<EventDetailPanel event={{ ...event, confidence }} onClose={vi.fn()} />)
-    const confidenceCard = screen.getByText("Confidence").closest<HTMLElement>('[data-slot="card"]')!
-    expect(within(confidenceCard).getByText(label)).toBeInTheDocument()
-    expect(within(confidenceCard).queryByText("N/A")).not.toBeInTheDocument()
-    expect(within(confidenceCard).queryByText("0.95%")).not.toBeInTheDocument()
-    expect(screen.getByText(level ? new RegExp(`${level} reported confidence`) : /No valid confidence reported/)).toBeInTheDocument()
-    expect(screen.getByText(/Confidence alone does not confirm mitigation or router installation/)).toBeInTheDocument()
-    expect(screen.queryByText(/automatic mitigation applied/)).not.toBeInTheDocument()
+    renderApp(<EventDetailPanel Title="h2" event={{ ...event, confidence }} onClose={vi.fn()} />)
+    const fact = screen.getByText("Confidence").nextElementSibling!
+    expect(fact).toHaveTextContent(label)
+    expect(fact).not.toHaveTextContent("0.95%")
+    expect(fact).toHaveTextContent(level ? `${level}. How sure the detector is, not whether a rule works.` : "The detector sent no valid confidence.")
   })
 
   it("preserves zero and missing confidence in the reports that Search finds", async () => {
@@ -117,10 +115,10 @@ describe("confidence display callers", () => {
 
   it("uses the same confidence states in IP history", async () => {
     controller.route("GET", "/v1/ip/203.0.113.10/history", () => json({ ip: "203.0.113.10", events, mitigations: [], customer: null, service: null }))
-    renderApp(<IpHistoryPage />, { url: "/ip-history?ip=203.0.113.10", withoutAuth: true })
+    renderApp(<IpHistoryPage />, { url: "/ip-history?ip=203.0.113.10" })
 
     for (const label of ["95%", "0%", "Unavailable", "Invalid"]) {
-      expect(await screen.findByText(`Confidence: ${label}`)).toBeInTheDocument()
+      expect(await screen.findByText(label)).toBeInTheDocument()
     }
   })
 

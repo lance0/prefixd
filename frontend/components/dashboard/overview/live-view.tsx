@@ -60,7 +60,7 @@ const MOST_CARDS = 8
 /** So that the cards fill their rows. */
 const COLUMNS = ["", "", "@xl:grid-cols-2", "@xl:grid-cols-3", "@xl:grid-cols-2 @4xl:grid-cols-4", "@xl:grid-cols-3 @5xl:grid-cols-5", "@xl:grid-cols-3", "@xl:grid-cols-3 @4xl:grid-cols-4", "@xl:grid-cols-2 @4xl:grid-cols-4"]
 
-const AttackCard = memo(function AttackCard({ attack, rule, rulesAreKnown, place, color, isSelected, onSelect }: { attack: Attack; rule: RuleRow | null; rulesAreKnown: boolean; place: string | null; color: string; isSelected: boolean; onSelect: (id: string) => void }) {
+const AttackCard = memo(function AttackCard({ attack, rule, rulesAreKnown, isRuleDue, place, color, isSelected, onSelect }: { attack: Attack; rule: RuleRow | null; rulesAreKnown: boolean; isRuleDue: boolean; place: string | null; color: string; isSelected: boolean; onSelect: (id: string) => void }) {
   const bps = rateNow(attack)
   const id = rule?.id ?? attack.key
 
@@ -87,14 +87,14 @@ const AttackCard = memo(function AttackCard({ attack, rule, rulesAreKnown, place
             <span className="truncate">{rule.tone === "ok" ? actionWords(rule.mitigation) : <StatusWord row={rule} />}</span>
             <span className="ml-auto text-muted-foreground"><RuleEnd row={rule} /></span>
           </>
-        ) : !rulesAreKnown ? <><StatusIcon tone="warn" className="size-3.5" /><span className="truncate text-muted-foreground">{RULE_UNKNOWN}</span></> : <><ShieldOff aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" /><span className="truncate text-muted-foreground"><span className="sr-only">No rule. </span>{noRuleWords(attack)}</span></>}
+        ) : !rulesAreKnown ? <><StatusIcon tone="warn" className="size-3.5" /><span className="truncate text-muted-foreground">{RULE_UNKNOWN}</span></> : <><ShieldOff aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" /><span className="truncate text-muted-foreground">{isRuleDue ? null : <span className="sr-only">No rule. </span>}{noRuleWords(attack, isRuleDue)}</span></>}
       </div>
     </li>
   )
 })
 
 function Attacks({ data, selection }: { data: OverviewData; selection: Selection }) {
-  const { attacks, ruleOf, slotOf, namesOf, status } = data
+  const { attacks, ruleOf, due, slotOf, namesOf, status } = data
   const open = attacks.filter((attack) => attack.open)
   const shown = open.slice(0, MOST_CARDS)
 
@@ -108,7 +108,7 @@ function Attacks({ data, selection }: { data: OverviewData; selection: Selection
         {shown.map((attack) => {
           const rule = ruleOf(attack)
 
-          return <AttackCard key={attack.key} attack={attack} rule={rule} rulesAreKnown={status === "current"} place={namesOf(attack.address)?.service ?? null} color={slotColor(slotOf(attack))} isSelected={selection.id === (rule?.id ?? attack.key)} onSelect={selection.select} />
+          return <AttackCard key={attack.key} attack={attack} rule={rule} rulesAreKnown={status === "current"} isRuleDue={due.has(attack.key)} place={namesOf(attack.address)?.service ?? null} color={slotColor(slotOf(attack))} isSelected={selection.id === (rule?.id ?? attack.key)} onSelect={selection.select} />
         })}
       </ul>
       {open.length > shown.length ? <p className="mt-3 text-muted-foreground">And {open.length - shown.length} smaller or later. <Link href="/correlation/groups" className="text-foreground underline underline-offset-4">See all attacks</Link></p> : null}

@@ -29,13 +29,13 @@ export function PageHeader({ title, note, description, back, actions, meta }: Pa
         </Link>
       ) : null}
       <div className="flex items-start justify-between gap-x-6 gap-y-3 max-md:flex-wrap">
-        <div className="min-w-0">
+        <div className="min-w-0 max-md:flex-1 max-md:basis-60">
           <h1 tabIndex={-1} className="text-xl leading-7 font-semibold tracking-tight text-balance wrap-anywhere">{title}</h1>
           {sentence ? <p className="mt-1 max-w-[72ch] text-pretty text-muted-foreground">{sentence}</p> : null}
         </div>
         {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2 max-md:shrink">{actions}</div> : null}
       </div>
-      {meta ? <div className="mt-2 flex flex-wrap items-center gap-2">{meta}</div> : null}
+      {meta ? <div className="mt-2 flex flex-wrap items-center gap-2 empty:hidden">{meta}</div> : null}
     </header>
   )
 }
