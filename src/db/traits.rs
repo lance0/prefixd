@@ -86,7 +86,7 @@ pub enum LiveRules {
 
 /// What a stored detector unban withdraws, for a resend or replay of its
 /// event ID on the same POP.
-#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, sqlx::FromRow)]
 pub struct UnbanReplay {
     pub event_id: Uuid,
     pub external_event_id: Option<String>,
@@ -96,6 +96,13 @@ pub struct UnbanReplay {
     /// The targets it deferred or found already deferred (ADR 036); empty for
     /// unbans stored before that migration.
     pub deferred_ids: Vec<Uuid>,
+    /// The rules it left untouched for another attack (ADR 045). This is also
+    /// the marker that selects the replay, whatever the settings are now:
+    /// `None` was decided the ADR 036 way, `Some`, even empty, the ADR 045 way.
+    pub kept_ids: Option<Vec<Uuid>>,
+    /// The deferral of each `deferred_ids` entry, in the same order. Empty
+    /// without `kept_ids`.
+    pub deferred_operation_ids: Vec<Uuid>,
 }
 
 /// Return value for `delete_expired_corroborating_signals`.

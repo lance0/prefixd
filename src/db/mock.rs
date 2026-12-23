@@ -36,10 +36,13 @@ struct StoredAttack {
     ended: Option<(Timestamp, crate::domain::AttackEnd)>,
 }
 
+#[derive(Default)]
 struct StoredUnban {
     pop: String,
     targets: Vec<Uuid>,
     deferred: Vec<Uuid>,
+    kept: Option<Vec<Uuid>>,
+    deferred_operations: Vec<Uuid>,
 }
 
 pub struct MockRepository {
@@ -530,6 +533,8 @@ impl MockRepository {
                     victim_ip: e.victim_ip.clone(),
                     target_ids: stored.targets.clone(),
                     deferred_ids: stored.deferred.clone(),
+                    kept_ids: stored.kept.clone(),
+                    deferred_operation_ids: stored.deferred_operations.clone(),
                 })
         })
     }
@@ -1449,7 +1454,7 @@ impl RepositoryTrait for MockRepository {
             StoredUnban {
                 pop: pop.to_string(),
                 targets: targets.to_vec(),
-                deferred: Vec::new(),
+                ..Default::default()
             },
         );
         events.push(event.clone());
@@ -1668,6 +1673,7 @@ impl RepositoryTrait for MockRepository {
                     pop: pop.into(),
                     targets: target_ids.to_vec(),
                     deferred: deferred_ids.clone(),
+                    ..Default::default()
                 },
             );
             events.push(event.clone());

@@ -11630,7 +11630,7 @@ async fn unban_replay_is_keyed_by_pop_postgres_mock_parity() {
                 external_event_id: Some("u-1".into()),
                 victim_ip: "203.0.113.90".into(),
                 target_ids: vec![a, b],
-                deferred_ids: vec![],
+                ..Default::default()
             })
         );
         let found_b = repo

@@ -498,6 +498,17 @@ pub(super) fn paused_reason(control: &AutomationControl) -> String {
     )
 }
 
+/// What an unban's event stores so that a resend repeats the decision.
+#[derive(Clone, Copy, Default)]
+struct UnbanRecord<'a> {
+    pop: &'a str,
+    targets: &'a [Uuid],
+    deferred: &'a [Uuid],
+    /// The kept rules and one operation per deferred rule (ADR 045). `None`
+    /// marks an unban decided the ADR 036 way.
+    decided: Option<(&'a [Uuid], &'a [Uuid])>,
+}
+
 struct WithdrawalStart {
     request: WithdrawalRequest,
     inserted: bool,
@@ -1064,10 +1075,12 @@ impl Repository {
         source: &str,
         external_id: &str,
     ) -> Result<Option<UnbanReplay>> {
-        Ok(sqlx::query_as(
+        let replay: Option<UnbanReplay> = sqlx::query_as(
             r#"
             SELECT event_id, external_event_id, victim_ip, unban_target_ids AS target_ids,
-                   COALESCE(unban_deferred_ids, '{}') AS deferred_ids
+                   COALESCE(unban_deferred_ids, '{}') AS deferred_ids,
+                   unban_kept_ids AS kept_ids,
+                   COALESCE(unban_deferred_operation_ids, '{}') AS deferred_operation_ids
             FROM events
             WHERE source = $2 AND external_event_id = $3 AND action = 'unban'
               AND unban_pop = $1 AND unban_target_ids IS NOT NULL
@@ -1079,14 +1092,27 @@ impl Repository {
         .bind(source)
         .bind(external_id)
         .fetch_optional(connection)
-        .await?)
+        .await?;
+        // A pair of the wrong rule and operation would be a wrong answer.
+        if let Some(replay) = &replay
+            && replay.kept_ids.is_some()
+            && replay.deferred_operation_ids.len() != replay.deferred_ids.len()
+        {
+            return Err(PrefixdError::Internal(format!(
+                "unban {} stores {} deferral operations for {} deferred rules",
+                replay.event_id,
+                replay.deferred_operation_ids.len(),
+                replay.deferred_ids.len()
+            )));
+        }
+        Ok(replay)
     }
 
     /// One insert, so an unban's replay record exists exactly when its event does.
     async fn insert_event_on(
         connection: &mut PgConnection,
         event: &AttackEvent,
-        unban: Option<(&str, &[Uuid], &[Uuid])>,
+        unban: Option<UnbanRecord<'_>>,
     ) -> Result<()> {
         sqlx::query(
             r#"
@@ -1094,8 +1120,9 @@ impl Repository {
                 event_id, external_event_id, source, event_timestamp, ingested_at,
                 victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
                 action, raw_details, unban_pop, unban_target_ids, unban_deferred_ids, ban_admission_pop,
-                schema_version, outcome, outcome_reason, attack_mode
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 2, $20, $21, $22)
+                schema_version, outcome, outcome_reason, attack_mode,
+                unban_kept_ids, unban_deferred_operation_ids
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 2, $20, $21, $22, $23, $24)
             "#,
         )
         .bind(event.event_id)
@@ -1113,13 +1140,15 @@ impl Repository {
         .bind(event.confidence)
         .bind(&event.action)
         .bind(&event.raw_details)
-        .bind(unban.map(|(pop, _, _)| pop))
-        .bind(unban.map(|(_, targets, _)| targets))
-        .bind(unban.map(|(_, _, deferred)| deferred))
+        .bind(unban.map(|unban| unban.pop))
+        .bind(unban.map(|unban| unban.targets))
+        .bind(unban.map(|unban| unban.deferred))
         .bind(&event.ban_admission_pop)
         .bind((event.outcome.outcome != crate::domain::EventOutcome::NotRecorded).then(|| event.outcome.outcome.as_str()))
         .bind(&event.outcome.outcome_reason)
         .bind(event.attack_mode.map(crate::config::OperationMode::as_str))
+        .bind(unban.and_then(|unban| unban.decided).map(|(kept, _)| kept))
+        .bind(unban.and_then(|unban| unban.decided).map(|(_, operations)| operations))
         .execute(connection)
         .await?;
         Ok(())
@@ -2300,7 +2329,11 @@ impl RepositoryTrait for Repository {
         Self::insert_event_on(
             &mut *self.pool.acquire().await?,
             event,
-            Some((pop, targets, &[])),
+            Some(UnbanRecord {
+                pop,
+                targets,
+                ..Default::default()
+            }),
         )
         .await
     }
@@ -2534,7 +2567,13 @@ impl RepositoryTrait for Repository {
             deferred_ids.push(deferral.mitigation_id);
             updated_rows.push(updated);
         }
-        Self::insert_event_on(&mut tx, event, Some((pop, target_ids, &deferred_ids))).await?;
+        let record = UnbanRecord {
+            pop,
+            targets: target_ids,
+            deferred: &deferred_ids,
+            decided: None,
+        };
+        Self::insert_event_on(&mut tx, event, Some(record)).await?;
         if let Some(unban) = ends {
             Self::end_unbanned_attacks_on(&mut tx, unban).await?;
         }
@@ -7206,7 +7245,11 @@ mod unban_plan_under_lock {
         )
         .await
         .unwrap();
-        Repository::insert_event_on(&mut tx, &event, Some((POP, &[], &[])))
+        let record = UnbanRecord {
+            pop: POP,
+            ..Default::default()
+        };
+        Repository::insert_event_on(&mut tx, &event, Some(record))
             .await
             .unwrap();
         let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
@@ -7353,6 +7396,64 @@ mod unban_plan_under_lock {
                 .unban_hold_until
                 .expect("the ban records the hold"),
             already_deferred: false,
+        }
+    }
+
+    /// Both ways of deciding an unban read back as stored. Lists that do not
+    /// line up are an error, never a pair of the wrong rule and operation.
+    #[tokio::test]
+    async fn a_stored_decision_reads_back_aligned_or_not_at_all() {
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let repo = Repository::new(pool.clone());
+        let ids: [Uuid; 6] = std::array::from_fn(|_| Uuid::new_v4());
+        let [first, second, kept, now, operation_a, operation_b] = ids;
+        let read = async |event: &AttackEvent| {
+            let id = event.external_event_id.as_deref().unwrap();
+            repo.find_unban_replay(POP, &event.source, id).await
+        };
+        for decided in [
+            None,
+            Some((&[][..], &[operation_a, operation_b][..])),
+            Some((&[kept][..], &[operation_b, operation_a][..])),
+        ] {
+            let event = unban("detector", "192.0.2.3");
+            let record = UnbanRecord {
+                pop: POP,
+                targets: &[now, first, second],
+                deferred: &[first, second],
+                decided,
+            };
+            let mut connection = pool.acquire().await.unwrap();
+            Repository::insert_event_on(&mut connection, &event, Some(record))
+                .await
+                .unwrap();
+            let stored = read(&event).await.unwrap().unwrap();
+            assert_eq!(stored.target_ids, record.targets);
+            assert_eq!(stored.deferred_ids, record.deferred);
+            assert_eq!(
+                (stored.kept_ids, stored.deferred_operation_ids),
+                match decided {
+                    None => (None, vec![]),
+                    Some((kept, operations)) => (Some(kept.to_vec()), operations.to_vec()),
+                }
+            );
+
+            sqlx::query(
+                "UPDATE events SET unban_deferred_operation_ids = unban_deferred_operation_ids[1:1]
+                 WHERE event_id = $1",
+            )
+            .bind(event.event_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let read = read(&event).await;
+            match decided {
+                None => assert_eq!(read.unwrap().unwrap().kept_ids, None),
+                Some(_) => {
+                    let error = read.unwrap_err().to_string();
+                    assert!(error.contains("1 deferral operations for 2"), "{error}");
+                }
+            }
         }
     }
 
