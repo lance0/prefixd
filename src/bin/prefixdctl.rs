@@ -1807,17 +1807,6 @@ impl Client {
             .await
             .map_err(|e| self.request_failed(e))
     }
-
-    #[cfg(test)]
-    async fn delete(&self, path: &str) -> Result<(), CliError> {
-        let resp = self.delete_response(path).await?;
-
-        if !resp.status().is_success() {
-            return Err(response_error(resp, self.credential()).await);
-        }
-
-        Ok(())
-    }
 }
 
 /// A token is 51 bytes; anything past this is not a token file.
@@ -5598,7 +5587,7 @@ mod tests {
                     .await
                     .unwrap_err()
                     .to_string(),
-                client.delete(path).await.unwrap_err().to_string(),
+                delete_error(client, path).await.to_string(),
             ]
         }
         const TOKEN: &str = "prefixd_hintcanarytokenAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -5697,7 +5686,7 @@ mod tests {
                     .post::<serde_json::Value>(&path, &body)
                     .await
                     .unwrap_err(),
-                client.delete(&path).await.unwrap_err(),
+                delete_error(&client, &path).await,
             ];
             for error in errors {
                 assert_eq!(error.code(), code, "{status}: {error}");
@@ -5935,7 +5924,7 @@ mod tests {
 
         let (base, server) = body_response_server(201, "Created", b"{", 100, false).await;
         let client = Client::new(base, None).unwrap();
-        let result = client.delete("/body").await;
+        let result = client.delete_response("/body").await;
         server.abort();
         let _ = server.await;
         assert!(result.is_ok(), "{result:?}");
@@ -7045,6 +7034,15 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(error.code(), code, "{error}");
         error.to_string()
+    }
+
+    async fn delete_error(client: &Client, path: &str) -> CliError {
+        let resp = client.delete_response(path).await.unwrap();
+        let status = resp.status();
+        assert!(!status.is_success(), "expected an error response");
+        let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
+        safelist_unknown_outcome(status, &body, client.credential())
+            .unwrap_or_else(|| http_error_from_body(client, status, &body))
     }
 
     #[tokio::test]

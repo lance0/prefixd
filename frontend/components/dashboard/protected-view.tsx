@@ -17,9 +17,9 @@ import { Card } from "@/components/ui/card"
 import { useSafelist } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useUrlFilters } from "@/hooks/use-url-filters"
-import { addSafelist, apiErrorMessage, removeSafelist, requestOutcomeUnknown, REQUEST_OUTCOME_UNKNOWN_MESSAGE, type Mitigation, type SafelistEntry } from "@/lib/api"
+import { addSafelist, apiErrorMessage, getSafelist, removeSafelist, requestOutcomeUnknown, type Mitigation, type SafelistEntry } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
-import { parseNetwork, widthOf, type Network } from "@/lib/destination"
+import { parseNetwork, widthOf, withoutMapping, type Network } from "@/lib/destination"
 import { effectsOf, protectionOf } from "@/lib/safelist"
 import { actionWords } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
@@ -157,7 +157,11 @@ function RemovalNotice({ prefix, error }: { prefix: string; error: Error | null 
   return <p role="alert" className="text-pretty text-destructive">{name} could not be removed. {apiErrorMessage(error)}</p>
 }
 
-type ListCheck = "loading" | "present" | "absent" | "unreadable"
+type ListCheck =
+  | { kind: "loading" }
+  | { kind: "present"; prefix: string }
+  | { kind: "absent" }
+  | { kind: "unreadable" }
 
 interface UnknownChange {
   prefix: string
@@ -165,15 +169,38 @@ interface UnknownChange {
   check: ListCheck
 }
 
+/** Compare stored and requested networks by family, bits and length. */
+function sameNetwork(left: string, right: string) {
+  const a = parseNetwork(left)
+  const b = parseNetwork(right)
+
+  if (!a || !b) return false
+
+  const mappedA = withoutMapping(a)
+  const mappedB = withoutMapping(b)
+
+  return mappedA.ipv6 === mappedB.ipv6 && mappedA.bits === mappedB.bits && mappedA.length === mappedB.length
+}
+
 /** A write whose answer was lost: the list decides whether the entry is there now. */
 function UnknownNotice({ change }: { change: UnknownChange }) {
-  const name = <span className={MONO}>{change.prefix}</span>
-  const outcome = change.check === "loading" ? "Reading the list again to see whether it is there."
-    : change.check === "present" ? <><span>The list was read again: {name} is in the list.</span></>
-      : change.check === "absent" ? <><span>The list was read again: {name} is not in the list.</span></>
-        : <>The list could not be read again, so whether it is there is not known.</>
+  const nameOf = (prefix: string) => <span className={MONO}>{prefix}</span>
+  const lost = "The controller's answer to the change got lost."
 
-  return <p role="alert" className="text-pretty text-destructive">Whether {name} was {change.action === "add" ? "added" : "removed"} is not known. {REQUEST_OUTCOME_UNKNOWN_MESSAGE} {outcome}</p>
+  if (change.check.kind === "present") {
+    return (
+      <p role="alert" className="text-pretty text-destructive">
+        {nameOf(change.check.prefix)} is in the list. {lost}
+        {change.action === "add" ? <> Rules it covers are withdrawn within the next check, about 30 seconds; look at the <Link href="/mitigations?status=active" className={LINK}>active rules</Link>.</> : null}
+      </p>
+    )
+  }
+  const name = nameOf(change.prefix)
+
+  if (change.check.kind === "absent") return <p role="alert" className="text-pretty text-destructive">{name} is not in the list. {lost}</p>
+  if (change.check.kind === "loading") return <p role="alert" className="text-pretty text-destructive">{lost} Reading the list again to see whether {name} is there.</p>
+
+  return <p role="alert" className="text-pretty text-destructive">{lost} The list could not be read again, so whether {name} is there is not known.</p>
 }
 
 /** Whether what was asked for is protected, and by which entry. */
@@ -241,13 +268,17 @@ export function ProtectedView() {
   const checkList = (prefix: string, action: UnknownChange["action"]) => {
     setSaved(null)
     setRemoval(null)
-    setUnknown({ prefix, action, check: "loading" })
-    void mutate().then(
-      (entries) => setUnknown((current) => current && current.prefix === prefix && current.action === action
-        ? { ...current, check: entries === undefined ? "unreadable" : entries.some((entry) => entry.prefix === prefix) ? "present" : "absent" }
-        : current),
+    setUnknown({ prefix, action, check: { kind: "loading" } })
+    void getSafelist().then(
+      (entries) => {
+        void mutate(entries, { revalidate: false })
+        const found = entries.find((entry) => sameNetwork(entry.prefix, prefix))
+        setUnknown((current) => current && current.prefix === prefix && current.action === action
+          ? { ...current, check: found ? { kind: "present", prefix: found.prefix } : { kind: "absent" } }
+          : current)
+      },
       () => setUnknown((current) => current && current.prefix === prefix && current.action === action
-        ? { ...current, check: "unreadable" }
+        ? { ...current, check: { kind: "unreadable" } }
         : current),
     )
   }

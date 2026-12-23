@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it } from "vitest"
 import AdminPage from "@/app/(dashboard)/admin/page"
-import { json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -98,17 +98,48 @@ describe("safelist additions", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })
 
-  it("says the add result is not known, reads the list again and shows the entry is there", async () => {
+  it("matches an added address to its stored network and names the active rules", async () => {
     let reads = 0
-    const added = { prefix: "203.0.113.40/32", reason: "test", added_by: "admin", added_at: "2026-12-23T10:00:00Z", expires_at: null }
+    const added = { prefix: "192.0.2.10/32", reason: "test", added_by: "admin", added_at: "2026-12-23T10:00:00Z", expires_at: null }
     controller.route("GET", "/v1/safelist", () => json(reads++ === 0 ? [] : [added]))
     controller.route("POST", "/v1/safelist", () => json({ code: "mutation_outcome_unknown", error: "lost" }, 500))
     renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
-    await addSafelist("203.0.113.40/32")
+    await addSafelist("192.0.2.10")
     const alert = await screen.findByRole("alert")
-    await waitFor(() => expect(alert).toHaveTextContent("The list was read again: 203.0.113.40/32 is in the list."))
-    expect(alert).toHaveTextContent("Whether 203.0.113.40/32 was added is not known.")
+    await waitFor(() => {
+      expect(alert).toHaveTextContent("192.0.2.10/32 is in the list. The controller's answer to the change got lost.")
+      expect(within(screen.getByRole("list", { name: "Protected addresses" })).getByText("192.0.2.10/32")).toBeInTheDocument()
+    })
+    expect(alert).toHaveTextContent("Rules it covers are withdrawn within the next check, about 30 seconds; look at the active rules.")
+    expect(within(alert).getByRole("link", { name: "active rules" })).toHaveAttribute("href", "/mitigations?status=active")
+    expect(alert).not.toHaveTextContent("is not known")
     expect(screen.queryByRole("dialog", { name: "Protect an address" })).not.toBeInTheDocument()
+    expect(controller.calls("GET", "/v1/safelist").length).toBeGreaterThanOrEqual(2)
+  })
+
+  it.each([
+    ["2001:0db8:0:0:0:0:0:1/128", "2001:db8::1"],
+    ["192.0.2.10/32", "::ffff:192.0.2.10"],
+  ])("matches stored %s when the add names it as %s", async (stored, typed) => {
+    let reads = 0
+    const added = { prefix: stored, reason: "test", added_by: "admin", added_at: "2026-12-23T10:00:00Z", expires_at: null }
+    controller.route("GET", "/v1/safelist", () => json(reads++ === 0 ? [] : [added]))
+    controller.route("POST", "/v1/safelist", () => json({ code: "mutation_outcome_unknown", error: "lost" }, 500))
+    renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
+    await addSafelist(typed)
+    const alert = await screen.findByRole("alert")
+    await waitFor(() => expect(alert).toHaveTextContent(`${stored} is in the list. The controller's answer to the change got lost.`))
+  })
+
+  it("does not claim the entry is absent when the list cannot be read again", async () => {
+    let reads = 0
+    controller.route("GET", "/v1/safelist", () => (reads++ === 0 ? json([]) : failure(503)))
+    controller.route("POST", "/v1/safelist", () => json({ code: "mutation_outcome_unknown", error: "lost" }, 500))
+    renderApp(<AdminPage />, { url: "/admin?tab=safelist" })
+    await addSafelist("203.0.113.41/32")
+    const alert = await screen.findByRole("alert")
+    await waitFor(() => expect(alert).toHaveTextContent("The controller's answer to the change got lost. The list could not be read again, so whether 203.0.113.41/32 is there is not known."))
+    expect(alert).not.toHaveTextContent("is not in the list")
     expect(controller.calls("GET", "/v1/safelist").length).toBeGreaterThanOrEqual(2)
   })
 })
