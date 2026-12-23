@@ -18784,28 +18784,72 @@ mod query_router_validator_boundaries {
 
     #[tokio::test]
     async fn playbook_name_and_ttl_edit_boundaries_preserve_rejected_config() {
+        // Limits as wide as the schema, so its own edges decide.
+        check_playbook_edits(
+            (1, 86_400),
+            vec![
+                ("a".repeat(128), 120, None),
+                ("é".repeat(64), 120, None),
+                ("a".repeat(129), 120, Some("name exceeds 128 bytes")),
+                (
+                    format!("{}a", "é".repeat(64)),
+                    120,
+                    Some("name exceeds 128 bytes"),
+                ),
+                ("ttl-boundary".into(), 1, None),
+                ("ttl-boundary".into(), 86_400, None),
+                ("ttl-boundary".into(), 0, Some("ttl_seconds")),
+                ("ttl-boundary".into(), 86_401, Some("ttl_seconds")),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn playbook_ttl_edits_stop_at_the_admission_limits() {
+        let below = Some("is below guardrails.min_ttl_seconds 30");
+        let above = Some("exceeds guardrails.max_ttl_seconds 1800");
+        check_playbook_edits(
+            (30, 1800),
+            [
+                (30, None),
+                (1800, None),
+                (1, below),
+                (29, below),
+                (1801, above),
+                (86_400, above),
+            ]
+            .map(|(ttl, error)| ("ttl-limits".into(), ttl, error))
+            .into(),
+        )
+        .await;
+    }
+
+    async fn check_playbook_edits(
+        (min_ttl, max_ttl): (u32, u32),
+        cases: Vec<(String, u32, Option<&str>)>,
+    ) {
         let directory = tempfile::tempdir().unwrap();
-        let app = setup_app_with_config_dir(directory.path().to_path_buf()).await;
+        let mut settings = test_settings();
+        settings.guardrails.min_ttl_seconds = Some(min_ttl);
+        settings.guardrails.max_ttl_seconds = Some(max_ttl);
+        let state = AppState::new(
+            settings,
+            test_inventory(),
+            test_playbooks(),
+            Arc::new(MockRepository::new()),
+            Arc::new(MockAnnouncer::new()),
+            directory.path().to_path_buf(),
+        )
+        .unwrap();
+        let app = create_test_router(state);
         let uri = "/v1/config/playbooks";
         let path = directory.path().join("playbooks.yaml");
         let initial = serde_json::to_string(&test_playbooks()).unwrap();
         let (status, _) = correlation_config_request(&app, "PUT", uri, &initial).await;
         assert_eq!(status, StatusCode::OK);
 
-        for (name, ttl, error_field) in [
-            ("a".repeat(128), 120, None),
-            ("é".repeat(64), 120, None),
-            ("a".repeat(129), 120, Some("name exceeds 128 bytes")),
-            (
-                format!("{}a", "é".repeat(64)),
-                120,
-                Some("name exceeds 128 bytes"),
-            ),
-            ("ttl-boundary".into(), 1, None),
-            ("ttl-boundary".into(), 86_400, None),
-            ("ttl-boundary".into(), 0, Some("ttl_seconds")),
-            ("ttl-boundary".into(), 86_401, Some("ttl_seconds")),
-        ] {
+        for (name, ttl, error_field) in cases {
             let before = get_json(&app, uri).await;
             let before_bytes = std::fs::read(&path).unwrap();
             let before_backup = std::fs::read(path.with_extension("yaml.bak")).ok();
