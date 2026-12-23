@@ -39,6 +39,40 @@ services:
         max-file: "4"
     restart: unless-stopped
 
+  # Optional dry-run exercise. No shared PID or network namespace with prefixd.
+  fastnetmon-heartbeat:
+    profiles: [heartbeat]
+    image: python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+    depends_on:
+      fastnetmon:
+        condition: service_started
+        restart: true
+    pid: service:fastnetmon
+    network_mode: service:fastnetmon
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /run/prefixd-fastnetmon-heartbeat:mode=0700,size=1m
+    environment:
+      FASTNETMON_CONTAINER: "1"
+      FASTNETMON_COUNTER: ${FASTNETMON_COUNTER:-off}
+      PREFIXD_API: http://prefixd:8080
+    volumes:
+      - ./scripts/prefixd-fastnetmon-heartbeat.py:/heartbeat.py:ro
+      - type: bind
+        source: ./.prefixd/heartbeat.token
+        target: /etc/prefixd/heartbeat.token
+        read_only: true
+        bind:
+          create_host_path: false
+    command: ["/bin/sh", "-c", "while :; do python3 -I /heartbeat.py; sleep 30; done"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "50m"
+        max-file: "4"
+
   prefixd-rustbgpd:
     volumes:
       - ./lab/compose/prefixd-dry-run.yaml:/etc/prefixd/prefixd.yaml:ro

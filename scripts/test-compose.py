@@ -392,6 +392,21 @@ class Profiles(unittest.TestCase):
         self.assertIn("exabgp = off", conf)
         self.assertIn("gobgp = off", conf)
 
+    def test_heartbeat_companion_is_opt_in_and_observes_only_fastnetmon(self):
+        model = self.model("heartbeat", overlay="docker-compose.fastnetmon.yml")
+        companion = model["services"]["fastnetmon-heartbeat"]
+        self.assertEqual(companion["pid"], "service:fastnetmon")
+        self.assertEqual(companion["network_mode"], "service:fastnetmon")
+        self.assertTrue(companion["depends_on"]["fastnetmon"]["restart"])
+        self.assertTrue(companion["read_only"])
+        self.assertTrue(companion["tmpfs"])
+        token = next(
+            v for v in companion["volumes"] if v["target"] == "/etc/prefixd/heartbeat.token"
+        )
+        self.assertTrue(token["read_only"])
+        self.assertFalse(token["bind"].get("create_host_path", False))
+        self.assertNotIn(9209, [p["target"] for p in model["services"]["fastnetmon"]["ports"]])
+
     def test_every_service_has_bounded_logging(self):
         seen = set()
         for profile in ("rustbgpd", "gobgp"):
