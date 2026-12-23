@@ -3,6 +3,7 @@ mod attack;
 mod automation;
 mod blackhole;
 mod destination;
+pub(crate) mod detector;
 mod directory;
 mod event;
 mod export_evidence;

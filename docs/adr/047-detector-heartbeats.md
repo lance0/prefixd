@@ -1,6 +1,6 @@
 # ADR 047: Know when a detector goes silent
 
-**Proposed, 2026-12-23. Not implemented.**
+**2026-12-23. Receiver and authenticated health detail implemented; alerts and senders proposed.**
 
 A quiet link, a stopped detector, a revoked token and a blocked callback can
 all leave the same empty event list. A running collector can stop receiving
@@ -81,6 +81,14 @@ and the source is reported silent. That warning is right, since its beats do not
 arrive, and bans keep their own limit.
 
 ## What the controller remembers
+
+Receiver clarification: after the common request limits and active check,
+reject non-credentials modes before reading credentials. Check the token
+and watch before reading the body, then charge the source only on acceptance.
+While token reads are blind, refuse beats until the next successful probe.
+Enabling traffic on an existing watch starts a separate grace period without
+discarding liveness. A request crossing retirement or a traffic-mode change
+must retry; a limit-only change keeps the same watch.
 
 Keep only local monotonic watch start, last accepted receipt and traffic age
 per watched source. At each check add elapsed time since receipt to reported

@@ -89,6 +89,7 @@ mod rates;
 pub(crate) use rates::{__path_attack_rates, ChartWindow, RateCache, attack_rates};
 
 mod health;
+pub(crate) mod heartbeat;
 pub use health::{
     __path_health, __path_health_detail, __path_health_peers, __path_ready, ComponentHealth,
     DaemonHealthObservation, HealthResponse, OperationsHealth, PeerSessionEntry,
@@ -7540,11 +7541,8 @@ mod tests {
             let (_, health) = get(&app, "/v1/health/detail").await;
             let after = state.fence.active_reads.load(Ordering::Relaxed);
             assert_eq!(health["status"], "healthy", "{health}");
-            assert_eq!(
-                after - before,
-                1,
-                "health detail read the fence more than once"
-            );
+            // Status and reasons use the one sample taken with the detector watches.
+            assert_eq!(after - before, 0, "health detail read the fence again");
         }
 
         #[tokio::test(start_paused = true)]

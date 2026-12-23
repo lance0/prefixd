@@ -3,6 +3,8 @@
 //! use the mock repository; the PostgreSQL paths are in integration_postgres.rs.
 
 mod common;
+#[path = "integration_api_tokens/heartbeat.rs"]
+mod heartbeat;
 
 use argon2::{Argon2, PasswordHasher};
 use axum::Router;
@@ -40,6 +42,17 @@ fn state(mode: AuthMode, pop: &str, repo: Arc<MockRepository>) -> Arc<AppState> 
             key_path: "key.pem".into(),
             ca_path: Some("ca.pem".into()),
         });
+    }
+    if mode == AuthMode::Credentials {
+        // One watched source so the heartbeat route reaches past acceptance
+        // for an ingest token; the other modes refuse the route before auth.
+        settings.correlation.sources.insert(
+            "fastnetmon".into(),
+            prefixd::correlation::SourceConfig {
+                heartbeat_interval_seconds: Some(60),
+                ..Default::default()
+            },
+        );
     }
     AppState::new(
         settings,
@@ -236,14 +249,15 @@ async fn doctor_authentication_is_local_and_does_not_stamp_tokens() {
     assert!(spec.paths.paths[path].get.is_some());
 }
 
-/// The routes an ingest token reaches (ADR 034 §3).
-const INGEST_ROUTES: [(&str, &str); 6] = [
+/// The routes an ingest token reaches (ADR 034 §3 and ADR 047).
+const INGEST_ROUTES: [(&str, &str); 7] = [
     ("post", "/v1/events"),
     ("post", "/v1/events/batch"),
     ("post", "/v1/signals/fastnetmon"),
     ("post", "/v1/signals/alertmanager"),
     ("post", "/v1/signals/webhook/{name}"),
     ("post", "/v1/signals/corroborator"),
+    ("post", "/v1/detectors/heartbeat"),
 ];
 
 /// Send a JSON request whose body records whether anything read it.
@@ -300,7 +314,7 @@ async fn a_missing_credential_is_refused_before_the_body_is_read() {
         }
     }
     let count = |ingest| operations.iter().filter(|o| o.2 == ingest).count();
-    assert_eq!((count(false), count(true)), (29, 5), "{operations:#?}");
+    assert_eq!((count(false), count(true)), (29, 6), "{operations:#?}");
 
     let credentials = fixture(AuthMode::Credentials);
     let admin = credentials
@@ -347,6 +361,23 @@ async fn a_missing_credential_is_refused_before_the_body_is_read() {
             ("mode mtls", &mtls.app, vec![], true),
         ] {
             let (status, read) = send_watched(app, method, path, &headers).await;
+            if path.as_str() == "/v1/detectors/heartbeat" {
+                // The heartbeat route checks mode, token and watch before the
+                // body. None of these credentials is a watched ingest token.
+                let expected = match case {
+                    "no credential"
+                    | "an unknown token"
+                    | "a session cookie that is not signed in"
+                    | "an Admin session" => StatusCode::UNAUTHORIZED,
+                    _ => StatusCode::FORBIDDEN,
+                };
+                if read || status != expected {
+                    wrong.push(format!(
+                        "{case}: {method} {path}: {status}, read={read}, expected {expected}"
+                    ));
+                }
+                continue;
+            }
             let refused = status == StatusCode::UNAUTHORIZED;
             if read != allowed || refused == allowed {
                 wrong.push(format!("{case}: {method} {path}: {status}, read={read}"));
@@ -354,6 +385,23 @@ async fn a_missing_credential_is_refused_before_the_body_is_read() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+
+    let unwatched = bearer(&credentials.repo.mint_token_for_test(
+        "unwatched",
+        TokenScope::Ingest,
+        Some("unwatched"),
+    ));
+    let headers = [("authorization", unwatched.as_str())];
+    assert_eq!(
+        send_watched(
+            &credentials.app,
+            "post",
+            "/v1/detectors/heartbeat",
+            &headers
+        )
+        .await,
+        (StatusCode::FORBIDDEN, false)
+    );
 }
 
 /// Every documented `/v1` operation refuses an ingest token with 403 before it
@@ -445,6 +493,7 @@ async fn ingest_tokens_reach_only_the_ingest_routes() {
         ("/v1/signals/fastnetmon", &fnm, &authorization),
         ("/v1/signals/alertmanager", &alerts, &alertmanager),
         ("/v1/signals/corroborator", &corroborator, &authorization),
+        ("/v1/detectors/heartbeat", &json!({}), &authorization),
     ] {
         let (status, _, response) = send(
             &fixture.app,
@@ -2643,6 +2692,7 @@ enum RouteAccess {
     Operator,
     Admin,
     Ingest,
+    Heartbeat,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2779,6 +2829,7 @@ const ROUTE_ACCESS: &[(&str, &str, RouteAccess)] = &[
     ("post", "/v1/signals/alertmanager", RouteAccess::Ingest),
     ("post", "/v1/signals/corroborator", RouteAccess::Ingest),
     ("post", "/v1/signals/webhook/{name}", RouteAccess::Ingest),
+    ("post", "/v1/detectors/heartbeat", RouteAccess::Heartbeat),
     // Last: a successful logout ends the shared test sessions.
     ("post", "/v1/auth/logout", RouteAccess::Logout),
 ];
@@ -2875,6 +2926,7 @@ fn role_request_body(method: &str, path: &str) -> Option<Value> {
         | ("post", "/v1/signals/fastnetmon")
         | ("post", "/v1/signals/webhook/{name}") => Some(json!({})),
         ("post", "/v1/signals/corroborator") => Some(json!({"source": "fastnetmon"})),
+        ("post", "/v1/detectors/heartbeat") => Some(json!({})),
         ("post", "/v1/operators") => Some(json!({
             "username": "role-target",
             "password": "longenough",
@@ -3237,6 +3289,14 @@ async fn every_route_has_a_role_decision() {
                         check("403", status == StatusCode::FORBIDDEN);
                     }
                 }
+                RouteAccess::Heartbeat => match credential {
+                    Credential::IngestToken => check("204", status == StatusCode::NO_CONTENT),
+                    Credential::None
+                    | Credential::ViewerSession
+                    | Credential::OperatorSession
+                    | Credential::AdminSession => check("401", status == StatusCode::UNAUTHORIZED),
+                    _ => check("403", status == StatusCode::FORBIDDEN),
+                },
             }
         }
     }

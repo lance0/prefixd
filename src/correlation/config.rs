@@ -155,6 +155,27 @@ pub struct SourceConfig {
     /// off. It works with correlation off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reports_end: Option<bool>,
+
+    /// Maximum gap between detector heartbeats, in seconds. `None` leaves the
+    /// watch off; a watch needs 60 to 86400 seconds (ADR 047). It works with
+    /// correlation off.
+    #[serde(
+        default,
+        deserialize_with = "crate::config::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(minimum = 60, maximum = 86400, nullable = false)]
+    pub heartbeat_interval_seconds: Option<u64>,
+
+    /// Whether heartbeats must also report transport counter progress.
+    /// Defaults to off and requires `heartbeat_interval_seconds`.
+    #[serde(
+        default,
+        deserialize_with = "crate::config::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    pub heartbeat_traffic: Option<bool>,
 }
 
 impl Default for SourceConfig {
@@ -166,6 +187,8 @@ impl Default for SourceConfig {
             mode: SourceMode::Primary,
             match_dimensions: Vec::new(),
             reports_end: None,
+            heartbeat_interval_seconds: None,
+            heartbeat_traffic: None,
         }
     }
 }
@@ -390,7 +413,7 @@ impl CorrelationConfig {
     }
 
     fn adapter_errors(&self, ingest: &IngestAuthorization<'_>, check_secrets: bool) -> Vec<String> {
-        let mut errors = Vec::new();
+        let mut errors = self.heartbeat_auth_errors(ingest);
         // A disabled adapter serves no requests, so it is no credential; reload
         // and the editor check it again when it is enabled.
         for adapter in self
@@ -514,6 +537,8 @@ impl CorrelationConfig {
             }
         }
 
+        errors.extend(self.heartbeat_field_errors());
+
         // Sorted, so that the same file always gives the same text.
         let mut names: Vec<_> = self
             .sources
@@ -614,6 +639,63 @@ impl CorrelationConfig {
         errors
     }
 
+    /// Watched sources in name order, paired with their configuration.
+    fn watched_sources(&self) -> Vec<(&str, &SourceConfig)> {
+        let mut watched: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|(_, source)| {
+                source.heartbeat_interval_seconds.is_some()
+                    || source.heartbeat_traffic == Some(true)
+            })
+            .map(|(name, source)| (name.as_str(), source))
+            .collect();
+        watched.sort_by_key(|(name, _)| *name);
+        watched
+    }
+
+    fn heartbeat_field_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (name, source) in self.watched_sources() {
+            if !crate::domain::is_valid_token_source(name) {
+                errors.push(format!(
+                    "source '{name}': heartbeat watch source name must match ^[a-z0-9][a-z0-9_-]{{0,63}}$, the token source pattern"
+                ));
+            }
+            if let Some(seconds) = source.heartbeat_interval_seconds
+                && !(60..=86_400).contains(&seconds)
+            {
+                errors.push(format!(
+                    "source '{name}': heartbeat_interval_seconds must be 60 to 86400 seconds inclusive (got {seconds})"
+                ));
+            }
+            if source.heartbeat_traffic == Some(true) && source.heartbeat_interval_seconds.is_none()
+            {
+                errors.push(format!(
+                    "source '{name}': heartbeat_traffic requires heartbeat_interval_seconds"
+                ));
+            }
+        }
+        errors
+    }
+
+    fn heartbeat_auth_errors(&self, ingest: &IngestAuthorization<'_>) -> Vec<String> {
+        let mut errors = Vec::new();
+        if ingest.auth_mode != crate::config::AuthMode::Credentials {
+            let mode = match ingest.auth_mode {
+                crate::config::AuthMode::None => "none",
+                crate::config::AuthMode::Mtls => "mtls",
+                crate::config::AuthMode::Credentials => "credentials",
+            };
+            for (name, _) in self.watched_sources() {
+                errors.push(format!(
+                    "source '{name}': heartbeat watch needs http.auth.mode credentials; mode {mode} supplies no detector identity"
+                ));
+            }
+        }
+        errors
+    }
+
     /// Return an allowlist-redacted view of the config suitable for API responses.
     /// Following ADR 014: only explicitly safe fields are included.
     pub fn redacted(&self) -> serde_json::Value {
@@ -631,6 +713,12 @@ impl CorrelationConfig {
                 // The editor sends this view back, so a missing key stays missing.
                 if let Some(reports_end) = source.reports_end {
                     view["reports_end"] = reports_end.into();
+                }
+                if let Some(interval) = source.heartbeat_interval_seconds {
+                    view["heartbeat_interval_seconds"] = interval.into();
+                }
+                if let Some(traffic) = source.heartbeat_traffic {
+                    view["heartbeat_traffic"] = traffic.into();
                 }
                 (name.clone(), view)
             })
@@ -747,6 +835,171 @@ mod tests {
         ] {
             assert_eq!(errors(yaml), refused, "{yaml}");
         }
+    }
+
+    #[test]
+    fn heartbeat_watch_fields_and_auth_mode_are_validated() {
+        use crate::config::AuthMode;
+        let ingest = |auth_mode| IngestAuthorization {
+            auth_mode,
+            detector_sources: &[],
+            prefix_sources: &[],
+        };
+        let parse = |yaml: &str| -> CorrelationConfig { crate::config::parse_yaml(yaml).unwrap() };
+
+        let off = parse("sources: {fastnetmon: {weight: 1.0}}");
+        assert_eq!(off.sources["fastnetmon"].heartbeat_interval_seconds, None);
+        assert_eq!(off.sources["fastnetmon"].heartbeat_traffic, None);
+        assert!(off.validate(&ingest(AuthMode::None)).is_empty());
+
+        for (interval, accepted) in [
+            (0, false),
+            (59, false),
+            (60, true),
+            (86_400, true),
+            (86_401, false),
+        ] {
+            let config = parse(&format!(
+                "sources: {{fastnetmon: {{heartbeat_interval_seconds: {interval}}}}}"
+            ));
+            let field_errors = config.validate_fields();
+            assert_eq!(
+                field_errors.is_empty(),
+                accepted,
+                "interval {interval}: {field_errors:?}"
+            );
+            for mode in [AuthMode::None, AuthMode::Mtls] {
+                let errors = config.validate(&ingest(mode));
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| e.contains("heartbeat watch needs http.auth.mode credentials")),
+                    "{interval} {mode:?}: {errors:?}"
+                );
+            }
+            let errors = config.validate(&ingest(AuthMode::Credentials));
+            assert_eq!(errors.is_empty(), accepted, "{interval}: {errors:?}");
+        }
+
+        let traffic_without_interval = parse("sources: {fastnetmon: {heartbeat_traffic: true}}");
+        assert_eq!(
+            traffic_without_interval
+                .validate_fields()
+                .iter()
+                .filter(|e| e.contains("heartbeat_traffic requires"))
+                .count(),
+            1
+        );
+        let traffic_false_without_interval =
+            parse("sources: {fastnetmon: {heartbeat_traffic: false}}");
+        assert!(traffic_false_without_interval.validate_fields().is_empty());
+
+        let bad_name =
+            parse("sources: {Fast_Net: {heartbeat_interval_seconds: 60, heartbeat_traffic: true}}");
+        let errors = bad_name.validate_fields();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("token source pattern"), "{errors:?}");
+        // The same name is untouched by unrelated source settings.
+        let unwatched = parse("sources: {Fast_Net: {weight: 1.0}}");
+        assert!(unwatched.validate_fields().is_empty());
+
+        // A watch works with correlation off and without reports_end or a ban.
+        let off_watch = parse(
+            "enabled: false\nsources: {watchdog: {heartbeat_interval_seconds: 60, heartbeat_traffic: true}}",
+        );
+        assert!(
+            off_watch
+                .validate(&ingest(AuthMode::Credentials))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn heartbeat_redaction_and_editor_round_trip_keep_absent_fields_absent() {
+        let mut config = CorrelationConfig::default();
+        config.sources.insert(
+            "fastnetmon".into(),
+            SourceConfig {
+                heartbeat_interval_seconds: Some(90),
+                heartbeat_traffic: Some(true),
+                ..Default::default()
+            },
+        );
+        config.sources.insert(
+            "watchdog".into(),
+            SourceConfig {
+                heartbeat_interval_seconds: Some(300),
+                ..Default::default()
+            },
+        );
+        config
+            .sources
+            .insert("plain".into(), SourceConfig::default());
+
+        let view = config.redacted();
+        assert_eq!(
+            view["sources"]["fastnetmon"]["heartbeat_interval_seconds"],
+            90
+        );
+        assert_eq!(view["sources"]["fastnetmon"]["heartbeat_traffic"], true);
+        assert_eq!(
+            view["sources"]["watchdog"]["heartbeat_interval_seconds"],
+            300
+        );
+        assert!(
+            view["sources"]["watchdog"]
+                .get("heartbeat_traffic")
+                .is_none()
+        );
+        assert!(
+            view["sources"]["plain"]
+                .get("heartbeat_interval_seconds")
+                .is_none()
+        );
+        assert!(view["sources"]["plain"].get("heartbeat_traffic").is_none());
+
+        // The editor sends this view back: it must deserialize and validate.
+        let round_trip: CorrelationConfig = serde_json::from_value(view).unwrap();
+        assert_eq!(
+            round_trip.sources["fastnetmon"].heartbeat_interval_seconds,
+            Some(90)
+        );
+        assert_eq!(
+            round_trip.sources["fastnetmon"].heartbeat_traffic,
+            Some(true)
+        );
+        assert_eq!(
+            round_trip.sources["watchdog"].heartbeat_interval_seconds,
+            Some(300)
+        );
+        assert_eq!(round_trip.sources["watchdog"].heartbeat_traffic, None);
+        let ingest = IngestAuthorization {
+            auth_mode: crate::config::AuthMode::Credentials,
+            detector_sources: &[],
+            prefix_sources: &[],
+        };
+        assert!(round_trip.validate(&ingest).is_empty());
+
+        // Absent watch fields stay absent in the serialized YAML.
+        let yaml = serde_saphyr::to_string(&config).unwrap();
+        assert!(!yaml.contains("heartbeat_traffic: false"), "{yaml}");
+        let parsed: CorrelationConfig = crate::config::parse_yaml(&yaml).unwrap();
+        assert_eq!(
+            parsed.sources["fastnetmon"].heartbeat_interval_seconds,
+            Some(90)
+        );
+        assert_eq!(parsed.sources["fastnetmon"].heartbeat_traffic, Some(true));
+        assert_eq!(parsed.sources["plain"].heartbeat_interval_seconds, None);
+        assert_eq!(parsed.sources["plain"].heartbeat_traffic, None);
+        config
+            .sources
+            .get_mut("watchdog")
+            .unwrap()
+            .heartbeat_traffic = Some(false);
+        assert_eq!(
+            config.redacted()["sources"]["watchdog"]["heartbeat_traffic"],
+            false
+        );
     }
 
     #[test]
@@ -1587,6 +1840,8 @@ match_dimensions: [customer_id, pop]
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![],
                 reports_end: None,
+                heartbeat_interval_seconds: None,
+                heartbeat_traffic: None,
             },
         );
         let errors = config.validate_fields();
@@ -1610,6 +1865,8 @@ match_dimensions: [customer_id, pop]
                 mode: SourceMode::Primary,
                 match_dimensions: vec![MatchDimension::Pop],
                 reports_end: None,
+                heartbeat_interval_seconds: None,
+                heartbeat_traffic: None,
             },
         );
         let errors = config.validate_fields();
@@ -1633,6 +1890,8 @@ match_dimensions: [customer_id, pop]
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop, MatchDimension::CustomerId],
                 reports_end: None,
+                heartbeat_interval_seconds: None,
+                heartbeat_traffic: None,
             },
         );
         let errors = config.validate_fields();
@@ -1658,6 +1917,8 @@ match_dimensions: [customer_id, pop]
                 mode: SourceMode::Corroborating,
                 match_dimensions: vec![MatchDimension::Pop],
                 reports_end: None,
+                heartbeat_interval_seconds: None,
+                heartbeat_traffic: None,
             },
         );
         let redacted = config.redacted();

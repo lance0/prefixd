@@ -75,6 +75,8 @@ pub struct HealthResponse {
     /// Which detector sources keep their attacks open until the detector ends
     /// them (ADR 045), and for how long at most.
     open_attacks: OpenAttackSettings,
+    /// Local detector receipts only. No effect on health or readiness.
+    detector_watches: Vec<crate::domain::detector::WatchDetail>,
     /// Playbooks whose FlowSpec first step is outside the running TTL limits.
     playbook_ttl_warnings: Vec<String>,
     /// Current inventory and safelist warnings; null if coverage could not be read.
@@ -719,7 +721,17 @@ pub async fn health_detail(
     });
     let lease = state.lease.as_ref().map(|lease| lease.health());
     let mut reasons = Vec::new();
-    let fence_active = state.fence.is_active();
+    // Finish all asynchronous reads before sampling the common response epoch.
+    // Reload holds the playbooks and correlation guards at once, so this never does.
+    let correlation = state.correlation_config.read().await;
+    let open_attacks = OpenAttackSettings {
+        sources: correlation.reports_end_by_source(),
+        max_age_seconds: state.settings.timers.open_attack_max_age_seconds,
+    };
+    drop(correlation);
+    let playbooks = state.playbooks.read().await;
+    let (response_epoch, detector_watches) = state.detector_watches.snapshot(&state.fence);
+    let fence_active = response_epoch.is_some();
     if fence_active {
         if active_mitigations.is_none() {
             reasons.push(HealthReason {
@@ -856,7 +868,7 @@ pub async fn health_detail(
             OperationsHealth::unknown("read_failed")
         }
         Ok((_, Some(_))) if !fence_active => OperationsHealth::not_evaluated(),
-        Ok((_, Some(epoch))) if state.fence.epoch().ok() != Some(epoch) => {
+        Ok((_, Some(epoch))) if response_epoch != Some(epoch) => {
             OperationsHealth::unknown("not_confirmed")
         }
         Ok((operations, _)) => operations,
@@ -869,14 +881,6 @@ pub async fn health_detail(
         "degraded"
     };
 
-    // Before the playbooks guard: reload takes these two in this order.
-    let correlation = state.correlation_config.read().await;
-    let open_attacks = OpenAttackSettings {
-        sources: correlation.reports_end_by_source(),
-        max_age_seconds: state.settings.timers.open_attack_max_age_seconds,
-    };
-    drop(correlation);
-    let playbooks = state.playbooks.read().await;
     Ok(Json(HealthResponse {
         status: status.into(),
         mode: state.settings.mode.as_str(),
@@ -914,6 +918,7 @@ pub async fn health_detail(
         automation,
         router_sessions: peers.router_sessions,
         open_attacks,
+        detector_watches,
         protection_warnings,
         playbook_ttl_warnings: playbooks
             .ttl_issues(&state.settings)

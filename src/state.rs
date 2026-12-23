@@ -126,6 +126,7 @@ pub struct AppState {
     pub alerting_loaded_at: RwLock<Timestamp>,
     /// Correlation engine configuration (RwLock for hot-reload)
     pub correlation_config: RwLock<ConfigVersion<CorrelationConfig>>,
+    pub(crate) detector_watches: crate::domain::detector::Watches,
     /// Timestamp when correlation config was last loaded
     pub correlation_loaded_at: RwLock<Timestamp>,
     config_revision_key: ConfigRevisionKey,
@@ -405,6 +406,7 @@ impl AppState {
             ws_broadcast,
             alerting: Arc::new(RwLock::new(alerting)),
             alerting_loaded_at: RwLock::new(Timestamp::now()),
+            detector_watches: crate::domain::detector::Watches::new(&correlation_config.value),
             correlation_config: RwLock::new(correlation_config),
             correlation_loaded_at: RwLock::new(Timestamp::now()),
             config_revision_key,
@@ -922,6 +924,7 @@ impl AppState {
         *playbooks_guard =
             ConfigVersion::new(playbooks, playbooks_revision, Some(self.playbooks_path()));
         *playbooks_loaded_at = now;
+        self.detector_watches.configure(&self.fence, &correlation);
         *correlation_guard =
             ConfigVersion::new(correlation, correlation_revision, Some(correlation_source));
         *correlation_loaded_at = now;
@@ -1147,6 +1150,43 @@ mod tests {
         )
         .unwrap();
         (dir, state)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_reload_preserves_receipts_until_retirement() {
+        let (_dir, state) = reload_state();
+        let path = state.correlation_path();
+        let write = |interval| {
+            std::fs::write(
+                &path,
+                format!("sources: {{watchdog: {{heartbeat_interval_seconds: {interval}}}}}"),
+            )
+            .unwrap()
+        };
+        let watches = &state.detector_watches;
+        let fence = &state.fence;
+        let detail = || serde_json::to_value(watches.snapshot(fence).1).unwrap();
+        write(90);
+        state.reload_config().await.unwrap();
+        let ticket = watches.begin(fence, &fence.begin_turn().unwrap()).unwrap();
+        watches.accept(fence, ticket, "watchdog", None).unwrap();
+        tokio::time::advance(std::time::Duration::from_secs(70)).await;
+        state.reload_config().await.unwrap();
+        assert_eq!(detail()[0]["last_heartbeat_age_seconds"], 70);
+        write(59);
+        assert!(state.reload_config().await.is_err());
+        assert_eq!(detail()[0]["liveness"], "current");
+        write(60);
+        state.reload_config().await.unwrap();
+        assert_eq!(detail()[0]["liveness"], "silent");
+        std::fs::write(&path, "sources: {}").unwrap();
+        state.reload_config().await.unwrap();
+        assert_eq!(detail(), json!([]));
+        write(60);
+        state.reload_config().await.unwrap();
+        assert!(watches.accept(fence, ticket, "watchdog", None).is_err());
+        assert_eq!(detail()[0]["liveness"], "waiting");
+        assert_eq!(detail()[0]["last_heartbeat_age_seconds"], json!(null));
     }
 
     async fn running_alerting(state: &AppState) -> Arc<AlertingService> {

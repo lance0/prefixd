@@ -1086,6 +1086,7 @@ pub async fn update_correlation_config(
 
     // Hot-swap in-memory config
     let previous_enabled = correlation_guard.value.enabled;
+    state.detector_watches.configure(&state.fence, &new_config);
     correlation_guard.value = new_config.clone();
     state.record_config_write(
         "correlation",
@@ -1189,6 +1190,122 @@ mod tests {
             .unwrap();
         let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, value)
+    }
+
+    #[tokio::test]
+    async fn correlation_editor_accepts_watch_round_trip_and_refuses_invalid_or_mtls_watches() {
+        let (dir, state) = test_state();
+        let mut config = CorrelationConfig::default();
+        config.sources.insert(
+            "fastnetmon".into(),
+            crate::correlation::SourceConfig {
+                heartbeat_interval_seconds: Some(90),
+                heartbeat_traffic: Some(true),
+                ..Default::default()
+            },
+        );
+        let revision = state.correlation_config.read().await.revision.clone();
+        let (status, body) = finish(update_correlation_config(
+            State(state.clone()),
+            Extension(state.fence.begin_turn().unwrap()),
+            admin(),
+            Ok(ApiJson(UpdateCorrelationRequest { config, revision })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["config"]["sources"]["fastnetmon"]["heartbeat_interval_seconds"],
+            90
+        );
+        assert_eq!(
+            body["config"]["sources"]["fastnetmon"]["heartbeat_traffic"],
+            true
+        );
+        let (status, body) = finish(get_correlation_config(State(state.clone()), admin())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["config"]["sources"]["fastnetmon"]["heartbeat_interval_seconds"],
+            90
+        );
+        assert_eq!(
+            body["config"]["sources"]["fastnetmon"]["heartbeat_traffic"],
+            true
+        );
+        let saved = std::fs::read_to_string(dir.path().join("correlation.yaml")).unwrap();
+
+        // Invalid watch: refused, nothing saved and the running config kept.
+        let revision = state.correlation_config.read().await.revision.clone();
+        let mut invalid = CorrelationConfig::default();
+        invalid.sources.insert(
+            "fastnetmon".into(),
+            crate::correlation::SourceConfig {
+                heartbeat_interval_seconds: Some(59),
+                heartbeat_traffic: Some(true),
+                ..Default::default()
+            },
+        );
+        let (status, body) = finish(update_correlation_config(
+            State(state.clone()),
+            Extension(state.fence.begin_turn().unwrap()),
+            admin(),
+            Ok(ApiJson(UpdateCorrelationRequest {
+                config: invalid,
+                revision,
+            })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("correlation.yaml")).unwrap(),
+            saved
+        );
+
+        // mTLS supplies no detector identity: the same watch is refused.
+        let dir_mtls = tempfile::tempdir().unwrap();
+        let mut settings = test_settings();
+        settings.http.auth.mode = crate::config::AuthMode::Mtls;
+        settings.http.tls = Some(crate::config::TlsConfig {
+            cert_path: "server.crt".into(),
+            key_path: "server.key".into(),
+            ca_path: Some("ca.crt".into()),
+        });
+        let state_mtls = AppState::new(
+            settings,
+            Inventory::new(vec![]),
+            Playbooks { playbooks: vec![] },
+            Arc::new(MockRepository::new()),
+            Arc::new(MockAnnouncer::new()),
+            dir_mtls.path().to_path_buf(),
+        )
+        .unwrap();
+        let mut watch = CorrelationConfig::default();
+        watch.sources.insert(
+            "fastnetmon".into(),
+            crate::correlation::SourceConfig {
+                heartbeat_interval_seconds: Some(90),
+                ..Default::default()
+            },
+        );
+        let revision = state_mtls.correlation_config.read().await.revision.clone();
+        let (status, body) = finish(update_correlation_config(
+            State(state_mtls.clone()),
+            Extension(state_mtls.fence.begin_turn().unwrap()),
+            admin(),
+            Ok(ApiJson(UpdateCorrelationRequest {
+                config: watch,
+                revision,
+            })),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["details"]["errors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e.as_str().unwrap().contains("http.auth.mode credentials"))
+        );
+        assert!(!dir_mtls.path().join("correlation.yaml").exists());
     }
 
     #[tokio::test]
