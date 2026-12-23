@@ -1,4 +1,4 @@
-import type { Mitigation } from "./api"
+import { withdrawalState, type Mitigation } from "./api"
 import type { Attack } from "./attack-rates"
 import { formatBps } from "./format"
 import type { RuleState, RuleStateId } from "./rule-state"
@@ -90,8 +90,9 @@ export function byUrgency(a: RuleRow, b: RuleRow): number {
   return LOUDEST_FIRST.indexOf(a.tone) - LOUDEST_FIRST.indexOf(b.tone) || a.start - b.start || a.id.localeCompare(b.id)
 }
 
+/** Not while a withdrawal is on its way, or when it is not known whether one is. */
 export function canEnd({ mitigation, state }: Pick<RuleRow, "mitigation" | "state">): boolean {
-  return state.group !== "ended" && state.group !== "withdrawing" && !mitigation.withdrawal_pending && (mitigation.status === "active" || mitigation.status === "escalated")
+  return state.group !== "ended" && state.group !== "withdrawing" && withdrawalState(mitigation) === "none" && (mitigation.status === "active" || mitigation.status === "escalated")
 }
 
 const VECTORS = new Map([

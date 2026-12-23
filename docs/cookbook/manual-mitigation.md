@@ -107,8 +107,8 @@ In the dashboard, **Rules** shows the same rule with its expiry.
 
 ### Subnet destination
 
-When an attack targets a port across an entire allocation, use **Create
-FlowSpec rule** and enter the complete **Destination IP or CIDR**. The preview
+When an attack targets a port across an entire allocation, use **Rules → Add by
+hand → Custom rule** and enter the complete **Destination IP or CIDR**. The preview
 shows the full prefix, protocol, ports, action and TTL before submission.
 
 For example, to discard UDP port 443 across `203.0.112.0/22`:

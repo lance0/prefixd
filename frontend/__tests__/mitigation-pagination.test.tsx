@@ -2,10 +2,12 @@ import { choose } from "./support/native-select"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { SWRConfig } from "swr"
 import { useEffect, type ReactNode } from "react"
-import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest"
-import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
+import { beforeEach, describe, expect, it, vi } from "vitest"
+import { RulesView } from "@/components/dashboard/rules-view"
+import { Toaster } from "@/components/ui/toast"
 import { getAllMitigations, type Mitigation } from "@/lib/api"
 import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { itemButton, itemIds, typeAndEnter } from "./support/list-page"
 
 const controller = useFakeController()
 
@@ -20,16 +22,16 @@ const rows: Mitigation[] = Array.from({ length: 121 }, (_, index) => ({
 }))
 
 let served = rows
-let failCursor: string | null = null
+let fails = false
 
 beforeEach(() => {
   served = rows
-  failCursor = null
+  fails = false
   signIn(controller, "credentials", operatorResponse("operator"))
-  controller.route("GET", "/v1/config/inventory", () => json({ customers: ["acme", "older-customer"].map((customer_id) => ({ customer_id })) }))
+  controller.route("GET", "/v1/config/inventory", () => json({ customers: ["acme", "older-customer"].map((customer_id) => ({ customer_id, services: [] })) }))
   controller.route("GET", "/v1/pops", () => json([{ pop: "iad1" }, { pop: "old-pop" }]))
   controller.route("GET", "/v1/mitigations", ({ query }) => {
-    if (failCursor !== null && query.get("cursor") === failCursor) return failure(502)
+    if (fails) return failure(502)
     const q = query.get("q")?.toLowerCase() ?? ""
 
     const matching = served.filter((row) =>
@@ -46,138 +48,89 @@ beforeEach(() => {
   })
 })
 
-async function nextPage(page: number) {
-  fireEvent.click(screen.getByRole("button", { name: "Next" }))
-  await screen.findByText(`Page ${page}`)
-}
-
-describe("mitigation row decision", () => {
-  const summary = {
-    status: "recorded", version: "v1", reason: "udp_flood matched playbook flood_police",
-    selection: {
-      playbook: "flood_police", step_index: 0, rule_index: null, chunk_index: 0,
-      original_vector: "udp_flood", effective_vector: "udp_flood", fallback_reason: null,
-    },
-  } as const
-
-  it.each([
-    [summary, summary.reason],
-    [{ status: "unreadable" }, "The stored decision can’t be read."],
-    [undefined, "Decision not recorded at admission. Current group: Pending · 1 source · 25% confidence"],
-  ] as const)("describes the decision on keyboard focus: %s", async (policy_decision, expected) => {
-    // Radix measures the tooltip with ResizeObserver, which jsdom lacks.
-    vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} })
-    onTestFinished(() => { vi.unstubAllGlobals() })
-    served = [{ ...rows[0], policy_decision, reason: "Withdrawn by operator", correlation: {
-      signal_group_id: "current", derived_confidence: 0.25, source_count: 1, corroboration_met: false,
-    } }]
-    renderApp(<MitigationsContentLive />)
-    const details = await screen.findByRole("button", { name: "View mitigation details" })
-    await act(async () => { details.focus() })
-    expect(details).toHaveFocus()
-    // Mouse users see the hint; the button's label already names the action.
-    expect(screen.getByRole("tooltip").textContent).toBe(`${expected}Open details`)
-    expect(details).toHaveAccessibleDescription(expected)
-    fireEvent.keyDown(details, { key: "Escape" })
-    expect(screen.queryByRole("tooltip")).toBeNull()
-    expect(details).toHaveFocus()
-  })
-})
+const card = () => screen.getByRole("region", { name: /rules$/i })
+const search = () => screen.getByRole("searchbox", { name: "Search rules" })
+const box = (address: string) => screen.getByRole("checkbox", { name: `Select the rule for ${address}` })
+const lastRead = () => controller.calls("GET", "/v1/mitigations").at(-1)!.query
 
 describe("complete mitigation navigation", () => {
-  it("reaches rows beyond 100 while rendering only one page, and returns through server cursors", async () => {
-    renderApp(productionDedup(<MitigationsContentLive />))
-    await screen.findByText("Page 1")
-
-    for (let page = 2; page <= 7; page++) await nextPage(page)
-    expect(screen.getByRole("link", { name: "203.0.113.121" })).toBeInTheDocument()
-    expect(screen.getAllByRole("row")).toHaveLength(2)
-    expect(screen.getByRole("button", { name: "Next" })).toBeDisabled()
-    fireEvent.click(screen.getByRole("button", { name: "Previous" }))
-    await screen.findByText("Page 6")
-    expect(screen.getByRole("link", { name: "203.0.113.101" })).toBeInTheDocument()
-    expect(controller.calls("GET", "/v1/mitigations").every((call) => call.query.get("limit") === "20")).toBe(true)
+  it("loads the older rules into the same list, and says when that is all of them", async () => {
+    renderApp(productionDedup(<RulesView />))
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    expect(card()).toHaveTextContent("The newest 100 active rules. There are older ones.")
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(itemIds()).toHaveLength(121))
+    expect(itemIds().at(-1)).toBe("mitigation-121")
+    expect(card()).toHaveTextContent("All 121 active rules.")
+    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument()
   })
 
-  it("searches and filters on the server, with choices outside the current page", async () => {
-    renderApp(<MitigationsContentLive />)
-    await screen.findByText("Page 1")
-    await nextPage(2)
-    fireEvent.change(screen.getByRole("textbox", { name: "Search mitigations" }), { target: { value: "older-customer" } })
-    expect(await screen.findByRole("link", { name: "203.0.113.121" })).toBeInTheDocument()
-    expect(screen.getByText("Page 1")).toBeInTheDocument()
-    expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("cursor")).toBeNull()
-    expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("q")).toBe("older-customer")
-    fireEvent.change(screen.getByRole("textbox", { name: "Search mitigations" }), { target: { value: "" } })
-    await screen.findByRole("link", { name: "203.0.113.1" })
+  it("searches and filters on the server, with choices that no loaded rule has", async () => {
+    renderApp(<RulesView />)
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    typeAndEnter("Search rules", "older-customer")
+    await waitFor(() => expect(itemIds()).toEqual(["mitigation-121"]))
+    expect(lastRead().get("q")).toBe("older-customer")
+    typeAndEnter("Search rules", "")
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
     await choose(screen.getByRole("combobox", { name: "Customer" }), "older-customer")
-    expect(await screen.findByRole("link", { name: "203.0.113.121" })).toBeInTheDocument()
-    expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("customer_id")).toBe("older-customer")
+    await waitFor(() => expect(itemIds()).toEqual(["mitigation-121"]))
+    expect(lastRead().get("customer_id")).toBe("older-customer")
   })
 
-  it("keeps failed continuation separate from empty results and permits retry or previous navigation", async () => {
-    failCursor = "20"
-    renderApp(<MitigationsContentLive />)
-    await screen.findByText("Page 1")
-    fireEvent.click(screen.getByRole("button", { name: "Next" }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("Unable to load mitigations")
-    expect(screen.queryByText("No mitigations with these statuses")).not.toBeInTheDocument()
-    expect(screen.getByRole("button", { name: "Previous" })).toBeEnabled()
-    failCursor = null
-    fireEvent.click(screen.getByRole("button", { name: "Retry mitigations" }))
-    await screen.findByRole("link", { name: "203.0.113.21" })
-    fireEvent.click(screen.getByRole("button", { name: "Previous" }))
-    await screen.findByText("Page 1")
+  it("keeps every filter in the address, and reads it from there", async () => {
+    const { router } = renderApp(<RulesView />, { url: "/mitigations?status=all&customer=acme&pop=iad1&q=203.0.113.7" })
+    await waitFor(() => expect(itemIds()).toEqual(["mitigation-7", "mitigation-70", "mitigation-71", "mitigation-72", "mitigation-73", "mitigation-74", "mitigation-75", "mitigation-76", "mitigation-77", "mitigation-78", "mitigation-79"]))
+    expect(Object.fromEntries(controller.calls("GET", "/v1/mitigations")[0].query)).toEqual({ customer_id: "acme", pop: "iad1", q: "203.0.113.7", limit: "100" })
+    expect(search()).toHaveValue("203.0.113.7")
+    expect(screen.getByRole("combobox", { name: "Status" })).toHaveValue("all")
+    await choose(screen.getByRole("combobox", { name: "Status" }), "Withdrawn")
+    expect(window.location.search).toBe("?status=withdrawn&customer=acme&pop=iad1&q=203.0.113.7")
+    await waitFor(() => expect(lastRead().get("status")).toBe("withdrawn"))
+    await choose(screen.getByRole("combobox", { name: "Status" }), "Active")
+    // What the page opens with is left out.
+    expect(window.location.search).toBe("?customer=acme&pop=iad1&q=203.0.113.7")
+    fireEvent.click(screen.getByRole("button", { name: "Clear filters" }))
+    expect(window.location.search).toBe("")
+    expect(search()).toHaveValue("")
+    expect(router.push).not.toHaveBeenCalled()
   })
 
-  it("clears hidden selections on navigation and backs up when polling empties the last page", async () => {
-    served = rows.slice(0, 21)
-    vi.useFakeTimers()
-
-    try {
-      renderApp(<MitigationsContentLive />)
-      await act(() => vi.advanceTimersByTimeAsync(0))
-      fireEvent.click(screen.getByRole("checkbox", { name: "Select mitigation 203.0.113.1" }))
-      fireEvent.click(screen.getByRole("button", { name: "Next" }))
-      await act(() => vi.advanceTimersByTimeAsync(0))
-      expect(screen.queryByText("1 selected")).not.toBeInTheDocument()
-      served = rows.slice(0, 20)
-      await act(() => vi.advanceTimersByTimeAsync(5000))
-      await act(() => vi.advanceTimersByTimeAsync(20))
-      expect(screen.getByText("Page 1")).toBeInTheDocument()
-      expect(screen.getByRole("link", { name: "203.0.113.1" })).toBeInTheDocument()
-      expect(screen.getByRole("button", { name: "Previous" })).toBeDisabled()
-      await act(() => vi.advanceTimersByTimeAsync(5000))
-      expect(screen.getByRole("button", { name: "Next" })).toBeDisabled()
-    } finally {
-      vi.clearAllTimers()
-      vi.useRealTimers()
-    }
+  it("keeps the rules when older ones cannot be loaded, and tries again", async () => {
+    renderApp(<RulesView />)
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    fails = true
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+    expect(await screen.findByText("The older active rules could not be loaded. Try again.")).toBeInTheDocument()
+    expect(itemIds()).toHaveLength(100)
+    fails = false
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(itemIds()).toHaveLength(121))
   })
 
-  it("prunes realtime selections by ID while preserving an open bulk confirmation's original scope", async () => {
+  it("drops a picked rule that is no longer listed, but keeps what an open confirmation is about", async () => {
     served = [rows[0]]
     controller.route("POST", "/v1/mitigations/withdraw", () => failure(500))
     vi.useFakeTimers()
 
     try {
-      renderApp(<MitigationsContentLive />)
+      renderApp(<RulesView />)
       await act(() => vi.advanceTimersByTimeAsync(0))
-      fireEvent.click(screen.getByRole("checkbox", { name: "Select all active mitigations on this page" }))
+      const all = () => screen.getByRole("checkbox", { name: "Select all active rules in the list" })
+      fireEvent.click(all())
+      expect(screen.getByText("1 selected")).toBeInTheDocument()
       served = [rows[1]]
       await act(() => vi.advanceTimersByTimeAsync(5000))
       expect(screen.queryByText("1 selected")).not.toBeInTheDocument()
-      expect(screen.getByRole("checkbox", { name: "Select all active mitigations on this page" })).not.toBeChecked()
+      expect(all()).not.toBeChecked()
       served = rows.slice(0, 21)
       await act(() => vi.advanceTimersByTimeAsync(5000))
-      fireEvent.click(screen.getByRole("button", { name: "Next" }))
-      await act(() => vi.advanceTimersByTimeAsync(0))
-      fireEvent.click(screen.getByRole("checkbox", { name: "Select mitigation 203.0.113.21" }))
+      fireEvent.click(box("203.0.113.21"))
+      expect(all()).toHaveAttribute("aria-checked", "mixed")
       fireEvent.click(screen.getByRole("button", { name: "Withdraw selected (1)" }))
       served = rows.slice(0, 20)
       await act(() => vi.advanceTimersByTimeAsync(5000))
       expect(screen.getByRole("alertdialog")).toHaveTextContent("Withdraw the selected rule?")
-      expect(screen.getByText("Page 2")).toBeInTheDocument()
       fireEvent.change(screen.getByLabelText("Withdrawal reason"), { target: { value: "incident resolved" } })
       fireEvent.click(screen.getByRole("button", { name: "Withdraw 1" }))
       await act(() => vi.advanceTimersByTimeAsync(0))
@@ -186,6 +139,20 @@ describe("complete mitigation navigation", () => {
       vi.clearAllTimers()
       vi.useRealTimers()
     }
+  })
+
+  it("picks no more rules than the controller takes at once", async () => {
+    renderApp(<RulesView />)
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(itemIds()).toHaveLength(121))
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select all active rules in the list" }))
+    expect(screen.getByRole("button", { name: "Withdraw selected (100)" })).toBeInTheDocument()
+    expect(screen.getByText("100 selected")).toHaveTextContent("the most at once")
+    expect(box("203.0.113.101")).not.toBeChecked()
+    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }))
+    expect(screen.queryByRole("button", { name: /Withdraw selected/ })).not.toBeInTheDocument()
+    expect(itemButton("mitigation-1")).toHaveFocus()
   })
 })
 
@@ -213,8 +180,8 @@ describe("complete CSV input", () => {
     served = [{ ...rows[0], dst_ports: [53, 123, 389], src_ports: [123] }, rows[1]]
 
     try {
-      renderApp(<MitigationsContentLive />)
-      await screen.findByText("Page 1")
+      renderApp(<><RulesView /><Toaster /></>)
+      await waitFor(() => expect(itemIds()).not.toHaveLength(0))
       fireEvent.click(screen.getByRole("button", { name: "Export CSV" }))
       await waitFor(() => expect(blobs).toHaveLength(1))
       const [header, withPorts, withoutPorts] = (await blobs[0].text()).split("\n").map((line) => line.split(","))
@@ -236,10 +203,10 @@ describe("complete CSV input", () => {
       : json({ mitigations: [rows[0]], count: 1, next_cursor: "export-next", has_more: true }))
 
     try {
-      renderApp(<MitigationsContentLive />)
-      await screen.findByText("Page 1")
+      renderApp(<><RulesView /><Toaster /></>)
+      await waitFor(() => expect(itemIds()).not.toHaveLength(0))
       fireEvent.click(screen.getByRole("button", { name: "Export CSV" }))
-      expect(await screen.findByRole("alert")).toHaveTextContent("No file was downloaded")
+      expect((await screen.findAllByText(/No file was downloaded/)).length).toBeGreaterThan(0)
       expect(URL.createObjectURL).not.toHaveBeenCalled()
       await waitFor(() => expect(screen.getByRole("button", { name: "Export CSV" })).toBeEnabled())
     } finally {
@@ -274,131 +241,100 @@ function ReplayProbe({ events }: { events: string[] }) {
 }
 
 describe("review regressions", () => {
-  it("keeps rows visible on a rapid Next-Previous revisit under production deduplication", async () => {
-    vi.useFakeTimers()
-
-    try {
-      renderApp(productionDedup(<MitigationsContentLive />))
-      await act(() => vi.advanceTimersByTimeAsync(0))
-      fireEvent.click(screen.getByRole("button", { name: "Next" }))
-      await act(() => vi.advanceTimersByTimeAsync(0))
-      expect(screen.getByRole("link", { name: "203.0.113.21" })).toBeInTheDocument()
-      fireEvent.click(screen.getByRole("button", { name: "Previous" }))
-      await act(() => vi.advanceTimersByTimeAsync(0))
-      expect(screen.getByRole("link", { name: "203.0.113.1" })).toBeInTheDocument()
-    } finally {
-      vi.clearAllTimers()
-      vi.useRealTimers()
-    }
-  })
-
-  it("keeps the current page live across StrictMode replay and rapid revisits", async () => {
-    const events: string[] = []
-    renderApp(productionDedup(<><MitigationsContentLive /><ReplayProbe events={events} /></>), { reactStrictMode: true })
-    await screen.findByRole("link", { name: "203.0.113.1" })
-    expect(events.slice(0, 3)).toEqual(["setup", "cleanup", "setup"])
-    await nextPage(2)
-    fireEvent.click(screen.getByRole("button", { name: "Previous" }))
-    await screen.findByRole("link", { name: "203.0.113.1" })
-    expect(screen.queryByText("No mitigations with these statuses")).not.toBeInTheDocument()
-  })
-
   it("loads a remounted identical key while its original request is still pending", async () => {
     const pending = deferred<Response>()
     controller.route("GET", "/v1/mitigations", () => pending.promise)
-    const view = renderApp(productionDedup(<MitigationsContentLive />))
+    const view = renderApp(productionDedup(<RulesView />))
     await waitFor(() => expect(controller.calls("GET", "/v1/mitigations")).toHaveLength(1))
     view.rerender(productionDedup(<p>Details</p>))
-    view.rerender(productionDedup(<MitigationsContentLive />))
+    view.rerender(productionDedup(<RulesView />))
     await settle()
     pending.resolve(json({ mitigations: [rows[0]], count: 1, next_cursor: null, has_more: false }))
-    await screen.findByRole("link", { name: "203.0.113.1" })
+    await waitFor(() => expect(itemIds()).toEqual(["mitigation-1"]))
   })
 
   it("loads a pending first request across StrictMode replay without waiting for polling", async () => {
     const pending = deferred<Response>()
     controller.route("GET", "/v1/mitigations", () => pending.promise)
     const events: string[] = []
-    renderApp(productionDedup(<><MitigationsContentLive /><ReplayProbe events={events} /></>), { reactStrictMode: true })
+    renderApp(productionDedup(<><RulesView /><ReplayProbe events={events} /></>), { reactStrictMode: true })
     await waitFor(() => expect(controller.calls("GET", "/v1/mitigations")).toHaveLength(1))
     expect(events.slice(0, 3)).toEqual(["setup", "cleanup", "setup"])
     pending.resolve(json({ mitigations: [rows[0]], count: 1, next_cursor: null, has_more: false }))
-    await screen.findByRole("link", { name: "203.0.113.1" })
+    await waitFor(() => expect(itemIds()).toEqual(["mitigation-1"]))
   })
 
   it("excludes empty configured customer IDs before rendering customer choices", async () => {
-    controller.route("GET", "/v1/config/inventory", () => json({ customers: [{ customer_id: "" }, { customer_id: "acme" }] }))
-    renderApp(<MitigationsContentLive />)
-    await screen.findByText("Page 1")
+    controller.route("GET", "/v1/config/inventory", () => json({ customers: [{ customer_id: "", services: [] }, { customer_id: "acme", services: [] }] }))
+    renderApp(<RulesView />)
     const options = within(screen.getByRole("combobox", { name: "Customer" }))
     expect(await options.findByRole("option", { name: "acme" })).toBeInTheDocument()
     expect(options.getAllByRole("option")).toHaveLength(2)
   })
 
-  it("retains the last valid results when a multibyte draft exceeds the API byte limit", async () => {
-    renderApp(<MitigationsContentLive />)
-    await screen.findByRole("link", { name: "203.0.113.1" })
+  it("keeps the rules of the last valid search while the text is too long", async () => {
+    renderApp(<RulesView />)
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
     const reads = controller.calls("GET", "/v1/mitigations").length
-    fireEvent.change(screen.getByRole("textbox", { name: "Search mitigations" }), { target: { value: "β".repeat(129) } })
+    typeAndEnter("Search rules", "β".repeat(129))
     await settle()
     expect(controller.calls("GET", "/v1/mitigations")).toHaveLength(reads)
-    expect(screen.getByRole("link", { name: "203.0.113.1" })).toBeInTheDocument()
-    expect(screen.getByRole("textbox", { name: "Search mitigations" })).toHaveValue("β".repeat(129))
-    expect(screen.getByRole("textbox", { name: "Search mitigations" })).toHaveAttribute("aria-invalid", "true")
-    expect(screen.getByRole("alert")).toHaveTextContent("256 UTF-8 bytes")
-    expect(screen.getByRole("button", { name: "Export CSV" })).toBeDisabled()
-    fireEvent.change(screen.getByRole("textbox", { name: "Search mitigations" }), { target: { value: "β".repeat(128) } })
-    await screen.findByText("No matching mitigations")
-    expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get("q")).toBe("β".repeat(128))
-    fireEvent.change(screen.getByRole("textbox", { name: "Search mitigations" }), { target: { value: "203.0.113.121" } })
-    await screen.findByRole("link", { name: "203.0.113.121" })
+    expect(itemIds()).toHaveLength(100)
+    expect(search()).toHaveValue("β".repeat(129))
+    expect(search()).toHaveAttribute("aria-invalid", "true")
+    expect(screen.getByRole("alert")).toHaveTextContent("The list shows the search before it.")
+    typeAndEnter("Search rules", "β".repeat(128))
+    await screen.findByText("No active rules match these filters")
+    expect(lastRead().get("q")).toBe("β".repeat(128))
+    typeAndEnter("Search rules", "203.0.113.121")
+    await waitFor(() => expect(itemIds()).toEqual(["mitigation-121"]))
     expect(screen.queryByRole("alert")).not.toBeInTheDocument()
   })
 
-  it("searches a valid deep link beyond the old row cap on the first request", async () => {
-    renderApp(<MitigationsContentLive initialSearch="203.0.113.121" />)
-    await screen.findByRole("link", { name: "203.0.113.121" })
+  it("reads a link from before, whose search was for every status", async () => {
+    renderApp(<RulesView />, { url: "/mitigations?ip=203.0.113.121" })
+    await waitFor(() => expect(itemIds()).toEqual(["mitigation-121"]))
     expect(controller.calls("GET", "/v1/mitigations")[0].query.get("q")).toBe("203.0.113.121")
+    expect(controller.calls("GET", "/v1/mitigations")[0].query.get("status")).toBeNull()
+    expect(window.location.search).toBe("?q=203.0.113.121&status=all")
   })
 
   it("opens with no status filter from a status=all link", async () => {
-    renderApp(<MitigationsContentLive />, { url: "/mitigations?status=all" })
-    await screen.findByRole("link", { name: "203.0.113.1" })
+    renderApp(<RulesView />, { url: "/mitigations?status=all" })
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
     expect(controller.calls("GET", "/v1/mitigations")[0].query.get("status")).toBeNull()
-    expect(screen.getByRole("button", { name: "active" })).toHaveAttribute("aria-pressed", "false")
+    expect(screen.getByRole("combobox", { name: "Status" })).toHaveValue("all")
   })
 
-  it.each(["β".repeat(129), "x".repeat(257), "bad\0query"])("does not submit an invalid deep-link search (%#)", async (query) => {
-    renderApp(<MitigationsContentLive initialSearch={query} />)
-    await screen.findByRole("link", { name: "203.0.113.1" })
+  it.each(["β".repeat(129), "x".repeat(257), "bad\0query"])("does not submit an invalid search from a link (%#)", async (query) => {
+    renderApp(<RulesView />, { url: `/mitigations?q=${encodeURIComponent(query)}` })
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
     expect(controller.calls("GET", "/v1/mitigations").every((call) => call.query.get("q") === null)).toBe(true)
-    expect(screen.getByRole("textbox", { name: "Search mitigations" })).toHaveValue(query)
-    expect(screen.getByRole("alert")).toHaveTextContent("256 UTF-8 bytes")
-    expect(screen.getByRole("button", { name: "Export CSV" })).toBeDisabled()
+    expect(search()).toHaveValue(query)
+    expect(screen.getByRole("alert")).toHaveTextContent("too long to search for")
   })
 
   it("omits empty and reserved lowercase all POP choices while preserving exact identifiers", async () => {
     controller.route("GET", "/v1/pops", () => json([{ pop: "" }, { pop: "all" }, { pop: "All" }, { pop: "iad1" }]))
-    renderApp(<MitigationsContentLive />)
-    await screen.findByText("Page 1")
-    const options = within(screen.getByRole("combobox", { name: "POP" }))
-    expect(await options.findByRole("option", { name: "All POPs" })).toBeInTheDocument()
-    expect(options.getByRole("option", { name: "All" })).toBeInTheDocument()
-    expect(options.getByRole("option", { name: "iad1" })).toBeInTheDocument()
-    expect(options.queryByRole("option", { name: "" })).not.toBeInTheDocument()
-    expect(options.queryByRole("option", { name: "all" })).not.toBeInTheDocument()
-    expect(options.getAllByRole("option")).toHaveLength(3)
+    renderApp(<RulesView />)
+    const options = within(await screen.findByRole("combobox", { name: "Location" }))
+    expect(options.getAllByRole("option").map(({ textContent }) => textContent)).toEqual(["All locations", "All", "iad1"])
   })
 
-  it.each(["Customer", "POP"])("can select an actual All %s identifier without selecting the all-items sentinel", async (filter) => {
+  it("asks for a location only where there are several", async () => {
+    controller.route("GET", "/v1/pops", () => json([{ pop: "iad1" }]))
+    renderApp(<RulesView />)
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    expect(screen.queryByRole("combobox", { name: "Location" })).not.toBeInTheDocument()
+  })
+
+  it.each([["Customer", "customer_id"], ["Location", "pop"]])("can select an actual %s named All without selecting everything", async (filter, parameter) => {
     served = rows.map((row, index) => index === 120 ? { ...row, customer_id: "All", pop: "All" } : row)
-    controller.route("GET", "/v1/config/inventory", () => json({ customers: [{ customer_id: "All" }, { customer_id: "acme" }] }))
+    controller.route("GET", "/v1/config/inventory", () => json({ customers: [{ customer_id: "All", services: [] }, { customer_id: "acme", services: [] }] }))
     controller.route("GET", "/v1/pops", () => json([{ pop: "All" }, { pop: "iad1" }]))
-    renderApp(<MitigationsContentLive />)
-    await screen.findByText("Page 1")
-    await choose(screen.getByRole("combobox", { name: filter }), "All")
-    await settle()
-    expect(controller.calls("GET", "/v1/mitigations").at(-1)?.query.get(filter === "Customer" ? "customer_id" : "pop")).toBe("All")
-    expect(screen.getByRole("link", { name: "203.0.113.121" })).toBeInTheDocument()
+    renderApp(<RulesView />)
+    await choose(await screen.findByRole("combobox", { name: filter }), "All")
+    await waitFor(() => expect(itemIds()).toEqual(["mitigation-121"]))
+    expect(lastRead().get(parameter)).toBe("All")
   })
 })

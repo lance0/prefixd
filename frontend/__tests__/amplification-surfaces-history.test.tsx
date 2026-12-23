@@ -1,9 +1,10 @@
-import { act, screen } from "@testing-library/react"
+import { act, fireEvent, screen, waitFor } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 import { EventDetailPanel } from "@/components/dashboard/event-detail-panel"
-import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
+import { RulesView } from "@/components/dashboard/rules-view"
 import type { Event } from "@/lib/api"
 import { json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { itemButton, itemIds } from "./support/list-page"
 import {
   createdAt, installAmplificationEnvironment, rule, sourcePortRule,
 } from "./support/amplification-surfaces"
@@ -23,25 +24,32 @@ describe("amplification match display", () => {
     ]
 
     controller.route("GET", "/v1/mitigations", () => json({ mitigations, count: 3, next_cursor: null, has_more: false }))
-    renderApp(<MitigationsContentLive />, { url: "/mitigations" })
-    const long = await screen.findByText("UDP dst 53, 80, 123 +2", { selector: "td" })
-    expect(long).toHaveAttribute("title", "Destination ports: 53, 80, 123, 443, 5353")
-    expect(screen.getByText(/UDP dst 53, 80, 123 \+2 · created/)).toHaveAttribute("title", long.title)
-    expect(screen.getByText("UDP dst 8080", { selector: "td" })).toBeVisible()
-    expect(screen.getByText(/^UDP from .* src /, { selector: "td" })).not.toHaveTextContent("dst")
+    renderApp(<RulesView />, { url: "/mitigations" })
+    await waitFor(() => expect(itemIds()).toHaveLength(3))
+    expect(itemButton("first").closest("tr")).toHaveTextContent("UDP 5 ports")
+    expect(itemButton("second").closest("tr")).toHaveTextContent("UDP 8080")
+    // The rest is in the hint and in the record.
+    expect(screen.getByText("UDP 5 ports")).toHaveAttribute("title", "UDP dst 53, 80, 123, 443, 5353")
+    fireEvent.click(itemButton("first"))
+    fireEvent.click(await screen.findByRole("button", { name: "Decision, history and full record" }))
+    expect((await screen.findAllByText(/53, 80, 123, 443, 5353/)).length).toBeGreaterThan(0)
   })
 
   it("shows source ports, fragments and packet length in the mitigation list", async () => {
     signIn(controller, "credentials", operatorResponse("viewer"))
     await act(async () => {
-      renderApp(<MitigationsContentLive />, { url: "/mitigations" })
+      renderApp(<RulesView />, { url: "/mitigations" })
     })
     await settle()
-    const ports = await screen.findByText("UDP from 198.51.100.0/24 src 123, 389, 1900, 3702, 5353, 11211", { selector: "td" })
-    // A long port list wraps inside its cell instead of widening the table.
-    expect(ports).toHaveClass("whitespace-normal", "break-words")
-    expect(screen.getByText("UDP non-first fragments", { selector: "td" })).toBeInTheDocument()
-    expect(screen.getByText("UDP src 11211 length 1000–65535 B", { selector: "td" })).toBeInTheDocument()
+    const ids = itemIds()
+    expect(ids.length).toBeGreaterThan(2)
+
+    // The list says that there is more, and the record says what.
+    for (const id of ids) expect(itemButton(id ?? "").closest("tr")).toHaveTextContent("UDP, more conditions")
+    const words = () => screen.getByRole("complementary", { name: "Details" }).textContent
+    fireEvent.click(itemButton(sourcePortRule.mitigation_id))
+    fireEvent.click(await screen.findByRole("button", { name: "Decision, history and full record" }))
+    expect(words()).toMatch(/123, 389, 1900, 3702, 5353/)
   })
 
   it("shows the event's top source ports, and nothing when the detector sent none", () => {

@@ -1695,11 +1695,10 @@ The `mitigations`, `count`, `next_cursor` and `has_more` response fields are unc
 A persisted row that cannot be decoded fails the entire page with `500`, including
 a corrupt lookahead row; it is never silently omitted or reported as end of history.
 
-`count` is this page's row count, not a global total. The dashboard requests 20-row
-pages in this order, sends search and filters to the server, and renders
-one page at a time. Standard SWR caching retains visited pages for the app
-lifetime, with polling and shared WebSocket updates. Large-history memory
-qualification remains open.
+`count` is this page's row count, not a global total. The dashboard loads the
+newest rows in this order, sends search and filters to the server, and adds older
+rows to the same list on demand, up to the newest 1,000. It says when there are
+older ones.
 
 `withdrawal_pending` has three states. It is absent from responses that did not
 read the withdrawal ledger, including mitigation create, extend and withdraw
@@ -1734,13 +1733,17 @@ the row and pending request in one query and returns the same three-state field.
 
 The search input checks UTF-8 bytes before submitting typed or deep-linked
 queries. An invalid draft stays visible with an accessible error while results
-keep the last valid query; CSV export is disabled until the draft is valid.
+and the CSV export keep the last valid query. Every filter is in the address of
+the page, so a reload, Back and a shared link keep it. Without a status in the
+address, the page asks for `active`, `escalated` and `withdrawing`, the rules that
+can still be in effect; `status=all` in the address asks for every status.
 Customer choices come from the current configured inventory;
 POP choices come from `/v1/pops`. Empty choices and the reserved lowercase POP
 identifier `all` are omitted; the API treats `pop=all` as the global listing scope.
 An identifier named `All` remains an exact filter. Search can still find historical
 customer IDs.
-Selection and select-all apply to the current page. The bulk action reads
+Selection and select-all apply to the loaded rows, up to the 100 targets that one
+request takes. The bulk action reads
 `Withdraw selected (N)`, and its confirmation lists the selected targets with
 their scope, action and expiry from the snapshot taken when it opened. A
 background refresh does not rewrite that snapshot; a row whose target ended or

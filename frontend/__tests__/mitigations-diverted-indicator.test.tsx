@@ -1,6 +1,6 @@
 import { screen, within } from "@testing-library/react"
 import { describe, expect, it } from "vitest"
-import { MitigationsContentLive } from "@/components/dashboard/mitigations-content-live"
+import { RulesView } from "@/components/dashboard/rules-view"
 import { failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 import { diversion, mitigation, serveDiversions } from "./support/diverted-indicator"
 
@@ -16,7 +16,7 @@ describe("Diverted indicator", () => {
 
     controller.route("GET", "/v1/mitigations", () => json({ mitigations: [mitigation, otherHost, otherPop], count: 3, next_cursor: null, has_more: false }))
     serveDiversions(controller, () => json([diversion()]))
-    renderApp(<MitigationsContentLive />, { url: "/mitigations" })
+    renderApp(<RulesView />, { url: "/mitigations" })
     const links = await screen.findAllByRole("link", { name: "Diverted through scrubber profile scrubber-a: open Scrubbers" })
 
     expect(links).toHaveLength(1)
@@ -29,7 +29,7 @@ describe("Diverted indicator", () => {
     controller.route("GET", "/v1/pops", () => json([]))
     controller.route("GET", "/v1/mitigations", () => json({ mitigations: [mitigation, { ...mitigation, mitigation_id: "mit-2" }], count: 2, next_cursor: null, has_more: false }))
     serveDiversions(controller, () => failure(500))
-    renderApp(<MitigationsContentLive />, { url: "/mitigations" })
+    renderApp(<RulesView />, { url: "/mitigations" })
     const notice = await screen.findByText(/^Diversion state unknown\./)
 
     expect(within(notice).getByRole("link", { name: "check Scrubbers" })).toHaveAttribute("href", "/scrubbers")
