@@ -19,7 +19,7 @@ use prefixd::AppState;
 use prefixd::bgp::{FlowSpecReader, MockAnnouncer, PeerObserver, PeerStatus};
 use prefixd::config::{
     AuthMode, Customer, EventScope, Inventory, OperationMode, Playbook, PlaybookAction,
-    PlaybookMatch, PlaybookStep, PolicyProfile, Settings,
+    PlaybookMatch, PlaybookStep, Settings,
 };
 use prefixd::db::{ListParams, MockRepository, RepositoryTrait};
 use prefixd::domain::{ActionType, AttackVector, FlowSpecRule, MitigationStatus, TokenScope};
@@ -145,7 +145,6 @@ fn fixture_with(settings: Settings, prefix_playbooks: Vec<Playbook>) -> Fixture 
         customer_id: "hostgroup".into(),
         name: "Hostgroup customer".into(),
         prefixes: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
     let mut playbooks = common::test_playbooks();

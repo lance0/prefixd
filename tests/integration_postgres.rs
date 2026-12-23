@@ -1952,7 +1952,6 @@ customers:
     name: Initial Customer
     prefixes:
       - 10.0.0.0/24
-    policy_profile: normal
     services: []
 "#;
     write_yaml(temp_dir.path(), "inventory.yaml", initial_inventory);
@@ -1994,13 +1993,11 @@ customers:
     name: Initial Customer
     prefixes:
       - 10.0.0.0/24
-    policy_profile: normal
     services: []
   - customer_id: cust_added
     name: Added Customer
     prefixes:
       - 10.1.0.0/24
-    policy_profile: strict
     services: []
 "#;
     write_yaml(temp_dir.path(), "inventory.yaml", updated_inventory);

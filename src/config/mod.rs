@@ -677,6 +677,8 @@ pub struct AppConfig {
     pub alerting_source: &'static str,
     /// Keys the loader ignores and reports at startup.
     pub unknown_keys: Vec<UnknownKey>,
+    /// File warnings collected before startup initializes tracing.
+    pub warnings: Vec<String>,
     startup_sources: Option<StartupConfigSources>,
 }
 
@@ -701,6 +703,7 @@ impl AppConfig {
                 playbooks,
                 alerting_source,
                 unknown_keys: check.unknown_keys,
+                warnings: check.warnings,
                 startup_sources: Some(StartupConfigSources {
                     playbooks: StartupConfigSource {
                         bytes: playbooks_bytes.unwrap_or_default(),
@@ -990,8 +993,9 @@ impl AppConfig {
 
         let inventory = read(&mut check, inventory_file).and_then(|content| {
             match Inventory::from_yaml(&content) {
-                Ok((inventory, keys)) => {
+                Ok((inventory, mut keys)) => {
                     check.validated.push("inventory.yaml");
+                    check.warnings.extend(inventory.profile_warning(&mut keys));
                     check.unknown(&path("inventory.yaml"), keys);
                     Some(inventory)
                 }
@@ -2021,7 +2025,6 @@ customers:
   - customer_id: !!str 00123
     name: 'off'
     prefixes: [!!str '2001:db8::/32']
-    policy_profile: strict
     services:
       - service_id: web
         name: Web
@@ -2032,13 +2035,10 @@ customers:
         let customer = &inventory.customers[0];
         assert_eq!(customer.customer_id, "00123");
         assert_eq!(customer.name, "off");
-        assert_eq!(customer.policy_profile, PolicyProfile::Strict);
         assert_eq!(customer.services[0].allowed_ports.tcp, vec![80, 443]);
         assert_eq!(customer.services[0].allowed_ports.udp, vec![80, 443]);
         assert_eq!(customer.services[0].assets[0].role, None);
         assert_yaml_roundtrip::<Inventory>(input);
-        let tagged: PolicyProfile = parse_yaml("!strict").unwrap();
-        assert_eq!(tagged, PolicyProfile::Strict);
         let action: PlaybookAction = parse_yaml("!discard").unwrap();
         assert_eq!(
             serde_json::to_value(action).unwrap(),

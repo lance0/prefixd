@@ -1299,7 +1299,6 @@ fn test_inventory() -> Inventory {
         customer_id: "cust_test".to_string(),
         name: "Test Customer".to_string(),
         prefixes: vec!["203.0.113.0/24".to_string()],
-        policy_profile: prefixd::config::PolicyProfile::Normal,
         services: vec![Service {
             service_id: "svc_dns".to_string(),
             name: "DNS".to_string(),
@@ -2520,6 +2519,9 @@ async fn test_config_inventory_endpoint() {
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
     assert!(json["customers"].is_array(), "customers should be an array");
+    let customer = &json["customers"][0];
+    assert_eq!(customer["customer_id"], "cust_test");
+    assert!(customer.get("policy_profile").is_none());
     assert!(
         json["total_customers"].is_number(),
         "total_customers should be a number"
@@ -9682,7 +9684,7 @@ async fn reload_warns_about_unknown_keys() {
     std::fs::write(
         &inventory,
         format!(
-            "customers:\n  - customer_id: acme\n    name: ACME\n    prefixes: [203.0.113.0/24]\n    services:\n      - service_id: dns\n        name: DNS\n        allowed_port: {CANARY}\n"
+            "customers:\n  - customer_id: acme\n    name: ACME\n    policy_profile: {CANARY}\n    prefixes: [203.0.113.0/24]\n    services:\n      - service_id: dns\n        name: DNS\n        allowed_port: {CANARY}\n"
         ),
     )
     .unwrap();
@@ -9703,6 +9705,7 @@ async fn reload_warns_about_unknown_keys() {
         ]
     );
     assert!(!capture.text().contains(CANARY));
+    assert_eq!(capture.text().matches("policy_profile ignored").count(), 1);
 
     // Control: without the unknown keys, reload warns about nothing. A known
     // event proves the capture is live before the absence check.
@@ -9727,6 +9730,7 @@ async fn reload_warns_about_unknown_keys() {
         capture.text()
     );
     assert!(reload_warnings(&capture).is_empty());
+    assert!(!capture.text().contains("policy_profile"));
 }
 
 /// Reload checks playbook customers against the inventory it is loading, and
@@ -11595,7 +11599,6 @@ async fn test_corroborator_attaches_on_interface_dimension() {
         customer_id: "cust_test".to_string(),
         name: "Test Customer".to_string(),
         prefixes: vec!["203.0.113.0/24".to_string()],
-        policy_profile: prefixd::config::PolicyProfile::Normal,
         services: vec![Service {
             service_id: "svc_dns".to_string(),
             name: "DNS".to_string(),

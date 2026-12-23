@@ -812,7 +812,7 @@ pub fn extend_blackhole(
 mod tests {
     use super::*;
     use crate::bgp::{BlackholeSpeaker, FaultyBlackholes, FlowSpecWriter};
-    use crate::config::{Customer, PolicyProfile};
+    use crate::config::Customer;
     use crate::db::MockRepository;
     use crate::domain::{ActionParams, MatchCriteria, MitigationStatus};
     use std::sync::Arc;
@@ -836,7 +836,6 @@ mod tests {
             customer_id: "customer-a".into(),
             name: "Customer A".into(),
             prefixes: prefixes.iter().map(|prefix| prefix.to_string()).collect(),
-            policy_profile: PolicyProfile::Normal,
             services: vec![],
         }])
     }

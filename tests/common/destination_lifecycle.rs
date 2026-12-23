@@ -8,7 +8,7 @@ use axum::{
 use prefixd::{
     AppState,
     bgp::FlowSpecAnnouncer,
-    config::{BgpConfig, Customer, Inventory, OperationMode, Playbooks, PolicyProfile, Settings},
+    config::{BgpConfig, Customer, Inventory, OperationMode, Playbooks, Settings},
     db::{MockRepository, RepositoryTrait},
     domain::{FlowSpecRule, MitigationStatus, SpeakerTarget},
     scheduler::ReconciliationLoop,
@@ -49,7 +49,6 @@ impl Harness {
             customer_id: "subnet-owner".into(),
             name: "Subnet owner".into(),
             prefixes: vec!["203.0.112.0/22".into(), "2001:db8:1234::/48".into()],
-            policy_profile: PolicyProfile::Normal,
             services: vec![],
         }]);
         let state = AppState::new(

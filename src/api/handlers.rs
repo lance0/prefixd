@@ -6245,7 +6245,6 @@ mod tests {
                 customer_id: "customer-a".into(),
                 name: "Customer A".into(),
                 prefixes: vec!["203.0.113.0/24".into()],
-                policy_profile: crate::config::PolicyProfile::Normal,
                 services: vec![],
             }]);
             let mut state = AppState::new(

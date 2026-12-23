@@ -300,7 +300,7 @@ async fn ban_confidence_creates_a_mitigation_with_shipped_correlation() {
     use prefixd::AppState;
     use prefixd::bgp::MockAnnouncer;
     use prefixd::config::{
-        AuthMode, BgpMode, Customer, Inventory, OperationMode, Playbooks, PolicyProfile, Settings,
+        AuthMode, BgpMode, Customer, Inventory, OperationMode, Playbooks, Settings,
     };
     use prefixd::correlation::CorrelationConfig;
     use prefixd::db::{MockRepository, RepositoryTrait};
@@ -334,7 +334,6 @@ async fn ban_confidence_creates_a_mitigation_with_shipped_correlation() {
                 customer_id: "test".into(),
                 name: "Test customer".into(),
                 prefixes: vec!["198.51.100.0/24".into()],
-                policy_profile: PolicyProfile::Normal,
                 services: vec![],
             }]);
             let repo = Arc::new(MockRepository::new());
@@ -1925,7 +1924,7 @@ async fn script_outgoing_report_skips_building_while_reply_flood_keeps_rule() {
     use axum::http::{Request, StatusCode};
     use prefixd::AppState;
     use prefixd::bgp::MockAnnouncer;
-    use prefixd::config::{Customer, Inventory, OperationMode, Playbooks, PolicyProfile, Settings};
+    use prefixd::config::{Customer, Inventory, OperationMode, Playbooks, Settings};
     use prefixd::db::{MockRepository, RepositoryTrait};
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -1947,7 +1946,6 @@ async fn script_outgoing_report_skips_building_while_reply_flood_keeps_rule() {
             customer_id: "test".into(),
             name: "Test customer".into(),
             prefixes: vec!["203.0.113.0/24".into()],
-            policy_profile: PolicyProfile::Normal,
             services: vec![],
         }]),
         Playbooks::load(configs.join("playbooks.yaml")).unwrap(),
@@ -2061,7 +2059,7 @@ async fn script_ban_and_unban_pair_on_the_controller() {
     use axum::http::{Request, StatusCode};
     use prefixd::AppState;
     use prefixd::bgp::MockAnnouncer;
-    use prefixd::config::{Customer, Inventory, OperationMode, Playbooks, PolicyProfile, Settings};
+    use prefixd::config::{Customer, Inventory, OperationMode, Playbooks, Settings};
     use prefixd::db::{MockRepository, RepositoryTrait};
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -2083,7 +2081,6 @@ async fn script_ban_and_unban_pair_on_the_controller() {
             customer_id: "test".into(),
             name: "Test customer".into(),
             prefixes: vec!["2001:db8::/32".into()],
-            policy_profile: PolicyProfile::Normal,
             services: vec![],
         }]),
         Playbooks::load(configs.join("playbooks.yaml")).unwrap(),

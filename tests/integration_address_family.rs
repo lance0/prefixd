@@ -8,7 +8,7 @@ use prefixd::{
     AppState,
     api::create_test_router,
     bgp::{FlowSpecReader, MockAnnouncer},
-    config::{Customer, Inventory, OperationMode, PolicyProfile},
+    config::{Customer, Inventory, OperationMode},
     db::{MockRepository, RepositoryTrait},
     domain::AttackVector,
 };
@@ -32,7 +32,6 @@ fn state(
         customer_id: "family-test".into(),
         name: "Address family test".into(),
         prefixes: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
     let mut playbooks = common::test_playbooks();
@@ -68,7 +67,6 @@ fn prefix_state(
         customer_id: "family-test".into(),
         name: "Address family test".into(),
         prefixes: prefixes.into_iter().map(str::to_string).collect(),
-        policy_profile: PolicyProfile::Normal,
         services: vec![],
     }]);
     let mut playbooks = common::test_playbooks();
@@ -230,7 +228,6 @@ async fn portless_manual_and_detector_police_have_the_same_match() {
                     customer_id: "family-test".into(),
                     name: "Address family test".into(),
                     prefixes: vec!["203.0.113.0/24".into(), "2001:db8::/32".into()],
-                    policy_profile: PolicyProfile::Normal,
                     services: vec![Service {
                         service_id: "dns-ntp".into(),
                         name: "DNS and NTP".into(),

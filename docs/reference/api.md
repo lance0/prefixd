@@ -5213,7 +5213,7 @@ affect this history request. Embedded mitigation objects do not include
 ```json
 {
   "ip": "192.0.2.1",
-  "customer": { "customer_id": "acme", "name": "ACME Corp", "policy_profile": "normal" },
+  "customer": { "customer_id": "acme", "name": "ACME Corp" },
   "service": { "service_id": "web", "name": "Web Frontend" },
   "events": [
     {
@@ -5281,7 +5281,6 @@ read-only through the API; there is no `PUT /v1/config/inventory`. Edit
       "customer_id": "cust_example",
       "name": "Example Customer",
       "prefixes": ["203.0.113.0/24"],
-      "policy_profile": "normal",
       "services": [
         {
           "service_id": "svc_dns",

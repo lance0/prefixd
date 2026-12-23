@@ -211,7 +211,7 @@ function History() {
   const router = useRouter()
   const { data, list, rule, active, looking, resultsFailed } = useHistory(address, show, selected)
   const { attacks } = useAttackRates(HOUR)
-  const about = [data?.service?.name, data?.customer?.name, data?.customer && `Policy ${data.customer.policy_profile}`].filter(Boolean).join(" · ")
+  const about = [data?.service?.name, data?.customer?.name].filter(Boolean).join(" · ")
   const isOther = rule !== undefined && data !== undefined && !isSameAddress(rule.mitigation.victim_ip, data.ip)
   const showAll = show === "" ? null : () => change({ show: "" })
 

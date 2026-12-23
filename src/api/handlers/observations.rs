@@ -479,7 +479,6 @@ pub async fn get_ip_history(
                 Some(serde_json::json!({
                     "customer_id": context.customer_id,
                     "name": context.customer_name,
-                    "policy_profile": format!("{:?}", context.policy_profile).to_lowercase(),
                 })),
                 context
                     .service_id

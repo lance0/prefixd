@@ -657,8 +657,9 @@ impl AppState {
             crate::config::read_optional(&self.config_dir.join(name)).map_err(|e| invalid(name, e))
         };
         let inventory_content = required(inventory_file)?;
-        let (inventory, inventory_keys) =
+        let (inventory, mut inventory_keys) =
             Inventory::from_yaml(&inventory_content).map_err(|e| invalid(inventory_file, e))?;
+        let profile_warning = inventory.profile_warning(&mut inventory_keys);
         let _mitigation_guard = self.mitigation_lock.lock().await;
         turn.ensure_request()?;
         // Local safelist writers share this lock. Keep the database wait
@@ -855,6 +856,9 @@ impl AppState {
         let mut correlation_loaded_at = self.correlation_loaded_at.write().await;
         let mut alerting_loaded_at = self.alerting_loaded_at.write().await;
         turn.ensure_request()?;
+        if let Some(warning) = profile_warning {
+            tracing::warn!("{warning}");
+        }
         warn_unknown(inventory_file, inventory_keys);
         let now = Utc::now();
         *inventory_guard = inventory;

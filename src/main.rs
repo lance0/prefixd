@@ -108,6 +108,9 @@ async fn main() -> anyhow::Result<()> {
             "unknown configuration key ignored"
         );
     }
+    for warning in &config.warnings {
+        tracing::warn!("{warning}");
+    }
     prefixd::config::warn_removed_token_env();
     prefixd::observability::init_metrics(&config.settings.pop);
     // Refuse what `--check` refuses before opening the database, so a bad edit

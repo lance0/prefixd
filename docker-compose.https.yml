@@ -1,0 +1,27 @@
+# Optional HTTPS ingress and directory sign-in for either speaker profile.
+# Enable alongside docker-compose.yml; see docs/how-to/deployment.md#https-via-nginx-recommended-for-production
+# and docs/how-to/oidc.md#compose-install-step-by-step. The certificate, key
+# and client secret file stay outside the repository in .prefixd, which Git
+# ignores. The raw env_file format needs Docker Compose 2.30.0 or later, and
+# the file is optional for HTTPS without directory sign-in.
+services:
+  nginx:
+    ports: !override
+      - "${PREFIXD_HTTPS_PORT:-443}:443"
+      - "${PREFIXD_HTTP_PORT:-80}:80"
+    volumes: !override
+      - ./configs/nginx-https.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./.prefixd/tls/server.crt:/etc/nginx/ssl/server.crt:ro
+      - ./.prefixd/tls/server.key:/etc/nginx/ssl/server.key:ro
+
+  prefixd-rustbgpd:
+    env_file:
+      - path: ./.prefixd/oidc.env
+        format: raw
+        required: false
+
+  prefixd-gobgp:
+    env_file:
+      - path: ./.prefixd/oidc.env
+        format: raw
+        required: false
