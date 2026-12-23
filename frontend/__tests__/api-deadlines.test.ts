@@ -29,7 +29,7 @@ describe("API request deadlines", () => {
         "incident resolved",
       )
 
-      outcome.then(() => {
+      void outcome.then(() => {
         settled = true
       })
       await act(async () => {})
@@ -68,7 +68,7 @@ describe("API request deadlines", () => {
         (error) => error,
       )
 
-      outcome.then(() => {
+      void outcome.then(() => {
         settled = true
       })
       await act(async () => {})

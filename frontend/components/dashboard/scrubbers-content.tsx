@@ -224,7 +224,7 @@ export function ScrubbersContent() {
           return
         }
 
-        action(async () => {
+        void action(async () => {
           const next = toRequest(form)
           const expectedScope = selectedProfile?.scope ?? "global"
           const version = editVersion.current

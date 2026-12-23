@@ -551,12 +551,12 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     await act(() => vi.advanceTimersByTimeAsync(0))
     expect(screen.getByText("up")).toBeInTheDocument()
     monotonic += 20000
-    act(() => vi.advanceTimersByTime(20000))
+    act(() => { vi.advanceTimersByTime(20000) })
     expect(screen.getByText("stale")).toBeInTheDocument()
     expect(screen.queryByText("up")).not.toBeInTheDocument()
     expect(screen.queryByText("connected")).not.toBeInTheDocument()
     vi.setSystemTime(new Date("2000-01-01T00:00:00Z"))
-    act(() => vi.advanceTimersByTime(5000))
+    act(() => { vi.advanceTimersByTime(5000) })
     expect(screen.getByText("stale")).toBeInTheDocument()
   })
 
@@ -821,7 +821,7 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     await act(() => vi.advanceTimersByTimeAsync(0))
 
     monotonic = 1
-    act(() => vi.advanceTimersByTime(1))
+    act(() => { vi.advanceTimersByTime(1) })
     pending.resolve(json({
       status: "observed", observed_at: "2000-01-01T00:00:00Z",
       peers: [{ peer: "router", address: "192.0.2.1", state: "established", admin_state: "enabled" }],
@@ -842,7 +842,7 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     expect(screen.queryByText(/Peer observation is stale/)).not.toBeInTheDocument()
 
     monotonic = 15_001
-    act(() => vi.advanceTimersByTime(1))
+    act(() => { vi.advanceTimersByTime(1) })
     await settle()
     expect(screen.getByText(/Peer observation is stale/)).toBeInTheDocument()
     expect(screen.queryByText("established")).not.toBeInTheDocument()

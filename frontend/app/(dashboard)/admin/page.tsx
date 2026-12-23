@@ -234,7 +234,7 @@ export default function AdminPage() {
       const result = reloadStatus(await reloadConfig())
       setReloadResult(result)
       // Refresh all data
-      mutate(() => true)
+      void mutate(() => true)
 
       // Keys waiting on a restart stay visible until the next reload.
       if (result.tone === "ok") setTimeout(() => setReloadResult(null), 3000)

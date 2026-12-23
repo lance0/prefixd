@@ -282,16 +282,16 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
 
             // Invalidate all mitigation-related keys (including those with params)
             refresh((key) => swrResource(key) === "live-rules" || (swrResource(key)?.startsWith("mitigations") ?? false))
-            mutate("stats")
+            void mutate("stats")
           }
 
           if (message.type === "diversion_updated" || message.type === "scrubber_updated") {
-            mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
+            void mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
           }
 
           if (message.type === "operations_incident" && message.incident) {
             const incident = message.incident
-            mutate("health-detail")
+            void mutate("health-detail")
             const raise = operationsToastRaised(operationsCausesRef.current.get(incident.incident_id), incident)
 
             if (incident.status === "resolved") operationsCausesRef.current.delete(incident.incident_id)
