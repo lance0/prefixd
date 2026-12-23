@@ -6,7 +6,7 @@ import { Plus } from "lucide-react"
 import { ConfirmRemoval } from "@/components/dashboard/confirm-removal"
 import { EditorDialog, TextField } from "@/components/dashboard/correlation/editor-dialog"
 import { Answer, AnswerLinks, mainContent, OldAnswer, Statement } from "@/components/dashboard/details"
-import { Filters, TextFilter } from "@/components/dashboard/list"
+import { Filters, Refusal, TextFilter } from "@/components/dashboard/list"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
@@ -246,7 +246,7 @@ function Entries({ entries, all, onRemove }: { entries: SafelistEntry[]; all: Sa
 export function ProtectedView() {
   const { data, error, mutate } = useSafelist()
   const { canManageSafelist } = usePermissions()
-  const { values: { q }, change, clear, cleared, isFiltered } = useUrlFilters(FILTERS)
+  const { values: { q }, refusal, change, clear, cleared, isFiltered } = useUrlFilters(FILTERS)
   const protection = useProtectionLossConfirmation()
   const [adding, setAdding] = useState<string | null>(null)
   const [isSaving, setIsSaving] = useState(false)
@@ -357,7 +357,7 @@ export function ProtectedView() {
           <Answer>{asked ? <ProtectionAnswer isOld={error !== undefined} text={q} asked={asked} entries={entries} onAdd={canManageSafelist ? <button type="button" onClick={add(q)} className={LINK}>Protect it</button> : null} /> : null}</Answer>
         </>
       ) : null}
-      {asked && data && shown.length === 0 ? null : (
+      {data && refusal !== null ? <Card className="py-0"><Refusal onClear={clear}>{refusal}</Refusal></Card> : asked && data && shown.length === 0 ? null : (
         <Card className="gap-0 py-0">
           {!data ? (error ? <ErrorState title="The protected addresses could not be loaded" detail={apiErrorMessage(error, "They stay in force. This page just can't show them.")} onRetry={retry} /> : <LoadingRows label="Loading the protected addresses" />) : (
             <>

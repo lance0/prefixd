@@ -33,6 +33,7 @@ import { cn } from "@/lib/utils"
 const FILTERS = ["ip", "show"] as const
 
 const SHOW_OPTIONS: Option[] = [{ value: "", label: "Reports and rules" }, { value: "reports", label: "Only reports" }, { value: "rules", label: "Only rules" }]
+const CHOICES = { show: SHOW_OPTIONS }
 
 /** A rule, or a report. The history has a report without its result until the list of reports is read too. */
 type Entry = RuleRow | Event | IpHistoryEvent
@@ -207,7 +208,7 @@ function IncidentReport({ address }: { address: string }) {
 }
 
 function History() {
-  const { values: { ip: address, show }, change, selected, select } = useUrlFilters(FILTERS)
+  const { values: { ip: address, show }, refusal, change, selected, select } = useUrlFilters(FILTERS, undefined, CHOICES)
   const router = useRouter()
   const { data, list, rule, active, looking, resultsFailed } = useHistory(address, show, selected)
   const onRuleKey = useRuleKeys(rule)
@@ -246,7 +247,7 @@ function History() {
       {address ? (
         <>
           <List
-            key={address} name="entries" list={list} columns={show === "rules" ? RULE_COLUMNS : COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} onClear={showAll}
+            key={address} name="entries" list={list} columns={show === "rules" ? RULE_COLUMNS : COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={showAll}
             empty={{ title: "Nothing is recorded for this address", detail: "There is no report and no rule for it. Older ones can have been removed." }}
             failure={(error) => (apiErrorCode(error) === "validation_failed" && apiErrorStatus(error) === 400 ? "Enter one valid IP address, without a prefix length." : apiErrorMessage(error, "Its rules stay as they are."))}
             elsewhere="Reports and Rules can find them."
