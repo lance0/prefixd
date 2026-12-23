@@ -807,7 +807,7 @@ secrets. Check the speaker's local RIB before retrying a change.
 
 ### Audit Log Queries
 
-Audit entries are stored in PostgreSQL. Use the dashboard Audit Log or
+Audit entries are stored in PostgreSQL. Use **History → Changes** in the dashboard or
 `GET /v1/audit` with an authorized session or an operator token:
 
 ```bash

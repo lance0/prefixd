@@ -57,6 +57,20 @@ lock; a graceful drain stays fenced until exit. The connection must be direct or
 use a session-mode pooler, because a recycled pooled connection or transaction
 pooling breaks a session advisory lock.
 
+### First activation (2026-12-23)
+
+Hold the controller lock on the session that imports `safelist.prefixes`.
+The first owner commits the startup list before publishing an active fence.
+A standby records the number of committed `safelist_remove` audit entries
+for each configured key in the same statement snapshot as the lock attempt.
+On promotion, serialize with safelist writers before reading those counts
+again. Import only keys whose counts have not changed. A delete and its
+audit entry commit together. Counts rely on the append-only audit history,
+not on controller clocks or on the order in which transactions begin.
+An import failure stops initial startup or leaves a candidate in standby
+until a later poll succeeds. After activation, reacquisition skips the import
+so an operator's deletion survives a reconnect. Maintenance never imports.
+
 ### Tenure, epoch, and turns
 
 `ControllerFence` holds the active state in a watch channel and a monotonic

@@ -150,7 +150,7 @@ const COVERAGE = 1.5
 /** A long IPv6 address takes two lines instead of losing its end. */
 const addressSize = (address: string, room: number, long: string) => (address.length <= room ? "text-lg leading-tight" : address.length <= room * 1.3 ? "text-sm" : long)
 
-function Card({ item: { address, vector, rule, attack, need }, rulesAreKnown, color }: { item: WallAttack; rulesAreKnown: boolean; color: string }) {
+function Card({ item: { address, vector, rule, attack, need }, rulesAreKnown, isRuleDue, color }: { item: WallAttack; rulesAreKnown: boolean; isRuleDue: boolean; color: string }) {
   const bps = rateNow(attack)
   const isUrgent = need !== null || rule?.tone === "bad"
 
@@ -171,7 +171,7 @@ function Card({ item: { address, vector, rule, attack, need }, rulesAreKnown, co
         ) : (
           <>
             <ShieldOff aria-hidden="true" className={cn("size-4 shrink-0", need?.tone === "bad" ? "text-destructive" : need ? "text-warning" : "text-muted-foreground")} />
-            <span className={cn("truncate text-sm tracking-tight", need ? cn("font-medium", need.tone === "bad" ? "text-destructive" : "text-warning") : "text-muted-foreground")}>{rulesAreKnown ? <><span className="sr-only">No rule. </span>{attack ? noRuleWords(attack) : needReason(need)}</> : "Rule not known"}</span>
+            <span className={cn("truncate text-sm tracking-tight", need ? cn("font-medium", need.tone === "bad" ? "text-destructive" : "text-warning") : "text-muted-foreground")}>{!rulesAreKnown ? "Rule not known" : <>{isRuleDue ? null : <span className="sr-only">No rule. </span>}{attack ? noRuleWords(attack, isRuleDue) : needReason(need)}</>}</span>
           </>
         )}
       </div>
@@ -196,7 +196,7 @@ function Board({ data }: { data: OverviewData }) {
   const [ref, height] = useHeight()
   const isPortrait = useMedia(PORTRAIT)
   const coverage = useCoverage(data.rates)
-  const { rates, rules, ended, slotOf, status } = data
+  const { rates, rules, ended, slotOf, due, status } = data
   // The chart stops when no reports arrive, but the rules go on.
   const end = useTick()
   const attacks = wallAttacks(data)
@@ -232,7 +232,7 @@ function Board({ data }: { data: OverviewData }) {
           {attacks.length > 0 ? (
             <section aria-label="Attacks">
               <ul className={cn("grid gap-3", ["", "", "grid-cols-2", "grid-cols-3", "grid-cols-4"][columns])}>
-                {attacks.slice(0, cards).map((item) => <Card key={item.key} item={item} rulesAreKnown={status === "current"} color={slotColor(slotOf(item))} />)}
+                {attacks.slice(0, cards).map((item) => <Card key={item.key} item={item} rulesAreKnown={status === "current"} isRuleDue={due.has(item.key)} color={slotColor(slotOf(item))} />)}
               </ul>
               {attacks.length > cards ? <p className="pt-1 text-base leading-6 text-muted-foreground">And {attacks.length - cards} more</p> : null}
             </section>

@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest"
 import IpHistoryPage from "@/app/(dashboard)/ip-history/page"
 import type { ScrubberDiversion } from "@/lib/api"
 import { failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { itemButton } from "./support/list-page"
 import { diversion, mitigation, serveDiversions } from "./support/diverted-indicator"
 
 const controller = useFakeController()
@@ -12,7 +13,7 @@ async function renderHistory(rows: ScrubberDiversion[] | Response) {
   controller.route("GET", "/v1/ip/203.0.113.20/history", () => json({ ip: "203.0.113.20", events: [], mitigations: [mitigation], customer: null, service: null }))
   serveDiversions(controller, () => rows instanceof Response ? rows : json(rows))
   const view = renderApp(<IpHistoryPage />, { url: "/ip-history?ip=203.0.113.20" })
-  await screen.findByRole("link", { name: "Mitigation" })
+  await waitFor(() => itemButton("mit-1"))
   await waitFor(() => expect(controller.calls("GET", "/v1/diversions").length).toBeGreaterThanOrEqual(1))
   await settle()
 
