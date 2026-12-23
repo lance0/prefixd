@@ -363,8 +363,9 @@ pub fn check_blackhole_playbooks(
     }
 }
 
-/// One refusal per playbook with a blackhole step that its settings or the
-/// speaker's lease capability refuse, in playbook order.
+/// Refusals for each playbook with a blackhole step that its settings or the
+/// speaker's lease capability refuse, in playbook order. Each independent
+/// violation is reported and an identical refusal is kept once.
 pub fn blackhole_playbook_errors(
     settings: &Settings,
     blackhole_lease: bool,
@@ -372,6 +373,11 @@ pub fn blackhole_playbook_errors(
 ) -> Vec<String> {
     let config = &settings.blackhole;
     let mut errors = Vec::new();
+    let mut push = |error: String| {
+        if !errors.contains(&error) {
+            errors.push(error);
+        }
+    };
     for playbook in &playbooks.playbooks {
         let name = &playbook.name;
         for step in &playbook.steps {
@@ -379,27 +385,26 @@ pub fn blackhole_playbook_errors(
                 continue;
             }
             if !config.enabled {
-                errors.push(format!(
+                push(format!(
                     "playbook {name:?} has a blackhole step, but blackhole.enabled is false"
                 ));
-            } else if step.ttl_seconds > config.max_ttl_seconds {
-                errors.push(format!(
+            }
+            if step.ttl_seconds > config.max_ttl_seconds {
+                push(format!(
                     "playbook {name:?} blackhole step ttl_seconds {} exceeds blackhole.max_ttl_seconds {}",
                     step.ttl_seconds, config.max_ttl_seconds
                 ));
-            } else if settings.mode == OperationMode::Enforced
+            }
+            if settings.mode == OperationMode::Enforced
                 && !(config.leased && blackhole_lease)
                 && config.detector_sources.is_empty()
             {
-                errors.push(format!(
+                push(format!(
                     "playbook {name:?} has a blackhole step, but enforced blackholes need blackhole.leased \
                      and a speaker providing the rustbgpd injection lease; enable blackhole.leased or list \
                      the detectors in blackhole.detector_sources to run detector blackholes unleased"
                 ));
-            } else {
-                continue;
             }
-            break;
         }
     }
     errors
@@ -1846,6 +1851,38 @@ mod tests {
         let mut bare = enforced;
         bare.blackhole = BlackholeConfig::default();
         check_blackhole_playbooks(&bare, false, &flowspec).unwrap();
+    }
+
+    #[test]
+    fn blackhole_step_violations_are_all_collected() {
+        let mut settings = enforced();
+        settings.blackhole.max_ttl_seconds = 300;
+        let errors = blackhole_playbook_errors(&settings, false, &blackhole_playbooks(450));
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors.iter().any(
+                |error| error.contains("ttl_seconds 450 exceeds blackhole.max_ttl_seconds 300")
+            ),
+            "{errors:?}"
+        );
+        assert!(
+            errors.iter().any(|error| error.contains("injection lease")),
+            "{errors:?}"
+        );
+
+        // A second blackhole step with a different violation is not hidden.
+        settings.blackhole.leased = true;
+        let two_steps: Playbooks = crate::config::parse_yaml(
+            "playbooks:\n  - name: rtbh\n    match: {vector: udp_flood}\n    steps:\n      - {action: blackhole, ttl_seconds: 450}\n      - {action: blackhole, ttl_seconds: 550}\n",
+        )
+        .unwrap();
+        let errors = blackhole_playbook_errors(&settings, true, &two_steps);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors.iter().any(|error| error.contains("450"))
+                && errors.iter().any(|error| error.contains("550")),
+            "{errors:?}"
+        );
     }
 
     #[test]
