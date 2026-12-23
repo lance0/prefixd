@@ -936,12 +936,12 @@ tar -xzf prefixd-linux-amd64.tar.gz systemd
 sudo install -m 0644 systemd/prefixd.service /etc/systemd/system/prefixd.service
 ```
 
-Keep local changes in a drop-in (`sudo systemctl edit prefixd`) rather than
-editing `/etc/systemd/system/prefixd.service`. On upgrade, compare the new
-unit from the tarball with `systemctl cat prefixd` and fold any change that
-belongs in the installed unit into your drop-in. Never overwrite
-`/etc/systemd/system/prefixd.service` without looking: a release can change
-`ExecStart`, security settings or the default `RUST_LOG`.
+Releases through v0.30.0 have no units in the tarball; use `dist/systemd/` from
+that release's source checkout.
+
+Keep local changes in a drop-in (`sudo systemctl edit prefixd`) and leave the
+installed unit as shipped, so an upgrade can replace it. See
+[Systemd units in the release tarball](upgrading.md#systemd-units-in-the-release-tarball).
 
 It starts after `network-online.target`, `postgresql.service` and
 `rustbgpd.service`. The speaker is ordered, not pulled in, so enable

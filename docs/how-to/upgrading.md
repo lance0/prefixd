@@ -589,21 +589,27 @@ Releases after 0.30.0 carry the systemd units under `systemd/` in
 Releases through v0.30.0 have no units in the tarball; keep using the copy in
 that release's source checkout for those versions.
 
-Unpack the tarball for your architecture and compare the shipped units with
-the installed ones before updating:
+Unpack the tarball for your architecture and compare its unit with the
+installed one:
 
 ```bash
 tar -xzf prefixd-linux-amd64.tar.gz systemd
 diff -u /etc/systemd/system/prefixd.service systemd/prefixd.service
+```
+
+If the installed unit has local changes, move them to a drop-in first with
+`sudo systemctl edit prefixd`; installing the new unit replaces the whole file.
+A release can change `ExecStart`, security settings or the default `RUST_LOG`,
+and a drop-in overrides those only where it sets them. Then install the unit and
+check the result with its drop-ins before restarting prefixd:
+
+```bash
+sudo install -m 0644 systemd/prefixd.service /etc/systemd/system/prefixd.service
+sudo systemctl daemon-reload
 systemctl cat prefixd
 ```
 
-`systemctl cat prefixd` shows the effective unit and its drop-ins. Keep local
-changes in a drop-in (`sudo systemctl edit prefixd`) instead of editing
-`/etc/systemd/system/prefixd.service`. Compare the tarball unit with
-`systemctl cat prefixd` on each upgrade and fold changes that matter into the
-drop-in. Never overwrite `/etc/systemd/system/prefixd.service` without looking:
-a release can change `ExecStart`, security settings or the default `RUST_LOG`.
+Compare the GoBGP and rustbgpd drop-ins in the same way if you installed them.
 
 ### Monitor rustbgpd read aborts
 
