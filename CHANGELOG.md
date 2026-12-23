@@ -1265,6 +1265,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 
+- **[Run a standby and restore a backup](docs/how-to/failover-and-backup.md).**
+  The guide includes a local drill for controller loss, PostgreSQL outages,
+  replica promotion and recovery with live speaker rules.
 - **Compare controller stop behavior by rule kind and lease.**
   [Controller stop and failure behavior](docs/reference/speaker-backends.md#controller-stop-and-failure-behavior)
   covers FlowSpec and blackhole rules on rustbgpd and GoBGP across a controller

@@ -1014,6 +1014,9 @@ sets `kind="flowspec"` for the unknown local rules it already logs.
 
 ### Injection lease
 
+See [Failover, backup and restore](../how-to/failover-and-backup.md) for a
+two-controller drill and recovery when the speaker holds more than the backup.
+
 With `blackhole.leased` ([configuration](configuration.md#leased-blackholes)),
 the controller holds one owner-scoped lease (rustbgpd ADR-0141), keyed on the
 same owner as the [controller fence](../adr/042-controller-fence.md).
