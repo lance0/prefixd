@@ -27,7 +27,7 @@ use crate::error::ApiErrorCode;
 
 #[derive(OpenApi)]
 #[openapi(
-    modifiers(&StandbyResponses, &TokenResponses),
+    modifiers(&StandbyResponses, &TokenResponses, &ErrorResponseBodies),
     info(
         title = "prefixd API",
         description = "BGP FlowSpec routing policy daemon for automated DDoS mitigation",
@@ -408,6 +408,66 @@ impl utoipa::Modify for TokenResponses {
                                     format!("{}; or {text}", response.description);
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every `/v1` error answer has a JSON body. Routes with their own schema keep
+/// it; an answer with none is documented as `ErrorResponse`, the shape the
+/// boundary gives every empty or non-JSON failure.
+struct ErrorResponseBodies;
+
+impl utoipa::Modify for ErrorResponseBodies {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::{Content, Ref, RefOr, Schema};
+
+        for (path, item) in openapi.paths.paths.iter_mut() {
+            if !path.starts_with("/v1/") {
+                continue;
+            }
+            for operation in [
+                &mut item.get,
+                &mut item.put,
+                &mut item.post,
+                &mut item.delete,
+                &mut item.options,
+                &mut item.head,
+                &mut item.patch,
+                &mut item.trace,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for (status, response) in operation.responses.responses.iter_mut() {
+                    if !status
+                        .parse::<u16>()
+                        .is_ok_and(|code| (400..=599).contains(&code))
+                    {
+                        continue;
+                    }
+                    let RefOr::T(response) = response else {
+                        continue;
+                    };
+                    if response.content.values().any(|content| match content {
+                        RefOr::T(content) => {
+                            content.schema.is_some() || content.item_schema.is_some()
+                        }
+                        RefOr::Ref(_) => true,
+                    }) {
+                        continue;
+                    }
+                    let schema: RefOr<Schema> = Ref::from_schema_name("ErrorResponse").into();
+                    if let Some(entry) = response.content.get_mut("application/json") {
+                        if let RefOr::T(content) = entry {
+                            content.schema = Some(schema);
+                        }
+                    } else {
+                        response
+                            .content
+                            .insert("application/json".into(), Content::new(Some(schema)).into());
                     }
                 }
             }
@@ -1238,6 +1298,190 @@ mod tests {
             serde_json::json!(["police", "discard"]),
             "{action}"
         );
+    }
+
+    #[test]
+    fn every_error_response_has_a_body_schema() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let ref_of = |method: &str, path: &str, status: &str| -> &str {
+            doc["paths"][path][method]["responses"][status]["content"]["application/json"]["schema"]
+                ["$ref"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{method} {path} {status} has no JSON schema"))
+        };
+        let full = |name: &str| format!("#/components/schemas/{name}");
+
+        // Exceptions that are not ErrorResponse are named here.
+        for (method, path, status, schema) in [
+            ("get", "/v1/ready", "503", "ReadinessResponse"),
+            ("get", "/v1/automation", "503", "AutomationStatus"),
+            (
+                "post",
+                "/v1/signals/alertmanager",
+                "503",
+                "AlertmanagerWebhookResponse",
+            ),
+            (
+                "post",
+                "/v1/signals/webhook/{name}",
+                "503",
+                "WebhookResponse",
+            ),
+        ] {
+            assert_eq!(
+                ref_of(method, path, status),
+                full(schema),
+                "{method} {path} {status}"
+            );
+        }
+        for path in ["/v1/mitigations/{id}/withdraw", "/v1/mitigations/withdraw"] {
+            let responses = doc["paths"][path]["post"]["responses"].as_object().unwrap();
+            let mut checked = 0;
+            for status in responses.keys() {
+                if status.starts_with('4') || status.starts_with('5') {
+                    assert_eq!(
+                        ref_of("post", path, status),
+                        full("WithdrawalError"),
+                        "post {path} {status}"
+                    );
+                    checked += 1;
+                }
+            }
+            assert!(checked > 0, "post {path} has no error response");
+        }
+        {
+            let path = "/v1/diversions/{id}/withdraw";
+            let responses = doc["paths"][path]["post"]["responses"].as_object().unwrap();
+            let mut checked = 0;
+            for status in responses.keys() {
+                if status.starts_with('4') || status.starts_with('5') {
+                    assert_eq!(
+                        ref_of("post", path, status),
+                        full("DiversionWithdrawalError"),
+                        "post {path} {status}"
+                    );
+                    checked += 1;
+                }
+            }
+            assert!(checked > 0, "post {path} has no error response");
+        }
+        for path in [
+            "/v1/mitigations/preview",
+            "/v1/vpn/mitigations/preview",
+            "/v1/vpn/source-rules/preview",
+        ] {
+            for status in ["400", "409", "422", "503"] {
+                assert_eq!(
+                    ref_of("post", path, status),
+                    full("FlowSpecAdmissionPreview"),
+                    "post {path} {status}"
+                );
+            }
+        }
+
+        // A status with two shapes names both in one sentence.
+        let mut dual = vec![
+            (
+                "get",
+                "/v1/automation",
+                "503",
+                "AutomationStatus",
+                "ErrorResponse",
+            ),
+            (
+                "post",
+                "/v1/signals/alertmanager",
+                "503",
+                "AlertmanagerWebhookResponse",
+                "ErrorResponse",
+            ),
+            (
+                "post",
+                "/v1/signals/webhook/{name}",
+                "503",
+                "WebhookResponse",
+                "ErrorResponse",
+            ),
+        ];
+        for path in [
+            "/v1/mitigations/preview",
+            "/v1/vpn/mitigations/preview",
+            "/v1/vpn/source-rules/preview",
+        ] {
+            for status in ["400", "422", "503"] {
+                dual.push((
+                    "post",
+                    path,
+                    status,
+                    "FlowSpecAdmissionPreview",
+                    "ErrorResponse",
+                ));
+            }
+        }
+        for (method, path, status, first, second) in dual {
+            let description = doc["paths"][path][method]["responses"][status]["description"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{method} {path} {status} has no description"));
+            assert!(
+                description.contains(first) && description.contains(second),
+                "{method} {path} {status}: {description}"
+            );
+            assert!(
+                !description.contains(". "),
+                "{method} {path} {status} has more than one sentence: {description}"
+            );
+        }
+
+        let exception = |method: &str, path: &str, status: &str| -> &'static str {
+            match (method, path, status) {
+                ("post", "/v1/mitigations/{id}/withdraw", _)
+                | ("post", "/v1/mitigations/withdraw", _) => "WithdrawalError",
+                ("post", "/v1/diversions/{id}/withdraw", _) => "DiversionWithdrawalError",
+                ("get", "/v1/ready", "503") => "ReadinessResponse",
+                ("get", "/v1/automation", "503") => "AutomationStatus",
+                ("post", "/v1/signals/alertmanager", "503") => "AlertmanagerWebhookResponse",
+                ("post", "/v1/signals/webhook/{name}", "503") => "WebhookResponse",
+                (
+                    "post",
+                    "/v1/mitigations/preview"
+                    | "/v1/vpn/mitigations/preview"
+                    | "/v1/vpn/source-rules/preview",
+                    "400" | "409" | "422" | "503",
+                ) => "FlowSpecAdmissionPreview",
+                _ => "ErrorResponse",
+            }
+        };
+        let mut checked = 0;
+        let mut exceptions = 0;
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            if !path.starts_with("/v1/") {
+                continue;
+            }
+            for (method, operation) in item.as_object().unwrap() {
+                if !METHODS.contains(&method.as_str()) {
+                    continue;
+                }
+                for status in operation["responses"].as_object().unwrap().keys() {
+                    let Ok(code) = status.parse::<u16>() else {
+                        continue;
+                    };
+                    if !(400..=599).contains(&code) {
+                        continue;
+                    }
+                    let expected = exception(method, path, status);
+                    let actual = ref_of(method, path, status);
+                    assert_eq!(
+                        actual,
+                        full(expected),
+                        "{method} {path} {status}: {expected}"
+                    );
+                    checked += 1;
+                    exceptions += usize::from(expected != "ErrorResponse");
+                }
+            }
+        }
+        assert!(checked > 266, "checked {checked}");
+        assert!(exceptions > 15, "exceptions {exceptions}");
     }
 
     #[test]
