@@ -34,7 +34,7 @@ function UpdateResult({ result }: { result: UpdateCheckResult }) {
 
   return (
     <>
-      <p className="text-sm font-medium text-foreground">{titles[result.state]}</p>
+      <p className="font-medium text-foreground">{titles[result.state]}</p>
       <p>Running <span className="font-mono">{result.current}</span>; latest published is <span className="font-mono">{result.latest}</span>.</p>
       <div className="flex flex-wrap gap-x-3 gap-y-1 text-foreground">
         <ExternalLink href={result.releaseNotesUrl}>Release notes for v{result.latest}</ExternalLink>
@@ -85,12 +85,12 @@ function ReleaseStatus({ version }: { version: string }) {
   }
 
   return (
-    <div className="mt-3 space-y-2 border-t pt-3 text-xs text-pretty text-muted-foreground">
+    <div className="space-y-2 text-pretty text-muted-foreground">
       <Button type="button" variant="outline" size="sm" onClick={() => { void check() }} disabled={checking} aria-describedby={disclosureId}>
         <RefreshCw className={checking ? "size-4 motion-safe:animate-spin" : "size-4"} aria-hidden="true" />
         {checking ? "Checking…" : "Check for updates"}
       </Button>
-      <p id={disclosureId}>Checks GitHub from this browser. GitHub sees the dashboard origin, not your credentials or controller version. Nothing is installed.</p>
+      <p id={disclosureId} className="text-xs">Checks GitHub from this browser. GitHub sees the dashboard origin, not your credentials or controller version. Nothing is installed.</p>
       <div role="status" aria-atomic="true" className="space-y-1.5">
         {checking ? "Checking GitHub…" : result && <UpdateResult result={result} />}
       </div>

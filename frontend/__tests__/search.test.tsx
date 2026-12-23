@@ -174,4 +174,15 @@ describe("search", () => {
     expect(await screen.findByText("Rules could not be searched. There may be matches.")).toBeInTheDocument()
     expect(screen.queryByText("Nothing found.")).not.toBeInTheDocument()
   })
+
+  it.each([
+    ["outgoing_only", "syn flood, fastnetmon, outgoing attack"],
+    ["not_owned", "syn flood, fastnetmon, not a customer address"],
+  ] as const)("says in words what came of a report that is %s", async (outcome, words) => {
+    controller.route("GET", "/v1/events", () => json({ events: [{ ...event, outcome }], count: 1, next_cursor: null, has_more: false }))
+    controller.route("GET", "/v1/mitigations", () => json({ mitigations: [], count: 0, next_cursor: null, has_more: false }))
+    renderApp(<Search open onOpenChange={() => {}} />)
+    fireEvent.change(field(), { target: { value: event.victim_ip } })
+    expect(await screen.findByText(words, { exact: false })).toBeInTheDocument()
+  })
 })

@@ -3971,6 +3971,11 @@ only time the secret appears.
 | 403 | Not an Admin session |
 | 409 | Name already used, by a revoked token too |
 
+**Lost reply or uncertain commit:** the token may exist and work although its
+secret was never received, and it can still appear in the [list](#list-api-tokens)
+a little later. If it is there and yours, revoke it. Create the new token under
+another name: a stored name answers `409` and never returns the secret again.
+
 ### List API Tokens
 
 ```http
@@ -4863,8 +4868,8 @@ read succeeded, and an enabled peer is not Established (one of several is
 enough). `active_mitigations` stays global across POPs. With no active
 non-dry-run mitigations for this POP, `status` does not change, but
 `router_sessions` still reports
-`established: 0` and the down peers; the dashboard strip/Admin health panel and
-`prefixdctl status` show "No router session established" when enabled peers
+`established: 0` and the down peers; **Settings → System** in the dashboard says "No router is connected" and
+`prefixdctl status` "No router session established" when enabled peers
 exist but none is Established. Standby reports `standby` with empty `reasons`;
 dry-run and no-peer configurations do not add `router_session_down`.
 
@@ -5117,8 +5122,8 @@ GET /v1/health/peers
 Authorization: Bearer <token>
 ```
 
-A narrow read-only projection of per-peer BGP session state for the Overview
-health strip. Any operator role (Viewer and up) may read it. In `credentials`
+A narrow read-only projection of per-peer BGP session state for the routers
+in **Settings → System**. Any operator role (Viewer and up) may read it. In `credentials`
 mode, missing credentials return `401`, ingest tokens return `403`, and a token bound to another POP
 returns `403`. It performs one bounded peer observation with the same
 three-second speaker deadline as health detail.

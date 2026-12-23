@@ -80,7 +80,7 @@ export function EditorDialog<T>({ title, description, draft, typed, errors, need
     try {
       await onSave(draft)
     } catch (error) {
-      setRefused(error instanceof Error ? serverErrors(error) : ["Failed to update the correlation configuration"])
+      setRefused(error instanceof Error ? serverErrors(error) : ["The change failed"])
     }
   }
 
@@ -99,8 +99,8 @@ export function EditorDialog<T>({ title, description, draft, typed, errors, need
         {answer.rest.length > 0 ? <div role="alert" className="space-y-0.5 text-destructive wrap-anywhere">{answer.rest.map((message) => <p key={message}>{message}</p>)}</div>
           : refused.length > 0 ? <p className="text-destructive">The controller refused this, so nothing was saved. What is wrong stands at its field.</p> : null}
         {local.rest.map((message) => <p key={message} className="text-destructive">{message}</p>)}
-        <DialogFooter className="items-center">
-          {needed.length > 0 ? <p className="mr-auto min-w-0 text-pretty text-muted-foreground max-md:flex-none max-md:basis-full">Still needed: {needed.join(", ")}</p> : null}
+        <DialogFooter className="items-center max-md:flex-wrap">
+          {needed.length > 0 ? <p className="mr-auto min-w-0 text-pretty text-muted-foreground max-md:flex-[1_0_100%]!">Still needed: {needed.join(", ")}</p> : null}
           <Button variant="outline" onClick={close} disabled={busy}>Cancel</Button>
           <Button onClick={() => { void save() }} disabled={busy || saveBlocked || errors.length > 0 || needed.length > 0}>
             {busy ? <Loader2 className="animate-spin motion-reduce:animate-none" aria-hidden="true" /> : null}{busy ? "Saving…" : saveLabel}
@@ -123,11 +123,13 @@ interface TextFieldProps {
   number?: boolean
   /** Stands after the number. */
   unit?: string
+  /** A password: not shown, and what a password manager may do with it. */
+  secret?: "new-password" | "current-password"
   disabled?: boolean
 }
 
 /** One line of text or a number. */
-export function TextField({ label, code, help, error, value, onChange, mono = false, number = false, unit, disabled }: TextFieldProps) {
+export function TextField({ label, code, help, error, value, onChange, mono = false, number = false, unit, secret, disabled }: TextFieldProps) {
   const id = useId()
 
   return (
@@ -136,8 +138,8 @@ export function TextField({ label, code, help, error, value, onChange, mono = fa
       <div className="flex items-center gap-2">
         <Input
           id={id}
-          type={number ? "number" : "text"}
-          {...(number ? { min: 0, step: "any", inputMode: "decimal" as const } : { autoComplete: "off", spellCheck: false })}
+          type={number ? "number" : secret ? "password" : "text"}
+          {...(number ? { min: 0, step: "any", inputMode: "decimal" as const } : { autoComplete: secret ?? "off", spellCheck: false })}
           value={value}
           disabled={disabled}
           aria-invalid={error !== undefined}
