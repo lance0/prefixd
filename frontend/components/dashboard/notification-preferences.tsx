@@ -69,8 +69,8 @@ export function NotificationPreferencesPanel() {
       await mutate()
       setDirty(false)
       toast.success("Notification preferences saved", { subject: "notifications" })
-    } catch (e) {
-      const error = e instanceof Error ? e : new Error("Failed to save preferences")
+    } catch (error_) {
+      const error = error_ instanceof Error ? error_ : new Error("Failed to save preferences")
 
       toast.error(serverErrors(error).join("; "), { subject: "notifications" })
     } finally {

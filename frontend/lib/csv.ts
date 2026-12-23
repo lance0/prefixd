@@ -9,7 +9,7 @@ function escapeCsvField(field: string | null | undefined): string {
   }
 
   if (safe.includes(",") || safe.includes('"') || safe.includes("\n") || safe.includes("\r")) {
-    return `"${safe.replace(/"/g, '""')}"`
+    return `"${safe.replaceAll('"', '""')}"`
   }
 
   return safe

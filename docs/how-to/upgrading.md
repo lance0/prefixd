@@ -1,5 +1,15 @@
 # Upgrade Guide
 
+## Uncovered address warnings
+
+Unfiltered alert destinations now receive `event.not_owned` for bans outside
+customer inventory. Add it to each explicit destination `events` list that
+should receive it, or to the top-level list for destinations that inherit it.
+Keep the existing entries. Before downgrading, remove `event.not_owned` from
+both levels of configuration and from saved `muted_events`. Review any list
+that would become empty: it can widen delivery. See
+[alert filters and repeat limits](alerting.md#choose-events-per-destination).
+
 ## FastNetMon outgoing reports
 
 Upgrade every controller before replacing `scripts/prefixd-fastnetmon.sh`.
@@ -463,6 +473,13 @@ After a controller starts on 18, recover on 18: the 16 copy can now resurrect
 withdrawn rules or lose pending deletions.
 
 ## After 0.30.0
+
+### Monitor rustbgpd read aborts
+
+Replace log filters for “local intent changed during the read” with
+`prefixd_rustbgpd_read_aborts_total{outcome="failed"}`. Check the
+[read and outcome labels](../reference/api.md#speaker-series) before comparing
+counts: a single failed walk can include several aborted attempts.
 
 ### PostgreSQL 16 minimum
 

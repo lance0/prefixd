@@ -6091,6 +6091,11 @@ The controller exports zero at startup for `fastnetmon`,
 share `other`; filter `GET /v1/events?outcome=not_owned` to see the original
 source and destination. The counter resets on restart.
 
+After the outcome write succeeds, `event.not_owned` warns matching
+destinations at most once an hour per source and /24 or /48 while the
+pair stays in memory. The [warning limit](../how-to/alerting.md#choose-events-per-destination)
+does not suppress stored outcomes or counter increments.
+
 Returns Prometheus text format:
 
 ```
@@ -6188,6 +6193,19 @@ Update queries that depend on the previous label sets when upgrading.
 | `prefixd_announcements_latency_seconds` | `backend` (plus histogram `le`) | Latency recorded by the successful add and withdrawal paths |
 | `prefixd_bgp_session_up` | `backend`, `peer` | Last complete peer observation: `1` for Established, `0` for another known state |
 | `prefixd_speaker_capability` | `backend`, `capability` | `1` if the backend supports the capability, `0` otherwise |
+
+`prefixd_rustbgpd_read_aborts_total{read,outcome}` counts discarded attempts
+when rustbgpd returns `ABORTED` or prefixd detects a changed page version or
+total. `read` is `ListReceivedRoutes`, `ListFlowSpecRoutes`,
+`GuardedListFlowSpecRoutes` (the guarded inventory), `ListPathExportDispositions`,
+`ListFlowSpecExportDispositions`, `BatchListPathExportDispositions` or
+`BatchListFlowSpecExportDispositions`. All series start at zero.
+
+Each family or export walk reports its aborts when it ends. `recovered`
+means a restart completed the walk. `failed` means it did not complete,
+including timeout or cancellation. Two aborts followed by success count
+as two recovered attempts, not two failed reads. The counter does not
+identify which change invalidated the speaker's view.
 
 The selected backend's announcement counters and histogram start at zero.
 Every metrics scrape refreshes capabilities from local adapter state without a

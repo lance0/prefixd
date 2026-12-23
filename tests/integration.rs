@@ -2430,6 +2430,22 @@ async fn metrics_remain_unauthenticated_on_the_private_api_listener() {
     assert!(
         scrape.contains(r#"prefixd_speaker_capability{backend="mock",capability="rule_reader"} 1"#)
     );
+    for read in [
+        "ListFlowSpecRoutes",
+        "GuardedListFlowSpecRoutes",
+        "ListReceivedRoutes",
+        "ListPathExportDispositions",
+        "ListFlowSpecExportDispositions",
+        "BatchListPathExportDispositions",
+        "BatchListFlowSpecExportDispositions",
+    ] {
+        for outcome in ["failed", "recovered"] {
+            let zero = format!(
+                r#"prefixd_rustbgpd_read_aborts_total{{outcome="{outcome}",read="{read}"}} 0"#
+            );
+            assert!(scrape.lines().any(|line| line == zero), "{zero}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -5048,7 +5064,7 @@ async fn notification_preferences_strip_removed_mute_and_refuse_it_on_put() {
     // A save from the sanitized GET output replaces the legacy row and keeps
     // the other mutes and quiet hours.
     let updated = serde_json::json!({
-        "muted_events": ["mitigation.created", "mitigation.expired"],
+        "muted_events": ["mitigation.created", "mitigation.expired", "event.not_owned"],
         "quiet_hours_start": 22,
         "quiet_hours_end": 6,
     });
@@ -5064,7 +5080,11 @@ async fn notification_preferences_strip_removed_mute_and_refuse_it_on_put() {
         .unwrap();
     assert_eq!(
         persisted.muted_events,
-        vec!["mitigation.created", "mitigation.expired"]
+        vec![
+            "mitigation.created",
+            "mitigation.expired",
+            "event.not_owned"
+        ]
     );
     assert_eq!(persisted.quiet_hours_start, Some(22));
     assert_eq!(persisted.quiet_hours_end, Some(6));

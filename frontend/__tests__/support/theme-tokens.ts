@@ -10,7 +10,7 @@ export type Theme = "light" | "dark"
 type Rgb = [number, number, number]
 
 function declarations(selector: string): Map<string, string> {
-  const block = css.match(new RegExp(`^${selector.replace(".", "\\.")} \\{([^}]*)\\}`, "m"))?.[1] ?? ""
+  const block = css.match(new RegExp(`^${selector.replace(".", String.raw`\.`)} \\{([^}]*)\\}`, "m"))?.[1] ?? ""
 
   return new Map(Array.from(block.matchAll(/--([\w-]+):\s*([^;]+);/g), ([, name, value]) => [name, value.trim()]))
 }
@@ -21,7 +21,7 @@ const themes = { light, dark: new Map([...light, ...declarations(".dark")]) }
 function resolve(theme: Theme, value: string): Rgb {
   const hex = value.match(/^#([\da-f]{2})([\da-f]{2})([\da-f]{2})$/i)
 
-  if (hex) return [parseInt(hex[1], 16), parseInt(hex[2], 16), parseInt(hex[3], 16)]
+  if (hex) return [Number.parseInt(hex[1], 16), Number.parseInt(hex[2], 16), Number.parseInt(hex[3], 16)]
   const reference = value.match(/^var\(--([\w-]+)\)$/)
 
   if (reference) return token(theme, reference[1])

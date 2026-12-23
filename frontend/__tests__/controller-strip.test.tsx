@@ -371,17 +371,17 @@ describe("controller strip", () => {
     expect(screen.getByRole("status")).toHaveTextContent("about 12 s left")
     controller.route("GET", "/v1/health/detail", () => deferred<Response>().promise)
     monotonic += 5000
-    act(() => vi.advanceTimersByTime(5000))
+    act(() => { vi.advanceTimersByTime(5000) })
     expect(screen.getByRole("status")).toHaveTextContent("about 7 s left")
     monotonic += 9999
-    act(() => vi.advanceTimersByTime(9999))
+    act(() => { vi.advanceTimersByTime(9999) })
     expect(screen.getByRole("status")).toHaveTextContent("about 0 s left")
     monotonic += 1
-    act(() => vi.advanceTimersByTime(1))
+    act(() => { vi.advanceTimersByTime(1) })
     expect(screen.getByRole("status")).toHaveTextContent("Controller health is stale")
     expect(screen.getByRole("status")).not.toHaveTextContent("s left")
     vi.setSystemTime(new Date("2000-01-01T00:00:00Z"))
-    act(() => vi.advanceTimersByTime(5000))
+    act(() => { vi.advanceTimersByTime(5000) })
     expect(screen.getByRole("status")).toHaveTextContent(/^The controller has not answered for 20 seconds\. This page shows what was true at \d\d:\d\d:\d\d UTC\.$/)
   })
 
@@ -529,7 +529,7 @@ describe("controller strip", () => {
     await act(() => vi.advanceTimersByTimeAsync(0))
     expect(screen.getByRole("status")).toHaveTextContent("Dry run.")
     controller.route("GET", "/v1/health/detail", () => deferred<Response>().promise)
-    act(() => vi.advanceTimersByTime(185_000))
+    act(() => { vi.advanceTimersByTime(185_000) })
     expect(screen.getByRole("status")).toHaveTextContent("The controller has not answered for 3 minutes.")
     expect(screen.queryByRole("button")).not.toBeInTheDocument()
   })

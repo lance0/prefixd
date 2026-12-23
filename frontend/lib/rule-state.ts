@@ -381,13 +381,15 @@ export function ruleSections<T extends { state: RuleState }>(rows: T[]): RuleSec
     else byState.set(row.state.id, [row])
   }
 
-  const isShared = (id: RuleStateId) => SHARED_PROBLEM.has(id) && byState.get(id)!.length >= SHARED_PROBLEM_ROWS
-  const single = rows.filter((row) => !isShared(row.state.id))
+  const sharedProblem = (id: RuleStateId) => (byState.get(id)?.length ?? 0) >= SHARED_PROBLEM_ROWS ? SHARED_PROBLEM.get(id) : undefined
+  const single = rows.filter((row) => !sharedProblem(row.state.id))
   const sections: RuleSection<T>[] = single.length > 0 ? [{ id: null, heading: null, note: null, rows: single }] : []
 
   for (const [id, shared] of byState) {
-    if (!isShared(id)) continue
-    const { heading, note } = SHARED_PROBLEM.get(id)!
+    const problem = sharedProblem(id)
+
+    if (!problem) continue
+    const { heading, note } = problem
     sections.push({ id, heading: `${shared.length} rules ${heading}`, note, rows: shared })
   }
 

@@ -1,7 +1,8 @@
 "use client"
 
 import { useMemo } from "react"
-import useSWR from "swr"
+import { useSWRConfig } from "swr"
+import { useSWR } from "@/hooks/use-swr"
 import { useLadderSpeakerEvidence } from "@/components/dashboard/evidence-ladder"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigPlaybooks, useCorrelationConfig, useHealthDetail, useSignalGroups, OPEN_GROUPS } from "@/hooks/use-api"
@@ -24,6 +25,18 @@ interface LiveRules {
   mitigations: Mitigation[]
   /** Monotonic browser clock. */
   receivedAt: number
+}
+
+/**
+ * When the rules were last read, on the monotonic clock of the browser, also after the
+ * reading stopped. Only a look into the cache: a second `useSWR` with this key would
+ * keep SWR from reading the rules again after a failure.
+ */
+export function useRulesReadAt(): number | null {
+  // SAFETY: only `useNow` writes under this key.
+  const rules = useSWRConfig().cache.get("live-rules")?.data as LiveRules | undefined
+
+  return rules?.receivedAt ?? null
 }
 
 const fetchRefusals = async () => ({ ...await getEvents({ outcome: REFUSED_OR_OVER, limit: 1000 }), receivedAt: performance.now() })

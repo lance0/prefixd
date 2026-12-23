@@ -15,8 +15,6 @@ DOC_FILES = {
     "ROADMAP.md",
     "SECURITY.md",
     "lab/README.md",
-    "frontend/tools/oxlint/anti-slop/UPSTREAM.md",
-    "frontend/tools/oxlint/anti-slop/vendor/eslint-stylistic/UPSTREAM.md",
 }
 IMAGE_SUFFIXES = {".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"}
 
@@ -57,8 +55,6 @@ def self_test():
         (b"docs/images/new.svg", True),
         (b"docs/new\nline.md", True),
         (b"lab/README.md", True),
-        (b"frontend/tools/oxlint/anti-slop/UPSTREAM.md", True),
-        (b"frontend/tools/oxlint/anti-slop/vendor/eslint-stylistic/UPSTREAM.md", True),
         (b"README.md\nsrc/main.rs", False),
         (b"src/main.rs", False),
         (b"docs/example.rs", False),

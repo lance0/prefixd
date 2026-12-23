@@ -1,7 +1,8 @@
 "use client"
 
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback, useMemo } from "react"
-import useSWR, { useSWRConfig, type Arguments } from "swr"
+import { useSWRConfig, type Arguments } from "swr"
+import { useSWR } from "@/hooks/use-swr"
 import { toast } from "@/components/ui/toast"
 import type { WsMessage, ConnectionState } from "@/hooks/use-websocket-types"
 import { getNotificationPreferences, invalidateMitigationRequestCache, type NotificationPreferences } from "@/lib/api"
@@ -36,7 +37,8 @@ const WS_TO_ALERT_EVENT = new Map([
 
 /** The resource an SWR key names: a string key itself, or the first element of a tuple key. */
 function swrResource(key: Arguments): string | null {
-  const first: Arguments = Array.isArray(key) ? key[0] : key
+  // SAFETY: an SWR key is a value or a tuple of values.
+  const first = (Array.isArray(key) ? key[0] : key) as Arguments
 
   return first && !(first instanceof Object) ? String(first) : null
 }
@@ -115,7 +117,8 @@ function isLiveKey(key: Arguments): boolean {
 
 const WebSocketContext = createContext<WebSocketContextValue | null>(null)
 
-export function WebSocketProvider({ children }: { children: React.ReactNode }) {
+/** `quiet` raises no messages, for a screen where nobody can dismiss them. */
+export function WebSocketProvider({ children, quiet = false }: { children: React.ReactNode; quiet?: boolean }) {
   const connectionTimeout = 10000
 
   const [connectionState, setConnectionState] = useState<ConnectionState>("disconnected")
@@ -231,11 +234,12 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
         if (wsRef.current !== ws) return
 
         try {
-          const message: WsMessage = JSON.parse(event.data)
+          // SAFETY: only the controller sends on this feed, and it sends text.
+          const message = JSON.parse(event.data as string) as WsMessage
           setLastMessage(message)
 
           const prefs = notifPrefsRef.current
-          const showToast = shouldShowToast(message.type, prefs)
+          const showToast = !quiet && shouldShowToast(message.type, prefs)
 
           // Handle resync_required by invalidating SWR caches
           if (message.type === "resync_required") {
@@ -281,22 +285,22 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
 
             // Invalidate all mitigation-related keys (including those with params)
             refresh((key) => swrResource(key) === "live-rules" || (swrResource(key)?.startsWith("mitigations") ?? false))
-            mutate("stats")
+            void mutate("stats")
           }
 
           if (message.type === "diversion_updated" || message.type === "scrubber_updated") {
-            mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
+            void mutate((key) => swrResource(key)?.startsWith("scrubber-") ?? false)
           }
 
           if (message.type === "operations_incident" && message.incident) {
             const incident = message.incident
-            mutate("health-detail")
+            void mutate("health-detail")
             const raise = operationsToastRaised(operationsCausesRef.current.get(incident.incident_id), incident)
 
             if (incident.status === "resolved") operationsCausesRef.current.delete(incident.incident_id)
             else operationsCausesRef.current.set(incident.incident_id, incident.causes)
 
-            if (raise && shouldShowOperationsToast(incident.status, prefs)) {
+            if (raise && !quiet && shouldShowOperationsToast(incident.status, prefs)) {
               if (incident.status === "resolved") {
                 toast.success("Operations incident resolved", { subject: "operations", description: `POP ${incident.pop}` })
               } else {
@@ -304,19 +308,19 @@ export function WebSocketProvider({ children }: { children: React.ReactNode }) {
               }
             }
           }
-        } catch (e) {
-          console.error("Failed to parse WebSocket message:", e)
+        } catch (error) {
+          console.error("Failed to parse WebSocket message:", error)
         }
       }
 
       ws.onclose = usePolling
       ws.onerror = usePolling
-    } catch (e) {
-      console.error("Failed to create WebSocket:", e)
+    } catch (error) {
+      console.error("Failed to create WebSocket:", error)
       setConnectionState("polling")
       scheduleReconnect()
     }
-  }, [mutate])
+  }, [mutate, quiet])
 
   const connect = useCallback(() => {
     stoppedRef.current = false

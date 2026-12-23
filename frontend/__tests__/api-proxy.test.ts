@@ -2,10 +2,9 @@
 
 import { NextRequest } from "next/server"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import type * as ProxyRoutes from "@/app/api/prefixd/[...path]/route"
 
-type ProxyRoutes = typeof import("@/app/api/prefixd/[...path]/route")
-
-let routes: ProxyRoutes
+let routes: typeof ProxyRoutes
 const fetchMock = vi.fn<typeof fetch>()
 
 beforeEach(async () => {

@@ -423,6 +423,7 @@ impl RustBgpdAnnouncer {
         for family in self.inventory_families() {
             // Each family's walk keeps the guarded per-family bound.
             let rows = Self::local_intent_rows(
+                "GuardedListFlowSpecRoutes",
                 family,
                 GUARDED_RPC_DEADLINE,
                 |status| guarded_status_error("ListFlowSpecRoutes", status),

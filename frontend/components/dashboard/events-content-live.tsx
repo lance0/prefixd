@@ -226,7 +226,7 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
               </TableHeader>
               <TableBody>
                 {events.map((event) => {
-                  const vector = event.vector.replace(/_/g, " ")
+                  const vector = event.vector.replaceAll("_", " ")
 
                   return (
                     <TableRow
@@ -297,7 +297,9 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
             <Button variant="outline" size="sm" onClick={() => { setCursors((previous) => previous.slice(0, -1)); setSelectedId(null) }} disabled={currentPage === 1}>Previous</Button>
             <span className="tabular-nums">Page {currentPage}</span>
             <Button variant="outline" size="sm" onClick={() => {
-              if (eventsResp?.next_cursor) setCursors((previous) => [...previous, eventsResp.next_cursor!])
+              const next = eventsResp?.next_cursor
+
+              if (next) setCursors((previous) => [...previous, next])
               setSelectedId(null)
             }} disabled={isLoading || !!error || !eventsResp?.has_more || !eventsResp.next_cursor}>Next</Button>
           </div>

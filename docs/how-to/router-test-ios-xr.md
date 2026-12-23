@@ -4,6 +4,8 @@
 public Cisco 8000 documentation, read 2026-12-22. The [shared prefixd commands,
 packet pair and form](router-test.md) come from my FRR test, not Cisco.
 
+Before you open the session, [check your router vendor's FlowSpec advisories](../reference/vendors.md#before-you-open-a-flowspec-session).
+
 Use a maintenance window, a dedicated test session and an unused address you
 own. This adds one global IPv4 rule, then changes the test import policy for
 one refusal. Keep production off the test path. **Stop** if space is low,

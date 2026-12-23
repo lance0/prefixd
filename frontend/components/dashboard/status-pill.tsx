@@ -49,8 +49,7 @@ export function healthTone(state: string): StatusTone {
     case "failed":
     case "down":
     case "disconnected":
-    // BGP FSM states short of established: the session is not carrying routes.
-    case "idle":
+    case "idle": // From here on, BGP FSM states short of established: the session is not carrying routes.
     case "connect":
     case "active":
     case "opensent":

@@ -45,4 +45,5 @@ updates:
       oxlint:
         patterns:
           - "oxlint"
-          - "@oxlint/plugins"
+          - "tsrs"
+          - "@cloudflare/oxlint-config"
