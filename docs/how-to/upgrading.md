@@ -6,7 +6,7 @@
 
 1. Move `guardrails` TTL limits to `timers`; run the new binary's `prefixd --check` and fix refusals. [FlowSpec TTL bounds](#flowspec-ttl-bounds)
 2. Remove `policy_profile` from every customer in `inventory.yaml`. [Customer policy profiles](#customer-policy-profiles)
-3. Record active rules on every receiver and in the controller. [Controller restart](#controller-restart)
+3. Record the active rules on every receiver. **Check that their lease and lifetime outlast a rehearsed restart**; the default lease leaves about 40 seconds, then rustbgpd removes the rules until the new controller restores them. [Controller restart](#controller-restart)
 4. Stop detector inputs, queued retries and every controller sharing the database. [PostgreSQL migrations 029 to 036](#postgresql-migrations-029-to-036)
 5. Take and verify a final database backup off the database volume. [PostgreSQL migrations 029 to 036](#postgresql-migrations-029-to-036)
 6. Start the new controller; it applies migrations 029 to 036 itself. [PostgreSQL migrations 029 to 036](#postgresql-migrations-029-to-036)
@@ -29,7 +29,9 @@
 | GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; skip lease checks and verify namespace and routes. [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
 | several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 036](#postgresql-migrations-029-to-036) | Before, during |
 | blackhole playbooks | Review blackhole leasing and detector sources; startup and save refuse unsupported enforced blackhole playbooks. [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | Before |
-| moving PostgreSQL to 18 | PostgreSQL 16 is the minimum; rehearse moving to 18 in a separate window, then verify backup, restored rows, rollback and restart. [PostgreSQL 16 minimum](#postgresql-16-minimum), [PostgreSQL 16 to 18](#postgresql-16-to-18) | Before, after |
+| PostgreSQL 14 or 15 | Move to 16 or 18 first. prefixd does not check the version and still starts. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
+| a connection pooler or a low `max_connections` | Allow four more connections per controller for searches and observations. [Update the API clients](#update-the-api-clients) | Before |
+| moving PostgreSQL from 16 to 18 | Rehearse it, then do it in a separate window with its own backup and comparison. [PostgreSQL 16 to 18](#postgresql-16-to-18) | Before or after |
 | open attacks | Set `reports_end: true` only for sources that send ends, set Alertmanager `send_resolved: true`, reload and rerun `prefixd --check`. [Open attacks and migration 035](#open-attacks-and-migration-035) | After |
 
 ### Good to know
