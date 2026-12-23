@@ -803,7 +803,7 @@ function PlaybookOverrides() {
                     <Badge variant="outline" className="ml-2 border-warning/50 text-warning">Observe</Badge>
                   ) : null}
                   <span className="text-xs text-muted-foreground ml-2">
-                    {playbook.match.vector.replaceAll('_', " ")}
+                    {playbook.match.vector.replaceAll("_", " ")}
                   </span>
                 </div>
                 <span className="text-xs text-muted-foreground">{describeOverride(playbook.correlation)}</span>
@@ -873,8 +873,9 @@ function validateConfig(config: CorrelationConfig): ConfigError[] {
 
   if (config.min_sources < 1) errors.push(["min_sources", "Min sources must be at least 1"])
 
-  if (config.confidence_threshold < 0 || config.confidence_threshold > 1)
-    {errors.push(["confidence_threshold", "Confidence threshold must be between 0 and 1"])}
+  if (config.confidence_threshold < 0 || config.confidence_threshold > 1) {
+    errors.push(["confidence_threshold", "Confidence threshold must be between 0 and 1"])
+  }
 
   if (config.default_weight < 0) errors.push(["default_weight", "Default weight must be non-negative"])
 

@@ -43,7 +43,7 @@ function Rule({ mitigation, refreshFailed }: { mitigation: Mitigation; refreshFa
             {routerNote ? <span className="text-xs text-muted-foreground">{routerNote}</span> : null}
             <RuleTags mitigation={mitigation} />
             <ActionBadge actionType={mitigation.action_type} rateBps={mitigation.rate_bps} dscp={mitigation.dscp} />
-            <Tag>{mitigation.vector.replaceAll('_', " ")}</Tag>
+            <Tag>{mitigation.vector.replaceAll("_", " ")}</Tag>
             <span className="text-muted-foreground">POP <span className="font-mono text-foreground">{mitigation.pop}</span></span>
             <span className="text-muted-foreground tabular-nums">
               {mitigation.withdrawn_at

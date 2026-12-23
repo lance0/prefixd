@@ -974,7 +974,7 @@ export function MitigationsContentLive({ initialSearch }: MitigationsContentLive
                 {mitigations.map((mitigation) => {
                   const live = liveMitigationStatus(mitigation.status)
                   const remaining = Date.parse(mitigation.expires_at) - now
-                  const vector = mitigation.vector.replaceAll('_', " ")
+                  const vector = mitigation.vector.replaceAll("_", " ")
                   const match = describeMatch(mitigation, "compact")
                   const portTitle = destinationPortTitle(mitigation.dst_ports)
                   const isSelectable = live && withdrawalState(mitigation) === "none"

@@ -160,7 +160,7 @@ export function GroupsTab() {
                       {group.victim_ip}
                     </Link>
                   </TableCell>
-                  <TableCell className="text-muted-foreground">{group.vector.replaceAll('_', " ")}</TableCell>
+                  <TableCell className="text-muted-foreground">{group.vector.replaceAll("_", " ")}</TableCell>
                   <TableCell numeric>
                     <ConfidenceDisplay confidence={group.derived_confidence} />
                   </TableCell>

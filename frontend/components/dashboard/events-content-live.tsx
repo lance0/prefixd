@@ -226,7 +226,7 @@ export function EventsContentLive({ initialEventId }: EventsContentLiveProps = {
               </TableHeader>
               <TableBody>
                 {events.map((event) => {
-                  const vector = event.vector.replaceAll('_', " ")
+                  const vector = event.vector.replaceAll("_", " ")
 
                   return (
                     <TableRow

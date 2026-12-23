@@ -99,7 +99,7 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
               >
                 {event.victim_ip}
               </Link>
-              <Tag>{event.vector.replaceAll('_', " ")}</Tag>
+              <Tag>{event.vector.replaceAll("_", " ")}</Tag>
               <Tag>{event.source}</Tag>
             </div>
             <DialogClose render={
@@ -130,7 +130,7 @@ export function EventDetailPanel({ event, onClose, fallbackFocusRef }: EventDeta
                 />
               )}
               <Field label="Source">{event.source}</Field>
-              <Field label="Vector">{event.vector.replaceAll('_', " ")}</Field>
+              <Field label="Vector">{event.vector.replaceAll("_", " ")}</Field>
               <Field label="Outcome" className="sm:col-span-2">
                 <EventOutcomePill outcome={event.outcome} />
                 <EventPortCoverage event={event} detail />

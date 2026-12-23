@@ -185,7 +185,7 @@ function RecentSignalsTable() {
                     {group.victim_ip}
                   </Link>
                 </TableCell>
-                <TableCell className="text-muted-foreground">{group.vector.replaceAll('_', " ")}</TableCell>
+                <TableCell className="text-muted-foreground">{group.vector.replaceAll("_", " ")}</TableCell>
                 <TableCell numeric>{formatConfidence(group.derived_confidence)}</TableCell>
                 <TableCell numeric>{group.source_count}</TableCell>
                 <TableCell numeric className="text-muted-foreground">

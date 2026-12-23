@@ -9,7 +9,7 @@ import type { CorrelationConfig } from "@/lib/api"
 import {
   confirmSaveReview, deferred, failure, inToast, json, operatorResponse, renderApp, settle, useFakeController,
 } from "./support/fake-controller"
-import type { createDocuments} from "./support/config-drafts";
+import type { createDocuments } from "./support/config-drafts"
 import {
   CHANGED, CORRELATION, configDraftTools, conflict, correlation, editors, installConfigDrafts,
   LiveSearchParams, registerDraftEditorSuite, twoAdapters, twoSources,
