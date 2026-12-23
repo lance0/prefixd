@@ -19,6 +19,7 @@ import { ReadOnlyPlaybookCard } from "@/components/dashboard/playbook-editor"
 import { ObservingPlaybooksSummary } from "@/components/dashboard/playbook-observe-summary"
 import { PlaybookTest } from "@/components/dashboard/playbook-test"
 import { PlaybookWorkspace } from "@/components/dashboard/playbook-workspace"
+import { ProtectionLossSamples, RELOAD_ALTERNATIVE, useProtectionLossConfirmation } from "@/components/dashboard/protection-loss-dialog"
 
 const TABS = ["playbooks", "alerting"] as const
 
@@ -30,6 +31,7 @@ export default function ConfigPage() {
   const { canReloadConfig, canEditPlaybooks, isOperator } = usePermissions()
   const [reloading, setReloading] = useState(false)
   const [reloadResult, setReloadResult] = useState<ReloadStatus | null>(null)
+  const reloadProtection = useProtectionLossConfirmation()
   const [playbookView, setPlaybookView] = useState<"form" | "yaml">("form")
   // A tab with unsaved changes stays mounted while another one is open.
   const [playbooksDirty, setPlaybooksDirty] = useState(false)
@@ -40,13 +42,21 @@ export default function ConfigPage() {
     setReloadResult(null)
 
     try {
-      const result = reloadStatus(await reloadConfiguration(mutate))
-      setReloadResult(result)
+      await reloadProtection.run({
+        action: (confirmProtectionLoss) => reloadConfiguration(mutate, confirmProtectionLoss),
+        confirmLabel: "Confirm reload",
+        alternative: RELOAD_ALTERNATIVE,
+        onResult: (outcome) => {
+          const result = reloadStatus(outcome)
+          setReloadResult(result)
 
-      // Keys waiting on a restart stay visible until the next reload.
-      if (result.tone === "ok") setTimeout(() => setReloadResult(null), 5000)
-    } catch (error) {
-      setReloadResult(reloadStatus(error instanceof Error ? error : new Error(String(error))))
+          // Keys waiting on a restart stay visible until the next reload.
+          if (result.tone === "ok") setTimeout(() => setReloadResult(null), 5000)
+        },
+        onError: (error) => {
+          setReloadResult(reloadStatus(error))
+        },
+      })
     } finally {
       setReloading(false)
     }
@@ -60,15 +70,18 @@ export default function ConfigPage() {
         actions={
           <>
             {reloadResult && (
-              <span role="status" className={reloadStatusClass[reloadResult.tone]}>
-                {reloadResult.text}
-              </span>
+              <div className="flex max-w-md min-w-0 flex-col items-end gap-1">
+                <span role="status" className={reloadStatusClass[reloadResult.tone]}>
+                  {reloadResult.text}
+                </span>
+                {reloadResult.protection ? <ProtectionLossSamples impact={reloadResult.protection} /> : null}
+              </div>
             )}
             {canReloadConfig && (
               <TooltipProvider>
                 <Tooltip>
                   <TooltipTrigger
-                    render={<Button variant="outline" size="sm" onClick={handleReload} disabled={reloading} />}
+                    render={<Button variant="outline" size="sm" onClick={handleReload} disabled={reloading || reloadProtection.busy} />}
                   >
                     {reloading ? (
                       <Loader2 className="size-4 animate-spin" aria-hidden="true" />
@@ -84,6 +97,7 @@ export default function ConfigPage() {
           </>
         }
       />
+      {reloadProtection.dialog}
 
       <Tabs value={activeTab} onValueChange={setActiveTab}>
         <TabsList>

@@ -130,7 +130,7 @@ pub(super) fn report_switches(
 
 /// One audit entry per playbook whose mode changed, by save or reload.
 pub(super) async fn audit_mode_changes(
-    state: &AppState,
+    repo: &dyn crate::db::RepositoryTrait,
     operator: &str,
     changes: &[(String, PlaybookMode)],
 ) {
@@ -144,7 +144,7 @@ pub(super) async fn audit_mode_changes(
             Some(playbook.clone()),
             serde_json::json!({ "mode": mode }),
         );
-        if let Err(error) = state.repo.insert_audit(&entry).await {
+        if let Err(error) = repo.insert_audit(&entry).await {
             tracing::warn!(%error, "failed to insert audit entry for a playbook mode change");
         }
     }
