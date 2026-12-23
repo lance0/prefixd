@@ -26,7 +26,9 @@ import { openAddRule } from "@/lib/add-rule"
 import { apiErrorMessage, formatRoutingScope, getAllMitigations, getMitigations, isNotFound, type Mitigation } from "@/lib/api"
 import { attackKey } from "@/lib/attack-rates"
 import { controllerNow } from "@/lib/controller-clock"
+import { STALE_AFTER_MS } from "@/lib/freshness"
 import { matchWords, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
+import { forRecord } from "@/lib/rule-state"
 
 const FILTERS = ["q", "status", "customer", "pop"] as const
 const DEFAULTS = { status: "active" }
@@ -127,13 +129,13 @@ function Rules() {
   const list = useList(sourceOf(values), refusal === null ? values : null)
   const bulk = useBulkWithdraw(list.isOld ? undefined : list.rows)
   // Of these rows, not of the live rules that the rest of the page reads. A longer list is read less often, which alone does not make it old.
-  const rowsAgeMs = list.readAt === null ? null : controllerNow() - Date.parse(list.readAt) - (list.interval - refreshInterval(0))
-  const rowOf = (rule: Mitigation) => ruleRow(rule, steadyState(rule, { ...context, freshness: { ...context.freshness, rowsAgeMs } }), names)
-  const rows = useSteady((list.rows ?? NOTHING).map(rowOf))
+  const rowsAreOld = list.readAt === null || controllerNow() - Date.parse(list.readAt) - (list.interval - refreshInterval(0)) > STALE_AFTER_MS
+  const rowOf = (rule: Mitigation, isOld: boolean) => ruleRow(rule, steadyState(rule, forRecord(context, isOld)), names)
+  const rows = useSteady((list.rows ?? NOTHING).map((rule) => rowOf(rule, rowsAreOld)))
 
   const listed = rows.find(({ id }) => id === selected)
   const linked = useMitigation((list.rows || list.error || refusal !== null) && !listed ? selected : null)
-  const open = listed ?? (linked.data && rowOf(linked.data))
+  const open = listed ?? (linked.data && rowOf(linked.data, linked.isOld))
   const onRuleKey = useRuleKeys(open)
   const isMissing = linked.error !== undefined && isNotFound(linked.error)
 

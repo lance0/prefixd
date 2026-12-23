@@ -51,7 +51,8 @@ export function TextFilter({ label, placeholder, value, onChange, isWide = false
   const [last, setLast] = useState({ value, sent: value })
   const isTyping = useRef(false)
   const note = useId()
-  const wanted = text.trim()
+  // As it is in the address until it is edited, because that is what the list was asked for.
+  const wanted = text === value ? value : text.trim()
   const problem = searchProblem(wanted)
   const isValid = problem === null
 

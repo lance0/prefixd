@@ -21,9 +21,9 @@ import { vectorName } from "@/lib/rule-row"
 
 const back = { href: "/mitigations", label: "Rules" }
 
-function Rule({ mitigation, onRetry }: { mitigation: Mitigation; onRetry: (() => void) | null }) {
+function Rule({ mitigation, isOld, onRetry }: { mitigation: Mitigation; isOld: boolean; onRetry: (() => void) | null }) {
   const now = useEverySecond((time) => Math.floor(time / 15_000) * 15_000)
-  const row = useRuleRow(mitigation, onRetry !== null)
+  const row = useRuleRow(mitigation, isOld)
   const refresh = useRefreshRule(mitigation.mitigation_id)
   const attack = useAttackRates(HOUR).attacks.find(({ key }) => key === attackKey(mitigation)) ?? null
 
@@ -43,7 +43,7 @@ function Rule({ mitigation, onRetry }: { mitigation: Mitigation; onRetry: (() =>
       />
       {onRetry ? <Card className="py-0"><div className="px-4"><StaleState title="This rule could not be read again." readAt={null} onRetry={onRetry} /></div></Card> : null}
       <RuleSummary row={row} attack={attack} isPage />
-      <RuleRecord mitigation={mitigation} now={now} refreshFailed={onRetry !== null} isPage />
+      <RuleRecord mitigation={mitigation} now={now} isOld={isOld} isPage />
     </div>
   )
 }
@@ -51,7 +51,7 @@ function Rule({ mitigation, onRetry }: { mitigation: Mitigation; onRetry: (() =>
 /** One rule, with all that is stored about it. */
 export default function RulePage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params)
-  const { data: mitigation, error, mutate } = useMitigation(id)
+  const { data: mitigation, error, isOld, mutate } = useMitigation(id)
   const retry = () => { void mutate() }
 
   if (!mitigation) {
@@ -65,5 +65,5 @@ export default function RulePage({ params }: { params: Promise<{ id: string }> }
     )
   }
 
-  return <WithdrawProvider rule={mitigation}><Rule mitigation={mitigation} onRetry={error ? retry : null} /></WithdrawProvider>
+  return <WithdrawProvider rule={mitigation}><Rule mitigation={mitigation} isOld={isOld} onRetry={error ? retry : null} /></WithdrawProvider>
 }

@@ -61,6 +61,11 @@ export function rowsAreStale({ page, rowsAgeMs }: RuleStateContext["freshness"])
   return page === "stale" || page === "offline" || rowsAgeMs === null || rowsAgeMs > STALE_AFTER_MS
 }
 
+/** The same evidence, for a record that is not from the read of the live rules. `isOld` is about the read that it is from. */
+export function forRecord(context: RuleStateContext, isOld: boolean): RuleStateContext {
+  return { ...context, freshness: { ...context.freshness, rowsAgeMs: isOld ? null : 0 } }
+}
+
 function sentences(...parts: (string | null)[]): string {
   return parts.filter((part) => part !== null).join(" ")
 }
@@ -284,18 +289,17 @@ function liveStates(mitigation: Mitigation, context: RuleStateContext): RuleStat
 
 /** Every state that applies, most important first. */
 export function ruleStates(mitigation: Mitigation, context: RuleStateContext): RuleState[] {
-  const pending = mitigation.withdrawal_pending
+  const { status, withdrawal_pending: pending } = mitigation
+
+  // Nothing follows on this, so an old read says it as well as a new one.
+  if ((status === "expired" || status === "withdrawn") && pending === null) return [{ id: "ended", group: "ended", line: "none", problem: null, detail: null }]
 
   if (rowsAreStale(context.freshness)) {
     return [{ id: "stale", group: "stale", line: "none", problem: pending ? "Removal not confirmed." : null, detail: null }]
   }
 
-  if (!liveMitigationStatus(mitigation.status) && pending === null) {
-    const { status } = mitigation
-
-    return status === "expired" || status === "withdrawn"
-      ? [{ id: "ended", group: "ended", line: "none", problem: null, detail: null }]
-      : [{ id: "not_active", group: "not_confirmed", line: "none", problem: "Not active.", detail: `The stored status is ${status}.` }]
+  if (!liveMitigationStatus(status) && pending === null) {
+    return [{ id: "not_active", group: "not_confirmed", line: "none", problem: "Not active.", detail: `The stored status is ${status}.` }]
   }
 
   const end = Date.parse(mitigation.expires_at)

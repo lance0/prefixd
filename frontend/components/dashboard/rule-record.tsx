@@ -20,6 +20,7 @@ import type { Mitigation } from "@/lib/api"
 import { formatConfidence } from "@/lib/confidence"
 import { decisionReason } from "@/lib/decision"
 import { ruleRow } from "@/lib/rule-row"
+import { forRecord } from "@/lib/rule-state"
 
 interface PartProps {
   mitigation: Mitigation
@@ -126,7 +127,7 @@ function FlowSpecText({ mitigation, level }: PartProps) {
 
 /** Rules that one event produced share its ID (ADR 028). */
 function SiblingRules({ mitigation, level }: PartProps) {
-  const { data, error, mutate } = useMitigations({ victim_ip: mitigation.victim_ip, limit: 100 })
+  const { data, error, isOld, mutate } = useMitigations({ victim_ip: mitigation.victim_ip, limit: 100 })
   const { context } = useNowView()
   const names = useNames()
   const siblings = (data?.mitigations ?? []).filter((other) => other.triggering_event_id === mitigation.triggering_event_id && other.mitigation_id !== mitigation.mitigation_id)
@@ -142,7 +143,7 @@ function SiblingRules({ mitigation, level }: PartProps) {
         <>
           <ul className="divide-y">
             {siblings.map((sibling) => {
-              const row = ruleRow(sibling, steadyState(sibling, context), names)
+              const row = ruleRow(sibling, steadyState(sibling, forRecord(context, isOld)), names)
 
               return (
                 <li key={sibling.mitigation_id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
@@ -183,26 +184,26 @@ function Records({ mitigation, level }: PartProps) {
 interface RuleRecordProps {
   mitigation: Mitigation
   now: number
-  /** The rule on screen is from before the last failed read. */
-  refreshFailed: boolean
+  /** The read that the rule on screen comes from says nothing about now. */
+  isOld: boolean
   /** Two columns on the page of a rule, one in the panel. */
   isPage: boolean
 }
 
 /** What is proven about a rule. A record that could not be read again proves nothing about now. */
-export function RuleProof({ mitigation, refreshFailed, level }: PartProps & { refreshFailed: boolean }) {
+export function RuleProof({ mitigation, isOld, level }: PartProps & { isOld: boolean }) {
   const { context } = useNowView()
 
   return (
     <section aria-label="What is proven">
       <Heading level={level}>What is proven</Heading>
-      <Proof mitigation={mitigation} context={refreshFailed ? { ...context, freshness: { ...context.freshness, rowsAgeMs: null } } : context} />
+      <Proof mitigation={mitigation} context={forRecord(context, isOld)} />
     </section>
   )
 }
 
 /** Everything that is stored about one rule. It loads its parts when it is shown. */
-export function RuleRecord({ mitigation, now, refreshFailed, isPage }: RuleRecordProps) {
+export function RuleRecord({ mitigation, now, isOld, isPage }: RuleRecordProps) {
   const level = isPage ? "h2" : undefined
   const part: PartProps = { mitigation, level }
 
@@ -218,8 +219,8 @@ export function RuleRecord({ mitigation, now, refreshFailed, isPage }: RuleRecor
   const course: ReactNode = (
     <>
       <Removal {...part} />
-      {isPage ? <RuleProof {...part} refreshFailed={refreshFailed} /> : null}
-      {mitigation.export_evidence ? <ExportEvidence evidence={refreshFailed ? { ...mitigation.export_evidence, historical: true } : mitigation.export_evidence} now={now} kind={mitigation.action_type === "blackhole" ? "blackhole" : "flowspec"} level={level} /> : null}
+      {isPage ? <RuleProof {...part} isOld={isOld} /> : null}
+      {mitigation.export_evidence ? <ExportEvidence evidence={isOld ? { ...mitigation.export_evidence, historical: true } : mitigation.export_evidence} now={now} kind={mitigation.action_type === "blackhole" ? "blackhole" : "flowspec"} level={level} /> : null}
       <RuleTimeline mitigation={mitigation} now={now} level={level} />
     </>
   )

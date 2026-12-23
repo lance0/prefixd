@@ -188,7 +188,11 @@ const PAIRS: Pair[] = [
   ["stale + not exported", {}, { freshness: staleFreshness, health: health({ unexported }) }, ["stale"]],
   ["stale + pending", { withdrawal_pending: pending(500) }, { freshness: staleFreshness }, ["stale"]],
   ["stale + dry run", { origin_mode: "dry-run" }, { freshness: staleFreshness }, ["stale"]],
-  ["stale + ended", { status: "expired" }, { freshness: staleFreshness }, ["stale"]],
+  ["stale + ended", { status: "expired" }, { freshness: staleFreshness }, ["ended"]],
+  ["stale + withdrawn", { status: "withdrawn" }, { freshness: staleFreshness }, ["ended"]],
+  ["stale + ended with a removal that is pending", { status: "expired", withdrawal_pending: pending(10) }, { freshness: staleFreshness }, ["stale"]],
+  ["stale + ended with an unknown withdrawal state", { status: "expired", withdrawal_pending: undefined }, { freshness: staleFreshness }, ["stale"]],
+  ["stale + rejected", { status: "rejected" }, { freshness: staleFreshness }, ["stale"]],
 ]
 
 describe("states that occur together", () => {

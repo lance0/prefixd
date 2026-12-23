@@ -20,10 +20,13 @@ import { vectorName, type Tone } from "@/lib/rule-row"
 
 // What the detectors reported together about one attack, for the list, the panel and the page.
 
-export function groupState({ status, corroboration_met: isMet }: Pick<SignalGroup, "status" | "corroboration_met">): { label: string; tone: Tone } {
+/** With `isOld`, the attack could not be read again. Only one that has closed is still what it was. */
+export function groupState({ status, corroboration_met: isMet }: Pick<SignalGroup, "status" | "corroboration_met">, isOld = false): { label: string; tone: Tone } {
   if (status === "resolved") return { label: "Resolved", tone: "muted" }
 
   if (status === "expired") return { label: "Expired", tone: "muted" }
+
+  if (isOld) return { label: "Out of date", tone: "warn" }
 
   return isMet ? { label: "Corroborated", tone: "ok" } : { label: "Open", tone: "warn" }
 }
@@ -65,7 +68,11 @@ function useRequirement(group: SignalGroup): { requirement: CorroborationRequire
   return { config, requirement: resolveCorroborationRequirement({ playbookName: group.playbook_name, playbooks: playbooksError ? undefined : playbooks?.playbooks, correlationConfig: config }) }
 }
 
-function GroupStatement({ group, requirement }: { group: SignalGroup; requirement: CorroborationRequirement }) {
+function GroupStatement({ group, requirement, isOld }: { group: SignalGroup; requirement: CorroborationRequirement; isOld: boolean }) {
+  if (isOld && group.status === "open") {
+    return <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead="Out of date" rest={`When it was last read, ${group.corroboration_met ? "enough detectors agreed" : "there was not enough evidence yet"}.`} />
+  }
+
   const [tone, lead, rest]: [Tone, string, string] = group.corroboration_met
     ? ["ok", "Enough detectors agree", requirement.kind === "known" ? `${group.source_count} reported it, and ${requirement.minSources} ${requirement.minSources === 1 ? "is" : "are"} needed.` : `${detectors(group.source_count)} reported it.`]
     : requirement.kind === "correlation_off"
@@ -165,13 +172,13 @@ function GroupReports({ group, level }: { group: SignalGroupDetailResponse; leve
 }
 
 /** State, facts and reports. On its page they stand side by side, as those of a rule do. */
-export function GroupSummary({ group, isPage = false }: { group: SignalGroupDetailResponse; isPage?: boolean }) {
+export function GroupSummary({ group, isOld, isPage = false }: { group: SignalGroupDetailResponse; isOld: boolean; isPage?: boolean }) {
   const { requirement, config } = useRequirement(group)
 
   if (isPage) {
     return (
       <div className="grid gap-x-10 gap-y-6 rounded-xl bg-card p-5 ring-1 ring-foreground/10 lg:grid-cols-2">
-        <div className="space-y-4"><GroupStatement group={group} requirement={requirement} /><GroupFacts group={group} requirement={requirement} config={config} /></div>
+        <div className="space-y-4"><GroupStatement group={group} requirement={requirement} isOld={isOld} /><GroupFacts group={group} requirement={requirement} config={config} /></div>
         <GroupReports group={group} level="h2" />
       </div>
     )
@@ -179,7 +186,7 @@ export function GroupSummary({ group, isPage = false }: { group: SignalGroupDeta
 
   return (
     <>
-      <GroupStatement group={group} requirement={requirement} />
+      <GroupStatement group={group} requirement={requirement} isOld={isOld} />
       <GroupFacts group={group} requirement={requirement} config={config} />
       <GroupReports group={group} />
     </>
@@ -188,7 +195,7 @@ export function GroupSummary({ group, isPage = false }: { group: SignalGroupDeta
 
 /** A group beside the list. The list has no reports and no rule, so they are read here. */
 export function GroupPanel({ group, id, ...props }: PanelProps & { group: SignalGroup | undefined; id: string }) {
-  const { data, error, mutate } = useSignalGroupDetail(id)
+  const { data, error, isOld, mutate } = useSignalGroupDetail(id)
   const known = data ?? group
   const names = useNames()
 
@@ -201,7 +208,7 @@ export function GroupPanel({ group, id, ...props }: PanelProps & { group: Signal
   return (
     <PanelFrame {...props} title={known.victim_ip} href={`/correlation/groups/${known.group_id}`} note={[vectorName(known.vector), names.byAddress.get(known.victim_ip)?.service].filter(Boolean).join(" on ")}>
       {data && error ? <StaleState title="This attack could not be read again." readAt={null} onRetry={() => { void mutate() }} /> : null}
-      {data ? <GroupSummary group={data} /> : error ? <ErrorState title="The reports of this attack could not be loaded" detail={apiErrorMessage(error)} onRetry={() => { void mutate() }} />
+      {data ? <GroupSummary group={data} isOld={isOld} /> : error ? <ErrorState title="The reports of this attack could not be loaded" detail={apiErrorMessage(error)} onRetry={() => { void mutate() }} />
         : <div role="status" aria-label="Loading the attack" className="space-y-3"><Skeleton className="h-10" /><Skeleton className="h-40" /></div>}
       <AddressLinks address={known.victim_ip} />
     </PanelFrame>

@@ -27,7 +27,7 @@ import { apiErrorCode, apiErrorMessage, apiErrorStatus, getIncidentReport, isNot
 import { attackKey } from "@/lib/attack-rates"
 import { controllerNow } from "@/lib/controller-clock"
 import { actionWords, ENDED, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
-import { ruleState } from "@/lib/rule-state"
+import { ruleState, forRecord } from "@/lib/rule-state"
 import { cn } from "@/lib/utils"
 
 const FILTERS = ["ip", "show"] as const
@@ -57,7 +57,7 @@ function useHistory(address: string, show: string, selected: string | null) {
   const long = useIpHistory(isLong && address ? address : null, MOST_ROWS)
   // The short answer stays until the long one is there, and then nobody needs it.
   const short = useIpHistory(address && !long.data ? address : null, PAGE_ROWS)
-  const { data, error, mutate } = long.data ? long : short
+  const { data, error, isOld, mutate } = long.data ? long : short
   const limit = long.data ? MOST_ROWS : PAGE_ROWS
   const [read, setRead] = useState<{ data: typeof data; at: string } | null>(null)
   const longReports = useEvents(long.data ? { q: address, limit: MOST_ROWS } : null)
@@ -74,13 +74,16 @@ function useHistory(address: string, show: string, selected: string | null) {
   let rows: Entry[] | undefined
   const live = new Map(rules.map((rule) => [rule.mitigation.mitigation_id, rule]))
 
-  const rowOf = (listed: Mitigation) => {
+  const rowOf = (listed: Mitigation, isFromOld: boolean) => {
     const known = live.get(listed.mitigation_id)
 
     // Either read can be the older one. For the same time the live list knows more: also that a rule is being removed.
     if (known && Date.parse(known.mitigation.updated_at) >= Date.parse(listed.updated_at)) return ruleRow(known.mitigation, known.state, names)
 
-    return ruleRow(listed, listed.status === "withdrawn" || listed.status === "expired" ? ENDED : ruleState(listed, context), names)
+    // The history does not say whether the removal of an ended rule is still pending.
+    const isOver = (listed.status === "withdrawn" || listed.status === "expired") && listed.withdrawal_pending === undefined
+
+    return ruleRow(listed, isOver ? ENDED : ruleState(listed, forRecord(context, isFromOld)), names)
   }
 
   if (asked) {
@@ -88,7 +91,7 @@ function useHistory(address: string, show: string, selected: string | null) {
 
     rows = [
       ...asked.events.map((event) => results.get(event.event_id) ?? event),
-      ...asked.mitigations.map(rowOf),
+      ...asked.mitigations.map((rule) => rowOf(rule, isOld)),
     ].filter((entry) => Date.parse(timeOf(entry)) >= since).toSorted((a, b) => Date.parse(timeOf(b)) - Date.parse(timeOf(a)))
   }
 
@@ -125,12 +128,12 @@ function useHistory(address: string, show: string, selected: string | null) {
   const listed = data?.mitigations.find(({ mitigation_id }) => mitigation_id === selected)
   const isUnknown = data !== undefined && selected !== null && !listed && !data.events.some(({ event_id }) => event_id === selected)
   const linked = useMitigation(isUnknown ? selected : null)
-  const found = listed ?? (isUnknown ? linked.data : undefined)
+  const linkedRow = isUnknown && linked.data ? rowOf(linked.data, linked.isOld) : undefined
   // The controller answers so when the ID is not that of a rule. Then it can be that of a report.
   const isNoRule = linked.error !== undefined && (isNotFound(linked.error) || apiErrorStatus(linked.error) === 400)
 
   return {
-    data, list, rule: found && rowOf(found), resultsFailed: reports.error !== undefined,
+    data, list, rule: listed ? rowOf(listed, isOld) : linkedRow, resultsFailed: reports.error !== undefined,
     active: status === "current" && data ? rules.filter(({ mitigation }) => liveMitigationStatus(mitigation.status) && isSameAddress(mitigation.victim_ip, data.ip)).length : status === "loading" || !data ? undefined : null,
     /** What to show of the selected item before it is known what it is. */
     looking: data === undefined ? { error, retry: () => { void mutate() } } : isUnknown && !linked.data && !isNoRule ? { error: linked.error, retry: () => { void linked.mutate() } } : null,
