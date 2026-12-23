@@ -1765,16 +1765,19 @@ impl Repository {
     }
 
     /// The safelist has no POP, so an entry ends attacks at every POP.
-    async fn end_safelisted_attacks_on(tx: &mut PgConnection, prefix: &str) {
+    /// Ends nothing for a prefix that is not stored.
+    pub(crate) async fn end_safelisted_attacks_on(tx: &mut PgConnection, prefixes: &[String]) {
         Self::end_attacks_with(
             tx,
             crate::domain::AttackEnd::Safelist,
             sqlx::query(
                 "UPDATE events SET attack_ended_at = $2, attack_ended_by = 'safelist'
                  WHERE attack_mode IS NOT NULL AND attack_ended_at IS NULL
-                   AND prefixd_victim_inet(victim_ip) && $1::inet",
+                   AND EXISTS (SELECT 1 FROM safelist
+                               WHERE prefix = ANY($1)
+                                 AND prefixd_victim_inet(victim_ip) && prefix::inet)",
             )
-            .bind(prefix)
+            .bind(prefixes)
             .bind(Utc::now()),
         )
         .await;
@@ -4631,7 +4634,7 @@ impl RepositoryTrait for Repository {
     ) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         Self::insert_safelist_on(&mut tx, prefix, added_by, reason).await?;
-        Self::end_safelisted_attacks_on(&mut tx, prefix).await;
+        Self::end_safelisted_attacks_on(&mut tx, &[prefix.to_owned()]).await;
         Ok(tx.commit().await?)
     }
 
@@ -4652,7 +4655,7 @@ impl RepositoryTrait for Repository {
                     Self::insert_safelist_on(&mut tx, prefix, added_by, reason).await?;
                     let audit = AuditEntry::safelist_added(prefix, added_by, reason);
                     Self::insert_audit_on(&mut tx, &audit).await?;
-                    Self::end_safelisted_attacks_on(&mut tx, prefix).await;
+                    Self::end_safelisted_attacks_on(&mut tx, &[prefix.to_owned()]).await;
                     Ok::<_, PrefixdError>(tx)
                 },
             )

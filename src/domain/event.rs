@@ -464,6 +464,10 @@ impl From<Option<String>> for EventOutcome {
     }
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Gaps in destination rule admission, not an observation of router enforcement.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct PortCoverage {
@@ -474,6 +478,10 @@ pub struct PortCoverage {
     /// Distinct ports with an unknown admission result after a server error,
     /// in detector order. The rule may exist.
     pub unknown: Vec<u16>,
+    /// True when Port 0 was reported (fragments or unknown ports) and the
+    /// evaluated rules match destination ports, which cannot cover non-first fragments.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub port_zero_reported: bool,
 }
 
 /// The persisted outcome of an event. Final outcomes are write-once; a failed

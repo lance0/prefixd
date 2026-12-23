@@ -1,10 +1,11 @@
 "use client"
 
-import { useState, type ComponentType, type ReactNode } from "react"
+import { useState } from "react"
 import dynamic from "next/dynamic"
 import Link from "next/link"
 import { useSWRConfig } from "swr"
-import { CalendarClock, CalendarPlus, ChevronDown, Crosshair, FileText, History, Maximize2, NotebookText, Radar, RefreshCw, Server, X, Zap } from "lucide-react"
+import { CalendarClock, CalendarPlus, ChevronDown, Crosshair, FileText, History, NotebookText, Radar, RefreshCw, Server, Zap } from "lucide-react"
+import { Fact, Heading, MoreLink, PanelFrame, Statement, type PanelProps } from "@/components/dashboard/details"
 import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
@@ -31,7 +32,7 @@ import type { Need } from "@/hooks/use-overview"
 import { useNames } from "@/hooks/use-overview"
 import { mitigationTargetHref } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
-import { canEnd, noRuleWords, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
+import { canEnd, noRuleWords, RULE_DUE, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { heldNote, ruleState } from "@/lib/rule-state"
 import { ruleWords } from "@/lib/rule-words"
 import { cn } from "@/lib/utils"
@@ -63,27 +64,6 @@ function StateText({ row }: { row: RuleRow }) {
   return <Statement icon={<StatusIcon tone={tone} className="mt-0.5" />} lead={lead} rest={rest} />
 }
 
-function Statement({ icon, lead, rest }: { icon: ReactNode; lead: ReactNode; rest: ReactNode }) {
-  return (
-    <div className="flex gap-2.5">
-      {icon}
-      <div className="min-w-0 text-pretty">
-        <p className="font-medium">{lead}</p>
-        {rest ? <p className="mt-0.5 text-muted-foreground">{rest}</p> : null}
-      </div>
-    </div>
-  )
-}
-
-function Fact({ icon: Icon, label, children }: { icon: typeof Zap; label: string; children: ReactNode }) {
-  return (
-    <div className="grid grid-cols-[7.5rem_1fr] items-start gap-3 py-1.5">
-      <dt className="flex items-center gap-2 text-muted-foreground"><Icon aria-hidden="true" className="size-3.5 shrink-0" />{label}</dt>
-      <dd className="min-w-0 wrap-anywhere">{children}</dd>
-    </div>
-  )
-}
-
 function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
   const { formatMoment, formatTick } = useTimeFormat()
   const { mitigation } = row
@@ -107,10 +87,6 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
       </Fact>
     </dl>
   )
-}
-
-function Heading({ children, aside, level: Level = "h3" }: { children: ReactNode; aside?: ReactNode; level?: "h2" | "h3" }) {
-  return <div className="mb-2 flex items-baseline justify-between gap-3"><Level className="font-medium">{children}</Level>{aside ? <span className="text-xs text-muted-foreground tabular-nums">{aside}</span> : null}</div>
 }
 
 /** Beside a list, `--attack` is the color that the attack has there. */
@@ -194,40 +170,6 @@ export function useRefreshRule(id: string) {
   }
 }
 
-type TitleTag = "h2" | ComponentType<{ className?: string; children?: ReactNode }>
-
-interface PanelProps {
-  /** A dialog needs its own kind of title. */
-  Title: TitleTag
-  onClose: () => void
-}
-
-function PanelFrame({ Title, onClose, address, href, note, actions, children }: PanelProps & {
-  address: ReactNode
-  /** The page that has more, opened with Enter. */
-  href: string
-  note: string
-  actions?: ReactNode
-  children: ReactNode
-}) {
-  return (
-    <div data-panel className="flex min-h-0 flex-1 flex-col">
-      <div className="border-b px-5 pt-4 pb-4">
-        <div className="flex items-start gap-1">
-          <div className="min-w-0 flex-1">
-            <Title className="font-mono text-base leading-6 font-medium wrap-anywhere">{address}</Title>
-            <p className="text-muted-foreground">{note}</p>
-          </div>
-          <Button variant="ghost" size="icon-sm" nativeButton={false} role="link" aria-label="Open the full page" title="Open the full page (Enter)" render={<Link href={href} />} className="text-muted-foreground"><Maximize2 /></Button>
-          <Button variant="ghost" size="icon-sm" aria-label="Close details" onClick={onClose} className="-mr-1.5 text-muted-foreground"><X /></Button>
-        </div>
-        {actions ? <div className="mt-3 flex flex-wrap gap-2 empty:hidden">{actions}</div> : null}
-      </div>
-      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-5 py-4">{children}</div>
-    </div>
-  )
-}
-
 /** The states that need more than one word, for the panel and the page. */
 export function RuleTags({ mitigation }: { mitigation: Mitigation }) {
   const now = useEverySecond((time) => Math.floor(time / 60_000) * 60_000)
@@ -284,7 +226,7 @@ export function RulePanel({ row: listed, attack, Title, onClose }: PanelProps & 
     <PanelFrame
       Title={Title}
       onClose={onClose}
-      address={row.address}
+      title={row.address}
       href={`/mitigations/${listed.id}`}
       note={[vectorName(mitigation.vector), row.service ?? row.customer].filter(Boolean).join(" on ")}
       actions={<RuleActions row={row} onChanged={refresh} hasKeys />}
@@ -297,7 +239,7 @@ export function RulePanel({ row: listed, attack, Title, onClose }: PanelProps & 
         </Button>
         {isOpen ? <div className="pt-4"><RuleRecord mitigation={mitigation} now={now} refreshFailed={Boolean(error)} isPage={false} /></div> : null}
       </div>
-      <Link href={mitigationTargetHref(mitigation)} className="flex w-fit items-center gap-2 rounded-sm text-muted-foreground hover:text-foreground"><History aria-hidden="true" className="size-3.5" />History of this address</Link>
+      <MoreLink icon={History} href={mitigationTargetHref(mitigation)}>History of this address</MoreLink>
     </PanelFrame>
   )
 }
@@ -308,12 +250,14 @@ export function attackHref(address: string, need: Need | null): string {
 }
 
 /** An attack that has no rule. `need` says what it waits for. */
-export function AttackPanel({ address, vector, service, attack, need, Title, onClose }: PanelProps & {
+export function AttackPanel({ address, vector, service, attack, need, isRuleDue, Title, onClose }: PanelProps & {
   address: string
   vector: string
   service: string | null
   attack: Attack | null
   need: Need | null
+  /** Its rule can be newer than the list of rules. */
+  isRuleDue: boolean
 }) {
   const { canWithdraw } = usePermissions()
   const { status } = useNowView()
@@ -323,7 +267,7 @@ export function AttackPanel({ address, vector, service, attack, need, Title, onC
     <PanelFrame
       Title={Title}
       onClose={onClose}
-      address={address}
+      title={address}
       href={attackHref(address, need)}
       note={[vectorName(vector), service].filter(Boolean).join(" on ")}
       actions={canWithdraw ? <Button size="sm" onClick={() => openAddRule()}>Add rule</Button> : null}
@@ -331,9 +275,10 @@ export function AttackPanel({ address, vector, service, attack, need, Title, onC
       {need
         ? <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={need.problem} rest={need.detail} />
         : status !== "current" ? <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={`${RULE_UNKNOWN}.`} rest={status === "loading" ? "The rules are still loading." : "The rules could not be read."} />
-        : <Statement icon={<StatusIcon tone="muted" className="mt-0.5" />} lead="No rule" rest={attack ? `${noRuleWords(attack)}.` : null} />}
+        : isRuleDue ? <Statement icon={<StatusIcon tone="busy" className="mt-0.5" />} lead={`${RULE_DUE}.`} rest="The report is newer than the list of rules, which is read again in a few seconds." />
+        : <Statement icon={<StatusIcon tone="muted" className="mt-0.5" />} lead="No rule" rest={attack ? `${noRuleWords(attack, false)}.` : null} />}
       {attack ? <AttackReports attack={attack} /> : <p className="text-muted-foreground">No report of it is loaded.</p>}
-      <Link href={history} className="flex w-fit items-center gap-2 rounded-sm text-muted-foreground hover:text-foreground"><History aria-hidden="true" className="size-3.5" />History of this address</Link>
+      <MoreLink icon={History} href={history}>History of this address</MoreLink>
     </PanelFrame>
   )
 }

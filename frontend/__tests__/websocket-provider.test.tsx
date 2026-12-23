@@ -5,7 +5,7 @@ import useSWR, { SWRConfig, type Key } from "swr"
 import { WebSocketProvider, useWebSocketContext } from "@/components/websocket-provider"
 import { LivePanel } from "@/components/dashboard/live-panel"
 import { RequireAuth } from "@/components/require-auth"
-import { useEvents, useHealth, useMitigations, useSignalGroupsPaginated, useStats } from "@/hooks/use-api"
+import { useEvents, useHealth, useMitigations, useSignalGroups, useStats } from "@/hooks/use-api"
 import type { WsMessage } from "@/hooks/use-websocket-types"
 import { getMitigations, type NotificationPreferences } from "@/lib/api"
 import { appWrapper, deferred, json, renderApp, settle, useFakeController } from "./support/fake-controller"
@@ -162,7 +162,7 @@ describe("WebSocketProvider server frames", () => {
       useEvents()
       useStats()
       useHealth()
-      useSignalGroupsPaginated()
+      useSignalGroups()
 
       return connection
     }, {

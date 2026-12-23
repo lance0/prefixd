@@ -258,14 +258,19 @@ pub(crate) mod fixture {
     }
 }
 
-/// Open a dedicated fence session outside the pool and try the lock once.
-/// `None` means another session holds it.
-pub async fn try_acquire(options: &PgConnectOptions, key: i64) -> Result<Option<PgConnection>> {
+async fn fence_session(options: &PgConnectOptions) -> Result<PgConnection> {
     let options = options.clone().application_name("prefixd-controller-fence");
     let mut connection = PgConnection::connect_with(&options).await?;
     sqlx::query(FENCE_SESSION_SETUP)
         .execute(&mut connection)
         .await?;
+    Ok(connection)
+}
+
+/// Open a dedicated fence session outside the pool and try the lock once.
+/// `None` means another session holds it.
+pub async fn try_acquire(options: &PgConnectOptions, key: i64) -> Result<Option<PgConnection>> {
+    let mut connection = fence_session(options).await?;
     let held: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
         .bind(key)
         .fetch_one(&mut connection)
@@ -293,15 +298,138 @@ pub async fn acquire_for_maintenance(
         })
 }
 
-/// Hold the fence, or poll for it, for the life of the process. Process exit
-/// closes the session and releases the lock, so a graceful drain stays fenced.
-/// On a failed check the controller enters standby at once and later reacquires
-/// on a new session; an RPC already in flight runs to its own deadline.
-pub async fn maintain(
+// Driver text can include connection details or the offending row.
+fn safelist_error(error: sqlx::Error) -> PrefixdError {
+    let code = error.as_database_error().and_then(|db| db.code());
+    let cause = match code.as_deref() {
+        Some("42501") => "permission denied",
+        Some("57014") => "statement canceled or timed out",
+        Some("55P03") => "lock unavailable",
+        Some("57P01") => "session terminated",
+        Some("23514") => "check constraint violation",
+        Some("42P01" | "42703") => "missing table or column",
+        Some(_) => "database rejected statement",
+        None => "fence connection or protocol error",
+    };
+    tracing::warn!(
+        cause,
+        sqlstate = code.as_deref(),
+        "configured safelist import failed"
+    );
+    PrefixdError::Config("configured safelist import failed".into())
+}
+
+struct PendingSafelist {
+    prefixes: Vec<String>,
+    removals: Vec<i64>,
+}
+
+/// Import on the advisory-lock session itself. A separate pool connection
+/// could keep writing after the fence session disappeared.
+async fn import_safelist(
+    connection: &mut PgConnection,
+    prefixes: &[String],
+    removals: Option<&[i64]>,
+) -> Result<()> {
+    if prefixes.is_empty() {
+        return Ok(());
+    }
+    let import = async {
+        let mut tx = connection.begin().await?;
+        sqlx::query("SET LOCAL statement_timeout = '4s'")
+            .execute(&mut *tx)
+            .await?;
+        if removals.is_some() {
+            // Wait for in-flight deletes before taking the INSERT's snapshot.
+            sqlx::query("LOCK TABLE safelist IN SHARE ROW EXCLUSIVE MODE")
+                .execute(&mut *tx)
+                .await?;
+        }
+        // Multi-array unnest pads the initial owner's absent counts with NULL.
+        sqlx::query(
+            "INSERT INTO safelist (prefix, added_at, added_by, reason)
+             SELECT DISTINCT prefix, now(), 'config', 'from prefixd.yaml'
+             FROM unnest($1::text[], $2::bigint[]) AS configured(prefix, baseline)
+             WHERE baseline IS NULL OR baseline = (
+                 SELECT count(*) FROM audit_log
+                 WHERE target_type = 'safelist' AND target_id = configured.prefix
+                   AND action = 'safelist_remove')
+             ON CONFLICT (prefix) DO UPDATE SET added_at = EXCLUDED.added_at,
+                 added_by = EXCLUDED.added_by, reason = EXCLUDED.reason",
+        )
+        .bind(prefixes)
+        .bind(removals)
+        .execute(&mut *tx)
+        .await?;
+        crate::db::Repository::end_safelisted_attacks_on(&mut tx, prefixes).await;
+        tx.commit().await
+    };
+    tokio::time::timeout(POLL_INTERVAL, import)
+        .await
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
+        .map_err(safelist_error)
+}
+
+/// Publish the first active tenure only after the configured exemptions
+/// commit. Only a standby needs to retain a copy for its first promotion.
+pub async fn start_controller(
+    options: PgConnectOptions,
+    key: i64,
+    prefixes: &[String],
+    poll: Duration,
+    check: Duration,
+) -> Result<(Arc<ControllerFence>, tokio::task::JoinHandle<()>)> {
+    let mut connection = fence_session(&options).await?;
+    // Snapshot committed removals at the lock attempt, not at a later poll.
+    // Audit timestamps use the deleting controller's clock before COMMIT.
+    let attempt = sqlx::query_as::<_, (bool, Vec<i64>)>(
+        "WITH attempt AS (SELECT pg_try_advisory_lock($1) AS held)
+         SELECT held, CASE WHEN held THEN '{}'::bigint[] ELSE ARRAY(
+             SELECT (SELECT count(*) FROM audit_log
+                     WHERE target_type = 'safelist' AND target_id = configured.prefix
+                       AND action = 'safelist_remove')
+             FROM unnest($2::text[]) WITH ORDINALITY AS configured(prefix, n)
+             ORDER BY n) END FROM attempt",
+    )
+    .bind(key)
+    .bind(prefixes)
+    .fetch_one(&mut connection);
+    let (acquired, removals) = tokio::time::timeout(POLL_INTERVAL, attempt)
+        .await
+        .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
+        .map_err(safelist_error)?;
+    let (held, pending) = if acquired {
+        import_safelist(&mut connection, prefixes, None).await?;
+        (Some(connection), None)
+    } else {
+        let _ = connection.close().await;
+        let pending = (!prefixes.is_empty()).then(|| PendingSafelist {
+            prefixes: prefixes.to_vec(),
+            removals,
+        });
+        (None, pending)
+    };
+    let fence = Arc::new(ControllerFence::new(held.is_some()));
+    let task = tokio::spawn(maintain(
+        fence.clone(),
+        options,
+        key,
+        held,
+        pending,
+        poll,
+        check,
+    ));
+    Ok((fence, task))
+}
+
+// Process exit closes the session and releases the lock, so a graceful
+// drain stays fenced. An RPC already in flight runs to its own deadline.
+async fn maintain(
     fence: Arc<ControllerFence>,
     options: PgConnectOptions,
     key: i64,
     mut held: Option<PgConnection>,
+    mut pending: Option<PendingSafelist>,
     poll: Duration,
     check: Duration,
 ) {
@@ -319,7 +447,23 @@ pub async fn maintain(
             None => {
                 tokio::time::sleep(poll).await;
                 held = match tokio::time::timeout(poll, try_acquire(&options, key)).await {
-                    Ok(Ok(connection)) => connection,
+                    Ok(Ok(Some(mut connection))) => {
+                        if let Some(list) = &pending {
+                            if let Err(error) = import_safelist(
+                                &mut connection,
+                                &list.prefixes,
+                                Some(&list.removals),
+                            )
+                            .await
+                            {
+                                tracing::warn!(%error, "remaining in standby after safelist failure");
+                                continue;
+                            }
+                            pending = None;
+                        }
+                        Some(connection)
+                    }
+                    Ok(Ok(None)) => None,
                     Ok(Err(error)) => {
                         tracing::warn!(error = %error, "controller fence acquisition failed");
                         None

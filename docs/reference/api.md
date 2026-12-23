@@ -276,6 +276,10 @@ list. It is not a configuration `revision`, so a `PUT` can't use it.
   entries are `not_reached`. A second attempt explains an amplification
   fallback. `rules` gives the first step's matches and actions in admission
   order, rates, TTLs and unban holds. Selection indices start at zero.
+- `port_zero_reported` is `true` when Port 0 was reported (fragments or
+  unknown ports) and the preview rules match destination ports, which cannot
+  cover non-first fragments. It is
+  omitted when false. The same optional flag appears on each `observed` entry.
 - `omitted_dst_ports` and `disallowed_dst_ports` list the sample's destination
   ports that no rule covers. `omitted_dst_ports` holds allowed ports over the
   [limit of eight](#destination-ports-and-splitting).
@@ -356,7 +360,7 @@ Content-Type: application/json
 | `outgoing_pps` | integer | no | Outgoing packets per second, zero or more |
 | `outgoing_bps` | integer | no | Outgoing bits per second, zero or more |
 | `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0. With the shipped settings, a first ban without it returns `awaiting_corroboration` with a `reason` and null `mitigation_id` |
-| `top_dst_ports` | array | no | Destination ports in detector priority order. The event keeps the list as sent. See [destination ports and splitting](#destination-ports-and-splitting) for service filtering, limits and omissions |
+| `top_dst_ports` | array | no | Destination ports in detector priority order. The event keeps the list as sent. `0` reports fragments or unknown ports, never a rule port. See [destination ports and splitting](#destination-ports-and-splitting) for service filtering, limits and omissions |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
 | `event_id` | string | no | External event ID. A ban's ID deduplicates retries and replays per source. An unban's ID identifies the unban: a resend of an ID the source already sent on the same POP reuses that unban's targets |
@@ -531,16 +535,26 @@ For a detector ban whose selected playbook step is an explicit destination
 action (`discard` or `police`, not a multi-rule `rules` step), destination
 ports are selected and split across rules:
 
-1. Intersect the reported `top_dst_ports` with the service's
+1. Remove port 0 from `top_dst_ports` before any other step. Port 0 was
+   reported (fragments or unknown ports), not a destination port. It uses no
+   slot, is not filtered or reported as disallowed, and never appears in a
+   rule. A report containing only 0 behaves like a report with no reported
+   ports: a UDP police step matches protocol only. A selected host discard
+   step without ports is refused with `destination_ports_required`; a prefix
+   discard requires destination ports at selection, so `[0]` skips it and,
+   without another matching playbook, no playbook is selected. When an event
+   is stored, it keeps the reported list, including 0; the preview sample does
+   too.
+2. Intersect the remaining reported destination ports with the service's
    [allowed ports](configuration.md#allowed-ports) for the protocol. An omitted
    or empty service list leaves them unchanged. If a nonempty report has no
    allowed port, the event is refused with the existing `NoAllowedPorts`
    guardrail; missing event ports are never supplied by the service.
-2. Walk the eligible ports in reported order and keep the first eight distinct
+3. Walk the eligible ports in reported order and keep the first eight distinct
    ports. Repeats and service-denied ports do not consume a slot and are not
    listed as omitted. Eligible distinct ports after the first eight are omitted
    by policy.
-3. Sort the selected ports ascending and pack them left to right into
+4. Sort the selected ports ascending and pack them left to right into
    consecutive nonempty chunks of at most `guardrails.max_ports` (default 5).
    After intersection, a `max_ports` of 0 refuses a nonempty destination list.
 
@@ -602,12 +616,16 @@ eligible ports exceeded the policy cap, the event can show:
   error. The rule may exist. Check the active mitigations before acting.
   An admitted rule with `announcement_outcome: "unconfirmed"` has no
   admission gap: the speaker did not confirm the announcement.
+- `port_zero_reported` is `true` when Port 0 was reported (fragments or
+  unknown ports) and the evaluated rules match destination ports, which cannot
+  cover non-first fragments. It is
+  omitted when false.
 
-All three lists preserve detector order and keep only the first occurrence
-of each port. Three empty lists mean no recorded gaps in the evaluated destination
-rules, not proof of router enforcement. The field is `null` when coverage
-was not recorded. This includes older events, events that never reached
-admission and events whose rules match no destination ports. A detector
+The three lists preserve detector order and keep only the first occurrence
+of each port. Empty lists with `port_zero_reported` absent mean no recorded gaps
+in the evaluated destination rules, not proof of router enforcement. The field
+is `null` when coverage was not recorded. This includes older events, events
+that never reached admission and events whose rules match no destination ports. A detector
 can report ports even when a `rules` step or blackhole ignores them.
 A retry that fails before admission replaces earlier coverage with `null`
 when it updates the outcome and reason. Older controllers omit the field.
@@ -1209,22 +1227,26 @@ cause `500`, including the lookahead row used for
 Search and exact filters combine before pagination; `%`, `_` and `\` in `q`
 are ordinary characters, not wildcard syntax. Invalid filters return `400`.
 
-The dashboard renders 20 rows per page in newest-ingested order and displays
-page counts, not a total. Source and vector use exact text inputs because there
-is no complete historical catalog; a blank input omits that filter. The outcome
-column shows each event's outcome and reason, and the outcome filter offers each
-outcome plus "Any refusal or failure" (`guardrail_rejected`, `safelisted`,
-`conflict` and `failed`). A note under the filters points to the audit log for
-refusals before storage. An event
-UUID deep link starts a server search, so older events can open their detail
-panel. Invalid filter drafts retain the last valid results and disable export.
+The dashboard shows these events under **History → Reports**, newest first. It
+begins with 100, adds 100 with each **Load more** up to 1,000, and says when
+there are older ones. A refresh reads all shown events again in one request,
+every 5 seconds for 100 and every 15 seconds for more. The search and the filters
+for result, attack, detector and time are sent to this endpoint and stay in the
+address of the page. The result shows the `outcome`, and the details show its
+reason. The filter offers each outcome plus "Any refusal or failure"
+(`guardrail_rejected`, `safelisted`, `conflict` and `failed`). For an
+[outgoing report](#outgoing-reports) the list shows the rate that the address
+sends. A note under the list points to **Changes** for refusals before storage.
+A link with an event UUID as `id` opens the details of that event, however old.
+A search text over 256 bytes is not sent, and the last valid results stay.
 
 Event CSV export walks all matching pages and downloads only after the traversal
 succeeds. Failed pages, repeated cursors, duplicate rows and nonadvancing tuples
-abort without a partial file. This is a live traversal, not a snapshot: new rows
+abort without a partial file. The columns `action`, `direction`, `outgoing_bps`
+and `outgoing_pps` stand after `outcome_reason`. This is a live traversal, not a snapshot: new rows
 above a visited cursor need a fresh listing and retention may remove rows during
 the walk. Export retains matching rows in browser memory; normal SWR caching
-also retains visited pages for the app lifetime. Large-history memory and
+also retains loaded rows for the app lifetime. Large-history memory and
 100,000-row qualification remain open.
 
 **Response:**
@@ -1316,7 +1338,8 @@ For a refused or failed event it carries the ranked error and any
 policy omissions, even though the error response has no `warning`.
 
 `port_coverage` records [destination admission gaps](#destination-ports-and-splitting)
-as `omitted`, `refused` and `unknown` port lists, or `null` when not recorded.
+as `omitted`, `refused` and `unknown` port lists and the optional
+`port_zero_reported` flag, or `null` when not recorded.
 The same field appears in [IP history](#ip-history) and the duplicate ban's
 `409` response under `event_outcome`.
 
@@ -5174,9 +5197,11 @@ Authorization: Bearer <token>
 ```
 
 Returns events and mitigations for a given IP, plus customer/service context from
-inventory. Rows are matched by address, so events and mitigations stored under
-any spelling of it, including history from before victims were canonical, are
-included; the response's `ip` is the canonical form. Incident reports
+inventory. Customer context comes from a listed asset or a customer prefix;
+service context comes only from a listed asset. Rows are matched by address, so
+events and mitigations stored under any spelling of it, including history from
+before victims were canonical, are included; the response's `ip` is the
+canonical form. Incident reports
 (`GET /v1/reports/incident`) match the same way. Each type is limited to the newest `limit` rows (default 100, maximum
 1000). An undecodable mitigation within that selection returns `500`; the response
 does not silently omit it. Rows for other IPs or outside the selected limit do not
@@ -6530,8 +6555,12 @@ provided; `ip` does not accept CIDRs. Source-only VPN mitigations have no
 destination target and return `400`. For a CIDR mitigation, the report selects
 only rows with that exact canonical destination. It does not substitute the
 network address, include host events, or aggregate hosts and overlapping
-prefixes. Customer context follows the mitigation's saved owner; no service is
-inferred from the first address.
+prefixes. Customer context follows the mitigation's saved owner when recorded;
+a saved service ID is always reported, with its name only when the inventory
+lists that ID under that customer, and no service is inferred from the first
+address. A removed customer prints its saved ID in place of a name. For a host
+report by IP, customer context comes from a listed asset or a customer prefix
+and service context comes only from a listed asset.
 
 The report includes a summary, chronological timeline, host events with peak
 traffic when applicable, mitigation matches/actions/expiry/durations, and audit

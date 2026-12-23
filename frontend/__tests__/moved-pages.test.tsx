@@ -39,17 +39,17 @@ describe("running settings, now under System", () => {
 })
 
 describe("signal groups, now under History", () => {
-  it.each([[sampleGroups, false, "2 open"], [sampleGroups, true, "2 or more open"], [[], false, null]] as const)("counts the open groups: %#", async (groups, more, shown) => {
+  it.each([[sampleGroups, false, "2 are open now."], [sampleGroups.slice(0, 1), false, "1 is open now."], [sampleGroups, true, "More than 2 are open now."], [[], false, "0 are open now."]] as const)("counts the open groups: %#", async (groups, more, shown) => {
     controller.route("GET", "/v1/signal-groups", ({ query }) => {
       const page = groups.slice(0, Number(query.get("limit") ?? 50))
 
       return json({ groups: page, count: page.length, next_cursor: null, has_more: more || page.length < groups.length })
     })
     renderApp(<SignalGroupsPage />, { url: "/correlation/groups" })
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Signal groups")
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Attacks")
     await waitFor(() => expect(controller.calls("GET", "/v1/signal-groups").length).toBeGreaterThan(1))
     await settle()
-    expect(screen.queryByText(/\d+ (or more )?open$/)?.textContent ?? null).toBe(shown)
+    expect(screen.getByText(/together\./)).toHaveTextContent(`together. ${shown}`)
   })
 
   it("are no tab of the old page any more", async () => {

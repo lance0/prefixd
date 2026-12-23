@@ -7607,13 +7607,9 @@ async fn test_blackhole_admission_dry_run_sends_nothing_and_enforced_adds_the_fr
         .insert_safelist("10.0.0.0/8", "config", None)
         .await
         .unwrap();
-    prefixd::guardrails::check_blackhole_startup(
-        &settings.blackhole,
-        &speaker,
-        context.repo.as_ref(),
-    )
-    .await
-    .unwrap();
+    prefixd::guardrails::check_blackhole_startup(&settings, &speaker, context.repo.as_ref())
+        .await
+        .unwrap();
     let inventory = context.state.inventory.read().await.clone();
     let pop = settings.pop.clone();
     let intent = |prefix: &str| prefixd::domain::MitigationIntent {
@@ -13709,8 +13705,18 @@ mod destination_chunks {
         }
 
         async fn post_event(&self, id: &str, action: &str, ports: &[u16]) -> (StatusCode, Value) {
+            self.post_event_on("203.0.113.10", id, action, ports).await
+        }
+
+        async fn post_event_on(
+            &self,
+            victim: &str,
+            id: &str,
+            action: &str,
+            ports: &[u16],
+        ) -> (StatusCode, Value) {
             let body = json!({"event_id":id,"timestamp":self.clock.now(),"source":"fastnetmon",
-                "victim_ip":"203.0.113.10","vector":"udp_flood","action":action,
+                "victim_ip":victim,"vector":"udp_flood","action":action,
                 "top_dst_ports":ports,"confidence":0.99});
             let response = self
                 .app
@@ -13748,6 +13754,318 @@ mod destination_chunks {
         let f = Fixture::new(1).await;
         f.event("none", "ban", &[]).await;
         f.assert_coverage("none", Value::Null).await;
+    }
+    #[tokio::test]
+    async fn port_zero_is_filtered_and_stored_as_a_port_zero_gap() {
+        let f = Fixture::new(2).await;
+        let portless = f
+            .post_event_on("203.0.113.12", "zero-only", "ban", &[0])
+            .await;
+        assert_eq!(portless.0, StatusCode::ACCEPTED, "{}", portless.1);
+        assert_eq!(portless.1["rules"][0]["scope"]["dst_ports"], json!([]));
+        assert!(portless.1["warning"].is_null(), "{}", portless.1);
+        let (reported, coverage): (String, Option<Value>) = sqlx::query_as(
+            "SELECT top_dst_ports_json, port_coverage FROM events WHERE external_event_id = 'zero-only'",
+        )
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(reported, "[0]");
+        assert_eq!(coverage, None);
+        let empty = f
+            .post_event_on("203.0.113.12", "no-ports", "ban", &[])
+            .await;
+        assert_eq!(empty.0, StatusCode::ACCEPTED, "{}", empty.1);
+        assert_eq!(
+            portless.1["rules"][0]["scope"],
+            empty.1["rules"][0]["scope"]
+        );
+
+        let fragments = f
+            .post_event_on("203.0.113.12", "fragments", "ban", &[0, 4500])
+            .await;
+        assert_eq!(fragments.0, StatusCode::ACCEPTED, "{}", fragments.1);
+        assert_eq!(fragments.1["rules"][0]["scope"]["dst_ports"], json!([4500]));
+        assert!(
+            fragments.1["warning"]
+                .as_str()
+                .unwrap()
+                .contains("Port 0 was reported (fragments or unknown ports)"),
+            "{}",
+            fragments.1
+        );
+        let expected = json!({
+            "omitted": [], "refused": [], "unknown": [], "port_zero_reported": true
+        });
+        let (reported, outcome, reason, coverage): (String, String, String, Option<Value>) =
+            sqlx::query_as(
+                "SELECT top_dst_ports_json, outcome, outcome_reason, port_coverage
+                 FROM events WHERE external_event_id = 'fragments'",
+            )
+            .fetch_one(&f.db.pool)
+            .await
+            .unwrap();
+        assert_eq!(reported, "[0,4500]");
+        assert_eq!(outcome, "mitigated");
+        assert!(
+            reason.contains("Port 0 was reported (fragments or unknown ports)"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("do not cover non-first fragments"),
+            "{reason}"
+        );
+        assert_eq!(coverage, Some(expected.clone()));
+        let listed = f
+            .app
+            .clone()
+            .oneshot(Request::get("/v1/events").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = creation_json(listed).await;
+        let event = body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["external_event_id"] == "fragments")
+            .unwrap();
+        assert_eq!(event["top_dst_ports_json"], "[0,4500]");
+        assert_eq!(event["port_coverage"], expected);
+        let rules = f.speaker.list_active().await.unwrap();
+        assert_eq!(rules.len(), 2);
+        assert!(rules.iter().all(|rule| !rule.nlri.dst_ports.contains(&0)));
+    }
+
+    #[tokio::test]
+    async fn legacy_port_zero_rules_still_expire_and_withdraw_unchanged() {
+        use prefixd::domain::{Mitigation, MitigationIntent, mitigation_rule};
+        use prefixd::scheduler::ReconciliationLoop;
+
+        let f = Fixture::new(4).await;
+        let now = f.clock.now();
+        let intent = |prefix: &str, ttl_seconds: u32| MitigationIntent {
+            event_id: uuid::Uuid::new_v4(),
+            customer_id: Some("cust_integration".into()),
+            service_id: None,
+            pop: "test-pop".into(),
+            match_criteria: prefixd::domain::MatchCriteria {
+                dst_prefix: prefix.into(),
+                protocol: Some(17),
+                dst_ports: vec![0],
+                ..Default::default()
+            },
+            action_type: prefixd::domain::ActionType::Police,
+            action_params: prefixd::domain::ActionParams {
+                rate_bps: Some(10_000_000),
+                ..Default::default()
+            },
+            ttl_seconds,
+            unban_hold_seconds: 0,
+            reason: "legacy port zero rule".into(),
+        };
+        let start = now - chrono::Duration::seconds(120);
+        let mut expired = Mitigation::from_intent_at(
+            intent("203.0.113.12/32", 60),
+            "203.0.113.12".into(),
+            prefixd::domain::AttackVector::UdpFlood,
+            start,
+        );
+        expired.activate_at(start);
+        expired.origin_mode = Some(OperationMode::Enforced);
+        f.db.repo.insert_mitigation(&expired).await.unwrap();
+        f.speaker
+            .announce(
+                &mitigation_rule(&expired).unwrap(),
+                common::authority::auth(),
+            )
+            .await
+            .unwrap();
+        let reconciler = ReconciliationLoop::new(
+            f.db.repo.clone(),
+            f.speaker.clone(),
+            30,
+            false,
+            common::authority::fence(),
+        )
+        .with_clock(f.clock.clone());
+        reconciler.reconcile().await.unwrap();
+        let stored =
+            f.db.repo
+                .get_mitigation(expired.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.status, MitigationStatus::Expired);
+        assert_eq!(stored.match_criteria.dst_ports, [0]);
+        assert!(
+            !f.speaker
+                .list_active()
+                .await
+                .unwrap()
+                .iter()
+                .any(|rule| rule.nlri.dst_prefix == "203.0.113.12/32")
+        );
+
+        let mut active = Mitigation::from_intent_at(
+            intent("203.0.113.13/32", 600),
+            "203.0.113.13".into(),
+            prefixd::domain::AttackVector::UdpFlood,
+            now,
+        );
+        active.activate_at(now);
+        active.origin_mode = Some(OperationMode::Enforced);
+        f.db.repo.insert_mitigation(&active).await.unwrap();
+        let rule = mitigation_rule(&active).unwrap();
+        f.speaker
+            .announce(&rule, common::authority::auth())
+            .await
+            .unwrap();
+        let response = f
+            .app
+            .clone()
+            .oneshot(
+                Request::post(format!("/v1/mitigations/{}/withdraw", active.mitigation_id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"operator_id":"operator","reason":"withdraw legacy port zero"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let stored =
+            f.db.repo
+                .get_mitigation(active.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.status, MitigationStatus::Withdrawn);
+        assert_eq!(stored.match_criteria.dst_ports, [0]);
+        assert!(
+            !f.speaker
+                .list_active()
+                .await
+                .unwrap()
+                .iter()
+                .any(|active_rule| active_rule.nlri_hash() == rule.nlri_hash())
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_port_zero_rule_restores_and_coexists_with_a_new_rule() {
+        use prefixd::domain::{Mitigation, MitigationIntent, mitigation_rule};
+        use prefixd::scheduler::ReconciliationLoop;
+
+        let f = Fixture::new(2).await;
+        let mut settings = f.db.state.settings.clone();
+        settings.mode = OperationMode::Enforced;
+        settings.guardrails.max_ports = 5;
+        settings.quotas.max_active_per_pop = 2;
+        let binding =
+            f.db.repo
+                .register_speaker_target(
+                    &settings.pop,
+                    &prefixd::domain::SpeakerTarget::from_config(&settings.bgp).unwrap(),
+                    false,
+                )
+                .await
+                .unwrap();
+        let state = AppState::new(
+            settings,
+            common::test_inventory(),
+            common::test_playbooks(),
+            f.db.repo.clone(),
+            f.speaker.clone(),
+            ".".into(),
+        )
+        .unwrap()
+        .with_clock(f.clock.clone())
+        .unwrap()
+        .with_speaker_binding(binding)
+        .unwrap();
+        let now = f.clock.now();
+        let mut legacy = Mitigation::from_intent_at(
+            MitigationIntent {
+                event_id: Uuid::new_v4(),
+                customer_id: Some("cust_integration".into()),
+                service_id: None,
+                pop: "test-pop".into(),
+                match_criteria: prefixd::domain::MatchCriteria {
+                    dst_prefix: "203.0.113.12/32".into(),
+                    protocol: Some(17),
+                    dst_ports: vec![0, 4500],
+                    ..Default::default()
+                },
+                action_type: prefixd::domain::ActionType::Police,
+                action_params: prefixd::domain::ActionParams {
+                    rate_bps: Some(10_000_000),
+                    ..Default::default()
+                },
+                ttl_seconds: 600,
+                unban_hold_seconds: 0,
+                reason: "legacy port zero rule".into(),
+            },
+            "203.0.113.12".into(),
+            prefixd::domain::AttackVector::UdpFlood,
+            now,
+        );
+        legacy.activate_at(now);
+        legacy.origin_mode = Some(OperationMode::Enforced);
+        f.db.repo.insert_mitigation(&legacy).await.unwrap();
+        assert!(f.speaker.list_active().await.unwrap().is_empty());
+
+        let reconciler = ReconciliationLoop::new(
+            f.db.repo.clone(),
+            f.speaker.clone(),
+            30,
+            false,
+            common::authority::fence(),
+        )
+        .with_app_state(state);
+        reconciler.reconcile().await.unwrap();
+        let active = f.speaker.list_active().await.unwrap();
+        assert_eq!(active.len(), 1);
+        let expected = mitigation_rule(&legacy).unwrap();
+        assert_eq!(
+            serde_json::to_value(&active[0].nlri).unwrap(),
+            serde_json::to_value(&expected.nlri).unwrap()
+        );
+        assert_eq!(active[0].nlri.dst_ports, [0, 4500]);
+        assert_eq!(
+            serde_json::to_value(&active[0].actions).unwrap(),
+            serde_json::to_value(&expected.actions).unwrap()
+        );
+        let stored =
+            f.db.repo
+                .get_mitigation(legacy.mitigation_id)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.status, MitigationStatus::Active);
+        assert_eq!(stored.match_criteria.dst_ports, [0, 4500]);
+
+        let (status, answer) = f
+            .post_event_on("203.0.113.12", "new-port-zero", "ban", &[0, 4500])
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        assert_eq!(answer["rules"].as_array().unwrap().len(), 1, "{answer}");
+        assert_eq!(answer["rules"][0]["scope"]["dst_ports"], json!([4500]));
+        let new_id: Uuid = answer["rules"][0]["mitigation_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(new_id, legacy.mitigation_id);
+        let fresh = f.db.repo.get_mitigation(new_id).await.unwrap().unwrap();
+        assert_eq!(fresh.match_criteria.dst_ports, [4500]);
+        let active = f.speaker.list_active().await.unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().any(|rule| rule.nlri.dst_ports == [0, 4500]));
+        assert!(active.iter().any(|rule| rule.nlri.dst_ports == [4500]));
+        assert_eq!(f.db.repo.count_active_global().await.unwrap(), 2);
+        assert_eq!(f.db.repo.count_active_by_pop("test-pop").await.unwrap(), 2);
     }
 
     #[tokio::test]

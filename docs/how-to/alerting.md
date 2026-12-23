@@ -444,8 +444,8 @@ customer within five minutes wait for one summary. The same attack is not
 repeated, except once more when it loses its last live rule. The metric
 `prefixd_open_attacks` is the reminder.
 
-prefixd creates no rule for these attacks and extends none. Open **Events** in
-the dashboard, filter on open attacks without a rule, and create a manual
+prefixd creates no rule for these attacks and extends none. Open **Reports**
+in the dashboard, filter on open attacks without a rule, and create a manual
 mitigation where one is still needed.
 
 - An attack without a stored answer is reported while its rule is still live,

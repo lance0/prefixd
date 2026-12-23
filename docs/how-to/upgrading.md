@@ -38,6 +38,43 @@ alerting configuration and from saved `muted_events`. Review any list that would
 become empty: it can widen delivery. Older versions ignore `reports_end` and
 `timers.open_attack_max_age_seconds` with a warning.
 
+## Destination port 0
+
+Detector reports with `0` in `top_dst_ports` no longer create a rule for
+destination port 0. Detectors use 0 for fragments or unknown ports, and routers
+do not match port components against non-first fragments. Policy removes 0
+before service allowed-port filtering, the eight-port limit and rule splitting,
+so a report of only 0 behaves like no reported ports.
+
+This also changes which playbook can match. A report with only port 0 skips
+playbooks with `require_top_ports: true` and uses the next playbook that
+matches, which can be broader, including a blackhole that was configured for
+reports without ports. Before upgrading, inspect the playbooks that follow
+port-requiring playbooks for the same vector and source, and preview a report
+without ports: it shows what a report with only port 0 will do. After upgrading, test a
+report with `top_dst_ports: [0]` in the preview for every source and size limit
+in use.
+
+`allowed_ports` filters reported ports and does not limit a report without
+ports. A report with only 0 can therefore select a UDP police step and create a
+rule for all UDP to the address or prefix; set `require_top_ports: true` on that
+playbook to require at least one real destination port.
+
+A selected host `discard` step without destination ports is refused with
+`destination_ports_required`. A prefix `discard` always requires destination
+ports at selection, so `[0]` skips it and, without another match, no playbook is
+selected. When an event is stored, it keeps the reported list, and
+`port_coverage.port_zero_reported` marks a stored destination-port outcome that
+cannot cover non-first fragments. A policy refusal can happen before an event
+is stored; that refusal has no stored outcome.
+
+Existing rules already made from port 0 stay as they are: prefixd restores a
+missing active rule with its stored criteria, including port 0, until it
+expires or is withdrawn. A new report containing `[0, 4500]` with a new event ID
+creates a separate rule for port 4500 beside the old rule, so both can coexist
+for a while and each consumes a quota slot. Check quota headroom before
+upgrading. Manual rules on port 0 remain allowed.
+
 ## Review protection loss
 
 Upgrade the controller before relying on confirmation in the dashboard or
@@ -80,6 +117,17 @@ for the service account before relying on
 Monitor `short delivery` and budget errors. Overflow still gets up to three
 attempts. `logger` is optional for delivery. Wanguard does not
 retry: check active anomalies after the restart.
+
+## Safelist on takeover
+
+Keep `safelist.prefixes` consistent across controllers. A standby now imports
+its startup list on first takeover, skipping entries deleted since it started.
+Keep the audit history intact while a standby waits. To keep an entry out
+after a restart, remove it from every configuration file as well.
+
+A failed import stops initial startup or leaves a standby unready until a
+retry succeeds. Check the stored safelist for entries added by older standbys:
+upgrading never removes them.
 
 ## Check FlowSpec playbook TTLs
 
@@ -2948,6 +2996,9 @@ warnings; no configuration or database migration is required.
 
 ## Controller fence and rolling deploys
 
+For a permanent standby, database promotion and recovery from a dump, follow
+[Failover, backup and restore](failover-and-backup.md).
+
 Each controller derives a stable owner, `prefixd.<pop>.<hash>`, from its POP and
 registered speaker target, and holds a PostgreSQL session advisory lock keyed on
 it ([ADR 042](../adr/042-controller-fence.md)). The lock lives on one
@@ -3006,10 +3057,10 @@ connecting to the speaker.
 - **Connection.** The connection must be direct or through a session-mode
   pooler. See [deployment](deployment.md#controller-fence-connection).
 
-The fence does not replace the one-controller rule. It sees only controllers
+The fence does not replace the single-writer rule. It sees only controllers
 that share one database, it is keyed on the POP and target so changing either
 changes the lock, and it does not stop other tools writing to the speaker. Keep
-one controller per POP and speaker target, and follow the
+one active controller per POP and speaker target, and follow the
 [drained target transfer](#drained-target-transfer) before changing the POP or
 target.
 
@@ -3026,7 +3077,7 @@ enforced mode makes them eligible for retry. Requests originally made in dry-run
 remain local simulations. Existing queue rows conservatively require a real
 deletion.
 
-Run one controller per POP/speaker target. The in-process lifecycle mutex
+Run one active controller per POP/speaker target. The in-process lifecycle mutex
 releases between scheduler rules so operator requests can proceed between
 repairs. Across processes, the
 [controller fence](#controller-fence-and-rolling-deploys) keeps a second
