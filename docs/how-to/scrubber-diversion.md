@@ -9,16 +9,12 @@ scrubber, VRFs or the clean return path. The first workflow is manual and requir
 playbook actions cannot request diversion.
 
 The controller fixtures qualify local intent, ownership and failure handling.
-They do not qualify forwarding on an unspecified router. The [FRR 10.7.1 lab
-receipt](../reference/qualification/redirect-frr-2026-12-23.md) confirms the
-missing Netfilter installation driver described in FRR's
-[FlowSpec documentation](https://docs.frrouting.org/en/stable-10.7/bgp.html#limitations-known-issues):
-FRR received global IPv4 redirect-to-IP and global IPv4/IPv6 redirect-to-VRF
-rules and attempted PBR, but installed no filter and redirected no packets. It
-did not recognize the IPv6 redirect-to-IP community from rustbgpd 0.89.1 and
-did not negotiate the VPN FlowSpec family prefixd uses for redirect-to-VRF. A
-received BGP rule alone cannot establish installed redirection. Do not combine
-a traffic-rate action with redirect to work around a receiver's limitations.
+They do not qualify forwarding on an unspecified router. FRR 10.7.1, for
+example, received redirect rules but installed no filter and
+[redirected no packets](../reference/qualification/redirect-frr-2026-12-23.md).
+A received BGP rule alone cannot establish installed redirection. Do not
+combine a traffic-rate action with redirect to work around a receiver's
+limitations.
 
 ## Configure a profile
 

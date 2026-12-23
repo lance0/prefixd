@@ -119,11 +119,11 @@ setting was `pbrd=no`, no `local-install` line and `pbr nexthop-resolve` off.
 | Redirect-to-VRF | IPv4 | `FS:redirect VRF RT:64500:888` (extended community `0x8008` with RT 64500:888) | Parsed as redirect-to-VRF; built redirect PBR records |
 | Redirect-to-VRF | IPv6 | `FS:redirect VRF RT:64500:888` (the same `0x8008` community) | Parsed as redirect-to-VRF; built IPv6 redirect PBR records |
 
-FRR 10.7.1 expects the IPv6 redirect-to-IP extended-community type to be
-`ECOMMUNITY_ENCODE_TRANS_EXP` (`0x80`) with subtype `ECOMMUNITY_FLOWSPEC_REDIRECT_IPV6`
-(`0x0d`). The rule from rustbgpd 0.89.1 carried type `0x000c` (`UNK:0, 12`), so
-`bgp_pbr_build_and_validate_entry` did not create an action and FRR never tried
-to install it. The IPv4 target was displayed as `NH:192.0.2.99:0`, not as
+The IPv6 rule from rustbgpd 0.89.1 carried type `0x000c` (`UNK:0, 12`), and
+`bgp_pbr_build_and_validate_entry` in FRR 10.7.1 has no case for it. For IPv6 that
+function knows redirect-to-IP only in the older form that takes the target from
+the route's next hop (`0x0800`). Its one IPv6-specific community, `0x800d`,
+selects a VRF. So FRR never tried to install the rule. The IPv4 target was displayed as `NH:192.0.2.99:0`, not as
 `FS:redirect IP`; the PBR builder still recognized type `0x010c` and selected
 the redirect action.
 
@@ -183,7 +183,7 @@ applied.
   RT or guarded ownership.
 - FRR 10.7.1 did not decode the IPv6 redirect-to-IP community emitted by
   rustbgpd 0.89.1. The run did not inject a different IPv6 community encoding
-  to test FRR's expected type.
+  such as the older next-hop form.
 - Zebra PBR records and kernel `ip rule` entries survived BGP withdrawal in
   the running FRR container. This run did not test a zebra-only restart,
   `clear bgp` cleanup or manual `ip rule` removal; a fresh container had no
