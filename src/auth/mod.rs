@@ -25,6 +25,7 @@ use tower_sessions::{
     ExpiredDeletion, Expiry, Session, SessionManagerLayer, SessionStore,
     cookie::time::OffsetDateTime,
 };
+use tower_sessions_sqlx_store::PostgresStore;
 
 use crate::AppState;
 use crate::config::AuthMode;
@@ -260,14 +261,13 @@ pub async fn create_auth_layer(
     config: impl Into<crate::config::AuthConfig>,
     secure_cookies: bool,
 ) -> AuthLayer<BoundedSessionStore> {
-    let store = BoundedSessionStore::new(pool, repo.clone());
     tokio::spawn(delete_expired_forever(
-        store.clone(),
+        PostgresStore::new(pool.clone()),
         repo.clone(),
         Duration::from_secs(60),
     ));
     AuthLayer::new(
-        store,
+        BoundedSessionStore::new(pool, repo.clone()),
         AuthBackend::new(repo, config),
         SessionCookie::new(secure_cookies),
     )

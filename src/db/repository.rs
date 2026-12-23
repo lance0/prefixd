@@ -6838,8 +6838,7 @@ struct OperatorRow {
     username: String,
     #[sqlx(try_from = "String")]
     password_hash: crate::domain::SecretString,
-    #[sqlx(try_from = "String")]
-    role: OperatorRole,
+    role: String,
     #[sqlx(try_from = "jiff_sqlx::Timestamp")]
     created_at: Timestamp,
     created_by: Option<String>,
@@ -6991,11 +6990,14 @@ impl TryFrom<OperatorRow> for Operator {
     /// An unknown role fails closed: the operator is refused, never read as a
     /// default role.
     fn try_from(row: OperatorRow) -> Result<Self> {
+        let role: OperatorRole = row.role.parse().map_err(|_| {
+            PrefixdError::Internal(format!("operator {:?} has an unknown role", row.username))
+        })?;
         Ok(Self {
             operator_id: row.operator_id,
             username: row.username,
             password_hash: row.password_hash,
-            role: row.role,
+            role,
             created_at: row.created_at,
             created_by: row.created_by,
             last_login_at: row.last_login_at,

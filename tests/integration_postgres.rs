@@ -13495,7 +13495,7 @@ mod admission_retirement_tests {
             let blackhole = kind == "blackhole";
             let marker = format!("detector-retirement-driver-{kind}");
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-                "CREATE FUNCTION reject_detector_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}' USING ERRCODE = '42501'; END $$; \
+                "CREATE FUNCTION reject_detector_retirement() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION '{marker}'; END $$; \
                  CREATE TRIGGER reject_detector_retirement BEFORE INSERT ON withdrawal_requests FOR EACH ROW EXECUTE FUNCTION reject_detector_retirement();"
             )))
             .execute(&context.pool)

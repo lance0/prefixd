@@ -20,6 +20,7 @@ tower-http = { version = "0.7", features = ["trace", "cors", "set-header", "limi
 # Authentication
 axum-login = "0.19"
 tower-sessions = "0.15"
+tower-sessions-sqlx-store = { version = "0.16.0", features = ["postgres"] }
 rmp-serde = "1.3"
 argon2 = "0.6"
 inquire = { version = "0.9", default-features = false, features = ["crossterm"] }
@@ -100,7 +101,6 @@ prost-build = "0.14"
 
 [dev-dependencies]
 tokio-test = "0.4"
-tower-sessions-sqlx-store = { version = "0.16.0", features = ["postgres"] }
 criterion = { version = "0.8", features = ["async_tokio"] }
 testcontainers = "0.27"
 testcontainers-modules = { version = "0.15", features = ["postgres"] }

@@ -17,7 +17,6 @@ use sqlx::postgres::PgPoolOptions;
 use tokio::time::timeout;
 use tower::ServiceExt;
 use tower_sessions::session::{Id, Record};
-use tower_sessions_sqlx_store::PostgresStore;
 use uuid::Uuid;
 
 // Exercise the production layers without the periodic session DELETE competing
@@ -798,8 +797,8 @@ async fn database_error_text_hides_seeded_values_from_logs_and_answers() {
         .unwrap();
     Repository::new(observer.clone())
         .create_operator(
-            "seeded-role-operator",
-            "seeded-role-password",
+            "seeded_decode_canary",
+            "seeded-decode-password",
             OperatorRole::Viewer,
             None,
             &AccessWriter::LocalCli,
@@ -820,7 +819,7 @@ async fn database_error_text_hides_seeded_values_from_logs_and_answers() {
         "CREATE FUNCTION seeded_token_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN \
            RAISE EXCEPTION 'seeded_token_insert_canary' USING \
-             ERRCODE = 'P0001', TABLE = 'api_tokens', COLUMN = 'name', \
+             ERRCODE = '23514', TABLE = 'api_tokens', COLUMN = 'name', \
              CONSTRAINT = 'api_tokens_name_check'; \
          END $$;
          CREATE TRIGGER seeded_token_insert BEFORE INSERT ON api_tokens \
@@ -843,9 +842,8 @@ async fn database_error_text_hides_seeded_values_from_logs_and_answers() {
     sqlx::raw_sql(
         "DROP TRIGGER seeded_token_insert ON api_tokens;
          DROP FUNCTION seeded_token_insert();
-         ALTER TABLE operators DROP CONSTRAINT operators_role_known;
-         UPDATE operators SET role = 'seeded_wrong_role_canary' \
-         WHERE username = 'seeded-role-operator'",
+         UPDATE operators SET created_at = 'infinity' \
+         WHERE username = 'seeded_decode_canary'",
     )
     .execute(&observer)
     .await
@@ -855,11 +853,11 @@ async fn database_error_text_hides_seeded_values_from_logs_and_answers() {
         "POST",
         "/v1/auth/login",
         &[],
-        Some(r#"{"username":"seeded-role-operator","password":"seeded-role-password"}"#),
+        Some(r#"{"username":"seeded_decode_canary","password":"seeded-decode-password"}"#),
     )
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(!answer.contains("seeded_wrong_role_canary"), "{answer}");
+    assert!(!answer.contains("seeded_decode_canary"), "{answer}");
 
     let (status, answer) = send_request(
         &app,
@@ -876,17 +874,17 @@ async fn database_error_text_hides_seeded_values_from_logs_and_answers() {
     let output = logs.text();
     for canary in [
         "seeded_token_insert_canary",
-        "seeded_wrong_role_canary",
+        "seeded_decode_canary",
         "seeded_password_hash_canary",
     ] {
         assert!(!output.contains(canary), "log named {canary}: {output}");
     }
     for expected in [
-        "SQLSTATE P0001",
+        "SQLSTATE 23514",
         "table api_tokens",
         "column name",
         "constraint api_tokens_name_check",
-        "undecodable column role",
+        "undecodable column created_at",
         "invalid password hash format",
     ] {
         assert!(output.contains(expected), "log lacks {expected}: {output}");

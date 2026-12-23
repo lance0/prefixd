@@ -1088,12 +1088,14 @@ impl PrefixdError {
 
 /// Text for a database failure in logs and answers. Value-bearing driver
 /// messages (data exceptions, raised exceptions, constraint errors, unknown
-/// classes, and undecodable values) become SQLSTATE and the table, column and
-/// constraint names where the driver has them. Other errors keep driver text.
+/// classes and undecodable values) become SQLSTATE and the table, column and
+/// constraint names where the driver has them. Ordinary errors keep driver
+/// text; P0001 is kept because only prefixd's own migrations and triggers
+/// raise it, with fixed guidance and counts.
 pub fn database_error_text(error: &sqlx::Error) -> String {
     match error {
         sqlx::Error::ColumnDecode { index, .. } => {
-            return format!("undecodable column {index}");
+            return format!("undecodable column {}", index.trim_matches('"'));
         }
         sqlx::Error::Decode(_) => return "undecodable database value".into(),
         _ => {}
@@ -1102,13 +1104,16 @@ pub fn database_error_text(error: &sqlx::Error) -> String {
         return error.to_string();
     };
     let code = driver.code();
-    let safe_class = code
-        .as_deref()
-        .and_then(|code| code.get(..2))
-        .is_some_and(|class| {
-            matches!(class, "08" | "25" | "40" | "42" | "53" | "55" | "57" | "58")
-        });
-    if safe_class {
+    // P0001 comes only from prefixd's migrations and triggers as fixed
+    // guidance plus counts. Classes 28 and 3D name only the user or database.
+    let keep = code.as_deref().is_some_and(|code| {
+        code == "P0001"
+            || matches!(
+                code.get(..2),
+                Some("08" | "25" | "28" | "3D" | "40" | "42" | "53" | "55" | "57" | "58")
+            )
+    });
+    if keep {
         return error.to_string();
     }
     let mut text = match code.as_deref() {
@@ -1776,11 +1781,14 @@ mod tests {
         const VALUE: &str = "seeded-row-value";
         for (code, keep) in [
             (Some("22P02"), false),
-            (Some("P0001"), false),
+            (Some("P0002"), false),
             (Some("23514"), false),
             (Some("ZZ001"), false),
             (None, false),
+            (Some("P0001"), true),
             (Some("08006"), true),
+            (Some("28P01"), true),
+            (Some("3D000"), true),
             (Some("42P01"), true),
             (Some("42601"), true),
             (Some("57014"), true),

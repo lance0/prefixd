@@ -982,7 +982,7 @@ async fn withdrawal_logs_preparation_and_completion_causes_without_returning_the
     let f = fixture(&pool).await;
     for (host, sql, status, message, cause, code) in [
         (1, "CREATE FUNCTION fail_audit() RETURNS trigger LANGUAGE plpgsql AS $$
-               BEGIN RAISE EXCEPTION 'audit insert refused' USING ERRCODE = '42501'; END $$;
+               BEGIN RAISE EXCEPTION 'audit insert refused'; END $$;
              CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION fail_audit();",
              StatusCode::ACCEPTED, "withdrawal completion unconfirmed", "audit insert refused", None),
         (2, "CREATE FUNCTION skip_intent() RETURNS trigger LANGUAGE plpgsql AS $$
