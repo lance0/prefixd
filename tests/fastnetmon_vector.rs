@@ -893,11 +893,21 @@ fn ban_does_not_retry_final_codes() {
 
 #[test]
 fn overlapping_calls_and_expiry() {
+    run_concurrent_calls("overlap", "30");
+}
+
+#[test]
+fn burst_of_distinct_bans_does_not_wait_for_one_stalled_address() {
+    run_concurrent_calls("burst", "10");
+}
+
+fn run_concurrent_calls(case: &str, timeout: &str) {
     let dir = tempfile::tempdir().unwrap();
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let status = Command::new("timeout")
-        .args(["30", "bash", "tests/fastnetmon_retry.sh", SCRIPT])
+        .args([timeout, "bash", "tests/fastnetmon_retry.sh", SCRIPT])
         .arg(dir.path())
+        .arg(case)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .status()
@@ -939,7 +949,7 @@ fn gateway_retries_outlast_three_attempts_and_keep_one_payload() {
 }
 
 #[test]
-fn bookkeeping_failures_still_send_with_short_retries() {
+fn bookkeeping_failures_send_one_ban_but_never_an_unban() {
     for fault in [
         ("TEST_MISSING", "flock"),
         ("TEST_BROKEN", "flock"),
@@ -955,11 +965,14 @@ fn bookkeeping_failures_still_send_with_short_retries() {
             &[fault, ("EVENT_POST_ATTEMPTS", "")],
         );
         assert!(
-            !run.ok && run.log.contains("short delivery"),
+            !run.ok && run.log.contains("sending one unordered ban"),
             "{fault:?}: {}",
             run.log
         );
-        assert_eq!(run.calls.len(), 3);
+        assert_eq!(run.calls.len(), 1);
+        let unban = run_script("unban", "203.0.113.10", "", &["202"], &[fault]);
+        assert!(!unban.ok && unban.calls.is_empty(), "{fault:?}");
+        assert!(unban.log.contains("retry state or lock unavailable"));
     }
 }
 

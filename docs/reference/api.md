@@ -3269,7 +3269,7 @@ admission can carry a `warning`.
 | 401 | Authentication required |
 | 403 | The credential is not bound to `fastnetmon` (host alert) or `fastnetmon-hostgroup` (total-hostgroup alert) |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, detector prefix admission) |
-| 503 | A ban [failed on the database](#ingest-attack-event), the controller is in standby or draining, or an unban's delete failed or is ambiguous and its intent is pending. A resend is safe, also for a host alert without `attack_uuid` |
+| 503 | A ban [failed on the database](#ingest-attack-event), the controller is in standby or draining, or an unban's delete failed or is ambiguous. Retry in order. A stored unban reuses its targets only with the same `attack_uuid`, source and POP. [Check before retrying a host unban](#retrying-after-a-connection-error) |
 
 **Total-hostgroup alerts:**
 
@@ -6725,7 +6725,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `ban_admission_changed` | 503 | Mitigation changed during detector admission; resend event |
 | `automation_changed` | 503 | Automation pause/resume raced a ban; resend event |
 | `automation_state_unavailable` | 503 | Automation state could not be read or confirmed |
-| `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; resend is safe |
+| `withdrawal_incomplete` | 503 | Detector unban has pending withdrawal intent; [retry with the original ID](#retrying-after-a-connection-error) |
 | `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
 | `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
 | `conflict` | 409 | Fallback for a status-only 409; no route emits it today. Also the code of an internal operations-incident race that no route returns |
@@ -6812,8 +6812,7 @@ resend is safe only where the controller deduplicates it:
 
 - **Event ingest with an external event ID.** A ban resent with the same
   `event_id` from the same source is deduplicated; see
-  [interrupted ban retries](#interrupted-ban-retries). An unban resent with
-  the same `event_id` on the same POP reuses the original unban's targets.
+  [interrupted ban retries](#interrupted-ban-retries).
   Treat a duplicate ban's answer as "already recorded", not as a failure:
   - `POST /v1/events` and `POST /v1/signals/fastnetmon` answer `409` with
     `event_outcome`.
@@ -6821,6 +6820,15 @@ resend is safe only where the controller deduplicates it:
     `duplicate event from <source>: <id>`.
   - `POST /v1/signals/alertmanager` and `POST /v1/signals/webhook/{name}`
     report the item with status `duplicate`.
+- **Unbans.** Keep reports for one address in order, including retries after
+  `503`. Once the controller stores an unban, the same nonempty `event_id`
+  from the same source on the same POP reuses the original targets, even if
+  the reply was lost. An ID alone does not reserve targets before that commit.
+  A host unban without an ID selects live rules again on every attempt.
+  If a newer ban may have arrived and the earlier unban was not clearly
+  stored with an ID, check the detector, active mitigations and
+  [audit log](#audit-log) before resending. A late unban can withdraw the
+  new rule.
 - **Where the ID comes from.** On `/v1/events` and the batch route, it is the
   `event_id` field. For FastNetMon, it is `attack_uuid`. A total-hostgroup
   alert must carry one; a host alert without one is not deduplicated.
@@ -6877,7 +6885,8 @@ the controller has taken the fence back:
   a resend with the same event ID gets `409` with `not_recorded` and the retired
   mitigation's ID.
 - An unban answers `503` or a withdrawal error. A recorded request stays
-  pending. Resend an unban with the same event ID. A single withdrawal whose
+  pending. Follow the [unban retry rules](#retrying-after-a-connection-error).
+  A single withdrawal whose
   completion had already committed keeps its `200`; one whose intent was saved
   without confirmed completion answers `202` pending; an initial COMMIT reply
   that was lost answers `503` with `withdrawal_unknown`; one that saved nothing
