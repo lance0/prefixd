@@ -689,6 +689,9 @@ pub enum PrefixdError {
     #[error("storage unavailable")]
     StorageUnavailable,
 
+    #[error("local blackhole inventory unavailable; nothing was added, retry the event")]
+    BlackholeInventoryUnavailable,
+
     #[error("a stored safelist prefix is invalid; check the controller log for the affected row")]
     InvalidStoredSafelist,
 
@@ -1046,6 +1049,7 @@ impl PrefixdError {
             }
             Self::BanAdmissionChanged => ApiErrorCode::BanAdmissionChanged,
             Self::StorageUnavailable
+            | Self::BlackholeInventoryUnavailable
             | Self::InvalidStoredSafelist
             | Self::ExtensionCommitUnknown(_) => ApiErrorCode::StorageUnavailable,
             Self::WithdrawalCommitUnknown(_) => ApiErrorCode::WithdrawalUnknown,

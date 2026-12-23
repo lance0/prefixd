@@ -607,10 +607,6 @@ impl Db {
 
 /// Bar 1.
 async fn the_setting_changes_no_rule_answer_or_speaker_call(on: Db, off: Db) {
-    let fails = match on {
-        Db::Mock(_) => "fails: 500 internal_error",
-        Db::Postgres(_) => "fails: 503 storage_unavailable",
-    };
     let start = now();
     let (short, with) = day(&on, start, true).await;
     if let Db::Postgres(pool) = &on {
@@ -644,7 +640,7 @@ async fn the_setting_changes_no_rule_answer_or_speaker_call(on: Db, off: Db) {
             "resolved first: 200 no_active_mitigation",
             "its ban: 200 attack_already_ended",
             "hostgroup end: 202 no_active_mitigation",
-            fails,
+            "fails: 503 storage_unavailable",
             "recovers: 202 accepted",
             "safelisted: 201 -",
             "ban of it: 422 safelisted",

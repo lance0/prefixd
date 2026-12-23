@@ -437,8 +437,10 @@ Rules that stay active still expire at their TTL.
 Outgoing, undirected and pre-upgrade reports allow normal withdrawal.
 An extension between selection and commit invalidates the plan. An exact
 episode resolution uses the episode ID instead of direction. An incoming
-or undirected unban works as before. Each observation uses its own event;
-without that event, the ordinary unban mark applies.
+or undirected unban works as before. An outgoing victim-wide unban skips
+incoming observations even when the ban was refused before event storage.
+An observation without a direction still uses its event's direction, if
+available. Without either, the ordinary unban mark applies.
 
 `GET /v1/events` shows the controller's `raw_details._prefixd` object with
 `direction`, `outgoing_pps` and `outgoing_bps` when direction was supplied.
@@ -572,8 +574,8 @@ different POPs. A failed attempt with no admitted mitigation can retry;
 a final refusal cannot. If the selected mitigation changes or starts withdrawal
 while extension waits on storage, or ownership is still pending withdrawal, the
 response is `503` and the unapplied event can retry after cleanup. If no rule
-was admitted, the ranked error applies (the first `503`, else the first other
-5xx, else the first 4xx, in admission order), so a server error takes precedence
+was admitted, the ranked error applies (the first retryable failure, else the
+first server error, else the first refusal, in admission order). A server error takes precedence
 over an earlier rule's permanent refusal and recovery remains possible. Once
 any rule commits, a partial multi-rule admission is terminal for that ID, and
 retries neither extend those rules nor create remaining ones. Unconfirmed
@@ -904,6 +906,14 @@ Check the active mitigations. `POST /v1/events/batch` answers `207` instead and
 marks the item `rejected`; send that item again. A controller that loses its
 fence also returns `503`. A stored row that cannot be decoded returns `500` from
 `POST /v1/events` and `POST /v1/signals/fastnetmon`, and a resend does not help.
+A failed local route read before an unleased detector blackhole returns
+`503 storage_unavailable`: no rule was added, so resend the same event ID.
+The native batch still returns `207`. Alertmanager and generic webhooks count
+`internal_error` in `failed` but return `200` unless another item needs a retry.
+Inspect failed items even on `200`; repair unreadable data before resending.
+An unban whose rule or withdrawal cannot be read, an unreadable automation pause
+state and an unavailable blackhole inventory keep asking for a resend: the rule is
+still active, or a report could be lost, until the cause is repaired.
 
 A sender without an `event_id` can resend after `503` too. Each attempt is a new
 event, which can be stored again and counts again in correlation, but it never
@@ -1172,7 +1182,7 @@ add reports `"announcement_outcome": "unconfirmed"` as above.
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, blackhole source allowlist, VPN scope capability and victim checks, etc.) |
 | 429 | Rate limited |
 | 500 | An unexpected server error, such as a stored row that cannot be decoded |
-| 503 | A ban failed on the database, a mitigation or pending withdrawal changed during admission, the controller is in standby or draining, or an unban is incomplete. Resend the same event ID |
+| 503 | Database or local blackhole inventory unavailable (`storage_unavailable`), admission changed (`ban_admission_changed`), controller in standby or draining, or unban incomplete. Resend the same event ID |
 
 A refused event that was stored records its [outcome](#event-outcomes). A
 guardrail or conflict refusal of a valid event, stored or not, also writes a
@@ -1615,6 +1625,7 @@ event, pass its `event_id`.
       "external_event_id": "fnm-1234",
       "source": "fastnetmon",
       "victim_ip": "203.0.113.10",
+      "direction": "incoming",
       "vector": "udp_flood",
       "observed_at": "2026-12-22T14:05:00.123456Z",
       "checked_at": "2026-12-22T14:05:00.131870Z",
@@ -1688,6 +1699,8 @@ event, pass its `event_id`.
   empty, when policy refused before it made a rule.
 - `playbook_hash` changes when the playbook is edited, not when it is renamed or
   switched.
+- `direction` is `incoming`, `outgoing` or null for an older observation or
+  a report without a recognized direction.
 - `unban_reported_at` is when a matching unban report of the same source arrived.
   It does not say that the rule would have ended: a hold keeps it until the hold
   ends, and another report of the same source that extended the rule can have kept
@@ -3170,7 +3183,7 @@ produces `503`.
 | 400 | Malformed payload (invalid JSON, wrong version, empty alerts) |
 | 401 | Authentication required |
 | 403 | The credential is not bound to `alertmanager` |
-| 503 | A ban or unban encountered a server error, including pending withdrawal; the body still lists every alert. A resend retries unapplied events and deduplicates admitted ones |
+| 503 | At least one item needs a retry, for example a pending withdrawal or unavailable storage. The body lists every alert. `internal_error` alone leaves the response at `200` |
 
 > **Note:** Alertmanager will not retry 4xx errors, so malformed payloads return 400 to prevent infinite retry loops.
 
@@ -3416,9 +3429,10 @@ nonce, and only the event ID makes a replay a duplicate. An HMAC adapter
 refuses an unban with no event ID as that item's `error`, counted in `failed`,
 and processes the rest of the payload, so every unban it runs has an ID a
 replay reuses its original targets by. An unban reports
-`withdrawn`, `unban_deferred` or `no_active_mitigation`. Any ban or unban that encounters a
-server error is an `error` counted in `failed`, and the response is `503` so
-the sender resends. The body includes every item. Configure `fields.source_id`
+`withdrawn`, `unban_deferred` or `no_active_mitigation`. A failed ban or unban
+is an `error` counted in `failed`. Only a retryable item triggers `503`.
+For example, `storage_unavailable` asks for a resend, but `internal_error`
+does not. The body includes every item. Configure `fields.source_id`
 to supply a stable event ID: resending then deduplicates admitted bans and
 retries unapplied ones. A ban without an ID has no replay identity and is
 evaluated as a new event on every resend. Client and policy refusals keep the
@@ -3427,7 +3441,7 @@ items with `status: "error"` include `code`, for example `validation_failed`,
 `safelisted`, `storage_unavailable` or `withdrawal_incomplete`. A mapping
 configuration error uses `config_invalid`. An item code carries no HTTP status
 of its own: a `config_invalid` item sits inside the `200` envelope (or `503`
-when another item hit a server error), not a `422`. FastNetMon and corroborator
+when another item needs a retry), not a `422`. FastNetMon and corroborator
 requests return a single [standard error](#error-responses) on failure.
 
 **Response:**
@@ -6828,7 +6842,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `upstream_unreachable` | 502 | Sent only by the dashboard proxy when it cannot reach the controller; the controller never emits it |
 | `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only `5xx` route other than `503`, which keeps its own status |
 | `mutation_outcome_unknown` | 500 | Mutation may have committed; refresh before retrying |
-| `storage_unavailable` | 503 | Database could not complete the request; fixed message |
+| `storage_unavailable` | 503 | Database work failed, or the speaker's local blackhole inventory was unavailable before detector admission. Retry with the same event ID |
 | `unavailable` | 503 | Status-derived fallback for a status-only 503 route |
 | `lookup_unavailable` | 503 | Required read, lookup or safety check was unavailable |
 | `standby` | 503 | This controller does not hold the POP fence; another controller may be active |

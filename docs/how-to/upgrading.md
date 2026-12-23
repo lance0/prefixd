@@ -365,7 +365,7 @@ dc exec -T prefixd-rustbgpd bash -c '
   cat <&3' | grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
 ```
 
-Expect migrations 029–035 once, schema **35/35**, healthy status, no pending
+Expect migrations 029–036 once, schema **36/36**, healthy status, no pending
 withdrawals and the same eligible IDs, expiry times, rules and lease generation.
 Wait for a successful pass. Expect zero failed passes and zero repairs.
 [Lease re-adds](#lease-re-adds-and-repairs) of unchanged rules are normal.
@@ -376,7 +376,7 @@ If anything differs, keep inputs off. Check `dc logs prefixd-rustbgpd`,
 [ownership and pending work](#pending-withdrawals-and-rollback) and the
 receiver before proceeding. A failed start may already have migrated the
 database. **After migration, roll back only by restoring the final backup
-to a fresh database.** The old binary refuses schema 35. A restore can
+to a fresh database.** The old binary refuses schema 36. A restore can
 reactivate rules withdrawn after the dump and lose newer pauses and token
 revocations. [Isolate detectors and reconcile against the speaker before
 reconnecting](#schema-029-is-one-way).
@@ -1163,7 +1163,7 @@ Fix the sender, because none of the documented senders resends these:
 - The bundled FastNetMon script logs the `400` and exits 1.
 - Alertmanager and generic webhook senders get HTTP 200 with the error in
   `results[]`, so alert on `failed`. If another item in the same request has a
-  server error, the whole request gets `503` and a resend includes the bad item
+  retryable error, the whole request gets `503` and a resend includes the bad item
   again. That item fails the same way each time and stores nothing.
 - `/v1/events` clients get `400`, and batch clients get `207` with the item
   marked `rejected`. Don't resend either.
@@ -1212,6 +1212,11 @@ them together. Migration 034 creates the empty `observed_rules` table and its
 indexes. It changes and locks no existing table. The migration is one-way:
 older binaries refuse schema 34. To downgrade, restore the backup using the
 [database downgrade procedure](#database-schema-version-and-downgrade).
+
+Migration 036 adds a nullable `direction` column to `observed_rules` under
+a brief exclusive table lock. It rewrites no rows. Older observations still
+use the stored event, if present, to match outgoing unbans. Upgrade all
+controllers together: older binaries refuse schema 36.
 
 The table stays empty until a playbook observes. Then prefixd
 [keeps up to 200,000 rows and 30 days](../reference/configuration.md#observe-a-playbook-before-enforcing-it)
@@ -1990,8 +1995,10 @@ an outcome or replay historical events. Completed outcomes retain ordinary
 deduplication.
 
 A current ban with no admitted IDs remains retryable while an earlier withdrawal is
-pending. Alertmanager and generic webhook notifications now return `503` for
-ban-side server failures too; they still include every item's result. A resend
+pending. Alertmanager and generic webhook notifications return `503` for
+retryable failures such as unavailable storage. An `internal_error` item
+alone now returns `200`: alert on `failed` and check the controller log.
+Resending cannot repair an unreadable stored event. A resend
 deduplicates successful items and retries unapplied ones when event IDs are
 stable. Configure `fields.source_id` on generic webhooks for that guarantee;
 a ban without an ID is evaluated as a new event on every resend.

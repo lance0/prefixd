@@ -2399,13 +2399,17 @@ impl RepositoryTrait for MockRepository {
     ) -> Result<()> {
         self.observed_write(fence)?;
         let mut stored = self.observed_rules.lock().unwrap();
-        let events = unban.outgoing.then(|| self.events.lock().unwrap());
+        let mut events = None;
         for row in stored.iter_mut().filter(|row| unban.selects(row)) {
-            if events.as_ref().is_some_and(|events| {
-                events
-                    .iter()
-                    .any(|e| e.event_id == row.event_id && is_incoming(e))
-            }) {
+            if unban.outgoing
+                && match row.direction {
+                    Some(direction) => direction == crate::domain::Direction::Incoming,
+                    None => events
+                        .get_or_insert_with(|| self.events.lock().unwrap())
+                        .iter()
+                        .any(|e| e.event_id == row.event_id && is_incoming(e)),
+                }
+            {
                 continue;
             }
             row.unban_reported_at = Some(unban.at);
@@ -4034,9 +4038,7 @@ impl RepositoryTrait for MockRepository {
         run_once(&self.on_safelist_read);
         #[cfg(test)]
         if self.fail_safelist.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(crate::error::PrefixdError::Internal(
-                "safelist unavailable".into(),
-            ));
+            return Err(PrefixdError::StorageUnavailable);
         }
         Ok(self.safelist.lock().unwrap().clone())
     }
@@ -4046,9 +4048,7 @@ impl RepositoryTrait for MockRepository {
         run_once(&self.on_safelist_read);
         #[cfg(test)]
         if self.fail_safelist.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(crate::error::PrefixdError::Internal(
-                "safelist unavailable".into(),
-            ));
+            return Err(PrefixdError::StorageUnavailable);
         }
         safelist_overlaps(target, target)?;
         for entry in self.safelist.lock().unwrap().iter() {

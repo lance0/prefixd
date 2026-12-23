@@ -1079,7 +1079,7 @@ fn action_class(action: &str) -> &'static str {
         (status = 409, description = "Duplicate event"),
         (status = 422, description = "Guardrail rejection. `details.renewed` names a smaller rule that was renewed instead of expiring", body = ErrorResponse),
         (status = 500, description = "An unexpected server error, such as a stored row that cannot be decoded"),
-        (status = 503, description = "The database failed or ran out of time, the controller is in standby or draining, or an unban's delete is unconfirmed. Resend the same event ID"),
+        (status = 503, description = "The database or local blackhole inventory is unavailable (storage_unavailable), admission changed (ban_admission_changed), the controller is in standby or draining, or an unban is incomplete. Resend the same event ID"),
     )
 )]
 pub async fn ingest_event(
@@ -2573,13 +2573,22 @@ fn append_omitted_ports(reason: &mut String, omitted: &[u16]) {
     }
 }
 
+/// A resend cannot repair an unreadable row. Other server errors,
+/// including new codes, request a retry.
+fn retry_ingest(code: ApiErrorCode) -> bool {
+    code.status().is_server_error() && code != ApiErrorCode::InternalError
+}
+
 /// The error a ban without an admitted rule answers: the first one that a resend
 /// can overcome, then the first server error, then the first refusal.
 fn ban_failure_rank(error: &PrefixdError) -> u8 {
-    match error.status_code() {
-        StatusCode::SERVICE_UNAVAILABLE => 0,
-        status if status.is_server_error() => 1,
-        _ => 2,
+    let code = error.code();
+    if retry_ingest(code) {
+        0
+    } else if code.status().is_server_error() {
+        1
+    } else {
+        2
     }
 }
 
@@ -5671,7 +5680,7 @@ pub struct BatchEventResponse {
     tag = "events",
     request_body = BatchEventRequest,
     responses(
-        (status = 207, description = "Batch results (partial success)", body = BatchEventResponse),
+        (status = 207, description = "At least one item rejected. Retry ban_admission_changed and storage_unavailable with the same event ID, not internal_error. attack_already_ended is accepted and final", body = BatchEventResponse),
         (status = 202, description = "All events processed. Items awaiting_corroboration count as accepted and include a reason, as does an extended item that only renewed an earned rule", body = BatchEventResponse),
         (status = 400, description = "Empty batch or exceeds limit"),
         (status = 401, description = "Authentication required"),
@@ -7974,6 +7983,41 @@ mod tests {
             state
         }
 
+        #[tokio::test]
+        async fn detector_retries_unavailable_blackhole_inventory_before_admission() {
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            let repo = Arc::new(MockRepository::new());
+            let speaker = Arc::new(FaultyBlackholes::default());
+            let mut state =
+                detector_state(OperationMode::Enforced, repo.clone(), speaker.clone()).await;
+            Arc::get_mut(&mut state)
+                .unwrap()
+                .settings
+                .blackhole
+                .detector_sources = vec!["alertmanager".into()];
+            let app = crate::api::create_test_router(state);
+            let payload = json!({
+                "version":"4", "status":"firing", "groupLabels":{}, "commonLabels":{},
+                "commonAnnotations":{}, "externalURL":"https://alertmanager.example.com",
+                "alerts":[{"status":"firing", "fingerprint":"pre-read", "startsAt":"2026-11-16T00:00:00Z",
+                    "labels":{"victim_ip":"203.0.113.10","vector":"udp_flood","severity":"critical"},
+                    "annotations":{}}]
+            });
+            let path = "/v1/signals/alertmanager";
+            speaker.fail_reads.store(true, SeqCst);
+            let (status, body) = send(&app, path, None, payload.clone()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["results"][0]["code"], "storage_unavailable");
+            assert_eq!(repo.count_active_global().await.unwrap(), 0);
+            assert_eq!(speaker.adds.load(SeqCst), 0);
+
+            speaker.fail_reads.store(false, SeqCst);
+            let (status, body) = send(&app, path, None, payload).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["processed"], 1);
+            assert_eq!(speaker.adds.load(SeqCst), 1);
+        }
+
         /// The payload `scripts/prefixd-fastnetmon.sh` posts for a ban.
         fn fastnetmon_ban(source: &str, victim: &str) -> Value {
             json!({
@@ -9435,9 +9479,17 @@ playbooks:
                     )
                 }
             };
+            f.repo.fail_ban_reads.store(true, SeqCst);
+            let (status, body) = post().await;
+            assert_eq!(body["results"][0]["code"], "internal_error", "{body}");
+            assert_eq!(body["failed"], 1, "{body}");
+            assert_eq!(status, StatusCode::OK, "{body}");
+            f.repo.fail_ban_reads.store(false, SeqCst);
+
             f.repo.fail_safelist.store(true, SeqCst);
             let (status, body) = post().await;
             assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["results"][0]["code"], "storage_unavailable", "{body}");
             assert_eq!(body["failed"], 1, "{body}");
             let events = f
                 .repo

@@ -396,7 +396,7 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     request_body = AlertmanagerWebhookPayload,
     responses(
         (status = 200, description = "Alerts processed. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
-        (status = 503, description = "A ban or unban encountered a server error; per-alert results identify it and a resend is safe", body = AlertmanagerWebhookResponse),
+        (status = 503, description = "At least one alert needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one", body = AlertmanagerWebhookResponse),
         (status = 400, description = "Malformed payload"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `alertmanager`"),
@@ -446,8 +446,6 @@ async fn ingest_alertmanager_inner(
     let mut results = Vec::with_capacity(payload.alerts.len());
     let mut processed = 0u32;
     let mut failed = 0u32;
-    // Server failures need a resend. Admitted bans deduplicate; unapplied bans
-    // retry and unbans reuse their pending withdrawal intent.
     let mut retry = false;
 
     let mut wait_until = None;
@@ -463,7 +461,7 @@ async fn ingest_alertmanager_inner(
                 details,
             }) => {
                 failed += 1;
-                retry |= code.status().is_server_error();
+                retry |= super::retry_ingest(code);
                 results.push(AlertmanagerAlertResult {
                     announcement_outcome: None,
                     index,
@@ -925,7 +923,7 @@ fn fastnetmon_direction(details: Option<&FastNetMonAttackDetails>) -> Option<Dir
         (status = 403, description = "The credential is not bound to `fastnetmon` (host alerts) or `fastnetmon-hostgroup` (any other `alert_scope`)"),
         (status = 422, description = "Guardrail refusal, including every detector prefix admission check. `details.renewed` names a smaller rule that was renewed instead of expiring"),
         (status = 500, description = "An unexpected server error, such as a stored row that cannot be decoded"),
-        (status = 503, description = "The database failed or ran out of time, the controller is in standby or draining, or an unban's delete is unconfirmed. A resend is safe"),
+        (status = 503, description = "The database or local blackhole inventory is unavailable (storage_unavailable), admission changed (ban_admission_changed), the controller is in standby or draining, or an unban is incomplete. Resend the same attack ID"),
     )
 )]
 pub async fn ingest_fastnetmon(
@@ -1341,7 +1339,7 @@ fn mapping_failure(error: &crate::correlation::MapError) -> (ApiErrorCode, Strin
     request_body(content = serde_json::Value, description = "Arbitrary JSON payload mapped via the adapter's JSONPath fields"),
     responses(
         (status = 200, description = "Events processed. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = WebhookResponse),
-        (status = 503, description = "A ban or unban encountered a server error; per-event results identify it. Stable source IDs preserve retry identity", body = WebhookResponse),
+        (status = 503, description = "At least one event needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Stable source IDs preserve retry identity", body = WebhookResponse),
         (status = 400, description = "Malformed payload or no mappable events"),
         (status = 401, description = "HMAC/bearer verification failed"),
         (status = 403, description = "A bearer credential is not bound to the adapter name"),
@@ -1477,7 +1475,6 @@ async fn ingest_webhook_inner(
     let mut results = Vec::with_capacity(mapped.len());
     let mut processed = 0u32;
     let mut failed = 0u32;
-    // Server failures need a resend; see the Alertmanager adapter.
     let mut retry = false;
 
     let mut wait_until = None;
@@ -1486,6 +1483,7 @@ async fn ingest_webhook_inner(
             Err(e) => {
                 failed += 1;
                 let (code, message) = mapping_failure(&e);
+                retry |= super::retry_ingest(code);
                 results.push(WebhookEventResult {
                     rules: Vec::new(),
                     announcement_outcome: None,
@@ -1540,7 +1538,8 @@ async fn ingest_webhook_inner(
                     }
                     Err(AppError(e)) => {
                         failed += 1;
-                        retry |= e.status_code().is_server_error();
+                        let code = e.code();
+                        retry |= super::retry_ingest(code);
                         super::log_database_error(&e, "webhook event");
                         results.push(WebhookEventResult {
                             rules: Vec::new(),
@@ -1550,7 +1549,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: Some(e.public_message()),
-                            code: Some(e.code()),
+                            code: Some(code),
                             details: None,
                             reason: None,
                             warning: None,
@@ -1600,7 +1599,8 @@ async fn ingest_webhook_inner(
                     }
                     Err(AppError(e)) => {
                         failed += 1;
-                        retry |= e.status_code().is_server_error();
+                        let code = e.code();
+                        retry |= super::retry_ingest(code);
                         super::log_database_error(&e, "webhook event");
                         results.push(WebhookEventResult {
                             rules: Vec::new(),
@@ -1610,7 +1610,7 @@ async fn ingest_webhook_inner(
                             event_id: None,
                             mitigation_id: None,
                             error: Some(e.public_message()),
-                            code: Some(e.code()),
+                            code: Some(code),
                             details: ErrorResponse::from_error(&e).details,
                             reason: None,
                             warning: None,

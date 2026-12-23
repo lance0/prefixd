@@ -666,7 +666,18 @@ async fn admit_blackhole_with(
                 .owner()
                 .into();
         } else {
-            refuse_untracked_route(speaker, prefix).await?;
+            // A failed or interrupted inventory read can recover on resend.
+            // A confirmed route conflict still refuses the ban.
+            refuse_untracked_route(speaker, prefix).await.map_err(|error| {
+                if matches!(actor, CreationActor::Detector { .. })
+                    && error.code() == crate::error::ApiErrorCode::InternalError
+                {
+                    tracing::warn!(%prefix, "blackhole inventory unavailable before detector admission");
+                    PrefixdError::BlackholeInventoryUnavailable
+                } else {
+                    error
+                }
+            })?;
         }
     }
     turn.ensure()?;
