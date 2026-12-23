@@ -89,6 +89,35 @@ macro_rules! own_unban_sql {
     };
 }
 
+/// The live rules `m` that an unban from source $3 on POP $2 ends for victim $1,
+/// whose lookup keys are $4, or that a resolution ($5) or an outgoing unban ($6)
+/// could end. See `LiveRules`.
+macro_rules! live_rules_of_source_sql {
+    () => {
+        "FROM mitigations m
+         JOIN events e ON e.event_id = m.triggering_event_id
+         LEFT JOIN events l ON ($5 OR $6) AND l.event_id = m.last_event_id AND l.source = $3
+         WHERE (m.victim_ip = $1 OR prefixd_victim_inet(m.victim_ip) = ANY($4::inet[]))
+           AND m.pop = $2 AND e.source = $3
+           AND m.status IN ('active', 'escalated')
+           -- Fall back to the triggering report only for a different writer,
+           -- not for an undirected report from this source.
+           AND (NOT $6 OR (CASE WHEN l.event_id IS NULL
+               THEN e.schema_version = 2 AND e.raw_details #>> '{_prefixd,direction}' = 'incoming'
+               ELSE l.schema_version = 2 AND l.raw_details #>> '{_prefixd,direction}' = 'incoming'
+               END) IS NOT TRUE)
+           AND (NOT $5 OR (l.event_id IS NOT NULL
+                 AND (l.vector IN ('unknown', m.vector)
+                   OR (l.vector IN ('udp_flood', 'udp_amplification')
+                     AND m.vector IN ('udp_flood', 'udp_amplification')))
+                 AND NOT EXISTS (
+                   SELECT 1 FROM events u
+                   WHERE u.source = $3 AND u.external_event_id = l.external_event_id
+                     AND u.action = 'unban' AND u.unban_pop = $2
+                     AND u.unban_target_ids IS NOT NULL)))"
+    };
+}
+
 /// `unended_sql`, and without a stored unban of the same ID. OFFSET 0 keeps that a
 /// lookup for each attack: as a join it could read a whole index each time.
 macro_rules! open_attack_sql {
@@ -507,6 +536,14 @@ struct UnbanRecord<'a> {
     /// The kept rules and one operation per deferred rule (ADR 045). `None`
     /// marks an unban decided the ADR 036 way.
     decided: Option<(&'a [Uuid], &'a [Uuid])>,
+}
+
+/// The rules and the open attacks that an unban ends.
+#[derive(sqlx::FromRow)]
+struct UnbanSelection {
+    /// In the order they were created.
+    rules: Vec<Uuid>,
+    ending: Vec<Uuid>,
 }
 
 struct WithdrawalStart {
@@ -1925,35 +1962,51 @@ impl Repository {
         Ok(())
     }
 
-    /// End the open attacks (ADR 045) that a detector's new unban selects, in the
-    /// transaction that stores the unban. The index on the address finds them.
-    async fn end_unbanned_attacks_on(
+    /// What an unban selects now, from one snapshot. The replay lock orders it
+    /// after an earlier unban of the same ID; the caller locks the rules.
+    async fn unban_selection_on(
         tx: &mut PgConnection,
         unban: &crate::domain::ObservedUnban,
-    ) -> sqlx::Result<()> {
-        sqlx::query(concat!(
-            "INSERT INTO attack_ends (event_id, ended_at, ended_by)
-             SELECT e.event_id, $3, 'unban' FROM events e
-             WHERE ",
-            unended_sql!("$4"),
-            " AND e.ban_admission_pop = $1 AND e.source = $2
-              AND prefixd_victim_inet(e.victim_ip) = prefixd_victim_inet($5)
-              AND CASE WHEN $6::text IS NOT NULL THEN e.external_event_id = $6
-                  ELSE e.vector = ANY($7)
-                       AND (NOT $8 OR (e.raw_details #>> '{_prefixd,direction}')
-                            IS DISTINCT FROM 'incoming') END"
+    ) -> Result<UnbanSelection> {
+        Ok(sqlx::query_as(concat!(
+            "WITH selected AS (
+                 SELECT m.mitigation_id, m.created_at ",
+            live_rules_of_source_sql!(),
+            // An unknown stored vector stays selected, so that reading the rule
+            // refuses the unban instead of leaving it out.
+            "      AND m.vector <> ALL($7)
+                   AND ($8::text IS NULL OR m.last_event_id = (
+                       SELECT b.event_id FROM events b
+                       WHERE b.source = $3 AND b.external_event_id = $8 AND b.action = 'ban'
+                       ORDER BY b.ingested_at DESC, b.event_id DESC LIMIT 1))
+             ), ending AS (
+                 -- The index on the address finds them.
+                 SELECT e.event_id FROM events e
+                 WHERE ",
+            unended_sql!("$9"),
+            "      AND e.ban_admission_pop = $2 AND e.source = $3
+                   AND prefixd_victim_inet(e.victim_ip) = prefixd_victim_inet($1)
+                   AND CASE WHEN $8 IS NOT NULL THEN e.external_event_id = $8
+                       ELSE e.vector = ANY($10)
+                            AND (NOT $6 OR (e.raw_details #>> '{_prefixd,direction}')
+                                 IS DISTINCT FROM 'incoming') END
+             )
+             SELECT ARRAY(SELECT mitigation_id FROM selected
+                          ORDER BY created_at, mitigation_id) AS rules,
+                    ARRAY(SELECT event_id FROM ending) AS ending"
         ))
+        .bind(&unban.victim_ip)
         .bind(&unban.pop)
         .bind(&unban.source)
-        .bind(unban.at.to_sqlx())
-        .bind((unban.at - MAX_ATTACK_AGE).to_sqlx())
-        .bind(&unban.victim_ip)
-        .bind(&unban.episode)
-        .bind(unban.vectors())
+        .bind(crate::domain::victim_lookup_keys(&unban.victim_ip))
+        .bind(false)
         .bind(unban.outgoing)
-        .execute(tx)
-        .await?;
-        Ok(())
+        .bind(unban.vectors(false))
+        .bind(&unban.episode)
+        .bind((unban.at - MAX_ATTACK_AGE).to_sqlx())
+        .bind(unban.vectors(true))
+        .fetch_one(tx)
+        .await?)
     }
 }
 
@@ -2338,147 +2391,98 @@ impl RepositoryTrait for Repository {
         .await
     }
 
-    async fn begin_unban(
-        &self,
-        event: &AttackEvent,
-        pop: &str,
-        targets: &[crate::domain::PreparedDetectorWithdrawal],
-    ) -> Result<Vec<WithdrawalRequest>> {
-        let ids: Vec<_> = targets
-            .iter()
-            .map(|target| target.request.mitigation_id)
-            .collect();
-        // Unfenced fixtures use this helper; the ingest path passes its guard.
-        match self
-            .begin_unban_plan(event, pop, targets, &[], &ids, Timestamp::now(), None, None)
-            .await?
-        {
-            crate::domain::UnbanPlanOutcome::Committed(commit) => Ok(commit.requests),
-            crate::domain::UnbanPlanOutcome::AlreadyRecorded(_) => Err(PrefixdError::conflict(
-                ConflictCause::UnbanState,
-                "detector unban was already recorded",
-            )),
-        }
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Commit one prepared unban plan under the injected clock and fence epoch"
-    )]
     async fn begin_unban_plan(
         &self,
         event: &AttackEvent,
-        pop: &str,
-        targets: &[crate::domain::PreparedDetectorWithdrawal],
-        deferrals: &[crate::domain::PreparedDetectorDeferral],
-        target_ids: &[Uuid],
-        now: Timestamp,
+        terms: &crate::domain::UnbanTerms<'_>,
         guard: Option<&crate::domain::UnbanCommitGuard<'_>>,
-        ends: Option<&crate::domain::ObservedUnban>,
     ) -> Result<crate::domain::UnbanPlanOutcome> {
-        let mut tx = self.write_transaction(5000, 5000).await?;
-        Self::lock_unban_replay(
-            &mut tx,
-            pop,
-            &event.source,
-            event.external_event_id.as_deref(),
-        )
-        .await?;
-        // Another controller can have recorded this event after the caller's
-        // lookup. The advisory lock makes this read decisive.
-        if let Some(external_id) = event
-            .external_event_id
-            .as_deref()
-            .filter(|id| !id.is_empty())
-            && let Some(original) =
-                Self::unban_replay_on(&mut tx, pop, &event.source, external_id).await?
-        {
-            // A controller that lost the fence leaves the answer to its successor.
-            if let Some(guard) = guard {
-                guard.ensure_held()?;
-            }
-            return Ok(crate::domain::UnbanPlanOutcome::AlreadyRecorded(original));
-        }
-        // One lock order for every target, whatever its disposition.
-        let mut ordered: Vec<Uuid> = targets
-            .iter()
-            .map(|target| target.request.mitigation_id)
-            .chain(deferrals.iter().map(|deferral| deferral.mitigation_id))
-            .collect();
-        ordered.sort_unstable();
-        ordered.dedup();
-        let mut locked = std::collections::HashMap::with_capacity(ordered.len());
-        for id in &ordered {
-            let row = sqlx::query_as::<_, MitigationRow>(
-                "SELECT * FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
+        let db = self.at_deadline(terms.deadline);
+        let pop = terms.ends.pop.as_str();
+        let (mut tx, selection) = loop {
+            let mut tx = db.write_transaction(5000, 5000).await?;
+            Self::lock_unban_replay(
+                &mut tx,
+                pop,
+                &event.source,
+                event.external_event_id.as_deref(),
             )
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or(PrefixdError::MitigationNotFound(*id))?;
-            locked.insert(*id, Mitigation::from_row(row)?);
-        }
+            .await?;
+            // Another controller can have recorded this event after the caller's
+            // lookup. The advisory lock makes this read decisive.
+            if let Some(external_id) = event
+                .external_event_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+                && let Some(original) =
+                    Self::unban_replay_on(&mut tx, pop, &event.source, external_id).await?
+            {
+                // A controller that lost the fence leaves the answer to its successor.
+                if let Some(guard) = guard {
+                    guard.ensure_held()?;
+                }
+                return Ok(crate::domain::UnbanPlanOutcome::AlreadyRecorded(original));
+            }
+            let selection = Self::unban_selection_on(&mut tx, &terms.ends).await?;
+            if selection.rules.is_empty() {
+                break (tx, selection);
+            }
+            // One lock order for every rule, whatever its disposition. The wait
+            // for the replay lock already spent some of the time.
+            db.limit_transaction(&mut tx, 5000, 5000).await?;
+            let mut locked = selection.rules;
+            locked.sort_unstable();
+            sqlx::query(
+                "SELECT mitigation_id FROM mitigations WHERE mitigation_id = ANY($1)
+                 ORDER BY mitigation_id FOR UPDATE",
+            )
+            .bind(&locked)
+            .execute(&mut *tx)
+            .await?;
+            // Every writer of a rule holds its row lock to COMMIT, so this sees
+            // what each of them left.
+            let selection = Self::unban_selection_on(&mut tx, &terms.ends).await?;
+            let grew = |id: &Uuid| locked.binary_search(id).is_err();
+            if !selection.rules.iter().any(grew) {
+                break (tx, selection);
+            }
+            // Locking the new rule now could take the locks out of order.
+            tx.rollback().await?;
+        };
+        let now = terms.clock.now();
         let binding: Option<Uuid> =
             sqlx::query_scalar("SELECT target_id FROM speaker_pop_bindings WHERE pop = $1")
                 .bind(pop)
                 .fetch_optional(&mut *tx)
                 .await?;
-        if !targets.is_empty() || !deferrals.is_empty() {
-            let rows = sqlx::query_as::<_, MitigationRow>(
-                "SELECT * FROM mitigations WHERE pop = $1 AND status IN ('active', 'escalated')",
-            )
-            .bind(pop)
-            .fetch_all(&mut *tx)
-            .await?;
-            let owners = rows
+        let mut active = if selection.rules.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as::<_, MitigationRow>(ACTIVE_MITIGATIONS)
+                .bind(pop)
+                .fetch_all(&mut *tx)
+                .await?
                 .into_iter()
                 .map(Mitigation::from_row)
-                .collect::<Result<Vec<_>>>()?;
-            for target in targets {
-                let request = &target.request;
-                let current = locked
-                    .get(&request.mitigation_id)
-                    .ok_or(PrefixdError::MitigationNotFound(request.mitigation_id))?;
-                if request.target_id != binding {
-                    return Err(crate::domain::binding_mismatch());
-                }
-                if current != &target.expected
-                    || request.pop != pop
-                    || request.detector_source.as_deref() != Some(event.source.as_str())
-                {
-                    return Err(PrefixdError::conflict(
-                        ConflictCause::UnbanState,
-                        "detector withdrawal target changed",
-                    ));
-                }
-                crate::domain::validate_withdrawal_owner(request, current, &owners, now)?;
-            }
-            for deferral in deferrals {
-                let current = locked
-                    .get(&deferral.mitigation_id)
-                    .ok_or(PrefixdError::MitigationNotFound(deferral.mitigation_id))?;
-                if current != &deferral.expected || current.pop != pop {
-                    return Err(PrefixdError::conflict(
-                        ConflictCause::UnbanState,
-                        "detector unban target changed",
-                    ));
-                }
-                if current.deferred_by.is_none() && deferral.deferred.source != event.source {
-                    return Err(PrefixdError::conflict(
-                        ConflictCause::UnbanState,
-                        "detector unban target changed",
-                    ));
-                }
-                let probe = WithdrawalRequest::new(
-                    current,
-                    false,
-                    &deferral.deferred.actor_type,
-                    &deferral.deferred.actor,
-                    deferral.deferred.reason.clone(),
-                    false,
-                )?;
-                crate::domain::validate_withdrawal_owner(&probe, current, &owners, now)?;
-            }
+                .collect::<Result<Vec<_>>>()?
+        };
+        let rules = (selection.rules.iter())
+            .map(|id| {
+                let rule = active.iter().find(|rule| rule.mitigation_id == *id);
+                rule.ok_or(PrefixdError::MitigationNotFound(*id))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let crate::domain::UnbanDecision {
+            targets,
+            withdrawals,
+            deferrals,
+            refusal,
+        } = terms.decide(event.event_id, rules, &active, now)?;
+        if withdrawals
+            .iter()
+            .any(|request| request.target_id != binding)
+        {
+            return Err(crate::domain::binding_mismatch());
         }
         // The row locks above keep this read stable: an operator withdrawal
         // inserts its immutable request while holding the same lock, so after
@@ -2503,19 +2507,19 @@ impl RepositoryTrait for Repository {
                 pending.insert(row.mitigation_id, row);
             }
         }
-        let mut requests = Vec::with_capacity(targets.len() + deferrals.len());
-        for target in targets {
-            let start = Self::begin_withdrawal_on(&mut tx, &target.request).await?;
+        let mut requests = Vec::with_capacity(targets.len());
+        for request in &withdrawals {
+            let start = Self::begin_withdrawal_on(&mut tx, request).await?;
             requests.push(start.request);
         }
         let mut deferred_ids = Vec::with_capacity(deferrals.len());
         let mut updated_rows = Vec::with_capacity(deferrals.len());
-        for deferral in deferrals {
+        for deferral in &deferrals {
             // Immutable withdrawal intent wins. Deferring the row would move
             // its expiry and break the pending request's optimistic match, so
             // this unban only retries the intent that already exists.
-            if let Some(existing) = pending.get(&deferral.mitigation_id) {
-                requests.push(existing.clone());
+            if let Some(existing) = pending.remove(&deferral.mitigation_id) {
+                requests.push(existing);
                 continue;
             }
             if deferral.already_deferred {
@@ -2534,7 +2538,7 @@ impl RepositoryTrait for Repository {
                     deferred_unban_actor = $8,
                     deferred_unban_reason = $9,
                     deferred_unban_at = $10
-                WHERE mitigation_id = $1 AND updated_at = $11 AND pop = $12
+                WHERE mitigation_id = $1
                   AND status IN ('active', 'escalated')
                   AND deferred_unban_operation_id IS NULL
                 RETURNING *"#,
@@ -2549,8 +2553,6 @@ impl RepositoryTrait for Repository {
             .bind(&deferral.deferred.actor)
             .bind(&deferral.deferred.reason)
             .bind(deferral.deferred.deferred_at.to_sqlx())
-            .bind(deferral.expected.updated_at.to_sqlx())
-            .bind(&deferral.expected.pop)
             .fetch_optional(&mut *tx)
             .await?
             .ok_or_else(|| {
@@ -2565,29 +2567,42 @@ impl RepositoryTrait for Repository {
             entry.timestamp = now;
             Self::insert_audit_on(&mut tx, &entry).await?;
             deferred_ids.push(deferral.mitigation_id);
+            for row in &mut active {
+                if row.mitigation_id == updated.mitigation_id {
+                    row.clone_from(&updated);
+                }
+            }
             updated_rows.push(updated);
         }
         let record = UnbanRecord {
             pop,
-            targets: target_ids,
+            targets: &targets,
             deferred: &deferred_ids,
             decided: None,
         };
         Self::insert_event_on(&mut tx, event, Some(record)).await?;
-        if let Some(unban) = ends {
-            Self::end_unbanned_attacks_on(&mut tx, unban).await?;
-        }
-        // A controller that lost the fence since preparation must not persist
-        // intent, an audit entry or a replay record.
+        // The attacks that the decision saw, not those that match by now.
+        sqlx::query(
+            "INSERT INTO attack_ends (event_id, ended_at, ended_by)
+             SELECT id, $2, 'unban' FROM unnest($1::uuid[]) AS id",
+        )
+        .bind(&selection.ending)
+        .bind(now.to_sqlx())
+        .execute(&mut *tx)
+        .await?;
+        // A controller that lost the fence since the caller's turn began must not
+        // persist intent, an audit entry or a replay record.
         if let Some(guard) = guard {
-            guard.enter_commit()?;
+            guard.enter_commit(active)?;
         }
         tx.commit().await?;
         Ok(crate::domain::UnbanPlanOutcome::Committed(
             crate::domain::UnbanCommit {
                 requests,
+                targets,
                 deferred_ids,
                 updated: updated_rows,
+                refusal,
             },
         ))
     }
@@ -3466,7 +3481,7 @@ impl RepositoryTrait for Repository {
                 .bind(&unban.source)
                 .bind(&unban.victim_ip)
                 .bind(unban.at.to_sqlx())
-                .bind(unban.vectors())
+                .bind(unban.vectors(true))
                 .bind(&unban.episode)
                 .bind(unban.outgoing)
                 .execute(&mut *tx)
@@ -4642,39 +4657,19 @@ impl RepositoryTrait for Repository {
         self.read_phase("list_live_by_victim_and_source", async |db| {
             let mut connection = db.bounded_read_connection().await?;
             let rows = sqlx::query_as::<_, MitigationRow>(
-                r#"
-            SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id,
-                   m.victim_ip, m.vector, m.match_json, m.action_type, m.action_params_json,
-                   m.status, m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
-                   m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
-                   m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
-                   m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
-                   m.deferred_unban_event_id, m.deferred_unban_source,
-                   m.deferred_unban_actor_type, m.deferred_unban_actor,
-                   m.deferred_unban_reason, m.deferred_unban_at, m.policy_decision
-            FROM mitigations m
-            JOIN events e ON e.event_id = m.triggering_event_id
-            LEFT JOIN events l ON ($5 OR $6) AND l.event_id = m.last_event_id AND l.source = $3
-            WHERE (m.victim_ip = $1 OR prefixd_victim_inet(m.victim_ip) = ANY($4::inet[]))
-              AND m.pop = $2 AND e.source = $3
-              AND m.status IN ('active', 'escalated')
-              -- Fall back to the triggering report only for a different writer,
-              -- not for an undirected report from this source.
-              AND (NOT $6 OR (CASE WHEN l.event_id IS NULL
-                  THEN e.schema_version = 2 AND e.raw_details #>> '{_prefixd,direction}' = 'incoming'
-                  ELSE l.schema_version = 2 AND l.raw_details #>> '{_prefixd,direction}' = 'incoming'
-                  END) IS NOT TRUE)
-              AND (NOT $5 OR (l.event_id IS NOT NULL
-                    AND (l.vector IN ('unknown', m.vector)
-                      OR (l.vector IN ('udp_flood', 'udp_amplification')
-                        AND m.vector IN ('udp_flood', 'udp_amplification')))
-                    AND NOT EXISTS (
-                      SELECT 1 FROM events u
-                      WHERE u.source = $3 AND u.external_event_id = l.external_event_id
-                        AND u.action = 'unban' AND u.unban_pop = $2
-                        AND u.unban_target_ids IS NOT NULL)))
-            ORDER BY m.created_at, m.mitigation_id
-            "#,
+                concat!(
+                    "SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id,
+                            m.victim_ip, m.vector, m.match_json, m.action_type, m.action_params_json,
+                            m.status, m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
+                            m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
+                            m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
+                            m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
+                            m.deferred_unban_event_id, m.deferred_unban_source,
+                            m.deferred_unban_actor_type, m.deferred_unban_actor,
+                            m.deferred_unban_reason, m.deferred_unban_at, m.policy_decision ",
+                    live_rules_of_source_sql!(),
+                    " ORDER BY m.created_at, m.mitigation_id"
+                ),
             )
             .bind(victim_ip)
             .bind(pop)
@@ -7219,8 +7214,8 @@ mod unban_plan_under_lock {
     use super::*;
     use crate::db::turn_tests::while_waiting;
     use crate::domain::{
-        ActionParams, AttackEventInput, AttackVector, DeferredUnban, MatchCriteria,
-        MitigationIntent, PreparedDetectorDeferral, UnbanCommitGuard, UnbanPlanOutcome,
+        ActionParams, AttackEventInput, AttackVector, MatchCriteria, MitigationIntent,
+        UnbanCommitGuard, UnbanPlanOutcome, UnbanTerms,
     };
     use crate::fence::ControllerFence;
     use sqlx::AssertSqlSafe;
@@ -7260,7 +7255,9 @@ mod unban_plan_under_lock {
         // Stop polling this connection. The next owner needs the very same
         // key; prove it is waiting on our idle backend, not just a slow query.
         event.event_id = Uuid::new_v4();
-        let write = new.begin_unban_plan(&event, POP, &[], &[], &[], Timestamp::now(), None, None);
+        let clock = crate::clock::SystemClock;
+        let terms = UnbanTerms::fixture(&event, POP, &clock);
+        let write = new.begin_unban_plan(&event, &terms, None);
         tokio::pin!(write);
         let blocked = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -7375,28 +7372,16 @@ mod unban_plan_under_lock {
         })
     }
 
-    fn deferral(
-        mitigation: &Mitigation,
-        event: &AttackEvent,
-        now: Timestamp,
-    ) -> PreparedDetectorDeferral {
-        PreparedDetectorDeferral {
-            mitigation_id: mitigation.mitigation_id,
-            expected: mitigation.clone(),
-            deferred: DeferredUnban {
-                operation_id: Uuid::new_v4(),
-                event_id: event.event_id,
-                source: event.source.clone(),
-                actor_type: "detector".into(),
-                actor: event.source.clone(),
-                reason: format!("Detector unban: {}", event.source),
-                deferred_at: now,
-            },
-            hold_until: mitigation
-                .unban_hold_until
-                .expect("the ban records the hold"),
-            already_deferred: false,
-        }
+    /// A live rule that a ban of `source` created.
+    async fn banned(repo: &Repository, now: Timestamp, victim: &str, source: &str) -> Mitigation {
+        let mut ban = unban(source, victim);
+        ban.action = "ban".into();
+        repo.insert_event(&ban).await.unwrap();
+        let mut rule = mitigation(now, victim);
+        rule.triggering_event_id = ban.event_id;
+        rule.last_event_id = ban.event_id;
+        repo.insert_mitigation(&rule).await.unwrap();
+        rule
     }
 
     /// Both ways of deciding an unban read back as stored. Lists that do not
@@ -7457,6 +7442,206 @@ mod unban_plan_under_lock {
         }
     }
 
+    const RULE_LOCK: &str = "SELECT mitigation_id FROM mitigations%FOR UPDATE%";
+
+    /// Another writer's transaction that holds the row lock of `rule`.
+    async fn hold_rule(pool: &PgPool, rule: Uuid) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let mut writer = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
+            .bind(rule)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        writer
+    }
+
+    /// What a writer changes while the unban waits for its rule decides, not what
+    /// the unban read before the wait.
+    #[tokio::test]
+    async fn an_unban_decides_what_the_lock_wait_left() {
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let repo = Repository::new(pool.clone());
+        let now = micros(Timestamp::now());
+        for (index, change) in [
+            "new rule",
+            "hold over",
+            "other rate",
+            "ended",
+            "operator intent",
+            "operator intent after the hold",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let victim = format!("203.0.113.{}", 10 + index);
+            let clock = crate::clock::ManualClock::new(now);
+            let rule = banned(&repo, now, &victim, "detector").await;
+            let hold = rule.unban_hold_until.unwrap();
+            if change == "operator intent after the hold" {
+                clock.set(hold);
+            }
+            let event = unban("detector", &victim);
+            let terms = UnbanTerms::fixture(&event, POP, &clock);
+            let mut joined = mitigation(now, &victim);
+            joined.match_criteria.dst_ports = vec![123];
+            joined.scope_hash = joined.match_criteria.scope_hash_for(joined.action_type);
+            let operator = WithdrawalRequest::new(
+                &rule,
+                false,
+                "operator",
+                "alice",
+                "operator review".into(),
+                false,
+            )
+            .unwrap();
+
+            let mut writer = hold_rule(&pool, rule.mitigation_id).await;
+            let plan = repo.begin_unban_plan(&event, &terms, None);
+            let commit = while_waiting(&pool, RULE_LOCK, plan, async {
+                match change {
+                    "new rule" => {
+                        let mut ban = unban("detector", &victim);
+                        ban.action = "ban".into();
+                        joined.triggering_event_id = ban.event_id;
+                        joined.last_event_id = ban.event_id;
+                        Repository::insert_event_on(&mut writer, &ban, None)
+                            .await
+                            .unwrap();
+                        Repository::insert_mitigation_on(&mut writer, &joined)
+                            .await
+                            .unwrap();
+                    }
+                    "hold over" => clock.set(hold),
+                    "other rate" | "ended" => {
+                        let sql = if change == "ended" {
+                            "UPDATE mitigations SET status = 'expired' WHERE mitigation_id = $1"
+                        } else {
+                            "UPDATE mitigations SET action_type = 'police', unban_hold_until = NULL,
+                                 action_params_json = '{\"rate_bps\": 7000000}'
+                             WHERE mitigation_id = $1"
+                        };
+                        sqlx::query(sql)
+                            .bind(rule.mitigation_id)
+                            .execute(&mut *writer)
+                            .await
+                            .unwrap();
+                    }
+                    _ => {
+                        let stored = Repository::insert_withdrawal_on(&mut writer, &operator);
+                        assert!(stored.await.unwrap().is_some());
+                    }
+                }
+                writer.commit().await.unwrap();
+            })
+            .await
+            .unwrap()
+            .committed();
+
+            let id = rule.mitigation_id;
+            let operations: Vec<_> = commit.requests.iter().map(|r| r.operation_id).collect();
+            match change {
+                "new rule" => {
+                    let mut both = [id, joined.mitigation_id];
+                    both.sort_unstable();
+                    let mut targets = commit.targets.clone();
+                    targets.sort_unstable();
+                    assert_eq!(targets, both);
+                    assert_eq!(commit.updated.len(), 2);
+                }
+                "hold over" | "other rate" => {
+                    assert_eq!(commit.targets, [id], "{change}");
+                    assert!(commit.deferred_ids.is_empty(), "{change}");
+                    let current = repo.get_mitigation(id).await.unwrap().unwrap();
+                    let route = crate::domain::mitigation_rule(&current).unwrap();
+                    assert_eq!(
+                        commit.requests[0].rule_json,
+                        serde_json::to_string(&route).unwrap(),
+                        "{change}"
+                    );
+                }
+                "ended" => assert!(commit.targets.is_empty() && commit.requests.is_empty()),
+                // Never replaced, and its row stays as the operator left it.
+                _ => {
+                    assert_eq!(operations, [operator.operation_id], "{change}");
+                    assert_eq!(commit.requests[0].actor, "alice", "{change}");
+                    assert!(commit.deferred_ids.is_empty(), "{change}");
+                    assert_eq!(repo.get_mitigation(id).await.unwrap().unwrap(), rule);
+                }
+            }
+            let replay = repo
+                .find_unban_replay(POP, "detector", event.external_event_id.as_deref().unwrap())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(replay.target_ids, commit.targets, "{change}");
+        }
+    }
+
+    /// A rule that joins the selection sorts before the one the unban holds, and
+    /// another writer locks both in order. The unban lets go of its lock and starts
+    /// over. Locking the new rule at once would be a deadlock.
+    #[tokio::test]
+    async fn a_joining_rule_never_takes_the_locks_out_of_order() {
+        let (_container, pool) = crate::db::turn_tests::postgres().await;
+        let repo = Repository::new(pool.clone());
+        let now = micros(Timestamp::now());
+        let clock = crate::clock::ManualClock::new(now);
+        let victim = "203.0.113.10";
+        let mut rules = Vec::new();
+        for port in [53, 123] {
+            let mut ban = unban("detector", victim);
+            ban.action = "ban".into();
+            repo.insert_event(&ban).await.unwrap();
+            let mut rule = mitigation(now, victim);
+            rule.match_criteria.dst_ports = vec![port];
+            rule.scope_hash = rule.match_criteria.scope_hash_for(rule.action_type);
+            rule.triggering_event_id = ban.event_id;
+            rule.last_event_id = ban.event_id;
+            repo.insert_mitigation(&rule).await.unwrap();
+            rules.push((rule.mitigation_id, ban));
+        }
+        rules.sort_by_key(|(id, _)| *id);
+        let [(first, _), (second, ban)] = &rules[..] else {
+            unreachable!()
+        };
+        // Exact episode: only the later rule was last changed by this ban.
+        let mut event = unban("detector", victim);
+        event.external_event_id = ban.external_event_id.clone();
+        let mut terms = UnbanTerms::fixture(&event, POP, &clock);
+        terms.ends.episode = ban.external_event_id.clone();
+
+        let mut writer = hold_rule(&pool, *second).await;
+        sqlx::query("UPDATE mitigations SET last_event_id = $2 WHERE mitigation_id = $1")
+            .bind(first)
+            .bind(ban.event_id)
+            .execute(&mut *writer)
+            .await
+            .unwrap();
+        let in_order = tokio::spawn({
+            let (pool, first, second) = (pool.clone(), *first, *second);
+            async move {
+                let mut next = hold_rule(&pool, first).await;
+                sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
+                    .bind(second)
+                    .execute(&mut *next)
+                    .await?;
+                next.commit().await
+            }
+        });
+        crate::db::turn_tests::lock_waiter(&pool, "SELECT 1 FROM mitigations%FOR UPDATE").await;
+        let plan = repo.begin_unban_plan(&event, &terms, None);
+        let commit = while_waiting(&pool, RULE_LOCK, plan, async {
+            writer.commit().await.unwrap();
+        })
+        .await
+        .unwrap()
+        .committed();
+        in_order.await.unwrap().unwrap();
+        let mut targets = commit.targets;
+        targets.sort_unstable();
+        assert_eq!(targets, [*first, *second]);
+    }
+
     #[tokio::test]
     async fn pending_immutable_intent_wins_and_only_new_deferrals_write() {
         let container = Postgres::default()
@@ -7483,24 +7668,19 @@ mod unban_plan_under_lock {
             .unwrap();
         let repo = Repository::new(pool.clone());
         let now = micros(Timestamp::now());
+        let clock = crate::clock::ManualClock::new(now);
 
         // A new deferral lowers the deadline, moves `updated_at`, and is the
         // only target the replay record stores.
         let victim = "203.0.113.10";
-        let target = mitigation(now, victim);
-        repo.insert_mitigation(&target).await.unwrap();
+        let target = banned(&repo, now, victim, "detector-a").await;
+        let hold = target.unban_hold_until.unwrap();
         let event = unban("detector-a", victim);
-        let item = deferral(&target, &event, now);
         let commit = repo
             .begin_unban_plan(
                 &event,
-                POP,
-                &[],
-                std::slice::from_ref(&item),
-                &[target.mitigation_id],
-                now,
+                &UnbanTerms::fixture(&event, POP, &clock),
                 Some(&UnbanCommitGuard::new(&ControllerFence::new(true), 0)),
-                None,
             )
             .await
             .unwrap()
@@ -7513,15 +7693,11 @@ mod unban_plan_under_lock {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(row.expires_at, item.hold_until);
+        assert_eq!(row.expires_at, hold);
         assert_eq!(row.updated_at, now);
-        assert_eq!(
-            row.deferred_by
-                .as_ref()
-                .map(|deferred| deferred.operation_id),
-            Some(item.deferred.operation_id)
-        );
-        assert_eq!(commit.updated[0].updated_at, now);
+        let deferred = row.deferred_by.clone().unwrap();
+        assert_eq!(deferred.event_id, event.event_id);
+        assert_eq!(commit.updated[0], row);
         let replay = repo
             .find_unban_replay(
                 POP,
@@ -7551,7 +7727,7 @@ mod unban_plan_under_lock {
             .begin_withdrawal(&retry, Some((&fence, epoch)))
             .await
             .expect("reading existing intent must not require another commit");
-        assert_eq!(existing.operation_id, item.deferred.operation_id);
+        assert_eq!(existing.operation_id, deferred.operation_id);
         assert_eq!(existing.reason, saved.reason);
         assert_eq!(existing.actor, saved.actor);
         assert_eq!(existing.requested_at, saved.requested_at);
@@ -7560,8 +7736,7 @@ mod unban_plan_under_lock {
         // stored. The in-hold unban may only retry it: no deferral, and none
         // of the row the pending request was prepared from changes.
         let victim = "203.0.113.11";
-        let target = mitigation(now, victim);
-        repo.insert_mitigation(&target).await.unwrap();
+        let target = banned(&repo, now, victim, "detector-b").await;
         let operator = WithdrawalRequest::new(
             &target,
             false,
@@ -7574,17 +7749,11 @@ mod unban_plan_under_lock {
         let stored = repo.begin_withdrawal(&operator, None).await.unwrap();
         assert_eq!(stored.operation_id, operator.operation_id);
         let event = unban("detector-b", victim);
-        let item = deferral(&target, &event, now);
         let commit = repo
             .begin_unban_plan(
                 &event,
-                POP,
-                &[],
-                std::slice::from_ref(&item),
-                &[target.mitigation_id],
-                now,
+                &UnbanTerms::fixture(&event, POP, &clock),
                 Some(&UnbanCommitGuard::new(&ControllerFence::new(true), 0)),
-                None,
             )
             .await
             .unwrap()
@@ -7623,16 +7792,7 @@ mod unban_plan_under_lock {
 
         // The same plan again finds its own event under the advisory lock.
         match repo
-            .begin_unban_plan(
-                &event,
-                POP,
-                &[],
-                std::slice::from_ref(&item),
-                &[target.mitigation_id],
-                now,
-                None,
-                None,
-            )
+            .begin_unban_plan(&event, &UnbanTerms::fixture(&event, POP, &clock), None)
             .await
             .unwrap()
         {
@@ -7646,7 +7806,11 @@ mod unban_plan_under_lock {
             fence.set(false);
             fence.set(regained);
             let outcome = repo
-                .begin_unban_plan(&event, POP, &[], &[], &[], now, Some(&guard), None)
+                .begin_unban_plan(
+                    &event,
+                    &UnbanTerms::fixture(&event, POP, &clock),
+                    Some(&guard),
+                )
                 .await;
             assert!(
                 matches!(outcome, Err(PrefixdError::FenceLost)),
@@ -7927,10 +8091,8 @@ mod unban_plan_under_lock {
         // A controller that lost the fence after its first write, and took it
         // back before COMMIT, commits nothing.
         let victim = "203.0.113.12";
-        let target = mitigation(now, victim);
-        repo.insert_mitigation(&target).await.unwrap();
+        let target = banned(&repo, now, victim, "detector-c").await;
         let event = unban("detector-c", victim);
-        let item = deferral(&target, &event, now);
         let fence = ControllerFence::new(true);
         let guard = UnbanCommitGuard::new(&fence, fence.epoch().unwrap());
         // The plan updates the row, then waits for this lock to write its audit.
@@ -7939,20 +8101,11 @@ mod unban_plan_under_lock {
             .execute(&mut *barrier)
             .await
             .unwrap();
-        let ids = [target.mitigation_id];
+        let terms = UnbanTerms::fixture(&event, POP, &clock);
         let outcome = while_waiting(
             &pool,
             "%INSERT INTO audit_log%",
-            repo.begin_unban_plan(
-                &event,
-                POP,
-                &[],
-                std::slice::from_ref(&item),
-                &ids,
-                now,
-                Some(&guard),
-                None,
-            ),
+            repo.begin_unban_plan(&event, &terms, Some(&guard)),
             async {
                 fence.set(false);
                 fence.set(true);
@@ -7964,7 +8117,7 @@ mod unban_plan_under_lock {
             matches!(outcome, Err(PrefixdError::FenceLost)),
             "{outcome:?}"
         );
-        assert!(!guard.commit_sent());
+        assert!(guard.sent().is_none());
         let row = repo
             .get_mitigation(target.mitigation_id)
             .await
@@ -8003,16 +8156,7 @@ mod unban_plan_under_lock {
         .await
         .unwrap();
         let error = repo
-            .begin_unban_plan(
-                &event,
-                POP,
-                &[],
-                std::slice::from_ref(&item),
-                &ids,
-                now,
-                None,
-                None,
-            )
+            .begin_unban_plan(&event, &UnbanTerms::fixture(&event, POP, &clock), None)
             .await
             .unwrap_err();
         assert_eq!(

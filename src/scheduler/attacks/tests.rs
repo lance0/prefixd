@@ -1719,6 +1719,9 @@ macro_rules! on_both {
             println!("the replay lock stays held");
             reset(&pool).await;
             an_unresolved_unban_refuses_admission(&pool).await;
+            println!("a locked rule");
+            reset(&pool).await;
+            an_unban_that_cannot_lock_its_rule_stores_nothing(&pool).await;
             println!("a backlog");
             reset(&pool).await;
             a_backlog_shrinks_and_hides_no_current_attack(&pool).await;
@@ -2037,6 +2040,53 @@ async fn a_commit_in_flight_still_orders_a_ban_and_its_end(pool: &PgPool) {
             assert_eq!(w.ended_by("same").await.as_deref(), Some("unban"));
         }
     }
+}
+
+/// Another writer keeps the lock of the rule. Everything the unban does before its
+/// COMMIT shares five seconds from its arrival, then it answers 503 and has stored
+/// nothing. This one arrived three seconds ago.
+async fn an_unban_that_cannot_lock_its_rule_stores_nothing(pool: &PgPool) {
+    use crate::api::handlers::{AppError, UnbanSelection, handle_unban_with_selection};
+    let db = Db::Postgres(pool.clone());
+    let w = World::new(&db, |_| {});
+    w.event(ban("held")).await;
+    let before = w.rules().await;
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM mitigations FOR UPDATE")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let start = tokio::time::Instant::now() - std::time::Duration::from_secs(3);
+    let answer = handle_unban_with_selection(
+        w.state.clone(),
+        &crate::api::auth::SourceGrant::for_test(FNM),
+        serde_json::from_value(report("held-end", "unban")).unwrap(),
+        UnbanSelection::Victim,
+        w.turn(),
+        start,
+    )
+    .await;
+    let elapsed = start.elapsed();
+    let Err(AppError(error)) = answer else {
+        panic!("the rule stayed locked");
+    };
+    assert_eq!(error.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    // A deadline that starts again ends 7.5 seconds after the arrival.
+    assert!(elapsed < std::time::Duration::from_secs(6), "{elapsed:?}");
+    holder.rollback().await.unwrap();
+    let stored: (i64, i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM events WHERE action = 'unban'),
+                (SELECT count(*) FROM attack_ends), (SELECT count(*) FROM withdrawal_requests)",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, (0, 0, 0));
+    assert_eq!(w.rules().await, before);
+    // The resend decides afresh.
+    let (_, answer) = w.event(report("held-end", "unban")).await;
+    assert_eq!(answer["status"], "withdrawn", "{answer}");
+    assert_eq!(w.ended_by("held").await.as_deref(), Some("unban"));
 }
 
 /// Two writers are in COMMIT: the second did not wait for the first.

@@ -176,7 +176,8 @@ pub struct ObservedUnban {
 }
 
 impl ObservedUnban {
-    pub(crate) fn vectors(&self) -> Vec<&'static str> {
+    /// The rule vectors that this unban selects, or the others.
+    pub(crate) fn vectors(&self, selected: bool) -> Vec<&'static str> {
         use AttackVector::*;
         [
             UdpFlood,
@@ -187,7 +188,7 @@ impl ObservedUnban {
             Unknown,
         ]
         .into_iter()
-        .filter(|rule| self.vector.unban_selects(*rule))
+        .filter(|rule| self.vector.unban_selects(*rule) == selected)
         .map(|rule| rule.as_str())
         .collect()
     }

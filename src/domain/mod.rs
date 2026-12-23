@@ -17,6 +17,7 @@ mod policy_decision;
 mod rates;
 mod secret;
 mod speaker_target;
+mod unban;
 mod vpn_scope;
 mod withdrawal;
 
@@ -39,5 +40,6 @@ pub use policy_decision::*;
 pub use rates::*;
 pub use secret::*;
 pub use speaker_target::*;
+pub use unban::*;
 pub use vpn_scope::*;
 pub use withdrawal::*;

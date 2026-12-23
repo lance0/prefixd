@@ -419,17 +419,10 @@ pub async fn request_deferred_withdrawal(
     persist_withdrawal_at(repo, request, Some(mitigation), binding, now, fence).await
 }
 
-/// A detector's proposed immutable intent and its complete captured revision.
-pub struct PreparedDetectorWithdrawal {
-    pub request: WithdrawalRequest,
-    pub expected: Mitigation,
-}
-
 /// A detector unban to record inside the ban's hold (ADR 036 §1). Nothing is
 /// sent to the speaker; expiry completes it at the lowered deadline.
 pub struct PreparedDetectorDeferral {
     pub mitigation_id: Uuid,
-    pub expected: Mitigation,
     pub deferred: DeferredUnban,
     pub hold_until: Timestamp,
     /// The row already carries a deferral; this event records only its own
@@ -443,14 +436,18 @@ pub struct UnbanCommit {
     /// Newly deferred rows as written, excluding repeats and pending withdrawals.
     pub updated: Vec<Mitigation>,
     pub requests: Vec<WithdrawalRequest>,
+    /// Every target in selection order, whatever its disposition.
+    pub targets: Vec<Uuid>,
     pub deferred_ids: Vec<Uuid>,
+    /// The first target that was refused. The others were stored.
+    pub refusal: Option<PrefixdError>,
 }
 
-/// What [`crate::db::RepositoryTrait::begin_unban_plan`] did with a plan.
+/// What [`crate::db::RepositoryTrait::begin_unban_plan`] did with an unban.
 #[derive(Debug)]
 pub enum UnbanPlanOutcome {
     Committed(UnbanCommit),
-    /// The same detector event committed after this plan's replay lookup.
+    /// The same detector event committed after the caller's replay lookup.
     /// Nothing was written; answer from the stored decision.
     AlreadyRecorded(crate::db::UnbanReplay),
 }
@@ -465,12 +462,12 @@ impl UnbanPlanOutcome {
     }
 }
 
-/// The fence epoch one unban plan was prepared in, and whether its COMMIT may
-/// have been sent. Until then a failure proves that nothing was stored.
+/// The fence epoch one unban began in, and whether its COMMIT may have been
+/// sent. Until then a failure proves that nothing was stored.
 pub struct UnbanCommitGuard<'a> {
     fence: &'a crate::fence::ControllerFence,
     epoch: u64,
-    commit_sent: std::sync::atomic::AtomicBool,
+    sent: std::sync::OnceLock<Vec<Mitigation>>,
 }
 
 impl<'a> UnbanCommitGuard<'a> {
@@ -478,7 +475,7 @@ impl<'a> UnbanCommitGuard<'a> {
         Self {
             fence,
             epoch,
-            commit_sent: false.into(),
+            sent: Default::default(),
         }
     }
 
@@ -487,17 +484,18 @@ impl<'a> UnbanCommitGuard<'a> {
         self.fence.ensure_epoch(self.epoch)
     }
 
-    /// The repository's last step before COMMIT.
-    pub(crate) fn enter_commit(&self) -> Result<()> {
+    /// The repository's last step before COMMIT. `active` is what the POP's
+    /// active rules are once it lands; empty when the unban changes none.
+    pub(crate) fn enter_commit(&self, active: Vec<Mitigation>) -> Result<()> {
         self.ensure_held()?;
-        self.commit_sent
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.sent.set(active);
         Ok(())
     }
 
-    /// After a failure: the deferrals may have landed.
-    pub fn commit_sent(&self) -> bool {
-        self.commit_sent.load(std::sync::atomic::Ordering::SeqCst)
+    /// The rules of a COMMIT that was sent, whatever its answer: after a failure
+    /// the deferrals may have landed. `None` proves that nothing was stored.
+    pub fn sent(&self) -> Option<&[Mitigation]> {
+        self.sent.get().map(Vec::as_slice)
     }
 }
 
@@ -530,7 +528,6 @@ pub fn prepare_detector_deferral(
     check_owner_in(&request, owners, now)?;
     Ok(PreparedDetectorDeferral {
         mitigation_id: mitigation.mitigation_id,
-        expected: mitigation.clone(),
         deferred: DeferredUnban {
             operation_id: request.operation_id,
             event_id: unban_event_id,
@@ -541,7 +538,9 @@ pub fn prepare_detector_deferral(
             deferred_at: now,
         },
         hold_until,
-        already_deferred: false,
+        // A second unban inside the hold keeps the first deferral and records
+        // only its own replay decision.
+        already_deferred: mitigation.deferred_by.is_some(),
     })
 }
 
@@ -553,69 +552,23 @@ pub fn prepare_stored_deferral_withdrawal(
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
     now: Timestamp,
-) -> Result<PreparedDetectorWithdrawal> {
-    let deferred = mitigation
-        .deferred_by
-        .as_ref()
-        .ok_or_else(|| PrefixdError::Internal("mitigation has no deferred unban".into()))?;
-    let mut request = WithdrawalRequest::new(
-        mitigation,
-        false,
-        &deferred.actor_type,
-        &deferred.actor,
-        deferred.reason.clone(),
-        speaker_delete_required && !mitigation.is_dry_run_origin(),
-    )?;
-    request.operation_id = deferred.operation_id;
-    request.detector_source = Some(deferred.source.clone());
+) -> Result<WithdrawalRequest> {
+    let mut request = deferred_withdrawal_request(mitigation, speaker_delete_required)?;
     if let Some(binding) = binding {
         request.target_id = Some(binding.target_id());
         binding.validate_request(&request.pop, request.target_id)?;
     }
     check_owner_in(&request, owners, now)?;
-    Ok(PreparedDetectorWithdrawal {
-        request,
-        expected: mitigation.clone(),
-    })
+    Ok(request)
 }
 
 /// Prepare a detector withdrawal without writing it. The repository commits
 /// all prepared intents together with the unban's replay record.
 #[allow(
     clippy::too_many_arguments,
-    reason = "Persist immutable withdrawal metadata together with its verified speaker target"
-)]
-pub async fn prepare_detector_withdrawal(
-    repo: &dyn RepositoryTrait,
-    mitigation: &Mitigation,
-    source: &str,
-    actor_type: &str,
-    actor: &str,
-    reason: String,
-    speaker_delete_required: bool,
-    binding: Option<&super::VerifiedSpeakerBinding>,
-) -> Result<PreparedDetectorWithdrawal> {
-    let owners = repo.active_mitigations_for_pop(&mitigation.pop).await?;
-    prepare_detector_withdrawal_at(
-        &owners,
-        mitigation,
-        source,
-        actor_type,
-        actor,
-        reason,
-        speaker_delete_required,
-        binding,
-        Timestamp::now(),
-    )
-}
-
-/// [`prepare_detector_withdrawal`] against the injected lifecycle clock and one
-/// POP snapshot shared by every target.
-#[allow(
-    clippy::too_many_arguments,
     reason = "Prepare immutable detector intent with its verified target and clock"
 )]
-pub fn prepare_detector_withdrawal_at(
+pub fn prepare_detector_withdrawal(
     owners: &[Mitigation],
     mitigation: &Mitigation,
     source: &str,
@@ -625,7 +578,7 @@ pub fn prepare_detector_withdrawal_at(
     speaker_delete_required: bool,
     binding: Option<&super::VerifiedSpeakerBinding>,
     now: Timestamp,
-) -> Result<PreparedDetectorWithdrawal> {
+) -> Result<WithdrawalRequest> {
     let mut request = WithdrawalRequest::new(
         mitigation,
         false,
@@ -640,10 +593,7 @@ pub fn prepare_detector_withdrawal_at(
         binding.validate_request(&request.pop, request.target_id)?;
     }
     check_owner_in(&request, owners, now)?;
-    Ok(PreparedDetectorWithdrawal {
-        request,
-        expected: mitigation.clone(),
-    })
+    Ok(request)
 }
 
 /// The scheduler passes the row it read under the current lock. Other callers

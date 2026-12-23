@@ -251,55 +251,15 @@ async fn untouched(state: &Arc<AppState>) {
 }
 
 async fn incoming_extension_wins(state: &Arc<AppState>) {
-    use prefixd::domain::{AttackEvent, prepare_detector_withdrawal};
-    let pop = &state.settings.pop;
     let answer = post(state, mixed("original")).await;
     let id = answer["mitigation_id"].as_str().unwrap().parse().unwrap();
     let original = state.repo.get_mitigation(id).await.unwrap().unwrap();
-    let target = prepare_detector_withdrawal(
-        state.repo.as_ref(),
-        &original,
-        "test",
-        "detector",
-        "test",
-        "release".into(),
-        false,
-        None,
-    )
-    .await
-    .unwrap();
-    let mut end = sample("racing", Some("outgoing"));
-    end["action"] = json!("unban");
-    let event = AttackEvent::from_input(serde_json::from_value(end).unwrap());
     assert_eq!(
         post(state, sample("extends", Some("incoming"))).await["status"],
         "extended"
     );
     let extended = state.repo.get_mitigation(id).await.unwrap().unwrap();
     assert_ne!(extended.last_event_id, original.last_event_id);
-    let err = state
-        .repo
-        .begin_unban_plan(
-            &event,
-            pop,
-            &[target],
-            &[],
-            &[id],
-            jiff::Timestamp::now(),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code(), prefixd::error::ApiErrorCode::ConflictUnbanState);
-    assert!(
-        state
-            .repo
-            .find_unban_replay(pop, "test", "racing")
-            .await
-            .unwrap()
-            .is_none()
-    );
     assert_eq!(
         release(state, "racing", Some("outgoing")).await["status"],
         "no_active_mitigation"
