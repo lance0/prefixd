@@ -254,7 +254,7 @@ async fn startup_serves_with_a_ttl_conflict_and_status_names_it() {
     for part in [
         books.playbooks[0].name.as_str(),
         "ttl_seconds 1900",
-        "guardrails.max_ttl_seconds 1800",
+        "timers.max_ttl_seconds 1800",
     ] {
         assert!(warnings[0].contains(part), "{text}");
     }
