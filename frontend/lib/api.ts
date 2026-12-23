@@ -986,6 +986,24 @@ export interface PeerSessionsResponse {
   peers?: PeerSessionEntry[]
 }
 
+export type HeartbeatLiveness = "waiting" | "current" | "silent" | "unknown"
+
+export type HeartbeatTraffic = "not_monitored" | "waiting" | "current" | "stale" | "unobserved"
+
+/** One watched detector source from a fresh health snapshot. */
+export interface DetectorWatch {
+  source: string
+  interval_seconds: number
+  /** Null while the watch is not observed, such as on standby or during a token store outage. */
+  watch_elapsed_seconds: number | null
+  /** Null before the first beat since the watch started. */
+  last_heartbeat_age_seconds: number | null
+  liveness: HeartbeatLiveness
+  traffic: HeartbeatTraffic
+  traffic_age_seconds: number | null
+  reset_reason: "standby" | "credential_store_unavailable" | (string & {}) | null
+}
+
 export interface HealthResponse {
   status: string
   mode?: "dry-run" | "enforced"
@@ -1080,6 +1098,8 @@ export interface HealthResponse {
   }
   /** Stable degraded causes; empty unless status is degraded. */
   reasons?: HealthReason[]
+  /** Local detector receipts; additive, absent from older controllers. */
+  detector_watches?: DetectorWatch[]
   /** Configured router session summary from the same fresh peer read. */
   router_sessions?: RouterSessionsHealth
   /** Loaded playbooks that only observe and install no rules. */

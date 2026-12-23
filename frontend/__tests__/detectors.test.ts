@@ -1,8 +1,9 @@
 // @vitest-environment node
 
 import { describe, expect, it } from "vitest"
-import type { CorrelationConfig, Event, SourceConfig, WebhookAdapter } from "@/lib/api"
-import { activityOf, agreementWords, aloneWords, connectionOf, countWords, detectorsOf, kindWords, shownNumber, weightWords, type Detector, type DetectorReads } from "@/lib/detectors"
+import type { CorrelationConfig, DetectorWatch, Event, SourceConfig, WebhookAdapter } from "@/lib/api"
+import { activityOf, agreementWords, aloneWords, connectionOf, countWords, detectorsOf, heartbeatOf, heartbeatShortWords, heartbeatWords, kindWords, shownNumber, trafficShortWords, trafficWords, watchEvidenceOf, weightWords, type Detector, type DetectorReads } from "@/lib/detectors"
+import { secondsWords } from "@/lib/playbook-words"
 
 const NOW = Date.parse("2026-12-23T12:00:00Z")
 const DAY_START = NOW - 86_400_000
@@ -94,6 +95,144 @@ describe("the words for what they need", () => {
     expect(weightWords(1)).toBe("In full")
     expect(weightWords(0)).toBe("Nothing")
     expect(weightWords(1.5)).toBe("150%")
+  })
+})
+
+describe("detector heartbeat evidence", () => {
+  const watched: SourceConfig = { ...settings, heartbeat_interval_seconds: 90 }
+  const trafficWatch: SourceConfig = { ...watched, heartbeat_traffic: true }
+  const watch = (own: Partial<DetectorWatch> = {}): DetectorWatch => ({
+    source: "zeta", interval_seconds: 90, watch_elapsed_seconds: 30, last_heartbeat_age_seconds: 12,
+    liveness: "current", traffic: "not_monitored", traffic_age_seconds: null, reset_reason: null, ...own,
+  })
+  const current = (watches: DetectorWatch[], uptimeSeconds: number | null = 300) => ({ kind: "current" as const, watches: new Map(watches.map((watch) => [watch.source, watch])), uptimeSeconds })
+  const at = (source: SourceConfig, evidence: Parameters<typeof heartbeatOf>[1]) => heartbeatOf(one({ settings: source }), evidence)
+
+  it("never calls an older controller off or healthy when the field is missing", () => {
+    expect(watchEvidenceOf({ status: "healthy", version: "old", pop: "test", uptime_seconds: 20, bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials", bgp_session_up: false }, true, false)).toEqual({ kind: "unavailable" })
+    const heartbeat = at(watched, { kind: "unavailable" })
+    expect(heartbeat).toMatchObject({ state: "unavailable", watch: null, interval: 90, uptimeSeconds: null })
+    expect(heartbeatWords(heartbeat)).toEqual({ tone: "muted", lead: "Not available", rest: "This controller does not report detector heartbeats." })
+    expect(heartbeatShortWords(heartbeat)).toBe("Not available")
+  })
+
+  it("separates off, configured without a watch, and a watch that never called in", () => {
+    const off = at(settings, current([]))
+    expect(off).toMatchObject({ state: "off", watch: null, interval: null, expectsTraffic: false, uptimeSeconds: 300 })
+    expect(heartbeatShortWords(off)).toBe("Off")
+    expect(trafficWords(off)).toBeNull()
+
+    const configured = at(trafficWatch, current([]))
+    expect(configured).toMatchObject({ state: "inactive", reason: "config_only", interval: 90, expectsTraffic: true })
+    expect(heartbeatShortWords(configured)).toBe("Not active yet")
+    expect(trafficWords(configured)).toMatchObject({ tone: "muted", lead: "Not active yet" })
+
+    const waiting = at(trafficWatch, current([watch({ liveness: "waiting", last_heartbeat_age_seconds: null, watch_elapsed_seconds: 10, traffic: "waiting" })]))
+    expect(waiting).toMatchObject({ state: "waiting", reason: null, expectsTraffic: true })
+    expect(heartbeatShortWords(waiting)).toBe("No beat yet")
+    expect(heartbeatWords(waiting).lead).toBe("No beat yet")
+    expect(heartbeatWords(waiting).rest).toContain(secondsWords(90))
+    expect(heartbeatWords(waiting).tone).not.toBe("ok")
+    expect(trafficWords(waiting)).toMatchObject({ tone: "muted", lead: "Waiting for the first traffic progress" })
+    expect(trafficShortWords(waiting)).toBe("Traffic: none yet")
+  })
+
+  it("shows a healthy current beat in green and a silent watch as overdue", () => {
+    const onTime = at(trafficWatch, current([watch({ traffic: "current", traffic_age_seconds: 20 })]))
+    expect(onTime).toMatchObject({ state: "current", reason: null, uptimeSeconds: 300 })
+    expect(heartbeatWords(onTime)).toMatchObject({ tone: "ok", lead: `Checked in ${secondsWords(12)} ago` })
+    expect(heartbeatShortWords(onTime)).toBe(`${secondsWords(12)} ago`)
+    expect(trafficWords(onTime)).toMatchObject({ tone: "ok", lead: `Last progress ${secondsWords(20)} ago` })
+    expect(trafficShortWords(onTime)).toBe(`Traffic ${secondsWords(20)} ago`)
+
+    const late = at(trafficWatch, current([watch({ liveness: "silent", last_heartbeat_age_seconds: 120, watch_elapsed_seconds: 150, traffic: "unobserved", traffic_age_seconds: 40 })]))
+    expect(late).toMatchObject({ state: "silent" })
+    expect(heartbeatWords(late)).toMatchObject({ tone: "warn", lead: `Silent for ${secondsWords(120)}` })
+    expect(heartbeatShortWords(late)).toBe(`Silent for ${secondsWords(120)}`)
+    expect(trafficWords(late)).toMatchObject({ tone: "muted", lead: "Not observed" })
+    expect(trafficWords(late)?.rest).toContain(secondsWords(40))
+    expect(trafficWords(late)?.rest).toContain("silent")
+
+    const never = at(watched, current([watch({ liveness: "silent", last_heartbeat_age_seconds: null, watch_elapsed_seconds: 120 })]))
+    expect(never).toMatchObject({ state: "silent" })
+    expect(heartbeatShortWords(never)).toBe("Silent since start")
+    expect(heartbeatWords(never).lead).toBe("No beat since the watch started")
+  })
+
+  it("reports stale traffic without calling a beating detector silent, and never invents a fallback age", () => {
+    const stale = at(trafficWatch, current([watch({ traffic: "stale", traffic_age_seconds: 130 })]))
+    expect(stale).toMatchObject({ state: "current", expectsTraffic: true })
+    expect(heartbeatShortWords(stale)).toBe(`${secondsWords(12)} ago`)
+    expect(trafficWords(stale)).toMatchObject({ tone: "warn", lead: `No traffic progress for ${secondsWords(130)}` })
+    expect(trafficShortWords(stale)).toBe(`Traffic: no progress for ${secondsWords(130)}`)
+
+    const noFirstProgress = at(trafficWatch, current([watch({ traffic: "stale", traffic_age_seconds: null })]))
+    expect(trafficWords(noFirstProgress)).toMatchObject({ tone: "warn", lead: "No traffic progress since the watch started" })
+    expect(trafficShortWords(noFirstProgress)).toBe("Traffic: no progress since start")
+
+    const notWatched = at(watched, current([watch()]))
+    expect(trafficWords(notWatched)).toBeNull()
+    expect(trafficShortWords(notWatched)).toBeNull()
+  })
+
+  it("reports standby, token store loss and a reset as unknown with the reason", () => {
+    const standby = at(trafficWatch, current([watch({ liveness: "unknown", reset_reason: "standby", watch_elapsed_seconds: null, last_heartbeat_age_seconds: null, traffic: "unobserved", traffic_age_seconds: null })]))
+    expect(standby).toMatchObject({ state: "unknown", reason: "standby", uptimeSeconds: 300 })
+    expect(heartbeatShortWords(standby)).toBe("Not known")
+    expect(heartbeatWords(standby).lead).toBe("Not known")
+    expect(heartbeatWords(standby).rest).toContain("standby")
+    expect(heartbeatWords(standby).tone).not.toBe("ok")
+    expect(trafficWords(standby)?.rest).toContain("standby")
+
+    const blind = at(trafficWatch, current([watch({ liveness: "unknown", reset_reason: "credential_store_unavailable", watch_elapsed_seconds: null, last_heartbeat_age_seconds: null, traffic: "unobserved" })]))
+    expect(blind).toMatchObject({ state: "unknown", reason: "credential_store_unavailable" })
+    expect(heartbeatWords(blind).rest).toContain("token store")
+    expect(trafficWords(blind)?.rest).toContain("token")
+
+    const reset = at(watched, current([watch({ liveness: "unknown", reset_reason: "restarted", watch_elapsed_seconds: null, last_heartbeat_age_seconds: null })]))
+    expect(reset).toMatchObject({ state: "unknown", reason: "reset" })
+    expect(heartbeatWords(reset).rest).toContain("reset")
+  })
+
+  it("does not show an old or failed health read as current, even with a prior good watch", () => {
+    const old = at(trafficWatch, { kind: "unknown", loading: false })
+    expect(old).toMatchObject({ state: "unknown", reason: "read", watch: null, uptimeSeconds: null, isLoading: false })
+    expect(heartbeatShortWords(old)).toBe("Not known")
+    expect(heartbeatWords(old).tone).not.toBe("ok")
+    expect(trafficWords(old)).toMatchObject({ tone: "muted", lead: "Not known" })
+
+    const loading = at(watched, { kind: "unknown", loading: true })
+    expect(loading).toMatchObject({ state: "unknown", isLoading: true })
+    expect(watchEvidenceOf(undefined, false, true)).toEqual({ kind: "unknown", loading: true })
+    expect(watchEvidenceOf(undefined, true, false)).toEqual({ kind: "unknown", loading: false })
+  })
+
+  it("treats missing fields, unreadable ages and unknown states as unknown", () => {
+    const malformed = (broken: unknown) => at(watched, current([broken as DetectorWatch]))
+    const expectUnknown = (broken: unknown) => {
+      const heartbeat = malformed(broken)
+      expect(heartbeat).toMatchObject({ state: "unknown", reason: "malformed", watch: null })
+      expect(heartbeatWords(heartbeat).tone).not.toBe("ok")
+      expect(heartbeatShortWords(heartbeat)).toBe("Not known")
+    }
+
+    expectUnknown({ ...watch(), liveness: undefined })
+    expectUnknown({ ...watch(), liveness: "running" })
+    expectUnknown({ ...watch(), traffic: "unknown" })
+    expectUnknown({ ...watch(), traffic: undefined })
+    expectUnknown({ ...watch(), last_heartbeat_age_seconds: undefined })
+    expectUnknown({ ...watch(), reset_reason: undefined })
+    expectUnknown({ ...watch(), interval_seconds: 0 })
+    expectUnknown({ ...watch(), traffic_age_seconds: "12" })
+    expectUnknown({ ...watch(), watch_elapsed_seconds: false })
+  })
+
+  it("includes a watched source from health that the settings and reports do not have", () => {
+    const list = detectorsOf({ ...config, sources: { zeta: settings }, webhook_adapters: [] }, [], ["mystery", "zeta", "mystery"])
+    expect(list.map(({ name }) => name)).toEqual(["zeta", "mystery"])
+    const row = list.find(({ name }) => name === "mystery")!
+    expect(row).toMatchObject({ settings: null, webhook: null })
+    expect(heartbeatOf(row, current([watch({ source: "mystery", liveness: "waiting", last_heartbeat_age_seconds: null, watch_elapsed_seconds: 10 })]))).toMatchObject({ state: "waiting" })
   })
 })
 

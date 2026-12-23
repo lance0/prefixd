@@ -436,6 +436,14 @@ complete coverage. Gaps produce a report on stdout and exit 1. An empty
 list or malformed input also exits 1, without a report. Errors identify
 the file and, for a bad prefix or host bits set, the line number.
 
+### Detector watches in status
+
+`prefixdctl status` shows controller uptime and one line per watch with the
+longest gap, time watched, last heartbeat and traffic evidence. These ages
+are separate from the speaker's uptime and from attack reports. Silence
+does not change the status command's exit code. In JSON, `detector_watches`
+is `[]` when off and `null` when not available, including on older controllers.
+
 ### Doctor
 
 ```bash
@@ -478,6 +486,13 @@ generation, or `consumed` when transit or an unresolved renewal cap leaves
 no safe time. Unsupported reads are unobserved `unsupported`. An elapsed local
 estimate alone never fails as `expired`. The report shape and exit codes are
 unchanged.
+
+The `detector_heartbeat` check names the source. A missed heartbeat or
+stale traffic fails (exit 10). Waiting for a first beat or for counters to
+advance, and unknown evidence, are unobserved (exit 11 unless another
+check fails). An explicit empty list adds no check. With an older controller,
+doctor reports `detector_unavailable` rather than assuming watches are off.
+JSON includes the checks, `detector_watches` and controller `uptime_seconds`.
 
 Unlike most read commands, doctor exits 0 only for an all-pass report.
 Failures take precedence over missing evidence. Exits 10 and 11 include a

@@ -366,8 +366,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **[Check when a detector last called in](docs/reference/configuration.md#detector-heartbeats).**
   Opt in per source and send `POST /v1/detectors/heartbeat` with an ingest
-  token. Authenticated health detail shows receipt and traffic ages. Missing
-  beats do not trigger alerts or change rules.
+  token. Set the longest gap on Detectors and see the last heartbeat beside
+  the last attack report. Health detail, `prefixdctl status` and `doctor`
+  show receipt and traffic ages. Doctor fails on silent detectors or stale
+  traffic. Prometheus counts watches by state. Missing beats do not trigger
+  alerts or change rules.
 - **See what changed while the live connection was lost.** After a reconnect
   the dashboard shows one message with how many rules were added or ended
   during the gap, linked to Rules. It follows the rule notification

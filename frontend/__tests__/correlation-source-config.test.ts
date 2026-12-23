@@ -77,4 +77,48 @@ describe("validateSourceConfig", () => {
     const errs = validateSourceConfig("fastnetmon", base({ weight: Number.NaN }))
     expect(errs.some((e) => e.includes("non-negative"))).toBe(true)
   })
+
+  it("accepts a heartbeat watch at the controller bounds", () => {
+    for (const gap of [60, 86_400]) {
+      expect(validateSourceConfig("fastnetmon", base({ heartbeat_interval_seconds: gap }), "credentials")).toEqual([])
+      expect(validateSourceConfig("watchdog", base({ heartbeat_interval_seconds: gap, heartbeat_traffic: true }), "credentials")).toEqual([])
+    }
+  })
+
+  it("rejects a heartbeat gap below, above or between whole seconds", () => {
+    for (const gap of [0, 59, 86_401, 60.5, Number.NaN]) {
+      const errs = validateSourceConfig("fastnetmon", base({ heartbeat_interval_seconds: gap }))
+      expect(errs).toEqual(["heartbeat_interval_seconds must be a whole number from 60 to 86400 seconds"])
+    }
+  })
+
+  it("rejects a traffic expectation without a gap and accepts an off flag without a gap", () => {
+    expect(validateSourceConfig("fastnetmon", base({ heartbeat_traffic: true }))).toEqual(["heartbeat_traffic requires heartbeat_interval_seconds"])
+    expect(validateSourceConfig("fastnetmon", base({ heartbeat_traffic: false }))).toEqual([])
+    expect(validateSourceConfig("fastnetmon", base({ heartbeat_interval_seconds: 60, heartbeat_traffic: false }))).toEqual([])
+  })
+
+  it("requires a token source name only when a heartbeat watch is set", () => {
+    for (const name of ["_lead", "Upper", "dot.ted", "s".repeat(65)]) {
+      const errs = validateSourceConfig(name, base({ heartbeat_interval_seconds: 60 }))
+      expect(errs).toEqual(["heartbeat watch source name must match ^[a-z0-9][a-z0-9_-]{0,63}$, the token source pattern"])
+      expect(validateSourceConfig(name, base({ weight: 2 }))).toEqual([])
+    }
+
+    for (const name of ["fastnetmon", "a_b-1", "s".repeat(64)]) {
+      expect(validateSourceConfig(name, base({ heartbeat_interval_seconds: 60 }))).toEqual([])
+    }
+  })
+
+  it("requires credentials authentication only when a heartbeat watch is set", () => {
+    for (const mode of ["none", "mtls", "future"]) {
+      expect(validateSourceConfig("fastnetmon", base({ heartbeat_interval_seconds: 60 }), mode)).toEqual([
+        `Heartbeat watch needs http.auth.mode credentials; mode ${mode} supplies no detector identity`,
+      ])
+      expect(validateSourceConfig("fastnetmon", base({ weight: 2 }), mode)).toEqual([])
+    }
+
+    expect(validateSourceConfig("fastnetmon", base({ heartbeat_interval_seconds: 60 }), "credentials")).toEqual([])
+    expect(validateSourceConfig("fastnetmon", base({ heartbeat_interval_seconds: 60 }))).toEqual([])
+  })
 })

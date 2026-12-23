@@ -120,6 +120,14 @@ show “no beat yet”, never prior history. Doctor fails overdue checks (10);
 waiting is unobserved (11 unless a failure wins). Count watches by fixed state
 only: `prefixd_detector_watches{state}` and `prefixd_detector_traffic{state}`.
 
+Doctor samples watches after the other reads, against the ownership at
+request start. A handoff makes that sample unknown. The report carries one
+`detector_heartbeat` check per watch; silence takes precedence over traffic.
+An older controller without the list has no evidence, unlike an explicit
+empty list. The CLI treats that missing observation as unobserved. Scrapes
+use the same age calculation under the existing fence read and publish
+only active counts, including zeros for states with no sources.
+
 ## Incidents
 
 Extend the [existing evaluator](../../src/scheduler/operations.rs) and cause text.

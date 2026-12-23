@@ -1,6 +1,7 @@
-import { eventDirection, type CorrelationConfig, type CorroboratorActivityEntry, type Event, type EventsResponse, type MatchDimension, type SourceConfig, type WebhookAdapter } from "./api"
+import { eventDirection, type CorrelationConfig, type CorroboratorActivityEntry, type DetectorWatch, type Event, type EventsResponse, type HealthResponse, type MatchDimension, type SourceConfig, type WebhookAdapter } from "./api"
 import { formatConfidence } from "./confidence"
 import { secondsWords } from "./playbook-words"
+import type { Tone } from "./rule-row"
 
 // A detector is a name. Its settings, its webhook and its reports are three things that the controller keeps apart.
 
@@ -11,12 +12,13 @@ export interface Detector {
   webhook: WebhookAdapter | null
 }
 
-/** Those that are set up, and then those that only report. */
-export function detectorsOf({ sources, webhook_adapters: adapters }: CorrelationConfig, reporting: Iterable<string>): Detector[] {
+/** Those that are set up, then those that only report or are watched. */
+export function detectorsOf({ sources, webhook_adapters: adapters }: CorrelationConfig, reporting: Iterable<string>, watched: Iterable<string> = []): Detector[] {
   const webhooks = new Map((adapters ?? []).map((adapter) => [adapter.name, adapter]))
   const byName = (a: string, b: string) => a.localeCompare(b, "en")
-  const known = [...new Set([...Object.keys(sources ?? {}), ...webhooks.keys()])].sort(byName)
-  const others = [...new Set(reporting)].filter((name) => !known.includes(name)).sort(byName)
+  const configured = new Set([...Object.keys(sources ?? {}), ...webhooks.keys()])
+  const known = [...configured].sort(byName)
+  const others = [...new Set([...reporting, ...watched])].filter((name) => !configured.has(name)).sort(byName)
 
   return [...known, ...others].map((name) => ({ name, settings: sources && Object.hasOwn(sources, name) ? sources[name] : null, webhook: webhooks.get(name) ?? null }))
 }
@@ -97,6 +99,237 @@ export function countWords({ count, bound }: Activity): string {
   const number = count.toLocaleString("en-US")
 
   return bound === "at least" ? `${number} or more` : number
+}
+
+/* What the controller says about its heartbeat watches ----------------------- */
+
+/** The health answer that carries the watches. */
+export type WatchEvidence =
+  /** The controller does not have the field: an older version. */
+  | { kind: "unavailable" }
+  /** The health answer is missing, failed or older than allowed. */
+  | { kind: "unknown"; loading: boolean }
+  | { kind: "current"; watches: ReadonlyMap<string, DetectorWatch>; uptimeSeconds: number | null }
+
+export type HeartbeatState = "off" | "unavailable" | "inactive" | "unknown" | "waiting" | "current" | "silent"
+
+export type HeartbeatReason = "read" | "standby" | "credential_store_unavailable" | "config_only" | "malformed" | "reset" | null
+
+export interface Heartbeat {
+  state: HeartbeatState
+  /** The watch from a current health answer, when its record can be read. */
+  watch: DetectorWatch | null
+  /** The longest allowed gap in seconds, from the watch or from the settings. */
+  interval: number | null
+  reason: HeartbeatReason
+  /** Whether the watch expects traffic counters to advance. */
+  expectsTraffic: boolean
+  /** Controller uptime from the same health answer, when current. */
+  uptimeSeconds: number | null
+  /** The first health answer is on its way. */
+  isLoading: boolean
+}
+
+const LIVENESS: Record<string, true> = { waiting: true, current: true, silent: true, unknown: true }
+const TRAFFIC: Record<string, true> = { not_monitored: true, waiting: true, current: true, stale: true, unobserved: true }
+
+const isAge = (value: unknown): value is number | null => value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0)
+const isPositive = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0
+
+function isWatch(watch: DetectorWatch): boolean {
+  return typeof watch.source === "string"
+    && isPositive(watch.interval_seconds)
+    && isAge(watch.watch_elapsed_seconds)
+    && isAge(watch.last_heartbeat_age_seconds)
+    && typeof watch.liveness === "string" && LIVENESS[watch.liveness] === true
+    && typeof watch.traffic === "string" && TRAFFIC[watch.traffic] === true
+    && isAge(watch.traffic_age_seconds)
+    && (watch.reset_reason === null || typeof watch.reset_reason === "string")
+}
+
+/** The watches from a health answer, or why there are none to show. */
+export function watchEvidenceOf(health: HealthResponse | undefined, isCurrent: boolean, isLoading: boolean): WatchEvidence {
+  if (!isCurrent || !health) return { kind: "unknown", loading: isLoading }
+  const { detector_watches: watches, uptime_seconds: uptime } = health
+
+  if (watches === undefined) return { kind: "unavailable" }
+  if (!Array.isArray(watches)) return { kind: "unknown", loading: false }
+
+  const bySource = new Map<string, DetectorWatch>()
+  for (const watch of watches) {
+    if (typeof watch?.source !== "string" || bySource.has(watch.source)) return { kind: "unknown", loading: false }
+    bySource.set(watch.source, watch)
+  }
+
+  return { kind: "current", watches: bySource, uptimeSeconds: isAge(uptime) ? uptime : null }
+}
+
+/**
+ * What the page knows about one detector's heartbeat. The server decides the state; the page
+ * only rejects an answer that is old, failed or cannot be read, and never shows it as healthy.
+ */
+export function heartbeatOf(detector: Detector, evidence: WatchEvidence): Heartbeat {
+  const setting = detector.settings?.heartbeat_interval_seconds
+  const configuredInterval = isPositive(setting) ? setting : null
+  const configuredTraffic = detector.settings?.heartbeat_traffic === true
+  const base = {
+    watch: null,
+    interval: configuredInterval,
+    expectsTraffic: configuredTraffic,
+    uptimeSeconds: null,
+    isLoading: false,
+  }
+
+  if (evidence.kind === "unavailable") return { ...base, state: "unavailable", reason: null }
+  if (evidence.kind === "unknown") return { ...base, state: "unknown", reason: "read", isLoading: evidence.loading }
+
+  const { uptimeSeconds } = evidence
+  const raw = evidence.watches.get(detector.name)
+
+  if (raw === undefined) {
+    return configuredInterval === null
+      ? { ...base, uptimeSeconds, state: "off", reason: null, expectsTraffic: false }
+      : { ...base, uptimeSeconds, state: "inactive", reason: "config_only" }
+  }
+  if (!isWatch(raw)) return { ...base, uptimeSeconds, state: "unknown", reason: "malformed" }
+
+  const reset: string | null = raw.reset_reason
+
+  return {
+    state: raw.liveness,
+    watch: raw,
+    interval: raw.interval_seconds,
+    reason: reset === "standby" || reset === "credential_store_unavailable" ? reset : reset === null ? null : "reset",
+    expectsTraffic: raw.traffic !== "not_monitored",
+    uptimeSeconds,
+    isLoading: false,
+  }
+}
+
+export interface EvidenceWords {
+  tone: Tone
+  lead: string
+  rest: string
+}
+
+export const ageWords = (seconds: number) => `${secondsWords(seconds)} ago`
+
+/** The full words for the heartbeat, in the panel. */
+export function heartbeatWords(heartbeat: Heartbeat): EvidenceWords {
+  const { state, watch, interval, reason } = heartbeat
+
+  switch (state) {
+    case "off":
+      return { tone: "muted", lead: "Not watched", rest: "No heartbeat is set for this detector." }
+    case "unavailable":
+      return { tone: "muted", lead: "Not available", rest: "This controller does not report detector heartbeats." }
+    case "inactive":
+      return { tone: "muted", lead: "Watch not active yet", rest: "A heartbeat is configured, but the controller has not listed this watch." }
+    case "unknown": {
+      const rest = reason === "standby"
+        ? "This controller is on standby. Watches start over after a takeover; no earlier beat counts."
+        : reason === "credential_store_unavailable"
+          ? "The controller cannot check detector tokens now. Watches start over when the token store answers."
+          : reason === "malformed"
+            ? "The controller reported a watch that this page cannot read."
+            : reason === "reset"
+              ? "The watch was reset and has not reported yet. No earlier beat counts."
+              : "The controller's health could not be read or is old."
+
+      return { tone: "muted", lead: "Not known", rest }
+    }
+    case "waiting":
+      return { tone: "muted", lead: "No beat yet", rest: interval === null ? "It has not checked in yet." : `A beat is expected within ${secondsWords(interval)} of the watch start.` }
+    case "current":
+      return { tone: "ok", lead: watch?.last_heartbeat_age_seconds == null ? "Checked in" : `Checked in ${ageWords(watch.last_heartbeat_age_seconds)}`, rest: interval === null ? "" : `The limit is ${secondsWords(interval)} without a beat.` }
+    case "silent": {
+      const last = watch?.last_heartbeat_age_seconds ?? null
+
+      return last === null
+        ? { tone: "warn", lead: "No beat since the watch started", rest: interval === null ? "The limit has passed." : `The ${secondsWords(interval)} limit has passed.` }
+        : { tone: "warn", lead: `Silent for ${secondsWords(last)}`, rest: `The last beat was ${ageWords(last)}.${interval === null ? "" : ` The limit is ${secondsWords(interval)}.`}` }
+    }
+  }
+}
+
+/** The short words for the list. */
+export function heartbeatShortWords(heartbeat: Heartbeat): string {
+  const { state, watch } = heartbeat
+
+  switch (state) {
+    case "off": return "Off"
+    case "unavailable": return "Not available"
+    case "inactive": return "Not active yet"
+    case "unknown": return "Not known"
+    case "waiting": return "No beat yet"
+    case "current": return watch?.last_heartbeat_age_seconds == null ? "Checked in" : ageWords(watch.last_heartbeat_age_seconds)
+    case "silent": {
+      const last = watch?.last_heartbeat_age_seconds ?? null
+
+      return last === null ? "Silent since start" : `Silent for ${secondsWords(last)}`
+    }
+  }
+}
+
+/** The traffic evidence, when the watch expects counters or has something to say about them. */
+export function trafficWords(heartbeat: Heartbeat): EvidenceWords | null {
+  const { watch, state, reason, expectsTraffic } = heartbeat
+
+  if (watch) {
+    if (watch.traffic === "not_monitored") return null
+    const age = watch.traffic_age_seconds
+    const limit = secondsWords(watch.interval_seconds)
+
+    switch (watch.traffic) {
+      case "waiting":
+        return { tone: "muted", lead: "Waiting for the first traffic progress", rest: `Counters must advance within ${limit} of the watch start.` }
+      case "current":
+        return { tone: "ok", lead: age === null ? "Traffic current" : `Last progress ${ageWords(age)}`, rest: `Traffic should advance within ${limit}.` }
+      case "stale":
+        return { tone: "warn", lead: age === null ? "No traffic progress since the watch started" : `No traffic progress for ${secondsWords(age)}`, rest: `Traffic should advance within ${limit}.` }
+      case "unobserved": {
+        const prior = age === null ? "" : `Last progress was ${ageWords(age)}. `
+        const why = reason === "standby"
+          ? "This controller is on standby."
+          : reason === "credential_store_unavailable"
+            ? "The controller cannot check detector tokens now."
+            : state === "silent"
+              ? "Not checked while the detector is silent."
+              : "Not checked while the watch is not observed."
+
+        return { tone: "muted", lead: "Not observed", rest: `${prior}${why}` }
+      }
+    }
+  }
+
+  if (!expectsTraffic) return null
+  if (state === "unavailable") return { tone: "muted", lead: "Not available", rest: "This controller does not report detector heartbeats." }
+  if (state === "inactive") return { tone: "muted", lead: "Not active yet", rest: "Traffic is checked once the watch is active." }
+  if (state === "unknown") return { tone: "muted", lead: "Not known", rest: heartbeatWords(heartbeat).rest }
+
+  return null
+}
+
+/** A shorter line for traffic in the list, or null when there is nothing to show. */
+export function trafficShortWords(heartbeat: Heartbeat): string | null {
+  if (!heartbeat.expectsTraffic) return null
+  const { watch, state } = heartbeat
+
+  if (watch) {
+    const age = watch.traffic_age_seconds
+
+    if (watch.traffic === "waiting") return "Traffic: none yet"
+    if (watch.traffic === "current") return age === null ? "Traffic current" : `Traffic ${ageWords(age)}`
+    if (watch.traffic === "stale") return age === null ? "Traffic: no progress since start" : `Traffic: no progress for ${secondsWords(age)}`
+    if (watch.traffic === "unobserved") return "Traffic: not observed"
+    return null
+  }
+
+  if (state === "unavailable") return "Traffic: not available"
+  if (state === "inactive") return "Traffic: not active yet"
+  if (state === "unknown") return "Traffic: not known"
+
+  return null
 }
 
 /* How much it counts --------------------------------------------------------- */
