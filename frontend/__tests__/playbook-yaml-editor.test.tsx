@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import { MODE_SENTENCES } from "@/components/dashboard/playbook-editor"
+import { MODE_SENTENCES } from "@/lib/playbook-mode"
 import { PlaybookYamlEditor } from "@/components/dashboard/playbook-yaml-editor"
 import type { ConfigPlaybook } from "@/lib/api"
 
@@ -35,7 +35,7 @@ describe("playbook YAML editing", () => {
     render(<PlaybookYamlEditor playbooks={playbooks} onSave={onSave} saving={false} />)
     const initial = yamlText()
     expect(initial).toContain("require_confidence_at_least: 0")
-    expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled()
+    expect(screen.queryByRole("button", { name: "Apply" })).not.toBeInTheDocument()
 
     edit(initial.replace("ttl_seconds: 120", "ttl_seconds: 121"))
     fireEvent.click(screen.getByRole("button", { name: "Apply" }))

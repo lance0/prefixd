@@ -32,6 +32,7 @@ import type { Need } from "@/hooks/use-overview"
 import { useNames } from "@/hooks/use-overview"
 import { mitigationTargetHref } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
+import { playbookHref } from "@/lib/playbook-words"
 import { canEnd, noRuleWords, RULE_DUE, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { heldNote, ruleState } from "@/lib/rule-state"
 import { ruleWords } from "@/lib/rule-words"
@@ -77,7 +78,7 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
       <Fact icon={Crosshair} label="Attack">{vectorName(mitigation.vector)}</Fact>
       {row.service || row.customer ? <Fact icon={Server} label="Service">{row.service ?? row.customer}{row.service && row.customer ? <span className="block text-muted-foreground">{row.customer}</span> : null}</Fact> : null}
       {attack ? <Fact icon={Radar} label="Reported by">{attack.detectors.join(", ")}<span className="block text-muted-foreground">Last report <Ago at={attack.last.ingested_at} /></span></Fact> : null}
-      {playbook ? <Fact icon={NotebookText} label="Playbook"><Link href="/config" className="rounded-sm font-mono text-[13px] hover:underline">{playbook}</Link></Fact> : null}
+      {playbook ? <Fact icon={NotebookText} label="Playbook"><Link href={playbookHref(playbook)} className="rounded-sm font-mono text-[13px] hover:underline">{playbook}</Link></Fact> : null}
       <Fact icon={CalendarPlus} label="Added">{formatMoment(mitigation.created_at)}</Fact>
       {!isOver && Date.parse(mitigation.updated_at) - row.start > 5_000 ? <Fact icon={RefreshCw} label="Last change"><Ago at={mitigation.updated_at} /></Fact> : null}
       <Fact icon={CalendarClock} label={isOver ? "Ended" : "Ends"}>

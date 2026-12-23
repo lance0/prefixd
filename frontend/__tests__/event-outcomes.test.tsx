@@ -102,6 +102,14 @@ describe("event outcomes", () => {
     expect(panel.getByText("Port 0 was reported (fragments or unknown ports).")).toBeVisible()
   })
 
+  it.each([[[], "A limit refused every rule for this attack."], [[443], "A limit refused at least one rule for this attack."]])("says only what is certain about a refused report when the answer about ports %j was lost", async (unknown, sentence) => {
+    const events = [{ ...rows[1], outcome: "guardrail_rejected", port_coverage: { omitted: [], refused: [53], unknown } }]
+    controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))
+    renderEvents()
+    const panel = await openReport(rows[1].event_id)
+    expect(panel.getByText(sentence)).toBeVisible()
+  })
+
   it("shows why each event did or did not mitigate", async () => {
     renderEvents()
     await waitFor(() => itemButton(rows[0].event_id))

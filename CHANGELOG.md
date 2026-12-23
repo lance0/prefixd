@@ -407,8 +407,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Choose observe or enforce for a playbook in the dashboard.** In
   **Playbooks**, Admins choose **Mode** per playbook; new
   playbooks start at `observe` and every save sends `mode`. Operators and
-  Viewers see the mode and an **Observe** badge but cannot change it. The page
-  counts observing playbooks and notes that their records are only in the API.
+  Viewers see the mode but cannot change it. The page counts observing
+  playbooks, and the details of one show what it would have done.
   The YAML editor requires an explicit mode on every edited entry and warns
   when YAML promotes an observer or adds an enforced playbook. **Mitigate now**
   skips observing playbooks and says when only an observer matches, clears
@@ -719,6 +719,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - The CSV files have new columns after the old ones: `action`, `direction`,
     `outgoing_bps` and `outgoing_pps` for reports, `victim_ip` and `reason` for
     changes.
+- **Playbooks has the new look.** The list shows the playbooks in the order they
+  are tried, each with the attack it answers and what it does, in one line.
+  - The details of a playbook open beside the list and have their own address.
+    They show its conditions, all steps and links to reports and rules for that
+    kind of attack. Rules, reports and attacks link to the playbook.
+  - An observing playbook shows
+    [what it would have done](docs/reference/configuration.md#observe-a-playbook-before-enforcing-it)
+    in a selected time: reports, rules, addresses and reasons for a refusal.
+    Records of earlier settings under the same name are listed apart.
+  - The form shows the usual fields first. More conditions and later steps open
+    on demand. Every check, confirmation and message of a save is the same.
+  - **Test a report** opens beside the list or the form.
+  - **Settings → Alerts** is no longer a tab of this page. Old links keep
+    working.
 - **Clearer forms to add a rule.** **Add rule**, the custom rule and the
   blackhole say in plain words what will be added, for how long, and what
   happens to the traffic. **Mitigate now** is now **Add rule**.
