@@ -291,8 +291,9 @@ pub async fn reload_config(
 
 // Config read-only endpoints
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 pub struct ConfigSettingsResponse {
+    #[schema(value_type = Object)]
     settings: serde_json::Value,
     loaded_at: String,
 }
@@ -302,7 +303,7 @@ pub struct ConfigSettingsResponse {
     path = "/v1/config/settings",
     tag = "config",
     responses(
-        (status = 200, description = "Running config (allowlist-redacted)")
+        (status = 200, description = "Running config (allowlist-redacted)", body = ConfigSettingsResponse)
     )
 )]
 pub async fn get_config_settings(
@@ -367,7 +368,7 @@ pub async fn get_config_settings(
     }))
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, ToSchema)]
 pub struct ConfigInventoryResponse {
     customers: Vec<crate::config::Customer>,
     total_customers: usize,
@@ -381,7 +382,7 @@ pub struct ConfigInventoryResponse {
     path = "/v1/config/inventory",
     tag = "config",
     responses(
-        (status = 200, description = "Customer/service/IP inventory")
+        (status = 200, description = "Customer/service/IP inventory", body = ConfigInventoryResponse)
     )
 )]
 pub async fn get_config_inventory(
@@ -903,13 +904,34 @@ pub async fn update_alerting_config(
     .into_response())
 }
 
+#[derive(Serialize, ToSchema)]
+pub(crate) struct AlertingTestResponse {
+    results: Vec<AlertingTestResult>,
+}
+
+/// Fields in serialized key order to keep the response bytes unchanged.
+#[derive(Serialize, ToSchema)]
+pub(crate) struct AlertingTestResult {
+    destination: String,
+    error: Option<String>,
+    index: usize,
+    status: AlertingTestStatus,
+}
+
+#[derive(Serialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum AlertingTestStatus {
+    Ok,
+    Error,
+}
+
 /// Send a test alert to all configured destinations
 #[utoipa::path(
     post,
     path = "/v1/config/alerting/test",
     tag = "config",
     responses(
-        (status = 200, description = "Per-destination alert test results"),
+        (status = 200, description = "Per-destination alert test results", body = AlertingTestResponse),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Insufficient permissions")
     )
@@ -927,19 +949,21 @@ pub async fn test_alerting(
     let alerting = state.alerting.read().await.clone();
     let results = alerting.dispatch(&alert).await;
 
-    let outcomes: Vec<serde_json::Value> = results
+    let results = results
         .into_iter()
-        .map(|(index, dest, result)| {
-            serde_json::json!({
-                "index": index,
-                "destination": dest,
-                "status": if result.is_ok() { "ok" } else { "error" },
-                "error": result.err(),
-            })
+        .map(|(index, destination, result)| AlertingTestResult {
+            destination,
+            status: if result.is_ok() {
+                AlertingTestStatus::Ok
+            } else {
+                AlertingTestStatus::Error
+            },
+            error: result.err(),
+            index,
         })
         .collect();
 
-    Ok(Json(serde_json::json!({ "results": outcomes })))
+    Ok(Json(AlertingTestResponse { results }))
 }
 
 // ---------------------------------------------------------------------------

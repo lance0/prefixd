@@ -1169,6 +1169,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **API description accuracy.** Watch enums use their wire values, VPN create
+  responses document the mitigation with `202`, the config read and
+  alerting-test responses have schemas, and a playbook rule action lists only
+  `police` and `discard`.
 - **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
   lock the rules in the same order.
 - **Dashboard live views keep updating during a burst of rule messages.**
