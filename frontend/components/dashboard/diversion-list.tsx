@@ -51,7 +51,7 @@ function ExportEvidence({ label, observation, now, isOld }: { label: string; obs
               return (
                 <li key={peer.peer_address} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-2">
                   <span className="font-mono text-[13px] whitespace-nowrap">{peer.peer_address}</span>
-                  <span className="flex flex-wrap items-center gap-2">{peer.reason ? <span className="font-mono text-xs text-muted-foreground wrap-anywhere">{peer.reason}</span> : null}<StatusDot tone={isPast ? "muted" : disposition.tone} />{disposition.label}</span>
+                  <span className="flex flex-wrap items-center gap-2">{peer.disposition !== "not_established" && peer.reason ? <span className="font-mono text-xs text-muted-foreground wrap-anywhere">{peer.reason}</span> : null}<StatusDot tone={isPast ? "muted" : disposition.tone} />{disposition.label}</span>
                 </li>
               )
             })}

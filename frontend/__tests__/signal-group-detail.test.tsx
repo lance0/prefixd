@@ -17,8 +17,6 @@ const sampleEvents: SignalGroupEvent[] = [
     confidence: 0.95,
     source_weight: 1.0,
     ingested_at: new Date(Date.now() - 300000).toISOString(),
-    victim_ip: "203.0.113.10",
-    vector: "udp_flood",
   },
   {
     group_id: "grp-1",
@@ -27,8 +25,6 @@ const sampleEvents: SignalGroupEvent[] = [
     confidence: 0.8,
     source_weight: 0.8,
     ingested_at: new Date(Date.now() - 240000).toISOString(),
-    victim_ip: "203.0.113.10",
-    vector: "udp_flood",
   },
 ]
 
@@ -211,6 +207,21 @@ describe("SignalGroupDetailPage", () => {
     expect(reports.getByRole("rowheader", { name: "Confidence" })).toBeInTheDocument()
 
     expect(within(fact("Rule") as HTMLElement).getByRole("link")).toHaveAttribute("href", "/mitigations/mit-001-aaaa-bbbb-cccc")
+  })
+
+  it("names a missing detector and links its report", async () => {
+    serveGroup("grp-missing-source", {
+      ...resolvedGroup,
+      group_id: "grp-missing-source",
+      events: [{ ...sampleEvents[0], source: null }],
+    })
+
+    await renderPage("grp-missing-source")
+
+    const reports = within(screen.getByRole("region", { name: "Reports" }))
+    const link = reports.getByRole("link", { name: "Unknown detector" })
+
+    expect(link).toHaveAttribute("href", "/events?id=evt-001-aaaa-bbbb-cccc")
   })
 
   it("renders open group with pending corroboration", async () => {

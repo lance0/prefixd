@@ -145,7 +145,7 @@ function GroupReports({ group, level }: { group: SignalGroupDetailResponse; leve
               {events.map((event) => (
                 <tr key={event.event_id} className="border-t align-top">
                   <td className="py-2 pr-2">
-                    <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} className="rounded-sm font-medium wrap-anywhere hover:underline"><bdi>{event.source}</bdi></Link>
+                    <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} className="rounded-sm font-medium wrap-anywhere hover:underline"><bdi>{event.source ?? "Unknown detector"}</bdi></Link>
                     <span className="block text-xs text-muted-foreground tabular-nums">{event.ingested_at ? <time dateTime={event.ingested_at}>{formatTime(event.ingested_at)}</time> : "Time not known"}</span>
                     {event.is_corroborating ? <span className="block text-xs text-muted-foreground">Only confirms; it adds no rule alone.</span> : null}
                     <span className="block text-xs text-muted-foreground tabular-nums @sm:hidden">{formatConfidence(event.confidence)} × weight {event.source_weight.toFixed(1)}</span>

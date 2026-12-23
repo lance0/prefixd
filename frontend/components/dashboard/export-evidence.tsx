@@ -11,6 +11,7 @@ export const DISPOSITION: Record<ExportDisposition, { label: string; tone: Tone 
   committed: { label: "Committed to peer (Adj-RIB-Out)", tone: "ok" },
   withheld: { label: "Withheld", tone: "bad" },
   pending: { label: "Pending", tone: "warn" },
+  not_established: { label: "No session, so sent nothing", tone: "muted" },
 }
 
 interface Answer {

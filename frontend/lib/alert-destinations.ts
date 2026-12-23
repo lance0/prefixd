@@ -44,9 +44,7 @@ export type SecretField = (typeof SECRET_FIELDS)[number][0]
 
 /** The variable of the controller that holds a secret. The controller names it beside the secret. */
 export function envOf(dest: AlertingDestination, field: SecretField): string | null {
-  const value: unknown = Object.entries(dest).find(([key]) => key === `${field}_env`)?.[1]
-
-  return typeof value === "string" ? value : null
+  return dest[`${field}_env`] ?? null
 }
 
 const hostOf = (url: string) => (URL.canParse(url) ? new URL(url).host : url)
