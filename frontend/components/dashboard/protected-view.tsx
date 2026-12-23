@@ -75,6 +75,7 @@ function Consequences({ network, existing }: { network: Network; existing: Safel
       <p className="font-medium">When you save this</p>
       {existing ? <p>It is protected already. Who, when and the reason are replaced.</p> : null}
       <p>From then on there is no new rule for it, at every location that shares this database.</p>
+      <p>This also ends the open attacks on it at every location, which Reports lists. Their traffic can go on. Removing the entry later does not open them again.</p>
       {!isKnown ? <p className="text-warning">How many live rules are withdrawn is not known, because the rules could not be read. Blackholes and rules for networks that overlap it are.</p> : ended.length === 0 ? <p>No live rule here is withdrawn.</p> : (
         <div><p className="font-medium text-warning">{rulesWords(ended.length)} here {ended.length === 1 ? "is" : "are"} withdrawn:</p><RuleLinks rules={ended} /></div>
       )}

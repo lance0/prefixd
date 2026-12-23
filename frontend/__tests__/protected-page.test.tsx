@@ -100,6 +100,7 @@ describe("protecting an address", () => {
     await waitFor(() => expect(dialog).toHaveTextContent("1 live rule here is withdrawn:203.0.113.21"))
     expect(dialog).toHaveTextContent(/1 live rule stays until it ends.*203\.0\.113\.20/)
     expect(dialog).toHaveTextContent("1 live rule for it is at other locations.")
+    expect(dialog).toHaveTextContent("This also ends the open attacks on it at every location, which Reports lists. Their traffic can go on. Removing the entry later does not open them again.")
     expect(controller.calls("POST", "/v1/safelist")).toHaveLength(0)
     fireEvent.change(within(dialog).getByLabelText("Address or prefix"), { target: { value: "198.51.100.1" } })
     expect(dialog).toHaveTextContent("No live rule here is withdrawn.")

@@ -156,7 +156,7 @@ function useOwnRead<Data>(key: Key, read: (() => Promise<Data>) | null, interval
   // A longer time between two reads does not make the answer old. A read that takes long does, before it fails.
   const isLate = useEverySecond(() => (performance.now() - (answeredAt.get(of) ?? -Infinity) - (interval - REFRESH_INTERVAL) > STALE_AFTER_MS ? 1 : 0))
 
-  return { data, error, isLoading, mutate, isOld: error !== undefined || isLate === 1 }
+  return { data, error, isLoading, mutate, isOld: error !== undefined || (data !== undefined && isLate === 1) }
 }
 
 /** `null` fetches nothing, for a query that depends on data still loading. */
@@ -223,12 +223,7 @@ export function usePops() {
 export function useEvents(params?: Parameters<typeof api.getEvents>[0] | null) {
   const key = params === null ? null : params ? ["events", JSON.stringify(params)] : "events"
 
-  const fetcher = () => api.getEvents(params ?? undefined)
-
-  return useSWR(key, fetcher, {
-    refreshInterval: refreshInterval(params?.limit ?? 0),
-    revalidateOnFocus: true,
-  })
+  return useOwnRead(key, () => api.getEvents(params ?? undefined), refreshInterval(params?.limit ?? 0))
 }
 
 /** It is written with the report, so it is read once. */

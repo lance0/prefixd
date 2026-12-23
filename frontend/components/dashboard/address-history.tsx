@@ -10,7 +10,7 @@ import { IncidentReportDialog } from "@/components/dashboard/incident-report-dia
 import { Filters, List, Name, SelectFilter, type Column, type Option } from "@/components/dashboard/list"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { PageHeader } from "@/components/dashboard/page-header"
-import { Confidence, ReportRate, ReportResult } from "@/components/dashboard/report-parts"
+import { AttackNow, Confidence, ReportRate, ReportResult, ReportState } from "@/components/dashboard/report-parts"
 import { RulePanel, useRuleKeys } from "@/components/dashboard/rule-details"
 import { StatusDot, StatusWord } from "@/components/dashboard/rule-parts"
 import { EmptyState } from "@/components/dashboard/states"
@@ -133,7 +133,7 @@ function useHistory(address: string, show: string, selected: string | null) {
   const isNoRule = linked.error !== undefined && (isNotFound(linked.error) || apiErrorStatus(linked.error) === 400)
 
   return {
-    data, list, rule: listed ? rowOf(listed, isOld) : linkedRow, resultsFailed: reports.error !== undefined,
+    data, list, rule: listed ? rowOf(listed, isOld) : linkedRow, resultsFailed: reports.isOld,
     active: status === "current" && data ? rules.filter(({ mitigation }) => liveMitigationStatus(mitigation.status) && isSameAddress(mitigation.victim_ip, data.ip)).length : status === "loading" || !data ? undefined : null,
     /** What to show of the selected item before it is known what it is. */
     looking: data === undefined ? { error, retry: () => { void mutate() } } : isUnknown && !linked.data && !isNoRule ? { error: linked.error, retry: () => { void linked.mutate() } } : null,
@@ -154,7 +154,7 @@ function What({ entry }: { entry: Entry }) {
 function Result({ entry }: { entry: Entry }) {
   if (isRule(entry)) return <span className="flex min-w-0 items-center gap-2"><StatusDot tone={entry.tone} /><StatusWord row={entry} /></span>
 
-  return "action" in entry ? <ReportResult event={entry} /> : <span className="text-muted-foreground">Open it for the result</span>
+  return "action" in entry ? <><ReportResult event={entry} /><AttackNow event={entry} /></> : <span className="text-muted-foreground">Open it for the result</span>
 }
 
 /** The rate that was reported, or what the rule does. */
@@ -163,7 +163,7 @@ function Amount({ entry }: { entry: Entry }) {
 }
 
 const COLUMNS: Column<Entry>[] = [
-  { label: "What", isMain: true, cell: (entry) => <What entry={entry} />, says: (entry) => (isRule(entry) ? entry.label : entry.source), below: (entry) => <><Result entry={entry} /><span className="shrink-0"><Amount entry={entry} /></span></> },
+  { label: "What", isMain: true, cell: (entry) => <What entry={entry} />, says: (entry) => (isRule(entry) ? entry.label : entry.source), below: (entry) => <>{"action" in entry ? <ReportState event={entry} /> : <Result entry={entry} />}<span className="shrink-0"><Amount entry={entry} /></span></> },
   { label: "Result", className: "w-60", cell: (entry) => <Result entry={entry} /> },
   { label: "Detector", className: "w-36 max-w-36 @max-4xl:hidden", cell: (entry) => (isRule(entry) ? null : <Name>{entry.source}</Name>) },
   { label: "Confidence", className: "w-28 text-right tabular-nums @max-5xl:hidden", cell: (entry) => (isRule(entry) ? null : <Confidence value={entry.confidence} />) },
