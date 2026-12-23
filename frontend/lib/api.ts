@@ -857,7 +857,7 @@ export interface Event {
   outcome?: EventOutcome
   outcome_reason?: string | null
   outcome_mitigation_ids?: string[]
-  /** Rules that an unban left as they were for another attack. Absent for none. */
+  /** Rules that an unban left as they were. Absent for none. */
   kept_mitigation_ids?: string[]
   /** Destination admission gaps. Null or absent means not recorded. */
   port_coverage?: { omitted: number[]; refused: number[]; unknown: number[]; port_zero_reported?: boolean } | null

@@ -735,7 +735,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the first of two attacks on one rule no longer ends the rule for both, and the
   last one withdraws it whichever came first. The answer names the kept rules in
   `kept_mitigation_ids`; `GET /v1/events`, `prefixdctl events list` and the
-  dashboard show them. A resend always repeats the stored decision.
+  dashboard show them. A resend that is still admitted repeats the stored decision.
 - **An unban decides on its rules after it has locked them.** A rule that was
   linked or changed while it waited is decided as it is then, where the answer was
   `409` or the rule was left behind.

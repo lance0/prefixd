@@ -478,7 +478,7 @@ fn time_cell(row: &Value, field: &str) -> String {
     cell(row, field).chars().take(19).collect()
 }
 
-/// The reason, or which rules an unban left for another attack.
+/// The reason, or which rules an unban kept.
 fn event_reason(event: &Value) -> String {
     match event["kept_mitigation_ids"].as_array() {
         Some(kept) if !kept.is_empty() => {

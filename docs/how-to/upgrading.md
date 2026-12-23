@@ -538,12 +538,12 @@ which the `correlation.yaml` of a new install sets, a script or detector can see
 this from an unban on every ingest route:
 
 - The status `rule_kept`, also as an event outcome, and the field
-  `kept_mitigation_ids`. Another open attack still needs the rule. The unban is
-  done, so do not retry it. An older dashboard shows the outcome as not recorded.
+  `kept_mitigation_ids`. Another open attack still needs the rule, or the report
+  that changed it last has no stored end. The unban is done, so do not retry it. An older dashboard shows the outcome as not recorded.
 - `withdrawn` for a rule that a later report from the same source extended, once
   all attacks on it have ended. Before, a resolved alert that was not the last one
   answered `no_active_mitigation` and left the rule to its TTL.
-- The same answer for every resend. Before, a resend of an `unban_deferred` changed
+- The same answer for every resend that is still admitted. Before, a resend of an `unban_deferred` changed
   to `withdrawn` once the hold was over or a ban had reclaimed the rule, and could
   answer `409` for a target that is active without a saved withdrawal.
 

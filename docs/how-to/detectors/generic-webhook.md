@@ -330,7 +330,7 @@ Inspect `failed` and each `results[].status` and `code`, even on HTTP 200.
 - **Completed items:** do not retry. `duplicate` means prefixd already recorded
   the ban. `paused`, `awaiting_corroboration` and `attack_already_ended` do not
   create rules. `unban_deferred` means the hold has not expired, and `rule_kept`
-  that another open attack still needs the rule.
+  that the rule stays, mostly because another open attack still needs it.
 - **No batch results:** retry connection failures, `408 request_body_timeout`,
   `429 rate_limited` (wait `retry_after_seconds`), gateway `502`/`504` and
   temporary `503` responses. Other `4xx` responses and `internal_error` are final.
@@ -367,7 +367,7 @@ The adapter uses RFC 9535 JSONPath (`serde_json_path`):
 - **Path validation.** The adapter name is validated against `[a-z0-9-]{1,64}` on every request, so path traversal and injection are not possible via the URL.
 - **Names are sources.** The adapter name must match `^[a-z0-9][a-z0-9-]{0,63}$`, so a token can be bound to it.
 - **A pause answers `paused`.** While an administrator has [paused automatic mitigations](../troubleshooting.md#automatic-mitigations-are-paused), prefixd stores the ban with item status `paused` and creates nothing. A mapped event ID stays a duplicate after resume.
-- **Unbans report their outcome.** An unban result is `withdrawn`, `unban_deferred`, `rule_kept` or `no_active_mitigation`. `rule_kept` means another open attack still needs the rule, which is named in `kept_mitigation_ids`; nothing has to be retried. `unban_deferred` means the ban's hold was still open: the rule stays installed until the hold deadline, so the detector should treat it as accepted rather than retry. A failed ban or unban is an `error` counted in `failed`. Only a retryable item triggers `503`, such as `storage_unavailable`, `ban_admission_changed` or `withdrawal_incomplete`; `internal_error` alone leaves the response at `200`. A pending withdrawal intent is reused on resend.
+- **Unbans report their outcome.** An unban result is `withdrawn`, `unban_deferred`, `rule_kept` or `no_active_mitigation`. `rule_kept` means the rule stays, because another open attack still needs it or the report that changed it last has no stored end. `kept_mitigation_ids` names it; nothing has to be retried. `unban_deferred` means the ban's hold was still open: the rule stays installed until the hold deadline, so the detector should treat it as accepted rather than retry. A failed ban or unban is an `error` counted in `failed`. Only a retryable item triggers `503`, such as `storage_unavailable`, `ban_admission_changed` or `withdrawal_incomplete`; `internal_error` alone leaves the response at `200`. A pending withdrawal intent is reused on resend.
 - **No unauthenticated adapters.** `auth.type: none` would let anyone who reaches the controller claim the adapter's source, so it is refused unless `http.auth.mode` is `none`.
 
 ## Troubleshooting

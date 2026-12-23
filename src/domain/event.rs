@@ -374,8 +374,8 @@ pub enum EventOutcome {
     /// `unban_deferred` after the rule is withdrawn; the mitigation's status
     /// is authoritative.
     UnbanDeferred,
-    /// A detector unban left every rule it found as it was, because another
-    /// attack still needs it (ADR 045).
+    /// A detector unban left every rule it found as it was: another attack still
+    /// needs it, or its last writer has no stored end (ADR 045).
     RuleKept,
     /// The detector's matching unban was already stored before admission.
     AttackAlreadyEnded,
@@ -510,8 +510,9 @@ pub struct EventOutcomeRecord {
     /// Mitigations the event created, extended or withdrew.
     #[serde(default)]
     pub outcome_mitigation_ids: Vec<Uuid>,
-    /// Mitigations an unban left as they were, because another attack still
-    /// needs them (ADR 045). Omitted when there are none.
+    /// Mitigations an unban left as they were: another attack still needs them,
+    /// or their last writer has no stored end (ADR 045). Omitted when there are
+    /// none.
     #[sqlx(default)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept_mitigation_ids: Vec<Uuid>,

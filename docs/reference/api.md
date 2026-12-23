@@ -1069,7 +1069,9 @@ keeps no state.
   [`reports_end`](configuration.md#open-attacks) on, an unban keeps a rule that
   another open attack lists, also if that attack's own answer is still missing or
   `failed`. The rule is not written: it keeps its deadline, and `kept_mitigation_ids`
-  names it. With nothing withdrawn or deferred the status is `rule_kept`.
+  names it. With nothing withdrawn or deferred the status is `rule_kept`. An
+  attack whose own answer is missing or `failed` only protects rules: when it ends,
+  it adds none to what the unban decides on.
 
   | Attacks end | Result |
   | --- | --- |
@@ -1079,7 +1081,9 @@ keeps no state.
 
   For this, an unban also decides on the live rules of its own source that the
   attacks it ends created or extended, even if a later report changed them. Such a
-  rule is withdrawn only if the attack that changed it last has a stored end.
+  rule is withdrawn only if the report that changed it last has a stored end.
+  Otherwise it is kept until its TTL, also when no other attack is open: a report
+  without an `event_id`, or with an empty one, never gets such an end.
   An unban that ends all of them at once, as FastNetMon's does, withdraws as
   before. A pending withdrawal is always finished.
 - **Partial failure.** The unban event, POP, accepted targets and their immutable
@@ -1145,9 +1149,11 @@ Clearing it writes `unban_deferral_cleared` targeting the mitigation, with
 who cleared it.
 
 An unban stores whether any source had `reports_end` on when it was decided. If
-one did, every resend gives the same status and the same IDs, whatever happened to
-the rules or the settings since, and retries only the pending deletes of that
-decision. The rest of this section is about all other unbans, also those stored by
+one did, a resend gives the same status and the same IDs, whatever happened to
+the rules or to `reports_end` since, and retries only the pending deletes of that
+decision. The resend must still be admitted under the settings of today: one from a
+source that has become `corroborating`, for example, is refused like any other
+unban. The rest of this section is about all other unbans, also those stored by
 older versions.
 
 A resend of a deferred unban answers `unban_deferred` while any of its targets
@@ -1476,7 +1482,7 @@ authoritative; withdrawal and reconciliation may have changed it later.
 This covers single, batch and signal-adapter events.
 `outcome_mitigation_ids` lists the mitigations the event created, extended or
 withdrew (`[]` when none). `kept_mitigation_ids` lists the mitigations an unban
-left as they were for another open attack, and is omitted when there are none.
+left as they were, and is omitted when there are none.
 `outcome_reason` is `null` for a clean admission or
 withdrawal. For `awaiting_corroboration`, and for a ban that only renewed an
 earned rule, it matches the response `reason`; a renewal's `warning` follows it.
@@ -1510,7 +1516,7 @@ The same field appears in [IP history](#ip-history) and the duplicate ban's
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
 | `withdrawn` | A detector `unban` withdrew the ban's mitigations |
 | `unban_deferred` | A detector `unban` arrived inside the ban's hold; the rule stays until the lowered expiry. Write-once: the mitigation's status is authoritative after it is withdrawn |
-| `rule_kept` | A detector `unban` changed no rule, because another open attack still needs each one it found; see `kept_mitigation_ids` |
+| `rule_kept` | A detector `unban` changed no rule. Another open attack still needs each one it found, or the report that changed it last has no stored end; see `kept_mitigation_ids` |
 | `paused` | A ban received while automatic mitigations were [paused](#automation-pause). It created and extended nothing. Final: a resend after resume is a duplicate |
 | `no_active_mitigation` | A detector `unban` found no live mitigation of its source for the victim and withdrew nothing |
 | `not_recorded` | Stored before outcomes were recorded, by an older controller after a downgrade, or processing did not finish |
@@ -3235,7 +3241,7 @@ Alertmanager maps no destination ports, and its per-alert results carry no
 | `duplicate` | This fingerprint and `startsAt` firing was already processed |
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
 | `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
-| `rule_kept` | A resolved alert changed no rule, because another open attack still needs it; `kept_mitigation_ids` names the rules |
+| `rule_kept` | A resolved alert changed no rule. Another open attack still needs each one, or the report that changed it last has no stored end; `kept_mitigation_ids` names the rules |
 | `no_active_mitigation` | A resolved alert found nothing live to withdraw |
 | `error` | Processing failed for this alert (see `code` and `error`), and it counts in `failed` |
 

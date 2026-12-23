@@ -1099,7 +1099,9 @@ sources:
   attack lists and answers
   [`rule_kept`](api.md#event-outcomes) if it changed no rule. This also spares the
   rule from the unban of a source with the setting off. A source without it
-  protects no rule. An unban never withdraws a rule that another source created.
+  protects no rule. A rule can also be kept without another open attack, if the
+  report that changed it last [has no stored end](api.md#ingest-attack-event). An
+  unban never withdraws a rule that another source created.
 - Entries from `safelist.prefixes` end attacks when a controller first takes the
   fence, before it accepts bans.
 - A safelist entry does not end an attack whose ban another POP is storing at
