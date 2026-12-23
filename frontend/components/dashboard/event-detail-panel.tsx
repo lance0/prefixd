@@ -86,7 +86,7 @@ function AttackFact({ attack, isOld }: { attack: Attack; isOld: boolean }) {
       {attack.rules_refused > 0 ? <span className="block text-muted-foreground tabular-nums">Rules refused: {attack.rules_refused}</span> : null}
       <span className="block text-muted-foreground">
         {attack.ended_at ? <>Ended <time dateTime={attack.ended_at} className="tabular-nums">{formatTime(attack.ended_at)}</time></>
-          : attack.rule_expires_at ? <>Its next rule ends <time dateTime={attack.rule_expires_at} className="tabular-nums">{formatTime(attack.rule_expires_at)}</time></>
+          : attack.rules?.length ? null : attack.rule_expires_at ? <>Its next rule ends <time dateTime={attack.rule_expires_at} className="tabular-nums">{formatTime(attack.rule_expires_at)}</time></>
             : "Add a rule by hand if it still needs one."}
       </span>
       {!isOld && attack.rules?.map((rule) => (

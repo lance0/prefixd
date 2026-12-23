@@ -166,6 +166,7 @@ describe("event outcomes", () => {
       ["/mitigations/drop", rules[0].expires_at],
       ["/mitigations/limit", rules[1].expires_at],
     ])
+    expect(panel.queryByText(/next rule ends/)).not.toBeInTheDocument()
   })
 
   it("shows open attacks and why one has no rule, and filters on them", async () => {
