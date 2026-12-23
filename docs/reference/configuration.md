@@ -907,8 +907,8 @@ refuses the save with a conflict, saving stays off. **Review the newer version**
 shows it beside your draft, with the changed lines marked, and lets you copy the
 draft; typed secrets are left out and listed so you can type them again. **Load
 the newer version** then replaces the draft, and you make the change again.
-Correlation settings, sources and webhook adapters share one file, so sources
-and adapters are locked while the settings have unsaved changes. The dashboard
+Correlation settings, sources and webhook adapters share one file, so
+**Detectors** has one form open at a time. The dashboard
 asks before you leave a page with unsaved changes through its own links,
 shortcuts or sign-out, or close the tab. It cannot ask when you use the browser's
 Back button, and it drops drafts when the session ends or a different person or

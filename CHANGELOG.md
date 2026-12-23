@@ -751,6 +751,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - **Test a report** opens beside the list or the form.
   - **Settings → Alerts** is no longer a tab of this page. Old links keep
     working.
+- **Detectors and Alerts have the new look.** Both are a list with the details
+  beside it, and each detector and destination has its own address.
+  - **Detectors** is one page instead of three tabs. It shows for each detector
+    the last report, how many came in 24 hours, how much it counts, and whether
+    it reports outgoing attacks. A detector without reports, one with its
+    webhook off and one that reports without being set up look different. A
+    failed read says **Not known**.
+  - The details show its last reports, the playbooks that ask for it, how it is
+    connected and the guide for that. For a detector that only confirms others,
+    an Admin sees the signals that wait for an attack.
+  - What detectors need together is one sentence, such as **Two detectors must
+    agree within 5 min**. The form shows it for the numbers that are typed.
+  - **Alerts** shows for each destination which news it gets, in words with the
+    event names beside them. An event that the dashboard does not know is shown
+    by its name and can be cleared.
+  - A secret field is empty and says that a secret is set. Leaving it empty
+    keeps the secret.
+  - **Send a test message** says how many destinations get it and that it can
+    page someone. The answer stands at each destination. The controller keeps no
+    record of deliveries, so the page does not say that an alert arrived.
+  - A refused save shows each reason at its field.
 - **Clearer forms to add a rule.** **Add rule**, the custom rule and the
   blackhole say in plain words what will be added, for how long, and what
   happens to the traffic. **Mitigate now** is now **Add rule**.
@@ -976,6 +997,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@cloudflare/oxlint-config` 0.3.0 and `tsrs` 7.1.0 replace the vendored
   anti-slop plugin and `@oxlint/plugins`. `bun run lint` now also uses type
   information, so it reports promises that nobody handles.
+- **Outage checks target one Compose stack.** `scripts/chaos-test.py` replaces
+  `scripts/chaos-test.sh`. It uses the rendered Compose project and service
+  names, follows `PREFIXD_API`, fails on an ambiguous or mismatched stack,
+  waits for explicit states, restores stopped services on any exit, checks the
+  rustbgpd and GoBGP speaker outages, and withdraws only its own
+  sample-inventory rules.
 
 ### Fixed
 

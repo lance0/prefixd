@@ -6,7 +6,7 @@ import { EventDetailPanel } from "@/components/dashboard/event-detail-panel"
 import { EventsContentLive } from "@/components/dashboard/events-content-live"
 import { Search } from "@/components/dashboard/search"
 import IpHistoryPage from "@/app/(dashboard)/ip-history/page"
-import { CacheTab } from "@/components/dashboard/correlation/cache-tab"
+import CorrelationPage from "@/app/(dashboard)/correlation/page"
 import type { Event } from "@/lib/api"
 import { json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
@@ -122,7 +122,7 @@ describe("confidence display callers", () => {
     }
   })
 
-  it("uses percentages and explicit missing confidence in the corroborator cache", async () => {
+  it("uses percentages and explicit missing confidence in the waiting signals of a confirming detector", async () => {
     controller.route("GET", "/v1/signals/corroborator/cache", () => json({
       total: events.length, by_source: [],
       signals: events.map(e => ({
@@ -132,9 +132,16 @@ describe("confidence display callers", () => {
       })),
     }))
     signIn(controller, "credentials", operatorResponse("admin"))
-    renderApp(<CacheTab />)
+    controller.route("GET", "/v1/config/correlation", () => json({
+      config: {
+        enabled: true, window_seconds: 300, min_sources: 2, confidence_threshold: 0.5, default_weight: 1,
+        sources: { fastnetmon: { weight: 1, type: "telemetry", confidence_mapping: {}, mode: "corroborating", match_dimensions: ["pop"] } },
+      },
+      loaded_at: "2026-10-18T12:00:00Z", revision: "rev-a",
+    }))
+    renderApp(<CorrelationPage />, { url: "/correlation?id=fastnetmon" })
 
-    for (const label of ["95%", "0%", "Unavailable", "Invalid"]) {
+    for (const label of [/^95% confidence/, /^0% confidence/, /^No confidence/, /^Invalid confidence/]) {
       expect(await screen.findByText(label)).toBeInTheDocument()
     }
   })

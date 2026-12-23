@@ -125,7 +125,7 @@ describe("a file edited on disk", () => {
   it("rereads every configuration section from the page's Reload", async () => {
     controller.route("POST", "/v1/config/reload", () => json({ reloaded: ["alerting"], restart_required: [], timestamp: "x" }))
     renderApp(<ConfigPage />, { url: "/config?tab=alerting" })
-    await screen.findByRole("button", { name: "Edit" })
+    await screen.findByText("#old")
     documents.set(ALERTING, "rev-b", alerting.body("#reloaded"))
     fireEvent.click(button("Reload"))
     expect(await screen.findByText("#reloaded")).toBeInTheDocument()
