@@ -276,6 +276,10 @@ list. It is not a configuration `revision`, so a `PUT` can't use it.
   entries are `not_reached`. A second attempt explains an amplification
   fallback. `rules` gives the first step's matches and actions in admission
   order, rates, TTLs and unban holds. Selection indices start at zero.
+- `port_zero_reported` is `true` when Port 0 was reported (fragments or
+  unknown ports) and the preview rules match destination ports, which cannot
+  cover non-first fragments. It is
+  omitted when false. The same optional flag appears on each `observed` entry.
 - `omitted_dst_ports` and `disallowed_dst_ports` list the sample's destination
   ports that no rule covers. `omitted_dst_ports` holds allowed ports over the
   [limit of eight](#destination-ports-and-splitting).
@@ -356,7 +360,7 @@ Content-Type: application/json
 | `outgoing_pps` | integer | no | Outgoing packets per second, zero or more |
 | `outgoing_bps` | integer | no | Outgoing bits per second, zero or more |
 | `confidence` | float | no | Finite 0.0–1.0 inclusive, or null; invalid values return 400. Missing or null counts as 0.0. With the shipped settings, a first ban without it returns `awaiting_corroboration` with a `reason` and null `mitigation_id` |
-| `top_dst_ports` | array | no | Destination ports in detector priority order. The event keeps the list as sent. See [destination ports and splitting](#destination-ports-and-splitting) for service filtering, limits and omissions |
+| `top_dst_ports` | array | no | Destination ports in detector priority order. The event keeps the list as sent. `0` reports fragments or unknown ports, never a rule port. See [destination ports and splitting](#destination-ports-and-splitting) for service filtering, limits and omissions |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
 | `event_id` | string | no | External event ID. A ban's ID deduplicates retries and replays per source. An unban's ID identifies the unban: a resend of an ID the source already sent on the same POP reuses that unban's targets |
@@ -531,16 +535,26 @@ For a detector ban whose selected playbook step is an explicit destination
 action (`discard` or `police`, not a multi-rule `rules` step), destination
 ports are selected and split across rules:
 
-1. Intersect the reported `top_dst_ports` with the service's
+1. Remove port 0 from `top_dst_ports` before any other step. Port 0 was
+   reported (fragments or unknown ports), not a destination port. It uses no
+   slot, is not filtered or reported as disallowed, and never appears in a
+   rule. A report containing only 0 behaves like a report with no reported
+   ports: a UDP police step matches protocol only. A selected host discard
+   step without ports is refused with `destination_ports_required`; a prefix
+   discard requires destination ports at selection, so `[0]` skips it and,
+   without another matching playbook, no playbook is selected. When an event
+   is stored, it keeps the reported list, including 0; the preview sample does
+   too.
+2. Intersect the remaining reported destination ports with the service's
    [allowed ports](configuration.md#allowed-ports) for the protocol. An omitted
    or empty service list leaves them unchanged. If a nonempty report has no
    allowed port, the event is refused with the existing `NoAllowedPorts`
    guardrail; missing event ports are never supplied by the service.
-2. Walk the eligible ports in reported order and keep the first eight distinct
+3. Walk the eligible ports in reported order and keep the first eight distinct
    ports. Repeats and service-denied ports do not consume a slot and are not
    listed as omitted. Eligible distinct ports after the first eight are omitted
    by policy.
-3. Sort the selected ports ascending and pack them left to right into
+4. Sort the selected ports ascending and pack them left to right into
    consecutive nonempty chunks of at most `guardrails.max_ports` (default 5).
    After intersection, a `max_ports` of 0 refuses a nonempty destination list.
 
@@ -602,12 +616,16 @@ eligible ports exceeded the policy cap, the event can show:
   error. The rule may exist. Check the active mitigations before acting.
   An admitted rule with `announcement_outcome: "unconfirmed"` has no
   admission gap: the speaker did not confirm the announcement.
+- `port_zero_reported` is `true` when Port 0 was reported (fragments or
+  unknown ports) and the evaluated rules match destination ports, which cannot
+  cover non-first fragments. It is
+  omitted when false.
 
-All three lists preserve detector order and keep only the first occurrence
-of each port. Three empty lists mean no recorded gaps in the evaluated destination
-rules, not proof of router enforcement. The field is `null` when coverage
-was not recorded. This includes older events, events that never reached
-admission and events whose rules match no destination ports. A detector
+The three lists preserve detector order and keep only the first occurrence
+of each port. Empty lists with `port_zero_reported` absent mean no recorded gaps
+in the evaluated destination rules, not proof of router enforcement. The field
+is `null` when coverage was not recorded. This includes older events, events
+that never reached admission and events whose rules match no destination ports. A detector
 can report ports even when a `rules` step or blackhole ignores them.
 A retry that fails before admission replaces earlier coverage with `null`
 when it updates the outcome and reason. Older controllers omit the field.
@@ -1290,7 +1308,8 @@ For a refused or failed event it carries the ranked error and any
 policy omissions, even though the error response has no `warning`.
 
 `port_coverage` records [destination admission gaps](#destination-ports-and-splitting)
-as `omitted`, `refused` and `unknown` port lists, or `null` when not recorded.
+as `omitted`, `refused` and `unknown` port lists and the optional
+`port_zero_reported` flag, or `null` when not recorded.
 The same field appears in [IP history](#ip-history) and the duplicate ban's
 `409` response under `event_outcome`.
 

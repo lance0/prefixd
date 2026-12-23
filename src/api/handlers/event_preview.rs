@@ -175,6 +175,10 @@ struct PolicyPreview {
     disallowed_dst_ports: Vec<u16>,
     /// `udp` or `tcp`: the `allowed_ports` list that removed them. Null when the list is empty.
     disallowed_protocol: Option<&'static str>,
+    /// Port 0 was reported (fragments or unknown ports) and the rules match
+    /// destination ports, which cannot cover non-first fragments.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    port_zero_reported: bool,
     correlation_enabled: bool,
     corroborating_only: bool,
     thresholds: Option<PlaybookCorrelationOverride>,
@@ -196,6 +200,10 @@ struct ObservedPreview {
     thresholds: PlaybookCorrelationOverride,
     rules: Vec<PreviewRule>,
     omitted_dst_ports: Vec<u16>,
+    /// Port 0 was reported (fragments or unknown ports) to the observing
+    /// playbook and its destination-port rules cannot cover non-first fragments.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    port_zero_reported: bool,
 }
 
 fn thresholds(
@@ -498,12 +506,14 @@ async fn explain(
             thresholds: thresholds(&correlation, found.playbook.correlation.as_ref()),
             rules: Vec::new(),
             omitted_dst_ports: Vec::new(),
+            port_zero_reported: false,
         };
         match found.result {
             Ok(mut decision) if decision.intents.len() <= room => {
                 room -= decision.intents.len();
                 observed.status = "selected";
                 observed.omitted_dst_ports = std::mem::take(&mut decision.omitted_dst_ports);
+                observed.port_zero_reported = decision.port_zero_reported;
                 observed.rules = check_rules(settings, &event, decision);
             }
             result if result.is_ok() || found.too_large => observed.status = "too_large",
@@ -526,6 +536,7 @@ async fn explain(
     };
     let scoped = policy::apply_default_scope(settings, &event, Some(&mut decision));
     policy.omitted_dst_ports = std::mem::take(&mut decision.omitted_dst_ports);
+    policy.port_zero_reported = decision.port_zero_reported;
     policy.rules = match scoped {
         Ok(_) => {
             policy.status = "selected";

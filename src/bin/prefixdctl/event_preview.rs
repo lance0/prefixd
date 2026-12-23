@@ -39,6 +39,8 @@ struct Policy {
     #[serde(default)]
     disallowed_dst_ports: Vec<u16>,
     disallowed_protocol: Option<String>,
+    #[serde(default)]
+    port_zero_reported: bool,
     correlation_enabled: bool,
     corroborating_only: bool,
     thresholds: Option<Value>,
@@ -297,6 +299,12 @@ impl Report {
                 out,
                 "\nPorts not allowed{protocol} by this service's inventory: {}",
                 list(&policy.disallowed_dst_ports)
+            );
+        }
+        if policy.port_zero_reported {
+            let _ = writeln!(
+                out,
+                "\nPort 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments."
             );
         }
         if policy.code.as_deref() == Some("no_allowed_ports") {

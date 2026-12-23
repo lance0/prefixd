@@ -93,12 +93,13 @@ describe("event outcomes", () => {
   })
 
   it.each(["safelisted", "guardrail_rejected", "conflict"] as const)("keeps %s port refusals in the detail only", async outcome => {
-    const events = [{ ...rows[1], outcome, port_coverage: { omitted: [], refused: [53], unknown: [] } }]
+    const events = [{ ...rows[1], outcome, port_coverage: { omitted: [], refused: [53], unknown: [], port_zero_reported: true } }]
     controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))
     renderEvents()
     const panel = await openReport(rows[1].event_id)
     expect(rowOf(rows[1].event_id)).not.toHaveTextContent(/ports/)
     expect(panel.getByText("Refused: 53")).toBeVisible()
+    expect(panel.getByText("Port 0 was reported (fragments or unknown ports).")).toBeVisible()
   })
 
   it("shows why each event did or did not mitigate", async () => {

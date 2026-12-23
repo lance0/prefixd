@@ -2329,9 +2329,10 @@ fn destination_coverage(
     }
     let mut gaps = Box::new(PortCoverage {
         omitted,
+        port_zero_reported: reported.contains(&0),
         ..Default::default()
     });
-    if errors.is_empty() && gaps.omitted.is_empty() {
+    if errors.is_empty() && gaps.omitted.is_empty() && !gaps.port_zero_reported {
         return (Some(gaps), None);
     }
     let mut notice = admitted.then(|| String::from("destination ports: "));
@@ -2364,6 +2365,14 @@ fn destination_coverage(
             write!(text, "{status} {ports:?}").expect("writing to a String cannot fail");
         }
     }
+    if gaps.port_zero_reported
+        && let Some(text) = &mut notice
+    {
+        if !text.ends_with(": ") {
+            text.push_str("; ");
+        }
+        text.push_str(PORT_ZERO_NOTICE);
+    }
     // Chunks contain distinct ports, at most eight across both lists. Move
     // each first report into place without changing the canonical warning.
     for group in [&mut gaps.refused, &mut gaps.unknown] {
@@ -2379,6 +2388,17 @@ fn destination_coverage(
         }
     }
     (Some(gaps), notice)
+}
+
+const PORT_ZERO_NOTICE: &str = "Port 0 was reported (fragments or unknown ports); destination-port rules do not cover non-first fragments";
+
+fn append_port_zero_gap(reason: &mut String, port_zero_reported: bool) {
+    if port_zero_reported {
+        if !reason.is_empty() {
+            reason.push_str("; ");
+        }
+        reason.push_str(PORT_ZERO_NOTICE);
+    }
 }
 
 fn append_omitted_ports(reason: &mut String, omitted: &[u16]) {
@@ -3648,6 +3668,10 @@ async fn admit_ban(
         if let Some(gaps) = port_coverage {
             let mut record = EventOutcomeRecord::from_error(&error, Vec::new());
             append_omitted_ports(record.outcome_reason.get_or_insert_default(), &gaps.omitted);
+            append_port_zero_gap(
+                record.outcome_reason.get_or_insert_default(),
+                gaps.port_zero_reported,
+            );
             record.port_coverage = Some(gaps);
             trace.outcome = Some(record);
         }
@@ -4145,7 +4169,9 @@ fn finish_renewed_ban(
         reason: None,
         announcement_outcome: None,
     });
-    let (coverage, notice) = destination_coverage(&response.rules, &[], &[], omitted, true);
+    let event_ports = event.top_dst_ports();
+    let (coverage, notice) =
+        destination_coverage(&response.rules, &[], &event_ports, omitted, true);
     let mut record =
         EventOutcomeRecord::new(outcome, Some(reason.clone()), vec![rule.mitigation_id]);
     if let (Some(mut notice), Some(gaps)) = (notice, &coverage) {
