@@ -9,7 +9,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::future::Future;
 use std::pin::Pin;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use testcontainers::{ContainerAsync, ImageExt, runners::AsyncRunner};
@@ -43,7 +43,7 @@ pub type MigrateTemplate = fn(&str) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
 struct SharedServer {
     _container: ContainerAsync<Postgres>,
-    _watch_stdin: Option<ChildStdin>,
+    _watch: Option<Child>,
     base_url: String,
     copy_lock: tokio::sync::Mutex<()>,
 }
@@ -82,7 +82,7 @@ async fn start_shared_server(migrate: MigrateTemplate) -> SharedServer {
         .await
         .expect("Failed to start Postgres container");
     let container_id = container.id().to_string();
-    let watch_stdin = watch_container(&container_id);
+    let watch = watch_container(&container_id);
     let host = container.get_host().await.expect("Failed to get host");
     let port = container
         .get_host_port_ipv4(5432)
@@ -102,7 +102,7 @@ async fn start_shared_server(migrate: MigrateTemplate) -> SharedServer {
     migrate(&format!("{base_url}/{TEMPLATE_DATABASE}")).await;
     SharedServer {
         _container: container,
-        _watch_stdin: watch_stdin,
+        _watch: watch,
         base_url,
         copy_lock: tokio::sync::Mutex::new(()),
     }
@@ -116,15 +116,38 @@ async fn connect_admin(base_url: &str) -> Result<PgPool, sqlx::Error> {
         .await
 }
 
+fn keep_containers() -> bool {
+    std::env::var("TESTCONTAINERS_COMMAND")
+        .ok()
+        .is_some_and(|command| command.eq_ignore_ascii_case("keep"))
+}
+
 /// Remove the static server when the test program exits, including a panic,
 /// Ctrl-C or SIGKILL, since Rust does not run Drop for statics. The pipe stays
 /// open until this process exits; its EOF releases the detached shell.
-fn watch_container(container_id: &str) -> Option<ChildStdin> {
-    if std::env::var("TESTCONTAINERS_COMMAND")
-        .ok()
-        .is_some_and(|command| command.eq_ignore_ascii_case("keep"))
-    {
+fn watch_container(container_id: &str) -> Option<Child> {
+    if keep_containers() {
         return None;
+    }
+    let inspect = Command::new("docker")
+        .args(["inspect", "--format", "{{.Id}}", container_id])
+        .output()
+        .unwrap_or_else(|error| {
+            panic!(
+                "failed to run docker inspect for PostgreSQL container {container_id} before starting cleanup watcher: {error}"
+            )
+        });
+    if !inspect.status.success() {
+        panic!(
+            "docker cannot inspect PostgreSQL container {container_id} before starting cleanup watcher: {}",
+            String::from_utf8_lossy(&inspect.stderr).trim()
+        );
+    }
+    if String::from_utf8_lossy(&inspect.stdout).trim() != container_id {
+        panic!(
+            "docker inspect returned an unexpected container id for {container_id}: {}",
+            String::from_utf8_lossy(&inspect.stdout).trim()
+        );
     }
     let script = "id=$1; cat >/dev/null; docker rm -f \"$id\" >/dev/null 2>&1 || true";
     let mut command = Command::new("sh");
@@ -138,13 +161,10 @@ fn watch_container(container_id: &str) -> Option<ChildStdin> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    match command.spawn() {
-        Ok(mut child) => child.stdin.take(),
-        Err(error) => {
-            eprintln!("failed to start PostgreSQL container cleanup: {error}");
-            None
-        }
-    }
+    let child = command.spawn().unwrap_or_else(|error| {
+        panic!("failed to start PostgreSQL container cleanup watcher for {container_id}: {error}")
+    });
+    Some(child)
 }
 
 pub struct SharedDatabase {
@@ -161,6 +181,9 @@ impl SharedDatabase {
 
 impl Drop for SharedDatabase {
     fn drop(&mut self) {
+        if keep_containers() {
+            return;
+        }
         let base_url = self.base_url.clone();
         let name = self.name.clone();
         let dropped = std::thread::Builder::new()
