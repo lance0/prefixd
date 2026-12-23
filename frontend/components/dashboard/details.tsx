@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useEffectEvent, useRef, useState, type ComponentType, type HTMLAttributes, type ReactNode } from "react"
+import { createContext, use, useEffect, useEffectEvent, useRef, useState, type ComponentType, type HTMLAttributes, type ReactNode } from "react"
 import Link from "next/link"
 import { Check, CircleDashed, Copy, Maximize2, X, type LucideIcon } from "lucide-react"
 import { ErrorState } from "@/components/dashboard/states"
@@ -36,6 +36,9 @@ export interface PanelProps {
   onClose: () => void
 }
 
+/** False for a page that stays mounted with its draft while another one is open. The address then selects an item of the other one. */
+export const PageIsShown = createContext(true)
+
 interface WithDetailsProps extends Omit<HTMLAttributes<HTMLDivElement>, "id" | "onSelect"> {
   /** The selected item. Items carry their ID in `data-item`. */
   id: string | null
@@ -55,7 +58,9 @@ interface WithDetailsProps extends Omit<HTMLAttributes<HTMLDivElement>, "id" | "
  * in a sheet. J and K go through the items, Enter opens the page of one, and
  * Escape closes the details and gives the focus back.
  */
-export function WithDetails({ id, onSelect, panel, onOpenPage, onOtherKey, isWide: isAlwaysWide = false, className, children, ...props }: WithDetailsProps) {
+export function WithDetails({ id, onSelect, panel: ownPanel, onOpenPage, onOtherKey, isWide: isAlwaysWide = false, className, children, ...props }: WithDetailsProps) {
+  const isShown = use(PageIsShown)
+  const panel = isShown ? ownPanel : null
   const isWide = useMedia("(min-width: 1280px)")
   const isPhone = useMedia("(max-width: 639px)")
   const popup = useRef<HTMLDivElement>(null)
@@ -74,7 +79,7 @@ export function WithDetails({ id, onSelect, panel, onOpenPage, onOtherKey, isWid
   const onKey = useEffectEvent((event: KeyboardEvent) => {
     const { target, key } = event
 
-    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
+    if (!isShown || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
 
     if (!(target instanceof HTMLElement) || target.closest("input, textarea, select, [contenteditable]") || document.querySelector(OTHER_LAYER)) return
 
@@ -242,6 +247,16 @@ export function CopyButton({ text, label }: { text: string; label: string }) {
     <button type="button" onClick={() => { void copy() }} aria-label={label} title={label} className="-my-1 inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground max-md:-my-2 max-md:size-9">
       {isCopied ? <Check aria-hidden="true" className="size-3.5 text-success" /> : <Copy aria-hidden="true" className="size-3.5" />}
     </button>
+  )
+}
+
+/** A path or an address of the web. It breaks only before its slashes. */
+export function Path({ label, children }: { label: string; children: string }) {
+  return (
+    <span className="flex items-start gap-1">
+      <span className="min-w-0 font-mono text-xs leading-5">{children.split(/(?<=[^/])(?=\/)/).map((part, index) => <span key={`${index}${part}`} className="inline-block max-w-full wrap-anywhere">{part}</span>)}</span>
+      <CopyButton text={children} label={label} />
+    </span>
   )
 }
 

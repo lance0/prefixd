@@ -55,7 +55,8 @@ describe("signal groups, now under History", () => {
   it("are no tab of the old page any more", async () => {
     renderApp(<CorrelationPage />, { url: "/correlation" })
     await settle()
-    expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Signals", "Cache", "Configuration"])
+    expect(screen.queryAllByRole("tab")).toEqual([])
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Detectors")
   })
 })
 
@@ -65,7 +66,7 @@ describe("the configuration page", () => {
     controller.route("GET", "/v1/config/alerting", () => json({ destinations: [], events: [], revision: "a" }))
     renderApp(<ConfigPage />, { url: "/config?tab=alerting" })
     await settle()
-    expect(screen.getByText("No alert destinations configured")).toBeVisible()
+    expect(screen.getByText("No alerts are sent")).toBeVisible()
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Alerts")
     expect(screen.getByRole("button", { name: "Reload" })).toBeVisible()
     expect(screen.queryByRole("list", { name: /^Playbooks/ })).not.toBeInTheDocument()

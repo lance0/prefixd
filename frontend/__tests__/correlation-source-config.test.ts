@@ -1,7 +1,7 @@
 // @vitest-environment node
 
 import { describe, expect, it } from "vitest"
-import { validateSourceConfig } from "@/components/dashboard/correlation/config-tab"
+import { validateSourceConfig } from "@/components/dashboard/correlation/source-dialog"
 import type { SourceConfig } from "@/lib/api"
 
 function base(overrides: Partial<SourceConfig> = {}): SourceConfig {

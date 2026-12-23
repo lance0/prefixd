@@ -4,6 +4,7 @@ import { useState, type ReactNode } from "react"
 import { useSWRConfig } from "swr"
 import { Loader2, RefreshCw } from "lucide-react"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
+import { PageIsShown } from "@/components/dashboard/details"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { PlaybooksView, TestButton } from "@/components/dashboard/playbook-list"
 import { usePlaybookTest } from "@/components/dashboard/playbook-test"
@@ -96,36 +97,36 @@ export default function ConfigPage() {
   const retry = () => { void mutate() }
   const hasPlaybooks = view === "playbooks"
 
-  const header = (actions?: ReactNode) => (
+  const header = (title: string, note: string, actions?: ReactNode) => (
     <div className="space-y-2">
-      <PageHeader title="Playbooks" note="What prefixd does about an attack. The first enforced playbook that matches a report answers it." actions={<>{reload.button}{actions}</>} />
+      <PageHeader title={title} note={note} actions={<>{reload.button}{actions}</>} />
       {reload.result}
     </div>
   )
+
+  const playbooksHeader = (actions?: ReactNode) => header("Playbooks", "What prefixd does about an attack. The first enforced playbook that matches a report answers it.", actions)
 
   return (
     <>
       {reload.dialog}
       {hasPlaybooks || playbooksDirty ? (
-        <div hidden={!hasPlaybooks}>
+        <PageIsShown value={hasPlaybooks}><div hidden={!hasPlaybooks}>
           {data && canEditPlaybooks ? (
-            <PlaybookWorkspace data={data} response={playbooks} view={playbookView} onViewChange={setPlaybookView} onDirtyChange={setPlaybooksDirty} isShown={hasPlaybooks} header={header} />
-          ) : data ? <LoadedPlaybooks data={data} error={error} onRetry={retry} header={header} /> : (
+            <PlaybookWorkspace data={data} response={playbooks} view={playbookView} onViewChange={setPlaybookView} onDirtyChange={setPlaybooksDirty} isShown={hasPlaybooks} header={playbooksHeader} />
+          ) : data ? <LoadedPlaybooks data={data} error={error} onRetry={retry} header={playbooksHeader} /> : (
             <div className="space-y-4">
-              {header()}
+              {playbooksHeader()}
               <Card className="px-4 py-0">
                 {error ? <ErrorState title="Unable to load playbooks" detail={apiErrorMessage(error, "The controller still uses the ones it has.")} onRetry={retry} /> : <LoadingRows label="Loading playbooks" />}
               </Card>
             </div>
           )}
-        </div>
+        </div></PageIsShown>
       ) : null}
       {!hasPlaybooks || alertingDirty ? (
-        <div hidden={hasPlaybooks} className="space-y-4">
-          <PageHeader title="Alerts" note="Where prefixd sends news about rules, and which news." actions={reload.button} />
-          {reload.result}
-          <AlertingConfigPanel onDirtyChange={setAlertingDirty} />
-        </div>
+        <PageIsShown value={!hasPlaybooks}><div hidden={hasPlaybooks}>
+          <AlertingConfigPanel onDirtyChange={setAlertingDirty} header={(actions) => header("Alerts", "Where prefixd sends its news, and which news.", actions)} />
+        </div></PageIsShown>
       ) : null}
     </>
   )

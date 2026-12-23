@@ -5,15 +5,23 @@ import { beforeEach, describe, expect, it } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
 import { AlertingConfigPanel } from "@/components/dashboard/alerting-config-panel"
 import { Version } from "@/components/dashboard/config-alerts"
-import { ConfigTab } from "@/components/dashboard/correlation/config-tab"
-import { WebhookAdaptersEditor } from "@/components/dashboard/correlation/webhook-adapters"
 import type { AlertingDestination, ConfigPlaybook, CorrelationConfig, WebhookAdapter } from "@/lib/api"
 import { alertingReview, correlationReview, playbookReview, sameConfigValue } from "@/lib/config-change-review"
 import { confirmSaveReview, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
+import { detectorsPage, inDetails } from "./support/config-drafts"
+import { editCommonNews, editDestination, openDestination, serveDetectorReads } from "./support/detectors"
 import { windowWidth } from "./support/list-page"
 import { editPlaybook, findPlaybooks } from "./support/playbook-editor"
 
 const controller = useFakeController()
+
+beforeEach(() => serveDetectorReads(controller))
+
+function renderAlerts() {
+  windowWidth(1440)
+  renderApp(<AlertingConfigPanel />, { url: "/config?tab=alerting" })
+}
+
 const PLAYBOOKS = "/v1/config/playbooks"
 const ALERTING = "/v1/config/alerting"
 const CORRELATION = "/v1/config/correlation"
@@ -201,11 +209,10 @@ describe("the review dialog shows the request body", () => {
 
       return json({ destinations: put.destinations, events: put.events, revision: "rev-2" })
     })
-    renderApp(<AlertingConfigPanel />)
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit Slack destination 1" }))
+    renderAlerts()
+    await editDestination("slack-1")
     fireEvent.change(screen.getByLabelText("Channel (legacy only)"), { target: { value: "#new" } })
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
 
     await screen.findByRole("dialog", { name: "Review configuration changes" })
     const shown = shownAfter()
@@ -225,8 +232,9 @@ describe("the review dialog shows the request body", () => {
 
       return json({ config: put.config, loaded_at: "2026-12-22T08:01:00Z", revision: "rev-2" })
     })
-    renderApp(<ConfigTab />, { url: "/correlation?tab=config" })
-    fireEvent.change(await screen.findByLabelText("Window (seconds)"), { target: { value: "111" } })
+    detectorsPage()
+    fireEvent.click(await screen.findByRole("button", { name: "Change when detectors agree" }))
+    fireEvent.change(screen.getByLabelText("Time (seconds)"), { target: { value: "111" } })
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
 
     await screen.findByRole("dialog", { name: "Review configuration changes" })
@@ -260,10 +268,10 @@ describe("stable destination and adapter pairing", () => {
 
       return json({ destinations: put.destinations, events: put.events, revision: "rev-2" })
     })
-    renderApp(<AlertingConfigPanel />)
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
+    renderAlerts()
+    await openDestination("slack-1")
     fireEvent.click(screen.getByRole("button", { name: "Remove Slack destination 1" }))
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
     const summary = within(dialog).getByRole("region", { name: "Summary of changes" })
 
@@ -283,12 +291,11 @@ describe("stable destination and adapter pairing", () => {
     const second = { type: "slack" as const, webhook_url: "second-old-secret", channel: "#second" }
 
     controller.route("GET", ALERTING, () => json({ destinations: [first, second], events: [], revision: "rev-1" }))
-    renderApp(<AlertingConfigPanel />)
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("button", { name: "Edit Slack destination 1" }))
+    renderAlerts()
+    await editDestination("slack-1")
     fireEvent.change(screen.getByLabelText("Channel (legacy only)"), { target: { value: "#renamed" } })
     fireEvent.click(screen.getByRole("button", { name: "Done" }))
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
     const summary = within(dialog).getByRole("region", { name: "Summary of changes" })
 
@@ -321,9 +328,8 @@ describe("stable destination and adapter pairing", () => {
     const config = { ...correlation(), webhook_adapters: [first, second] }
 
     controller.route("GET", CORRELATION, () => json({ config, loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
-    renderApp(<WebhookAdaptersEditor />)
-    const removeButtons = await screen.findAllByRole("button", { name: "Remove adapter" })
-    fireEvent.click(removeButtons[0])
+    detectorsPage()
+    await inDetails("first", "Remove")
     const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
 
     expect(within(dialog).getByRole("region", { name: "Summary of changes" })).toHaveTextContent('Webhook adapter "first" removed.')
@@ -353,18 +359,18 @@ describe("no-change notices inside edit dialogs", () => {
   })
 
   it("announces no changes inside the source edit dialog", async () => {
-    renderApp(<ConfigTab />, { url: "/correlation?tab=config" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    const dialog = await screen.findByRole("dialog", { name: "Edit source: fastnetmon" })
+    detectorsPage()
+    await inDetails("fastnetmon", "Edit")
+    const dialog = await screen.findByRole("dialog", { name: "Edit fastnetmon" })
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
     expect(within(dialog).getByRole("status")).toHaveTextContent("No changes to save.")
     expect(controller.calls("PUT", CORRELATION)).toHaveLength(0)
   })
 
   it("announces no changes inside the adapter edit dialog", async () => {
-    renderApp(<ConfigTab />, { url: "/correlation?tab=config" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit adapter" }))
-    const dialog = await screen.findByRole("dialog", { name: "Edit radware" })
+    detectorsPage()
+    await inDetails("radware", "Edit webhook")
+    const dialog = await screen.findByRole("dialog", { name: "Edit webhook radware" })
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }))
     expect(within(dialog).getByRole("status")).toHaveTextContent("No changes to save.")
     expect(controller.calls("PUT", CORRELATION)).toHaveLength(0)
@@ -535,11 +541,10 @@ describe("secrets in the review", () => {
 
       return json({ destinations: put.destinations, events: [], revision: "rev-2" })
     })
-    renderApp(<AlertingConfigPanel />)
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    fireEvent.click(screen.getByRole("button", { name: `Edit ${type} destination 1` }))
+    renderAlerts()
+    await editDestination(`${destination.type}-1`)
     fireEvent.change(screen.getByLabelText(field, { exact: true }), { target: { value: newSecret } })
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     const dialog = await screen.findByRole("dialog", { name: "Review configuration changes" })
 
     expect(dialog).toHaveTextContent("changed")
@@ -615,13 +620,14 @@ describe("the dialog follows the draft", () => {
 
   it("closes on an edit and keeps the correlation draft", async () => {
     controller.route("GET", CORRELATION, () => json({ config: correlation(), loaded_at: "2026-12-22T08:00:00Z", revision: "rev-1" }))
-    renderApp(<ConfigTab />, { url: "/correlation?tab=config" })
-    const windowField = await screen.findByLabelText("Window (seconds)")
+    detectorsPage()
+    fireEvent.click(await screen.findByRole("button", { name: "Change when detectors agree" }))
+    const windowField = screen.getByLabelText("Time (seconds)")
     fireEvent.change(windowField, { target: { value: "111" } })
     fireEvent.click(screen.getByRole("button", { name: "Save" }))
-    await screen.findByRole("dialog")
+    await screen.findByRole("dialog", { name: "Review configuration changes" })
     fireEvent.change(windowField, { target: { value: "222" } })
-    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Review configuration changes" })).not.toBeInTheDocument())
     expect(windowField).toHaveValue(222)
     expect(controller.calls("PUT", CORRELATION)).toHaveLength(0)
   })
@@ -636,14 +642,13 @@ describe("the dialog follows the draft", () => {
     windowWidth(1440)
     renderApp(<ConfigPage />, { url: "/config?tab=alerting" })
     const reload = await screen.findByRole("button", { name: "Reload" })
-    fireEvent.click(await screen.findByRole("button", { name: "Edit" }))
-    const created = screen.getByRole("checkbox", { name: "mitigation.created" })
+    const created = (await editCommonNews()).getByRole("checkbox", { name: /mitigation\.created/ })
     fireEvent.click(created)
-    fireEvent.click(screen.getByRole("button", { name: "Save" }))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     await screen.findByRole("dialog")
     fireEvent.click(reload)
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
-    expect(screen.getByRole("checkbox", { name: "mitigation.created" })).toBeChecked()
+    expect(screen.getByRole("checkbox", { name: /mitigation\.created/ })).toBeChecked()
     expect(controller.calls("PUT", ALERTING)).toHaveLength(0)
   })
 })
