@@ -193,7 +193,7 @@ operator token as Operator; a Viewer needs a session. The bootstrap
 
 | Command | Minimum access |
 |---------|----------------|
-| `status`, `peers`, `doctor`, `inventory coverage`, `speaker list-routes`, `mitigations list`, `mitigations get`, `events list`, `signal-groups list`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`, `diversions get`, `update verify` | Viewer |
+| `status`, `peers`, `doctor`, `inventory coverage`, `speaker list-routes`, `mitigations list`, `mitigations get`, `events list`, `events show`, `signal-groups list`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`, `diversions get`, `update verify` | Viewer |
 | `mitigations preview`, `mitigations extend`, `mitigations withdraw`, `events preview`, `audit list` | Operator |
 | `mitigations create` | Operator for a global or VPN destination rule; Admin for `--source-only` |
 | `safelist add`, `safelist remove`, `reload`, `scrubbers arm`, `diversions preview`, `diversions create`, `diversions withdraw` | Admin |
@@ -1031,6 +1031,77 @@ prefixdctl events list --limit 2
 [event outcomes](api.md#list-events). `--search` finds part of an IP address or
 event ID. For an unban, `REASON` also names the rules it kept, as
 `kept <id>`. With `-f json` they are in `kept_mitigation_ids`.
+
+### Show an Event
+
+`events show <id>` reads one event and the attack it opened with
+`GET /v1/events/{id}` in one request. It changes nothing.
+
+```bash
+prefixdctl events show 550e8400-e29b-41d4-a716-446655440000
+```
+
+```text
+Event ID:          550e8400-e29b-41d4-a716-446655440000
+External ID:       fm-evt-1234
+Source:            fastnetmon
+Victim IP:         203.0.113.10
+Vector:            udp_flood
+Protocol:          17
+Action:            ban
+Event time:        2026-01-18T10:29:58Z
+Ingested:          2026-01-18T10:30:00Z
+Confidence:        0.95
+Bps:               1200000000
+Pps:               800000
+Destination ports: [53,123]
+Outcome:           mitigated
+Reason:            -
+Mitigation IDs:    660e8400-e29b-41d4-a716-446655440001
+
+Attack:            open, coverage all
+Rules live:        1
+Rules refused:     0
+Next rule ends:    2026-01-18T10:32:00Z
+Closes at:         2026-01-18T16:30:00Z
+
+Live rules:
+MITIGATION_ID                         ACTION    EXPIRES_AT                    AUTOMATIC_STOP_AT             RENEWAL_BLOCKED_REASON
+------------------------------------------------------------------------------------------------------------------------
+660e8400-e29b-41d4-a716-446655440001  police    2026-01-18T10:32:00Z          2026-01-18T16:30:00Z          -
+Rules are controller intent, not proof of router enforcement.
+```
+
+Both times are UTC. `EXPIRES_AT` is the rule's current deadline.
+`AUTOMATIC_STOP_AT` is the stop renewal holds the rule to: the capped stop of
+the winning attack while a rule can still be renewed, or the rule's actual
+expiry when nothing can move it. `RENEWAL_BLOCKED_REASON` is `-` when nothing
+blocks renewal, including while waiting for half the TTL and on the normal last
+step. Otherwise it is one of:
+
+| Reason | What blocks renewal |
+|--------|---------------------|
+| `blackhole` | Blackhole rules are not renewed |
+| `withdrawal_waiting` | An unban is waiting for the hold deadline |
+| `paused` | Automation is paused |
+| `safelisted` | A safelist entry covers the victim |
+| `ownership_conflict` | Another rule owns it, or ownership is ambiguous |
+| `policy_changed` | Current policy no longer selects the rule |
+| `no_renewing_attack` | No open attack can renew it |
+| `limit_reached` | The maximum-age or lifetime limit stops it |
+
+The attack counts every rule that holds it, not only the up-to-20 live rules
+listed on the page. When more exist, the output says `Showing N of M live
+rules.` and `Rules live` gives the total. An attack with no live rule prints
+`Live rules: none`; an event that opened no attack at this POP, or whose ban is
+still being answered, prints `-` on its `Attack:` line. A dry-run event labels
+the outcome `dry run; nothing sent`.
+
+With `-f json` the command prints the controller's whole event object unchanged,
+including `attack.rules[].automatic_stop_at` and
+`attack.rules[].renewal_blocked_reason`. List pages do not include those two
+fields. Rules shown here and their times are controller intent, not proof of
+router enforcement.
 
 ### Preview an Event
 

@@ -36,12 +36,27 @@ impl Repository {
         if ids.is_empty() {
             return Ok((now, Vec::new()));
         }
+        Ok((
+            now,
+            Self::linked_bans(&mut db, settings, now, &ids, Some(&windows.sources)).await?,
+        ))
+    }
+
+    pub(super) async fn linked_bans(
+        db: &mut ReadConnection,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        ids: &[Uuid],
+        sources: Option<&[String]>,
+    ) -> Result<Vec<AttackEvent>> {
         // PostgreSQL prices the correlated unban probe for every attack,
         // even though only links to due rules reach it. Compiling that plan
         // can consume most of a tick's statement budget. Never alter the pool
         // session: this setting ends with the bounded read transaction.
         if matches!(db, ReadConnection::ReadOnly(..)) {
-            sqlx::query("SET LOCAL jit = off").execute(&mut *db).await?;
+            sqlx::query("SET LOCAL jit = off")
+                .execute(&mut **db)
+                .await?;
         }
         let events = sqlx::query_as::<_, AttackEvent>(concat!(
             "SELECT e.event_id, e.external_event_id, e.source, ",
@@ -53,17 +68,18 @@ impl Repository {
                     e.ban_admission_pop, e.attack_mode
              FROM events e WHERE e.ban_admission_pop = $1 AND e.attack_mode = $2
                AND e.action = 'ban' AND e.outcome IN ('mitigated','extended','dry_run')
-               AND e.outcome_mitigation_ids && $4 AND e.source = ANY($5) AND ",
+               AND e.outcome_mitigation_ids && $4
+               AND ($5::text[] IS NULL OR e.source = ANY($5)) AND ",
             open_attack_sql!("$3")
         ))
         .bind(&settings.pop)
         .bind(settings.mode.as_str())
         .bind((now - crate::domain::AttackPolicy::max_age(settings)).to_sqlx())
-        .bind(&ids)
-        .bind(&windows.sources)
-        .fetch_all(&mut *db)
+        .bind(ids)
+        .bind(sources)
+        .fetch_all(&mut **db)
         .await?;
-        Ok((now, events))
+        Ok(events)
     }
 
     pub(super) async fn write_renewals(&self, batch: &RenewalBatch<'_>) -> Result<Vec<Mitigation>> {
@@ -183,7 +199,7 @@ impl Repository {
                      updated_at = greatest(w.t, m.updated_at + interval '1 microsecond')
                  FROM winner w WHERE m.mitigation_id = w.id
                    AND w.expires_at - w.t <= interval '0.5 second' * w.ttl
-                   AND w.deadline > w.expires_at AND w.deadline - w.t >= make_interval(secs => $12)
+                   AND w.deadline > w.expires_at AND w.ttl >= $12
                  RETURNING m.*"
             ))
             .bind(&settings.pop).bind(&ids).bind(settings.mode.as_str()).bind(&sources)

@@ -17,7 +17,7 @@ const aliases = {
   ScrubberState: "ProfileState", ScrubberReturnLeg: "ReturnLeg", DiversionMatch: "FlowSpecNlri",
   DiversionRule: "GuardedRule", DiversionRequest: "CreateDiversion", WithdrawalPending: "WithdrawalPendingResponse",
   BlackholeRoute: "BlackholeRouteResponse", Mitigation: "MitigationResponse", Event: "ListedEvent",
-  Attack: "AttackView", MitigationsResponse: "MitigationsListResponse", EventsResponse: "EventsListResponse",
+  Attack: "AttackView_AttackRule", MitigationsResponse: "MitigationsListResponse", EventsResponse: "EventsListResponse",
   ObservedTotals: "TotalsResponse", ObservedVersion: "PlaybookTotals", AuditEntry: "AuditListEntry",
   AuditResponse: "AuditListResponse", ConfigPlaybook: "Playbook", ConfigCustomer: "Customer",
   ConfigService: "Service", ConfigAsset: "Asset", AlertingDestination: "DestinationConfig",

@@ -23,7 +23,7 @@
 | webhook or Alertmanager senders | Check port arrays, source/size fields, event IDs, NULs and time formats; handle `paused`, `attack_already_ended`, `awaiting_corroboration` and retryable 503 responses; inspect `failed` on 200. [Check webhook port formats](#check-webhook-port-formats), [Late detector reports](#late-detector-reports), [Time text and input](#time-text-and-input) | Before, after |
 | own scripts that read exit codes, outcomes or times | Parse times instead of comparing their text; handle exit 4, 9 and 12, withdrawal `not_saved`/`unknown`/`pending`, `paused`, `attack_already_ended` and bulk `failed`/`pending`/`unknown` counts. [Time text and input](#time-text-and-input), [Withdrawal answers](#withdrawal-answers), [Review protection loss](#review-protection-loss) | Before, after |
 | API or configuration clients | Send configuration `revision` on every `PUT`; handle playbook `mode`, missing `policy_profile`, audit filters, account columns, typed errors and missing policy decisions. [Update configuration writers](#update-configuration-writers), [Update the API clients](#update-the-api-clients) | Before, after |
-| alert destinations with event filters | Add `event.not_owned`, `event.outgoing_only` and `attack.unprotected`; remove `mitigation.escalated` and review lists that become empty. [Uncovered address warnings](#uncovered-address-warnings), [Remove escalation filters](#remove-escalation-filters) | Before |
+| alert destinations with event filters | Add `event.not_owned`, `event.outgoing_only`, `attack.unprotected` and `attack.ending`; remove `mitigation.escalated` and review lists that become empty. [Uncovered address warnings](#uncovered-address-warnings), [Remove escalation filters](#remove-escalation-filters) | Before |
 | monitoring and alert rules | Update alert rules and log filters for health reasons, lease `estimate_lapsed`/`unknown`, `router_sessions`, timeout causes and read-abort counts. [Update monitoring](#update-monitoring), [Update lease state monitors](#update-lease-state-monitors) | After |
 | Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.89.1. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
 | GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; skip lease checks and verify namespace and routes. [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
@@ -525,7 +525,23 @@ attacks without a rule and alert on them. With a qualifying live detector
 FlowSpec rule, an open attack renews it at half TTL up to the action age or rule
 lifetime cap; other rules keep their TTL. An unban that closes a stored attack
 also stops an unfinished ban from creating a rule on retry, even if the
-detector sent a different ID for the unban or none.
+detector sent a different ID for the unban or none. `GET /v1/events/{id}` and
+`prefixdctl events show` show each live rule's automatic stop and any reason
+renewal is blocked. `attack.ending` is due when at most 15 minutes remain to the
+rule's automatic stop and at least half of the interval from its start has
+passed (`created_at`, or `updated_at` when renewal is blocked). A complete pass
+queues up to eight endings, earliest first. When the rule can still be extended,
+the warning names the live enforced FlowSpec rule and says to extend it by ID;
+the attack age does not cap an operator extension. A rule at
+`guardrails.max_lifetime_seconds`, a blackhole or a dry-run simulation cannot be
+extended, so its warning says what can be done after the rule stops. A final
+automatic renewal can be shorter than `timers.min_ttl_seconds` when the stop is
+closer; the minimum applies to the playbook TTL, new rules and operator
+extensions. `attack.unprotected` is independent of `attack.ending` and alert
+subscriptions: it reports an attack with no live rule, a partly refused attack
+and an `unknown` attack once for that state, whether or not it has a live rule
+or an ending warning was sent. The event detail's two fields are additive for
+API clients; list responses are unchanged.
 
 **Migration.** Migration 035 adds two nullable columns and one partial index to
 `events`, and the table `attack_ends`. It rewrites no rows, but it reads the table once to build the index
@@ -549,16 +565,18 @@ they have no key.
    [open attacks](../reference/configuration.md#open-attacks) for the refused
    sources.
 3. Run `prefixd --check`, then reload.
-4. Add `attack.unprotected` to each explicit alert `events` list that should
-   receive it. Destinations without a list receive it automatically.
+4. Add `attack.unprotected` and `attack.ending` to each explicit alert `events`
+   list that should receive them. Destinations without a list receive them
+   automatically.
 
 Only bans received after that open an attack. To turn it off, remove the key and
 reload; the open attacks of that source end at once.
 
-**Before downgrading**, remove `attack.unprotected` from both levels of the
-alerting configuration and from saved `muted_events`. Review any list that would
-become empty: it can widen delivery. Older versions ignore `reports_end` and
-`timers.open_attack_max_age_seconds` with a warning.
+**Before downgrading**, remove `attack.unprotected` and `attack.ending` from both
+levels of the alerting configuration and from saved `muted_events`. Review any
+list that would become empty: it can widen delivery. Older versions ignore
+`reports_end` and `timers.open_attack_max_age_seconds` with a warning, and do
+not return the event detail fields.
 
 ## Observed direction and migration 036
 

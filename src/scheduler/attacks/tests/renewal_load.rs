@@ -472,6 +472,64 @@ async fn advance(w: &World, millis: u64) {
     tokio::time::advance(Duration::from_millis(millis)).await;
 }
 
+#[tokio::test]
+async fn event_detail_with_three_hundred_holders() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_database, pool) = crate::db::turn_tests::postgres().await;
+    let w = controller(&pool, 60).await;
+    seed(&pool, &w, 999, 60, 0).await;
+    let (event, id): (Uuid, Uuid) = sqlx::query_as(
+        "SELECT triggering_event_id, mitigation_id FROM mitigations WHERE victim_ip='2001:db8::1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    // 1,000 originals, 299 extra holders on the first, 18,701 on the rest.
+    sqlx::query(
+        "WITH extra AS (
+        SELECT e, n FROM events e CROSS JOIN generate_series(1,299) n WHERE event_id=$1
+        UNION ALL
+        (SELECT e, n FROM events e CROSS JOIN generate_series(1,19) n WHERE event_id<>$1
+         ORDER BY n, event_id LIMIT 18701)
+    ) INSERT INTO events SELECT (jsonb_populate_record(e, jsonb_build_object(
+        'event_id', gen_random_uuid(), 'external_event_id', (e).external_event_id || '-' || n))).*
+        FROM extra",
+    )
+    .bind(event)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let latest: jiff_sqlx::Timestamp = sqlx::query_scalar(
+        "UPDATE events SET ingested_at = ingested_at + interval '5 seconds'
+         WHERE external_event_id='template-299' RETURNING ingested_at",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    w.advance(5);
+    let expected = latest.to_jiff() + SignedDuration::from_hours(6);
+    Db::sql(&pool, "ANALYZE events; ANALYZE mitigations").await;
+    let count: (i64,i64,i64) = sqlx::query_as("SELECT count(*), count(DISTINCT outcome_mitigation_ids[1]),
+        count(*) FILTER (WHERE outcome_mitigation_ids[1]=$1) FROM events WHERE attack_mode='enforced'")
+        .bind(id).fetch_one(&pool).await.unwrap();
+    assert_eq!(count, (20_000, 1_000, 300));
+    let path = format!("/v1/events/{event}");
+    let mut samples = Vec::new();
+    for _ in 0..11 {
+        let start = std::time::Instant::now();
+        let (status, body) = w.call("GET", &path, Value::Null).await;
+        samples.push(start.elapsed());
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["attack"]["rules"][0]["mitigation_id"], json!(id));
+        assert_eq!(
+            body["attack"]["rules"][0]["automatic_stop_at"],
+            json!(expected)
+        );
+    }
+    samples.sort_unstable();
+    println!("event detail median {:?}, samples {samples:?}", samples[5]);
+}
+
 /// The shipped playbook mix: 1,000 live rules, 20 bans each, actual actions,
 /// rates and TTLs. Both zero-candidate workloads stay unlocked; 100 renewable
 /// rules fit one locked turn, and all 1,000 renew in two turns of 500.
@@ -659,6 +717,24 @@ async fn postgres_a_locked_rule_is_skipped_without_waiting_and_renews_next_tick(
     let held = w.state.repo.get_mitigation(id).await.unwrap().unwrap();
     let (attempt, _, _) = measure(&w, 99).await;
     assert!(attempt < Duration::from_millis(500), "attempt: {attempt:?}");
+    // SKIP LOCKED says nothing about whether the holder can renew.
+    let path = format!("/v1/events/{}", held.triggering_event_id);
+    let (status, detail) =
+        tokio::time::timeout(Duration::from_secs(2), w.call("GET", &path, Value::Null))
+            .await
+            .unwrap();
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    let live = &detail["attack"]["rules"][0];
+    assert_eq!(live["mitigation_id"], json!(held.mitigation_id));
+    assert!(live.get("renewal_blocked_reason").is_none(), "{live}");
+    assert!(
+        live["automatic_stop_at"]
+            .as_str()
+            .unwrap()
+            .parse::<Timestamp>()
+            .unwrap()
+            > held.expires_at
+    );
     assert_eq!(
         w.state
             .repo

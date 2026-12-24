@@ -674,7 +674,24 @@ pub struct ListedEvent {
     /// Null for an event that opened no attack at this controller's POP, and
     /// for a ban that is still being answered.
     #[schema(required = true)]
-    attack: Option<AttackView>,
+    attack: Option<AttackView<crate::domain::AttackRule>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DetailedEvent {
+    #[serde(flatten)]
+    event: AttackEvent,
+    #[schema(required = true)]
+    attack: Option<AttackView<DetailedRule>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DetailedRule {
+    #[serde(flatten)]
+    rule: crate::domain::AttackRule,
+    automatic_stop_at: jiff::Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renewal_blocked_reason: Option<crate::domain::RenewalBlockedReason>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -4721,6 +4738,73 @@ pub async fn list_events(
         has_more,
     })
     .into_response())
+}
+
+/// Get one event by its controller-assigned UUID.
+#[utoipa::path(
+    get, path = "/v1/events/{id}", tag = "events",
+    params(("id" = Uuid, Path, description = "Event UUID, not the detector's external ID")),
+    responses(
+        (status = 200, description = "Event and local attack", body = DetailedEvent),
+        (status = 404, description = "Event not found", body = ErrorResponse)
+    )
+)]
+pub async fn get_event(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    Path(id): Path<Uuid>,
+) -> Result<Json<DetailedEvent>, AppError> {
+    require_auth(&principal).map_err(|status| AppError(auth_status_error(status)))?;
+    let event = state
+        .repo
+        .list_events_filtered(&crate::db::EventListParams {
+            ids: Some(vec![id]),
+            pagination: ListParams {
+                limit: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await?
+        .pop()
+        .ok_or_else(|| AppError(PrefixdError::NotFound("event not found".into())))?;
+    for _ in 0..2 {
+        let Some(view) = attack_views(&state, Some(&[id])).await?.remove(&id) else {
+            return Ok(Json(DetailedEvent {
+                event,
+                attack: None,
+            }));
+        };
+        let ids: Vec<_> = view.rules.iter().map(|r| r.mitigation_id).collect();
+        let outlook = crate::scheduler::rule_outlook(&state, ids).await?;
+        let rules = view
+            .rules
+            .into_iter()
+            .map(|rule| {
+                let decision = crate::scheduler::for_rule(&outlook, &rule)?.decision;
+                Some(DetailedRule {
+                    rule,
+                    automatic_stop_at: decision.stop,
+                    renewal_blocked_reason: decision.blocked,
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        // Only a changed link retries. Storage errors propagate directly.
+        let Some(rules) = rules else { continue };
+        let attack = Some(AttackView {
+            state: view.state,
+            coverage: view.coverage,
+            rules_refused: view.rules_refused,
+            rules_live: view.rules_live,
+            rule_expires_at: view.rule_expires_at,
+            rules,
+            closes_at: view.closes_at,
+            ended_at: view.ended_at,
+            ended_by: view.ended_by,
+        });
+        return Ok(Json(DetailedEvent { event, attack }));
+    }
+    Err(AppError(PrefixdError::StorageUnavailable))
 }
 
 /// The attacks that `events` opened, or with `None` every open one.

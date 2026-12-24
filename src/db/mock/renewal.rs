@@ -68,11 +68,24 @@ impl MockRepository {
         {
             return Err(PrefixdError::StorageUnavailable);
         }
+        Ok((
+            now,
+            self.linked_bans(settings, now, &ids, Some(&windows.sources)),
+        ))
+    }
+
+    pub(super) fn linked_bans(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        ids: &HashSet<Uuid>,
+        sources: Option<&[String]>,
+    ) -> Vec<AttackEvent> {
         let events = self.events.lock().unwrap();
         let attacks = self.attacks.lock().unwrap();
         let unbans = self.unban_replays.lock().unwrap();
-        let bans = Self::successful_bans(settings, now, &events, &attacks, &unbans)
-            .filter(|e| windows.sources.contains(&e.source))
+        Self::successful_bans(settings, now, &events, &attacks, &unbans)
+            .filter(|e| sources.is_none_or(|enabled| enabled.contains(&e.source)))
             .filter(|e| {
                 e.outcome
                     .outcome_mitigation_ids
@@ -80,8 +93,7 @@ impl MockRepository {
                     .any(|id| ids.contains(id))
             })
             .cloned()
-            .collect();
-        Ok((now, bans))
+            .collect()
     }
 
     pub(super) async fn write_renewals(&self, batch: &RenewalBatch<'_>) -> Result<Vec<Mitigation>> {

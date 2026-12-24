@@ -113,7 +113,7 @@ The runner requires a trace for each, so this list cannot go stale unnoticed.
 | Every rule ends | `EndsByStop` bounds each deadline. `RulesEnd`: when time goes on and the expiry check runs, every rule ends for good |
 | The result table of section 6 | `ResultTable` when the unban decides, `AsDecided` when its COMMIT lands |
 | The report that wrote a rule last keeps its TTL when an exact end of another report comes | `LastKeepsTTL`. An earlier report with a longer TTL can lose it |
-| A write never shortens a deadline and moves it enough | `NeverShorter`, `Paced`: by half a TTL, or to the stop. A deadline is at most one TTL away, so this limits the writes |
+| A write never shortens a deadline and moves it enough, and a renewal chooses a TTL at least the minimum | `NeverShorter`, `Paced`: by half a TTL, or to the stop, with the chosen playbook TTL at least the minimum. A short final deadline is allowed. A deadline is at most one TTL away, so this limits the writes |
 | Renewal raises the lease bound only to a stored deadline | `LeaseRaisesStored` |
 
 Witnesses show that the checks are not empty. TLC must refute that these are never
@@ -121,6 +121,7 @@ reached:
 
 | Witness | Reached |
 |---|---|
+| `SeeShortFinal` | With TTL and minimum 4, a renewal at 2 reaches the stop at 5 with only 3 left |
 | `SeeLater`, `SeeAgain` | A renewal moves a deadline, and moves the same rule twice |
 | `SeeLateRenewal` | A renewal lands after the old deadline and saves the rule |
 | `SeeExpirySkip`, `SeeExpirySave` | Expiry reads the old deadline, waits for the row, then skips a renewed rule or saves a withdrawal after the renewal aborts |
@@ -189,8 +190,10 @@ Some guards protect less than their names suggest:
   stored end already stops the renewal.
 - **`withdraw end`** changes what is shown and alerted. The rule is gone and never
   comes back, so nothing is renewed.
-- **`half` and `minimum`** limit writes. They protect no traffic. With a minimum
-  TTL of half a TTL or more, `later` follows from them.
+- **`half`** limits writes. **`minimum`** checks the selected playbook TTL,
+  not the time left to the stop. A final renewal can leave less than that TTL.
+  The model applies `MinTTL` only to renewal so it can exercise rules admitted
+  before the minimum was raised.
 
 ## Steps and their counterparts
 
@@ -226,8 +229,10 @@ ends in one of three ways:
 pair. Rule 1 can also be a blackhole or a person's rule.
 
 The clock has whole steps: a TTL is 2, renewal starts with 1 left, and the age is 3. A
-running ban or unban takes no time. `later`, `half` and `minimum` need a finer clock
-with a TTL of 4. `SecondTTL` defaults to 0 (use the first TTL). With one rule
+running ban or unban takes no time. `later` and `half` need a finer clock with a TTL of
+4. With TTL 4 and minimum 3, a final renewal can leave less than the minimum.
+With TTL 2 and minimum 3, an existing rule cannot renew.
+`SecondTTL` defaults to 0 (use the first TTL). With one rule
 and one Alertmanager source the runner also checks TTLs 2 and 4 in both orders
 at age 7, and equal TTLs. Attack numbers stand for UUID order. A new attack
 arrives at step 0 or 1. A failed ban without a rule can
@@ -286,7 +291,8 @@ The model cannot check these. They add to the bars of slice 2 in the ADR.
 - Every query checks POP, source, victim, vector, direction and the event itself. Every
   writer checks its turn, also when two full controllers change places.
 - After the last wait, one statement checks the database clock and every condition of
-  section 5.
+  section 5. The renewal decision and its SQL store both check the chosen playbook TTL
+  against the minimum, not the deadline after clipping to the stop.
 - A rule and its link commit together. A link of an attack with a missing or `refused`
   answer protects the rule from another unban and never renews it.
 - A new-style replay keeps the status, the three sets and the pending operation
