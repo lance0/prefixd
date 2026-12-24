@@ -121,7 +121,7 @@ export function SourceDialog({ name: known, saved, defaultWeight, existing, ...e
                 <Checkbox id={`${id}-end`} aria-describedby={`${id}-end-help`} checked={tellsEnd} disabled={editor.busy} onCheckedChange={setTellsEnd} />
                 <Label htmlFor={`${id}-end`} className="font-normal">Tells when an attack ends</Label>
               </div>
-              <p id={`${id}-end-help`} className="mt-1.5 text-xs text-muted-foreground">prefixd then shows an attack as open until its end, and warns when an open one has no rule. No rule changes.</p>
+              <p id={`${id}-end-help`} className="mt-1.5 text-xs text-muted-foreground">prefixd then shows an attack as open until its end, extends its FlowSpec rules up to their limits, and warns when it has no rule.</p>
             </div>
           )}
           <fieldset aria-describedby={`${id}-heartbeat-help`} className="space-y-3.5 border-t pt-3">
