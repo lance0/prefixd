@@ -615,6 +615,33 @@ async fn an_unban_whose_client_left_is_marked_and_a_replay_is_not() {
 }
 
 #[tokio::test]
+async fn live_rules_exclude_a_recorded_trial() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (f, _) = waiting(&books(&[COPY, REAL]), |s| {
+        s.correlation =
+            crate::config::parse_yaml("enabled: false\nsources: {a: {reports_end: true}}").unwrap();
+    });
+    let mut input = sized_event("trial", "a", Some(5000));
+    input.top_dst_ports = Some(vec![53]);
+    let answer = ban(&f, input).await.unwrap();
+    let trial = seen(&f).await.pop().unwrap();
+    assert_eq!(trial.result, ObservedResult::WouldApply);
+    assert_eq!(trial.action_type, Some(ActionType::Discard));
+    let views = crate::api::handlers::attack_views(&f.state, Some(&[answer.event_id]))
+        .await
+        .unwrap();
+    let attack = json!(views[&answer.event_id]);
+    assert_eq!(
+        attack["rules"],
+        json!([{
+            "mitigation_id": answer.mitigation_ids[0],
+            "action_type": "police",
+            "expires_at": attack["rule_expires_at"],
+        }])
+    );
+}
+
+#[tokio::test]
 async fn a_retry_too_old_for_the_trial_discard_is_not_reported_as_applicable() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (f, clock) = waiting(&books(&[COPY, REAL]), |s| {

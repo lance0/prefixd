@@ -877,6 +877,8 @@ export interface Attack {
   rules_refused: number
   rules_live: number
   rule_expires_at?: string
+  /** First 20 live links by expiry, then ID. Absent on older controllers. */
+  rules?: Pick<Mitigation, "mitigation_id" | "action_type" | "expires_at">[]
   closes_at: string
   ended_at?: string
   ended_by?: string

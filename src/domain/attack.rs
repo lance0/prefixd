@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::config::OperationMode;
 use crate::correlation::CorrelationConfig;
-use crate::domain::{EventOutcome, Mitigation};
+use crate::domain::{ActionType, EventOutcome, Mitigation};
 
 /// No attack stays open longer: the limit of `timers.open_attack_max_age_seconds`.
 /// So no search for open attacks reads older events.
@@ -102,6 +102,38 @@ pub enum AttackScope<'a> {
     Events(&'a [Uuid]),
 }
 
+/// A live rule linked to this ban, with the action of the stored rule.
+#[derive(Debug, Clone, PartialEq, Serialize, ToSchema)]
+pub struct AttackRule {
+    pub mitigation_id: Uuid,
+    pub action_type: ActionType,
+    pub expires_at: Timestamp,
+}
+
+// PostgreSQL returns an array of anonymous records, NULL for no live links.
+#[derive(sqlx::Type)]
+#[sqlx(transparent, no_pg_array)]
+struct RuleLinks(Option<Vec<(Uuid, String, jiff_sqlx::Timestamp)>>);
+
+impl TryFrom<RuleLinks> for Vec<AttackRule> {
+    type Error = &'static str;
+
+    fn try_from(links: RuleLinks) -> Result<Self, Self::Error> {
+        links
+            .0
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(mitigation_id, action, expires_at)| {
+                Ok(AttackRule {
+                    mitigation_id,
+                    action_type: action.parse().map_err(|_| "invalid linked rule action")?,
+                    expires_at: expires_at.to_jiff(),
+                })
+            })
+            .collect()
+    }
+}
+
 /// One stored attack and its rules, from one read.
 #[derive(Debug, Clone, PartialEq, FromRow)]
 pub struct AttackRow {
@@ -127,6 +159,8 @@ pub struct AttackRow {
     /// The earliest deadline of a live one.
     #[sqlx(try_from = "crate::time::NullableColumn")]
     pub live_until: Option<Timestamp>,
+    #[sqlx(try_from = "RuleLinks")]
+    pub rules: Vec<AttackRule>,
 }
 
 impl AttackRow {
@@ -256,6 +290,8 @@ pub struct AttackView {
     /// The earliest deadline of those rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_expires_at: Option<Timestamp>,
+    /// First 20 live rules by deadline, then mitigation ID. `rules_live` counts all.
+    pub rules: Vec<AttackRule>,
     /// When the attack closes if no end arrives.
     pub closes_at: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,6 +332,7 @@ impl AttackView {
             rules_live: row.rules_live,
             rule_expires_at: row.live_until,
             closes_at: policy.closes_at(&row),
+            rules: row.rules,
             ended_at,
             ended_by,
         })
@@ -333,6 +370,7 @@ mod tests {
             rules_linked: linked,
             rules_live: live,
             live_until: None,
+            rules: Vec::new(),
         }
     }
 

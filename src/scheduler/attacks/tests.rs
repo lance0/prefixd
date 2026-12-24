@@ -19,8 +19,10 @@ use tower::ServiceExt as _;
 use uuid::Uuid;
 
 mod age;
+mod rules;
 mod unban;
 use age::*;
+use rules::*;
 use unban::*;
 
 const VICTIM: &str = "203.0.113.10";
@@ -1853,6 +1855,13 @@ on_both!(
     a_source_turned_on_ends_its_earlier_attacks_first,
     a_reload_that_stores_ends_delays_no_ban,
     a_page_shows_what_its_filter_saw,
+    live_rules_show_distinct_deadlines,
+    live_rules_follow_shared_links_across_pages,
+    live_rules_exclude_expired_before_sweep,
+    live_rules_exclude_pending_before_delete,
+    live_rules_include_unknown_answers,
+    live_rules_include_dry_run,
+    live_rules_cap_details_not_count,
     a_pass_counts_and_alerts_although_no_end_can_be_stored,
     an_unban_with_every_source_off_is_as_it_was,
     an_unban_ends_a_rule_only_with_its_last_attack,
