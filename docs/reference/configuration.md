@@ -804,6 +804,10 @@ the first step's `ttl_seconds` and, for a blackhole step,
 `blackhole.max_ttl_seconds`. An inherited global value above a step TTL is
 accepted and warned about; the hold then lasts until expiry.
 
+The hold never ends later than the deadline that the latest ban gave the rule,
+and automatic renewal does not lengthen it. Set the step's `ttl_seconds` to at
+least the hold.
+
 While the active controller runs, a one-second check withdraws rules for this
 POP from the speaker whose expiry is at or before now. A long FlowSpec or
 blackhole repair pass also runs that check between repair candidates, outside
@@ -2853,7 +2857,8 @@ A reload needs confirmation if it empties inventory or, in either IPv4 or
 IPv6, removes at least 10% of eligible addresses or all eligible addresses of
 at least 10% of previously eligible customers. Count a customer as removed
 only when none of its eligible addresses remain anywhere in that family.
-Count additions in reverse. Renaming customers does not count as loss.
+Count additions in reverse. Changing a customer's `customer_id` does not count
+as loss, but it affects [live rules](#changing-a-customer-id).
 Moving a /24 to a disjoint /24 loses 256 addresses and adds 256.
 
 Non-host safelist additions also use those thresholds. Removing even one
@@ -2871,6 +2876,22 @@ health detail use stored rows, including earlier imports. An empty inventory
 or a customer with every address in one family exempt produces a warning,
 not a startup refusal. Reload does not import configured entries. Review
 those changes before restarting, even after confirming a reload.
+
+### Changing a customer ID
+
+Every rule keeps the `customer_id` it was created with. If a reload or restart
+gives the same prefixes to a customer with another ID:
+
+- The next full reconciliation pass withdraws the live rules for networks.
+  Their addresses have no rule until a detector reports a new attack or a
+  person creates one.
+- Rules for single addresses stay until their current `expires_at`. They are
+  not renewed, and an operator extension is refused with
+  `409 conflict_ownership_changed`. A new ban with the same match still extends
+  them.
+
+This happens without a prompt. Change IDs when the customer has no live rule.
+Changing only `name` affects no rule.
 
 ## Hot Reload
 
@@ -2900,7 +2921,8 @@ read only at startup; the response's `restart_required` lists the ones that
 differ from the running settings. Reload still refuses inline `alerting` that
 the next startup would refuse.
 
-- Each process adds `safelist.prefixes` the first time it holds the controller
+- After the import, only the stored safelist decides about rules.
+  Each process adds `safelist.prefixes` the first time it holds the controller
   fence, before accepting bans or reconciling. A standby waits until takeover.
   It skips prefixes deleted since it started, even if they remain in the
   file. Reconnecting does not repeat the import. For permanent removal,

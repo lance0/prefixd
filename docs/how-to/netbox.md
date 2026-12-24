@@ -57,11 +57,18 @@ Reserve `nb-lab-` for generated IDs. Do not keep a second copy of a moved
 prefix. Save the original separately: publication drops YAML comments.
 
 Moving a customer to NetBox creates a new ID even for unchanged prefixes.
-Review the old ID's removal (exit 13). Reload does not withdraw or relabel
-existing rules. IP history shows current inventory alongside saved mitigations
-with the old ID. Per-customer FlowSpec quotas count the IDs separately.
-A detector prefix extension can fail when ownership changes. Check active
-rules before the move.
+Review the old ID's removal (exit 13), and move a customer only when it has no
+live rule: `prefixdctl mitigations list --customer OLD_ID --status active --all`.
+No prompt warns about live rules. After the reload:
+
+- Rules for networks are withdrawn by the next full reconciliation pass. A
+  running attack stays without a rule until its detector reports a new one or
+  a person creates a rule.
+- Rules for single addresses stay until their current deadline, but are not
+  renewed, and an operator extension is refused. A new ban still extends them.
+
+IP history shows current inventory alongside saved mitigations with the old ID.
+Per-customer FlowSpec quotas count the IDs separately.
 
 ### Publish
 

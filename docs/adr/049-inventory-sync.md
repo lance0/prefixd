@@ -115,6 +115,7 @@ never produces two claims. Never pass approval or initialization from a timer.
 | Token sees fewer rows | Hold missing entries (13). Broken references fail validation. |
 | Page lost | Gap or count mismatch aborts. A consistent omission still cannot remove rows. |
 | Tenant renamed | Same ID, update display name. |
+| Hand-written customer moved to NetBox | New ID. Do it without live rules: see [ADR 046](046-protection-loss.md#amendment-2026-12-24-a-changed-customer-id). |
 | `/24` split into two `/25`s for one tenant | Equal coverage, replace together without approval. |
 | Prefix moves from A to B | Hold A's loss (13). Keep A alone until approval. |
 | Untagged parent | Import only tagged children. Hold any uncovered part of a previous parent. |
