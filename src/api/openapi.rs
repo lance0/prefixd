@@ -121,6 +121,7 @@ use crate::error::ApiErrorCode;
         super::handlers::list_safelist,
         super::handlers::add_safelist,
         super::handlers::remove_safelist,
+        crate::ws::ws_handler,
     ),
     components(
         schemas(
@@ -323,6 +324,10 @@ use crate::error::ApiErrorCode;
             crate::correlation::PrimaryDimensions,
             crate::correlation::MatchDimension,
             crate::correlation::SourceMode,
+            crate::ws::WsMessage,
+            crate::ws::OperationsIncidentEvent,
+            crate::ws::OperationsIncidentStatus,
+            crate::ws::OperationsIncidentCause,
         )
     ),
     tags(
@@ -344,6 +349,7 @@ use crate::error::ApiErrorCode;
         (name = "reports", description = "Incident reports"),
         (name = "signal-groups", description = "Signal group correlation management"),
         (name = "signals", description = "Signal adapter webhook endpoints"),
+        (name = "websocket", description = "Real-time WebSocket feed"),
     )
 )]
 pub struct ApiDoc;
@@ -385,7 +391,8 @@ impl utoipa::Modify for StandbyResponses {
 /// Every operation that accepts an API token can refuse it before the handler
 /// runs: 503 when the token store cannot be read, and 403 when the token is
 /// bound to another POP. That covers every `/v1` operation except the public
-/// liveness and readiness probes and the session-only `/v1/auth/*` routes.
+/// liveness and readiness probes and the session-only `/v1/ws/feed` and
+/// `/v1/auth/*` routes.
 struct TokenResponses;
 
 impl utoipa::Modify for TokenResponses {
@@ -394,7 +401,7 @@ impl utoipa::Modify for TokenResponses {
         const OTHER_POP: &str = "API token bound to another POP";
         for (path, item) in openapi.paths.paths.iter_mut() {
             if !path.starts_with("/v1/")
-                || matches!(path.as_str(), "/v1/health" | "/v1/ready")
+                || matches!(path.as_str(), "/v1/health" | "/v1/ready" | "/v1/ws/feed")
                 || path.starts_with("/v1/auth/")
             {
                 continue;
@@ -503,10 +510,6 @@ mod tests {
         "get", "post", "put", "delete", "patch", "head", "options", "trace",
     ];
 
-    /// Routes with no OpenAPI operation. The WebSocket feed is an `any` upgrade
-    /// that OpenAPI cannot describe; the API reference documents it instead.
-    const NOT_IN_OPENAPI: &[&str] = &["/v1/ws/feed"];
-
     /// Text between a call's opening parenthesis (already consumed) and its
     /// matching close.
     fn call_args(rest: &str) -> &str {
@@ -550,15 +553,10 @@ mod tests {
 
         let call = regex::Regex::new(r"\b([a-z_][a-z0-9_]*)\(").unwrap();
         let mut operations = BTreeSet::new();
-        let mut skipped = Vec::new();
         for (start, _) in source.match_indices(".route(") {
             let args = call_args(&source[start + ".route(".len()..]);
             let path = args.split('"').nth(1).expect("route path literal");
             if !path.starts_with("/v1/") {
-                continue;
-            }
-            if NOT_IN_OPENAPI.contains(&path) {
-                skipped.push(path);
                 continue;
             }
             // axum's `{*prefix}` wildcard is the OpenAPI `{prefix}` parameter.
@@ -577,10 +575,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            skipped, NOT_IN_OPENAPI,
-            "stale NOT_IN_OPENAPI entry, or route listed twice"
-        );
         operations
     }
 
@@ -804,7 +798,7 @@ mod tests {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let mut checked = 0;
         for (path, item) in doc["paths"].as_object().unwrap() {
-            let public = matches!(path.as_str(), "/v1/health" | "/v1/ready")
+            let public = matches!(path.as_str(), "/v1/health" | "/v1/ready" | "/v1/ws/feed")
                 || path.starts_with("/v1/auth/")
                 || !path.starts_with("/v1/");
             for (method, operation) in item.as_object().unwrap() {
@@ -1408,7 +1402,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((checked, exceptional), (377, 44));
+        assert_eq!((checked, exceptional), (379, 44));
 
         let mut dual = vec![
             ("get", "/v1/automation", "503"),

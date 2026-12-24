@@ -7,9 +7,10 @@ import { TimeZoneProvider, useTimeZone } from "@/components/time-zone-provider"
 import { LivePanel } from "@/components/dashboard/live-panel"
 import { RequireAuth } from "@/components/require-auth"
 import { useEvents, useHealth, useMitigations, useSignalGroups, useStats } from "@/hooks/use-api"
-import type { WsMessage } from "@/hooks/use-websocket-types"
-import { getAllMitigations, getDiversions, getHealthDetail, getMitigations, getScrubbers, getStats, type NotificationPreferences } from "@/lib/api"
+import type { OperationsIncidentEvent, WsMessage } from "@/hooks/use-websocket-types"
+import { getAllMitigations, getDiversions, getHealthDetail, getMitigations, getScrubbers, getStats, type Mitigation, type NotificationPreferences, type ScrubberState } from "@/lib/api"
 import { appWrapper, deferred, json, renderApp, settle, useFakeController } from "./support/fake-controller"
+import { diversion } from "./support/diverted-indicator"
 
 const controller = useFakeController()
 
@@ -41,18 +42,45 @@ class FakeWebSocket {
   }
 }
 
-const mitigation = {
+const mitigation: Mitigation = {
   mitigation_id: "1edfe148-cd2b-4d39-a190-fce21092549e",
   status: "active",
   customer_id: null,
+  service_id: null,
+  pop: "iad1",
   victim_ip: "203.0.113.10",
   vector: "udp_flood",
-  action_type: "police" as const,
+  action_type: "police",
   rate_bps: 8000000,
+  dst_prefix: "203.0.113.10/32",
+  protocol: 17,
+  dst_ports: [53],
   created_at: "2026-10-18T00:00:00Z",
+  updated_at: "2026-10-18T00:00:00Z",
   expires_at: "2026-10-18T00:05:00Z",
+  withdrawn_at: null,
+  triggering_event_id: "event-1",
+  last_event_id: "event-1",
+  reason: "test",
+  acknowledged_at: null,
+  acknowledged_by: null,
   scope_hash: "test-scope",
 }
+
+const scrubberState: ScrubberState = { armed: true, ready: true, observed_at: null, latch_reason: null }
+const scrubberFrame: WsMessage = { type: "scrubber_updated", profile: "scrubber-a", state: scrubberState }
+const diversionFrame: WsMessage = { type: "diversion_updated", diversion: diversion() }
+
+const testIncident = (overrides: Partial<OperationsIncidentEvent> = {}): OperationsIncidentEvent => ({
+  incident_id: "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21",
+  pop: "test",
+  status: "open",
+  causes: ["speaker_observation"],
+  opened_at: "2026-12-21T02:00:00Z",
+  updated_at: "2026-12-21T02:00:00Z",
+  resolved_at: null,
+  ...overrides,
+})
 
 /** Cache keys shaped like the dashboard hooks' keys; the provider's own preferences key is fetched from the API. */
 const cacheKeys: Key[] = [
@@ -441,15 +469,14 @@ describe("WebSocketProvider server frames", () => {
     expect(FakeWebSocket.instances).toHaveLength(2)
   })
 
-  it.each([
-    ["mitigation_created", { mitigation }, "Rule added: 203.0.113.10UDP flood, Limit 8 Mbps"],
+  it.each<[WsMessage, string | null]>([
+    [{ type: "mitigation_created", mitigation }, "Rule added: 203.0.113.10UDP flood, Limit 8 Mbps"],
     // Each further report of an attack extends its rule, so that is no news.
-    ["mitigation_updated", { mitigation }, null],
-    ["mitigation_expired", { mitigation_id: mitigation.mitigation_id }, "Rule expired"],
-    ["mitigation_withdrawn", { mitigation_id: mitigation.mitigation_id }, "Rule withdrawn"],
-  ] as const)("refreshes mitigation caches for %s", async (type, payload, text) => {
+    [{ type: "mitigation_updated", mitigation }, null],
+    [{ type: "mitigation_expired", mitigation_id: mitigation.mitigation_id }, "Rule expired"],
+    [{ type: "mitigation_withdrawn", mitigation_id: mitigation.mitigation_id }, "Rule withdrawn"],
+  ])("refreshes mitigation caches for %j", async (frame, text) => {
     const { socket, result, preferenceReads } = await mountProvider()
-    const frame = { type, ...payload }
     act(() => socket.receive(frame))
     await settle()
 
@@ -567,6 +594,20 @@ describe("WebSocketProvider server frames", () => {
     }
   })
 
+  it("ignores a frame type from a newer controller without an error", async () => {
+    const { socket, preferenceReads } = await mountProvider()
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {})
+    try {
+      act(() => socket.onmessage?.(new MessageEvent("message", { data: JSON.stringify({ type: "future_frame", detail: 1 }) })))
+      await settle()
+      expect(errors).not.toHaveBeenCalled()
+      expect(invalidatedKeys(preferenceReads)).toEqual([])
+      expect(toasts()).toEqual([])
+    } finally {
+      errors.mockRestore()
+    }
+  })
+
   it("refreshes live caches after a payload-free resync frame", async () => {
     const { socket, preferenceReads } = await mountProvider()
     act(() => socket.receive({ type: "resync_required" }))
@@ -580,15 +621,7 @@ describe("WebSocketProvider server frames", () => {
   it("toasts an incident open and resolve, and stays silent when a cause clears", async () => {
     const { socket, preferenceReads } = await mountProvider()
 
-    const incident = {
-      incident_id: "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21",
-      pop: "test",
-      status: "open" as const,
-      causes: ["reconciliation_failing", "speaker_observation"],
-      opened_at: "2026-12-21T02:00:00Z",
-      updated_at: "2026-12-21T02:00:00Z",
-      resolved_at: null,
-    }
+    const incident = testIncident({ causes: ["reconciliation_failing", "speaker_observation"] })
 
     const healthReads = () => fetches.get(JSON.stringify("health-detail")) ?? 0
 
@@ -613,10 +646,13 @@ describe("WebSocketProvider server frames", () => {
     expect(toasts()).toHaveLength(1)
   })
 
-  it.each(["diversion_updated", "scrubber_updated"] as const)("refreshes scrubber resources for %s without changing ordinary mitigation state", async (type) => {
+  it.each<[string, WsMessage]>([
+    ["diversion_updated", diversionFrame],
+    ["scrubber_updated", scrubberFrame],
+  ])("refreshes scrubber resources for %s without changing ordinary mitigation state", async (_type, frame) => {
     const { socket, preferenceReads } = await mountProvider()
 
-    act(() => socket.receive({ type }))
+    act(() => socket.receive(frame))
     await settle()
     expect(invalidatedKeys(preferenceReads)).toEqual(["scrubber-profiles", "scrubber-diversions"])
     expect(toasts()).toEqual([])
@@ -1154,20 +1190,12 @@ describe("WebSocketProvider coalesces live refreshes", () => {
     const socket = await mountEventReadout()
     vi.useFakeTimers()
     delayed = true
-    const incident = {
-      incident_id: "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21",
-      pop: "test",
-      status: "open" as const,
-      causes: ["speaker_observation"],
-      opened_at: "2026-12-21T02:00:00Z",
-      updated_at: "2026-12-21T02:00:00Z",
-      resolved_at: null,
-    }
+    const incident = testIncident()
 
     act(() => {
       for (let i = 0; i < 100; i++) {
-        socket.receive({ type: "scrubber_updated" })
-        socket.receive({ type: "diversion_updated" })
+        socket.receive(scrubberFrame)
+        socket.receive(diversionFrame)
         socket.receive({ type: "operations_incident", incident })
       }
     })
@@ -1196,16 +1224,11 @@ describe("WebSocketProvider coalesces live refreshes", () => {
     const socket = await mountEventReadout()
     vi.useFakeTimers()
     armed = true
+    const incident = testIncident()
     const news = () => act(() => {
       socket.receive({ type: "mitigation_created", mitigation })
-      socket.receive({ type: "scrubber_updated" })
-      socket.receive({
-        type: "operations_incident",
-        incident: {
-          incident_id: "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21", pop: "test", status: "open", causes: ["speaker_observation"],
-          opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:00:00Z", resolved_at: null,
-        },
-      })
+      socket.receive(scrubberFrame)
+      socket.receive({ type: "operations_incident", incident })
     })
 
     news()

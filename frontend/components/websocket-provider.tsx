@@ -85,7 +85,7 @@ export function shouldShowOperationsToast(
 
 /** The news about a rule in one line. A longer time is none: every further report of an attack extends its rule. */
 function ruleNews(message: WsMessage, live: Pick<LiveRules, "mitigations"> | undefined): { title: string; detail?: string } | null {
-  if (message.type === "mitigation_created" && message.mitigation) {
+  if (message.type === "mitigation_created") {
     const { victim_ip: address, vector } = message.mitigation
 
     return { title: `${actionName("create")}: ${address}`, detail: `${vectorName(vector)}, ${actionWords(message.mitigation)}` }
@@ -472,7 +472,7 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
             refreshes.scrubbers.request()
           }
 
-          if (message.type === "operations_incident" && message.incident) {
+          if (message.type === "operations_incident") {
             const incident = message.incident
             refreshes.health.request()
             const raise = operationsToastRaised(operationsCausesRef.current.get(incident.incident_id), incident)

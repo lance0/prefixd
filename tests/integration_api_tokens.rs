@@ -406,8 +406,9 @@ async fn a_missing_credential_is_refused_before_the_body_is_read() {
 
 /// Every documented `/v1` operation refuses an ingest token with 403 before it
 /// reads the body, except the ingest routes, the public liveness and readiness
-/// routes, and the session routes. The OpenAPI test proves the document lists
-/// every routed operation, so a new route joins this sweep automatically.
+/// routes, the WebSocket feed, and the session routes. The OpenAPI test proves
+/// the document lists every routed operation, so a new route joins this sweep
+/// automatically.
 #[tokio::test]
 async fn ingest_tokens_reach_only_the_ingest_routes() {
     let fixture = fixture(AuthMode::Credentials);
@@ -420,7 +421,7 @@ async fn ingest_tokens_reach_only_the_ingest_routes() {
     let mut swept = 0;
     for (path, item) in doc["paths"].as_object().unwrap() {
         if !path.starts_with("/v1/")
-            || matches!(path.as_str(), "/v1/health" | "/v1/ready")
+            || matches!(path.as_str(), "/v1/health" | "/v1/ready" | "/v1/ws/feed")
             || path.starts_with("/v1/auth/")
         {
             continue;
@@ -2693,6 +2694,7 @@ enum RouteAccess {
     Admin,
     Ingest,
     Heartbeat,
+    WebSocket,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2726,6 +2728,7 @@ const ROUTE_ACCESS: &[(&str, &str, RouteAccess)] = &[
     ("get", "/v1/auth/oidc/login", RouteAccess::Public),
     ("get", "/v1/auth/oidc/callback", RouteAccess::Public),
     ("get", "/v1/auth/me", RouteAccess::SessionAny),
+    ("get", "/v1/ws/feed", RouteAccess::WebSocket),
     ("get", "/v1/preferences", RouteAccess::SessionViewer),
     ("put", "/v1/preferences", RouteAccess::SessionViewer),
     ("get", "/v1/tokens", RouteAccess::AdminSession),
@@ -3191,14 +3194,18 @@ async fn every_route_has_a_role_decision() {
                     ingest_token_for(path, &fastnetmon_token, &alertmanager_token, &webhook_token);
                 headers.push(("authorization".into(), token.to_string()));
             }
-            let (status, response) = request_with(
-                app,
-                &method.to_uppercase(),
-                &concrete,
-                &headers,
-                body.as_ref(),
-            )
-            .await;
+            let (status, response) = if *access == RouteAccess::WebSocket {
+                (websocket_status(app, &headers).await, String::new())
+            } else {
+                request_with(
+                    app,
+                    &method.to_uppercase(),
+                    &concrete,
+                    &headers,
+                    body.as_ref(),
+                )
+                .await
+            };
             let label = format!("{method} {path} {credential:?}");
             let mut check = |expected: &str, ok: bool| {
                 if !ok {
@@ -3297,6 +3304,20 @@ async fn every_route_has_a_role_decision() {
                     | Credential::AdminSession => check("401", status == StatusCode::UNAUTHORIZED),
                     _ => check("403", status == StatusCode::FORBIDDEN),
                 },
+                RouteAccess::WebSocket => {
+                    let allowed = matches!(
+                        credential,
+                        Credential::ViewerSession
+                            | Credential::OperatorSession
+                            | Credential::AdminSession
+                            | Credential::NoneMode
+                    );
+                    if allowed {
+                        check("101", status == StatusCode::SWITCHING_PROTOCOLS);
+                    } else {
+                        check("401", status == StatusCode::UNAUTHORIZED);
+                    }
+                }
             }
         }
     }
