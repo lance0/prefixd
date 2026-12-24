@@ -615,7 +615,7 @@ for its first heartbeat, `operations` in health detail is `unknown` with the new
 reason `detector_waiting`. Upgrade the dashboard with the controller.
 
 The migration is one-way, like the others in this release: older binaries refuse
-schema 39, and their constraint would refuse the new causes. See
+schema 38, and their constraint would refuse the new causes. See
 [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039).
 
 ### Observed rules and migration 034
