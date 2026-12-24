@@ -101,6 +101,9 @@ export function proofLines(mitigation: Mitigation, context: RuleStateContext, pe
   ]
 }
 
+/** With large text the three parts of a line do not fit side by side. */
+const STACKED = "@max-3xs:block @max-3xs:[&_:is(tbody,tr,th,td)]:block @max-3xs:[&_:is(th,td)]:py-0 @max-3xs:[&_tr]:py-1"
+
 /** What is known about one rule, always all five lines. None of them follows from another. */
 export function Proof({ mitigation, context, peerName = (address) => address }: {
   mitigation: Mitigation
@@ -111,21 +114,23 @@ export function Proof({ mitigation, context, peerName = (address) => address }: 
   const { formatMoment, formatTime } = useTimeFormat()
 
   return (
-    <table aria-label="What is proven" className="w-full border-collapse text-left [&_:is(th,td)]:py-1 [&_:is(th,td)]:align-top [&_:is(th,td)]:font-normal [&_:is(th,td):not(:last-child)]:pr-4">
-      <tbody>
-        {proofLines(mitigation, context, peerName).map(({ label, value, note, tone, at }) => (
-          <tr key={label}>
-            <th scope="row" className="w-2/5 text-muted-foreground">{label}</th>
-            <td className={cn("wrap-anywhere", tone === "unknown" && "text-muted-foreground")}>
-              {tone === "bad" ? <strong className="font-medium text-destructive">{value}</strong> : value}
-              {note ? <span className="block text-pretty text-muted-foreground">{note}</span> : null}
-            </td>
-            <td className="whitespace-nowrap text-right text-muted-foreground">
-              {at ? <time dateTime={at} title={formatTime(at, context.now)}>{formatMoment(at, context.now)}</time> : null}
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+    <div className="@container">
+      <table aria-label="What is proven" className={cn("w-full border-collapse text-left [&_:is(th,td)]:py-1 [&_:is(th,td)]:align-top [&_:is(th,td)]:font-normal [&_:is(th,td):not(:last-child)]:pr-4", STACKED)}>
+        <tbody>
+          {proofLines(mitigation, context, peerName).map(({ label, value, note, tone, at }) => (
+            <tr key={label}>
+              <th scope="row" className="w-2/5 text-muted-foreground @max-3xs:w-auto">{label}</th>
+              <td className={cn("wrap-anywhere", tone === "unknown" && "text-muted-foreground")}>
+                {tone === "bad" ? <strong className="font-medium text-destructive">{value}</strong> : value}
+                {note ? <span className="block text-pretty text-muted-foreground">{note}</span> : null}
+              </td>
+              <td className="whitespace-nowrap text-right text-muted-foreground @max-3xs:text-left">
+                {at ? <time dateTime={at} title={formatTime(at, context.now)}>{formatMoment(at, context.now)}</time> : null}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
   )
 }

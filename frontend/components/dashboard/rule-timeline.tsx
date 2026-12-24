@@ -62,7 +62,7 @@ function EntryDetails({ entry, now }: { entry: AuditEntry; now: number }) {
       ) : actor}
       {reason ? <p className="text-pretty text-foreground">{reason}</p> : null}
       {times.length > 0 ? (
-        <p>End {times.map((value, index) => <Fragment key={value}>{index > 0 ? <><span aria-hidden="true"> → </span><span className="sr-only"> moved to </span></> : null}<time dateTime={value} className="whitespace-nowrap tabular-nums">{formatTime(value, now)}</time></Fragment>)}</p>
+        <p>End {times.map((value, index) => <Fragment key={value}>{index > 0 ? <><span aria-hidden="true"> → </span><span className="sr-only"> moved to </span></> : null}<time dateTime={value} className="inline-block tabular-nums">{formatTime(value, now)}</time></Fragment>)}</p>
       ) : null}
       {operation ? <p>Operation <span className="font-mono text-xs">{operation}</span></p> : null}
     </div>

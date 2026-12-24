@@ -1184,6 +1184,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Large text fits on a phone.** With text at 200% on a 390-pixel screen, no
+  page of the main menu scrolls sideways any more. The header, the History
+  tabs, filters, cards and "What is proven" wrap instead of being cut off.
+  Addresses and the other text with a fixed size now follow the text size of
+  the browser too.
 - **An empty detector event ID no longer makes later attacks look like
   duplicates.** An event ID that is empty or only whitespace is stored as no ID
   on every ingest route, so each delivery counts as new and gets its own rule.
