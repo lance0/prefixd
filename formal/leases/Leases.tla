@@ -9,21 +9,22 @@ Margin == IF Interval + 1 > Lease THEN Interval + 1 ELSE Lease
 Hold == 2
 Extended == Original + Lease + 4
 Horizon == Extended + Margin + Lease + 1
-Controllers == IF Case \in {"handoff", "standby"} THEN {1, 2} ELSE {1}
+Batch == Case = "batch"
+Controllers == IF Batch \/ Case \in {"handoff", "standby"} THEN {1, 2} ELSE {1}
 Workers == IF Case = "standby" THEN {2} ELSE Controllers
-Other == IF Case = "shared" THEN Original + 2 ELSE 0
+Other == IF Batch \/ Case = "shared" THEN Original + 2 ELSE 0
 Max(a,b) == IF a > b THEN a ELSE b
 On(name) == Fault # name
 Healthy == Case \in {"healthy", "shared"}
 
-\* The first row and (in shared) a second row use the same lease. high is
+\* In shared and batch both rows use the same lease. high is
 \* historical evidence, never an input to renewal. zero means no active row.
-Inventory == Max(s.row, Other)
+Inventory == Max(s.row, s.other)
 Present == s.route /\ s.now < s.until
 Keeper == [phase |-> "up", bound |-> Max(Original, Other), written |-> 0,
            sample |-> 0, invalid |-> FALSE, pair |-> 1, tried |-> FALSE]
 Stopped == [Keeper EXCEPT !.phase = "off", !.pair = 0, !.bound = 0]
-Init == s = [now |-> 0, row |-> Original, high |-> Max(Original, Other),
+Init == s = [now |-> 0, row |-> Original, other |-> Other, high |-> Max(Original, Other),
     route |-> TRUE, until |-> Lease, incarnation |-> 1, fence |-> 1,
     db |-> "up", tx |-> "idle", pending |-> FALSE, boots |-> 0,
     k |-> [i \in Controllers |-> IF Case = "handoff" /\ i = 2 THEN Stopped ELSE Keeper],
@@ -32,13 +33,14 @@ Init == s = [now |-> 0, row |-> Original, high |-> Max(Original, Other),
     corrected |-> FALSE, localLower |-> FALSE, sampledOld |-> FALSE,
     short |-> FALSE, tookOver |-> FALSE, former |-> FALSE, staleAtTimeout |-> FALSE,
     wrongPair |-> FALSE, revived |-> FALSE, evidence |-> Max(Original, Other),
-    fresh |-> FALSE, stopped |-> FALSE, overdueBoot |-> FALSE]
+    fresh |-> FALSE, stopped |-> FALSE, overdueBoot |-> FALSE, between |-> FALSE]
 
 \* Inventory is one MVCC snapshot. The generation spans the read, not the
 \* COMMIT: a read started after a timeout can see the old row (ADR 036).
 Read ==
     /\ s.db # "down" /\ s.now <= Window + Hold
     /\ Case \notin {"speaker", "restart"}
+    /\ Batch => s.now = 0
     /\ \E i \in Workers :
         /\ s.k[i].phase = "up" /\ s.k[i].sample = 0
         /\ s' = [s EXCEPT !.k[i].sample = Inventory + 1]
@@ -55,7 +57,7 @@ Publish ==
               !.k[i].bound = IF valid THEN b ELSE @,
               !.k[i].written = IF valid THEN 0 ELSE @,
               !.evidence = IF valid THEN Max(@, d) ELSE @,
-              !.sampledOld = @ \/ (valid /\ d = Original /\ k.written = Extended),
+              !.sampledOld = @ \/ (valid /\ d = Max(Original, Other) /\ k.written = Extended),
               !.oldRead = @ \/ (valid /\ d = Original /\ s.tx = "uncertain" /\ ~k.invalid),
               !.staleAtTimeout = @ \/ (valid /\ d = Original /\ s.localLower /\ ~k.invalid),
               !.fresh = @ \/ (valid /\ d = Hold /\ s.localLower /\ (Case = "late" \/ i = 2)),
@@ -71,19 +73,21 @@ ReadFails ==
 \* Separate COMMIT dispatch, database visibility and notification. Only a
 \* successful extension reply raises the local bound; lost replies need a read.
 Extend ==
-    /\ Case \in {"healthy", "extension"} /\ s.tx = "idle" /\ s.now <= Window
+    /\ (Batch \/ Case \in {"healthy", "extension"}) /\ s.tx = "idle" /\ s.now <= Window
     /\ s.fence = 1 /\ s.db # "down" /\ s' = [s EXCEPT !.tx = "extend"]
 ExtensionLands ==
     /\ s.tx \in {"extend", "lost"}
-    /\ s' = [s EXCEPT !.row = Extended, !.high = Extended,
-             !.tx = IF @ = "lost" THEN "done" ELSE "ack"]
+    /\ s' = [s EXCEPT !.row = IF Batch THEN Extended - 2 ELSE Extended,
+             !.other = IF Batch THEN Extended ELSE @, !.high = Extended,
+             !.tx = IF @ = "lost" THEN "unconfirmed" ELSE "ack"]
 Acknowledge ==
     /\ s.tx = "ack"
-    /\ s' = [s EXCEPT !.tx = "done", !.k[1].bound = Extended, !.evidence = s.row,
-             !.k[1].written = Extended]
+    /\ LET deadline == IF On("batch maximum") THEN Inventory ELSE s.row
+       IN s' = [s EXCEPT !.tx = "done", !.k[1].bound = deadline, !.evidence = Inventory,
+                !.k[1].written = deadline]
 LoseReply ==
-    /\ Case = "extension" /\ s.tx \in {"extend", "ack"}
-    /\ s' = [s EXCEPT !.tx = IF @ = "ack" THEN "done" ELSE "lost",
+    /\ (Batch \/ Case = "extension") /\ s.tx \in {"extend", "ack"}
+    /\ s' = [s EXCEPT !.tx = IF @ = "ack" THEN "unconfirmed" ELSE "lost",
              !.k[1].bound = IF On("unknown write") THEN @ ELSE Extended]
 Rollback ==
     /\ s.tx \in {"lost", "uncertain"} /\ s' = [s EXCEPT !.tx = "aborted"]
@@ -115,10 +119,10 @@ Outage ==
     /\ s' = [s EXCEPT !.db = "down"]
 Reconnect == Case = "outage" /\ s.db = "down" /\ s.now <= Window + Lease
              /\ s' = [s EXCEPT !.db = "back"]
-LoseFence == Case = "handoff" /\ s.fence = 1 /\ s.now <= Window
+LoseFence == (Case = "handoff" \/ (Batch /\ s.tx # "idle")) /\ s.fence = 1 /\ s.now <= Window
              /\ s' = [s EXCEPT !.fence = 0]
-Takeover == Case = "handoff" /\ s.fence = 0 /\ s.db # "down" /\ s.k[2].phase = "up"
-            /\ s' = [s EXCEPT !.fence = 2]
+Takeover == (Batch \/ Case = "handoff") /\ s.fence = 0 /\ s.db # "down" /\ s.k[2].phase = "up"
+            /\ s' = [s EXCEPT !.fence = 2, !.between = s.tx = "ack"]
 Crash ==
     /\ Case \in {"restart", "handoff"} /\ s.k[1].phase = "up"
     /\ Case = "restart" \/ (s.fence # 1 /\ s.tx = "done")
@@ -174,6 +178,9 @@ Drop == ~Healthy /\ \E i \in Controllers : s.rpc[i] # 0 /\
         s' = [s EXCEPT !.rpc[i] = 0, !.sent[i] = 0]
 Tick ==
     /\ s.now < Horizon
+    \* Batch explores order within one tick, then runs both keepers to cutoff.
+    /\ Batch => (s.fence = 2 /\ s.tx \in {"done", "unconfirmed", "aborted"}
+                 /\ \A i \in Controllers : s.k[i].sample = 0)
     /\ \A i \in Controllers : s.rpc[i] = 0 \/ s.sent[i] = s.now
     /\ Healthy => (s.k[1].tried /\ s.tx \notin {"ack", "extend", "lower", "defer"})
     /\ s' = [s EXCEPT !.now = @ + 1,
@@ -193,6 +200,7 @@ OutageBound == s.db = "down" => Gone
 LoopBound == s.boots = 2 => Gone
 StartupStop == s.overdueBoot => s.k[1].bound = 0
 Published == \A i \in Controllers : s.row # 0 => s.k[i].bound <= s.evidence
+BatchBound == Batch /\ s.tx = "done" => s.k[1].bound >= s.high
 CurrentPair == ~s.wrongPair
 NoRevival == ~s.revived
 Continuous == Healthy /\ s.now < Inventory => Present
@@ -212,6 +220,9 @@ NoShort == ~(s.short /\ s.db = "back" /\ s.now > Lease /\ Present /\ s.renewed #
 NoLong == ~(s.db = "down" /\ s.stopped /\ s.renewed # 0 /\ s.now = Horizon /\ ~Present)
 NoRecovery == ~(s.corrected /\ (Case # "late" \/ s.oldRead) /\ s.now = Horizon /\ ~Present)
 NoOverlap == ~s.sampledOld
+NoBatchHandoff == ~(s.between /\ s.tx = "done" /\ s.k[1].bound = Extended)
+NoLostBatch == ~(s.between /\ s.tx = "unconfirmed" /\ s.k[2].bound = Extended
+                 /\ s.k[1].bound = Other /\ s.tookOver)
 NoLoop == ~(s.boots = 2 /\ s.now > Original /\ Present)
 NoRepair == ~(s.incarnation = 2 /\ s.route /\ Present)
 =============================================================================

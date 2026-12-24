@@ -104,6 +104,7 @@ The runner requires a trace for each, so this list cannot go stale unnoticed.
 | An unban leaves no renewable rule of its source behind when no other attack lists it | `NoneLeft` |
 | Only the process with the turn renews | `NotWithoutTurn` |
 | A renewal whose COMMIT lands late writes what it decided, on a live rule, at most one TTL after the decision. An attack that held the rule can have ended meanwhile | `LandsAsDecided` |
+| Expiry cannot withdraw a rule whose deadline moved into the future while it waited | `FreshExpiry` checks the deadline at the withdrawal, without consulting the saved version |
 | An ended attack never becomes open again | `NeverReopens` |
 | A replayed unban gives the same answer | `SameAnswer` for the three sets of rule IDs, `ReplayIdle` for no change of a rule, an attack or the record. The model has no status; the ADR takes it from the sets. Deletes that are still pending, an error and a later success are not fixed |
 | Every rule ends | `EndsByStop` bounds each deadline. `RulesEnd`: when time goes on and the expiry check runs, every rule ends for good |
@@ -119,6 +120,7 @@ reached:
 |---|---|
 | `SeeLater`, `SeeAgain` | A renewal moves a deadline, and moves the same rule twice |
 | `SeeLateRenewal` | A renewal lands after the old deadline and saves the rule |
+| `SeeExpirySkip`, `SeeExpirySave` | Expiry reads the old deadline, waits for the row, then skips a renewed rule or saves a withdrawal after the renewal aborts |
 | `SeeRenewalWaits`, `SeeUnbanWaits` | A renewal waits for the COMMIT of an unban, and an unban for that of a renewal |
 | `SeeUnbanAgain` | An unban starts over |
 | `SeeTwoStores`, `SeeTwoLinks` | A second ban stores its event, or creates another rule, while that COMMIT of the first ban is in flight |
@@ -146,6 +148,7 @@ store the ends.
 | `latest stop`, `shortest ttl`: use the shortest TTL across all stops, or ignore TTL on a tie | `RightDeadline` |
 | `event order`: take the higher ID when both stop and TTL tie | `RightHolder` |
 | `rule lock`: a COMMIT that takes too long does not lock the rule | `LandsAsDecided` |
+| `stamp`, `version`: leave `updated_at` unchanged on renewal, or skip the comparison on withdrawal | `FreshExpiry` for each |
 | `check again`: trust the first read and skip every check after the lock | `NotAfterEnd`, `NotPastDeadline`, `NotPaused`, `NotDeferred`, `NotWithdrawing`, `NotSafelisted` |
 | `later`, `half`, `minimum` | `NeverShorter`, `Paced`, `Paced` |
 | `unknown lease`: raise the bound after an unknown commit | `LeaseRaisesStored` |
@@ -200,6 +203,7 @@ Some guards protect less than their names suggest:
 | `Upgraded` | The release with renewal replaces the one without it |
 | `Land`, `Vanish` | A COMMIT that outlived its caller takes effect later, or never. It keeps its rules locked until then |
 | `Expire`, `LeaseRead`, `Tick` | The expiry check saves a withdrawal, a read sets the lease bound, and time passes |
+| `ExpireRead`, `ExpireSave` | [`expire_candidates`](../../src/scheduler/reconcile.rs) reads a due row. After the lock wait, [`insert_withdrawal_on`](../../src/db/repository.rs) requires the same `updated_at` |
 
 ## Bounds and what is left out
 
@@ -227,6 +231,16 @@ arrives at step 0 or 1. A failed ban without a rule can
 be sent again up to step 4, and time goes on until the last deadline has passed.
 `Budget` limits operator changes, restarts and lost or failed commits together.
 Undoing a change is free.
+
+`SplitExpiry` adds the race with an outstanding renewal for one rule and
+one Alertmanager source. The lifecycle lock excludes new local writers.
+The reader can see the old row while the renewal holds its lock. A
+counter models a distinct `updated_at` for each renewal. `Land` changes
+the counter and deadline together. `Vanish` changes neither. The waiting
+withdrawal compares versions even if time has passed both deadlines.
+The ordinary expiry action covers a new check after either outcome.
+PostgreSQL tests still need to show that the timestamps differ at database
+precision.
 
 Not modeled:
 
@@ -297,7 +311,20 @@ above, "one" is a shared source with `alert`.
 | Lease bound | one | 1 | 1 | 377,712 | 10 |
 | Upgrade, with `RulesEnd` | one | 1 | 1 | 456,064 | 36 |
 
-The deep runs were not repeated after the last change, which made an end an added row
-without a lock for the ban. They passed on the version before it, in 26 minutes with at
-most 23,533,716 distinct states and 1.3 GB of state files. Run them again before
-renewal merges.
+The earlier deep runs took 26 minutes with at most 23,533,716 distinct states
+and 1.3 GB of state files. Those runs preceded the change that added an end
+without a lock for the ban.
+
+After the shared-rule amendment and saved-version check, 2026-12-23,
+OpenJDK 21.0.13.1, TLC 1.7.4, four workers. The normal run reached all
+29 actions and covered 51 guard switches, including the redundant `old
+holder` check. It caught 86 expected failures, including the witnesses
+and documented limits. Totals sum distinct states across separate graphs.
+
+| Case | Distinct states | Seconds |
+|---|---:|---:|
+| Saved version, age 3 | 237,523 | 8 |
+| Saved version, age 5 (deep) | 580,303 | 10 |
+| Largest deep graph, two changes and one source | 31,128,762 | 711 |
+| Normal recipe, including controls | 3,337,604 | 180 |
+| Deep recipe | 84,396,338 | 2,098 |

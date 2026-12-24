@@ -6,6 +6,7 @@ CONSTANTS Shapes,   \* the source layouts to start from, see AllShapes
           Budget,   \* operator changes, restarts and lost or failed commits together
           TTL, SecondTTL, MinTTL, Age, Life, LastBan, Horizon,
           Lease,    \* follow the lease bound
+          SplitExpiry, \* let expiry read through an outstanding renewal
           Upgrade,  \* start with the release that records attacks but does not renew
           Witness,  \* record the first unban and count renewals, for the See properties
           Fault     \* one guard removed, "none" for the design
@@ -38,13 +39,13 @@ Max(S) == CHOOSE x \in S : \A y \in S : y <= x
 Least(S) == CHOOSE x \in S : \A y \in S : x <= y
 Step(a) == IF a = 2 /\ SecondTTL # 0 THEN SecondTTL ELSE TTL
 
-Idle == [k |-> "none", a |-> 0, r |-> 0, want |-> {}, clear |-> FALSE, plan |-> {}, kept |-> {}]
+Idle == [k |-> "none", a |-> 0, r |-> 0, version |-> 0, want |-> {}, clear |-> FALSE, plan |-> {}, kept |-> {}]
 NoUnban == [done |-> FALSE, kept |-> {}, held |-> {}, out |-> {}]
 Unsent == [op |-> "none", x |-> 0, r |-> 0, saw |-> {}, plan |-> NoUnban,
            ans |-> "none", mode |-> FALSE, at |-> 0, dl |-> 0, step |-> 0]
 NewAttack == [ans |-> "new", mode |-> FALSE, recv |-> 0, list |-> {},
               ended |-> FALSE, over |-> FALSE]
-NoRule == [st |-> "none", by |-> 0, dl |-> 0, made |-> 0, last |-> 0, held |-> FALSE]
+NoRule == [st |-> "none", by |-> 0, dl |-> 0, version |-> 0, made |-> 0, last |-> 0, held |-> FALSE]
 Init == s \in {[shape |-> x, now |-> 0, left |-> Budget,
     on |-> [i \in Two |-> i = 1 \/ ~x.plain], paused |-> FALSE, safe |-> FALSE, policy |-> TRUE,
     att |-> [a \in Two |-> NewAttack],
@@ -318,6 +319,7 @@ RenewRead ==
     /\ Free /\ s.renews
     /\ \E r \in Rules : May(r) /\ s' = [s EXCEPT !.job = [Idle EXCEPT !.k = "renew", !.r = r]]
 Write(t, r, dl) == [t EXCEPT !.rule[r].dl = dl,
+    !.rule[r].version = IF SplitExpiry /\ On("stamp") THEN @ + 1 ELSE @,
     !.grown = IF Witness /\ r = 1 /\ dl > t.rule[r].dl THEN Min(@ + 1, 2) ELSE @]
 \* The caller of a COMMIT that takes too long does not know the result, so it
 \* must not raise the lease bound. The rule stays locked until the COMMIT resolves.
@@ -352,10 +354,22 @@ Land ==
           \/ m.op = "renew" /\ s' = Write(t, m.r, m.dl)
 Vanish == s.sent.op # "none" /\ s' = [s EXCEPT !.sent = Unsent]
 
+Retire(t,r) == [t EXCEPT !.rule[r] = [@ EXCEPT !.st = "withdrawing", !.last = 0, !.held = FALSE]]
 Expire ==
     /\ Free /\ On("expiry")
-    /\ \E r \in Rules \ SentRules : Live(r) /\ s.rule[r].dl <= s.now
-                                  /\ s' = [s EXCEPT !.rule[r] = [@ EXCEPT !.st = "withdrawing", !.last = 0, !.held = FALSE]]
+    /\ \E r \in Rules \ SentRules : Live(r) /\ s.rule[r].dl <= s.now /\ s' = Retire(s,r)
+\* The expiry reader holds the lifecycle lock but sees the pre-COMMIT row.
+\* Only this renewal can change it before the withdrawal takes the row lock.
+ExpireRead ==
+    /\ SplitExpiry /\ Free /\ On("expiry") /\ s.sent.op = "renew"
+    /\ LET r == s.sent.r IN
+       /\ Live(r) /\ s.rule[r].dl <= s.now
+       /\ s' = [s EXCEPT !.job = [Idle EXCEPT !.k = "expire", !.r = r, !.version = s.rule[r].version]]
+ExpireSave ==
+    /\ s.job.k = "expire" /\ s.job.r \notin SentRules
+    /\ LET r == s.job.r IN
+       s' = IF Live(r) /\ (~On("version") \/ s.rule[r].version = s.job.version)
+            THEN Retire(Done(s),r) ELSE Done(s)
 LeaseRead ==
     /\ Lease
     /\ s' = [s EXCEPT !.lease = Max({0} \cup {s.rule[r].dl : r \in {q \in Rules : Live(q)}})]
@@ -366,11 +380,12 @@ Input == BanCheck \/ UnbanRead \/ Replay \/ PersonWithdraws \/ SafelistRead \/ S
          \/ Pause \/ Resume \/ SettingOff \/ SettingOn \/ PolicyChange \/ Restart \/ Upgraded
 Work == BanStore \/ BanLink \/ BanAnswer \/ UnbanAgain \/ UnbanCommit \/ SafelistAdd \/ RenewCommit \/ StaleRenewal
         \/ Land \/ Vanish \/ Tick \/ RenewRead \/ LeaseRead
-Next == Input \/ Work \/ Expire
+Next == Input \/ Work \/ Expire \/ ExpireRead \/ ExpireSave
 \* Reports may stop at any point. Time, the expiry check, a started job and a
 \* sent COMMIT may not.
 Spec == Init /\ [][Next]_s /\ WF_s(Tick) /\ WF_s(Land \/ Vanish)
-        /\ WF_s(BanStore \/ BanLink \/ BanAnswer \/ UnbanAgain \/ UnbanCommit \/ RenewCommit) /\ SF_s(Expire)
+        /\ WF_s(BanStore \/ BanLink \/ BanAnswer \/ UnbanAgain \/ UnbanCommit \/ RenewCommit \/ ExpireSave)
+        /\ SF_s(Expire)
 
 ---------------------------------------------------------------------------
 \* Properties. None of them reads the switch, `ended` or a guard above. A renewal
@@ -419,7 +434,11 @@ LandsAsDecided == [][LET r == s.sent.r IN
     (s.sent.op = "renew" /\ s'.sent = Unsent /\ s'.rule # s.rule) =>
         /\ s.rule[r].st = "live" /\ ~s.rule[r].held /\ s.rule[r].dl < s.sent.dl
         /\ s.sent.dl <= s.sent.at + s.sent.step
-        /\ s'.rule[r] = [s.rule[r] EXCEPT !.dl = s.sent.dl]]_s
+        /\ s'.rule[r] = [s.rule[r] EXCEPT !.dl = s.sent.dl, !.version = s'.rule[r].version]]_s
+\* Judge by the current deadline, independently of both version guards.
+FreshExpiry == [][ExpireSave /\ s'.rule # s.rule => s.rule[s.job.r].dl <= s.now]_s
+SeeExpirySkip == [][~(ExpireSave /\ s.rule[s.job.r].dl > s.now /\ s'.rule = s.rule)]_s
+SeeExpirySave == [][~(ExpireSave /\ s'.rule # s.rule)]_s
 LeaseRaisesStored == [][s'.lease > s.lease => \E r \in Rules : s'.rule[r].st = "live" /\ s'.lease <= s'.rule[r].dl]_s
 
 NeverReopens == \A a \in Two : Open(a) => ~s.att[a].over
