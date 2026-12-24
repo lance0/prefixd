@@ -614,6 +614,30 @@ async fn an_unban_whose_client_left_is_marked_and_a_replay_is_not() {
     assert_eq!(rows[1].unban_reported_at, None, "{:?}", rows[1]);
 }
 
+#[tokio::test]
+async fn a_retry_too_old_for_the_trial_discard_is_not_reported_as_applicable() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (f, clock) = waiting(&books(&[COPY, REAL]), |s| {
+        s.correlation =
+            crate::config::parse_yaml("enabled: false\nsources: {a: {reports_end: true}}").unwrap();
+    });
+    let mut input = sized_event("retry", "a", Some(5000));
+    input.top_dst_ports = Some(vec![53]);
+    f.repo
+        .fail_safelist
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(ban(&f, input.clone()).await.is_err());
+    f.repo
+        .fail_safelist
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    advance(&clock, 3601);
+    assert_eq!(ban(&f, input).await.unwrap().status, "accepted");
+    let row = seen(&f).await.pop().unwrap();
+    assert_eq!(row.result, ObservedResult::Refused, "{row:?}");
+    assert_eq!(row.refusal_scope, Some(RefusalScope::Event));
+    assert_eq!(json!(row.code), "attack_age_exceeded");
+}
+
 /// `trial` would discard, but the small rule is live with the same match. The
 /// row shows what enforce mode then stores: the rule stays police.
 #[tokio::test]

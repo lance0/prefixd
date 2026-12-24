@@ -93,6 +93,7 @@ const REASONS = new Map([
   ["no_allowed_ports", "The service allows none of the ports"], ["destination_ports_required", "No destination ports were reported"],
   ["ttl_out_of_bounds", "Its time is outside the limits"], ["not_owned", "Not a customer address"], ["blackhole_disabled", "Blackholing is off"],
   ["blackhole_source_not_allowed", "This detector may not blackhole"], ["lifetime_cap_exceeded", "The rule would get too old"],
+  ["attack_age_exceeded", "The rule would outlast the maximum attack age"],
   ["conflict_active_mitigation", "Another rule holds this traffic"], ["conflict_pair_overlap", "Another rule holds this traffic"],
   ["storage_unavailable", "The database did not answer"], ["validation_failed", "The rule is not valid"],
 ])

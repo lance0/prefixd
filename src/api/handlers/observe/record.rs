@@ -69,6 +69,8 @@ pub(in crate::api::handlers) struct Observing {
     /// a trial would have had. A ban that ended before that keeps the moment
     /// before policy was applied, not that of the later refusal.
     pub at: Timestamp,
+    /// The whole-step retry check precedes correlation and the first write.
+    pub age_check_at: Timestamp,
     /// `None` when the ban ended before it read its signal group.
     pub evidence: Option<Evidence>,
     /// Every live rule this ban extended, in order.
@@ -111,6 +113,7 @@ impl Observing {
                 .and_then(serde_json::Value::as_str)
                 .and_then(crate::domain::Direction::parse),
             at,
+            age_check_at: at,
             evidence: None,
             extended: Vec::new(),
         })
@@ -182,6 +185,7 @@ impl Extension {
 
 /// A ban whose local decision is final.
 pub(in crate::api::handlers) struct ObservedBan {
+    pub age: AdmissionAge,
     pub observing: Observing,
     pub event: AttackEvent,
     pub outcome: EventOutcome,

@@ -604,6 +604,25 @@ on resend. That response adds
 `outcome_mitigation_ids`; these are historical local intent, not proof of
 current speaker or router state.
 
+For a ban first stored with `reports_end: true` and a nonempty ID, the
+controller limits each new `police` or `discard` deadline to the earlier of
+the current time plus the step TTL and first receipt plus the action's
+`timers.open_attack_max_age_seconds`. This can cost a new rule the processing
+time when the TTL equals the age. An existing later deadline stands.
+
+For a recoverable retry while the source still reports ends, the controller
+checks the **full** step TTL once, before writing any rule. An extension uses
+the existing rule's action, even when the playbook chose a different one.
+Equality fits. If any eligible rule is even one microsecond over its limit,
+the whole retry gets `422 attack_age_exceeded` (`guardrail_rejected`).
+After the check, each deadline stays within its limit, so processing time
+can shorten the remaining TTL but cannot cause a later age refusal. Batches
+and signal adapters carry the same code in the affected result. The controller
+uses its wall clock, not the detector timestamp or elapsed time since restart.
+PostgreSQL stores first receipt to microseconds. Keep controller clocks in sync:
+a clock ahead can refuse a retry early and one behind can accept it late.
+Untracked bans, blackholes and ordinary duplicates have no new age check.
+
 A new event whose request stops after storage but before admission can resume
 with the same ID on its original POP. It keeps its original UUID and payload
 and rechecks current policy and guardrails. Another POP returns a scope-conflict
@@ -6003,6 +6022,11 @@ unwrapped correlation config sent without the `config` field; `details.errors`
 names the field, never its value.
 
 Validation rules (rejected with 400 on failure):
+- A source with `reports_end: true` must meet the
+  [playbook TTL limits for open attacks](../how-to/upgrading.md#check-playbook-ttls-for-open-attacks),
+  even with `enabled: false`. Playbook saves and checks apply the same rule.
+  A new conflict with next-start limits also fails; correlation saves log
+  warnings for existing next-start conflicts.
 - `window_seconds` must be > 0
 - `min_sources` must be >= 1
 - `confidence_threshold` must be between 0.0 and 1.0
@@ -6916,6 +6940,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `invalid_action` | 422 | FlowSpec action is invalid |
 | `ttl_required` | 422 | TTL is required but absent |
 | `ttl_out_of_bounds` | 422 | TTL is outside configured bounds |
+| `attack_age_exceeded` | 422 | A retried ban's full TTL would exceed the maximum attack age from first receipt |
 | `lifetime_cap_exceeded` | 422 | Total FlowSpec lifetime exceeds the cap |
 | `prefix_length_violation` | 422 | Destination prefix length violates bounds |
 | `safelisted` | 422 | Target overlaps the safelist |

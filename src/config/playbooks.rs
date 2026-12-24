@@ -5,6 +5,7 @@ use std::path::Path;
 
 use crate::bgp::FlowSpecMatchSupport;
 use crate::config::{GuardrailsConfig, Inventory, MAX_OBSERVING, PlaybookMode};
+use crate::correlation::CorrelationConfig;
 use crate::domain::{
     ActionType, AttackVector, FlowSpecAction, FlowSpecNlri, FragmentMatch, MatchCriteria,
     MatchedConstraints, MatchedFloor, PacketLengthRange, canonical_ports,
@@ -445,6 +446,36 @@ pub struct PlaybookLimits {
 }
 
 impl PlaybookLimits {
+    fn checks(&self) -> PlaybookChecks {
+        PlaybookChecks {
+            errors: self.running_errors().collect(),
+            warnings: self.running_warnings().collect(),
+            next_start_warnings: Vec::new(),
+        }
+    }
+
+    fn compare_next(&self, checks: &mut PlaybookChecks, next: &Self, current: &Self) {
+        for issue in &next.refused {
+            if self.reports(issue) {
+                continue;
+            }
+            let message = next_start_limit_message(issue);
+            if current.reports(issue) {
+                checks.next_start_warnings.push(message.clone());
+                checks.warnings.push(message);
+            } else {
+                checks.errors.push(message);
+            }
+        }
+        for issue in next.ttl.iter().chain(&next.warnings) {
+            if !self.reports(issue) {
+                let warning = next_start_limit_message(issue);
+                checks.next_start_warnings.push(warning.clone());
+                checks.warnings.push(warning);
+            }
+        }
+    }
+
     /// Refusals for a check against the running limits.
     fn running_errors(&self) -> impl Iterator<Item = String> + '_ {
         self.refused
@@ -606,11 +637,7 @@ impl Playbooks {
         speaker: crate::bgp::SpeakerCapabilities,
     ) -> PlaybookChecks {
         let running = self.check_limits(running_settings, speaker);
-        let mut checks = PlaybookChecks {
-            errors: running.running_errors().collect(),
-            warnings: running.running_warnings().collect(),
-            next_start_warnings: Vec::new(),
-        };
+        let mut checks = running.checks();
         let Some(next) = next else {
             return checks;
         };
@@ -624,26 +651,121 @@ impl Playbooks {
         };
         let next_limits = self.check_limits(next, next_speaker);
         let running_under_next = running_books.check_limits(next, next_speaker);
-        for issue in &next_limits.refused {
-            if running.reports(issue) {
-                continue;
-            }
-            if running_under_next.reports(issue) {
-                let warning = next_start_limit_message(issue);
-                checks.next_start_warnings.push(warning.clone());
-                checks.warnings.push(warning);
-            } else {
-                checks.errors.push(next_start_limit_message(issue));
-            }
-        }
-        for issue in next_limits.ttl.iter().chain(&next_limits.warnings) {
-            if !running.reports(issue) {
-                let warning = next_start_limit_message(issue);
-                checks.next_start_warnings.push(warning.clone());
-                checks.warnings.push(warning);
+        running.compare_next(&mut checks, &next_limits, &running_under_next);
+        checks
+    }
+
+    /// Source policy is live configuration, unlike the timers in prefixd.yaml.
+    /// Compare the proposed pair with the currently published pair on both limits.
+    pub(crate) fn check_attack_ages(
+        &self,
+        sources: &CorrelationConfig,
+        current: (&Playbooks, &CorrelationConfig),
+        running: &crate::config::Settings,
+        next: Option<&crate::config::Settings>,
+    ) -> PlaybookChecks {
+        let limits = self.attack_limits(sources, running);
+        let mut checks = limits.checks();
+        if let Some(next) = next {
+            let proposed = self.attack_limits(sources, next);
+            if !proposed.refused.is_empty() {
+                limits.compare_next(
+                    &mut checks,
+                    &proposed,
+                    &current.0.attack_limits(current.1, next),
+                );
             }
         }
         checks
+    }
+
+    pub(super) fn attack_limits(
+        &self,
+        sources: &CorrelationConfig,
+        settings: &crate::config::Settings,
+    ) -> PlaybookLimits {
+        let mut limits = PlaybookLimits::default();
+        if !sources
+            .sources
+            .values()
+            .any(|s| s.reports_end == Some(true))
+        {
+            return limits;
+        }
+        let ages = settings.timers.open_attack_max_age_seconds;
+        for book in &self.playbooks {
+            let Some(step) = self.get_initial_step(book) else {
+                continue;
+            };
+            if book.is_observing() || step.ttl_seconds <= ages.police.min(ages.discard) {
+                continue;
+            }
+            // A missing intersection sends the entire step to udp_flood,
+            // including its static siblings. None selects the built-in library.
+            if settings
+                .amplification
+                .reflector_ports
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+                && step.rules.iter().any(|rule| {
+                    matches!(
+                        rule.match_criteria.src_ports,
+                        Some(SrcPortsSpec::FromEvent(_))
+                    )
+                })
+            {
+                continue;
+            }
+            let matcher = &book.match_criteria;
+            // The least event satisfying this matcher for a given source also
+            // satisfies every earlier matcher that could hide it completely.
+            // Leave inventory unconstrained: customers and services can change.
+            let reachable = |source: &str| {
+                if matcher.scope == EventScope::Prefix
+                    && crate::guardrails::check_detector_prefix(&settings.guardrails, source)
+                        .is_err()
+                {
+                    return false;
+                }
+                let query = PlaybookQuery {
+                    source,
+                    vector: matcher.vector,
+                    scope: matcher.scope,
+                    has_ports: matcher.require_top_ports,
+                    customer_id: matcher.customer_id.as_deref(),
+                    service_id: matcher.service_id.as_deref(),
+                    pps: matcher.min_pps.and_then(|n| n.try_into().ok()),
+                    bps: matcher.min_bps.and_then(|n| n.try_into().ok()),
+                };
+                self.find_playbook(&query)
+                    .is_some_and(|selected| std::ptr::eq(selected, book))
+            };
+            let tracked = match matcher.source.as_deref() {
+                Some(source) => sources.reports_end(source) && reachable(source),
+                None => sources
+                    .sources
+                    .iter()
+                    .any(|(name, config)| config.reports_end == Some(true) && reachable(name)),
+            };
+            if !tracked {
+                continue;
+            }
+            for (action, name, max) in [
+                (PlaybookAction::Police, "police", ages.police),
+                (PlaybookAction::Discard, "discard", ages.discard),
+            ] {
+                if step.ttl_seconds > max
+                    && (step.action == Some(action)
+                        || step.rules.iter().any(|rule| rule.action == action))
+                {
+                    limits.refused.push(format!(
+                        "playbook {:?} (enforce) step[0]: ttl_seconds {} exceeds timers.open_attack_max_age_seconds.{name} {max} for a source with reports_end; lower ttl_seconds to at most {max}",
+                        book.name, step.ttl_seconds
+                    ));
+                }
+            }
+        }
+        limits
     }
 
     /// Checks the step admission selects; later steps never run. Each narrowed
@@ -1201,6 +1323,148 @@ mod tests {
             flowspec_export: true,
             flowspec_match: FlowSpecMatchSupport::ALL,
         }
+    }
+
+    #[test]
+    fn attack_limits_require_prefix_permission_for_the_reporting_source() {
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.timers.open_attack_max_age_seconds.discard = 3600;
+        let books = Playbooks::from_yaml(
+            "
+playbooks:
+  - name: net
+    match: {vector: udp_flood, scope: prefix, require_top_ports: true}
+    steps: [{action: discard, ttl_seconds: 7200}]
+",
+        )
+        .unwrap();
+        let sources: CorrelationConfig =
+            crate::config::parse_yaml("sources: {alpha: {reports_end: true}}").unwrap();
+        settings.guardrails.allow_detector_prefix = false;
+        settings.guardrails.detector_prefix_sources = vec!["alpha".into()];
+        assert!(books.attack_limits(&sources, &settings).refused.is_empty());
+        settings.guardrails.allow_detector_prefix = true;
+        settings.guardrails.detector_prefix_sources = vec!["beta".into()];
+        assert!(books.attack_limits(&sources, &settings).refused.is_empty());
+        settings
+            .guardrails
+            .detector_prefix_sources
+            .push("alpha".into());
+        let errors = books.attack_limits(&sources, &settings).refused;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("net") && errors[0].contains("discard 3600"));
+    }
+
+    #[test]
+    fn attack_limits_follow_first_enforced_match_per_source_and_action() {
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.timers.open_attack_max_age_seconds.police = 7200;
+        settings.timers.open_attack_max_age_seconds.discard = 3600;
+        let sources: CorrelationConfig = crate::config::parse_yaml(
+            "enabled: false\nsources: {alpha: {reports_end: true}, beta: {reports_end: false}}",
+        )
+        .unwrap();
+        let mut books = Playbooks::from_yaml(
+            r"
+playbooks:
+  - name: observe
+    mode: observe
+    match: {vector: udp_flood}
+    steps: [{action: discard, ttl_seconds: 7201}]
+  - name: alpha
+    match: {vector: udp_flood, source: alpha}
+    steps:
+      - {action: police, rate_bps: 1000000, ttl_seconds: 7200}
+      - {action: discard, ttl_seconds: 7201}
+  - name: fallback
+    match: {vector: udp_flood}
+    steps: [{action: discard, ttl_seconds: 3601}]
+  - name: other
+    match: {vector: syn_flood, source: beta}
+    steps: [{action: discard, ttl_seconds: 7201}]
+",
+        )
+        .unwrap();
+        assert!(books.attack_limits(&sources, &settings).refused.is_empty());
+        // A report below the new floor can now reach the catch-all.
+        books.playbooks[1].match_criteria.min_pps = Some(1);
+        let errors = books.attack_limits(&sources, &settings).refused;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("fallback") && errors[0].contains("discard 3600"));
+        books.playbooks[2].steps[0].ttl_seconds = 3600;
+        books.playbooks[1].steps[0].ttl_seconds += 1;
+        let errors = books.attack_limits(&sources, &settings).refused;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("alpha") && errors[0].contains("police 7200"));
+        assert!(
+            books
+                .attack_limits(&CorrelationConfig::default(), &settings)
+                .refused
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn attack_limits_skip_a_step_that_needs_an_empty_reflector_library() {
+        let mut settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        let sources: CorrelationConfig =
+            crate::config::parse_yaml("sources: {alpha: {reports_end: true}}").unwrap();
+        let books = Playbooks::from_yaml(
+            "
+playbooks:
+  - name: narrowed
+    match: {vector: udp_amplification}
+    steps:
+      - ttl_seconds: 3601
+        rules:
+          - {match: {src_ports: [123]}, action: discard}
+          - {match: {src_ports: from_event}, action: police, rate_bps: 1000000}
+",
+        )
+        .unwrap();
+        settings.amplification.reflector_ports = Some(vec![]);
+        assert!(books.attack_limits(&sources, &settings).refused.is_empty());
+        let mut next = settings.clone();
+        next.amplification =
+            crate::config::parse_yaml("reflector_ports: [{port: 53, name: dns}]").unwrap();
+        let errors = books.attack_limits(&sources, &next).refused;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("discard 3600"));
+        let checks = books.check_attack_ages(
+            &sources,
+            (&books, &CorrelationConfig::default()),
+            &settings,
+            Some(&next),
+        );
+        assert_eq!(checks.errors.len(), 1);
+    }
+
+    #[test]
+    fn attack_limits_check_each_narrowed_action_once() {
+        let settings: crate::config::Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        let sources: CorrelationConfig =
+            crate::config::parse_yaml("sources: {alpha: {reports_end: true}}").unwrap();
+        let books = Playbooks::from_yaml(
+            r"
+playbooks:
+  - name: narrowed
+    match: {vector: udp_amplification}
+    steps:
+      - ttl_seconds: 3601
+        rules:
+          - {match: {src_ports: [53]}, action: police, rate_bps: 1000000}
+          - {match: {src_ports: [123]}, action: discard}
+          - {match: {fragment: non_first}, action: discard}
+",
+        )
+        .unwrap();
+        let errors = books.attack_limits(&sources, &settings).refused;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("discard 3600"));
     }
 
     #[test]

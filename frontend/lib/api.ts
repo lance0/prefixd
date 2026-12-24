@@ -1204,7 +1204,7 @@ const refusalStatus = {
   conflict_manual_marking: 409, retired_at_admission: 409, protection_loss_unconfirmed: 409,
   payload_too_large: 413, unsupported_media_type: 415,
   invalid_body: 422, config_invalid: 422, invalid_action: 422, ttl_required: 422,
-  ttl_out_of_bounds: 422, lifetime_cap_exceeded: 422, prefix_length_violation: 422,
+  ttl_out_of_bounds: 422, attack_age_exceeded: 422, lifetime_cap_exceeded: 422, prefix_length_violation: 422,
   safelisted: 422, not_owned: 422, too_many_ports: 422, too_many_source_ports: 422,
   invalid_match: 422, fragment_match_not_allowed: 422, packet_length_match_not_allowed: 422,
   tcp_flags_match_not_allowed: 422, quota_exceeded: 422, new_mitigation_rate_exceeded: 422,

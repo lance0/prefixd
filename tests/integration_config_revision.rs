@@ -2955,3 +2955,164 @@ playbooks:
         assert_eq!(report["observe_switches_incomplete"], true);
     }
 }
+
+fn attack_books(extra: u32) -> Value {
+    json!({"playbooks": [
+        {"name":"udp", "mode":"enforce", "match":{"vector":"udp_flood"},
+         "steps":[{"action":"police","rate_bps":5000000,"ttl_seconds":7200 + extra}]},
+        {"name":"syn", "mode":"enforce", "match":{"vector":"syn_flood"},
+         "steps":[{"action":"discard","ttl_seconds":3600 + extra}]}
+    ]})
+}
+
+fn attack_fixture(tracked: bool, extra: u32, lower_on_disk: bool) -> (tempfile::TempDir, Fixture) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut running = settings(AuthMode::None);
+    running.timers.max_ttl_seconds = 10_000;
+    running.timers.open_attack_max_age_seconds.police = 7200;
+    running.correlation = serde_json::from_value(json!({
+        "enabled": false, "sources": {"fastnetmon": {"reports_end": tracked}}
+    }))
+    .unwrap();
+    let mut disk = running.clone();
+    if lower_on_disk {
+        disk.timers.open_attack_max_age_seconds.police = 3600;
+    }
+    for (file, value) in [
+        ("prefixd.yaml", serde_json::to_value(disk).unwrap()),
+        (
+            "inventory.yaml",
+            serde_json::to_value(common::test_inventory()).unwrap(),
+        ),
+        ("playbooks.yaml", attack_books(extra)),
+        (
+            "correlation.yaml",
+            serde_json::to_value(&running.correlation).unwrap(),
+        ),
+    ] {
+        std::fs::write(
+            dir.path().join(file),
+            serde_saphyr::to_string(&value).unwrap(),
+        )
+        .unwrap();
+    }
+    let books = serde_json::from_value(attack_books(extra)).unwrap();
+    let fixture = fixture_with_books(dir.path(), running, books);
+    (dir, fixture)
+}
+
+#[tokio::test]
+async fn either_save_checks_open_attack_age_even_without_correlation() {
+    for (path, file) in [
+        (PLAYBOOKS, "playbooks.yaml"),
+        (CORRELATION, "correlation.yaml"),
+    ] {
+        for (extra, next) in [(0, false), (1, false), (0, true)] {
+            let books = path == PLAYBOOKS;
+            let (dir, f) = attack_fixture(books, if books { 0 } else { extra }, next);
+            let rev = revision(&f.app, path, &[]).await;
+            let original = std::fs::read(dir.path().join(file)).unwrap();
+            let candidate = if books {
+                let mut value = attack_books(extra);
+                if next {
+                    value["playbooks"][0]["steps"][0]["ttl_seconds"] = json!(5000);
+                }
+                value
+            } else {
+                json!({"enabled":false, "sources":{"fastnetmon":{"reports_end":true}}})
+            };
+            for check_only in [true, false] {
+                if check_only && !books {
+                    continue;
+                }
+                let mut body = put_value(path, candidate.clone(), &rev);
+                if check_only {
+                    body["check_only"] = json!(true);
+                }
+                let (status, response, text, _) = send(&f.app, "PUT", path, &[], Some(body)).await;
+                if extra == 0 && !next {
+                    assert_eq!(status, StatusCode::OK, "{path}: {text}");
+                    continue;
+                }
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {text}");
+                assert_eq!(response["code"], "validation_failed");
+                assert!(
+                    text.contains("open_attack_max_age_seconds.police"),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("after the next restart (prefixd.yaml)"),
+                    next,
+                    "{text}"
+                );
+                assert_eq!(
+                    text.contains("open_attack_max_age_seconds.discard"),
+                    !next,
+                    "{text}"
+                );
+                assert_eq!(revision(&f.app, path, &[]).await, rev);
+                assert_eq!(std::fs::read(dir.path().join(file)).unwrap(), original);
+                assert_eq!(audit_count(&f.repo).await, 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn reload_checks_open_attack_age_on_the_proposed_pair_before_publishing() {
+    let (dir, f) = attack_fixture(false, 1, false);
+    let rev = revision(&f.app, CORRELATION, &[]).await;
+    std::fs::write(
+        dir.path().join("correlation.yaml"),
+        "enabled: false\nsources: {fastnetmon: {reports_end: true}}",
+    )
+    .unwrap();
+    let (status, response, text, _) = send(&f.app, "POST", "/v1/config/reload", &[], None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert_eq!(response["code"], "config_invalid");
+    assert!(
+        text.contains("open_attack_max_age_seconds.discard"),
+        "{text}"
+    );
+    assert_eq!(revision(&f.app, CORRELATION, &[]).await, rev);
+    assert!(
+        !f.state
+            .correlation_config
+            .read()
+            .await
+            .reports_end("fastnetmon")
+    );
+    std::fs::write(
+        dir.path().join("playbooks.yaml"),
+        serde_saphyr::to_string(&attack_books(0)).unwrap(),
+    )
+    .unwrap();
+    reload_ok(&f.app).await;
+    assert!(
+        f.state
+            .correlation_config
+            .read()
+            .await
+            .reports_end("fastnetmon")
+    );
+}
+
+#[tokio::test]
+async fn existing_open_attack_age_conflict_after_restart_only_warns() {
+    let (_dir, f) = attack_fixture(true, 0, true);
+    let mut draft = attack_books(0);
+    draft["playbooks"][1]["steps"][0]["ttl_seconds"] = json!(60);
+    let rev = revision(&f.app, PLAYBOOKS, &[]).await;
+    let body = put_value(PLAYBOOKS, draft, &rev);
+    let (status, response, text, _) = send(&f.app, "PUT", PLAYBOOKS, &[], Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let warnings = response["warnings"].to_string();
+    assert!(
+        warnings.contains("after the next restart (prefixd.yaml)"),
+        "{text}"
+    );
+    assert!(
+        warnings.contains("open_attack_max_age_seconds.police 3600"),
+        "{text}"
+    );
+}
