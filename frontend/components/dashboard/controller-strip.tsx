@@ -1,6 +1,7 @@
 "use client"
 
 import type { ReactNode } from "react"
+import Link from "next/link"
 import { CircleAlert, TriangleAlert } from "lucide-react"
 import { operationsCauseText } from "@/components/dashboard/status-pill"
 import { heldPeerAdminState } from "@/components/dashboard/peer-admin-state"
@@ -213,7 +214,10 @@ function operationsWarning(health: HealthResponse, formatTime: (value: string) =
     id: "operations",
     serious: true,
     lead: <>Operations incident open since {formatTime(opened)} <Ticking>({formatRelative(opened, controllerNow())})</Ticking>:</>,
-    rest: `${operationsCauseText(causes)}.`,
+    rest: <>
+      {operationsCauseText(causes)}.
+      {causes.some((cause) => cause.startsWith("detector_")) ? <> <Link href="/correlation" className="underline underline-offset-4">See detectors</Link></> : null}
+    </>,
   }
 }
 

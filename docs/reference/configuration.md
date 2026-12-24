@@ -1065,7 +1065,13 @@ and the counters should keep advancing. Clear the gap to stop both checks.
 **Last report** tracks attack reports, not liveness. **Last heartbeat**
 shows check-ins even for detectors that have never reported an attack.
 A failed or old health read cannot confirm a check-in. See also
-[status and doctor](cli.md#detector-watches-in-status). No alerts are sent.
+[status and doctor](cli.md#detector-watches-in-status).
+
+A source that misses its gap, or whose expected counters stop, opens an
+[operational incident](../how-to/alerting.md#when-a-detector-goes-silent) on
+the active enforced controller. Destinations with `operations: true` receive
+it. No rule changes. Keep the watches the same on all controllers of a POP: a
+source that is missing after a takeover counts as removed, not as silent.
 
 #### Open attacks
 

@@ -255,7 +255,8 @@ ownership, mode, credential and watch before reading the body. A well-formed
 token costs one indexed lookup. The usual best-effort `last_used_at` update
 can run even on a refused request. No receipt needs a database write.
 Heartbeats never create events, signal groups or rules. Attack reports
-never refresh a watch.
+never refresh a watch. A missing heartbeat opens an
+[operational incident](../how-to/alerting.md#when-a-detector-goes-silent).
 
 ## Events
 
@@ -5101,7 +5102,8 @@ observation. `traffic_age_seconds` adds elapsed time to the last numeric
 age and stays null without evidence. At the interval limit a gap is overdue.
 `reset_reason` is null during observation, `standby` or
 `credential_store_unavailable` while elapsed time and ages are unavailable.
-These observations do not affect `status`, readiness or incidents.
+These observations do not affect `status` or readiness. `silent` and `stale`
+open an operational incident on an enforced controller.
 
 `open_attacks` has `sources`, which maps each source to its effective
 [`reports_end`](configuration.md#open-attacks), and `max_age_seconds` with
@@ -5128,14 +5130,17 @@ this POP.
   - `not_confirmed`: no clean evaluator step within 15 seconds. The step has
     not run yet in this tenure, failed or stalled; an input it needs was not
     read (a failed or stale withdrawal sample, a speaker observation failure,
-    or a stale or failing reconciliation stream); or a pending-withdrawal
+    a stale or failing reconciliation stream, or a detector watch that is
+    `waiting`, `unknown` or `unobserved`); or a pending-withdrawal
     degradation is inside its 30-second confirmation hold. Evidence the
     evaluator cannot read neither opens nor clears an incident.
 - `not_evaluated`: a standby, dry-run mode, or before the first reconciliation
   pass of the current tenure.
 
-`causes` contains `withdrawal_pending`, `speaker_observation` and/or
-`reconciliation_failing`. An incident is kept across restarts and failover. It
+`causes` contains `withdrawal_pending`, `speaker_observation`,
+`reconciliation_failing`, `detector_silent` and/or `detector_traffic_stale`.
+It never names a source; read `detector_watches` for that. An incident is kept
+across restarts and failover. It
 resolves only after positive evidence for every cause over the recovery hold.
 
 `withdrawal_backlog` reports this controller's POP, read through the same backlog

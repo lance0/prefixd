@@ -165,7 +165,8 @@ Allow a timer cycle for startup. The companion checks PID 1 and the same
 loopback metrics as the [host timer](../how-to/detectors/fastnetmon.md#check-results).
 It has separate temporary counter state. Stopping FastNetMon also stops
 the companion. Check that the watch turns silent after the gap, then start
-both again as above.
+both again as above. The kit stays in dry-run, so it shows the watch but opens
+no [incident](../how-to/alerting.md#when-a-detector-goes-silent).
 
 If FastNetMon crashes, Docker restarts it without the companion, and the watch
 stays silent. Recreate only the companion, which keeps the collector's ban list:

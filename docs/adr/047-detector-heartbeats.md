@@ -1,6 +1,6 @@
 # ADR 047: Know when a detector goes silent
 
-**2026-12-23. Receiver, authenticated health detail, [Community sender](../how-to/detectors/fastnetmon.md#community-heartbeats) and [Watchdog recipe](../how-to/detectors/alertmanager.md) implemented. Incidents proposed.**
+**2026-12-23. Receiver, authenticated health detail, [Community sender](../how-to/detectors/fastnetmon.md#community-heartbeats), [Watchdog recipe](../how-to/detectors/alertmanager.md) and [incidents](../how-to/alerting.md#when-a-detector-goes-silent) implemented.**
 
 A quiet link, a stopped detector, a revoked token and a blocked callback can
 all leave the same empty event list. A running collector can stop receiving
@@ -151,6 +151,13 @@ Keep [post-commit alerts](../how-to/alerting.md#send-operational-incidents):
 clearance. One incident per POP. Name up to three affected sources and count
 the rest: “pop-a: fastnetmon missed its 90 s heartbeat; check process, path and
 token” or “Heartbeat received; no counter progress for 90 s.”
+
+Incident clarification: a removed check retires its source, and the cause clears
+after the hold. That proves nothing about the detector, so `operations.recovered`
+then says that its recovery is not confirmed. The alert takes sources and
+limits from the check that made the change; other members or ages of the same
+cause send nothing. An adopted cause names no source. While a watch waits or
+is blind, health reports the incident check as `not_confirmed`.
 
 ## Alternatives
 

@@ -29,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With `reports_end` on for any source, which new installs set, an unban leaves a
   rule that another open attack still needs. Treat `rule_kept` as done, in answers
   and as an event outcome.
+- **[Accept two new incident causes](docs/how-to/upgrading.md#detector-incidents-and-migration-038).**
+  Health detail, the WebSocket feed and webhooks can now report
+  `detector_silent` and `detector_traffic_stale`, only for sources with
+  `heartbeat_interval_seconds`. Migration 038 is one-way: upgrade all
+  controllers that share the database together.
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
   It adds nullable columns and an index to `events` and the table `attack_ends`,
   and blocks `events` while the index is built. Upgrade all controllers that
@@ -383,12 +388,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token. Set the longest gap on Detectors and see the last heartbeat beside
   the last attack report. Health detail, `prefixdctl status` and `doctor`
   show receipt and traffic ages. Doctor fails on silent detectors or stale
-  traffic. Prometheus counts watches by state. Missing beats do not trigger
-  alerts or change rules.
+  traffic. Prometheus counts watches by state. Missing beats do not change
+  rules.
   The [FastNetMon Community timer](docs/how-to/detectors/fastnetmon.md#community-heartbeats)
   checks the collector and optionally tracks NetFlow or sFlow progress.
   [Alertmanager Watchdog](docs/how-to/detectors/alertmanager.md) checks the
   notification path without sending attack reports.
+- **[Get an alert when a detector goes silent](docs/how-to/alerting.md#when-a-detector-goes-silent).**
+  A watched source that misses its longest gap, or whose traffic counters stop,
+  opens the operational incident of its POP. `operations.degraded` names up to
+  three sources, their limits and what to check, and the dashboard links to
+  Detectors. After a restart or takeover the incident stays open until every
+  watched source has checked in again. Destinations need `operations: true`.
 - **See what changed while the live connection was lost.** After a reconnect
   the dashboard shows one message with how many rules were added or ended
   during the gap, linked to Rules. It follows the rule notification
