@@ -50,27 +50,55 @@ const fieldExceptions = {
     "AttackEvent.action",
   ],
 };
+function collectSchemas(schema, into) {
+  if (!schema) return;
+  if (schema.$ref) {
+    const name = schema.$ref.split("/").pop();
+    if (!into.has(name) && schemas[name]) {
+      into.add(name);
+      collectSchemas(schemas[name], into);
+    }
+  }
+  for (const key of ["oneOf", "anyOf", "allOf"]) for (const item of schema[key] ?? []) collectSchemas(item, into);
+  for (const value of Object.values(schema.properties ?? {})) collectSchemas(value, into);
+  if (schema.items) collectSchemas(schema.items, into);
+  if (schema.additionalProperties && typeof schema.additionalProperties === "object") {
+    collectSchemas(schema.additionalProperties, into);
+  }
+}
+const requestSchemas = new Set();
+const responseSchemas = new Set();
+for (const pathItem of Object.values(doc.paths ?? {})) {
+  for (const operation of Object.values(pathItem)) {
+    for (const media of Object.values(operation.requestBody?.content ?? {})) collectSchemas(media.schema, requestSchemas);
+    for (const response of Object.values(operation.responses ?? {})) {
+      for (const media of Object.values(response.content ?? {})) collectSchemas(media.schema, responseSchemas);
+    }
+  }
+}
 
 const unionTs = (parts) => !parts.length ? "never" : parts.length === 1 ? parts[0] : `(${parts.join(" | ")})`;
-function schemaTs(schema, owner) {
+function schemaTs(schema, owner, requestMode) {
   if (!schema) return "any";
   if (schema.$ref) return schema.$ref.split("/").pop();
   if ("const" in schema) return schema.const === null ? "never" : JSON.stringify(schema.const);
   if (schema.enum) return unionTs(schema.enum.filter((v) => v !== null).map((v) => JSON.stringify(v)));
   const union = schema.oneOf ?? schema.anyOf;
-  if (union) return unionTs(union.map((item) => schemaTs(item, owner)));
-  if (schema.allOf) return schema.allOf.map((item) => schemaTs(item, owner)).join(" & ") || "any";
+  if (union) return unionTs(union.map((item) => schemaTs(item, owner, requestMode)));
+  if (schema.allOf) return schema.allOf.map((item) => schemaTs(item, owner, requestMode)).join(" & ") || "any";
   const types = (Array.isArray(schema.type) ? schema.type : [schema.type]).filter((t) => t && t !== "null");
-  if (types.length > 1) return unionTs(types.map((t) => schemaTs({ ...schema, type: t }, owner)));
+  if (types.length > 1) return unionTs(types.map((t) => schemaTs({ ...schema, type: t }, owner, requestMode)));
   const type = types[0];
-  if (type === "array") return `Array<${schemaTs(schema.items, owner)}>`;
+  if (type === "array") return `Array<${schemaTs(schema.items, owner, requestMode)}>`;
   if (type === "object" || schema.properties || schema.additionalProperties) {
     const ignored = schemaIgnoredFields.get(owner);
+    const required = new Set(schema.required ?? []);
     const props = Object.entries(schema.properties ?? {}).map(([key, value]) =>
-      `${JSON.stringify(key)}: ${ignored?.has(key) ? "any" : schemaTs(value, owner)}`);
+      `${JSON.stringify(key)}${requestMode && !required.has(key) ? "?" : ""}: ${
+        ignored?.has(key) ? "any" : schemaTs(value, owner, requestMode)}`);
     const object = props.length ? `{ ${props.join("; ")} }` : "";
     const extra = typeof schema.additionalProperties === "object" && schema.additionalProperties
-      ? `Record<string, ${schemaTs(schema.additionalProperties, owner)}>`
+      ? `Record<string, ${schemaTs(schema.additionalProperties, owner, requestMode)}>`
       : schema.additionalProperties === true ? "Record<string, any>" : "";
     return object && extra ? `(${object} & ${extra})` : object || extra || "any";
   }
@@ -136,7 +164,9 @@ for (const [reason, entries] of Object.entries(fieldExceptions)) {
 }
 
 const apiSource = Object.entries(schemas)
-  .map(([name, schema]) => `export type ${name} = ${schemaTs(schema, name)};`).join("\n");
+  .map(([name, schema]) => `export type ${name} = ${schemaTs(schema, name, false)};`).join("\n");
+const requestApiSource = Object.entries(schemas)
+  .map(([name, schema]) => `export type ${name} = ${schemaTs(schema, name, true)};`).join("\n");
 const dashboardType = (type) => {
   const fields = ignoredFields.get(type.name);
   return fields ? `Omit<${type.name}, ${fields.map((field) => JSON.stringify(field)).join(" | ")}>` : type.name;
@@ -146,7 +176,7 @@ const imports = ["api.ts", "auth.ts"].flatMap((file) => {
   return names.length ? [`import type { ${names.join(", ")} } from "../lib/${file.replace(/\.ts$/, "")}";`] : [];
 });
 const checkLines = [
-  'import type * as Api from "./api-types";', ...imports,
+  'import type * as Api from "./api-types";', 'import type * as RequestApi from "./api-request-types";', ...imports,
   "type Clean<T> = T extends null | undefined ? never",
   "  : T extends readonly (infer U)[] ? Clean<U>[]",
   "  : T extends object ? { [K in keyof T]: Clean<T[K]> } : T;",
@@ -156,17 +186,22 @@ const checkLines = [
 const lineNames = new Map();
 for (const type of compared) {
   const dashboard = dashboardType(type);
-  lineNames.set(checkLines.length + 1, `${type.name} API -> dashboard`);
-  checkLines.push(`const ${type.name}_ApiToDashboard: Clean<${dashboard}> = null! as Clean<Api.${type.schema}>;`);
-  const api = `Api.${type.schema}`;
+  const request = requestSchemas.has(type.schema);
+  const response = responseSchemas.has(type.schema);
+  if (!request || response) {
+    lineNames.set(checkLines.length + 1, `${type.name} API -> dashboard`);
+    checkLines.push(`const ${type.name}_ApiToDashboard: Clean<${dashboard}> = null! as Clean<Api.${type.schema}>;`);
+  }
+  const target = request ? `Clean<RequestApi.${type.schema}>` : `Optional<Clean<Api.${type.schema}>>`;
   lineNames.set(checkLines.length + 1, `${type.name} dashboard -> API`);
-  checkLines.push(`const ${type.name}_DashboardToApi: Optional<Clean<${api}>> = null! as Clean<${dashboard}>;`);
+  checkLines.push(`const ${type.name}_DashboardToApi: ${target} = null! as Clean<${dashboard}>;`);
 }
 
 if (!errors.length) {
   const tempDir = mkdtempSync(join(FRONTEND, ".api-types-"));
   try {
     writeFileSync(join(tempDir, "api-types.ts"), `${apiSource}\n`);
+    writeFileSync(join(tempDir, "api-request-types.ts"), `${requestApiSource}\n`);
     writeFileSync(join(tempDir, "dashboard-types-check.ts"), `${checkLines.join("\n")}\n`);
     const configFile = join(tempDir, "tsconfig.json");
     writeFileSync(configFile, JSON.stringify({

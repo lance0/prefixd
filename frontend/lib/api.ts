@@ -1723,13 +1723,14 @@ export interface CreateBlackholeRequest {
   confirm_victim_ip: string
   reason: string
   ttl_seconds: number
+  action: "blackhole"
 }
 
 /** Admin-only manual blackhole (ADR 027). Operator sessions and operator tokens get 403. */
-export async function createBlackhole(request: CreateBlackholeRequest): Promise<Mitigation> {
+export async function createBlackhole(request: Omit<CreateBlackholeRequest, "action">): Promise<Mitigation> {
   const response = await fetchApi<Mitigation>("/v1/mitigations", {
     method: "POST",
-    body: JSON.stringify({ ...request, action: "blackhole" }),
+    body: JSON.stringify({ ...request, action: "blackhole" } satisfies CreateBlackholeRequest),
   })
 
   return requireMutationField(response, "mitigation_id")
@@ -1742,7 +1743,7 @@ export interface CreateFlowSpecRequest {
   src_prefix?: string
   /** udp, tcp, icmp, icmpv6 or any. Source ports, fragment and packet length need udp. */
   protocol: string
-  action: "discard" | "police" | "mark" | "blackhole"
+  action: "discard" | "police" | "mark"
   rate_bps?: number
   dscp?: number
   ttl_seconds: number
@@ -3125,8 +3126,7 @@ export interface IpHistoryEvent {
 
 // Alerting
 
-export interface AlertingDestination {
-  type: "slack" | "discord" | "teams" | "telegram" | "pagerduty" | "opsgenie" | "generic"
+interface AlertingDestinationFields {
   webhook_url?: string
   webhook_url_env?: string | null
   channel?: string | null
@@ -3148,6 +3148,15 @@ export interface AlertingDestination {
   /** Receives operations.degraded and operations.recovered. Absent means false. */
   operations?: boolean
 }
+
+export type AlertingDestination =
+  | (AlertingDestinationFields & { type: "slack" })
+  | (AlertingDestinationFields & { type: "discord" })
+  | (AlertingDestinationFields & { type: "teams" })
+  | (AlertingDestinationFields & { type: "telegram"; chat_id: string })
+  | (AlertingDestinationFields & { type: "pagerduty" })
+  | (AlertingDestinationFields & { type: "opsgenie" })
+  | (AlertingDestinationFields & { type: "generic" })
 
 export interface AlertingConfigResponse {
   destinations: AlertingDestination[]

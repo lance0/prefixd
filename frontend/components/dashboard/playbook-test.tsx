@@ -259,6 +259,8 @@ function Verdict({ report, errors, stale }: Outcome) {
 }
 
 function headline({ policy, inventory }: EventPreview): ReactNode {
+  if (policy.status === "outgoing_only") return "This sample is an outgoing attack, so no playbook was tried."
+
   const attempt = policy.attempts.at(-1)
   const winner = attempt?.selected ? attempt.entries[attempt.selected - 1] : undefined
   const refused = policy.rules.filter((rule) => rule.check === "refused").length
