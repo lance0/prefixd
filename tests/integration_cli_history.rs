@@ -579,6 +579,8 @@ async fn filters_are_encoded_and_repeated_on_every_page() {
                 "udp_flood",
                 "--outcome",
                 "mitigated,safelisted",
+                "--mitigation-id",
+                "00000000-0000-0000-0000-000000000001",
                 "--search",
                 "203.0.113.",
                 "--start",
@@ -587,6 +589,7 @@ async fn filters_are_encoded_and_repeated_on_every_page() {
                 "2026-01-19T00:00:00Z",
             ],
             "source=a%26limit%3D9%20%C3%A9&vector=udp_flood&outcome=mitigated%2Csafelisted\
+             &mitigation_id=00000000-0000-0000-0000-000000000001\
              &q=203.0.113.&start=2026-01-18T00%3A00%3A00%2B02%3A00&end=2026-01-19T00%3A00%3A00Z",
         ),
         (

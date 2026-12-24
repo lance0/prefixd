@@ -1,26 +1,30 @@
 "use client"
 
-import type { ReactNode } from "react"
+import { useState, type ReactNode } from "react"
 import Link from "next/link"
-import { CornerDownRight, Crosshair, FileClock, Fingerprint, Gauge, Hash, ListTree, Radar, Route, ScrollText, Tags, UserRound, UsersRound } from "lucide-react"
+import { ChevronDown, CornerDownRight, Crosshair, FileClock, Fingerprint, Gauge, Hash, ListTree, Radar, Route, ScrollText, Tags, UserRound, UsersRound } from "lucide-react"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { CopyButton, Fact, Heading, Id, MoreLink, Statement } from "@/components/dashboard/details"
 import { ExportEvidence } from "@/components/dashboard/export-evidence"
 import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { Proof } from "@/components/dashboard/proof"
+import { ReportRate } from "@/components/dashboard/report-parts"
 import { RuleAction, RuleEnd, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
 import { RuleTimeline } from "@/components/dashboard/rule-timeline"
-import { ErrorState, StaleState } from "@/components/dashboard/states"
+import { ErrorState, LoadingRows, StaleState } from "@/components/dashboard/states"
 import { useTimeFormat } from "@/components/time-zone-provider"
+import { Button } from "@/components/ui/button"
 import { useMitigations } from "@/hooks/use-api"
+import { useList, type ListPage } from "@/hooks/use-list"
 import { steadyState } from "@/hooks/use-now"
 import { useNames } from "@/hooks/use-overview"
-import type { Mitigation } from "@/lib/api"
+import { apiErrorMessage, getEvents, type Event, type Mitigation } from "@/lib/api"
 import { formatConfidence } from "@/lib/confidence"
 import { decisionReason } from "@/lib/decision"
 import { ruleRow } from "@/lib/rule-row"
 import { forRecord } from "@/lib/rule-state"
+import { cn } from "@/lib/utils"
 
 interface PartProps {
   mitigation: Mitigation
@@ -164,6 +168,64 @@ function SiblingRules({ mitigation, level }: PartProps) {
 
 const REPORT = "rounded-sm font-mono text-xs leading-5 underline underline-offset-4"
 
+function KeptReports({ mitigationId }: { mitigationId: string }) {
+  const { formatTime } = useTimeFormat()
+  const readPage = async (limit: number, cursor?: string): Promise<ListPage<Event>> => {
+    const { events, has_more, next_cursor } = await getEvents({ mitigation_id: mitigationId, limit, cursor })
+
+    return { rows: events, has_more, next: next_cursor ? () => readPage(limit, next_cursor) : null }
+  }
+  const list = useList<Event>(
+    { name: "events", idOf: (event) => event.event_id, pageSize: 20, read: (limit) => readPage(limit) },
+    { mitigation_id: mitigationId },
+  )
+  const { rows, error, isStale, readAt, retry, more, loadMore, hasMore, isFull } = list
+
+  return (
+    <div className="pt-3">
+      <p className="text-pretty text-muted-foreground">Reports from before outcomes were stored, or removed by retention, can be missing.</p>
+      {!rows ? (error ? <ErrorState title="The reports could not be loaded" detail={apiErrorMessage(error)} onRetry={retry} /> : <LoadingRows label="Loading reports that kept this rule" rows={3} />) : (
+        <>
+          {isStale && rows.length > 0 ? <StaleState title="These reports could not be read again." readAt={readAt} onRetry={retry} /> : null}
+          {rows.length === 0 ? <p className="py-2 text-muted-foreground">No ban that lists this rule is stored.</p> : (
+            <>
+              <ul className="-mt-1">
+                {rows.map((event) => (
+                  <li key={event.event_id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-baseline gap-x-3 border-t py-2 first:border-t-0">
+                    <time dateTime={event.ingested_at} className="whitespace-nowrap text-muted-foreground tabular-nums">{formatTime(event.ingested_at)}</time>
+                    <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} className="min-w-0 rounded-sm truncate hover:underline"><bdi>{event.source}</bdi></Link>
+                    <span className="shrink-0"><ReportRate event={event} /></span>
+                  </li>
+                ))}
+              </ul>
+              {more === "failed" ? <p role="alert" className="mt-1 text-destructive">Older reports could not be loaded. Try again.</p> : null}
+              {hasMore && !isFull ? (
+                <Button variant="outline" size="sm" disabled={list.isOld} aria-disabled={more === "loading" || undefined} onClick={() => { void loadMore() }} className="mt-2">
+                  {more === "loading" ? "Loading…" : "Load more"}
+                </Button>
+              ) : null}
+            </>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
+function ReportsThatKeptRule({ mitigation }: Pick<PartProps, "mitigation">) {
+  const [isOpen, setIsOpen] = useState(false)
+
+  return (
+    <section aria-label="Reports that kept this rule">
+      <Button variant="outline" size="sm" aria-expanded={isOpen} onClick={() => setIsOpen(!isOpen)} className="w-full justify-between">
+        Reports that kept this rule
+        <ChevronDown aria-hidden="true" className={cn("transition-transform", isOpen && "rotate-180")} />
+      </Button>
+      {isOpen ? <KeptReports mitigationId={mitigation.mitigation_id} /> : null}
+    </section>
+  )
+}
+
 function Records({ mitigation, level }: PartProps) {
   const report = (id: string) => <Link href={`/events?id=${encodeURIComponent(id)}`} className={REPORT}>{id}</Link>
 
@@ -177,6 +239,7 @@ function Records({ mitigation, level }: PartProps) {
         <Fact icon={Fingerprint} label="Rule ID"><Id name="the rule ID">{mitigation.mitigation_id}</Id></Fact>
         <Fact icon={Hash} label="Scope hash"><Id name="the scope hash">{mitigation.scope_hash}</Id></Fact>
       </dl>
+      <ReportsThatKeptRule mitigation={mitigation} />
     </section>
   )
 }

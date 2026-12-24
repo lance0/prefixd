@@ -1006,6 +1006,114 @@ pub(super) async fn the_decision_sees_what_a_lock_wait_left(pool: &PgPool) {
     }
 }
 
+/// A ban lists the rules it created or extended. Unbans, duplicates and refused
+/// bans never list a rule, and the rule filter combines with the other filters.
+pub(super) async fn reports_that_listed_a_rule(db: Db) {
+    let w = World::new(&db, |settings| {
+        roomy(settings);
+        settings.correlation = correlation(&[FNM, OTHER]);
+    });
+    let created = w.send(ban("creator")).await;
+    let rule = w.rules().await[0].mitigation_id;
+    assert_eq!(created["mitigation_ids"], json!([rule]));
+
+    w.advance(1);
+    let (status, duplicate) = w.event(ban("creator")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{duplicate}");
+
+    let extended = w.send(from(OTHER, "holder", "ban")).await;
+    assert_eq!(extended["status"], "extended", "{extended}");
+    assert_eq!(extended["mitigation_ids"], json!([rule]));
+
+    w.advance(1);
+    let (status, refused) = w.event(ban_for("refused", "198.51.100.1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{refused}");
+    assert_eq!(refused["status"], "accepted_no_mitigation", "{refused}");
+
+    // Both open bans are listed before any unban.
+    let open = format!("/v1/events?mitigation_id={rule}&attack=all");
+    let (status, body) = w.call("GET", &open, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ids = |body: &Value| -> Vec<String> {
+        body["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["external_event_id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&body), ["holder", "creator"], "{body}");
+
+    // A kept unban leaves the rule for the other open attack. A second rule
+    // whose only attack is withdrawn has an unban that names it; neither unban
+    // is the rule's report.
+    let kept = w.send(report("creator", "unban")).await;
+    assert_eq!(kept["status"], "rule_kept", "{kept}");
+    assert_eq!(kept["kept_mitigation_ids"], json!([rule]), "{kept}");
+    let solo = w.send(ban_for("solo", "203.0.113.11")).await;
+    let solo_rule = solo["mitigation_id"].as_str().unwrap().to_string();
+    assert_ne!(solo_rule, rule.to_string());
+    let mut solo_end = report("solo-end", "unban");
+    solo_end["victim_ip"] = json!("203.0.113.11");
+    let withdrawn = w.send(solo_end).await;
+    assert_eq!(withdrawn["status"], "withdrawn", "{withdrawn}");
+    assert_eq!(
+        withdrawn["mitigation_ids"],
+        json!([solo_rule.parse::<uuid::Uuid>().unwrap()]),
+        "{withdrawn}"
+    );
+    let (status, solo_listed) = w
+        .call(
+            "GET",
+            &format!("/v1/events?mitigation_id={solo_rule}&limit=100"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{solo_listed}");
+    assert_eq!(ids(&solo_listed), ["solo"], "{solo_listed}");
+
+    let listed = |query: String| {
+        let w = &w;
+        async move {
+            let (status, body) = w.call("GET", &query, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    let body = listed(format!("/v1/events?mitigation_id={rule}&limit=100")).await;
+    assert_eq!(body["count"], 2, "{body}");
+    assert_eq!(ids(&body), ["holder", "creator"], "{body}");
+
+    let newest = listed(format!("/v1/events?mitigation_id={rule}&limit=1")).await;
+    assert_eq!(ids(&newest), ["holder"], "{newest}");
+    let cursor = newest["next_cursor"].as_str().unwrap();
+    let older = listed(format!(
+        "/v1/events?mitigation_id={rule}&limit=1&cursor={cursor}"
+    ))
+    .await;
+    assert_eq!(ids(&older), ["creator"], "{older}");
+    assert_eq!(older["has_more"], false, "{older}");
+
+    let extended_only = listed(format!("/v1/events?mitigation_id={rule}&outcome=extended")).await;
+    assert_eq!(ids(&extended_only), ["holder"], "{extended_only}");
+    let creator_only = listed(format!("/v1/events?mitigation_id={rule}&source={FNM}")).await;
+    assert_eq!(ids(&creator_only), ["creator"], "{creator_only}");
+    let open = listed(format!("/v1/events?mitigation_id={rule}&attack=all")).await;
+    assert_eq!(ids(&open), ["holder"], "{open}");
+
+    let unknown = listed(format!("/v1/events?mitigation_id={}", uuid::Uuid::new_v4())).await;
+    assert_eq!(unknown["count"], 0, "{unknown}");
+
+    let (status, invalid) = w
+        .call("GET", "/v1/events?mitigation_id=not-a-uuid", Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    assert!(
+        invalid["error"].as_str().unwrap().contains("mitigation_id"),
+        "{invalid}"
+    );
+}
+
 impl Db {
     async fn fresh(&self) -> Self {
         match self {

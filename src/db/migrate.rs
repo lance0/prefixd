@@ -207,6 +207,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         "unban_decisions",
         include_str!("../../migrations/037_unban_decisions.sql"),
     ),
+    (
+        38,
+        "event_rule_reports",
+        include_str!("../../migrations/038_event_rule_reports.sql"),
+    ),
 ];
 
 /// The highest version this binary knows. A database recording a higher

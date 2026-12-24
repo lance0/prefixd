@@ -21503,6 +21503,8 @@ async fn test_event_search_filter_validation() {
         "vector=%00".into(),
         format!("source={}", "a".repeat(257)),
         format!("vector={}", "%CE%B2".repeat(129)),
+        "mitigation_id=".into(),
+        "mitigation_id=canaryzz".into(),
     ] {
         let response = app
             .clone()

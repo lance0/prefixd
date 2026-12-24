@@ -1010,6 +1010,9 @@ prefixdctl events list --source fastnetmon --outcome guardrail_rejected,safelist
 # One address, over one day
 prefixdctl events list --search 203.0.113.10 \
   --start 2026-12-21T00:00:00Z --end 2026-12-22T00:00:00Z
+
+# Bans that list one rule
+prefixdctl events list --mitigation-id 660e8400-e29b-41d4-a716-446655440001
 ```
 
 ```bash
@@ -1026,9 +1029,10 @@ prefixdctl events list --limit 2
 ```
 
 `--source` and `--vector` match exactly. `--outcome` takes the comma-separated
-[event outcomes](api.md#list-events). `--search` finds part of an IP address or
-event ID. For an unban, `REASON` also names the rules it kept, as
-`kept <id>`. With `-f json` they are in `kept_mitigation_ids`.
+[event outcomes](api.md#list-events). `--mitigation-id` takes a rule UUID and
+lists only bans whose `outcome_mitigation_ids` contains it. `--search` finds
+part of an IP address or event ID. For an unban, `REASON` also names the rules
+it kept, as `kept <id>`. With `-f json` they are in `kept_mitigation_ids`.
 
 ### Preview an Event
 

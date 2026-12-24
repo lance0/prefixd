@@ -1,0 +1,94 @@
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { Suspense } from "react"
+import { describe, expect, it } from "vitest"
+import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
+import type { Event, Mitigation } from "@/lib/api"
+import { formatBps } from "@/lib/format"
+import { json, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+
+const controller = useFakeController()
+
+const id = "00000000-0000-4000-8000-000000000123"
+const ingested = new Date(Date.now() - 60_000).toISOString()
+
+const mitigation: Mitigation = {
+  mitigation_id: id, scope_hash: "scope", status: "active",
+  customer_id: null, service_id: null, pop: "iad1", victim_ip: "203.0.113.10",
+  vector: "udp_flood", action_type: "police", rate_bps: 10_000_000,
+  dst_prefix: "203.0.113.10/32", protocol: 17, dst_ports: [53], src_ports: [],
+  created_at: ingested, updated_at: ingested, expires_at: new Date(Date.now() + 300_000).toISOString(),
+  withdrawn_at: null, triggering_event_id: "event-first", last_event_id: "event-last",
+  reason: "flood", acknowledged_at: null, acknowledged_by: null,
+}
+
+function report(n: number): Event {
+  const at = new Date(Date.parse(ingested) - n * 1000).toISOString()
+  return {
+    event_id: `event-${n}`, external_event_id: `detector-${n}`, source: n === 1 ? "fastnetmon" : `detector-${n}`,
+    event_timestamp: at, ingested_at: at, victim_ip: "203.0.113.10", vector: "udp_flood",
+    protocol: 17, bps: 1_000_000_000, pps: 100_000, top_dst_ports_json: "[53]", confidence: 0.9,
+    action: "ban", outcome: "extended", outcome_mitigation_ids: [id],
+  }
+}
+
+async function renderPage() {
+  signIn(controller, "none", null)
+  controller.route("GET", "/v1/config/inventory", () => json({ customers: [], total_customers: 0, total_services: 0, total_assets: 0, loaded_at: ingested }))
+  controller.route("GET", `/v1/mitigations/${id}`, () => json(mitigation))
+  controller.route("GET", "/v1/mitigations", () => json({ mitigations: [mitigation], count: 1, next_cursor: null, has_more: false }))
+  controller.route("GET", "/v1/audit", () => json({ entries: [], count: 0, next_cursor: null, has_more: false }))
+  await act(async () => {
+    renderApp(
+      <Suspense fallback={null}>
+        <MitigationDetailPage params={Promise.resolve({ id })} />
+      </Suspense>,
+      { url: `/mitigations/${id}` },
+    )
+  })
+  await waitFor(() => expect(controller.calls("GET", `/v1/mitigations/${id}`)).toHaveLength(1))
+  await settle()
+  await settle()
+}
+
+describe("reports that kept a rule", () => {
+  it("is folded and reads nothing until it opens, then pages 20 at a time", async () => {
+    const first = Array.from({ length: 20 }, (_, index) => report(index + 1))
+    controller.route("GET", "/v1/events", ({ query }) =>
+      query.get("mitigation_id") !== id
+        ? json({ events: [], count: 0, next_cursor: null, has_more: false })
+        : query.has("cursor")
+          ? json({ events: [report(21)], count: 1, next_cursor: null, has_more: false })
+          : json({ events: first, count: 20, next_cursor: "e1.next", has_more: true }))
+    await renderPage()
+
+    const keptReads = () => controller.calls("GET", "/v1/events").filter(({ query }) => query.get("mitigation_id") === id)
+    const toggle = screen.getByRole("button", { name: "Reports that kept this rule" })
+    expect(toggle).toHaveAttribute("aria-expanded", "false")
+    expect(keptReads()).toHaveLength(0)
+
+    fireEvent.click(toggle)
+    await waitFor(() => expect(keptReads()).toHaveLength(1))
+    const read = keptReads()[0]
+    expect(read.query.get("mitigation_id")).toBe(id)
+    expect(read.query.get("limit")).toBe("20")
+    expect(read.query.has("cursor")).toBe(false)
+
+    const section = screen.getByRole("region", { name: "Reports that kept this rule" })
+    expect(section).toHaveTextContent("Reports from before outcomes were stored, or removed by retention, can be missing.")
+    const rows = await within(section).findAllByRole("listitem")
+    expect(rows).toHaveLength(20)
+    expect(rows[0]).toHaveTextContent("fastnetmon")
+    expect(rows[0].textContent).toContain(formatBps(1_000_000_000))
+    expect(rows[0].querySelector(`time[datetime="${first[0].ingested_at}"]`)).toBeInTheDocument()
+    expect(within(rows[0]).getByRole("link", { name: "fastnetmon" })).toHaveAttribute("href", "/events?id=event-1")
+
+    fireEvent.click(within(section).getByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(keptReads()).toHaveLength(2))
+    const more = keptReads()[1]
+    expect(more.query.get("mitigation_id")).toBe(id)
+    expect(more.query.get("limit")).toBe("20")
+    expect(more.query.get("cursor")).toBe("e1.next")
+    await waitFor(() => expect(within(section).getAllByRole("listitem")).toHaveLength(21))
+    expect(within(section).queryByRole("button", { name: "Load more" })).not.toBeInTheDocument()
+  })
+})

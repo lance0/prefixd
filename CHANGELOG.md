@@ -375,6 +375,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See which reports kept a rule alive.** `GET /v1/events?mitigation_id=`
+  and `prefixdctl events list --mitigation-id` list the bans whose
+  `outcome_mitigation_ids` contains one rule, newest first. A rule's full
+  record has a folded **Reports that kept this rule** list with time, source
+  and reported rate, read only when opened. Unbans, duplicates and refused
+  bans never match.
 - **[See which rules end first](docs/reference/api.md#open-attacks).**
   Report details link to the first 20 live rules of an attack and show each
   action and deadline. `GET /v1/events` returns them in `attack.rules`.

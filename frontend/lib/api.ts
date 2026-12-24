@@ -2246,6 +2246,8 @@ export interface EventQuery {
   outcome?: string
   /** Only open attacks, by comma-separated coverage. */
   attack?: string
+  /** Only bans whose outcome_mitigation_ids contains this rule. */
+  mitigation_id?: string
   limit?: number
   cursor?: string
   start?: string
@@ -2263,7 +2265,7 @@ export async function getEvents(params?: EventQuery): Promise<EventsResponse> {
 
   if (params?.end) searchParams.set("end", params.end)
 
-  for (const name of ["q", "source", "vector", "outcome", "attack"] as const) {
+  for (const name of ["q", "source", "vector", "outcome", "attack", "mitigation_id"] as const) {
     if (params?.[name] !== undefined) searchParams.set(name, params[name])
   }
 
