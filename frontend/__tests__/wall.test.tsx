@@ -107,7 +107,7 @@ function age() {
 const version = (name: string) => controller.route("GET", "/v1/health", () => json({ status: "ok", version: name, auth_mode: "credentials" }))
 
 const title = () => screen.getByRole("heading", { level: 1 })
-const settled = () => waitFor(() => expect(title()).toHaveTextContent(/attacks? (is |are )?reported/i))
+const settled = () => waitFor(() => expect(title()).toHaveTextContent(/attacks? (is |are )?reported|needs? you/i))
 const exit = () => screen.getByRole("button", { name: "Leave wall mode" })
 
 describe("the way in and out", () => {
@@ -204,6 +204,15 @@ describe("what it shows", () => {
     // The speaker confirms them with its next answer.
     await pass(31_000)
     expect(within(rules).getAllByRole("listitem")[0]).toHaveTextContent(/min/)
+  })
+
+  it("counts the addresses that need somebody, and says below what they need", async () => {
+    live = []
+    groups = [group("203.0.113.1")]
+    events = [report("203.0.113.1", "awaiting_corroboration"), report("203.0.113.2", "guardrail_rejected")]
+    open(WALL.href)
+    await waitFor(() => expect(title()).toHaveTextContent("2 addresses need you."))
+    expect(screen.getByText("2 attacks have no rule.")).toBeInTheDocument()
   })
 
   it("goes on with an incoming attack when the detector ends an outgoing one", async () => {

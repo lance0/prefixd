@@ -1516,6 +1516,8 @@ export async function getMitigations(params?: {
   victim_ip?: string
   pop?: string
   acknowledged?: boolean
+  /** The newest first, or the next to expire first. */
+  sort?: "created_at" | "expires_at"
   limit?: number
   cursor?: string
   start?: string
@@ -1536,6 +1538,8 @@ export async function getMitigations(params?: {
   if (params?.pop) searchParams.set("pop", params.pop)
 
   if (params?.acknowledged !== undefined) searchParams.set("acknowledged", params.acknowledged.toString())
+
+  if (params?.sort) searchParams.set("sort", params.sort)
 
   if (params?.limit) searchParams.set("limit", params.limit.toString())
 

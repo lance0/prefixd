@@ -34,7 +34,9 @@ beforeEach(() => {
     if (fails) return failure(502)
     const q = query.get("q")?.toLowerCase() ?? ""
 
-    const matching = served.filter((row) =>
+    const sorted = query.get("sort") === "expires_at" ? served.toSorted((a, b) => a.expires_at.localeCompare(b.expires_at)) : served
+
+    const matching = sorted.filter((row) =>
       (!query.get("customer_id") || row.customer_id === query.get("customer_id")) &&
       (!query.get("pop") || row.pop === query.get("pop")) &&
       [row.victim_ip, row.vector, row.customer_id ?? "", row.mitigation_id].some((value) => value.toLowerCase().includes(q)))
@@ -94,6 +96,45 @@ describe("complete mitigation navigation", () => {
     expect(window.location.search).toBe("")
     expect(search()).toHaveValue("")
     expect(router.push).not.toHaveBeenCalled()
+  })
+
+  it("asks the controller for the next to end, since the loaded rules may not have it", async () => {
+    // The oldest rule ends first, and it is not among the newest 100.
+    served = rows.map((row, index) => ({ ...row, expires_at: new Date(Date.parse("2026-10-28T11:00:00Z") - index * 60_000).toISOString() }))
+    renderApp(<RulesView />)
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    expect(lastRead().has("sort")).toBe(false)
+    expect(itemIds()[0]).toBe("mitigation-1")
+    await choose(screen.getByRole("combobox", { name: "Order" }), "Ending first")
+    expect(window.location.search).toBe("?sort=end")
+    await waitFor(() => expect(itemIds().slice(0, 2)).toEqual(["mitigation-121", "mitigation-120"]))
+    expect(lastRead().get("sort")).toBe("expires_at")
+    expect(card()).toHaveTextContent("The next 100 active rules to end. There are later ones.")
+    expect(screen.getByRole("columnheader", { name: /^Ends/ })).toHaveAttribute("aria-sort", "ascending")
+    expect(itemButton("mitigation-121")).toHaveAccessibleName(/, ends /)
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(itemIds()).toHaveLength(121))
+    expect(itemIds().at(-1)).toBe("mitigation-1")
+    // The order is no filter.
+    expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument()
+    await choose(screen.getByRole("combobox", { name: "Order" }), "Newest first")
+    expect(window.location.search).toBe("")
+  })
+
+  it("puts the rules under the day that they end on, also after overdue ones", async () => {
+    const day = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString()
+    served = [1, 0, -1].map((days, index) => ({ ...rows[index], expires_at: day(days) }))
+    renderApp(<RulesView />, { url: "/mitigations?sort=end" })
+    await waitFor(() => expect(itemIds()).toEqual(["mitigation-3", "mitigation-2", "mitigation-1"]))
+    expect(screen.getAllByRole("rowheader").map((heading) => heading.textContent)).toEqual(["Yesterday", "Today", expect.stringMatching(/^\d+ \w+/)])
+  })
+
+  it("keeps ended rules the newest first, because they have no time left", async () => {
+    renderApp(<RulesView />, { url: "/mitigations?sort=end&status=ended" })
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    expect(lastRead().has("sort")).toBe(false)
+    expect(screen.queryByRole("combobox", { name: "Order" })).not.toBeInTheDocument()
+    expect(screen.getByRole("columnheader", { name: /^Time \(/ })).toHaveAttribute("aria-sort", "descending")
   })
 
   it("keeps the rules when older ones cannot be loaded, and tries again", async () => {

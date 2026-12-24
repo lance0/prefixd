@@ -5,10 +5,10 @@ import { useNowView } from "@/components/dashboard/now-provider"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigInventory, useMitigations } from "@/hooks/use-api"
 import { HOUR, useAttackRates, useTick, type AttackRatesView } from "@/hooks/use-attack-rates"
-import type { NowView } from "@/hooks/use-now"
+import { knownInNeed, type NowView } from "@/hooks/use-now"
 import type { HealthResponse, Mitigation } from "@/lib/api"
 import { assignSlots, attackKey, rateNow, type Attack, type Slot } from "@/lib/attack-rates"
-import { countAttacks, nowTitle, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type ReportPage } from "@/lib/attacks"
+import { countAttacks, needWords, nowTitle, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type ReportPage } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { highestTotal } from "@/lib/rates-chart"
 import { byUrgency, ENDED, noRuleWords, ruleRow, type Names, type RuleRow } from "@/lib/rule-row"
@@ -33,6 +33,8 @@ export interface OverviewData {
   status: NowView["status"]
   /** One sentence about now. It never says more than is known. */
   title: string
+  /** What the addresses in the title need a person for, or null when the title does not count any. */
+  titleNote: string | null
   /** The attacks that the title speaks of. */
   counts: AttackCounts
   /** False when there can be more than `counts` says. */
@@ -228,11 +230,21 @@ export function useOverview(): OverviewData {
   const reportsKnown = countsKnown && rates.status === "current"
   const isQuiet = status === "current" && reportsKnown && lines.length === 0 && reported.size === 0 && sending.size === 0
 
+  const inNeed = knownInNeed(view).length
+
   const title = nowTitle(status === "stale"
     ? { state: "stale", at: formatClock(controllerNow() - (view.context.freshness.rowsAgeMs ?? 0)), rows: lines }
     : status === "current"
-      ? { state: "current", rows: lines, counts, reportsKnown }
+      ? { state: "current", rows: lines, inNeed: { addresses: inNeed, isAll: view.attacks === "known" }, counts, reportsKnown }
       : { state: status })
+
+  const titleNote = status === "current" && inNeed > 0
+    ? needWords({
+      rules: needs.flatMap(({ rule }) => (rule ? [rule.state.id] : [])),
+      waiting: new Set(needs.flatMap(({ rule, address, vector }) => (rule ? [] : [attackKey({ victim_ip: address, vector })]))).size,
+      without: counts.without,
+    })
+    : null
 
   const needsUnknown = status === "failed" || (view.attacks === "unknown" && status === "current")
   const health = status === "current" && healthIsCurrent ? detail : undefined
@@ -241,6 +253,6 @@ export function useOverview(): OverviewData {
   const isSettled = useSettled(status !== "loading" && rates.status !== "loading" && endedIs !== "loading" && (status !== "current" || (view.attacks !== "loading" && speaker.state !== "loading" && detail !== undefined)))
 
   return useMemo(() => ({
-    isSettled, status, title, counts, countsKnown, isQuiet, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, due, namesOf, total, highest, health,
-  }), [isSettled, status, title, counts, countsKnown, isQuiet, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, due, namesOf, total, highest, health])
+    isSettled, status, title, titleNote, counts, countsKnown, isQuiet, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, due, namesOf, total, highest, health,
+  }), [isSettled, status, title, titleNote, counts, countsKnown, isQuiet, needs, needsUnknown, rules, ended, endedIs, rates, attacks, slotOf, attackOf, ruleOf, due, namesOf, total, highest, health])
 }

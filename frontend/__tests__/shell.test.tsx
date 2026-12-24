@@ -1,6 +1,7 @@
 import { choose } from "./support/native-select"
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { MainPage } from "@/components/dashboard/overview/main-page"
 import { Shell } from "@/components/dashboard/shell"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { AlertDialog, AlertDialogContent, AlertDialogTitle } from "@/components/ui/alert-dialog"
@@ -157,6 +158,15 @@ describe("menu", () => {
 })
 
 describe("what needs a person", () => {
+  it("says the same number in the menu and in the title, when an address has two rules in trouble", async () => {
+    const second = { ...missing("203.0.113.1"), mitigation_id: "second", vector: "syn_flood", dst_ports: [443] }
+    mitigations = [missing("203.0.113.1"), second, missing("203.0.113.2")]
+    await open("/mitigations", "admin", <MainPage />)
+    expect(await menu().findByRole("link", { name: "Overview, 2 addresses need you" })).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/^2 addresses need you\.$/))
+    expect(screen.getByText("3 rules are missing from the speaker.")).toBeInTheDocument()
+  })
+
   it.each([
     [["203.0.113.1"], "Overview, 1 address needs you", "Overview1"],
     [["203.0.113.1", "203.0.113.2"], "Overview, 2 addresses need you", "Overview2"],

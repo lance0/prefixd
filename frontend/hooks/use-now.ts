@@ -181,15 +181,20 @@ export function useNow(): NowView {
   }
 }
 
-/** Addresses that need a person; `undefined` while loading and `null` when that is not known. */
-export function addressesInNeed({ status, rules, waiting, refused, attacks }: Pick<NowView, "status" | "rules" | "waiting" | "refused" | "attacks">): string[] | null | undefined {
-  if (status === "failed" || status === "stale" || attacks === "unknown") return null
-
-  if (status === "loading" || attacks === "loading") return undefined
-
+/** Addresses that are known to need a person. There can be more unless `attacks` is `known`. */
+export function knownInNeed({ rules, waiting, refused }: Pick<NowView, "rules" | "waiting" | "refused">): string[] {
   return [...new Set([
     ...waiting.map(({ group }) => group.victim_ip),
     ...refused.map(({ victim_ip }) => victim_ip),
     ...rules.flatMap(({ mitigation, state }) => (state.group === "needs_you" ? [mitigation.victim_ip] : [])),
   ])]
+}
+
+/** Addresses that need a person; `undefined` while loading and `null` when that is not known. */
+export function addressesInNeed(view: Pick<NowView, "status" | "rules" | "waiting" | "refused" | "attacks">): string[] | null | undefined {
+  const { status, attacks } = view
+
+  if (status === "failed" || status === "stale" || attacks === "unknown") return null
+
+  return status === "loading" || attacks === "loading" ? undefined : knownInNeed(view)
 }

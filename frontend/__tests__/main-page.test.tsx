@@ -278,7 +278,8 @@ describe.each(views)("the %s", (view) => {
     const { router } = await open(view)
     const needs = await screen.findByRole("region", { name: "Needs you" })
     expect(needs).toHaveTextContent(/198\.51\.100\.50.*No rule\. The rule could not be added\./)
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Attacks reported on 3 addresses. One has no rule and needs you.")
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("1 address needs you.")
+    expect(screen.getByText("1 attack has no rule.")).toBeInTheDocument()
     press("j")
     expect(within(await details()).getByRole("link", { name: "Open the full page" })).toHaveAttribute("href", "/ip-history?ip=198.51.100.50")
     press("Enter")
@@ -400,11 +401,12 @@ describe.each(views)("the %s", (view) => {
     }
   })
 
-  it("has the same attacks in the title and in the number, also a waiting one whose detectors are silent and an outgoing one", async () => {
+  it("has the same attacks below the title and in the number, also a waiting one whose detectors are silent and an outgoing one", async () => {
     events.push(report("203.0.113.3", { outcome: "safelisted" }), report("203.0.113.30", { outcome: "outgoing_only" }), report("203.0.113.1", { event_id: "syn", vector: "syn_flood", outcome: "safelisted" }))
     groups = [group("203.0.113.7")]
     await open(view)
-    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("5 attacks reported on 4 addresses. Three have no rule, and one of them needs you. An attack is reported from 1 address."))
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("1 address needs you."))
+    expect(screen.getByText("3 attacks have no rule, and 1 of them waits for you.")).toBeInTheDocument()
     expect(screen.getByText("Attacks", { selector: "dt" }).nextElementSibling).toHaveTextContent(view === "overview" ? /^52 with a rule, 3 without$/ : /^5$/)
   })
 
@@ -418,6 +420,16 @@ describe.each(views)("the %s", (view) => {
     const panel = await details()
     expect(await within(panel).findByText(/Older reports are not loaded, so this begins at/)).toBeInTheDocument()
     expect(panel).not.toHaveTextContent("in the last hour")
+  })
+
+  it("gives the name of a detector a line of its own where large text leaves no room beside it", async () => {
+    await open(view)
+    fireEvent.click(await item("203.0.113.1"))
+    const latest = await within(await details()).findByRole("region", { name: "Latest reports" })
+    expect(latest).toHaveClass("@container")
+    const [row] = within(latest).getAllByRole("listitem")
+    expect(row).toHaveClass("@max-3xs:flex-wrap")
+    expect(within(row).getByRole("link")).toHaveClass("@max-3xs:basis-4/5", "@max-3xs:whitespace-normal")
   })
 
   it("reads the rules again after a withdrawal, also while an older answer is on its way", async () => {

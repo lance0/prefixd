@@ -9385,7 +9385,7 @@ async fn test_ip_history_and_incident_fail_on_selected_corrupt_mitigations() {
 
 #[tokio::test]
 async fn test_mitigation_search_is_literal_complete_and_matches_postgres() {
-    use prefixd::db::{MitigationCursor, MitigationListParams, MockRepository, RepositoryTrait};
+    use prefixd::db::{ListCursor, MitigationListParams, MockRepository, RepositoryTrait};
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -9442,9 +9442,9 @@ async fn test_mitigation_search_is_literal_complete_and_matches_postgres() {
                     break;
                 }
                 let last = page.last().unwrap();
-                cursor = Some(MitigationCursor {
-                    created_at: last.created_at,
-                    mitigation_id: last.mitigation_id,
+                cursor = Some(ListCursor {
+                    timestamp: last.created_at,
+                    id: last.mitigation_id,
                 });
             }
             assert_eq!(ids.len(), expected, "query {query:?}");
@@ -9493,6 +9493,141 @@ async fn test_mitigation_search_is_literal_complete_and_matches_postgres() {
     let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(result["count"], 1);
     assert_eq!(result["mitigations"][0]["customer_id"], "Literal_%\\β");
+}
+
+#[tokio::test]
+async fn mitigations_can_be_listed_by_the_next_to_expire() {
+    use prefixd::db::{
+        ListCursor, MitigationListParams, MitigationSort, MockRepository, RepositoryTrait,
+    };
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let ctx = TestContext::new().await;
+    let repositories: [Arc<dyn RepositoryTrait>; 2] =
+        [ctx.repo.clone(), Arc::new(MockRepository::new())];
+    let now: jiff::Timestamp = "2026-10-27T10:00:00Z".parse().unwrap();
+    let minutes = jiff::SignedDuration::from_mins;
+    // ID, minutes since it was added, minutes that are left. 2, 5 and 6 end together, 4 is overdue.
+    let live = [
+        (1_u128, 5, 60),
+        (2, 4, 10),
+        (3, 3, 30),
+        (4, 2, -3),
+        (5, 1, 10),
+        (6, 0, 10),
+    ];
+    let by_end = [4_u128, 2, 5, 6, 3, 1].map(Uuid::from_u128);
+    let newest_first = [6_u128, 5, 4, 3, 2, 1].map(Uuid::from_u128);
+    let statuses = [MitigationStatus::Active, MitigationStatus::Escalated];
+
+    for repo in &repositories {
+        for (id, age, left) in live.into_iter().chain([(7, 90, -80)]) {
+            let mut mitigation = inventory_mitigation(
+                "203.0.113.10/32",
+                "iad1",
+                now - minutes(age),
+                if id == 7 {
+                    MitigationStatus::Expired
+                } else {
+                    MitigationStatus::Active
+                },
+            );
+            mitigation.mitigation_id = Uuid::from_u128(id);
+            mitigation.expires_at = now + minutes(left);
+            mitigation.match_criteria.dst_ports = vec![u16::try_from(id).unwrap()];
+            mitigation.scope_hash = mitigation.match_criteria.compute_scope_hash();
+            repo.insert_mitigation(&mitigation).await.unwrap();
+        }
+        for limit in 1..=7 {
+            for (sort, expected) in [
+                (MitigationSort::ExpiresAt, by_end),
+                (MitigationSort::CreatedAt, newest_first),
+            ] {
+                let mut ids = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let params = MitigationListParams {
+                        limit,
+                        sort,
+                        cursor,
+                        ..Default::default()
+                    };
+                    let page = repo
+                        .list_mitigations(Some(&statuses), None, None, None, &params)
+                        .await
+                        .unwrap();
+                    let Some(last) = page.last() else { break };
+                    cursor = Some(ListCursor {
+                        timestamp: match sort {
+                            MitigationSort::CreatedAt => last.created_at,
+                            MitigationSort::ExpiresAt => last.expires_at,
+                        },
+                        id: last.mitigation_id,
+                    });
+                    ids.extend(page.iter().map(|row| row.mitigation_id));
+                }
+                assert_eq!(ids, expected, "{sort:?} with {limit} in a page");
+            }
+        }
+    }
+
+    let app = ctx.router().await;
+    let get = async |query: String| {
+        let uri = format!("/v1/mitigations?status=active&limit=2{query}");
+        let request = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        )
+    };
+    for (sort, prefix, expected) in [
+        ("&sort=expires_at", "mx1.", by_end),
+        ("&sort=created_at", "m1.", newest_first),
+        ("", "m1.", newest_first),
+    ] {
+        let mut ids = Vec::new();
+        let mut next = String::new();
+        loop {
+            let (status, page) = get(format!("{sort}{next}")).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            for row in page["mitigations"].as_array().unwrap() {
+                ids.push(
+                    row["mitigation_id"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<Uuid>()
+                        .unwrap(),
+                );
+            }
+            let Some(cursor) = page["next_cursor"].as_str() else {
+                break;
+            };
+            assert!(cursor.starts_with(prefix), "{sort}: {cursor}");
+            next = format!("&cursor={cursor}");
+        }
+        assert_eq!(ids, expected, "{sort}");
+    }
+
+    let (_, page) = get("&sort=expires_at".into()).await;
+    let by_end_cursor = page["next_cursor"].as_str().unwrap();
+    let (_, page) = get(String::new()).await;
+    let newest_cursor = page["next_cursor"].as_str().unwrap();
+    for query in [
+        "&sort=".to_string(),
+        "&sort=expires".into(),
+        "&sort=EXPIRES_AT".into(),
+        format!("&cursor={by_end_cursor}"),
+        format!("&sort=expires_at&cursor={newest_cursor}"),
+    ] {
+        let (status, body) = get(query.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    }
 }
 
 #[tokio::test]

@@ -506,6 +506,13 @@ the controller upgrade.
   view. Open `/?view=live&wall=1` for a full-screen display with warnings for
   stale data or a lost connection. Detector rates replace the old charts and
   activity feed.
+- **List the rules that end next.** Set the order on the Rules page to
+  "Ending first", or read [`GET
+  /v1/mitigations?sort=expires_at`](docs/reference/api.md#list-mitigations).
+  Newest first stays the default.
+- **One number says how many addresses need you.** The menu, Overview, Live and
+  the full-screen display count addresses. The line below the title counts the
+  rules in trouble and the attacks without a rule.
 - **The dashboard calls mitigations rules, events reports, signal groups
   attacks and sources detectors.** History groups Reports, Changes and One
   address. Settings includes Alerts, Access and System. Old links still work.
@@ -705,7 +712,8 @@ the controller upgrade.
   rustbgpd](docs/tutorials/quickstart.md#peer-with-a-router).** The optional
   `docker-compose.router.yml` uses host networking for TTL 1 neighbors and
   IPv6 BGP sessions.
-- **Main dashboard pages fit a 390-pixel screen at 200% text.** A diversion
+- **Main dashboard pages fit a 390-pixel screen at 200% text.** Chart times no
+  longer overlap, and the latest reports of a rule stay readable. A diversion
   export with no peer session now explains why nothing was sent.
 
 ## [0.30.0] - 2026-12-20

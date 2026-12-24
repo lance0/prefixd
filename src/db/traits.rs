@@ -224,11 +224,14 @@ pub struct AuditListParams {
     pub target_id: Option<String>,
 }
 
-/// Stable continuation position for public mitigation listings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MitigationCursor {
-    pub created_at: Timestamp,
-    pub mitigation_id: Uuid,
+/// Order of a public mitigation listing, with the ID as the unique tiebreaker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MitigationSort {
+    /// Newest first.
+    #[default]
+    CreatedAt,
+    /// The next to expire first.
+    ExpiresAt,
 }
 
 /// Mitigation pagination uses a unique tiebreaker; other list endpoints retain their parameters.
@@ -239,7 +242,9 @@ pub struct MitigationListParams {
     /// Literal case-insensitive substring across target, vector, customer and ID.
     pub query: Option<String>,
     pub limit: u32,
-    pub cursor: Option<MitigationCursor>,
+    pub sort: MitigationSort,
+    /// A position in the order of `sort`.
+    pub cursor: Option<ListCursor>,
     pub start: Option<Timestamp>,
     pub end: Option<Timestamp>,
     /// Include rows matching the stored statuses or having a pending withdrawal
