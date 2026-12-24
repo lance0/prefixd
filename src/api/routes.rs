@@ -2,7 +2,7 @@ use axum::{
     Json, Router,
     http::{HeaderValue, Method, header},
     response::IntoResponse,
-    routing::{any, get, post},
+    routing::{get, post},
 };
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
@@ -46,7 +46,7 @@ fn session_routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/auth/logout", post(handlers::logout))
         .route("/v1/auth/me", get(handlers::get_me))
-        .route("/v1/ws/feed", any(ws::ws_handler))
+        .route("/v1/ws/feed", get(ws::ws_handler))
 }
 
 /// API routes. Each handler authorizes its principal (session, API token, mTLS
