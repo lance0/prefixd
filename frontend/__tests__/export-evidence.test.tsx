@@ -274,6 +274,7 @@ describe("mitigation detail", () => {
     controller.route("GET", "/v1/config/inventory", () => json({ customers: [], total_customers: 0, total_services: 0, total_assets: 0, loaded_at: createdAt }))
     controller.route("GET", "/v1/mitigations", () => json({ mitigations: [blackhole], count: 1, next_cursor: null, has_more: false }))
     controller.route("GET", `/v1/mitigations/${blackhole.mitigation_id}`, () => json(blackhole))
+    controller.route("GET", "/v1/speaker/routes", () => json({ backend: "rustbgpd", read_at: createdAt, observation_scope: "accepted_local_flow_spec_rib", routes: [] }))
     signIn(controller, "credentials", operatorResponse("operator"))
     controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", mode: "enforced", version: "test", pop: "test-pop", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 1, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials" }))
     vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })

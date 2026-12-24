@@ -84,10 +84,11 @@ the controller upgrade.
   30. A changed value counts from the next start, so 0.30.0 still stops with
   its old one. Allow enough time for a load balancer to reroute traffic.
 - **[Check Graceful
-  Restart](docs/how-to/upgrading.md#move-rustbgpd-to-0891).** With Graceful
-  Restart on any neighbor, upgrade prefixd first, then rustbgpd to 0.89.1
+  Restart](docs/how-to/upgrading.md#move-rustbgpd-to-0900).** With Graceful
+  Restart on any neighbor, upgrade prefixd first, then rustbgpd to 0.90.0
   (minimum 0.88.0). Check remote proxy ping limits and `.env` for an old
-  `PREFIXD_RUSTBGPD_IMAGE` pin; withdraw diversions before restarting the
+  `PREFIXD_RUSTBGPD_IMAGE` pin; set `admin_down` or `graceful_restart = false`
+  on neighbors known to be away; withdraw diversions before restarting the
   speaker.
 - **[Check blackhole leases
   separately](docs/how-to/upgrading.md#check-speaker-support-and-blackhole-playbooks).**
@@ -517,6 +518,9 @@ the controller upgrade.
   outgoing rate for outgoing attacks and both directions in the details.
   Report CSV exports append `action`, `direction`, `outgoing_bps` and
   `outgoing_pps`. Changes exports append `victim_ip` and `reason`.
+- **Attacks lists every attack by default.** The states are now "Waits for
+  reports", "Rule added" and "No new rule" instead of Open, Resolved and
+  Expired. API values and links stay the same.
 - **The Rules list opens on active and withdrawing rules**. Select up to 100
   rules to withdraw together. The confirmation names the address for a single
   withdrawal. The rule timeline separates the request from completion,
@@ -674,6 +678,9 @@ the controller upgrade.
   a burst of rule messages, the dashboard refreshes each feed once at a time
   and reads the last change again. A failed lookup of related rules no longer
   looks like an empty list.
+- **The dashboard no longer repeats old speaker evidence.** While the speaker
+  does not answer, rules read "Not confirmed" with the time of the last read.
+  Paused automation stays visible beside other warnings.
 - **Failed session checks no longer force sign-in.** A failed sign-out leaves
   the session visible and offers a retry. Login errors explain invalid
   credentials, an unavailable controller or disabled password login instead of

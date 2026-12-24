@@ -38,22 +38,28 @@ describe("GroupsTab", () => {
     expect(screen.getByText(label)).toHaveClass(color)
   })
 
-  it("says that no attack is open, and offers all of them", async () => {
+  it("lists every attack at first, also one that has its rule, and says when there is none", async () => {
     serveGroups([])
 
     await show(<GroupsTab />, "/v1/signal-groups")
 
-    expect(screen.getByText("No attack is open now")).toBeInTheDocument()
-    fireEvent.click(screen.getByRole("button", { name: "Show all attacks" }))
-    await waitFor(() => expect(controller.calls("GET", "/v1/signal-groups").some(({ query }) => query.get("limit") === "100" && !query.has("status"))).toBe(true))
-    expect(window.location.search).toBe("?status=all")
+    expect(screen.getByText("No attack is stored")).toBeInTheDocument()
+    expect(controller.calls("GET", "/v1/signal-groups").some(({ query }) => query.get("limit") === "100" && !query.has("status"))).toBe(true)
+    expect(screen.getByRole("link", { name: "Show all reports" })).toHaveAttribute("href", "/events")
+  })
+
+  it("still opens a link to those that wait for reports", async () => {
+    serveGroups(sampleGroups)
+    renderApp(<GroupsTab />, { url: "/correlation/groups?status=open" })
+    await waitFor(() => expect(controller.calls("GET", "/v1/signal-groups").some(({ query }) => query.get("limit") === "100" && query.get("status") === "open")).toBe(true))
+    expect(screen.getByRole("combobox", { name: "Status" })).toHaveDisplayValue("Waits for reports")
   })
 
   it("takes the filters of an old link and asks the server with them", async () => {
     serveGroups(sampleGroups)
     renderApp(<GroupsTab />, { url: "/correlation/groups?status=expired&vector=syn_flood" })
     await waitFor(() => expect(controller.calls("GET", "/v1/signal-groups").some(({ query }) => query.get("status") === "expired" && query.get("vector") === "syn_flood")).toBe(true))
-    expect(screen.getByRole("combobox", { name: "Status" })).toHaveDisplayValue("Expired")
+    expect(screen.getByRole("combobox", { name: "Status" })).toHaveDisplayValue("No new rule")
   })
 
   it("renders loading skeletons", async () => {
@@ -70,9 +76,9 @@ describe("GroupsTab", () => {
 
     await show(<GroupsTab />, "/v1/signal-groups")
 
-    expect(screen.getByRole("alert")).toHaveTextContent("The open attacks could not be loaded")
+    expect(screen.getByRole("alert")).toHaveTextContent("The attacks could not be loaded")
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument()
-    expect(screen.queryByText("No attack is open now")).not.toBeInTheDocument()
+    expect(screen.queryByText("No attack is stored")).not.toBeInTheDocument()
   })
 
   it("shows Load More button when has_more is true", async () => {
@@ -104,11 +110,11 @@ describe("GroupsTab", () => {
       await act(() => vi.advanceTimersByTimeAsync(0))
       fireEvent.click(screen.getByRole("button", { name: "Load more" }))
       await act(() => vi.advanceTimersByTimeAsync(0))
-      expect(itemButton("grp-149").closest("tr")).toHaveTextContent("Corroborated")
+      expect(itemButton("grp-149").closest("tr")).toHaveTextContent("No new rule yet")
       ended = true
       await act(() => vi.advanceTimersByTimeAsync(15_000))
       expect(itemIds()).toHaveLength(150)
-      expect(itemButton("grp-149").closest("tr")).toHaveTextContent("Resolved")
+      expect(itemButton("grp-149").closest("tr")).toHaveTextContent("Rule added")
     } finally {
       vi.clearAllTimers()
       vi.useRealTimers()
@@ -176,10 +182,10 @@ describe("GroupsTab", () => {
     let isBroken = false
     controller.route("GET", "/v1/signal-groups", ({ query }) => (isBroken && query.get("limit") === "1000" ? failure(500) : json({ groups: sampleGroups, count: 2, next_cursor: null, has_more: false })))
     const { mutate } = renderApp(<GroupsTab />, { url: "/correlation/groups" })
-    expect(await screen.findByText(/2 are open now\./)).toBeInTheDocument()
+    expect(await screen.findByText(/2 wait for more reports\./)).toBeInTheDocument()
     isBroken = true
     await act(async () => { await mutate()(() => true).catch(() => {}) })
-    expect(await screen.findByText(/How many are open now is not known\./)).toBeInTheDocument()
-    expect(screen.queryByText(/2 are open now/)).not.toBeInTheDocument()
+    expect(await screen.findByText(/How many wait for more reports is not known\./)).toBeInTheDocument()
+    expect(screen.queryByText(/2 wait for more reports/)).not.toBeInTheDocument()
   })
 })

@@ -323,7 +323,7 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     await show(<AdminPage />)
     expect(card("Routers")).toHaveTextContent("39 of 40 routers are connected")
     expect(routers().getAllByRole("listitem")).toHaveLength(10)
-    expect(routers().getAllByRole("listitem")[0]).toHaveTextContent("edge-39Not connectedThe BGP session is idle.")
+    expect(routers().getAllByRole("listitem")[0]).toHaveTextContent("edge-39Not connectedThe BGP session is not up. Its state is Idle.")
     fireEvent.click(routers().getByRole("button", { name: /40/ }))
     expect(routers().getAllByRole("listitem")).toHaveLength(40)
   })
@@ -457,7 +457,7 @@ describe("speaker observation UI", { timeout: 10_000 }, () => {
     await show(<AdminPage />)
     await waitFor(() => expect(router("192.0.2.1")).toHaveTextContent("Connectedfor 1m"))
     expect(router("edge two")).toHaveTextContent("192.0.2.2")
-    expect(router("edge two")).toHaveTextContent("Not connectedThe BGP session is active.")
+    expect(router("edge two")).toHaveTextContent("Not connectedThe BGP session is not up. Its state is Active.")
   })
 
   it.each([

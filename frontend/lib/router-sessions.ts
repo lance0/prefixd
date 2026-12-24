@@ -115,13 +115,18 @@ export function routersVerdict({ verdict, enabled, up, disabled }: RouterSession
   }
 }
 
+/** As BGP writes its states. */
+const SESSION_STATES = new Map([["idle", "Idle"], ["connect", "Connect"], ["active", "Active"], ["opensent", "OpenSent"], ["openconfirm", "OpenConfirm"]])
+
+const sessionWords = (state: string) => (state === "established" ? "The BGP session is established." : `The BGP session is not up. Its state is ${SESSION_STATES.get(state) ?? state}.`)
+
 /** The state of one router in a word, and what is behind it. */
 export function routerWords(row: RouterRow): { tone: Tone; word: string; why: string } {
   const { state, admin } = row
 
-  if (admin) return { tone: admin.tone === "danger" ? "bad" : admin.heldDown ? "warn" : "muted", word: admin.label, why: `${admin.reason}${state ? ` The BGP session is ${state}.` : ""}` }
+  if (admin) return { tone: admin.tone === "danger" ? "bad" : admin.heldDown ? "warn" : "muted", word: admin.label, why: `${admin.reason}${state ? ` ${sessionWords(state)}` : ""}` }
 
   if (isUp(row)) return { tone: "ok", word: "Connected", why: "" }
 
-  return { tone: "bad", word: "Not connected", why: state ? `The BGP session is ${state}.` : "" }
+  return { tone: "bad", word: "Not connected", why: state ? sessionWords(state) : "" }
 }

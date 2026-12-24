@@ -86,7 +86,8 @@ describe("the list of the customers", () => {
   it("offers the reload only to those who may, and says where the list comes from", async () => {
     await open()
     expect(screen.queryByRole("button", { name: "Reload" })).not.toBeInTheDocument()
-    expect(screen.getByText(/The list is the file/)).toHaveTextContent(/inventory\.yaml, loaded .*08:00:00 UTC\. Change it there, then an admin reloads it here\./)
+    expect(screen.getByText(/The list is the file/)).toHaveTextContent(/inventory\.yaml, loaded .*08:00:00 UTC\. Change it there, then an admin reloads it here\. How to change it with Docker Compose \(opens in a new tab\)\./)
+    expect(screen.getByRole("link", { name: /How to change it with Docker Compose/ })).toHaveAttribute("href", expect.stringMatching(/quickstart\.md#configuration-and-persistence$/))
     expect(controller.requests.every(({ method }) => method === "GET")).toBe(true)
   })
 })

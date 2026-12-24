@@ -20,15 +20,19 @@ import { vectorName, type Tone } from "@/lib/rule-row"
 
 // What the detectors reported together about one attack, for the list, the panel and the page.
 
-/** With `isOld`, the attack could not be read again. Only one that has closed is still what it was. */
+/**
+ * What came of the reports, not whether the attack goes on: a group closes as soon as it added a rule.
+ * One without, open or closed, can have extended a rule that was there before, or a limit refused it.
+ * With `isOld`, the attack could not be read again. Only one that has closed is still what it was.
+ */
 export function groupState({ status, corroboration_met: isMet }: Pick<SignalGroup, "status" | "corroboration_met">, isOld = false): { label: string; tone: Tone } {
-  if (status === "resolved") return { label: "Resolved", tone: "muted" }
+  if (status === "resolved") return { label: "Rule added", tone: "muted" }
 
-  if (status === "expired") return { label: "Expired", tone: "muted" }
+  if (status === "expired") return { label: "No new rule", tone: "muted" }
 
   if (isOld) return { label: "Out of date", tone: "warn" }
 
-  return isMet ? { label: "Corroborated", tone: "ok" } : { label: "Open", tone: "warn" }
+  return isMet ? { label: "No new rule yet", tone: "muted" } : { label: "Waits for reports", tone: "warn" }
 }
 
 const detectors = (count: number) => `${count} detector${count === 1 ? "" : "s"}`
