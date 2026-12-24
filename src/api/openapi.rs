@@ -185,6 +185,7 @@ use crate::error::ApiErrorCode;
             crate::domain::FlowSpecRule,
             crate::domain::FlowSpecNlri,
             crate::domain::FlowSpecAction,
+            crate::domain::FlowSpecActionType,
             super::handlers::DaemonHealthObservation,
             crate::domain::LeaseHealth,
             crate::domain::BlackholeExportEvidence,
@@ -1100,6 +1101,26 @@ mod tests {
         }
         assert!(schemas["CreateMitigationRequest"]["properties"]["confirm_victim_ip"].is_object());
         assert!(doc["paths"]["/v1/mitigations"]["post"]["responses"]["403"].is_object());
+    }
+
+    #[test]
+    fn flowspec_actions_exclude_blackhole() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        assert_eq!(
+            schemas["FlowSpecAction"]["properties"]["action_type"]["$ref"],
+            "#/components/schemas/FlowSpecActionType"
+        );
+        assert_eq!(
+            schemas["FlowSpecActionType"]["enum"],
+            serde_json::json!(["police", "discard", "mark"])
+        );
+        assert!(
+            schemas["ActionType"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("blackhole"))
+        );
     }
 
     #[test]

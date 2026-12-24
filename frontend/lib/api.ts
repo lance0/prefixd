@@ -702,6 +702,8 @@ export interface TcpFlagsMatch {
   not_set?: TcpFlag[]
 }
 
+export type ActionType = "police" | "discard" | "mark" | "blackhole"
+
 export interface Mitigation {
   /** This creation request had no successful speaker reply; not persisted status. */
   announcement_outcome?: AnnouncementOutcome
@@ -722,7 +724,7 @@ export interface Mitigation {
   pop: string
   victim_ip: string
   vector: string
-  action_type: "police" | "discard" | "mark" | "blackhole"
+  action_type: ActionType
   rate_bps: number | null
   dscp?: number | null
   dst_prefix: string
@@ -946,6 +948,10 @@ export interface RouterDownPeer {
   description?: string
 }
 
+export type PeerAdminState =
+  | "enabled" | "unspecified" | "admin_disabled" | "operator_disabled" | "config_admin_down"
+  | "max_prefix_latched" | "session_crash_latched" | "pfx_ct" | "unknown"
+
 export interface RouterSessionsHealth {
   status: "observed" | "no_peers" | "unknown" | "error"
   configured?: number
@@ -976,7 +982,7 @@ export interface PeerSessionEntry {
   /** Raw BGP FSM state. Session health is not mitigation enforcement evidence. */
   state: string
   /** Administrative or latch state reported by the speaker. */
-  admin_state: string
+  admin_state: PeerAdminState
   /** Age of the current session in seconds, when reported. */
   session_age_seconds?: number
 }
@@ -1364,10 +1370,14 @@ function parseControllerBuild(value: JsonValue | undefined): ControllerBuildIden
 
 const peerStates = new Set(["idle", "connect", "active", "opensent", "openconfirm", "established"])
 
-const peerAdminStates = new Set([
-  "enabled", "unspecified", "admin_disabled", "operator_disabled", "config_admin_down",
-  "max_prefix_latched", "session_crash_latched", "pfx_ct", "unknown",
-])
+const peerAdminStates: Record<PeerAdminState, true> = {
+  enabled: true, unspecified: true, admin_disabled: true, operator_disabled: true, config_admin_down: true,
+  max_prefix_latched: true, session_crash_latched: true, pfx_ct: true, unknown: true,
+}
+
+function isPeerAdminState(value: string): value is PeerAdminState {
+  return Object.hasOwn(peerAdminStates, value)
+}
 
 function isSessionAge(value: JsonValue): value is number {
   return Number.isFinite(value) && Number(value) >= 0
@@ -1408,7 +1418,7 @@ export async function getPeerSessions(): Promise<PeerSessionsResponse> {
     const { peer, address, state, admin_state, session_age_seconds } = row
 
     if (!nonEmptyString(peer) || identities.has(peer) || !nonEmptyString(address) || addresses.has(address) ||
-        !isText(state) || !peerStates.has(state) || !isText(admin_state) || !peerAdminStates.has(admin_state) ||
+        !isText(state) || !peerStates.has(state) || !isText(admin_state) || !isPeerAdminState(admin_state) ||
         (session_age_seconds !== undefined && !isSessionAge(session_age_seconds))) return invalidPeerObservation()
 
     identities.add(peer)
@@ -2841,12 +2851,14 @@ export interface ConfigInventoryResponse {
 
 export type PlaybookMode = "enforce" | "observe"
 
+export type AttackVector = "udp_flood" | "syn_flood" | "ack_flood" | "icmp_flood" | "udp_amplification" | "unknown"
+
 export interface ConfigPlaybook {
   name: string
   /** Missing on older controllers; the API sends `observe` or `enforce` for every entry. */
   mode?: PlaybookMode
   match: {
-    vector: string
+    vector: AttackVector
     require_top_ports?: boolean
     /** `prefix` playbooks handle detector CIDR events only (ADR 033); omitted means `host`. */
     scope?: "host" | "prefix"
@@ -2986,7 +2998,7 @@ export async function updatePlaybooks(
 export interface SampleBan {
   source: string
   victim_ip: string
-  vector: string
+  vector: AttackVector
   bps?: number
   pps?: number
   confidence?: number
@@ -2997,7 +3009,7 @@ export interface SampleBan {
 export type PreviewPolicy = { kind: "loaded" } | { kind: "draft"; playbooks: ConfigPlaybook[] }
 
 export interface PreviewAttempt {
-  vector: string
+  vector: AttackVector
   fallback_reason: "no_matching_playbook" | "no_reflector_ports" | null
   /** One-based position of the winner. */
   selected: number | null
@@ -3022,7 +3034,7 @@ export interface PreviewRule {
     packet_length?: PacketLengthRange
     tcp_flags?: TcpFlagsMatch
   }
-  action_type: string
+  action_type: ActionType
   rate_bps: number | null
   ttl_seconds: number
   unban_hold_seconds: number
