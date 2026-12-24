@@ -230,7 +230,7 @@ describe("what the state never claims", () => {
     const heldRows = [...ROWS.map(([name, overrides, situation]) => [name, overrides, situation] as const), ...PAIRS.map(([name, overrides, situation]) => [name, overrides, situation] as const)]
       .flatMap(([name, overrides, situation]) => (state(overrides, situation).group === "held" ? [name] : []))
 
-    expect(heldRows).toEqual(["18 held", "18 held, the read is as old as allowed", "18 held, extended after the read", "18 held, legacy status", "18 held blackhole, on the rule page", "no export could be read + not exported before"])
+    expect(heldRows).toEqual(["18 held", "18 held, the read is as old as allowed", "18 held, extended after the read", "18 held, legacy status", "18 held blackhole, on the rule page", "no export could be read + not exported before", "own export unreadable + not exported, both from the last pass"])
   })
 
   it("keeps an unconfirmed removal visible on a stale row", () => {
