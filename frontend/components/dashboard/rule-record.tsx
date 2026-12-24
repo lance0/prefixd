@@ -4,7 +4,7 @@ import { useState, type ReactNode } from "react"
 import Link from "next/link"
 import { ChevronDown, CornerDownRight, Crosshair, FileClock, Fingerprint, Gauge, Hash, ListTree, Radar, Route, ScrollText, Tags, UserRound, UsersRound } from "lucide-react"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
-import { CopyButton, Fact, Heading, Id, MoreLink, Statement } from "@/components/dashboard/details"
+import { CopyButton, elementOf, Fact, Heading, Id, MoreLink, Statement } from "@/components/dashboard/details"
 import { ExportEvidence } from "@/components/dashboard/export-evidence"
 import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
 import { useNowView } from "@/components/dashboard/now-provider"
@@ -16,7 +16,7 @@ import { ErrorState, LoadingRows, StaleState } from "@/components/dashboard/stat
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
 import { useMitigations } from "@/hooks/use-api"
-import { useList, type ListPage } from "@/hooks/use-list"
+import { MOST_ROWS, useList, type ListPage } from "@/hooks/use-list"
 import { steadyState } from "@/hooks/use-now"
 import { useNames } from "@/hooks/use-overview"
 import { apiErrorMessage, getEvents, type Event, type Mitigation } from "@/lib/api"
@@ -179,31 +179,38 @@ function KeptReports({ mitigationId }: { mitigationId: string }) {
     { name: "events", idOf: (event) => event.event_id, pageSize: 20, read: (limit) => readPage(limit) },
     { mitigation_id: mitigationId },
   )
-  const { rows, error, isStale, readAt, retry, more, loadMore, hasMore, isFull } = list
+  const { rows, error, isStale, readAt, retry, more, loadMore, hasMore } = list
+  const loadAndGoOn = async (button: HTMLElement) => {
+    const first = await loadMore()
+    const { activeElement: focused } = document
+
+    if (first && (focused === button || focused === document.body)) requestAnimationFrame(() => elementOf(first)?.focus({ preventScroll: true }))
+  }
 
   return (
-    <div className="pt-3">
+    <div className="@container pt-3">
       <p className="text-pretty text-muted-foreground">Reports from before outcomes were stored, or removed by retention, can be missing.</p>
       {!rows ? (error ? <ErrorState title="The reports could not be loaded" detail={apiErrorMessage(error)} onRetry={retry} /> : <LoadingRows label="Loading reports that kept this rule" rows={3} />) : (
         <>
           {isStale && rows.length > 0 ? <StaleState title="These reports could not be read again." readAt={readAt} onRetry={retry} /> : null}
-          {rows.length === 0 ? <p className="py-2 text-muted-foreground">No ban that lists this rule is stored.</p> : (
+          {rows.length === 0 ? <p className="mt-3 text-muted-foreground">No ban that lists this rule is stored.</p> : (
             <>
-              <ul className="-mt-1">
+              <ul className="mt-3">
                 {rows.map((event) => (
-                  <li key={event.event_id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-baseline gap-x-3 border-t py-2 first:border-t-0">
-                    <time dateTime={event.ingested_at} className="whitespace-nowrap text-muted-foreground tabular-nums">{formatTime(event.ingested_at)}</time>
-                    <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} className="min-w-0 rounded-sm truncate hover:underline"><bdi>{event.source}</bdi></Link>
+                  <li key={event.event_id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-baseline gap-x-3 border-t py-2 first:border-t-0 @max-3xs:grid-cols-1 @max-3xs:gap-y-1">
+                    <time dateTime={event.ingested_at} className="text-muted-foreground tabular-nums @max-3xs:col-span-full">{formatTime(event.ingested_at)}</time>
+                    <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} data-item={event.event_id} className="min-w-0 rounded-sm truncate hover:underline"><bdi>{event.source}</bdi></Link>
                     <span className="shrink-0"><ReportRate event={event} /></span>
                   </li>
                 ))}
               </ul>
-              {more === "failed" ? <p role="alert" className="mt-1 text-destructive">Older reports could not be loaded. Try again.</p> : null}
-              {hasMore && !isFull ? (
-                <Button variant="outline" size="sm" disabled={list.isOld} aria-disabled={more === "loading" || undefined} onClick={() => { void loadMore() }} className="mt-2">
+              {more === "failed" ? <p role="alert" className="mt-2 text-destructive">Older reports could not be loaded. Try again.</p> : null}
+              {hasMore && rows.length < MOST_ROWS ? (
+                <Button variant="outline" size="sm" disabled={list.isOld} aria-disabled={more === "loading" || undefined} onClick={(event) => { void loadAndGoOn(event.currentTarget) }} className="mt-3">
                   {more === "loading" ? "Loading…" : "Load more"}
                 </Button>
               ) : null}
+              {hasMore && rows.length >= MOST_ROWS ? <p role="status" className="mt-2 text-muted-foreground">The newest {MOST_ROWS.toLocaleString("en-US")} reports. There are older ones, which this list cannot show.</p> : null}
             </>
           )}
         </>
@@ -216,10 +223,10 @@ function ReportsThatKeptRule({ mitigation }: Pick<PartProps, "mitigation">) {
   const [isOpen, setIsOpen] = useState(false)
 
   return (
-    <section aria-label="Reports that kept this rule">
-      <Button variant="outline" size="sm" aria-expanded={isOpen} onClick={() => setIsOpen(!isOpen)} className="w-full justify-between">
-        Reports that kept this rule
-        <ChevronDown aria-hidden="true" className={cn("transition-transform", isOpen && "rotate-180")} />
+    <section aria-label="Reports that kept this rule" className="mt-4">
+      <Button variant="outline" size="sm" aria-expanded={isOpen} onClick={() => setIsOpen(!isOpen)} className="h-auto min-h-8 w-full justify-between gap-2 py-2 text-left whitespace-normal">
+        <span className="min-w-0">Reports that kept this rule</span>
+        <ChevronDown aria-hidden="true" className={cn("shrink-0 transition-transform", isOpen && "rotate-180")} />
       </Button>
       {isOpen ? <KeptReports mitigationId={mitigation.mitigation_id} /> : null}
     </section>

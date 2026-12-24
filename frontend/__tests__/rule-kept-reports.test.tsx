@@ -90,5 +90,29 @@ describe("reports that kept a rule", () => {
     expect(more.query.get("cursor")).toBe("e1.next")
     await waitFor(() => expect(within(section).getAllByRole("listitem")).toHaveLength(21))
     expect(within(section).queryByRole("button", { name: "Load more" })).not.toBeInTheDocument()
+    await waitFor(() => expect(within(section).getByRole("link", { name: "detector-21" })).toHaveFocus())
   })
+
+  it("stops at the newest 1,000 reports and says older ones are not shown", async () => {
+    const total = 1001
+    controller.route("GET", "/v1/events", ({ query }) => {
+      if (query.get("mitigation_id") !== id) return json({ events: [], count: 0, next_cursor: null, has_more: false })
+      const offset = Number(query.get("cursor") ?? "0")
+      const events = Array.from({ length: 20 }, (_, index) => report(offset + index + 1))
+      const next = offset + events.length
+      return json({ events, count: events.length, next_cursor: next < total ? String(next) : null, has_more: next < total })
+    })
+    await renderPage()
+    fireEvent.click(screen.getByRole("button", { name: "Reports that kept this rule" }))
+    const section = await screen.findByRole("region", { name: "Reports that kept this rule" })
+    await waitFor(() => expect(within(section).getAllByRole("listitem")).toHaveLength(20))
+
+    for (let count = 40; count <= 1000; count += 20) {
+      fireEvent.click(within(section).getByRole("button", { name: "Load more" }))
+      await waitFor(() => expect(within(section).getAllByRole("listitem")).toHaveLength(count))
+    }
+
+    expect(within(section).queryByRole("button", { name: "Load more" })).not.toBeInTheDocument()
+    expect(within(section).getByRole("status")).toHaveTextContent("The newest 1,000 reports. There are older ones, which this list cannot show.")
+  }, 30_000)
 })
