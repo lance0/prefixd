@@ -9,7 +9,7 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import type { ConfigCustomer, ConfigPlaybook, PlaybookRule, PlaybookStep } from "@/lib/api"
 import { formatBps } from "@/lib/format"
-import { MODE_SENTENCES, PLAYBOOK_ACTIONS, PLAYBOOK_MODES, playbookMode, VECTORS } from "@/lib/playbook-mode"
+import { isAttackVector, MODE_SENTENCES, PLAYBOOK_ACTIONS, PLAYBOOK_MODES, playbookMode, VECTORS } from "@/lib/playbook-mode"
 import { partWords, secondsWords } from "@/lib/playbook-words"
 import { vectorName } from "@/lib/rule-row"
 import { Choice, Field, More } from "./form-parts"
@@ -128,7 +128,9 @@ export function PlaybookForm({ playbook, itemId, saving, canClose, test, custome
           <Input id={`${id}-name`} readOnly={saving} value={playbook.name} placeholder="udp_flood_limit" autoComplete="off" spellCheck={false} className="scroll-mt-32 font-mono" onChange={(event) => onChange({ ...playbook, name: event.target.value })} />
         </Field>
         <Field id={`${id}-vector`} label="Attack">
-          <NativeSelect id={`${id}-vector`} className="w-full" disabled={saving} value={match.vector} onChange={(event) => onChange({ ...playbook, match: { ...match, vector: event.target.value } })}>
+          <NativeSelect id={`${id}-vector`} className="w-full" disabled={saving} value={match.vector} onChange={(event) => {
+            if (isAttackVector(event.target.value)) onChange({ ...playbook, match: { ...match, vector: event.target.value } })
+          }}>
             {VECTORS.map((vector) => <NativeSelectOption key={vector} value={vector}>{vectorName(vector)}</NativeSelectOption>)}
           </NativeSelect>
         </Field>

@@ -47,9 +47,9 @@ struct PolicyInput {
     playbooks: Option<Vec<Playbook>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
-enum PolicyKind {
+pub(crate) enum PolicyKind {
     Loaded,
     Draft,
 }
@@ -154,8 +154,46 @@ struct EventPreview {
     not_checked: &'static [&'static str],
 }
 
+#[allow(
+    dead_code,
+    reason = "documentation-only schema enum for hand-built string fields"
+)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum InventoryStatus {
+    Owned,
+    PrefixConflict,
+    Unowned,
+}
+
+#[allow(
+    dead_code,
+    reason = "documentation-only schema enum for hand-built string fields"
+)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PolicyPreviewStatus {
+    NotReached,
+    OutgoingOnly,
+    NoMatch,
+    Refused,
+    Selected,
+}
+
+#[allow(
+    dead_code,
+    reason = "documentation-only schema enum for hand-built string fields"
+)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DisallowedProtocol {
+    Udp,
+    Tcp,
+}
+
 #[derive(Serialize, ToSchema)]
 struct InventoryMatch {
+    #[schema(value_type = InventoryStatus)]
     status: &'static str,
     customer_id: Option<String>,
     service_id: Option<String>,
@@ -164,7 +202,9 @@ struct InventoryMatch {
 #[derive(Default, Serialize, ToSchema)]
 struct PolicyPreview {
     /// `loaded` or `draft`: the playbooks that were tested.
+    #[schema(value_type = PolicyKind)]
     kind: &'static str,
+    #[schema(value_type = PolicyPreviewStatus)]
     status: &'static str,
     attempts: Vec<Attempt>,
     rules: Vec<PreviewRule>,
@@ -174,6 +214,7 @@ struct PolicyPreview {
     /// inventory removed, sorted. Empty when the playbook step does not use them.
     disallowed_dst_ports: Vec<u16>,
     /// `udp` or `tcp`: the `allowed_ports` list that removed them. Null when the list is empty.
+    #[schema(value_type = Option<DisallowedProtocol>)]
     disallowed_protocol: Option<&'static str>,
     /// Port 0 was reported (fragments or unknown ports) and the rules match
     /// destination ports, which cannot cover non-first fragments.
@@ -189,11 +230,36 @@ struct PolicyPreview {
     observed: Vec<ObservedPreview>,
 }
 
+#[allow(
+    dead_code,
+    reason = "documentation-only schema enum for hand-built string fields"
+)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ObservedPreviewStatus {
+    Selected,
+    Refused,
+    TooLarge,
+}
+
+#[allow(
+    dead_code,
+    reason = "documentation-only schema enum for hand-built string fields"
+)]
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PreviewCheck {
+    Passed,
+    Refused,
+    NotRun,
+}
+
 #[derive(Serialize, ToSchema)]
 struct ObservedPreview {
     playbook: String,
     /// `selected`, `refused`, or `too_large` when its rules would take the whole
     /// answer over the limit; its rules are then left out.
+    #[schema(value_type = ObservedPreviewStatus)]
     status: &'static str,
     /// Why policy refused the sample before it made a rule.
     code: Option<ApiErrorCode>,
@@ -265,6 +331,7 @@ struct PreviewRule {
     unban_hold_seconds: u32,
     /// `passed`, `refused` or `not_run`. Configuration checks for a new rule
     /// only: ingest may still extend an existing rule whose check is `refused`.
+    #[schema(value_type = PreviewCheck)]
     check: &'static str,
     /// Why a new rule would be refused. One refused rule of a prefix event
     /// refuses them all. An existing rule may still be extended.

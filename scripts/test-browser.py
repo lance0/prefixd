@@ -334,6 +334,22 @@ prefixd-browser = "operator"
                     return json.load(response)
 
             wait_ready(lambda: request("/health")["auth_mode"] == "credentials", [backend])
+            stage = "check dashboard API types"
+            with urllib.request.urlopen(f"{api}/openapi.json", timeout=5) as response:
+                schema_path = private / "openapi.json"
+                schema_path.write_bytes(response.read())
+            check = stack.process(
+                "api-types",
+                ["bun", "scripts/check-api-types.mjs", str(schema_path)],
+                ROOT / "frontend",
+                env,
+            )
+            if check.wait(timeout=60) != 0:
+                log = (stack.logs / "api-types.log").read_text()
+                for secret in stack.secrets:
+                    log = log.replace(secret, "[redacted]")
+                print(log, file=sys.stderr)
+                raise AssertionError("dashboard API types do not match the controller")
             stage = "create ephemeral operator and active fixture"
             command(
                 str(binaries[1]),
