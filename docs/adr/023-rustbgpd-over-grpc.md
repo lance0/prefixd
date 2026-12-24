@@ -2,6 +2,10 @@
 
 ## Status
 
+**Amendment, 2026-12-24.** Compose ships rustbgpd 0.90.0; the minimum stays
+0.88.0 and 0.88.0 and 0.90.0 are qualified. See
+[the amendment](#amendment-ship-rustbgpd-0900-keep-the-0880-minimum).
+
 **Amendment, 2026-12-22.** Compose ships rustbgpd 0.89.1; the minimum stays
 0.88.0 and both are qualified. See
 [the amendment](#amendment-ship-rustbgpd-0891-keep-the-0880-minimum).
@@ -330,3 +334,33 @@ CI runs one more speaker lane. A test checks that the fixture releases, the CI
 matrix and the release policy list the same versions, and that Compose and the
 CI labs pin the newest. A release that prefixd does need still raises the
 minimum.
+
+## Amendment: ship rustbgpd 0.90.0, keep the 0.88.0 minimum
+
+**Status:** Accepted 2026-12-24. It replaces the shipped release named in the
+0.89.1 amendment above; the rest of the decision stands, including the 0.88.0
+minimum and the vendored 0.88.0 proto.
+
+### Context
+
+rustbgpd 0.90.0 fixes further cases where a removed injected rule or blackhole
+stayed at a router, and it waits up to 30 seconds for Graceful Restart
+neighbors that do not return before sending End-of-RIB after a planned restart.
+prefixd needs no new RPC, field or behavior from it. No prefixd release shipped
+0.89.1, so 0.89.1 leaves the qualified list.
+
+### Decision
+
+Compose and the CI labs pin 0.90.0. The minimum stays 0.88.0, because a
+controller must not refuse a daemon that meets its contract. The qualified
+releases are 0.88.0 and 0.90.0, so both run the full fixture suite in CI. The
+vendored proto stays at 0.88.0, and prefixd has no version-dependent code. The
+fields that 0.90.0 adds to `rustbgpd.proto` are additive and prefixd uses none
+of them.
+
+### Consequences
+
+CI keeps two speaker lanes, for 0.88.0 and 0.90.0. A test checks that the
+fixture releases, the CI matrix and the release policy list the same versions,
+and that Compose and the CI labs pin the newest. A release that prefixd does
+need still raises the minimum.

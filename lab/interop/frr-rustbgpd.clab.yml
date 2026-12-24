@@ -30,7 +30,7 @@ topology:
 
     speaker:
       kind: linux
-      image: ghcr.io/lance0/rustbgpd:0.89.1@sha256:4523d2ef3103273820e1b33c1a3a3b8c52fa6da203b0ae2f5f4131185502df11
+      image: ghcr.io/lance0/rustbgpd:0.90.0@sha256:DIGEST_090
       network-mode: container:postgres
       stages:
         create:
