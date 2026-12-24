@@ -267,6 +267,9 @@ impl AttackEventInput {
     /// instead of stopping the withdrawal.
     pub(crate) fn validated(mut self) -> crate::error::Result<Self> {
         validate_source(&self.source)?;
+        // An empty or blank ID identifies no attack and is stored as none.
+        // Other IDs keep their exact text.
+        self.event_id = self.event_id.take().filter(|id| !id.trim().is_empty());
         if let Some(id) = &self.event_id {
             validate_string_len(id, "event_id", MAX_STRING_LEN)?;
             refuse_nul("event_id", Some(id))?;
@@ -863,5 +866,28 @@ mod tests {
         assert!(validate_top_src_ports(Some(&ports[..64])).is_ok());
         let error = validate_top_src_ports(Some(&ports)).unwrap_err();
         assert_eq!(error.status_code(), axum::http::StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn empty_event_id_is_none_and_other_ids_keep_their_text() {
+        let validate = |id: serde_json::Value| {
+            let input: AttackEventInput = serde_json::from_value(serde_json::json!({
+                "event_id": id, "timestamp": "2026-12-21T00:00:00Z", "source": "test",
+                "victim_ip": "203.0.113.10", "vector": "udp_flood",
+            }))
+            .unwrap();
+            input.validated().unwrap().event_id
+        };
+        for id in ["", " ", "\t\n"] {
+            assert_eq!(validate(serde_json::json!(id)), None, "{id:?}");
+        }
+        for id in ["a", " a ", "  0  "] {
+            assert_eq!(
+                validate(serde_json::json!(id)),
+                Some(id.to_string()),
+                "{id:?}"
+            );
+        }
+        assert_eq!(validate(serde_json::Value::Null), None);
     }
 }

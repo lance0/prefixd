@@ -2003,11 +2003,18 @@ impl RepositoryTrait for MockRepository {
                 })
                 .map(|(event, attack, ended)| {
                     let linked = &event.outcome.outcome_mitigation_ids;
-                    let live: Vec<_> = (mitigations.iter())
+                    let mut rules: Vec<_> = (mitigations.iter())
                         .filter(|m| linked.contains(&m.mitigation_id))
                         .filter(|m| is_live(m, &withdrawals, now))
-                        .map(|m| m.expires_at)
+                        .map(|m| crate::domain::AttackRule {
+                            mitigation_id: m.mitigation_id,
+                            action_type: m.action_type,
+                            expires_at: m.expires_at,
+                        })
                         .collect();
+                    rules.sort_unstable_by_key(|r| (r.expires_at, r.mitigation_id));
+                    let rules_live = rules.len() as i64;
+                    rules.truncate(20);
                     crate::domain::AttackRow {
                         event_id: event.event_id,
                         source: event.source.clone(),
@@ -2021,8 +2028,9 @@ impl RepositoryTrait for MockRepository {
                         ended_at: ended.map(|(at, _)| at),
                         ended_by: ended.map(|(_, by)| by.as_str().into()),
                         rules_linked: linked.len() as i64,
-                        rules_live: live.len() as i64,
-                        live_until: live.into_iter().min(),
+                        rules_live,
+                        live_until: rules.first().map(|r| r.expires_at),
+                        rules,
                     }
                 })
                 .collect()
