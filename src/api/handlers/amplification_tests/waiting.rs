@@ -573,13 +573,22 @@ async fn a_safelisted_victim_is_not_renewed() {
     renewed.expires_at += SignedDuration::from_secs(60);
     let event = stored(&f, "a", "s1").await.event_id;
     let actor = crate::observability::CreationActor::Operator("test".into());
-    for (waiting, writes) in [(Some(event), false), (None, true)] {
+    for (waiting, safelisted) in [(Some(event), true), (None, true), (None, false)] {
+        if !safelisted {
+            f.repo.remove_safelist("203.0.113.0/28").await.unwrap();
+        }
         let result = f
             .repo
             .extend_mitigation_for_event(&row, &renewed, waiting, &actor, None)
             .await;
-        assert_eq!(result.is_ok(), writes, "{result:?}");
-        assert_eq!(rows(&f).await[0] == renewed, writes);
+        let code = result.err().map(|error| error.code());
+        let expected = match (safelisted, waiting) {
+            (false, _) => None,
+            (_, Some(_)) => Some(crate::error::ApiErrorCode::BanAdmissionChanged),
+            (_, None) => Some(crate::error::ApiErrorCode::Safelisted),
+        };
+        assert_eq!(code, expected);
+        assert_eq!(rows(&f).await[0] == renewed, !safelisted);
     }
 }
 

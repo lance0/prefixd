@@ -51,7 +51,7 @@ pub(crate) async fn rule_outlook(
         let pending = repo.pending_withdrawals(Some(pop)).await?;
         let safelist = repo.list_safelist().await?;
         let control = repo.automation_control(pop).await?;
-        let index = RenewalIndex::new(state, &events, &active, &pending, &safelist)?;
+        let index = RenewalIndex::new(&events, &active, &pending, &safelist)?;
         let mut result = HashMap::with_capacity(ids.len());
         // Consistency is per rule. Let queued configuration writers through
         // between batches instead of holding all three guards for the POP.

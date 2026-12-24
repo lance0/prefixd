@@ -182,6 +182,8 @@ struct Refusal {
     step: &'static str,
     settings: fn(&mut Settings),
     safelist: bool,
+    /// The refused event would extend a live rule.
+    live: bool,
 }
 
 impl Refusal {
@@ -235,14 +237,19 @@ playbooks:
         seed.victim_ip = "203.0.113.20".into();
     }
     ban(&f, seed).await.unwrap();
+    let mut tried = event("tried", case.vector(), Some(&[53]));
+    tried.source = "a".into();
+    tried.victim_ip = case.victim.into();
+    if case.live {
+        let mut first = tried.clone();
+        first.event_id = Some("first".into());
+        ban(&f, first).await.unwrap();
+    }
     if case.safelist {
         let added = f.repo.insert_safelist(case.victim, "test", None);
         added.await.unwrap();
     }
     set_mode(&f, "tried", mode).await;
-    let mut tried = event("tried", case.vector(), Some(&[53]));
-    tried.source = "a".into();
-    tried.victim_ip = case.victim.into();
     let answer = ban(&f, tried).await;
     if mode == PlaybookMode::Observe {
         let text = |code| json!(code).as_str().map(str::to_owned);
@@ -287,11 +294,17 @@ async fn the_same_event_gets_the_same_refusal_in_observe_and_in_enforce() {
         step,
         settings,
         safelist: false,
+        live: false,
     };
     let cases = [
         Refusal {
             safelist: true,
             ..case("safelist", "safelisted", POLICE, |_| {})
+        },
+        Refusal {
+            safelist: true,
+            live: true,
+            ..case("safelist, live rule", "safelisted", POLICE, |_| {})
         },
         Refusal {
             safelist: true,

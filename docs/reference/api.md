@@ -2182,8 +2182,8 @@ body used by [creation](#create-mitigation). Blackhole preview is unavailable.
 The endpoint shares creation's input preparation, whole-prefix ownership,
 canonical source match, stored owner/pending-withdrawal, safelist overlap,
 prefix/TTL/port/match guardrails, active quotas, recent-creation rate and adapter
-capability checks. Configured safelist entries are loaded into the same
-repository safelist at startup.
+capability checks. Only the stored safelist counts; it takes in the configured
+entries when a controller first becomes active.
 
 A successful check returns `200`:
 
@@ -2234,7 +2234,7 @@ a FlowSpec action.
 | 200 | `admissible` | Controller-side checks passed at `checked_at` |
 | 400 | `refused` | Invalid destination, action, rate, protocol, source prefix or TTL policy; blackholes unsupported |
 | 409 | `refused` | Stored ownership, pending withdrawal or target conflict |
-| 422 | `refused` | Guardrail, configured safelist or quota refusal |
+| 422 | `refused` | Guardrail, safelist or quota refusal |
 | 503 | `unavailable` | `lookup_unavailable`: a required safety read could not complete; diagnostics are sanitized |
 
 Refusals include the creation error `code`, such as `validation_failed` (400),
@@ -2417,7 +2417,7 @@ still succeeds with `customer_id: null`, and its audit entry records
 `destination_owned: false`. Owned destination rules, including detector rules,
 record `destination_owned: true`; source-only VPN rules omit it. No service is
 inferred from its first address. Any
-configured or database safelist overlap refuses the whole rule, even when the
+stored safelist overlap refuses the whole rule, even when the
 protected entry is a single host inside the destination. A failed
 safety lookup fails admission before any speaker add. Adding a safelist entry
 later requests durable withdrawal of the entire affected owned rule; it does
@@ -3965,7 +3965,9 @@ Adding an entry also withdraws every live blackhole and non-host FlowSpec rule
 on this POP whose destination overlaps the prefix in either direction, under
 the lifecycle mutex, with the system reason `safelisted after admission`
 (ADR 027, ADR 038). Host FlowSpec rules and source-only FlowSpec rules are not
-covered. Dry-run rules are retired locally without a speaker call. Withdraw a
+covered. A later ban that would otherwise add or extend a rule for a covered
+host is refused with `422 safelisted`, so a live rule ends at its current
+deadline. Dry-run rules are retired locally without a speaker call. Withdraw a
 host FlowSpec or source-only FlowSpec rule by hand with
 `POST /v1/mitigations/{id}/withdraw` or
 `prefixdctl mitigations withdraw <id> --reason <reason>`. Already pending
@@ -4060,6 +4062,13 @@ The row carries the authenticated operator, the prefix as `target_id`, and
 `reason: null` because the delete endpoint takes no reason. A failed audit write
 rolls the delete back. The delete takes the controller lifecycle lock and
 checks a fresh fence turn immediately before commit.
+
+The deletion applies at once to new rules, extensions, automatic renewal and
+repair, also when the prefix is still under `safelist.prefixes` in
+`prefixd.yaml`. A restart imports that list again and brings the entry back, and
+so does the first takeover by a standby that started after the deletion with the
+old list. Remove the entry from every controller's file and restart such
+standbys.
 
 **Response (400 Bad Request)** — the path prefix is over 1,024 bytes or contains
 a NUL; nothing is deleted or audited.

@@ -12,13 +12,13 @@ fn past(seconds: i64) -> Arc<ManualClock> {
     Arc::new(ManualClock::new(now() - SignedDuration::from_secs(seconds)))
 }
 
-async fn send(w: &World, body: Value) -> Value {
+pub(super) async fn send(w: &World, body: Value) -> Value {
     let (status, answer) = w.event(body).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
     answer
 }
 
-async fn only(w: &World) -> Mitigation {
+pub(super) async fn only(w: &World) -> Mitigation {
     let mut rules = w.rules().await;
     assert_eq!(rules.len(), 1, "{rules:?}");
     rules.pop().unwrap()
@@ -45,7 +45,7 @@ async fn activity(w: &World) -> (usize, usize, usize, usize) {
 
 /// The complete row, including the hold, policy evidence, last writer and
 /// original report, must compare equal apart from these two timestamps.
-async fn check(w: &World, count: usize) -> Vec<Mitigation> {
+pub(super) async fn check(w: &World, count: usize) -> Vec<Mitigation> {
     let before = w.rules().await;
     let quiet = activity(w).await;
     let counter = ATTACK_RULES_RENEWED.get();
@@ -68,7 +68,7 @@ async fn check(w: &World, count: usize) -> Vec<Mitigation> {
     after
 }
 
-async fn advance(db: &Db, w: &World, seconds: i64) {
+pub(super) async fn advance(db: &Db, w: &World, seconds: i64) {
     match db {
         Db::Mock(_) => w.advance(seconds),
         Db::Postgres(pool) => {
@@ -483,15 +483,11 @@ async fn pending_safelisted_and_deferred_rules_do_not_move(db: Db) {
     end["victim_ip"] = json!("203.0.113.12");
     send(&w, end).await;
     w.advance(70);
-    let protected = World::at(&db, w.clock.clone(), |s| {
-        s.safelist.prefixes.push("203.0.113.11/32".into())
-    });
-    assert!(
-        check(&protected, 0)
-            .await
-            .iter()
-            .any(|m| m.deferred_by.is_some())
-    );
+    let entry = "203.0.113.11/32";
+    db.exempt(entry, true).await;
+    let rules = check(&w, 0).await;
+    assert!(rules.iter().any(|m| m.deferred_by.is_some()));
+    db.exempt(entry, false).await;
     check(&w, 1).await;
 }
 

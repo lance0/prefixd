@@ -3569,6 +3569,7 @@ async fn admit_ban(
         let scope = intent.match_criteria.clone();
         let scope_hash = scope.scope_hash_for(intent.action_type);
         let action_type = intent.action_type;
+        let extending = matches!(owner, Ok(Some(_)));
         let admitted = async {
             turn.ensure()?;
             if let Some(mut existing) = owner? {
@@ -3581,6 +3582,10 @@ async fn admit_ban(
                         ));
                     }
                     guardrails.validate_rule(&intent, is_safelisted)?;
+                } else if is_safelisted {
+                    return Err(crate::domain::extension_safelisted(
+                        &intent.match_criteria.dst_prefix,
+                    ));
                 }
                 extend_detector_rule(
                     &state,
@@ -3736,6 +3741,22 @@ async fn admit_ban(
                     crate::observability::metrics::GUARDRAIL_REJECTIONS
                         .with_label_values(&["LifetimeCapExceeded"])
                         .inc();
+                }
+                // A new rule counts its own refusal.
+                if let PrefixdError::GuardrailViolation(
+                    violation @ GuardrailError::Safelisted { .. },
+                ) = &error
+                    && extending
+                {
+                    let reason = if action_type == ActionType::Blackhole {
+                        blackhole_rejection_reason(violation).into()
+                    } else {
+                        guardrail_reason(&error)
+                    };
+                    crate::observability::metrics::GUARDRAIL_REJECTIONS
+                        .with_label_values(&[&reason])
+                        .inc();
+                    tracing::warn!(error = %error, "guardrail rejected mitigation extension");
                 }
                 let quota_type =
                     if let PrefixdError::GuardrailViolation(GuardrailError::QuotaExceeded {
