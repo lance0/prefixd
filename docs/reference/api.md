@@ -1100,7 +1100,7 @@ keeps no state.
   | --- | --- |
   | Both from the source that created the rule, in any order | Kept, then withdrawn or deferred |
   | The creating source last | Not touched, then withdrawn or deferred |
-  | The creating source first | Kept. The other source cannot withdraw it, so it ends at its TTL |
+  | The creating source first | Kept. The other source cannot withdraw it; renewal can extend it while that attack stays open |
 
   For this, an unban also decides on the live rules of its own source that the
   attacks it ends created or extended, even if a later report changed them. The ban
@@ -1485,7 +1485,8 @@ any repeats; `"[]"` means no ports were reported.
 `attack` describes the attack that a ban opened when its source has
 [`reports_end: true`](configuration.md#open-attacks). It is computed when the
 list is read. It shows what prefixd wants installed, not what a router enforces.
-This version only shows and alerts; it keeps no rule alive.
+A qualifying live FlowSpec rule is renewed at half TTL up to its stop; other
+rules end at their deadline.
 
 | Field | Meaning |
 |-------|---------|

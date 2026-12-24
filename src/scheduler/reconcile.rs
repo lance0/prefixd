@@ -20,6 +20,9 @@ use tokio::sync::RwLock;
 const EXPORT_OBSERVATION_BUDGET: Duration = Duration::from_secs(10);
 /// Fixed expiry tick beside the normal reconciliation interval.
 const EXPIRY_TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// A failed attempt must not stall every repair. One retry still fits
+/// inside a 30-second rule's half-step window on a normal tick schedule.
+const RENEWAL_RETRY: Duration = Duration::from_secs(10);
 /// Short limit for one due-expiry read; the bounded repository transaction
 /// sets a shorter PostgreSQL statement deadline inside it.
 const EXPIRY_READ_BUDGET: Duration = Duration::from_millis(800);
@@ -192,8 +195,8 @@ pub struct ReconciliationLoop {
     /// source's cache drains to empty between ticks (Prometheus would
     /// otherwise keep the last non-zero value forever).
     last_cache_sources: tokio::sync::Mutex<std::collections::HashSet<String>>,
-    /// One warning per transition across full passes, ticks and repairs.
-    renewal_failing: std::sync::atomic::AtomicBool,
+    /// One failure series and retry deadline across passes, ticks and repairs.
+    renewal_retry: tokio::sync::Mutex<Option<tokio::time::Instant>>,
     /// Rotate export reads so the fixed pass budget cannot always cut off the same rows.
     export_cursor: std::sync::atomic::AtomicUsize,
     late_adds: tokio::sync::Mutex<late_add::History>,
@@ -226,7 +229,7 @@ impl ReconciliationLoop {
             speaker_binding: None,
             lease: None,
             last_cache_sources: tokio::sync::Mutex::new(std::collections::HashSet::new()),
-            renewal_failing: std::sync::atomic::AtomicBool::new(false),
+            renewal_retry: Default::default(),
             export_cursor: std::sync::atomic::AtomicUsize::new(0),
             export_walk_costs: std::array::from_fn(|_| {
                 std::sync::Mutex::new(exports::WalkCost::default())
@@ -448,10 +451,7 @@ impl ReconciliationLoop {
                     // Ready pass, lease, fence and shutdown branches go before this
                     // branch; a long expiry run cannot skip the next normal pass.
                     _ = expiry.tick() => {
-                        if expiry_paused {
-                            continue;
-                        }
-                        match self.expire_due_now(&mut failed_expiry_attempts).await {
+                        match self.expire_due_now(&mut failed_expiry_attempts, expiry_paused).await {
                             Ok(tick) => {
                                 if tick.pause_ticks {
                                     expiry_paused = true;
@@ -524,23 +524,21 @@ impl ReconciliationLoop {
 
     async fn expire_between_repairs(&self, pass_expiry: &mut PassExpiry<'_>) -> anyhow::Result<()> {
         pass_expiry.turn.ensure()?;
-        if pass_expiry.paused {
-            return Ok(());
-        }
         let now = tokio::time::Instant::now();
         if now.saturating_duration_since(pass_expiry.last_check) < EXPIRY_TICK_INTERVAL {
             return Ok(());
         }
-        pass_expiry.last_check = now;
         let turn = pass_expiry.turn;
-        match self
+        let result = self
             .expire_due_now_in(
                 turn,
                 pass_expiry.failed_attempts,
                 &mut pass_expiry.completed_blackholes,
+                pass_expiry.paused,
             )
-            .await
-        {
+            .await;
+        pass_expiry.last_check = tokio::time::Instant::now();
+        match result {
             Ok(tick) => {
                 if tick.pause_ticks {
                     pass_expiry.paused = true;
@@ -578,31 +576,37 @@ impl ReconciliationLoop {
             .await;
         if result.is_err() {
             pass_expiry.paused = true;
-        } else {
-            self.renew_after_expiry(turn).await?;
         }
+        self.renew_after_expiry(turn).await?;
+        pass_expiry.last_check = tokio::time::Instant::now();
         result
     }
 
     /// Renewal failure never suspends expiry ticks or prevents repair. A
     /// lost turn still ends the pass before any subsequent mutation.
     async fn renew_after_expiry(&self, turn: &Turn) -> crate::error::Result<()> {
-        if let Some(state) = &self.state {
-            let failed = super::renewal::renew_due(state, turn).await.is_err();
-            turn.ensure()?;
-            if self
-                .renewal_failing
-                .swap(failed, std::sync::atomic::Ordering::Relaxed)
-                != failed
-            {
-                if failed {
-                    tracing::warn!("open attack renewal failed; retrying on the next check");
-                } else {
-                    tracing::warn!("open attack renewal recovered");
-                }
-            }
+        turn.ensure()?;
+        let Some(state) = &self.state else {
+            return Ok(());
+        };
+        let mut retry = self.renewal_retry.lock().await;
+        turn.ensure()?;
+        if retry.is_some_and(|at| tokio::time::Instant::now() < at) {
+            return Ok(());
         }
-        turn.ensure()
+        let result = super::renewal::renew_due(state, turn).await;
+        turn.ensure()?;
+        if result.is_err() {
+            if retry
+                .replace(tokio::time::Instant::now() + RENEWAL_RETRY)
+                .is_none()
+            {
+                tracing::warn!("open attack renewal failed; retrying after ten seconds");
+            }
+        } else if retry.take().is_some() {
+            tracing::warn!("open attack renewal recovered");
+        }
+        Ok(())
     }
 
     async fn reconcile_in(
@@ -879,11 +883,17 @@ impl ReconciliationLoop {
     async fn expire_due_now(
         &self,
         failed_attempts: &mut HashSet<(uuid::Uuid, jiff::Timestamp)>,
+        expiry_paused: bool,
     ) -> anyhow::Result<ExpiryTick> {
         let turn = self.fence.begin_turn()?;
         let mut completed_blackholes = HashSet::new();
-        self.expire_due_now_in(&turn, failed_attempts, &mut completed_blackholes)
-            .await
+        self.expire_due_now_in(
+            &turn,
+            failed_attempts,
+            &mut completed_blackholes,
+            expiry_paused,
+        )
+        .await
     }
 
     async fn expire_due_now_in(
@@ -891,14 +901,21 @@ impl ReconciliationLoop {
         turn: &Turn,
         failed_attempts: &mut HashSet<(uuid::Uuid, jiff::Timestamp)>,
         completed_blackholes: &mut HashSet<uuid::Uuid>,
+        expiry_paused: bool,
     ) -> anyhow::Result<ExpiryTick> {
-        let tick = self
-            .expire_due_rows(turn, failed_attempts, completed_blackholes)
-            .await?;
-        if !tick.pause_ticks {
-            self.renew_after_expiry(turn).await?;
-        }
-        Ok(tick)
+        let tick = if expiry_paused {
+            Ok(ExpiryTick {
+                pause_ticks: true,
+                failure: None,
+            })
+        } else {
+            self.expire_due_rows(turn, failed_attempts, completed_blackholes)
+                .await
+        };
+        // Expiry may be paused on a pending delete or a failed read. Renewal
+        // obtains its own inventory and excludes every pending withdrawal.
+        self.renew_after_expiry(turn).await?;
+        tick
     }
 
     async fn expire_due_rows(
@@ -6742,7 +6759,7 @@ mod tests {
         let mut failed = HashSet::new();
         reconciler
             .clone()
-            .expire_due_now(&mut failed)
+            .expire_due_now(&mut failed, false)
             .await
             .unwrap();
         assert_eq!(speaker.deletes.load(SeqCst), 1);
@@ -10563,7 +10580,7 @@ mod tests {
         )
         .with_app_state(state);
         let mut failed = HashSet::new();
-        let outcome = reconciler.expire_due_now(&mut failed).await.unwrap();
+        let outcome = reconciler.expire_due_now(&mut failed, false).await.unwrap();
         assert!(!outcome.pause_ticks);
         assert_eq!(
             repo.get_mitigation(rule.mitigation_id)
@@ -10801,6 +10818,36 @@ mod tests {
             "the expired blackhole is not re-added by the same pass"
         );
         harness.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_thousand_repair_candidates_do_not_each_pay_for_a_stuck_renewal() {
+        let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+            .lock()
+            .await;
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let state = action_state(repo.clone(), speaker.clone());
+        let reconciler =
+            ReconciliationLoop::new(repo.clone(), speaker, 30, false, state.fence.clone())
+                .with_app_state(state.clone());
+        let turn = state.fence.begin_turn().unwrap();
+        let mut failed = HashSet::new();
+        let mut pass = PassExpiry::new(&turn, &mut failed);
+        // Every attempt stalls at its first config read until the client deadline.
+        let _writer = state.correlation_config.write().await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let start = tokio::time::Instant::now();
+        let failures = &*crate::observability::metrics::ATTACK_RENEWAL_FAILURES;
+        let before = failures.get();
+        for _ in 0..1_000 {
+            reconciler.expire_between_repairs(&mut pass).await.unwrap();
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+        // Ten seconds of work, ten expiry checks and only one 1.5 s timeout.
+        assert_eq!(failures.get() - before, 1.0);
+        assert_eq!(repo.expiry_reads.load(SeqCst), 10);
+        assert!(start.elapsed() <= Duration::from_millis(11_501));
     }
 
     #[tokio::test(start_paused = true)]
@@ -11399,7 +11446,7 @@ mod tests {
         );
         assert_eq!(status(&repo, &admitted).await, MitigationStatus::Active);
         let mut failed = HashSet::new();
-        reconciler.expire_due_now(&mut failed).await.unwrap();
+        reconciler.expire_due_now(&mut failed, false).await.unwrap();
         let prefixes = speaker.blackhole_delete_prefixes.lock().unwrap().clone();
         assert_eq!(prefixes, ["192.0.2.2/32"]);
         assert_eq!(

@@ -139,6 +139,50 @@ async fn postgres_twenty_thousand_open_attacks_with_zero_then_one_hundred_due() 
 }
 
 #[tokio::test]
+async fn postgres_a_locked_rule_is_skipped_without_waiting_and_renews_next_tick() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_database, pool) = crate::db::turn_tests::postgres().await;
+    let w = controller(&pool, 60).await;
+    seed(&pool, &w, 100, 60, 0).await;
+    let mut barrier = pool.begin().await.unwrap();
+    let id: Uuid = sqlx::query_scalar(
+        "SELECT mitigation_id FROM mitigations ORDER BY expires_at LIMIT 1 FOR UPDATE",
+    )
+    .fetch_one(&mut *barrier)
+    .await
+    .unwrap();
+    let held = w.state.repo.get_mitigation(id).await.unwrap().unwrap();
+    let (attempt, _) = measure(&w, 99).await;
+    assert!(attempt < Duration::from_millis(500), "attempt: {attempt:?}");
+    assert_eq!(
+        w.state
+            .repo
+            .get_mitigation(held.mitigation_id)
+            .await
+            .unwrap(),
+        Some(held.clone())
+    );
+    let changed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM mitigations WHERE updated_at > created_at AND mitigation_id <> $1",
+    )
+    .bind(held.mitigation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(changed, 99);
+    barrier.rollback().await.unwrap();
+    assert_eq!(renew_due(&w.state, &w.turn()).await.unwrap(), 1);
+    let renewed = w
+        .state
+        .repo
+        .get_mitigation(held.mitigation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(renewed.expires_at > held.expires_at && renewed.updated_at > held.updated_at);
+}
+
+#[tokio::test]
 async fn a_half_second_first_read_still_renews_one_hundred_rules() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (_database, pool) = crate::db::turn_tests::postgres().await;
@@ -337,13 +381,8 @@ async fn arrivals(db: Db) {
                 writer.await
             }
             Db::Postgres(pool) => {
-                let mut barrier = pool.begin().await.unwrap();
-                sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
-                    .bind(target.mitigation_id)
-                    .execute(&mut *barrier)
-                    .await
-                    .unwrap();
-                while_waiting(pool, "/* renewal lock */%", writer, async {
+                let barrier = super::renewal_races::lock_control(pool, &w.state.settings.pop).await;
+                while_waiting(pool, "%automation_controls%FOR SHARE%", writer, async {
                     arrive.await;
                     barrier.rollback().await.unwrap();
                 })

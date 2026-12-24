@@ -78,9 +78,20 @@ impl Repository {
         )
         .await?;
         let ids: Vec<_> = batch.rules.iter().map(|r| r.rule.mitigation_id).collect();
+        // Report a stale controller even when every candidate is busy.
+        // The decision also checks for a binding inserted after an empty read.
+        let bound: Option<Uuid> = sqlx::query_scalar(
+            "SELECT target_id FROM speaker_pop_bindings WHERE pop = $1 FOR SHARE",
+        )
+        .bind(&settings.pop)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if bound != target {
+            return Err(crate::domain::binding_mismatch());
+        }
         let locked = sqlx::query_as::<_, MitigationRow>(
-            "/* renewal lock */ SELECT * FROM mitigations
-             WHERE pop = $1 AND mitigation_id = ANY($2) ORDER BY mitigation_id FOR UPDATE",
+            "SELECT * FROM mitigations WHERE pop = $1 AND mitigation_id = ANY($2)
+             ORDER BY mitigation_id FOR UPDATE SKIP LOCKED",
         )
         .bind(&settings.pop)
         .bind(&ids)

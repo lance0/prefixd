@@ -109,6 +109,8 @@ pub struct MockRepository {
     /// Runs as the next due-expiry read for the on-time tick starts.
     #[cfg(test)]
     pub on_expiry_read: MockHook,
+    #[cfg(test)]
+    pub before_expiry_read: Mutex<Option<std::sync::Arc<MockPause>>>,
     /// Runs as the next admission starts, before its checks.
     #[cfg(test)]
     pub before_admission: MockHook,
@@ -928,6 +930,8 @@ impl MockRepository {
             on_pending_read: Default::default(),
             #[cfg(test)]
             on_expiry_read: Default::default(),
+            #[cfg(test)]
+            before_expiry_read: Default::default(),
             #[cfg(test)]
             before_admission: Default::default(),
             #[cfg(test)]
@@ -4103,6 +4107,8 @@ impl RepositoryTrait for MockRepository {
     ) -> Result<Vec<Mitigation>> {
         #[cfg(test)]
         run_once(&self.on_expiry_read);
+        #[cfg(test)]
+        pause_once(&self.before_expiry_read).await;
         #[cfg(test)]
         self.expiry_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -1,13 +1,25 @@
 //! ADR 045 §5: what can change between the candidate read, decision and COMMIT.
 use super::*;
 use crate::db::turn_tests::{postgres, wait_backend_gone};
-use crate::domain::{Mitigation, WithdrawalRequest};
+use crate::domain::{Mitigation, SpeakerTarget, WithdrawalRequest};
 use crate::error::PrefixdError;
 use crate::observability::metrics::METRICS_TEST_LOCK;
 use crate::scheduler::renewal::renew_due;
 
-const RULE_LOCK: &str = "/* renewal lock */%";
 pub(super) const DECISION: &str = "/* renewal decision */%";
+
+pub(super) async fn lock_control(
+    pool: &PgPool,
+    pop: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut barrier = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM automation_controls WHERE pop = $1 FOR UPDATE")
+        .bind(pop)
+        .execute(&mut *barrier)
+        .await
+        .unwrap();
+    barrier
+}
 
 async fn due(pool: &PgPool) -> (World, Mitigation) {
     let start = now() - SignedDuration::from_secs(90);
@@ -44,7 +56,8 @@ pub(super) async fn block(
 
 pub(super) const ON_UPDATE: &str = "CREATE TRIGGER block_update BEFORE UPDATE ON mitigations
     FOR EACH ROW EXECUTE FUNCTION block_writer()";
-const AT_COMMIT: &str = "CREATE CONSTRAINT TRIGGER block_commit AFTER UPDATE ON mitigations
+pub(super) const AT_COMMIT: &str =
+    "CREATE CONSTRAINT TRIGGER block_commit AFTER UPDATE ON mitigations
     DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION block_writer()";
 
 #[tokio::test]
@@ -69,7 +82,7 @@ async fn config_guards_are_bounded_while_the_decision_update_is_blocked() {
 }
 
 #[tokio::test]
-async fn the_decision_sees_changes_committed_during_the_row_wait() {
+async fn the_decision_sees_changes_committed_during_the_control_wait() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (_database, pool) = postgres().await;
     for change in [
@@ -83,34 +96,35 @@ async fn the_decision_sees_changes_committed_during_the_row_wait() {
     ] {
         reset(&pool).await;
         let (w, before) = due(&pool).await;
-        let mut barrier = pool.begin().await.unwrap();
-        sqlx::query("SELECT 1 FROM mitigations WHERE mitigation_id = $1 FOR UPDATE")
-            .bind(before.mitigation_id)
-            .execute(&mut *barrier)
-            .await
-            .unwrap();
-        let result = while_waiting(&pool, RULE_LOCK, renew_due(&w.state, &w.turn()), async {
-            match change {
-                "end" => {
-                    sqlx::query("INSERT INTO attack_ends VALUES ($1, clock_timestamp(), 'unban')")
-                        .bind(before.triggering_event_id).execute(&mut *barrier).await.unwrap();
+        let mut barrier = lock_control(&pool, &w.state.settings.pop).await;
+        let result = while_waiting(
+            &pool,
+            "%automation_controls%FOR SHARE%",
+            renew_due(&w.state, &w.turn()),
+            async {
+                match change {
+                    "end" => {
+                        sqlx::query("INSERT INTO attack_ends VALUES ($1, clock_timestamp(), 'unban')")
+                            .bind(before.triggering_event_id).execute(&mut *barrier).await.unwrap();
+                    }
+                    "safelist" => {
+                        sqlx::query("INSERT INTO safelist (prefix,added_at,added_by) VALUES ($1,clock_timestamp(),'test')")
+                            .bind(VICTIM).execute(&mut *barrier).await.unwrap();
+                    }
+                    "policy" => w.state.playbooks.write().await.value.playbooks.clear(),
+                    "inventory" => *w.state.inventory.write().await = Inventory::new(vec![]),
+                    "source" => w.state.correlation_config.write().await.sources.clear(),
+                    "lost" => w.state.fence.set(false),
+                    "regained" => {
+                        w.state.fence.set(false);
+                        w.state.fence.set(true);
+                    }
+                    _ => unreachable!(),
                 }
-                "safelist" => {
-                    sqlx::query("INSERT INTO safelist (prefix,added_at,added_by) VALUES ($1,clock_timestamp(),'test')")
-                        .bind(VICTIM).execute(&mut *barrier).await.unwrap();
-                }
-                "policy" => w.state.playbooks.write().await.value.playbooks.clear(),
-                "inventory" => *w.state.inventory.write().await = Inventory::new(vec![]),
-                "source" => w.state.correlation_config.write().await.sources.clear(),
-                "lost" => w.state.fence.set(false),
-                "regained" => {
-                    w.state.fence.set(false);
-                    w.state.fence.set(true);
-                }
-                _ => unreachable!(),
-            }
-            barrier.commit().await.unwrap();
-        }).await;
+                barrier.commit().await.unwrap();
+            },
+        )
+        .await;
         if matches!(change, "lost" | "regained") {
             assert!(
                 matches!(result, Err(PrefixdError::FenceLost)),
@@ -233,7 +247,7 @@ async fn a_deferred_renewal_commit_rejects_a_stale_expiry_candidate() {
 }
 
 #[tokio::test]
-async fn a_pending_withdrawal_committed_during_the_wait_wins() {
+async fn a_pending_withdrawal_committed_during_the_control_wait_wins() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (_database, pool) = postgres().await;
     let (w, before) = due(&pool).await;
@@ -243,28 +257,75 @@ async fn a_pending_withdrawal_committed_during_the_wait_wins() {
         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION block_writer()",
     )
     .await;
+    let control = lock_control(&pool, &w.state.settings.pop).await;
     let request = expiry(&before);
     let repo = &w.state.repo;
-    let result = while_waiting(
-        &pool,
-        "COMMIT%",
-        repo.begin_withdrawal(&request, None),
-        async {
-            let count = while_waiting(&pool, RULE_LOCK, renew_due(&w.state, &w.turn()), async {
-                barrier.rollback().await.unwrap();
-            })
-            .await
-            .unwrap();
-            assert_eq!(count, 0);
-        },
-    )
-    .await
-    .unwrap();
+    let begin = repo.begin_withdrawal(&request, None);
+    tokio::pin!(begin);
+    tokio::select! {
+        result = &mut begin => panic!("withdrawal COMMIT did not wait: {result:?}"),
+        _ = lock_waiter(&pool, "COMMIT%") => {}
+    }
+    let turn = w.turn();
+    let renew = renew_due(&w.state, &turn);
+    tokio::pin!(renew);
+    tokio::select! {
+        result = &mut renew => panic!("renewal did not wait for the control row: {result:?}"),
+        _ = lock_waiter(&pool, "%automation_controls%FOR SHARE%") => {}
+    }
+    barrier.rollback().await.unwrap();
+    let result = begin.await.unwrap();
     assert_eq!(result.operation_id, request.operation_id);
+    control.rollback().await.unwrap();
+    let count = renew.await.unwrap();
+    assert_eq!(count, 0);
     assert_eq!(
         repo.get_mitigation(before.mitigation_id).await.unwrap(),
         Some(before)
     );
+}
+
+#[tokio::test]
+async fn a_binding_change_committed_during_the_control_wait_is_an_error() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_database, pool) = postgres().await;
+    let base = settings();
+    let target = SpeakerTarget::from_config(&base.bgp).unwrap();
+    let binding = Db::Postgres(pool.clone())
+        .repo()
+        .register_speaker_target(&base.pop, &target, false)
+        .await
+        .unwrap();
+    let mut w = World::at(
+        &Db::Postgres(pool.clone()),
+        Arc::new(ManualClock::new(now() - SignedDuration::from_secs(90))),
+        |_| {},
+    );
+    w.state = w.state.with_speaker_binding(binding).unwrap();
+    let (status, answer) = w.event(ban("bound")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let before = w.rules().await;
+    w.advance(90);
+    let mut barrier = lock_control(&pool, &w.state.settings.pop).await;
+    let result = while_waiting(
+        &pool,
+        "%automation_controls%FOR SHARE%",
+        renew_due(&w.state, &w.turn()),
+        async {
+            sqlx::query("DELETE FROM speaker_pop_bindings WHERE pop = $1")
+                .bind(&w.state.settings.pop)
+                .execute(&mut *barrier)
+                .await
+                .unwrap();
+            barrier.commit().await.unwrap();
+        },
+    )
+    .await;
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        crate::domain::binding_mismatch().to_string()
+    );
+    assert_eq!(w.rules().await, before);
 }
 
 #[tokio::test]

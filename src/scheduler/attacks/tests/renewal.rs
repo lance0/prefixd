@@ -385,7 +385,13 @@ async fn another_speaker_target_cannot_extend_the_row(db: Db) {
     let mut wrong = World::at(&db, w.clock.clone(), |_| {});
     let other = VerifiedSpeakerBinding::new(base.pop, Uuid::new_v4(), target);
     wrong.state = wrong.state.with_speaker_binding(other).unwrap();
-    assert!(!matches!(renew_due(&wrong.state, &wrong.turn()).await, Ok(n) if n > 0));
+    assert_eq!(
+        renew_due(&wrong.state, &wrong.turn())
+            .await
+            .unwrap_err()
+            .to_string(),
+        crate::domain::binding_mismatch().to_string()
+    );
     assert_eq!(only(&w).await, before);
     check(&w, 1).await;
 }

@@ -13,6 +13,192 @@ pub(super) fn scheduler(w: &World) -> ReconciliationLoop {
     .with_app_state(w.state.clone())
 }
 
+async fn failed_delete(outage: bool) {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let w = World::new(&Db::mock(), |_| {});
+    assert_eq!(w.event(ban("old")).await.0, StatusCode::ACCEPTED);
+    w.advance(60);
+    assert_eq!(
+        w.event(ban_for("live", "203.0.113.11")).await.0,
+        StatusCode::ACCEPTED
+    );
+    w.speaker.fail_flowspec_deletes.store(true, SeqCst);
+    if outage {
+        w.speaker.fail_flowspec_reads.store(true, SeqCst);
+        w.speaker.fail_adds.store(true, SeqCst);
+        w.speaker.inner.expire_lease("").await;
+        assert_eq!(w.speaker.inner.announced_count().await, 0);
+    }
+    w.advance(60);
+    let reconciler = scheduler(&w);
+    // Observe the full pass on its own: run() also has an immediate first
+    // tick, which could otherwise hide a missed renewal in the pass.
+    assert!(reconciler.reconcile().await.is_err());
+    assert_eq!(
+        w.rules().await[1].expires_at,
+        w.clock.now() + SignedDuration::from_secs(120)
+    );
+    let (stop, rx) = tokio::sync::broadcast::channel(1);
+    let run = reconciler.run(rx);
+    tokio::pin!(run);
+    for step in 0..=6 {
+        if step > 0 {
+            w.advance(60);
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        let rules = w.rules().await;
+        let pending = w.state.repo.pending_withdrawals(None).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].mitigation_id, rules[0].mitigation_id);
+        assert_eq!(
+            rules[1].expires_at,
+            w.clock.now() + SignedDuration::from_secs(120),
+            "step {step}"
+        );
+        assert_eq!(w.speaker.flowspec_adds.load(SeqCst), 2);
+    }
+    stop.send(()).unwrap();
+    run.await;
+    if outage {
+        w.speaker.fail_flowspec_deletes.store(false, SeqCst);
+        w.speaker.fail_flowspec_reads.store(false, SeqCst);
+        w.speaker.fail_adds.store(false, SeqCst);
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(w.speaker.flowspec_adds.load(SeqCst), 3);
+        assert_eq!(w.speaker.inner.announced_count().await, 1);
+        assert!(
+            w.state
+                .repo
+                .pending_withdrawals(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_delete_does_not_stop_other_rules_across_three_ttls() {
+    failed_delete(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_speaker_gets_the_renewed_rule_on_recovery() {
+    failed_delete(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_due_read_timeout_does_not_cost_a_thirty_second_rule() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let repo = Arc::new(MockRepository::new());
+    let w = World::with_playbooks(
+        &Db::Mock(repo.clone()),
+        &PLAYBOOKS.replace("120", "30"),
+        |_| {},
+    );
+    assert_eq!(w.event(ban("short")).await.0, StatusCode::ACCEPTED);
+    let reconciler = scheduler(&w);
+    let (stop, rx) = tokio::sync::broadcast::channel(1);
+    let run = reconciler.run(rx);
+    tokio::pin!(run);
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    let pause = Arc::new(crate::db::MockPause::default());
+    *repo.before_expiry_read.lock().unwrap() = Some(pause.clone());
+    w.advance(15);
+    tokio::time::advance(Duration::from_secs(15)).await;
+    tokio::select! {
+        _ = &mut run => panic!("scheduler stopped"),
+        _ = pause.entered.notified() => {}
+    }
+    tokio::time::advance(Duration::from_millis(800)).await;
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    let reads = repo.expiry_reads.load(SeqCst);
+    for tick in 0..=2 {
+        if tick > 0 {
+            w.advance(15);
+            tokio::time::advance(Duration::from_secs(15)).await;
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+        }
+        assert_eq!(repo.expiry_reads.load(SeqCst), reads);
+        assert_eq!(
+            w.rules().await[0].expires_at,
+            w.clock.now() + SignedDuration::from_secs(30)
+        );
+    }
+    stop.send(()).unwrap();
+    run.await;
+}
+
+#[tokio::test]
+async fn a_stale_expiry_conflict_still_renews_the_next_rule() {
+    use super::renewal_races::{AT_COMMIT, block};
+    use crate::scheduler::renewal::renew_due;
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let (_db, pool) = crate::db::turn_tests::postgres().await;
+    let db = Db::Postgres(pool.clone());
+    let t = now();
+    let first = World::at(
+        &db,
+        Arc::new(ManualClock::new(t - SignedDuration::from_secs(90))),
+        |_| {},
+    );
+    assert_eq!(first.event(ban("first")).await.0, StatusCode::ACCEPTED);
+    first.advance(90);
+    let barrier = block(&pool, AT_COMMIT).await;
+    let result = while_waiting(
+        &pool,
+        "COMMIT%",
+        renew_due(&first.state, &first.turn()),
+        async {
+            let next = World::at(
+                &db,
+                Arc::new(ManualClock::new(t - SignedDuration::from_secs(70))),
+                |_| {},
+            );
+            assert_eq!(
+                next.event(ban_for("second", "203.0.113.11")).await.0,
+                StatusCode::ACCEPTED
+            );
+            let before = next.rules().await;
+            next.advance(101);
+            let reconciler = scheduler(&next);
+            let result = while_waiting(
+                &pool,
+                "%mitigations%FOR UPDATE%",
+                reconciler.reconcile(),
+                async {
+                    barrier.rollback().await.unwrap();
+                },
+            )
+            .await;
+            assert!(matches!(
+                result.unwrap_err().downcast_ref::<PrefixdError>(),
+                Some(PrefixdError::Conflict { .. })
+            ));
+            let after = next.rules().await;
+            assert!(after[0].expires_at > before[0].expires_at);
+            assert!(after[1].expires_at > before[1].expires_at);
+            assert!(
+                next.state
+                    .repo
+                    .pending_withdrawals(None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        },
+    )
+    .await;
+    assert_eq!(result.unwrap(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_slow_repair_pass_renews_before_the_first_repair() {
     let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
@@ -74,10 +260,10 @@ async fn a_failed_renewal_does_not_suspend_expiry_or_the_next_renewal() {
     let during = w.rules().await;
     assert!(!during[0].is_active());
     assert_eq!(during[1].expires_at, before[1].expires_at);
-    assert_eq!(failures.get() - startup_failures, 1.0);
+    assert_eq!(failures.get(), startup_failures);
     repo.fail_attack_reads.store(false, SeqCst);
-    w.advance(1);
-    tokio::time::advance(Duration::from_secs(1)).await;
+    w.advance(9);
+    tokio::time::advance(Duration::from_secs(9)).await;
     assert!(futures_util::poll!(&mut run).is_pending());
     let after = w.rules().await;
     assert!(!after[0].is_active());
@@ -148,7 +334,7 @@ async fn a_pass_due_during_a_stuck_tick_withdraws_and_expires_immediately() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_thirty_second_rule_survives_ten_failed_ticks_and_logs_only_transitions() {
+async fn a_thirty_second_rule_gets_a_retry_after_ten_failures_and_logs_only_transitions() {
     use crate::observability::metrics::{ATTACK_RENEWAL_FAILURES, METRICS_TEST_LOCK};
     use crate::test_support::{CapturedLogs, capture};
 
@@ -171,22 +357,35 @@ playbooks:
 ",
         |_| {},
     );
+    let reconciler = scheduler(&w);
+    let initial = ATTACK_RENEWAL_FAILURES.get();
+    // Eight failed full passes. On the ninth attempt a 30 s rule is five
+    // seconds old. The tenth fails at half time and the retry lands at 25 s.
+    repo.fail_active_reads.store(true, SeqCst);
+    for attempt in 1..=8 {
+        assert!(reconciler.reconcile().await.is_err());
+        assert_eq!(ATTACK_RENEWAL_FAILURES.get() - initial, f64::from(attempt));
+        tokio::time::advance(Duration::from_secs(10)).await;
+    }
+    repo.fail_active_reads.store(false, SeqCst);
     assert_eq!(w.event(ban("outage")).await.0, StatusCode::ACCEPTED);
     let before = w.rules().await.pop().unwrap();
-    w.advance(14);
-    let reconciler = scheduler(&w);
+    w.advance(5);
+    repo.fail_active_reads.store(true, SeqCst);
     let (stop, rx) = tokio::sync::broadcast::channel(1);
     let run = reconciler.run(rx);
     tokio::pin!(run);
     assert!(futures_util::poll!(run.as_mut()).is_pending());
-    let initial = ATTACK_RENEWAL_FAILURES.get();
+    repo.fail_active_reads.store(false, SeqCst);
     repo.fail_attack_reads.store(true, SeqCst);
-    // Seconds 15–24: every renewal read fails, but expiry reads still work.
-    for tick in 1..=10 {
+    for tick in 1..20 {
         w.advance(1);
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(futures_util::poll!(run.as_mut()).is_pending());
-        assert_eq!(ATTACK_RENEWAL_FAILURES.get() - initial, f64::from(tick));
+        assert_eq!(
+            ATTACK_RENEWAL_FAILURES.get() - initial,
+            if tick < 10 { 9.0 } else { 10.0 }
+        );
     }
     assert_eq!(w.rules().await[0], before);
     assert_eq!(logs.text().matches("open attack renewal failed").count(), 1);

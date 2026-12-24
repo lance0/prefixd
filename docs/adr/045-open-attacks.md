@@ -3,8 +3,8 @@
 ## Status
 
 Accepted 2026-12-22. Slice 1 is built. Slice 2 includes the unban of §6 with
-`rule_kept`, the playbook TTL check and admission by age. Renewal and
-`attack.ending` are not built.
+`rule_kept`, the playbook TTL check and admission by age. Renewal is built;
+`attack.ending` is not built.
 
 ## Amendment 2026-12-23: renewing a shared rule
 
@@ -306,7 +306,10 @@ finds it changed and leaves the rule until its new deadline.
 - A renewal whose COMMIT was sent before an end was committed can land after it. The
   deadline is at most one TTL step after the last check, so the rule ends at most one
   step after the end. An unban that selects the rule waits for its lock and is not
-  affected.
+  affected. A reload, a playbook save, an inventory change, turning the setting off
+  or a local safelist entry can also land after that check. The rule then keeps at
+  most one old TTL. A pause takes the controls row exclusively and waits for the
+  renewal to commit.
 - A ban whose COMMIT of a new rule is still in flight when its unban decides creates
   that rule afterward. The attack has ended, so the rule is never renewed. An
   extension in flight is missed the same way if today's selection does not reach its
@@ -321,7 +324,8 @@ finds it changed and leaves the rule until its new deadline.
   the rule of the other as live. The attack then stays shown as open without a rule.
 
 **Never renewed:** a blackhole, a rule a person created, a rule with `deferred_by`,
-and a rule past its deadline. Renewal is its own write. The extension of today
+a rule past its deadline, and a rule with an old-format scope hash. Renewal is its
+own write. The extension of today
 clears a deferral and must not be reused.
 
 **No route change.** A renewal sends no add and no delete, and writes no new row and
@@ -336,15 +340,25 @@ next successful read.
 
 **Load.** Each check first finishes withdrawals and expiries, then renews up to 100
 rules in one transaction, earliest deadline first, after leaving out rules that
-cannot be renewed. It also runs between repairs, as expiry does. The supported load
-is 1,000 renewable rules per POP with TTLs of 60 seconds or more, or 500 at 30. That
-leaves about 20 and 10 seconds of slack for a slow pass. Slice 2 must prove it.
+cannot be renewed. Renewal runs after expiry whatever its result, and expiry being
+paused does not stop it. A failed expiry likewise leaves renewal on its checks; only
+a lost turn or fence stops both. Renewal also runs between repairs, as expiry does.
+The one-second gate between repair candidates is measured from the end of the last
+check, so a slow check does not make the next candidate due at once. A rule locked
+by another transaction is skipped with `FOR UPDATE SKIP LOCKED`: it is not in the
+checked batch and is tried on the next tick while the other selected rules renew.
+The supported load is 1,000 renewable rules per POP with TTLs of 60 seconds or more,
+or 500 at 30. That leaves about 20 and 10 seconds of slack for a slow pass. Slice 2
+must prove it.
 
 One attempt has 1.5 seconds from the first read through COMMIT, including
 500 ms reserved for releasing the database connection. A renewal can delay
 the next expiry check or a reconciliation pass by up to that attempt. If both
 are due, the pass runs first and handles pending withdrawals and expiry before
-trying renewal again. A failed renewal does not suspend expiry checks.
+trying renewal again. A failed renewal does not suspend expiry checks. After a
+failed renewal, no new attempt starts for 10 seconds from the end of that attempt,
+across ticks and repair passes. With normal tick scheduling, a 30-second rule can
+still retry once inside its 15-second window.
 
 ### 6. Two attacks on one rule
 

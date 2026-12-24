@@ -1,4 +1,5 @@
 //! The controller lease follows committed deadlines, never prepared grants.
+use super::renewal_races::lock_control;
 use super::renewal_ticks::scheduler;
 use super::*;
 use crate::bgp::FlowSpecReader;
@@ -141,14 +142,10 @@ async fn a_blocked_or_failed_write_does_not_raise_the_lease_bound() {
     w.advance(90);
     let before = w.rules().await;
     let lease = w.state.lease.as_ref().unwrap();
-    let mut barrier = pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM mitigations FOR UPDATE")
-        .execute(&mut *barrier)
-        .await
-        .unwrap();
+    let barrier = lock_control(&pool, &w.state.settings.pop).await;
     let result = while_waiting(
         &pool,
-        "/* renewal lock */%",
+        "%automation_controls%FOR SHARE%",
         renew_due(&w.state, &w.turn()),
         async {},
     )

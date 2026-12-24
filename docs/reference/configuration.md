@@ -793,17 +793,27 @@ accepted and warned about; the hold then lasts until expiry.
 
 While the active controller runs, a one-second check withdraws rules for this
 POP from the speaker whose expiry is at or before now. A long FlowSpec or
-blackhole repair pass also runs that check between repair candidates, at most
-once per second and outside the lifecycle mutex, so slow repairs do not hold
-expiry until the pass ends. Orphan cleanup does not run the check, so its
-deletes can delay expiry by their own mutation budget. Normally a rule is
-withdrawn from the speaker within about two seconds of its expiry. The
-lifecycle mutex, database lock and statement waits, and the speaker call or
-retry can still delay it; the one-second gate can skip a repair boundary, and a
-due rule is withdrawn by the expiry tick or a later repair candidate. A failed
-read or delete stops further checks for that pass and pauses expiry ticks until
-the next normal pass; a failed save leaves that row for the next pass. Standby
-does not check.
+blackhole repair pass also runs that check between repair candidates, outside
+the lifecycle mutex, so slow repairs do not hold expiry until the pass ends.
+The one-second gate between repair candidates is measured from the end of the
+previous check, so a slow check does not make the next candidate due at once.
+Orphan cleanup does not run the check, so its deletes can delay expiry by their
+own mutation budget. Normally a rule is withdrawn from the speaker within about
+two seconds of its expiry. The lifecycle mutex, database lock and statement
+waits, and the speaker call or retry can still delay it; the gate can skip a
+repair boundary, and a due rule is withdrawn by the expiry tick or a later
+repair candidate. A failed read or delete stops further expiry checks for that
+pass and pauses expiry ticks until the next normal pass; a failed save leaves
+that row for the next pass. Standby does not check.
+
+After expiry in the same check, and on its own one-second tick, the controller
+renews open-attack rules that are due at half TTL. Renewal also runs between
+repairs with the same one-second gate measured from the end of the last check.
+A failed expiry or a paused expiry leaves renewal running; only a lost turn or
+fence stops both. After a failed renewal, no new attempt starts for 10 seconds
+from the end of that attempt, across ticks and repair passes. With normal tick
+scheduling, a 30-second rule can retry once inside its 15-second window. A rule
+locked by another transaction is skipped (next tick tries it again).
 
 `timers.quiet_period_after_withdraw_seconds` was removed in 0.30.0 and is
 refused at load.
@@ -1124,6 +1134,7 @@ sources:
 - Load, reload, `prefixd --check` and `PUT /v1/config/correlation` refuse
   `reports_end: true` for a corroborating source, for `fastnetmon-hostgroup`,
   and for a webhook adapter without `fields.source_id` and `fields.action`.
+- A rule with an old-format scope hash is not renewed.
 
 `prefixd --check` prints the setting and the ages for each source, and
 `GET /v1/health/detail` returns them as `open_attacks`.
