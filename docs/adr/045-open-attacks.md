@@ -32,7 +32,7 @@ the saved decision even after a settings change. Retry only a pending
 delete from that decision.
 
 **Warnings.** Show each rule's deadline, automatic stop and reason renewal
-is blocked, without a renewal history. Warn once per rule and stop when at
+is blocked, without a renewal history. Warn once per unchanged stop when at
 most 15 minutes remain and at least half the interval has passed (§7).
 Report partial refusals and unknown answers separately, once per attack,
 even when the rule is shared or its ending was already reported.
@@ -429,14 +429,16 @@ an error can be followed by a success.
 
 | Alert | Sent |
 | --- | --- |
-| `attack.ending`, warning (slice 2) | One message per rule and stop, never grouped. Text gives UTC to whole seconds, any reason renewal is blocked and what to do. The incident key uses the exact stop |
+| `attack.ending`, warning (slice 2) | One message per rule while its stop stays the same, never grouped. After a warning for a different stop, a return to the previous stop warns again when due. Text gives UTC to whole seconds, any reason renewal is blocked and what to do. The incident key uses the exact stop |
 | `attack.unprotected`, warning | When an attack becomes `none`, has a partial refusal, or is `unknown` with or without a live rule. Not for a person's withdrawal, a missing playbook or a missing corroboration; `event.not_owned` covers inventory. Independent of `attack.ending` |
 
 Each pass queues unprotected summaries first, then at most eight unsent
 endings ordered by stop and rule ID. Each message names the remaining count
 when more are due. With no ending subscriber, skip the outlook read. With
 one, use its current action and deadline, skipping rules that disappeared.
-A failed read skips the pass. Detail retries inconsistent reads once before `503`.
+An incomplete attack read skips both alerts. A failed outlook read skips only
+endings and preserves their history; summaries need only the attack read.
+Detail retries inconsistent reads once before `503`.
 
 Warn when at most 900 seconds remain to the automatic stop and at least half
 the interval to it has passed. Count from `created_at` even after the last
@@ -456,7 +458,7 @@ across passes is not lost. It is not repeated for the same attacks; the metric
 serves as the reminder. An attack counts as told once at least one destination took
 the message into its queue. A failed send after that is not repeated. This state is in memory, so after a restart the first
 complete read sends one message per customer again, under the same incident key. A
-failed read sends nothing and forgets nothing.
+failed attack read sends nothing and forgets nothing.
 
 ## Example and failures
 
@@ -468,12 +470,16 @@ FastNetMon Community with `ban_time` 1900, police TTL 120 and lease 60:
 | Lost unban | Warning at 5:45 hours, last deadline and attack close at 6:00, no second alert. The attack ends by `max_age`; a detector that still sees it must report it under a fresh ID or a person creates the rule by hand. The unban of a later ban for the same victim ends both attacks |
 | FastNetMon restarts | It keeps bans [in memory only][fnm-mem] and [exits without unbans][fnm-exit]. A running attack gets a new ID; a finished one is a lost unban |
 | Pause at 600 | Rule ends by 720, then the alert. FastNetMon stays silent. The review shows what to create by hand. After a shorter pause the live rule is renewed again |
-| prefixd is back before the deadline, 60 to 120 seconds away | A leased rule leaves the speaker after one lease and returns with prefixd |
-| **prefixd is down longer than that** | **The rule is gone and does not come back.** The attack stays open and is shown as `none`. `attack.unprotected` is sent after the first read, and a person creates the rule |
+| prefixd returns before expiry | If the lease lapsed, reconciliation can restore the still-live rule |
+| prefixd returns after expiry | The expired rule is not added again. A still-open attack without another rule is shown as `none` and triggers `attack.unprotected` |
 
-The FastNetMon guide therefore recommends a TTL of 600 seconds once slice 2 is in:
-its deadline is then always at least five minutes away when prefixd stops. An unban
-still withdraws it at once.
+The FastNetMon guide recommends 600 seconds. Halfway through a full step,
+a running controller has five minutes to recover from an interruption of
+rule renewal. During a database outage, lease renewal remains subject to the
+owner-wide bound in §5. If prefixd stops, rustbgpd removes leased rules within
+one lease (60 seconds by default) plus RIB queue lag, regardless of TTL.
+Unleased rules can outlive expiry on a running speaker until prefixd returns
+and removes them.
 
 The documented cleanup keeps events for 7 days, longer than any attack is open.
 After that, a report with the same ID is new, as today.

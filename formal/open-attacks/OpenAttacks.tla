@@ -476,6 +476,7 @@ SeeOwnerLast == ~(Order(2, 2) /\ s.unb[2].kept = {} /\ s.unb[1].out = {1})
 SeeOwnerFirst == ~(Order(1, 2) /\ s.unb[1].kept = {1} /\ Live(1) /\ s.rule[1].dl > s.now)
 SeeMixed == \A u \in Two : Cardinality(s.unb[u].kept) # 1 \/ s.unb[u].held \cup s.unb[u].out = {}
 SeeAllThree == \A u \in Two : s.unb[u].kept = {} \/ s.unb[u].held = {} \/ s.unb[u].out = {}
+SeeShortFinal == [][Renews(LAMBDA r : NewDl(r) >= s.now + MinTTL)]_s
 SeeLater == s.grown < 1
 SeeAgain == s.grown < 2
 \* The end of ban 2 arrives first. It ends attack 1, and ban 2 has an end when it is

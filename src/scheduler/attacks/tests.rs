@@ -1862,6 +1862,7 @@ on_both!(
     an_unknown_attack_alerts_before_its_rule_ends,
     detail_explains_every_renewal_block,
     alternate_ipv6_owner_blocks_detail_and_warning,
+    outlook_failure_skips_only_endings,
     changing_rules_do_not_silence_other_attacks,
     detail_reads_all_holders_without_a_lifecycle_lock,
     detail_and_ending_follow_the_remaining_attack_type,

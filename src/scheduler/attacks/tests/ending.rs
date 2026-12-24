@@ -115,6 +115,44 @@ pub(super) async fn alternate_ipv6_owner_blocks_detail_and_warning(db: Db) {
     assert!(alerts[0].message.contains("ownership is in conflict"));
 }
 
+pub(super) async fn outlook_failure_skips_only_endings(db: Db) {
+    let w = World::new(&db, |s| {
+        alerting(s);
+        s.guardrails.max_lifetime_seconds = Some(120);
+    });
+    let mut window = AttackWindow::default();
+    w.event(ban("first")).await;
+    w.advance(1);
+    w.event(ban_for("second", "203.0.113.11")).await;
+    w.advance(59);
+    w.pass(&mut window).await;
+    let first = w.attack_alerts().await;
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].victim_ip.as_deref(), Some(VICTIM));
+
+    // Safelist reads fail for admission and outlook, not the open attack read.
+    db.fail_bans(true).await;
+    assert!(
+        w.event(ban_for("unprotected", "203.0.113.12"))
+            .await
+            .0
+            .is_server_error()
+    );
+    w.advance(1);
+    w.pass(&mut window).await;
+    let summary = w.attack_alerts().await;
+    assert_eq!(summary.len(), 1, "{summary:?}");
+    assert_eq!(summary[0].event_type, AlertEventType::AttackUnprotected);
+    assert!(summary[0].message.contains("203.0.113.12"));
+
+    db.fail_bans(false).await;
+    w.pass(&mut window).await;
+    let resumed = w.attack_alerts().await;
+    assert_eq!(resumed.len(), 1, "{resumed:?}");
+    assert_eq!(resumed[0].event_type, AlertEventType::AttackEnding);
+    assert_eq!(resumed[0].victim_ip.as_deref(), Some("203.0.113.11"));
+}
+
 pub(super) async fn detail_reads_all_holders_without_a_lifecycle_lock(db: Db) {
     let w = World::new(&db, |s| s.mode = OperationMode::DryRun);
     w.event(ban("first")).await;

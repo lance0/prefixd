@@ -198,6 +198,7 @@ none|SeeOwnerLast|Budget=0 Rules={1} Witness=TRUE
 none|SeeOwnerFirst|Budget=0 Rules={1} Witness=TRUE
 none|SeeMixed|Budget=0
 none|SeeAllThree|Budget=0 Shapes=OneShape Rules={1,2,3}
+none|SeeShortFinal|Budget=0 Shapes=OneShape Rules={1} TTL=4 MinTTL=4 Age=5 Horizon=6
 none|SeeLater|Budget=0 Rules={1} Witness=TRUE
 none|SeeAgain|Budget=0 Rules={1} Witness=TRUE
 none|SeeEarlyEnd|Budget=0 Shapes=JsonShape Rules={1}

@@ -142,7 +142,7 @@ async fn the_operator_can_follow_each_warning_through_the_api() {
                 }
                 "withdrawal_waiting" => s.timers.unban_hold_seconds = 100,
                 "lifetime" => s.guardrails.max_lifetime_seconds = Some(120),
-                "final" => s.timers.open_attack_max_age_seconds.police = 120,
+                "final" | "paused" => s.timers.open_attack_max_age_seconds.police = 120,
                 _ => (),
             }
         };
@@ -232,7 +232,7 @@ async fn the_operator_can_follow_each_warning_through_the_api() {
             .await
         };
         match case {
-            "final" | "age" | "withdrawal_waiting" | "no_renewing_attack" => {
+            "final" | "age" | "withdrawal_waiting" | "no_renewing_attack" | "paused" => {
                 assert!(
                     message.contains(&format!("extend rule {id}")),
                     "{case}: {message}"
@@ -242,20 +242,6 @@ async fn the_operator_can_follow_each_warning_through_the_api() {
                 assert_eq!(result["extended"], true);
                 assert_eq!(result["mitigation"]["mitigation_id"], json!(id));
                 assert!(w.rules().await[0].deferred_by.is_none());
-            }
-            "paused" => {
-                assert!(message.contains("Resume automation"));
-                assert_eq!(
-                    w.call(
-                        "POST",
-                        "/v1/automation/resume",
-                        json!({"reason":"reviewed"})
-                    )
-                    .await
-                    .0,
-                    StatusCode::OK
-                );
-                assert_eq!(renew(&w).await, 1);
             }
             "safelisted" | "ownership_conflict" | "policy_changed" => {
                 assert!(message.contains(&format!("Review rule {id}")));

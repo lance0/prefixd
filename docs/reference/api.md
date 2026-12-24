@@ -1640,7 +1640,7 @@ that the scheduler uses:
 |--------|---------------------|
 | `blackhole` | Blackhole rules are not renewed and cannot be extended. Create a new rule after the rule stops if protection is still needed. |
 | `withdrawal_waiting` | An unban is waiting for its hold deadline, or a withdrawal is pending. A rule with a pending delete no longer counts as live. A true operator extension clears a deferred unban and keeps the rule installed; a pending withdrawal refuses extension. |
-| `paused` | Automation is paused. Resume automation before the deadline, or extend the live rule by ID, if protection is still needed. |
+| `paused` | Extend the live rule by ID if needed. Resuming automation helps only if another renewal is possible, not after the final grant. |
 | `safelisted` | A safelist entry covers the victim; remove it if protection is needed. Extension is refused while it applies. |
 | `ownership_conflict` | Another rule owns the match, or ownership is ambiguous. Resolve the conflict so one rule owns it; extension is refused meanwhile. |
 | `policy_changed` | Current policy no longer selects this rule. Restore the playbook or extend the live rule by ID for longer protection. |
@@ -2729,7 +2729,9 @@ rules are refused. A pending withdrawal, changed revision, ambiguous ledger
 owner, changed speaker binding or lost controller fence also refuses the request.
 
 Current inventory must positively attribute the whole destination to the saved
-customer; a saved service must still agree. Unknown or unattributed legacy host
+customer; a saved service must still agree. If the saved service ID was renamed
+or removed, operator extension returns `409` even when automatic renewal can
+continue. Unknown or unattributed legacy host
 rows cannot be extended. Current safelists, prefix bounds, ports, match opt-ins
 and speaker match support are checked afresh because extension creates longer
 exposure. Tightening an opt-in can therefore refuse extension of a saved rule,

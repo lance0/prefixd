@@ -871,11 +871,20 @@ Each ban uses a unique `event_id`, which prevents permanent duplicate collisions
 
 FastNetMon Community reports a ban once. With `reports_end: true`, the shipped
 `udp_flood` rule renews from that one report at half TTL, so FastNetMon never
-needs to repeat the ban. A TTL of 600 seconds is recommended: it is renewed
-every five minutes while the attack stays open, and a leased rule still has at
-least five minutes left if the controller stops. The shipped 120-second rule
-also renews, but leaves only about a minute in that case. An unban still
-withdraws the rule at once.
+needs to repeat the ban. A TTL of 600 seconds is recommended. An unban
+still withdraws the rule at once.
+
+With a 600-second TTL, prefixd normally tries renewal with five minutes
+left instead of one minute for a 120-second TTL. That gives a running
+controller more time to recover from a database outage before expiry,
+unless the automatic stop is closer. During the outage, prefixd can still
+renew the speaker lease up to the [owner-wide TTL bound](../../reference/configuration.md#leased-blackholes).
+
+If prefixd stops renewing the lease because the controller itself stops,
+rustbgpd removes leased rules within one lease (60 seconds by default)
+plus RIB queue lag, regardless of TTL. Unleased rules, including all GoBGP
+rules, can stay on a running speaker past expiry until prefixd returns and
+withdraws them.
 
 Without `reports_end`, or for a source that cannot keep an attack open, the rule
 ends at its TTL. For `ban_time` 1900, budget another 200 seconds for the periodic

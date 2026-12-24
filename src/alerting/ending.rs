@@ -97,7 +97,7 @@ fn warning_alert(pop: &str, warning: &EndingWarning, dry_run: bool) -> Alert {
             WithdrawalWaiting => {
                 "An unban is waiting. A successful extension clears the deferral. "
             }
-            Paused => "Automation is paused. Resume automation if protection is still needed. ",
+            Paused => "Automation is paused. Resume automation only if renewal can still move the deadline. ",
             Safelisted => "The address is on the safelist. Check the safelist entry. ",
             OwnershipConflict => "Rule ownership is in conflict. Check ownership before acting. ",
             PolicyChanged => {
@@ -119,7 +119,7 @@ fn warning_alert(pop: &str, warning: &EndingWarning, dry_run: bool) -> Alert {
         write!(message, "The lifetime cap prevents a later stop. After rule {id} is withdrawn, create a new rule if still needed.").unwrap();
     } else if matches!(
         warning.blocked,
-        Some(Safelisted | OwnershipConflict | PolicyChanged | Paused)
+        Some(Safelisted | OwnershipConflict | PolicyChanged)
     ) {
         write!(message, "Review rule {id} before the stop.").unwrap();
     } else {
@@ -326,7 +326,7 @@ mod tests {
         paused.blocked = Some(Paused);
         let message = warning_alert("iad1", &paused, false).message;
         assert!(message.contains("Automation is paused."));
-        assert!(message.contains("Resume automation if protection is still needed."));
+        assert!(message.contains("Resume automation only if renewal can still move the deadline."));
         assert!(!message.contains("detector"));
     }
 
@@ -373,7 +373,7 @@ mod tests {
                 "prefixd treats the attack as over and sends no further alert",
                 Some(Paused),
                 "Automation is paused.",
-                "Resume automation if protection is still needed.",
+                "Resume automation only if renewal can still move the deadline.",
             ),
             (
                 "2026-01-01T07:00:00Z",

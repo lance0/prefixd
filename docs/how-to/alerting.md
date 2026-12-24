@@ -451,7 +451,7 @@ prefixd sends these events:
 | `event.outgoing_only` | A detector reported a ban as outgoing only, so the controller stored it without a rule. Sent when a new report is stored; a duplicate sends nothing. A lost database reply can lose the alert. |
 | `event.not_owned` | A stored ban matched no customer. No rule was created. The warning names the address, network, detector and reported rates. |
 | `attack.unprotected` | An open attack has no live rule, has some rules refused and at least one still live, or is `unknown` whether or not it has a live rule. Sent once per attack for its current live-rule state, independently of `attack.ending` and alert subscriptions. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
-| `attack.ending` | A live rule of an open attack is due when at most 15 minutes remain to its automatic stop and at least half of the interval from its start has passed. One message per POP, rule and automatic stop, never grouped. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
+| `attack.ending` | A live rule of an open attack is due when at most 15 minutes remain to its automatic stop and at least half of the interval from its start has passed. One message per rule at this POP while the stop stays the same, never grouped. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
 
 ### Rules close to automatic stop
 
@@ -487,10 +487,10 @@ router enforcement.
   each warning says how many are waiting at this POP. Check **Rules** for live rules and
   open the attack details in **Reports** for individual deadlines. A backlog
   can delay a warning past the usual 15-minute mark.
-- One message is sent per POP, rule and automatic stop. It is never grouped by
-  customer. A renewal that leaves the automatic stop unchanged sends nothing
-  more; a new automatic stop, such as from a newer attack or a lower age after
-  restart, warns again when due.
+- prefixd remembers only the last stop it warned about for each live rule at
+  this POP. An unchanged stop does not warn again. If a pause triggers a
+  warning for an earlier stop and resuming restores the original stop, that
+  stop warns again when due, under its original incident key.
 - The rule is marked as warned only after a destination took the message into
   its queue. A message that no destination could queue, such as a full queue,
   is tried again on the next pass; a delivery failure after queueing does not
@@ -502,9 +502,10 @@ router enforcement.
   `attack.unprotected`, so one attack can produce both messages when both are
   true. If no destination subscribes to `attack.ending`, prefixd reads no rule
   outlook and sends no ending; `attack.unprotected` is unaffected.
-- Both alerts are sent and remembered only on a complete pass. A pass that
-  cannot read every open attack, or any rule deadline it needs, sends no new
-  warning or summary and forgets no remembered state.
+- A failed attack read skips both alerts and preserves their history. A
+  failed deadline read skips only `attack.ending`. It neither forgets earlier
+  endings nor marks new ones as sent. `attack.unprotected` still reports
+  attacks from the complete attack read.
 - Observing playbook trials create no live rule and never warn. A dry-run rule
   warns with the usual dry-run marker and uses the dry-run advice, not
   extension.
@@ -546,7 +547,7 @@ mitigation where one is still needed.
 - One pass sends at most eight messages. Other customers wait for the next pass,
   five seconds later.
 - After a restart or a takeover, each customer with such an attack is reported
-  once more under the same incident key. A failed read sends nothing.
+  once more under the same incident key. A failed attack read sends nothing.
 
 ### Uncovered addresses
 

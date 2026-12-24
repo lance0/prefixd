@@ -121,6 +121,7 @@ reached:
 
 | Witness | Reached |
 |---|---|
+| `SeeShortFinal` | With TTL and minimum 4, a renewal at 2 reaches the stop at 5 with only 3 left |
 | `SeeLater`, `SeeAgain` | A renewal moves a deadline, and moves the same rule twice |
 | `SeeLateRenewal` | A renewal lands after the old deadline and saves the rule |
 | `SeeExpirySkip`, `SeeExpirySave` | Expiry reads the old deadline, waits for the row, then skips a renewed rule or saves a withdrawal after the renewal aborts |

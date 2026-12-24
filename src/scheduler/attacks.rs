@@ -217,14 +217,14 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut AttackWindow) -> Vec<A
     }
     let warnings = if endings {
         match ending::warnings(state, &rows).await {
-            Ok(warnings) => warnings,
+            Ok(warnings) => Some(warnings),
             Err(error) => {
-                tracing::warn!(%error, "open attack rule deadlines unavailable; skipping alerts");
-                return ends;
+                tracing::warn!(%error, "open attack rule deadlines unavailable; skipping ending warnings");
+                None
             }
         }
     } else {
-        ending::Warnings::default()
+        None
     };
     let mut customers: HashMap<_, Vec<_>> = HashMap::new();
     if unprotected {
@@ -247,7 +247,7 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut AttackWindow) -> Vec<A
             state.is_dry_run(),
             customers,
         );
-        if endings {
+        if let Some(warnings) = warnings {
             window.ending.notify(
                 &alerting,
                 &state.settings.pop,

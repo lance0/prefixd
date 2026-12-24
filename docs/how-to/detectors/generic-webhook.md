@@ -325,9 +325,22 @@ a rule is live, and renews a qualifying live FlowSpec rule at half TTL up to its
 automatic stop. `attack.unprotected` is sent once per attack for that state,
 independently of `attack.ending`. Renewal needs no repeated
 ban: one report with an ID keeps the rule alive while the attack stays open.
-A TTL of 600 seconds is recommended with `reports_end`; it is valid under the
-default maximum ages and leaves at least five minutes on a leased rule if the
-controller stops. An unban still withdraws the rule at once. Without an end,
+A TTL of 600 seconds is recommended with `reports_end` and is valid under the
+default maximum ages.
+
+With a 600-second TTL, prefixd normally tries renewal with five minutes
+left instead of one minute for a 120-second TTL. That gives a running
+controller more time to recover from a database outage before expiry,
+unless the automatic stop is closer. During the outage, prefixd can still
+renew the speaker lease up to the [owner-wide TTL bound](../../reference/configuration.md#leased-blackholes).
+
+If prefixd stops renewing the lease because the controller itself stops,
+rustbgpd removes leased rules within one lease (60 seconds by default)
+plus RIB queue lag, regardless of TTL. Unleased rules, including all GoBGP
+rules, can stay on a running speaker past expiry until prefixd returns and
+withdraws them.
+
+An unban still withdraws the rule at once. Without an end,
 all attacks close at the longer of the two `timers.open_attack_max_age_seconds`
 values (six hours from receipt by default). Without `reports_end`, prefixd shows
 no open attack; when the detector stops reporting without an end, the last rule
