@@ -2046,14 +2046,15 @@ POP choices come from `/v1/pops`. Empty choices and the reserved lowercase POP
 identifier `all` are omitted; the API treats `pop=all` as the global listing scope.
 An identifier named `All` remains an exact filter. Search can still find historical
 customer IDs.
-Selection and select-all apply to the loaded rows, up to the 100 targets that one
-request takes. The bulk action reads
-`Withdraw selected (N)`, and its confirmation lists the selected targets with
-their scope, action and expiry from the snapshot taken when it opened. A
-background refresh does not rewrite that snapshot; a row whose target ended or
-changed is marked on that row. Results name the targets and show each failure's
-reason. The target list scrolls by keyboard while the count and confirm action
-stay visible.
+Selection and select-all apply to the loaded rows, up to the 100 targets that
+one request takes. The bulk action reads `Withdraw selected (N)`, and its
+confirmation lists the selected targets with their scope, action and expiry from
+the snapshot taken when it opened. A background refresh does not rewrite that
+snapshot; a row whose target ended or changed is marked on that row. When a
+filter, the search or the order changes, the selection is cleared and the
+confirmation closes. After a request was sent it stays open for the results and
+the retry. Results name the targets and show each failure's reason. The target
+list scrolls by keyboard while the count and confirm action stay visible.
 
 `Retry failed (N)` resends only failed targets. `Retry unknown (N)` resends
 targets whose outcome is unknown. A missing response affects only the targets

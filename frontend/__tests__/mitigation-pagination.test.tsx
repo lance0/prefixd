@@ -148,6 +148,76 @@ describe("complete mitigation navigation", () => {
     expect(JSON.parse(controller.calls("POST", "/v1/mitigations/withdraw")[0].body!)).toMatchObject({ mitigation_ids: listed })
   })
 
+  const go = async (move: () => void, search: string) => {
+    act(move)
+    await waitFor(() => expect(window.location.search).toBe(search))
+    await waitFor(() => expect(document.querySelector("[aria-busy=true]")).not.toBeInTheDocument())
+  }
+
+  const confirmTwo = () => {
+    fireEvent.click(box("203.0.113.1"))
+    fireEvent.click(box("203.0.113.2"))
+    fireEvent.click(screen.getByRole("button", { name: "Withdraw selected (2)" }))
+    fireEvent.change(screen.getByLabelText("Withdrawal reason"), { target: { value: "incident resolved" } })
+
+    return screen.getByRole("button", { name: "Withdraw 2" })
+  }
+
+  const barButton = () => screen.queryByRole("button", { name: /^Withdraw selected/, hidden: true })
+
+  it.each([
+    ["the order", "?sort=end"], ["a filter", "?customer=acme"], ["the search", "?q=203.0.113"], ["Back", "back"], ["Forward", "forward"],
+  ])("closes the open confirmation when %s changes the list, and sends nothing for it", async (_, change) => {
+    controller.route("POST", "/v1/mitigations/withdraw", () => failure(500))
+    renderApp(<RulesView />, { url: "/mitigations" })
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+
+    if (change === "back" || change === "forward") await go(() => window.history.pushState(null, "", "/mitigations?pop=iad1"), "?pop=iad1")
+
+    if (change === "forward") await go(() => window.history.back(), "")
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    const submit = confirmTwo()
+    expect(submit).toBeEnabled()
+
+    if (change === "back") await go(() => window.history.back(), "")
+    else if (change === "forward") await go(() => window.history.forward(), "?pop=iad1")
+    else await go(() => window.history.pushState(null, "", `/mitigations${change}`), change)
+    // Sends the old rules when the dialog is still there.
+    fireEvent.click(submit)
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(barButton()).not.toBeInTheDocument()
+    await settle()
+    expect(controller.calls("POST", "/v1/mitigations/withdraw")).toHaveLength(0)
+  })
+
+  it.each([["without them", "?pop=old-pop"], ["with them in another order", "?sort=end"]])("keeps the results of a sent withdrawal over a list %s, and does not pick its rules again", async (_, other) => {
+    const ids = ["mitigation-1", "mitigation-2"]
+    const notSaved = () => json({ results: ids.map((mitigation_id) => ({ mitigation_id, status: "not_saved", code: "storage_unavailable", error: "speaker down" })), withdrawn: 0, pending: 0, failed: 2, unknown: 0 })
+    const first = deferred<Response>()
+    let sent = 0
+    controller.route("POST", "/v1/mitigations/withdraw", () => (++sent === 1 ? first.promise : notSaved()))
+    renderApp(<RulesView />, { url: `/mitigations${other}` })
+    await waitFor(() => expect(itemIds().length).toBeGreaterThan(0))
+    await go(() => window.history.pushState(null, "", "/mitigations"), "")
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    fireEvent.click(confirmTwo())
+    await waitFor(() => expect(sent).toBe(1))
+    await go(() => window.history.back(), other)
+    await act(async () => { first.resolve(notSaved()) })
+    const dialog = screen.getByRole("alertdialog")
+    expect(await within(dialog).findByRole("list", { name: "Withdrawal results" })).toHaveTextContent(/203\.0\.113\.1.*Not saved.*203\.0\.113\.2.*Not saved/)
+    expect(barButton()).not.toBeInTheDocument()
+    // The retry is about the rules that the dialog lists.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry failed (2)" }))
+    await waitFor(() => expect(sent).toBe(2))
+    expect(controller.calls("POST", "/v1/mitigations/withdraw").map(({ body }) => JSON.parse(body!).mitigation_ids)).toEqual([ids, ids])
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Retry failed (2)" })).toBeEnabled())
+    expect(barButton()).not.toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }))
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(barButton()).not.toBeInTheDocument()
+  })
+
   it("puts the rules under the day that they end on, also after overdue ones", async () => {
     const day = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString()
     served = [1, 0, -1].map((days, index) => ({ ...rows[index], expires_at: day(days) }))

@@ -245,7 +245,8 @@ export function useOverview(): OverviewData {
       without: counts.without,
       isAll: countsKnown,
     })
-    : null
+    // The menu has a "?" then. An old list already says so in the title.
+    : inNeed === null && status === "current" ? "Whether an address needs you is unknown." : null
 
   const needsUnknown = status === "failed" || (view.attacks === "unknown" && status === "current")
   const health = status === "current" && healthIsCurrent ? detail : undefined

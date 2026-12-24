@@ -224,6 +224,15 @@ describe("what it shows", () => {
     expect(screen.getByText("At least 1 attack has no rule.")).toBeInTheDocument()
   })
 
+  it.each([["on", "mitigated", 1], ["from", "outgoing_only", 0]] as const)("says that needs are unknown beside an attack %s an address", async (where, outcome, rules) => {
+    live = [rule("203.0.113.1")].slice(0, rules)
+    events = [report("203.0.113.1", outcome)]
+    controller.route("GET", "/v1/signal-groups", () => failure(500))
+    open(WALL.href)
+    await waitFor(() => expect(title()).toHaveTextContent(`Attacks reported ${where} at least 1 address.`))
+    expect(screen.getByText("Whether an address needs you is unknown.")).toBeInTheDocument()
+  })
+
   it("goes on with an incoming attack when the detector ends an outgoing one", async () => {
     live = [rule("203.0.113.1")]
     const said = (direction: string) => ({ raw_details: { _prefixd: { direction } } })

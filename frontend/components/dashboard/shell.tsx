@@ -27,12 +27,14 @@ const ANNOUNCE_EVERY_MS = 10_000
 /**
  * "New: 203.0.113.9 needs you." for each address that was not there before. The first list is not
  * news, and neither is the first complete one; it counts once no rule is still being `checked`
- * against the speaker. While the speaker is `unreadable` or the list is not complete, an address
- * that is missing here has not gone away. The `count` tells two messages with the same text apart.
+ * against the speaker. What was new before that, and still waits for its turn, stays news. While the
+ * speaker is `unreadable` or the list is not complete, an address that is missing here has not gone
+ * away. The `count` tells two messages with the same text apart.
  */
 function useNews(inNeed: InNeed | null | undefined, checked: boolean, unreadable: boolean): { text: string; count: number } {
   const [news, setNews] = useState({ text: "", count: 0 })
   const known = useRef<Set<string> | null>(null)
+  const unsaid = useRef<ReadonlySet<string>>(new Set())
   const sawAll = useRef(false)
   const saidAt = useRef(Number.NEGATIVE_INFINITY)
   // Joined, so the same list in a new array changes nothing.
@@ -43,27 +45,27 @@ function useNews(inNeed: InNeed | null | undefined, checked: boolean, unreadable
   useEffect(() => {
     if (list === null) return
     const current = list === "" ? [] : list.split("\n")
-    const before = known.current
+    let before = known.current
 
     if (!before || (isComplete && !sawAll.current)) {
-      if (checked) {
-        known.current = new Set(current)
-        sawAll.current = isComplete
-      }
-
-      return
+      if (!checked) return
+      before = new Set(current.filter((address) => !unsaid.current.has(address)))
+      sawAll.current = isComplete
     }
 
-    const added = current.filter((address) => !before.has(address))
+    const old = before
+    const added = current.filter((address) => !old.has(address))
+    unsaid.current = new Set(added)
 
     // An address that went away is news when it comes back.
-    known.current = isPartial ? before : new Set(current.filter((address) => before.has(address)))
+    known.current = isPartial ? old : new Set(current.filter((address) => old.has(address)))
 
     if (added.length === 0) return
 
     const say = () => {
       saidAt.current = performance.now()
-      known.current = new Set(isPartial ? [...before, ...current] : current)
+      known.current = new Set(isPartial ? [...old, ...current] : current)
+      unsaid.current = new Set()
       const text = added.length === 1 ? `New: ${added[0]} needs you.` : `New: ${added.length} addresses need you.`
       setNews(({ count }) => ({ text, count: count + 1 }))
     }

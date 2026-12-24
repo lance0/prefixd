@@ -265,6 +265,46 @@ describe("what needs a person", () => {
     }
   })
 
+  it("still announces an address that waits for its turn when the attacks can be read for the first time", async () => {
+    vi.useFakeTimers()
+
+    try {
+      const group = { group_id: "g", victim_ip: "198.51.100.40", vector: "udp_flood", created_at: at(-60), window_expires_at: at(900), derived_confidence: 0.8, source_count: 1, status: "open", corroboration_met: false, playbook_name: null }
+      controller.route("GET", "/v1/signal-groups", () => failure(500))
+      mitigations = [missing("203.0.113.1")]
+      signIn(controller, "credentials", operatorResponse("viewer"))
+      const app = renderApp(<TimeZoneProvider><WebSocketProvider><Shell>Page</Shell></WebSocketProvider></TimeZoneProvider>, { url: "/events" })
+      const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+
+      const load = async (...addresses: string[]) => {
+        mitigations = addresses.map((address) => missing(address))
+        await act(async () => { await app.mutate()("live-rules") })
+        await wait(1)
+        await act(async () => { await app.mutate()("speaker-routes") })
+        await wait(1000)
+      }
+
+      await wait(40_000)
+      const news = screen.getByRole("status", { name: "News" })
+      await load("203.0.113.1", "203.0.113.2")
+      expect(news).toHaveTextContent("New: 203.0.113.2 needs you.")
+      await load("203.0.113.1", "203.0.113.2", "203.0.113.3")
+      expect(news).toHaveTextContent("New: 203.0.113.2 needs you.")
+      controller.route("GET", "/v1/signal-groups", () => json({ groups: [group], count: 1, next_cursor: null, has_more: false }))
+      await act(async () => { await app.mutate()(() => true) })
+      await wait(1000)
+      expect(menu().getByRole("link", { name: "Overview, 4 addresses need you" })).toBeInTheDocument()
+      expect(news).toHaveTextContent("New: 203.0.113.2 needs you.")
+      await wait(10_000)
+      expect(news).toHaveTextContent("New: 203.0.113.3 needs you.")
+      const before = news.firstChild
+      await wait(20_000)
+      expect(news.firstChild).toBe(before)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("announces a new address once, at most every 10 seconds, and not what was there at the start", async () => {
     vi.useFakeTimers()
 

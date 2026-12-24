@@ -119,11 +119,15 @@ describe.each(views)("the %s", (view) => {
     controller.route("GET", "/v1/signal-groups", () => failure(500))
     await open(view)
     expect(await screen.findByText("Attacks without a rule could not all be read.")).toBeInTheDocument()
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Attacks reported on at least 2 addresses.")
+    // The menu has a "?" then.
+    expect(screen.getByText("Whether an address needs you is unknown.")).toBeInTheDocument()
   })
 
   it("has no list of needs when nothing waits", async () => {
     await open(view)
     await item("203.0.113.1")
+    expect(screen.queryByText("Whether an address needs you is unknown.")).not.toBeInTheDocument()
     await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Attacks reported on 2 addresses."))
     expect(screen.queryByRole("region", { name: "Needs you" })).not.toBeInTheDocument()
   })

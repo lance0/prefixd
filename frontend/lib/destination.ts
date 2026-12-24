@@ -107,7 +107,12 @@ export function withoutMapping(network: Network): Network {
     : network
 }
 
-/** The one spelling of an address or a network, as `canonical_destination` in src/domain/destination.rs has it. Other text stays as it is. */
+/**
+ * One spelling for each address or network, to compare what the lists show. Close to
+ * `canonical_destination` in src/domain/destination.rs, but not for text that goes to the
+ * controller: a network of mapped IPv4 addresses is in hex groups here, and spaces around an
+ * address are dropped. Other text stays as it is.
+ */
 export function canonicalAddress(value: string): string {
   const parsed = parseDestination(value)
   const network = parseNetwork(value)
