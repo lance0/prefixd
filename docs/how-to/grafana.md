@@ -535,18 +535,20 @@ The `prefixd-blackhole-export` group has two rules for rustbgpd deployments:
 
 | Alert | Fires when | Why it matters |
 | --- | --- | --- |
-| `PrefixdBlackholeNotExported` | For 5 minutes, every trailing 2-minute window contains a positive `prefixd_blackhole_unexported{reason}` sample | The count is the peak in the last 2 minutes, not the current count. `export_policy` means a speaker filter denied export. `selection_deferred` means a restart selection hold, not expected for prefixd blackholes on rustbgpd v0.81.0 or later. Downstream router filters do not appear here. |
+| `PrefixdBlackholeNotExported` | For 5 minutes, every trailing 2-minute window contains a positive `prefixd_blackhole_unexported{reason}` sample in the same `fence_domain` | The count is the peak in the last 2 minutes per `(job, fence_domain, reason)`, not the current count, and carries no `instance` label. A failover inside one `fence_domain` keeps the five-minute hold. `export_policy` means a speaker filter denied export. `selection_deferred` means a restart selection hold, not expected for prefixd blackholes on rustbgpd v0.81.0 or later. Downstream router filters do not appear here. |
 | `PrefixdBlackholeExportUnknown` | `prefixd_blackhole_export_read_errors` stays above zero on the active controller for 1 minute | A read failed or the candidate set is unknown. |
 
 Route both warnings together. With 30-second reconciliation and the shipped
 15-second scrape and evaluation intervals, one failed pass neither fires the
-unknown warning nor resets the five-minute timer. If reads keep failing, the
+unknown warning nor resets the five-minute timer, and failover inside one
+`fence_domain` keeps the five-minute hold. If reads keep failing, the
 unknown warning fires before an existing no-export warning clears. A partial
 pass can fire both for different blackholes.
 
 On recovery, the unknown warning clears at the first evaluation that sees
 zero errors. The other clears at the first evaluation 2 minutes after the
-last positive sample, even if export recovered sooner. Brief recoveries can
+last positive sample, even if export recovered sooner or the active controller
+stepped down to standby. Brief recoveries can
 also count toward the five minutes. Check `retained` on
 each entry under `speaker.blackhole_exports` in health detail. Neither alert
 establishes enforcement:

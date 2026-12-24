@@ -276,7 +276,7 @@ describe("what the state never claims", () => {
   })
 
   it("does not trust a historical unexported list", () => {
-    expect(state({}, { health: health({ unexported, historical: true }) }).id).toBe("held")
+    expect(state({}, { health: health({ unexported: [{ ...unexported[0], retained: true }], historical: true }) }).id).toBe("held")
     expect(state({ export_evidence: ownEvidence({ historical: true, warning }) }).id).toBe("held")
   })
 
@@ -295,6 +295,19 @@ describe("what the state never claims", () => {
     expect(state({ export_evidence: ownEvidence({ status: "error", warning }) }, { health: mixed }).id).toBe("held")
     const detail = health({}, { speaker: { ...mixed.speaker!, blackhole_exports: { ...mixed.speaker!.flowspec_exports!, blackholes: 2 } } })
     expect(state({ ...blackhole, export_evidence: ownEvidence() }, { health: detail }).id).toBe("speaker_unreadable")
+  })
+
+  it("keeps a fresh unexported rule visible when another rule makes the family historical", () => {
+    const stale = { ...unexported[0], mitigation_id: "rule-1", retained: true }
+    const fresh = { ...unexported[0], mitigation_id: "fresh-rule", retained: false }
+    for (const errors of [0, 1]) {
+      const mixed = health({ historical: true, rules: 2, errors, unexported: [stale, fresh] })
+      expect(state({ mitigation_id: "rule-1" }, { health: mixed }).id).toBe("held")
+      expect(state({ mitigation_id: "fresh-rule" }, { health: mixed }).id).toBe("not_exported")
+      const bhHealth = health({}, { speaker: { ...mixed.speaker!, blackhole_exports: { ...mixed.speaker!.flowspec_exports!, blackholes: 2 } } })
+      expect(state({ ...blackhole, mitigation_id: "rule-1", export_evidence: ownEvidence() }, { health: bhHealth }).id).toBe("speaker_unreadable")
+      expect(state({ ...blackhole, mitigation_id: "fresh-rule", export_evidence: ownEvidence({ warning }) }, { health: bhHealth }).id).toBe("not_exported")
+    }
   })
 
   it.each<[string, Partial<Mitigation>, HealthResponse, string]>([

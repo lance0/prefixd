@@ -293,6 +293,15 @@ the controller upgrade.
   monitors](docs/how-to/upgrading.md#update-lease-state-monitors).** Watch
   `estimate_lapsed`, `unknown` and `prefixd_injection_lease_renewal_overdue`.
   Only a complete speaker read confirms `expired` for the held generation.
+- **[Upgrade export clients and reload export
+  alerts](docs/how-to/upgrading.md#export-evidence-after-031).** Upgrade
+  `prefixdctl`, the dashboard and the controller together: against an older
+  controller without `retained`, newer `prefixdctl status` omits per-prefix
+  `unexported` detail lines and the newer dashboard hides current no-export
+  labels, while older clients treat retained warnings as current. Update other
+  health clients to check per-row `retained` and summary `historical`, reload
+  `PrefixdBlackholeNotExported` (now grouped by `fence_domain` without
+  `instance`) and route `PrefixdBlackholeExportUnknown`.
 - **[Update speaker logs](docs/how-to/upgrading.md#update-monitoring).** Match
   `export observation summary` once per affected pass and read
   `export_evidence.error` on the rule. Update Unix socket refusal matches and

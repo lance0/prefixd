@@ -339,7 +339,9 @@ pub struct UnexportedBlackhole {
     pub mitigation_id: Uuid,
     /// Time of the successful read that produced this warning.
     pub observed_at: Timestamp,
-    /// The last pass could not refresh this warning. Independent of `historical`.
+    /// This warning is not fresh in the current pass: its own read failed, its
+    /// ownership tenure ended, the candidate inventory failed in this tenure, or
+    /// a listed Established peer changed state or restarted.
     pub retained: bool,
     #[schema(example = "203.0.113.10/32")]
     pub prefix: String,
@@ -350,7 +352,8 @@ pub struct UnexportedBlackhole {
 /// Authenticated health summary of the last export observation pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
 pub struct BlackholeExportSummary {
-    /// At least part of this snapshot predates the last loss of ownership.
+    /// At least one route or `observed_at` predates the last loss of ownership,
+    /// or a listed Established peer changed state or restarted.
     pub historical: bool,
     /// Time of the last pass with a successful export read, null until then.
     pub observed_at: Option<Timestamp>,
@@ -360,7 +363,7 @@ pub struct BlackholeExportSummary {
     pub counts: DispositionCounts,
     /// Blackholes whose read failed: export unknown.
     pub errors: usize,
-    /// Blackholes the speaker held no local route for.
+    /// Active blackholes whose fresh read reported no local route on the speaker.
     pub no_local_route: usize,
     /// Observed blackholes committed to no Established peer.
     pub unexported: Vec<UnexportedBlackhole>,
@@ -403,7 +406,7 @@ struct InventoryFailure {
 struct Snapshot {
     inventory_error: Option<InventoryFailure>,
     observed_at: Option<Timestamp>,
-    epoch: Option<u64>,
+    observed_epoch: Option<u64>,
     routes: HashMap<Uuid, StoredEvidence>,
 }
 
@@ -429,6 +432,7 @@ impl ExportEvidenceStore {
     ) {
         let mut snapshot = self.0.write().unwrap_or_else(|poison| poison.into_inner());
         let mut last_success = snapshot.observed_at;
+        let mut last_success_epoch = snapshot.observed_epoch;
         let routes = routes
             .into_iter()
             .map(|(id, (prefix, mut evidence))| {
@@ -450,6 +454,7 @@ impl ExportEvidenceStore {
                     }
                 } else if evidence.observed_at.is_some() {
                     last_success = Some(observed_at);
+                    last_success_epoch = Some(epoch);
                 }
                 (
                     id,
@@ -464,7 +469,7 @@ impl ExportEvidenceStore {
         *snapshot = Snapshot {
             inventory_error: None,
             observed_at: last_success,
-            epoch: Some(epoch),
+            observed_epoch: last_success_epoch,
             routes,
         };
     }
@@ -529,7 +534,7 @@ impl ExportEvidenceStore {
 
     pub fn summary(&self, epoch: Option<u64>) -> BlackholeExportSummary {
         let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
-        Self::summarize_snapshot(&snapshot, epoch, true)
+        Self::summarize_snapshot(&snapshot, epoch, true, None, None)
     }
 
     /// Health summary: a prior complete observation is no longer current when
@@ -542,14 +547,7 @@ impl ExportEvidenceStore {
         now: Timestamp,
     ) -> BlackholeExportSummary {
         let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
-        let mut summary = Self::summarize_snapshot(&snapshot, epoch, true);
-        if let Some(sessions) = sessions {
-            summary.historical |= snapshot
-                .routes
-                .values()
-                .any(|stored| evidence_peers_stale(&stored.evidence, sessions, now));
-        }
-        summary
+        Self::summarize_snapshot(&snapshot, epoch, true, sessions, Some(now))
     }
 
     /// `errors` counts every stored route whose own read failed, including a
@@ -558,37 +556,43 @@ impl ExportEvidenceStore {
     /// are not presented as current; ownership loss invents no RPC failure.
     pub fn current_summary(&self, epoch: Option<u64>) -> BlackholeExportSummary {
         let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
-        Self::summarize_snapshot(&snapshot, epoch, false)
+        Self::summarize_snapshot(&snapshot, epoch, false, None, None)
     }
 
     fn summarize_snapshot(
         snapshot: &Snapshot,
         epoch: Option<u64>,
         with_historical: bool,
+        sessions: Option<&[PeerStatus]>,
+        now: Option<Timestamp>,
     ) -> BlackholeExportSummary {
         let inventory_failed = snapshot
             .inventory_error
             .as_ref()
             .is_some_and(|failure| Some(failure.epoch) == epoch);
         let mut summary = BlackholeExportSummary {
-            historical: snapshot.observed_at.is_some() && snapshot.epoch != epoch,
+            historical: snapshot.observed_at.is_some() && snapshot.observed_epoch != epoch,
             observed_at: snapshot.observed_at,
             blackholes: snapshot.routes.len(),
             ..Default::default()
         };
         for (id, stored) in &snapshot.routes {
             let evidence = &stored.evidence;
-            let historical = epoch != Some(stored.epoch);
-            summary.historical |= historical;
+            let route_historical = epoch != Some(stored.epoch);
+            let peers_stale = sessions
+                .zip(now)
+                .is_some_and(|(sessions, now)| evidence_peers_stale(evidence, sessions, now));
+            summary.historical |= route_historical || peers_stale;
+            let retained = evidence.status == ExportObservation::Error
+                || route_historical
+                || inventory_failed
+                || peers_stale;
             match evidence.status {
                 ExportObservation::Error => summary.errors += 1,
-                ExportObservation::NoLocalRoute if !inventory_failed => summary.no_local_route += 1,
+                ExportObservation::NoLocalRoute if !retained => summary.no_local_route += 1,
                 _ => {}
             }
-            // Tenure scopes the error count, not which pass read this row.
-            let retained =
-                snapshot.inventory_error.is_some() || evidence.status == ExportObservation::Error;
-            if (historical || retained) && !with_historical {
+            if retained && !with_historical {
                 continue;
             }
             if !inventory_failed {
@@ -1209,5 +1213,179 @@ mod tests {
             store.get(ids[0], Some(0)).unwrap().status,
             ExportObservation::Error
         );
+    }
+
+    #[test]
+    fn per_rule_retained_tracks_peer_flap_takeover_and_fresh_no_local_route() {
+        let store = ExportEvidenceStore::default();
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        let now = Timestamp::now();
+        let old = now - jiff::SignedDuration::from_secs(100);
+        let denied_p1 = BlackholeExportEvidence::from_read(
+            &Ok(Some(vec![peer(
+                "192.0.2.1",
+                ExportDisposition::Withheld,
+                "export_policy",
+            )])),
+            None,
+            old,
+        );
+        let denied_p2 = BlackholeExportEvidence::from_read(
+            &Ok(Some(vec![peer(
+                "192.0.2.2",
+                ExportDisposition::Withheld,
+                "export_policy",
+            )])),
+            None,
+            now,
+        );
+
+        // Peer p1 flapped (age 10s < evidence age 100s) while p2 stayed Established (age 200s).
+        // Even with zero read errors, Rule A's warning is retained while fresh Rule B stays current.
+        store.replace(
+            old,
+            1,
+            HashMap::from([(ids[0], ("203.0.113.1/32".into(), denied_p1.clone()))]),
+        );
+        let sessions = [
+            established_session("192.0.2.1", Some(10.0)),
+            established_session("192.0.2.2", Some(200.0)),
+        ];
+        let flap_only = store.health_summary(Some(1), Some(&sessions), now);
+        assert!(flap_only.historical);
+        assert_eq!(flap_only.errors, 0);
+        assert_eq!(flap_only.unexported.len(), 1);
+        assert!(flap_only.unexported[0].retained);
+
+        // Partial failure after peer flap: Rule A fails (keeps old peer p1), Rule B is fresh.
+        let failed = BlackholeExportEvidence::from_read(
+            &Err(crate::error::PrefixdError::Internal("unavailable".into())),
+            None,
+            now,
+        );
+        store.replace(
+            now,
+            1,
+            HashMap::from([
+                (ids[0], ("203.0.113.1/32".into(), failed.clone())),
+                (ids[1], ("203.0.113.2/32".into(), denied_p2.clone())),
+            ]),
+        );
+        let partial = store.health_summary(Some(1), Some(&sessions), now);
+        assert!(partial.historical);
+        assert_eq!(partial.errors, 1);
+        assert_eq!(partial.unexported.len(), 2);
+        assert_eq!(partial.unexported[0].mitigation_id, ids[0]);
+        assert!(partial.unexported[0].retained);
+        assert_eq!(partial.unexported[1].mitigation_id, ids[1]);
+        assert!(!partial.unexported[1].retained);
+
+        // Takeover to epoch 2: old NoLocalRoute from epoch 1 does not count as fresh no_local_route,
+        // while a fresh NoLocalRoute in epoch 2 counts even beside a retained epoch-1 error.
+        let missing_old = BlackholeExportEvidence::from_read(&Ok(None), None, old);
+        let missing_now = BlackholeExportEvidence::from_read(&Ok(None), None, now);
+        store.replace(
+            old,
+            1,
+            HashMap::from([
+                (ids[0], ("203.0.113.1/32".into(), denied_p1)),
+                (ids[2], ("203.0.113.3/32".into(), missing_old)),
+            ]),
+        );
+        let after_takeover = store.summary(Some(2));
+        assert!(after_takeover.historical);
+        assert_eq!(after_takeover.no_local_route, 0);
+        assert!(after_takeover.unexported[0].retained);
+
+        store.replace(
+            now,
+            2,
+            HashMap::from([
+                (ids[0], ("203.0.113.1/32".into(), failed)),
+                (ids[1], ("203.0.113.2/32".into(), denied_p2)),
+                (ids[2], ("203.0.113.3/32".into(), missing_now)),
+            ]),
+        );
+        let mixed = store.summary(Some(2));
+        assert!(mixed.historical);
+        assert_eq!(mixed.errors, 1);
+        assert_eq!(mixed.no_local_route, 1);
+        assert_eq!(mixed.unexported.len(), 2);
+        assert!(mixed.unexported[0].retained);
+        assert!(!mixed.unexported[1].retained);
+    }
+
+    #[test]
+    fn observed_at_keeps_its_tenure_and_empty_pass_does_not_advance_it() {
+        let store = ExportEvidenceStore::default();
+        let t0 = Timestamp::UNIX_EPOCH;
+        let t30 = t0 + jiff::SignedDuration::from_secs(30);
+        let t60 = t0 + jiff::SignedDuration::from_secs(60);
+        let t90 = t0 + jiff::SignedDuration::from_secs(90);
+        let t120 = t0 + jiff::SignedDuration::from_secs(120);
+        let id_a = Uuid::new_v4();
+        let id_b = Uuid::new_v4();
+        let committed = |at| {
+            BlackholeExportEvidence::from_read(
+                &Ok(Some(vec![peer(
+                    "192.0.2.1",
+                    ExportDisposition::Committed,
+                    "",
+                )])),
+                None,
+                at,
+            )
+        };
+        let failed = |at| {
+            BlackholeExportEvidence::from_read(
+                &Err(crate::error::PrefixdError::Internal("unavailable".into())),
+                None,
+                at,
+            )
+        };
+
+        // Empty pass before any read succeeds leaves observed_at null.
+        store.replace(t0, 1, HashMap::new());
+        let empty = store.summary(Some(1));
+        assert_eq!(empty.observed_at, None);
+        assert!(!empty.historical);
+
+        // Observe Rule A in epoch 1, then Rule A ends: empty pass keeps t0, stays current in epoch 1.
+        store.replace(
+            t0,
+            1,
+            HashMap::from([(id_a, ("203.0.113.1/32".into(), committed(t0)))]),
+        );
+        store.replace(t30, 1, HashMap::new());
+        let after_end = store.summary(Some(1));
+        assert_eq!(after_end.observed_at, Some(t0));
+        assert!(!after_end.historical);
+
+        // Takeover to epoch 2: empty pass or first failed read keeps t0 marked historical.
+        store.replace(t60, 2, HashMap::new());
+        let empty_new_epoch = store.summary(Some(2));
+        assert_eq!(empty_new_epoch.observed_at, Some(t0));
+        assert!(empty_new_epoch.historical);
+
+        store.replace(
+            t90,
+            2,
+            HashMap::from([(id_b, ("203.0.113.2/32".into(), failed(t90)))]),
+        );
+        let failed_new_epoch = store.summary(Some(2));
+        assert_eq!(failed_new_epoch.observed_at, Some(t0));
+        assert!(failed_new_epoch.historical);
+        assert_eq!(failed_new_epoch.errors, 1);
+
+        // First successful read in epoch 2 advances observed_at and clears historical.
+        store.replace(
+            t120,
+            2,
+            HashMap::from([(id_b, ("203.0.113.2/32".into(), committed(t120)))]),
+        );
+        let recovered = store.summary(Some(2));
+        assert_eq!(recovered.observed_at, Some(t120));
+        assert!(!recovered.historical);
+        assert_eq!(recovered.errors, 0);
     }
 }

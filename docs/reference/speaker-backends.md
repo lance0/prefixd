@@ -1272,21 +1272,26 @@ counts are one example, not a minimum, and the 5 s count includes a possible
 deadline tie.
 
 A cutoff fails the unfinished walk and marks unread keys as over budget.
-A failed or cut-off read degrades health and marks any warning from the last
-successful read `retained: true`. Only fresh warnings count toward the
-unexported gauges and alert. The pass keeps the result in memory. The mitigation
+A failed or cut-off read degrades health and marks that rule's warning from
+the last successful read `retained: true`. A warning is also `retained: true`
+when its ownership tenure ended, the candidate inventory failed in the current
+tenure, or one of that rule's listed Established peers changed state or
+restarted. Only fresh (`retained: false`) warnings count toward the unexported
+gauges, the `*_export_unexported` health reason and the alert, even when
+another rule makes the family `historical`. The pass keeps the result in
+memory. The mitigation
 detail API, health detail and metrics read that snapshot and never call the
 speaker. Health compares each listed Established peer with its existing fresh
 session read: if that peer is now missing, disabled, not Established or held
 down by a latch or unknown admin state, or its current session age is clearly
 younger than the evidence age (allowance toward continuity of two seconds plus
-the peer read time, for rounding, clock differences and read latency), the
-evidence is stale and uses the same historical degradation treatment; when the
-backend reports no session age only current state is used, so a short flap
-between passes is not visible. A short flap can therefore leave health degraded
-until the next pass. The read is observation only: it sends no route mutation and adds no
-writer behavior, and a standby controller reads nothing because it runs no
-reconciliation.
+the peer read time, for rounding, clock differences and read latency), that
+rule's evidence is stale, marks its warning `retained: true` and uses the same
+historical degradation treatment; when the backend reports no session age only
+current state is used, so a short flap between passes is not visible. A short
+flap can therefore leave health degraded until the next pass. The read is
+observation only: it sends no route mutation and adds no writer behavior, and a
+standby controller reads nothing because it runs no reconciliation.
 
 Losing controller ownership marks retained evidence as `historical` in detail
 and health responses without discarding peer rows or their observation time.

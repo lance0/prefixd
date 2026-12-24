@@ -830,7 +830,7 @@ pub async fn health_detail(
                     message: "Blackhole export evidence is incomplete or failed; see speaker.blackhole_exports.errors.".into(),
                 });
             }
-            if !exports.historical && exports.unexported.iter().any(|row| !row.retained) {
+            if exports.unexported.iter().any(|row| !row.retained) {
                 reasons.push(HealthReason {
                     code: "blackhole_export_unexported".into(),
                     message: "An active blackhole is committed to no Established peer; see speaker.blackhole_exports.unexported.".into(),
@@ -850,13 +850,13 @@ pub async fn health_detail(
                     message: "FlowSpec export evidence is incomplete or failed; see speaker.flowspec_exports.errors.".into(),
                 });
             }
-            if !exports.historical && exports.no_local_route > 0 {
+            if exports.no_local_route > 0 {
                 reasons.push(HealthReason {
                     code: "flowspec_export_no_local_route".into(),
                     message: "The speaker holds no local FlowSpec route for an active rule; see speaker.flowspec_exports.no_local_route.".into(),
                 });
             }
-            if !exports.historical && exports.unexported.iter().any(|row| !row.retained) {
+            if exports.unexported.iter().any(|row| !row.retained) {
                 reasons.push(HealthReason {
                     code: "flowspec_export_unexported".into(),
                     message: "An active FlowSpec rule is committed to no Established peer; see speaker.flowspec_exports.unexported.".into(),

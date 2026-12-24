@@ -300,6 +300,78 @@ async fn intermittent_blackhole_export_errors_leave_incident_inputs_healthy() {
     }
 }
 
+/// An export read error during an open incident's recovery hold must not
+/// restart the hold (2 * reconciliation_interval, minimum 60 s).
+#[tokio::test(start_paused = true)]
+async fn export_read_error_does_not_restart_operations_incident_recovery_hold() {
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    let repo = Arc::new(MockRepository::new());
+    let speaker = Arc::new(MockAnnouncer::new());
+    let row = blackhole_row("192.0.2.1");
+    repo.insert_mitigation(&row).await.unwrap();
+    let state = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false)
+        .state
+        .unwrap();
+    let scheduler = scheduler(state.clone());
+    let turn = state.fence.begin_turn().unwrap();
+    let (_tx, stop) = tokio::sync::watch::channel(false);
+    let mut evaluator = crate::scheduler::operations::IncidentEvaluator::default();
+    let prefix = frozen(&row).prefix();
+    let pop = state.settings.pop.clone();
+
+    // Open an incident from a degraded speaker observation snapshot.
+    crate::scheduler::operations::incident_evaluator_tests::set_snapshot(
+        &state,
+        &turn,
+        crate::scheduler::operations::incident_evaluator_tests::speaker_degraded(&state),
+    );
+    evaluator.step(&state, &turn, &stop).await.unwrap();
+    assert!(repo.open_operations_incident(&pop).await.unwrap().is_some());
+
+    // Start recovery at t=0, fail export read at t=30s, succeed again at t=60s.
+    for (elapsed, fail_export) in [(0, false), (30, true), (30, false)] {
+        if elapsed > 0 {
+            advance(Duration::from_secs(elapsed)).await;
+        }
+        if fail_export {
+            speaker.set_exports(prefix, Err("export unavailable".into()));
+        } else {
+            speaker.set_exports(
+                prefix,
+                Ok(vec![crate::bgp::PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: crate::bgp::ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }]),
+            );
+        }
+        scheduler.record_run().await;
+        crate::scheduler::operations::publish(&state, &turn, |snapshot, now| {
+            snapshot.sample_success = Some(true);
+            snapshot.backlog = Some(crate::scheduler::operations::BacklogSample {
+                timestamp: now,
+                pending: 0,
+                oldest_seconds: Some(0.0),
+            });
+        });
+        has(
+            &scrape(&state),
+            &format!(
+                "prefixd_blackhole_export_read_errors {}",
+                u8::from(fail_export)
+            ),
+        );
+        evaluator.step(&state, &turn, &stop).await.unwrap();
+    }
+    assert!(
+        repo.open_operations_incident(&pop).await.unwrap().is_none(),
+        "export read error at 30 s must not restart the 60 s recovery hold"
+    );
+}
+
 struct Probe {
     repo: Arc<MockRepository>,
     calls: AtomicUsize,

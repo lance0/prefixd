@@ -179,11 +179,13 @@ export function exportReadFailed(summary: { errors: number; rules?: number; blac
   return summary !== undefined && summary.errors > 0 && summary.errors >= (summary.rules ?? summary.blackholes ?? 0)
 }
 
-/** Health and rule detail refresh separately. A retained warning invalidates cached detail. */
+/** Health and rule detail refresh separately. Per-row `retained` governs listed warnings; family `historical` covers unlisted rules. */
 export function exportIsEarlier(mitigation: Mitigation, context: Pick<RuleStateContext, "speakerEvidence" | "health">): boolean {
   const summary = exportSummary(mitigation, context.health)
-  return speakerIsSilent(context) || summary?.historical === true || exportReadFailed(summary)
-    || Boolean(summary?.errors && summary.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id && rule.retained))
+  if (speakerIsSilent(context) || exportReadFailed(summary)) return true
+  const listed = summary?.unexported.find((rule) => rule.mitigation_id === mitigation.mitigation_id)
+  if (listed) return listed.retained !== false
+  return summary?.historical === true
 }
 
 function isUnexported(mitigation: Mitigation, context: RuleStateContext): boolean {

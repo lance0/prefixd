@@ -2,17 +2,37 @@
 
 ## Export evidence after 0.31
 
-Update health clients to check `historical` on each export summary and
-`retained` on each `unexported` entry. A retained warning is not a current
-export failure. `observed_at` now dates successful reads only. Blackhole
-read failures degrade health with `blackhole_export_error` even after a
-committed read. Reload the [alert rules](grafana.md#export-alerts) and route
+Upgrade `prefixdctl`, the dashboard and the controller together. There is no
+fallback for older controllers:
+
+- Newer `prefixdctl status` treats `speaker.*_exports` entries without
+  `retained` as unreadable and omits per-prefix `unexported` detail lines
+  under `*_export_unexported` (the top-level health status and reason still
+  display).
+- The newer dashboard requires `retained: false` before showing a current
+  `"Not exported to any peer."` label, so it hides that label against an older
+  controller.
+- Older clients ignore `retained` and treat retained warnings as current export
+  failures.
+
+Update other health clients to check `retained` on each `unexported` entry and
+`historical` on each export summary. An entry is `retained: true` when its own
+read failed, its ownership tenure ended, the candidate inventory failed in this
+tenure, or one of its listed Established peers changed state or restarted; a
+retained warning is not a current export failure. `observed_at` now dates
+successful reads only and stays historical across ownership loss until a read
+succeeds in the new tenure. Blackhole read failures degrade health with
+`blackhole_export_error` even after a committed read.
+
+Reload the [alert rules](grafana.md#export-alerts) and route
 `PrefixdBlackholeExportUnknown` alongside `PrefixdBlackholeNotExported`.
 The new warning fires after 1 minute of read errors on the active controller
 and clears as soon as Prometheus evaluates a clean sample. The five-minute
-warning now uses the peak count over the last 2 minutes. This bridges a
-failed pass but delays clearing until 2 minutes after the last positive
-sample. A cleared warning alone does not prove recovery.
+warning now aggregates by `(job, fence_domain, reason)` using the peak count
+over the last 2 minutes and drops the `instance` label. This bridges a failed
+pass and a failover inside one `fence_domain`, while delaying clearing until
+2 minutes after the last positive sample (including after a standby step-down).
+A cleared warning alone does not prove recovery.
 
 An isolated export read failure does not open an operations incident or
 interrupt a recovery hold. The evaluator uses peer-session reads and the

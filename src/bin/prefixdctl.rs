@@ -4301,7 +4301,8 @@ mod tests {
                 "backend": "rustbgpd",
                 "capabilities": { "rule_reader": true, "peer_observer": true },
                 "flowspec_exports": {
-                    "rules": 1,
+                    "historical": true,
+                    "rules": 2,
                     "unexported": [{
                         "retained": true,
                         "prefix": "203.0.113.9/32",

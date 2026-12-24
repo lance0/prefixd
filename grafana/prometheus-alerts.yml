@@ -573,8 +573,9 @@ groups:
   - name: prefixd-blackhole-export
     rules:
       - alert: PrefixdBlackholeNotExported
-        # Bridge a missed 30s pass and the one-minute read-error hold.
-        expr: max_over_time(prefixd_blackhole_unexported[2m]) > 0
+        # Bridge a missed 30s pass, the one-minute read-error hold and failover
+        # within one fence domain.
+        expr: max by (job, fence_domain, reason) (max_over_time(prefixd_blackhole_unexported[2m])) > 0
         # Rides out brief pending export while sessions settle. Since rustbgpd
         # v0.81.0, prefixd's blackholes bypass restart selection deferral
         # (reason selection_deferred), so that reason is not expected here.
@@ -584,8 +585,8 @@ groups:
         annotations:
           summary: "Active blackhole exported to no peer"
           description: >-
-            In the last 2 minutes, up to {{ $value }} active blackhole(s) on
-            {{ $labels.instance }} were committed to no Established peer,
+            In the last 2 minutes, up to {{ $value }} active blackhole(s){{ if $labels.fence_domain }} in
+            fence domain {{ $labels.fence_domain }}{{ end }} were committed to no Established peer,
             reason {{ $labels.reason }}.{{ if eq $labels.reason "export_policy" }}
             Export policy denies them toward every Established peer; check
             the speaker's export policy.{{ end }}{{ if eq $labels.reason "selection_deferred" }}

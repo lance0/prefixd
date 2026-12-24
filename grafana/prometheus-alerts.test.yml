@@ -121,15 +121,15 @@ tests:
   # window does.
   - interval: 1m
     input_series:
-      - series: 'prefixd_blackhole_unexported{job="prefixd",instance="a",reason="export_policy"}'
+      - series: 'prefixd_blackhole_unexported{job="prefixd",fence_domain="pop-a",instance="a",reason="export_policy"}'
         values: '0x2 1x10'
-      - series: 'prefixd_blackhole_unexported{job="prefixd",instance="a",reason="no_established_peer"}'
+      - series: 'prefixd_blackhole_unexported{job="prefixd",fence_domain="pop-a",instance="a",reason="no_established_peer"}'
         values: '0x2 2x10'
-      - series: 'prefixd_blackhole_unexported{job="prefixd",instance="a",reason="pending"}'
+      - series: 'prefixd_blackhole_unexported{job="prefixd",fence_domain="pop-a",instance="a",reason="pending"}'
         values: '0x2 1x2 0x8'
-      - series: 'prefixd_blackhole_unexported{job="prefixd",instance="a",reason="selection_deferred"}'
+      - series: 'prefixd_blackhole_unexported{job="prefixd",fence_domain="pop-a",instance="a",reason="selection_deferred"}'
         values: '0x2 1x2 0x8'
-      - series: 'prefixd_blackhole_unexported{job="prefixd",instance="b",reason="selection_deferred"}'
+      - series: 'prefixd_blackhole_unexported{job="prefixd",fence_domain="pop-b",instance="b",reason="selection_deferred"}'
         values: '0x2 1x10'
     alert_rule_test:
       - eval_time: 5m
@@ -138,18 +138,18 @@ tests:
       - eval_time: 10m
         alertname: PrefixdBlackholeNotExported
         exp_alerts:
-          - exp_labels: {severity: warning, job: prefixd, instance: a, reason: export_policy}
+          - exp_labels: {severity: warning, job: prefixd, fence_domain: pop-a, reason: export_policy}
             exp_annotations:
               summary: "Active blackhole exported to no peer"
-              description: "In the last 2 minutes, up to 1 active blackhole(s) on a were committed to no Established peer, reason export_policy. Export policy denies them toward every Established peer; check the speaker's export policy. Health detail lists each blackhole under speaker.blackhole_exports."
-          - exp_labels: {severity: warning, job: prefixd, instance: a, reason: no_established_peer}
+              description: "In the last 2 minutes, up to 1 active blackhole(s) in fence domain pop-a were committed to no Established peer, reason export_policy. Export policy denies them toward every Established peer; check the speaker's export policy. Health detail lists each blackhole under speaker.blackhole_exports."
+          - exp_labels: {severity: warning, job: prefixd, fence_domain: pop-a, reason: no_established_peer}
             exp_annotations:
               summary: "Active blackhole exported to no peer"
-              description: "In the last 2 minutes, up to 2 active blackhole(s) on a were committed to no Established peer, reason no_established_peer. Health detail lists each blackhole under speaker.blackhole_exports."
-          - exp_labels: {severity: warning, job: prefixd, instance: b, reason: selection_deferred}
+              description: "In the last 2 minutes, up to 2 active blackhole(s) in fence domain pop-a were committed to no Established peer, reason no_established_peer. Health detail lists each blackhole under speaker.blackhole_exports."
+          - exp_labels: {severity: warning, job: prefixd, fence_domain: pop-b, reason: selection_deferred}
             exp_annotations:
               summary: "Active blackhole exported to no peer"
-              description: "In the last 2 minutes, up to 1 active blackhole(s) on b were committed to no Established peer, reason selection_deferred. The speaker holds them from selection after a restart, which rustbgpd v0.81.0 and later do not do for prefixd's blackholes; check the speaker version. Health detail lists each blackhole under speaker.blackhole_exports."
+              description: "In the last 2 minutes, up to 1 active blackhole(s) in fence domain pop-b were committed to no Established peer, reason selection_deferred. The speaker holds them from selection after a restart, which rustbgpd v0.81.0 and later do not do for prefixd's blackholes; check the speaker version. Health detail lists each blackhole under speaker.blackhole_exports."
 
   - name: One failed reconciliation between successful reads stays quiet
     interval: 15s
@@ -187,10 +187,10 @@ tests:
       - eval_time: 5m
         alertname: PrefixdBlackholeNotExported
         exp_alerts: &not_exported
-          - exp_labels: {severity: warning, job: prefixd, instance: a, reason: export_policy}
+          - exp_labels: {severity: warning, job: prefixd, reason: export_policy}
             exp_annotations:
               summary: "Active blackhole exported to no peer"
-              description: "In the last 2 minutes, up to 1 active blackhole(s) on a were committed to no Established peer, reason export_policy. Export policy denies them toward every Established peer; check the speaker's export policy. Health detail lists each blackhole under speaker.blackhole_exports."
+              description: "In the last 2 minutes, up to 1 active blackhole(s) were committed to no Established peer, reason export_policy. Export policy denies them toward every Established peer; check the speaker's export policy. Health detail lists each blackhole under speaker.blackhole_exports."
       - eval_time: 5m55s
         alertname: PrefixdBlackholeNotExported
         exp_alerts: *not_exported
@@ -275,6 +275,31 @@ tests:
       - eval_time: 7m45s
         alertname: PrefixdBlackholeExportUnknown
         exp_alerts: []
+
+  - name: Failover inside one fence domain keeps the five-minute hold
+    interval: 15s
+    input_series:
+      - series: 'prefixd_controller_fence_active{job="prefixd",fence_domain="pop-a",instance="a"}'
+        values: '1x12 0x16'
+      - series: 'prefixd_controller_fence_active{job="prefixd",fence_domain="pop-a",instance="b"}'
+        values: '0x12 1x16'
+      - series: 'prefixd_blackhole_unexported{job="prefixd",fence_domain="pop-a",instance="a",reason="export_policy"}'
+        values: '1x11 0x17'
+      - series: 'prefixd_blackhole_unexported{job="prefixd",fence_domain="pop-a",instance="b",reason="export_policy"}'
+        values: '0x12 1x16'
+      - series: 'prefixd_blackhole_unexported{job="prefixd",fence_domain="pop-b",instance="c",reason="export_policy"}'
+        values: '0x28'
+    alert_rule_test:
+      - eval_time: 4m55s
+        alertname: PrefixdBlackholeNotExported
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: PrefixdBlackholeNotExported
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, fence_domain: pop-a, reason: export_policy}
+            exp_annotations:
+              summary: "Active blackhole exported to no peer"
+              description: "In the last 2 minutes, up to 1 active blackhole(s) in fence domain pop-a were committed to no Established peer, reason export_policy. Export policy denies them toward every Established peer; check the speaker's export policy. Health detail lists each blackhole under speaker.blackhole_exports."
 
   # Startup exports the series at zero, so the first replacement fires. Only
   # the affected POP fires, and the alert clears once the last increase

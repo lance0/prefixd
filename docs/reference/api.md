@@ -2890,7 +2890,7 @@ reads the controller's snapshot and never calls the speaker.
 | `peers` | One row per Established peer. `disposition` is `committed` (in that peer's Adj-RIB-Out, not proof of receipt, installation or enforcement), `withheld` or `pending`; `reason` and `explain_code` are rustbgpd's bounded codes and `detail` its unstable text |
 | `not_established_peers` | Configured peers without an Established session, which were sent nothing. Addressed membership comes from the complete export walk even when the separate session read fails; `state` is a nullable FSM state enriched from a matching non-Established session. A successful session read also supplies unbound `interface:*` neighbors absent from the export roster. Absent local routes use the separate session snapshot when available; `null` means membership was not observed |
 | `counts` | Current peer rows by disposition; zero on a failed refresh unless displaying historical counts |
-| `warning` | Present when an observed route is committed to no Established peer: a bounded `reason` (`no_established_peer`, `export_policy`, `family_suppressed`, `family_not_negotiated`, `not_selected`, `outbound_prefix_limit`, `exact_export_rejected`, `export_rule`, `pending`, `selection_deferred`, `mixed` or `other`) and a `message`. `export_policy` means a speaker export policy denied the route. `selection_deferred` means every Established peer is pending because the speaker holds the route from selection after its restart; prefixd's own blackholes and FlowSpec rules bypass that hold on supported rustbgpd releases, so the reason is not expected for them; other or mixed pending reasons are `pending`. With `status` `error`, it is the last complete read's warning, kept so a transient read error does not clear degraded health |
+| `warning` | Present when an observed route is committed to no Established peer: a bounded `reason` (`no_established_peer`, `export_policy`, `family_suppressed`, `family_not_negotiated`, `not_selected`, `outbound_prefix_limit`, `exact_export_rejected`, `export_rule`, `pending`, `selection_deferred`, `mixed` or `other`) and a `message`. `export_policy` means a speaker export policy denied the route. `selection_deferred` means every Established peer is pending because the speaker holds the route from selection after its restart; prefixd's own blackholes and FlowSpec rules bypass that hold on supported rustbgpd releases, so the reason is not expected for them; other or mixed pending reasons are `pending`. With `status` `error`, it is the last complete read's warning, not current export |
 | `error` | The read error when `status` is `error` |
 
 For both blackholes and FlowSpec, a failed refresh keeps the last successful
@@ -5409,26 +5409,34 @@ An untagged legacy admission mode remains unknown.
 
 For both kinds, summary `observed_at` is the time of the last pass with at
 least one successful export read, including `no_local_route`. It starts at
-`null`. Neither an empty candidate set nor a pass where every read failed
-advances it. A known candidate set drops rules that have ended. If the set
-cannot be read, the controller keeps the last known set and counts every
-retained rule as an error, or one inventory error when there are no known keys.
+`null`, keeps the ownership tenure it was read in, and stays historical across
+ownership loss until a read succeeds in the new tenure. Neither an empty
+candidate set nor a pass where every read failed advances it. A known candidate
+set drops rules that have ended. If the set cannot be read, the controller
+keeps the last known set and counts every retained rule as an error, or one
+inventory error when there are no known keys.
 
 Each `unexported` entry gives `mitigation_id`, `prefix`, a bounded `reason`,
 a `message` and the `observed_at` of the read that found no committed peer.
-Check `retained` on **each entry**: `false` means the last pass read it;
-`true` means the read or inventory failed and the warning is from an earlier
-pass. Only a nonhistorical summary with a fresh warning produces
-`*_export_unexported`. A partial pass can report both that reason and
-`*_export_error`. If every read failed, only the error applies. Either
-condition degrades health, as do historical evidence and a missing local
-FlowSpec rule.
+Check `retained` on **each entry**: `false` means the rule was read in the
+current ownership tenure with no active inventory failure and no change to its
+listed Established peers; `true` means the warning is from an earlier read
+because the rule's own read failed, its tenure ended, the candidate inventory
+failed in this tenure, or a listed peer changed state or restarted.
+`*_export_unexported` depends only on fresh (`retained: false`) warnings, and
+`flowspec_export_no_local_route` counts only fresh missing local routes, even
+when another rule or an earlier `observed_at` makes the summary `historical:
+true`. A partial pass can report fresh warnings alongside `*_export_error` or
+`*_export_historical`. If every read failed or is retained, only the error or
+historical reason applies. Each condition degrades health.
 
-`historical` is true if any retained export evidence predates the controller's
-last loss of ownership. The top-level status remains `standby` while ownership
-is absent; after ownership returns, historical evidence makes it `degraded`
-until a fresh complete observation replaces each retained route. Historical
-counts and warnings describe the retained observation, not current export.
+`historical` is true if `observed_at` or any retained route predates the
+controller's last loss of ownership, or if any rule's listed Established peer
+changed after it was read. The top-level status remains `standby` while
+ownership is absent; after ownership returns, historical evidence makes it
+`degraded` until a fresh complete observation replaces each retained route and
+updates `observed_at`. Historical counts and warnings describe the retained
+observation, not current export.
 
 Export freshness is judged against the same fresh peer read when it succeeds.
 Evidence is stale when a peer listed as Established in the retained evidence is

@@ -8412,6 +8412,84 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn health_detail_keeps_fresh_reasons_when_another_rule_is_historical() {
+            use crate::domain::BlackholeExportEvidence;
+
+            for kind in ["blackhole", "flowspec"] {
+                let state = state(
+                    OperationMode::Enforced,
+                    Arc::new(MockRepository::new()),
+                    Arc::new(crate::bgp::MockAnnouncer::new()),
+                    AuthMode::None,
+                );
+                let app = crate::api::create_test_router(state.clone());
+                let store = if kind == "flowspec" {
+                    &state.flowspec_export_evidence
+                } else {
+                    &state.export_evidence
+                };
+                let old_epoch = state.fence.with_observation_epoch(|e| e).unwrap();
+                let old = jiff::Timestamp::UNIX_EPOCH;
+                let now = old + jiff::SignedDuration::from_secs(30);
+                let ids = [
+                    uuid::Uuid::new_v4(),
+                    uuid::Uuid::new_v4(),
+                    uuid::Uuid::new_v4(),
+                ];
+                let warning = |at| BlackholeExportEvidence::from_read(&Ok(Some(vec![])), None, at);
+                let failed = BlackholeExportEvidence::from_read(
+                    &Err(crate::error::PrefixdError::Internal("unavailable".into())),
+                    None,
+                    now,
+                );
+                let missing = BlackholeExportEvidence::from_read(&Ok(None), None, now);
+
+                // Seed Rule A in old_epoch, then lose and regain ownership for a new epoch.
+                store.replace(
+                    old,
+                    old_epoch,
+                    [(ids[0], ("192.0.2.0/32".into(), warning(old)))].into(),
+                );
+                state.fence.set(false);
+                state.fence.set(true);
+                let epoch = state.fence.with_observation_epoch(|e| e).unwrap();
+                assert_ne!(epoch, old_epoch);
+
+                let mut next = std::collections::HashMap::from([
+                    (ids[0], ("192.0.2.0/32".into(), failed)),
+                    (ids[1], ("192.0.2.1/32".into(), warning(now))),
+                ]);
+                if kind == "flowspec" {
+                    next.insert(ids[2], ("192.0.2.2/32".into(), missing));
+                }
+                store.replace(now, epoch, next);
+
+                let (_, health) = get(&app, "/v1/health/detail").await;
+                let summary = &health["speaker"][format!("{kind}_exports")];
+                assert_eq!(summary["historical"], true, "{kind}: {health}");
+                let rows = summary["unexported"].as_array().unwrap();
+                assert_eq!(rows.len(), 2, "{kind}: {health}");
+                assert_eq!(rows[0]["mitigation_id"], json!(ids[0]));
+                assert_eq!(rows[0]["retained"], true);
+                assert_eq!(rows[1]["mitigation_id"], json!(ids[1]));
+                assert_eq!(rows[1]["retained"], false);
+                let has_reason = |suffix| {
+                    health["reasons"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["code"] == format!("{kind}_export_{suffix}"))
+                };
+                assert!(has_reason("historical"), "{kind}: {health}");
+                assert!(has_reason("error"), "{kind}: {health}");
+                assert!(has_reason("unexported"), "{kind}: {health}");
+                if kind == "flowspec" {
+                    assert!(has_reason("no_local_route"), "{kind}: {health}");
+                }
+            }
+        }
+
+        #[tokio::test]
         async fn flowspec_inventory_failure_is_unknown_before_first_pass_and_after_success() {
             use crate::bgp::MockAnnouncer;
             let _metrics = METRICS_TEST_LOCK.lock().await;
