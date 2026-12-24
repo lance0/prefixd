@@ -1995,7 +1995,8 @@ and plaintext HTTP is loopback-only, so no change is needed.
 **Before you start**
 
 - **With `[policy] rpol_files` set:** before anything else, settle a pending
-  confirmed change. Check for one with
+  confirmed change. Check for one with the `dc` helper from
+  [Stage the images](#stage-the-images):
   `dc exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock config status`.
   On bare metal, run `rbgp config status`, `rbgp config confirm ID` and
   `rbgp config abort ID` directly. With Compose, run the same `dc exec` command
@@ -2062,10 +2063,11 @@ and plaintext HTTP is loopback-only, so no change is needed.
 the new version, restart `rustbgpd` and do step 4. The check now also fails on
 an unsafe gRPC socket directory.
 
-**Going back:** go back from 0.90.0 to 0.88.0 in this order. With the shipped
-Compose, the config is mounted read-only and runtime files live in the
-`rustbgpd-runtime` volume. Steps 1, 2 and 4, and the locator check in step 3,
-apply only to a writable or custom configuration.
+**Going back:** go back from 0.90.0 to 0.88.0 in this order. Step 1, step 4 and
+the locator check in step 3 concern confirmed config transactions. Skip them if
+none was ever applied: the shipped Compose mounts the config read-only, so
+rustbgpd cannot save one there. Runtime files live in the `rustbgpd-runtime`
+volume.
 
 1. If `config status` shows a pending transaction, confirm or abort it with
    `config confirm ID` or `config abort ID`, run as described under **Before you
