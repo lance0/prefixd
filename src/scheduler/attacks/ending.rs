@@ -22,53 +22,60 @@ impl Outlook {
 pub(crate) fn for_rule<'a>(
     outlook: &'a HashMap<Uuid, Outlook>,
     rule: &AttackRule,
-) -> Result<&'a Outlook> {
+) -> Option<&'a Outlook> {
     outlook
         .get(&rule.mitigation_id)
         .filter(|o| o.expires_at == rule.expires_at && o.action == rule.action_type)
-        .ok_or(PrefixdError::StorageUnavailable)
 }
 
 /// An event page selects rules, not holders: a different event may win.
 pub(crate) async fn rule_outlook(
     state: &AppState,
-    now: Timestamp,
-    ids: Option<&[Uuid]>,
+    mut ids: Vec<Uuid>,
 ) -> Result<HashMap<Uuid, Outlook>> {
-    if ids.is_some_and(<[_]>::is_empty) {
+    if ids.is_empty() {
         return Ok(HashMap::new());
     }
+    #[cfg(test)]
+    if let Ok(pause) = BEFORE_OUTLOOK.try_with(Arc::clone) {
+        pause.entered.notify_one();
+        pause.release.notified().await;
+    }
+    ids.sort_unstable();
+    let now = state.clock.now();
     let deadline = Instant::now() + READ_TIMEOUT;
     let read = async {
         let repo = state.repo.clone().for_bounded_reads(deadline)?;
         let pop = &state.settings.pop;
         let ((events, active), pending, safelist, control) = tokio::try_join!(
-            repo.renewal_inputs(&state.settings, now, ids),
+            repo.renewal_inputs(&state.settings, now, &ids),
             repo.pending_withdrawals(Some(pop)),
             repo.list_safelist(),
             repo.automation_control(pop)
         )?;
         let index = RenewalIndex::new(state, &events, &active, &pending, &safelist)?;
-        let policy = RenewalPolicy::read(state).await;
-        let mut result = HashMap::new();
-        for rule in &active {
-            let id = rule.mitigation_id;
-            if rule.expires_at <= now
-                || ids.is_some_and(|ids| !ids.contains(&id))
-                || index.is_pending(id)
-            {
-                continue;
+        let mut result = HashMap::with_capacity(ids.len());
+        // Consistency is per rule. Let queued configuration writers through
+        // between batches instead of holding all three guards for the POP.
+        for batch in active.chunks(100) {
+            let policy = RenewalPolicy::read(state).await;
+            for rule in batch {
+                let id = rule.mitigation_id;
+                if rule.expires_at <= now || ids.binary_search(&id).is_err() || index.is_pending(id)
+                {
+                    continue;
+                }
+                let decision = index.decision(state, &policy, rule, now, control.paused);
+                result.insert(
+                    id,
+                    Outlook {
+                        decision,
+                        updated_at: rule.updated_at,
+                        expires_at: rule.expires_at,
+                        action: rule.action_type,
+                    },
+                );
             }
-            let decision = index.decision(state, &policy, rule, now, control.paused);
-            result.insert(
-                id,
-                Outlook {
-                    decision,
-                    updated_at: rule.updated_at,
-                    expires_at: rule.expires_at,
-                    action: rule.action_type,
-                },
-            );
         }
         Ok(result)
     };
@@ -92,27 +99,46 @@ pub(super) struct Warnings {
 
 pub(super) async fn warnings(state: &AppState, rows: &[AttackRow]) -> Result<Warnings> {
     let mut warnings = Warnings::default();
-    if !rows.iter().any(|row| row.rules_live > 0) {
-        return Ok(warnings);
-    }
     let now = state.clock.now();
-    let outlook = rule_outlook(state, now, None).await?;
     let age = AttackPolicy::max_age(&state.settings);
     let mut holders = HashMap::new();
     for row in rows {
         let unknown = row.coverage() == AttackCoverage::Unknown;
         for rule in &row.rules {
-            let o = for_rule(&outlook, rule)?;
-            let id = rule.mitigation_id;
-            warnings.live.insert(id);
-            let (last, due) = holders.entry(id).or_insert((row, o.due(now)));
+            let (last, immediate, near) = holders
+                .entry(rule.mitigation_id)
+                .or_insert((row, false, false));
             if last.ingested_at < row.ingested_at {
                 *last = row;
             }
-            *due |= unknown;
+            *immediate |= unknown;
+            // Automatic stop cannot precede the current expiry. Unknown
+            // answers are the exception to the warning window, not this bound.
+            *near |= rule.expires_at - now <= jiff::SignedDuration::from_mins(15);
         }
     }
-    holders.retain(|_, (_, due)| *due);
+    let ids = holders
+        .iter()
+        .filter_map(|(&id, &(_, unknown, near))| (unknown || near).then_some(id))
+        .collect();
+    let outlook = rule_outlook(state, ids).await?;
+    let now = state.clock.now();
+    holders.retain(|&id, (_, unknown, near)| {
+        // The fresh read wins over a stale deadline or action. A withdrawal
+        // or expiry removes only its own warning, never a neighbor's.
+        if !*unknown && !*near {
+            warnings.live.insert(id);
+            return false;
+        }
+        let Some(current) = outlook.get(&id) else {
+            return false;
+        };
+        if current.expires_at <= now {
+            return false;
+        }
+        warnings.live.insert(id);
+        *unknown || current.due(now)
+    });
     warnings.covered.extend(
         rows.iter()
             .filter(|row| {
@@ -124,7 +150,7 @@ pub(super) async fn warnings(state: &AppState, rows: &[AttackRow]) -> Result<War
             })
             .map(|row| row.event_id),
     );
-    for (id, (row, _)) in holders {
+    for (id, (row, _, _)) in holders {
         let o = &outlook[&id];
         warnings.due.push(EndingWarning {
             mitigation_id: id,
@@ -132,6 +158,7 @@ pub(super) async fn warnings(state: &AppState, rows: &[AttackRow]) -> Result<War
             vector: row.vector.clone(),
             action: o.action,
             stop: o.decision.stop,
+            blocked: o.decision.blocked,
             closes_at: row.ingested_at.checked_add(age).unwrap_or(Timestamp::MAX),
         });
     }

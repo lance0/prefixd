@@ -3222,7 +3222,7 @@ impl RepositoryTrait for Repository {
         &self,
         settings: &crate::config::Settings,
         now: Timestamp,
-        ids: Option<&[Uuid]>,
+        ids: &[Uuid],
     ) -> Result<(Vec<AttackEvent>, Vec<Mitigation>)> {
         let mut db = self.bounded_read_connection().await?;
         let bans = Self::linked_bans(&mut db, settings, now, ids, None).await?;
@@ -3234,7 +3234,7 @@ impl RepositoryTrait for Repository {
                 FROM mitigations WHERE pop = $1 AND mitigation_id = ANY($2)
              )
              SELECT m.* FROM mitigations m WHERE pop = $1 AND status IN ('active','escalated')
-               AND ($2::uuid[] IS NULL OR m.scope_hash IN (SELECT scope_hash FROM wanted)
+               AND (m.scope_hash IN (SELECT scope_hash FROM wanted)
                     OR m.match_json::jsonb->>'dst_prefix' IN (SELECT dst FROM wanted))",
         )
         .bind(&settings.pop)

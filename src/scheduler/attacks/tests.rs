@@ -21,7 +21,9 @@ use uuid::Uuid;
 mod age;
 mod ending;
 mod ending_life;
+mod ending_races;
 use ending::*;
+use ending_races::changing_rules_do_not_silence_other_attacks;
 mod renewal;
 mod renewal_boundaries;
 mod renewal_lease;
@@ -1349,7 +1351,7 @@ async fn an_unknown_attack_alerts_before_its_rule_ends(db: Db) {
     assert!(
         alerts[0]
             .message
-            .contains(&until.strftime("%Y-%m-%d %H:%M:%S%.f UTC").to_string())
+            .contains(&until.strftime("%Y-%m-%d %H:%M:%S UTC").to_string())
     );
     w.advance(1);
     db.fail_answers(true).await;
@@ -1874,6 +1876,7 @@ on_both!(
     the_stored_answer_decides_the_state,
     an_unknown_attack_alerts_before_its_rule_ends,
     detail_explains_every_renewal_block,
+    changing_rules_do_not_silence_other_attacks,
     detail_reads_all_holders_without_a_lifecycle_lock,
     partial_refusal_never_duplicates_an_ending,
     an_expired_or_withdrawing_rule_is_not_live,

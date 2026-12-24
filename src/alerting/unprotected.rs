@@ -28,6 +28,19 @@ pub(crate) struct UnprotectedWindow {
 }
 
 impl UnprotectedWindow {
+    // A due ending can temporarily suppress a partial or unknown attack.
+    // Only closing the attack should forget the notification.
+    pub(crate) fn open_ids(&self, rows: &[AttackRow]) -> HashSet<Uuid> {
+        if self.told.is_empty() {
+            return HashSet::new();
+        }
+        rows.iter().map(|row| row.event_id).collect()
+    }
+
+    pub(crate) fn retain_open(&mut self, open: &HashSet<Uuid>) {
+        self.told.retain(|(id, _)| open.contains(id));
+    }
+
     /// Called only after a complete pass.
     pub(crate) fn notify(
         &mut self,
@@ -54,8 +67,6 @@ impl UnprotectedWindow {
         mut customers: HashMap<Option<String>, Vec<AttackRow>>,
     ) -> Vec<(Option<String>, Vec<AttackRow>)> {
         let at = Instant::now();
-        let open: HashSet<Uuid> = customers.values().flatten().map(|a| a.event_id).collect();
-        self.told.retain(|(id, _)| open.contains(id));
         self.sent.retain(|_, sent| at.duration_since(*sent) < QUIET);
 
         for attacks in customers.values_mut() {
@@ -141,6 +152,9 @@ fn problem(attack: &AttackRow) -> String {
         .map(|reason| format!(" ({})", clip(reason)))
         .unwrap_or_default();
     match attack.coverage() {
+        AttackCoverage::Unknown if attack.rules_live > 0 => {
+            format!("no answer was stored for this ban; check its live rules{reason}")
+        }
         AttackCoverage::Unknown => {
             format!("no answer was stored for this ban, and it has no rule{reason}")
         }

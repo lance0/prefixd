@@ -38,7 +38,7 @@ impl Repository {
         }
         Ok((
             now,
-            Self::linked_bans(&mut db, settings, now, Some(&ids), Some(&windows.sources)).await?,
+            Self::linked_bans(&mut db, settings, now, &ids, Some(&windows.sources)).await?,
         ))
     }
 
@@ -46,7 +46,7 @@ impl Repository {
         db: &mut ReadConnection,
         settings: &crate::config::Settings,
         now: Timestamp,
-        ids: Option<&[Uuid]>,
+        ids: &[Uuid],
         sources: Option<&[String]>,
     ) -> Result<Vec<AttackEvent>> {
         // PostgreSQL prices the correlated unban probe for every attack,
@@ -68,8 +68,7 @@ impl Repository {
                     e.ban_admission_pop, e.attack_mode
              FROM events e WHERE e.ban_admission_pop = $1 AND e.attack_mode = $2
                AND e.action = 'ban' AND e.outcome IN ('mitigated','extended','dry_run')
-               AND cardinality(e.outcome_mitigation_ids) > 0
-               AND ($4::uuid[] IS NULL OR e.outcome_mitigation_ids && $4)
+               AND e.outcome_mitigation_ids && $4
                AND ($5::text[] IS NULL OR e.source = ANY($5)) AND ",
             open_attack_sql!("$3")
         ))

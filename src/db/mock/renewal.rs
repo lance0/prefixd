@@ -70,7 +70,7 @@ impl MockRepository {
         }
         Ok((
             now,
-            self.linked_bans(settings, now, Some(&ids), Some(&windows.sources)),
+            self.linked_bans(settings, now, &ids, Some(&windows.sources)),
         ))
     }
 
@@ -78,7 +78,7 @@ impl MockRepository {
         &self,
         settings: &crate::config::Settings,
         now: Timestamp,
-        ids: Option<&HashSet<Uuid>>,
+        ids: &HashSet<Uuid>,
         sources: Option<&[String]>,
     ) -> Vec<AttackEvent> {
         let events = self.events.lock().unwrap();
@@ -90,7 +90,7 @@ impl MockRepository {
                 e.outcome
                     .outcome_mitigation_ids
                     .iter()
-                    .any(|id| ids.is_none_or(|ids| ids.contains(id)))
+                    .any(|id| ids.contains(id))
             })
             .cloned()
             .collect()

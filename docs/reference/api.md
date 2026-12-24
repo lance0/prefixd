@@ -1581,7 +1581,9 @@ Authorization: Bearer <token>
 Returns one stored event and its local [attack](#open-attacks) as a single JSON
 object with the same fields as an item of `GET /v1/events`'s `events` array.
 `id` is the controller-assigned event UUID, not the detector's external ID.
-Viewers can read it. An unknown UUID returns `404`. The list response is
+Viewers can read it. A malformed UUID returns `400`, an unknown UUID `404`.
+If a live rule changes between the attack and deadline reads, prefixd reads
+both again once and returns `503` if they still disagree. The list response is
 unchanged; only this detail adds `automatic_stop_at` and optional
 `renewal_blocked_reason` to each entry of `attack.rules[]`.
 

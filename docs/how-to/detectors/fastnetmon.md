@@ -802,7 +802,7 @@ FastNetMon reports an attack once and stays silent until its unban, so without
 renewal a rule ends at its TTL while the attack may go on. With
 [`reports_end: true`](../../reference/configuration.md#open-attacks) for
 `fastnetmon`, prefixd shows the attack as open until the unban, renews a
-qualifying live FlowSpec rule at half TTL up to its automatic stop, sends
+qualifying live FlowSpec rule at half TTL up to its automatic stop, schedules
 `attack.ending` 15 minutes before that stop, and sends `attack.unprotected`
 when it has no rule. FastNetMon does not need to repeat a ban to keep a rule
 alive. New installs have the setting; existing installs add it to the source in

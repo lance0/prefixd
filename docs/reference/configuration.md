@@ -764,9 +764,9 @@ seconds. An attack closes at the longer of the two, counted from the time the
 controller received the ban. Each action's own age limits its rule's automatic
 stop and the deadline at [ban admission](api.md#interrupted-ban-retries),
 counted from the receipt time of the attack that holds it. Renewal never passes
-that stop, and
-`attack.ending` warns 15 minutes before it, or immediately for an unknown attack
-with a live rule. With the default ages a police rule warns at 5:45 hours and
+that stop. `attack.ending` is due 15 minutes before it, or immediately for
+an unknown attack with a live rule. Each pass queues up to eight endings,
+earliest first. With the default ages a police rule warns at 5:45 hours and
 ends with its attack at 6:00; a discard rule warns at 45 minutes, ends at 1
 hour, and its attack stays open to 6 hours. Lowering the age does not shorten a
 rule already installed, but it moves the automatic stop that renewal is held

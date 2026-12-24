@@ -527,9 +527,10 @@ lifetime cap; other rules keep their TTL. An unban that closes a stored attack
 also stops an unfinished ban from creating a rule on retry, even if the
 detector sent a different ID for the unban or none. `GET /v1/events/{id}` and
 `prefixdctl events show` show each live rule's automatic stop and any reason
-renewal is blocked. `attack.ending` warns 15 minutes before the automatic stop,
-or on the next complete pass for an unknown attack with a live rule; a new stop
-warns again, and an unchanged stop does not. The event detail's two fields are
+renewal is blocked. `attack.ending` is due 15 minutes before the automatic stop,
+or immediately for an unknown attack with a live rule. A pass queues up to eight
+endings, earliest first. Without an ending subscriber, partly refused and unknown
+attacks still get `attack.unprotected`. The event detail's two fields are
 additive for API clients; list responses are unchanged.
 
 **Migration.** Migration 035 adds two nullable columns and one partial index to

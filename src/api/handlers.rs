@@ -4768,38 +4768,43 @@ pub async fn get_event(
         .await?
         .pop()
         .ok_or_else(|| AppError(PrefixdError::NotFound("event not found".into())))?;
-    let attack = match attack_views(&state, Some(&[id])).await?.remove(&id) {
-        None => None,
-        Some(view) => {
-            let ids: Vec<_> = view.rules.iter().map(|r| r.mitigation_id).collect();
-            let outlook =
-                crate::scheduler::rule_outlook(&state, state.clock.now(), Some(&ids)).await?;
-            let rules = view
-                .rules
-                .into_iter()
-                .map(|rule| {
-                    let decision = crate::scheduler::for_rule(&outlook, &rule)?.decision;
-                    Ok(DetailedRule {
-                        rule,
-                        automatic_stop_at: decision.stop,
-                        renewal_blocked_reason: decision.blocked,
-                    })
+    for _ in 0..2 {
+        let Some(view) = attack_views(&state, Some(&[id])).await?.remove(&id) else {
+            return Ok(Json(DetailedEvent {
+                event,
+                attack: None,
+            }));
+        };
+        let ids: Vec<_> = view.rules.iter().map(|r| r.mitigation_id).collect();
+        let outlook = crate::scheduler::rule_outlook(&state, ids).await?;
+        let rules = view
+            .rules
+            .into_iter()
+            .map(|rule| {
+                let decision = crate::scheduler::for_rule(&outlook, &rule)?.decision;
+                Some(DetailedRule {
+                    rule,
+                    automatic_stop_at: decision.stop,
+                    renewal_blocked_reason: decision.blocked,
                 })
-                .collect::<crate::error::Result<_>>()?;
-            Some(AttackView {
-                state: view.state,
-                coverage: view.coverage,
-                rules_refused: view.rules_refused,
-                rules_live: view.rules_live,
-                rule_expires_at: view.rule_expires_at,
-                rules,
-                closes_at: view.closes_at,
-                ended_at: view.ended_at,
-                ended_by: view.ended_by,
             })
-        }
-    };
-    Ok(Json(DetailedEvent { event, attack }))
+            .collect::<Option<Vec<_>>>();
+        // Only a changed link retries. Storage errors propagate directly.
+        let Some(rules) = rules else { continue };
+        let attack = Some(AttackView {
+            state: view.state,
+            coverage: view.coverage,
+            rules_refused: view.rules_refused,
+            rules_live: view.rules_live,
+            rule_expires_at: view.rule_expires_at,
+            rules,
+            closes_at: view.closes_at,
+            ended_at: view.ended_at,
+            ended_by: view.ended_by,
+        });
+        return Ok(Json(DetailedEvent { event, attack }));
+    }
+    Err(AppError(PrefixdError::StorageUnavailable))
 }
 
 /// The attacks that `events` opened, or with `None` every open one.

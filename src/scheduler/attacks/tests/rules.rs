@@ -129,16 +129,21 @@ pub(super) async fn live_rules_cap_details_not_count(db: Db) {
         attack["rules"],
         json!(rules[..20].iter().map(detail).collect::<Vec<_>>())
     );
-    w.pass(&mut AttackWindow::default()).await;
-    let warned: HashSet<_> = w
-        .attack_alerts()
-        .await
-        .into_iter()
-        .filter(|a| a.event_type == AlertEventType::AttackEnding)
-        .map(|a| a.mitigation_id.unwrap())
-        .collect();
-    assert_eq!(
-        warned,
-        rules.iter().map(|r| r.mitigation_id.to_string()).collect()
-    );
+    let mut window = AttackWindow::default();
+    for (batch, remaining) in rules.chunks(8).zip([13, 5, 0]) {
+        w.pass(&mut window).await;
+        let alerts = w.attack_alerts().await;
+        assert_eq!(alerts.len(), batch.len());
+        for (alert, rule) in alerts.iter().zip(batch) {
+            assert_eq!(alert.event_type, AlertEventType::AttackEnding);
+            assert_eq!(alert.mitigation_id, Some(rule.mitigation_id.to_string()));
+            if remaining == 0 {
+                assert!(!alert.message.contains("more rules"));
+            } else {
+                assert!(alert.message.contains(&format!("{remaining} more rules")));
+            }
+        }
+    }
+    w.pass(&mut window).await;
+    assert!(w.attack_alerts().await.is_empty());
 }

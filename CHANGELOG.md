@@ -418,11 +418,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[See when an open attack's protection will stop](docs/reference/api.md#get-event).**
   `GET /v1/events/{id}` and `prefixdctl events show` show each live rule's
   `automatic_stop_at` in UTC and `renewal_blocked_reason` when renewal is
-  blocked. The new `attack.ending` warning names the exact automatic stop 15
-  minutes before it, or on the next complete pass for an unknown attack with a
-  live rule. It sends one message per POP, rule and end, never grouped, and
-  never together with `attack.unprotected` for the same attack in the same
-  state. A detector that still sees an attack after its maximum age must report
+  blocked. The new `attack.ending` warning gives the stop in UTC, the reason
+  and what to do. Each pass queues unprotected summaries first, then up to
+  eight endings, earliest first. If no destination subscribes to endings,
+  partly refused and unknown attacks still get `attack.unprotected`.
+  A detector that still sees an attack after its maximum age must report
   it under a fresh ID, or a person creates the rule by hand. Add `attack.ending`
   to explicit alert `events` lists.
 - **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**

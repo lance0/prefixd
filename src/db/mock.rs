@@ -1994,7 +1994,7 @@ impl RepositoryTrait for MockRepository {
         &self,
         settings: &crate::config::Settings,
         now: Timestamp,
-        ids: Option<&[Uuid]>,
+        ids: &[Uuid],
     ) -> Result<(Vec<AttackEvent>, Vec<Mitigation>)> {
         if self
             .fail_attack_reads
@@ -2005,8 +2005,8 @@ impl RepositoryTrait for MockRepository {
         let active = self
             .active_mitigation_inventory(Some(&settings.pop))
             .await?;
-        let ids = ids.map(|ids| ids.iter().copied().collect());
-        Ok((self.linked_bans(settings, now, ids.as_ref(), None), active))
+        let ids = ids.iter().copied().collect();
+        Ok((self.linked_bans(settings, now, &ids, None), active))
     }
 
     async fn renew_rules(

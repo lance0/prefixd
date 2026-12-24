@@ -3,6 +3,7 @@ use crate::domain::ActionType;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -15,6 +16,7 @@ pub(crate) struct EndingWarning {
     pub action: ActionType,
     /// The rule's automatic stop.
     pub stop: Timestamp,
+    pub blocked: Option<crate::domain::RenewalBlockedReason>,
     /// When the attack closes if no end arrives.
     pub closes_at: Timestamp,
 }
@@ -34,7 +36,7 @@ impl EndingWindow {
         alerting: &Arc<AlertingService>,
         pop: &str,
         dry_run: bool,
-        warnings: Vec<EndingWarning>,
+        mut warnings: Vec<EndingWarning>,
         live: &HashSet<Uuid>,
     ) {
         self.told.retain(|id, _| live.contains(id));
@@ -42,13 +44,23 @@ impl EndingWindow {
         if !alerting.has_any_recipient(&AlertEventType::AttackEnding) {
             return;
         }
+        const LIMIT: usize = 8;
+        warnings.retain(|w| {
+            live.contains(&w.mitigation_id) && self.told.get(&w.mitigation_id) != Some(&w.stop)
+        });
+        let urgency = |w: &EndingWarning| (w.stop, w.mitigation_id);
+        let more = warnings.len().saturating_sub(LIMIT);
+        if more > 0 {
+            warnings.select_nth_unstable_by_key(LIMIT, urgency);
+            warnings.truncate(LIMIT);
+        }
+        warnings.sort_unstable_by_key(urgency);
         for warning in warnings {
-            if !live.contains(&warning.mitigation_id)
-                || self.told.get(&warning.mitigation_id) == Some(&warning.stop)
-            {
-                continue;
+            let mut alert = warning_alert(pop, &warning).mark_dry_run(dry_run);
+            if more > 0 {
+                let noun = if more == 1 { "rule is" } else { "rules are" };
+                write!(alert.message, "\n{more} more {noun} close to automatic stop at this POP; check live rules in Rules and open attack details in Reports.").unwrap();
             }
-            let alert = warning_alert(pop, &warning).mark_dry_run(dry_run);
             // Mark only after a destination took it into its queue. A full
             // queue leaves it for the next pass.
             if alerting.notify(alert) {
@@ -58,26 +70,55 @@ impl EndingWindow {
     }
 }
 
+fn blocked_remedy(reason: crate::domain::RenewalBlockedReason) -> &'static str {
+    use crate::domain::RenewalBlockedReason::*;
+    match reason {
+        LimitReached => {
+            "The rule has reached its renewal limit. Create the rule by hand for longer protection."
+        }
+        Blackhole => {
+            "Blackhole rules are not renewed. Create the rule by hand if protection is still needed."
+        }
+        WithdrawalWaiting => {
+            "An unban is waiting for its hold deadline. Check the withdrawal before creating a manual rule."
+        }
+        Paused => "Automation is paused. Resume automation if protection is still needed.",
+        Safelisted => {
+            "The address is on the safelist. Check the safelist entry before removing it."
+        }
+        OwnershipConflict => {
+            "Rule ownership is in conflict. Resolve the conflict so one rule owns the match."
+        }
+        PolicyChanged => {
+            "Current policy no longer selects this rule. Check the playbook and inventory."
+        }
+        NoRenewingAttack => {
+            "No open attack can renew this rule. Check the detector or create the rule by hand for longer protection."
+        }
+    }
+}
+
 fn warning_alert(pop: &str, warning: &EndingWarning) -> Alert {
-    let ending = if warning.closes_at <= warning.stop {
-        format!(
-            "The attack closes at {}; after that time prefixd treats the attack as over and sends no further alert. If the detector still sees the attack after that time, it must report the attack under a fresh event ID or a person must create the rule by hand for longer protection.",
-            utc(warning.closes_at)
-        )
-    } else {
-        format!(
-            "The attack stays open without a rule after {} and closes at {}. Check that the detector still sees the attack and create the rule by hand for longer protection.",
-            utc(warning.stop),
-            utc(warning.closes_at)
-        )
-    };
-    let message = format!(
-        "Mitigation for {} ({}) at {pop}: {}, automatic stop {}.\n{ending}",
+    let stop = utc(warning.stop);
+    let closes = utc(warning.closes_at);
+    let mut message = format!(
+        "Mitigation for {} ({}) at {pop}: {}, automatic stop {stop}.\n",
         warning.victim_ip,
         clip(&warning.vector),
         warning.action,
-        utc(warning.stop)
     );
+    let advice = if warning.closes_at <= warning.stop {
+        write!(message, "The attack closes at {closes}; after that time prefixd treats the attack as over and sends no further alert. ").unwrap();
+        "If the detector still sees the attack after that time, it must report the attack under a fresh event ID or a person must create the rule by hand for longer protection."
+    } else {
+        write!(
+            message,
+            "The attack stays open without a rule after {stop} and closes at {closes}. "
+        )
+        .unwrap();
+        "Check that the detector still sees the attack and create the rule by hand for longer protection."
+    };
+    message.push_str(warning.blocked.map_or(advice, blocked_remedy));
     let hash = Sha256::new()
         .chain_update(pop)
         .chain_update([0])
@@ -101,7 +142,7 @@ fn warning_alert(pop: &str, warning: &EndingWarning) -> Alert {
 }
 
 fn utc(at: Timestamp) -> impl std::fmt::Display {
-    at.strftime("%Y-%m-%d %H:%M:%S%.f UTC")
+    at.strftime("%Y-%m-%d %H:%M:%S UTC")
 }
 
 /// Detector text has no useful length of its own; one line always fits.
@@ -127,6 +168,7 @@ mod tests {
             action: ActionType::Police,
             stop: at(stop),
             closes_at: at(closes_at),
+            blocked: None,
         }
     }
 
@@ -241,18 +283,99 @@ mod tests {
     }
 
     #[test]
+    fn every_blocked_reason_says_why_and_gives_an_action_that_fits() {
+        use crate::domain::RenewalBlockedReason::*;
+        for (reason, phrase, action) in [
+            (Blackhole, "Blackhole", "by hand"),
+            (WithdrawalWaiting, "unban", "Check the withdrawal"),
+            (Paused, "paused", "Resume automation"),
+            (Safelisted, "safelist", "Check the safelist entry"),
+            (OwnershipConflict, "ownership", "Resolve the conflict"),
+            (PolicyChanged, "policy", "playbook and inventory"),
+            (NoRenewingAttack, "No open attack", "Check the detector"),
+            (LimitReached, "renewal limit", "by hand"),
+        ] {
+            for closes_at in ["2026-01-01T05:50:00Z", "2026-01-01T07:00:00Z"] {
+                let mut w = warning(1, "2026-01-01T06:00:00Z", closes_at);
+                w.blocked = Some(reason);
+                let message = warning_alert("iad1", &w).message;
+                assert!(
+                    message.contains(phrase) && message.contains(action),
+                    "{message}"
+                );
+            }
+        }
+        // A pause names the pause and never asks about the detector.
+        let mut paused = warning(1, "2026-01-01T06:00:00Z", "2026-01-01T07:00:00Z");
+        paused.blocked = Some(Paused);
+        let message = warning_alert("iad1", &paused).message;
+        assert!(message.contains("Automation is paused."));
+        assert!(message.contains("Resume automation if protection is still needed."));
+        assert!(!message.contains("detector"));
+    }
+
+    #[test]
+    fn text_has_whole_seconds_while_the_key_keeps_the_exact_stop() {
+        let w = warning(
+            7,
+            "2026-01-01T06:00:00.123456Z",
+            "2026-01-01T05:50:00.987654Z",
+        );
+        let alert = warning_alert("iad1", &w);
+        assert!(
+            alert
+                .message
+                .contains("automatic stop 2026-01-01 06:00:00 UTC.")
+        );
+        assert!(alert.message.contains("closes at 2026-01-01 05:50:00 UTC;"));
+        assert!(!alert.message.contains(".123456"));
+        assert!(!alert.message.contains(".987654"));
+
+        // Same POP and rule, another exact stop in the same second: same text,
+        // another key.
+        let next = warning(
+            7,
+            "2026-01-01T06:00:00.123457Z",
+            "2026-01-01T05:50:00.987654Z",
+        );
+        let other = warning_alert("iad1", &next);
+        assert_eq!(alert.message, other.message);
+        assert_ne!(alert.incident_id, other.incident_id);
+        assert_eq!(
+            warning_alert("iad1", &w).incident_id,
+            alert.incident_id,
+            "the same exact stop keeps its key"
+        );
+    }
+
+    #[test]
     fn all_seven_destinations_render_the_same_fields_and_remedy() {
-        for (closes_at, wording) in [
+        use crate::domain::RenewalBlockedReason::*;
+        for (closes_at, wording, blocked, phrase, action) in [
             (
                 "2026-01-01T05:50:00Z",
                 "prefixd treats the attack as over and sends no further alert",
+                Some(Paused),
+                "Automation is paused.",
+                "Resume automation if protection is still needed.",
             ),
             (
                 "2026-01-01T07:00:00Z",
                 "The attack stays open without a rule",
+                Some(Safelisted),
+                "The address is on the safelist.",
+                "Check the safelist entry before removing it.",
+            ),
+            (
+                "2026-01-01T07:00:00Z",
+                "The attack stays open without a rule",
+                None,
+                "",
+                "create the rule by hand",
             ),
         ] {
-            let w = warning(1, "2026-01-01T06:00:00Z", closes_at);
+            let mut w = warning(1, "2026-01-01T06:00:00Z", closes_at);
+            w.blocked = blocked;
             let alert = warning_alert("iad1", &w);
             let incident = alert.incident_id.clone().unwrap();
             let generic_body = serde_json::to_value(&alert).unwrap();
@@ -281,9 +404,12 @@ mod tests {
                     "iad1",
                     "2026-01-01 06:00:00 UTC",
                     wording,
-                    "create the rule by hand",
+                    phrase,
+                    action,
                 ] {
-                    assert!(payload.contains(needle), "{needle}: {payload}");
+                    if !needle.is_empty() {
+                        assert!(payload.contains(needle), "{needle}: {payload}");
+                    }
                 }
             }
             for key in ["victim_ip", "vector", "action_type", "pop", "incident_id"] {

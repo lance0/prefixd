@@ -21,6 +21,11 @@ use crate::{fence::Turn, state::AppState};
 use ending::AttackWindow;
 pub(crate) use ending::{for_rule, rule_outlook};
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static BEFORE_OUTLOOK: Arc<crate::db::MockPause>;
+}
+
 const PERIOD: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a setting change waits for its ends, COMMIT included.
@@ -205,20 +210,25 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut AttackWindow) -> Vec<A
     }
     let alerting = state.alerting.read().await.value.clone();
     use crate::alerting::AlertEventType;
-    if !alerting.has_any_recipient(&AlertEventType::AttackEnding)
-        && !alerting.has_any_recipient(&AlertEventType::AttackUnprotected)
-    {
+    let endings = alerting.has_any_recipient(&AlertEventType::AttackEnding);
+    let unprotected = alerting.has_any_recipient(&AlertEventType::AttackUnprotected);
+    if !endings && !unprotected {
         return ends;
     }
-    let warnings = match ending::warnings(state, &rows).await {
-        Ok(warnings) => warnings,
-        Err(error) => {
-            tracing::warn!(%error, "open attack rule deadlines unavailable; skipping alerts");
-            return ends;
+    let warnings = if endings {
+        match ending::warnings(state, &rows).await {
+            Ok(warnings) => warnings,
+            Err(error) => {
+                tracing::warn!(%error, "open attack rule deadlines unavailable; skipping alerts");
+                return ends;
+            }
         }
+    } else {
+        ending::Warnings::default()
     };
     let mut customers: HashMap<_, Vec<_>> = HashMap::new();
-    {
+    let open = window.unprotected.open_ids(&rows);
+    if unprotected {
         let inventory = state.inventory.read().await;
         for row in rows
             .into_iter()
@@ -236,19 +246,22 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut AttackWindow) -> Vec<A
         }
     }
     if turn.ensure().is_ok() {
-        window.ending.notify(
-            &alerting,
-            &state.settings.pop,
-            state.is_dry_run(),
-            warnings.due,
-            &warnings.live,
-        );
+        window.unprotected.retain_open(&open);
         window.unprotected.notify(
             &alerting,
             &state.settings.pop,
             state.is_dry_run(),
             customers,
         );
+        if endings {
+            window.ending.notify(
+                &alerting,
+                &state.settings.pop,
+                state.is_dry_run(),
+                warnings.due,
+                &warnings.live,
+            );
+        }
     }
     ends
 }

@@ -79,7 +79,7 @@ fn unprotected(alerts: &[Alert]) -> Vec<&Alert> {
 }
 
 fn utc(at: Timestamp) -> String {
-    at.strftime("%Y-%m-%d %H:%M:%S%.f UTC").to_string()
+    at.strftime("%Y-%m-%d %H:%M:%S UTC").to_string()
 }
 
 fn check_warning(alert: &Alert, stop: Timestamp, closes_at: Timestamp, action: &str) {

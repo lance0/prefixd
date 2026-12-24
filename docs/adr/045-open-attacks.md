@@ -428,8 +428,17 @@ an error can be followed by a success.
 
 | Alert | Sent |
 | --- | --- |
-| `attack.ending`, warning (slice 2) | For an open attack, 15 minutes before the rule's automatic stop, or at once if less time remains. If nothing extends the rule, use the timing below. An `unknown` attack with a live rule warns on the next successful pass regardless of time. One message per rule and warning deadline, never grouped, with the exact end time and what a person can do |
+| `attack.ending`, warning (slice 2) | Due 15 minutes before the automatic stop, or at once if less time remains. If nothing extends the rule, use the timing below. An `unknown` attack with a live rule is due immediately. One message per rule and stop, never grouped. Text gives UTC to whole seconds, any reason renewal is blocked and what to do. The incident key uses the exact stop |
 | `attack.unprotected`, warning | When an attack becomes `none`, or opens with a rule refused by quota, rate, another owner or the speaker, or is `unknown` without a live rule. Not for a person's withdrawal, a missing playbook or a missing corroboration; `event.not_owned` covers inventory. Never sent together with `attack.ending` for the same attack in the same state, also for a partly refused ban; when the last rule then ends while the attack is open, `attack.unprotected` follows |
+
+Each pass queues unprotected summaries first, then at most eight unsent
+endings ordered by stop and rule ID. Each message names the remaining count
+when more are due. A due ending suppresses the summary for that attack only
+if at least one destination subscribes to endings. This choice applies to
+all destinations. Suppression does not forget a previous summary. With no
+ending subscriber, skip the outlook read. With one, use its current action
+and deadline, skipping only rules that disappeared. A failed read still
+suppresses the entire pass. Detail retries inconsistent reads once before `503`.
 
 For a blackhole or any other rule that nothing extends, warn on the first
 pass at or after both `expires_at - 900 seconds` and the midpoint between

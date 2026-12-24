@@ -91,6 +91,10 @@ pub(super) async fn detail_reads_all_holders_without_a_lifecycle_lock(db: Db) {
     w.advance(10);
     w.event(ban("last")).await;
     let before = w.rules().await;
+    assert_eq!(
+        w.call("GET", "/v1/events/not-a-uuid", Value::Null).await.0,
+        StatusCode::BAD_REQUEST
+    );
     let _guard = w.state.mitigation_lock.lock().await;
     let first = tokio::time::timeout(Duration::from_secs(5), rule(&w, "first"))
         .await
@@ -138,6 +142,183 @@ pub(super) async fn partial_refusal_never_duplicates_an_ending(db: Db) {
     let loss = w.attack_alerts().await;
     assert_eq!(loss.len(), 1);
     assert_eq!(loss[0].event_type, AlertEventType::AttackUnprotected);
+}
+
+#[tokio::test]
+async fn unprotected_only_filters_skip_outlook_and_keep_partial_and_unknown_alerts() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    for unknown in [false, true] {
+        let db = Db::mock();
+        let w = World::new(&db, |s| {
+            alerting(s);
+            s.alerting.events = vec![AlertEventType::AttackUnprotected];
+            s.quotas.max_active_per_customer = 1;
+            s.guardrails.max_lifetime_seconds = Some(600);
+        });
+        if unknown {
+            db.fail_answers(true).await;
+            w.event(ban("unknown")).await;
+        } else {
+            w.event(pair("partial")).await;
+        }
+        // An outlook read would fail. The legacy summary needs only the
+        // original attack read, even in the last 15 minutes.
+        let Db::Mock(repo) = &db else { unreachable!() };
+        repo.fail_active_reads.store(true, SeqCst);
+        w.pass(&mut AttackWindow::default()).await;
+        let alerts = w.attack_alerts().await;
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].event_type, AlertEventType::AttackUnprotected);
+        assert!(alerts[0].message.contains(if unknown {
+            "check its live rules"
+        } else {
+            "some rules were refused"
+        }));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partial_attack_stays_told_while_an_ending_suppresses_it() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let w = World::new(&Db::mock(), |s| {
+        alerting(s);
+        s.quotas.max_active_per_customer = 1;
+    });
+    w.event(pair("partial")).await;
+    let mut window = AttackWindow::default();
+    w.pass(&mut window).await;
+    assert_eq!(
+        w.attack_alerts().await[0].event_type,
+        AlertEventType::AttackUnprotected
+    );
+    w.advance(151);
+    for op in ["pause", "resume"] {
+        assert_eq!(
+            w.call(
+                "POST",
+                &format!("/v1/automation/{op}"),
+                json!({"reason":"maintenance"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        tokio::time::advance(Duration::from_secs(301)).await;
+        w.pass(&mut window).await;
+        let alerts = w.attack_alerts().await;
+        if op == "pause" {
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].event_type, AlertEventType::AttackEnding);
+            assert!(alerts[0].message.contains("Automation is paused."));
+        } else {
+            assert!(alerts.is_empty(), "{alerts:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_unknown_rules_need_an_outlook_before_the_last_fifteen_minutes() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let db = Db::mock();
+    let w = World::with_playbooks(
+        &db,
+        &PLAYBOOKS.replace("ttl_seconds: 120", "ttl_seconds: 1800"),
+        alerting,
+    );
+    assert_eq!(w.event(ban("far")).await.0, StatusCode::ACCEPTED);
+    db.fail_bans(true).await;
+    assert!(
+        w.event(ban_for("loose", "203.0.113.11"))
+            .await
+            .0
+            .is_server_error()
+    );
+    db.fail_bans(false).await;
+    let Db::Mock(repo) = &db else { unreachable!() };
+    repo.fail_active_reads.store(true, SeqCst);
+    let mut window = AttackWindow::default();
+    w.pass(&mut window).await;
+    assert_eq!(w.alerts().await.len(), 1);
+    repo.fail_active_reads.store(false, SeqCst);
+    db.fail_answers(true).await;
+    w.event(ban_for("unknown", "203.0.113.12")).await;
+    w.pass(&mut window).await;
+    let alerts = w.attack_alerts().await;
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].event_type, AlertEventType::AttackEnding);
+    assert_eq!(alerts[0].victim_ip.as_deref(), Some("203.0.113.12"));
+}
+
+#[tokio::test]
+async fn a_thousand_endings_leave_room_for_other_alerts() {
+    use super::renewal_load::{all_rules, controller_on, seed_mock};
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let repo = Arc::new(MockRepository::new());
+    let w = controller_on(&Db::Mock(repo.clone()), 60).await;
+    seed_mock(&repo, &w, 1001, 60).await;
+    let mut rules = all_rules(&w, 1001).await;
+    let mut gone = rules.pop().unwrap();
+    gone.expires_at = w.clock.now();
+    repo.update_mitigation(&gone).await.unwrap();
+    // Interleave two stops in reverse ID order so neither stop nor ID
+    // ordering alone can pick the right eight.
+    rules.sort_unstable_by_key(|r| r.mitigation_id);
+    for rule in rules.iter_mut().rev().take(12) {
+        rule.expires_at -= SignedDuration::from_secs(1);
+        repo.update_mitigation(rule).await.unwrap();
+    }
+    rules.sort_unstable_by_key(|r| (r.expires_at, r.mitigation_id));
+    assert_eq!(
+        w.call(
+            "POST",
+            "/v1/automation/pause",
+            json!({"reason":"maintenance"})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    w.advance(16);
+    let service = crate::alerting::AlertingService::new(serde_json::from_value(json!({"destinations":[{"type":"generic","url":"http://127.0.0.1:9", "operations":true}]})).unwrap());
+    w.state.alerting.write().await.value = service.clone();
+    let mut window = AttackWindow::default();
+    for first in [0, 8] {
+        w.pass(&mut window).await;
+        let mut alerts = w.attack_alerts().await.into_iter();
+        if first == 0 {
+            assert_eq!(
+                alerts.next().unwrap().event_type,
+                AlertEventType::AttackUnprotected
+            );
+        }
+        assert_eq!(alerts.len(), 8);
+        for (alert, rule) in alerts.zip(&rules[first..]) {
+            assert_eq!(alert.mitigation_id, Some(rule.mitigation_id.to_string()));
+            assert!(
+                alert
+                    .message
+                    .contains(&format!("{} more rules", 992 - first)),
+                "{}",
+                alert.message
+            );
+        }
+        for kind in [
+            AlertEventType::MitigationCreated,
+            AlertEventType::OperationsDegraded,
+        ] {
+            let mut alert = Alert::test_alert();
+            alert.event_type = kind;
+            assert!(service.notify(alert));
+        }
+    }
 }
 
 #[tokio::test]

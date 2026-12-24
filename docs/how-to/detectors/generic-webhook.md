@@ -330,7 +330,7 @@ values (six hours from receipt by default). Without `reports_end`, prefixd shows
 no open attack; when the detector stops reporting without an end, the last rule
 expires at its playbook TTL.
 
-`attack.ending` warns 15 minutes before the automatic stop, or immediately for
+`attack.ending` is due 15 minutes before the automatic stop, or immediately for
 an `unknown` attack with a live rule. With the default ages that is 5:45 hours
 for a police rule and 45 minutes for a discard rule. A police rule and its
 attack close together at 6 hours, so the warning says no further alert will

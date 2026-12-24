@@ -566,12 +566,12 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<(Timestamp, Vec<AttackEvent>)>;
 
     /// All successful holders and competing active owners of the listed
-    /// rules, or of every rule for the open attack pass. No page limit.
+    /// rules. No page limit.
     async fn renewal_inputs(
         &self,
         settings: &crate::config::Settings,
         now: Timestamp,
-        ids: Option<&[Uuid]>,
+        ids: &[Uuid],
     ) -> Result<(Vec<AttackEvent>, Vec<Mitigation>)>;
 
     /// Recheck the locked rules and all their holders in one decision.
