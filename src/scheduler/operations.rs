@@ -752,6 +752,8 @@ impl IncidentEvaluator {
         // Read the watches after the wait above and before any write, so a
         // reset or a removed watch cannot act through an older read.
         let evidence = state.detector_watches.evidence(&state.fence, epoch);
+        // The wait must not count as health.
+        let now = Instant::now();
         self.judge_detectors(evidence.as_ref(), &mut signals);
         if let Err(error) = reread {
             // Write nothing, but this step's evidence still counts: an
