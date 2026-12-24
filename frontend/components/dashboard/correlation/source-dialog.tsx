@@ -126,7 +126,7 @@ export function SourceDialog({ name: known, saved, defaultWeight, existing, ...e
           )}
           <fieldset aria-describedby={`${id}-heartbeat-help`} className="space-y-3.5 border-t pt-3">
             <legend className="float-left mb-1 font-medium">Heartbeat</legend>
-            <p id={`${id}-heartbeat-help`} className="clear-both text-xs text-pretty text-muted-foreground">See when a detector stops calling in. This does not send alerts or change rules.</p>
+            <p id={`${id}-heartbeat-help`} className="clear-both text-xs text-pretty text-muted-foreground">Opens an incident when a detector stops calling in. This never changes rules.</p>
             {known ? <FieldError inDialog id={`${id}-watch-name`} message={errorOf("name")} /> : null}
             <div className="grid gap-3.5 @md:grid-cols-2">
               <TextField label="Longest gap (seconds)" number value={gap} error={errorOf("gap")} help="Allow 60 to 86400 seconds between beats. Leave blank to turn off the watch." onChange={setGap} />
@@ -135,7 +135,7 @@ export function SourceDialog({ name: known, saved, defaultWeight, existing, ...e
                   <Checkbox id={`${id}-traffic`} aria-describedby={`${id}-traffic-help${errorOf("traffic") ? ` ${id}-traffic-error` : ""}`} aria-invalid={errorOf("traffic") !== undefined} checked={traffic} disabled={editor.busy || gap.trim() === ""} onCheckedChange={(checked) => setTraffic(Boolean(checked))} />
                   <Label htmlFor={`${id}-traffic`} className="font-normal">Expects traffic counters</Label>
                 </div>
-                <p id={`${id}-traffic-help`} className="mt-1.5 text-xs text-pretty text-muted-foreground">Mark traffic stale if counters stop advancing for the same interval. Leave off for quiet links.</p>
+                <p id={`${id}-traffic-help`} className="mt-1.5 text-xs text-pretty text-muted-foreground">Opens an incident if counters stop advancing for the same interval. Leave off for quiet links.</p>
                 <FieldError inDialog id={`${id}-traffic`} message={errorOf("traffic")} />
               </div>
             </div>

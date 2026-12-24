@@ -8,9 +8,9 @@
 2. Remove `policy_profile` from every customer in `inventory.yaml`. [Customer policy profiles](#customer-policy-profiles)
 3. Stop detector inputs, queued retries and changes by operators, and let pending withdrawals finish. [Controller restart](#controller-restart)
 4. Record the active rules on every receiver. **Check that their lease and lifetime outlast a rehearsed restart**; the default lease leaves about 40 seconds, then rustbgpd removes the rules until the new controller restores them. [Controller restart](#controller-restart)
-5. Stop every controller that shares the database, then take a final backup off the database volume and verify it. [PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037)
-6. Start the new controller; it applies migrations 029 to 037 itself. [PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037)
-7. Confirm schema 37/37, health, rules and lease renewal. [Check the running schema version](#check-the-running-schema-version)
+5. Stop every controller that shares the database, then take a final backup off the database volume and verify it. [PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038)
+6. Start the new controller; it applies migrations 029 to 038 itself. [PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038)
+7. Confirm schema 38/38, health, rules and lease renewal. [Check the running schema version](#check-the-running-schema-version)
 8. Compare rules, deadlines and speaker routes on every receiver. [Lease re-adds and repairs](#lease-re-adds-and-repairs)
 9. Replace the dashboard, reload open tabs and install matching `prefixdctl`. [Update the clients](#update-the-clients)
 10. Start detector inputs again and check health and delivery. [Late detector reports](#late-detector-reports)
@@ -27,7 +27,7 @@
 | monitoring and alert rules | Update alert rules and log filters for health reasons, lease `estimate_lapsed`/`unknown`, `router_sessions`, timeout causes and read-abort counts. [Update monitoring](#update-monitoring), [Update lease state monitors](#update-lease-state-monitors) | After |
 | Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.89.1. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
 | GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; skip lease checks and verify namespace and routes. [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
-| several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037) | Before, during |
+| several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038) | Before, during |
 | blackhole playbooks | Review blackhole leasing and detector sources; startup and save refuse unsupported enforced blackhole playbooks. [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | Before |
 | PostgreSQL 14 or 15 | Move to 16 or 18 first. prefixd does not check the version and still starts. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
 | a connection pooler or a low `max_connections` | Allow four more connections per controller for searches and observations. [Update the API clients](#update-the-api-clients) | Before |
@@ -548,7 +548,7 @@ API clients; list responses are unchanged.
 and blocks all other reads and writes of `events` meanwhile. With one million
 events (558 MB) in memory on PostgreSQL 16 that took 0.2 seconds; from a slow
 disk, allow for reading the whole table. See
-[PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037).
+[PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
 
 **Cleanup.** If a job runs the
 [retention SQL](troubleshooting.md#database-growth), add its new last
@@ -583,7 +583,7 @@ not return the event detail fields.
 Migration 036 adds a nullable `direction` column to `observed_rules` under
 a brief exclusive table lock. It rewrites no rows. Older observations still
 use the stored event, if present, to match outgoing unbans. See
-[PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037).
+[PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
 
 ## Stored unban decisions and migration 037
 
@@ -614,13 +614,33 @@ another request changed meanwhile no longer answers `409`, and a rule that was
 added meanwhile is decided too.
 
 The migration is one-way, like the others in this release. See
-[PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037).
+[PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
+
+## Detector incidents and migration 038
+
+Migration 038 lets an [operational incident](alerting.md#when-a-detector-goes-silent)
+have the causes `detector_silent` and `detector_traffic_stale`. It replaces one
+check constraint on `operations_incidents` and changes no row; open incidents
+keep their ID. PostgreSQL reads the table once under a brief exclusive lock. It
+is a small table: resolved incidents are removed after 30 days.
+
+Only a source with `heartbeat_interval_seconds` can cause such an incident, so
+an upgrade without that setting changes nothing. With it, a missed heartbeat now
+sends `operations.degraded` to each destination with `operations: true`, also
+during an automation pause. Scripts that read `causes` from health detail, the
+WebSocket feed or a webhook must accept the two new values. While a watch waits
+for its first heartbeat, `operations` in health detail is `unknown` with the new
+reason `detector_waiting`. Upgrade the dashboard with the controller.
+
+The migration is one-way, like the others in this release: older binaries refuse
+schema 38, and their constraint would refuse the new causes. See
+[PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
 
 ### Observed rules and migration 034
 
 Migration 034 creates the empty `observed_rules` table and its indexes. It
 changes and locks no existing table. See
-[PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037).
+[PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
 
 The table stays empty until a playbook observes. Then prefixd
 [keeps up to 200,000 rows and 30 days](../reference/configuration.md#observe-a-playbook-before-enforcing-it)
@@ -629,11 +649,11 @@ for each POP, which takes up to about 400 MB.
 Check the server or pooler limit against the [combined connection budget](../reference/configuration.md#postgresql-connection-budget)
 before upgrading. Observations and audit searches use separate pools.
 
-## PostgreSQL migrations 029 to 037
+## PostgreSQL migrations 029 to 038
 
-All migrations from 029 through 037 run automatically when the new controller
-starts. They are one-way and move the database to schema 37; older binaries
-refuse schema 37. Freeze detector inputs and retries, stop every controller
+All migrations from 029 through 038 run automatically when the new controller
+starts. They are one-way and move the database to schema 38; older binaries
+refuse schema 38. Freeze detector inputs and retries, stop every controller
 that shares the database, including standbys, take and verify a final backup,
 and upgrade all controllers together. If a migration fails or must be undone,
 go back only by restoring that backup with the
@@ -642,14 +662,14 @@ restore can revive withdrawn rules and lose pauses, consumed event IDs and
 revoked tokens.
 
 Migrations 030 (`events`), 032 (`mitigations`), 033 (`signal_groups`), 035 and
-037 (`events` again) and 036 (`observed_rules`) take a brief `ACCESS EXCLUSIVE`
-lock on existing tables; 035 also reads `events` once to build its partial
+037 (`events` again), 036 (`observed_rules`) and 038 (`operations_incidents`)
+take a brief `ACCESS EXCLUSIVE` lock on existing tables; 035 also reads `events` once to build its partial
 index. Migration 029 adds tables and reads `speaker_pop_bindings` without
 locking `events` or `mitigations`; 031 and 034 create new tables. Each migration
 waits at most 2 seconds per lock attempt and retries up to five times with
 jittered exponential backoff, giving up after about 17.5 seconds per migration.
-The table `observed_rules` is created empty in the same start, so 036 has no
-older session to wait for; allow up to about 90 seconds across the five
+The tables `observed_rules` and `operations_incidents` are created empty in the
+same start, so 036 and 038 have no older session to wait for; allow up to about 90 seconds across the five
 locking migrations against pre-existing tables, before DDL execution or the
 separate wait for the migration advisory lock. See
 [Check the running schema version](#check-the-running-schema-version).
@@ -989,7 +1009,7 @@ the remaining lease. `remaining_seconds` is an estimate, not a guarantee;
 not just a live session. The default 60-second lease renews about every 20
 seconds, so only about 40 seconds may remain when you begin.
 
-[Migration lock waits](#postgresql-migrations-029-to-037) alone can
+[Migration lock waits](#postgresql-migrations-029-to-038) alone can
 outlast that lease. On the upgrade from 0.30.0, migrations 030, 032, 033 and
 035 need `ACCESS EXCLUSIVE` on `events`, `mitigations`, `signal_groups` and
 `events` again, respectively. With one contested lock per migration and
@@ -1046,7 +1066,7 @@ dc exec -T prefixd-rustbgpd bash -c '
   cat <&3' | grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
 ```
 
-Expect migrations 029–037 once, schema **37/37**, healthy status, no pending
+Expect migrations 029–038 once, schema **38/38**, healthy status, no pending
 withdrawals and the same eligible IDs, expiry times, rules and lease generation.
 Wait for a successful pass. Expect zero failed passes and zero repairs.
 [Lease re-adds](#lease-re-adds-and-repairs) of unchanged rules are normal.
@@ -1057,7 +1077,7 @@ If anything differs, keep inputs off. Check `dc logs prefixd-rustbgpd`,
 [ownership and pending work](#pending-withdrawals-and-rollback) and the
 receiver before proceeding. A failed start may already have migrated the
 database. **After migration, roll back only by restoring the final backup
-to a fresh database.** The old binary refuses schema 37. A restore can
+to a fresh database.** The old binary refuses schema 38. A restore can
 reactivate rules withdrawn after the dump and lose newer pauses and token
 revocations. [Isolate detectors and reconcile against the speaker before
 reconnecting](#schema-029-is-one-way).
@@ -1462,7 +1482,7 @@ read rather than treating the profile list as empty. See
 Migration 030 takes a brief `ACCESS EXCLUSIVE` lock on `events` to add a
 nullable JSONB column. It does not rewrite the table or backfill old events.
 Reads and writes can wait while the lock is held. See
-[PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037).
+[PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
 Older events have no [recorded port coverage](../reference/api.md#destination-ports-and-splitting).
 A missing marker does not mean every port was covered. For ports listed
 under `unknown`, check active mitigations: the rule may exist despite a
@@ -1472,7 +1492,7 @@ server error during admission.
 
 Migration 033 briefly takes an exclusive lock on `signal_groups` to add a
 nullable column without rewriting rows. See
-[PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037).
+[PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
 
 Check the expiry of live rules. Existing groups keep their evidence and
 pass history, but the next new report must meet the current gate because
@@ -1488,7 +1508,7 @@ If confidence has decayed, its rule may stop getting extensions and expire.
 
 Migration 032 adds a nullable `policy_decision` column to `mitigations`. It
 takes a brief exclusive table lock without rewriting existing rows. See
-[PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037).
+[PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
 
 [Mitigation detail](../reference/api.md#get-mitigation) now reports the
 original detector decision. Older and manual mitigations have no record.
@@ -1499,7 +1519,7 @@ An extension does not fill in missing history.
 
 Migration 031 creates the `operations_incidents` table and its indexes. It
 alters no existing table and rewrites no rows. See
-[PostgreSQL migrations 029 to 037](#postgresql-migrations-029-to-037).
+[PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
 The active controller records open operations incidents there. Health detail,
 the WebSocket feed and the dashboard show them. Existing alert destinations get
 no new events; set `operations: true` on a destination to

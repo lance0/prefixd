@@ -599,8 +599,13 @@ and a heartbeat age that resets on each send. For failures, read
 
 In a test environment, stop the feed alone: heartbeats stay current while
 traffic turns stale. Stop Community: after the gap the watch turns silent.
-Restart and send flows to see progress again. These states do not change rules
-or send incident alerts. See [detector heartbeats](../../reference/configuration.md#detector-heartbeats).
+Restart and send flows to see progress again. An enforced controller opens an
+[operational incident](../alerting.md#when-a-detector-goes-silent) within five
+seconds of the gap in normal operation. Both faults share the one incident of
+the location. It clears after 60 seconds of health, or two reconciliation
+intervals if that is longer. Set
+`operations: true` on each alert destination that should receive it. These states do
+not change rules. See [detector heartbeats](../../reference/configuration.md#detector-heartbeats).
 
 To retire the watch, remove both heartbeat settings and reload. Disable the
 timer with `sudo systemctl disable --now prefixd-fastnetmon-heartbeat.timer`,

@@ -441,7 +441,9 @@ the file and, for a bad prefix or host bits set, the line number.
 `prefixdctl status` shows controller uptime and one line per watch with the
 longest gap, time watched, last heartbeat and traffic evidence. These ages
 are separate from the speaker's uptime and from attack reports. Silence
-does not change the status command's exit code. In JSON, `detector_watches`
+does not change the status command's exit code. It also opens an
+[operational incident](../how-to/alerting.md#when-a-detector-goes-silent), which
+health detail and the dashboard show. In JSON, `detector_watches`
 is `[]` when off and `null` when not available, including on older controllers.
 
 ### Doctor

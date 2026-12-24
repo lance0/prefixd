@@ -12,8 +12,8 @@ sources:
     type: detector
     confidence_mapping: {}
     reports_end: true
-    # Opt-in detector heartbeat watch (ADR 047). This version only accepts and
-    # records beats; it opens no incident yet. Leave it out to watch nothing.
+    # Opt-in detector heartbeat watch (ADR 047). A missed interval opens an
+    # operational incident and changes no rule. Leave it out to watch nothing.
     # The interval is 60 to 86400 seconds and needs http.auth.mode: credentials.
     # heartbeat_interval_seconds: 90
     # Set heartbeat_traffic: true only when the feed advances flow counters
