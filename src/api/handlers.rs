@@ -103,8 +103,8 @@ mod manual_flowspec;
 mod vpn_flowspec;
 pub use manual_flowspec::{
     __path_preview_manual_flowspec, FlowSpecAdmissionCandidate, FlowSpecAdmissionCheck,
-    FlowSpecAdmissionOutcome, FlowSpecAdmissionPreview, FlowSpecSpeakerState,
-    preview_manual_flowspec,
+    FlowSpecAdmissionOutcome, FlowSpecAdmissionPreview, FlowSpecDestinationKind,
+    FlowSpecSpeakerState, preview_manual_flowspec,
 };
 pub use vpn_flowspec::*;
 

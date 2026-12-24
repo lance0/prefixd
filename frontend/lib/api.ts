@@ -625,8 +625,8 @@ type PolicyDecision = { status: "unreadable" } | {
     step_index: number
     rule_index: number | null
     chunk_index: number
-    original_vector: string
-    effective_vector: string
+    original_vector: AttackVector
+    effective_vector: AttackVector
     fallback_reason: "no_matching_playbook" | "no_reflector_ports" | null
   }
   /** Detail only. The list and WebSocket carry the selection and reason. */
@@ -883,8 +883,10 @@ export interface Attack {
   rules?: Pick<Mitigation, "mitigation_id" | "action_type" | "expires_at">[]
   closes_at: string
   ended_at?: string
-  ended_by?: string
+  ended_by?: AttackEnd
 }
+
+export type AttackEnd = "unban" | "withdrawal" | "safelist" | "setting" | "max_age" | "mode"
 
 export interface EventDirection {
   direction: "incoming" | "outgoing"
@@ -2889,7 +2891,7 @@ export interface PlaybookStep {
   action?: "police" | "discard" | "blackhole" | null
   rate_bps?: number | null
   ttl_seconds: number
-  rules?: PlaybookRule[] | null
+  rules?: PlaybookRule[]
   require_confidence_at_least?: number | null
   require_persistence_seconds?: number | null
 }

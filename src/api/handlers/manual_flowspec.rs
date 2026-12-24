@@ -56,6 +56,7 @@ pub struct FlowSpecAdmissionCandidate {
     pub victim_ip: String,
     /// Source-only rules affect every destination in the selected VRF.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<FlowSpecDestinationKind>)]
     pub destination: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vpn_scope: Option<crate::domain::VpnScopeSnapshot>,
@@ -75,6 +76,17 @@ pub struct FlowSpecAdmissionCandidate {
 #[serde(rename_all = "lowercase")]
 pub enum FlowSpecSpeakerState {
     Unobserved,
+}
+
+/// The only destination a source-only rule reports is `any`.
+#[allow(
+    dead_code,
+    reason = "documentation-only schema enum for hand-built string fields"
+)]
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FlowSpecDestinationKind {
+    Any,
 }
 
 #[derive(Debug, Serialize, ToSchema)]

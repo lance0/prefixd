@@ -195,6 +195,7 @@ use crate::error::ApiErrorCode;
             super::handlers::OperationsStatus,
             super::handlers::OperationsReason,
             super::handlers::FlowSpecSpeakerState,
+            super::handlers::FlowSpecDestinationKind,
             super::handlers::SourceOnlyAction,
             super::handlers::event_preview::InventoryStatus,
             super::handlers::event_preview::PolicyKind,
@@ -1518,6 +1519,11 @@ mod tests {
                 "FlowSpecAdmissionPreview",
                 "speaker_state",
                 enum_values!(crate::api::handlers::FlowSpecSpeakerState, [Unobserved]),
+            ),
+            (
+                "FlowSpecAdmissionCandidate",
+                "destination",
+                enum_values!(crate::api::handlers::FlowSpecDestinationKind, [Any]),
             ),
             (
                 "FlowSpecAdmissionPreview",

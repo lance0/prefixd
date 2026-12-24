@@ -47,7 +47,9 @@ const fieldExceptions = {
   "accepts later values": [
     "AlertingDestination.events", "AlertingConfigResponse.events",
     "UpdateAlertingRequest.events", "RouterSessionsHealth.admin_state",
-    "AttackEvent.action",
+    "AttackEvent.action", "DetectorWatch.reset_reason",
+    "FlowSpecAdmissionPreview.code", "ObservedRule.code", "PreviewRule.code",
+    "ObservedPreview.code", "PolicyPreview.code",
   ],
 };
 function collectSchemas(schema, into) {
@@ -77,35 +79,99 @@ for (const pathItem of Object.values(doc.paths ?? {})) {
   }
 }
 
-const unionTs = (parts) => !parts.length ? "never" : parts.length === 1 ? parts[0] : `(${parts.join(" | ")})`;
-function schemaTs(schema, owner, requestMode) {
-  if (!schema) return "any";
+const unionTs = (parts) => {
+  const branches = parts.filter((part) => part !== "never");
+  return !branches.length ? "never" : branches.length === 1 ? branches[0] : `(${branches.join(" | ")})`;
+};
+const exactKey = "__apiTypeCheckExactObject__";
+const exactMark = `readonly ${JSON.stringify(exactKey)}?: true`;
+const exactObject = `{ ${exactMark} }`;
+let anySites = [];
+function untypedAny(owner, path, why) {
+  anySites.push(`${owner}: ${path} (${why})`);
+  return "any";
+}
+function schemaTs(schema, owner, requestMode, path = owner) {
+  if (!schema) return untypedAny(owner, path, "missing schema");
   if (schema.$ref) return schema.$ref.split("/").pop();
-  if ("const" in schema) return schema.const === null ? "never" : JSON.stringify(schema.const);
-  if (schema.enum) return unionTs(schema.enum.filter((v) => v !== null).map((v) => JSON.stringify(v)));
-  const union = schema.oneOf ?? schema.anyOf;
-  if (union) return unionTs(union.map((item) => schemaTs(item, owner, requestMode)));
-  if (schema.allOf) return schema.allOf.map((item) => schemaTs(item, owner, requestMode)).join(" & ") || "any";
-  const types = (Array.isArray(schema.type) ? schema.type : [schema.type]).filter((t) => t && t !== "null");
-  if (types.length > 1) return unionTs(types.map((t) => schemaTs({ ...schema, type: t }, owner, requestMode)));
+  if ("const" in schema) {
+    return schema.const === null ? (requestMode ? "null" : "never") : JSON.stringify(schema.const);
+  }
+  if (schema.enum) {
+    const values = schema.enum.filter((value) => value !== null).map((value) => JSON.stringify(value));
+    if (requestMode && schema.enum.includes(null)) values.push("null");
+    return unionTs(values);
+  }
+  const unionKey = schema.oneOf ? "oneOf" : schema.anyOf ? "anyOf" : null;
+  if (unionKey) {
+    return unionTs(schema[unionKey].map((item, index) =>
+      schemaTs(item, owner, requestMode, `${path}.${unionKey}[${index}]`)));
+  }
+  if (schema.allOf) {
+    return schema.allOf.map((item, index) =>
+      schemaTs(item, owner, requestMode, `${path}.allOf[${index}]`)).join(" & ") ||
+      untypedAny(owner, path, "empty allOf");
+  }
+  const rawTypes = Array.isArray(schema.type) ? schema.type : schema.type ? [schema.type] : [];
+  const nullable = rawTypes.includes("null");
+  const types = rawTypes.filter((type) => type && type !== "null");
+  if (!types.length && nullable) return requestMode ? "null" : "never";
+  if (types.length > 1 || (requestMode && nullable && types.length === 1)) {
+    const parts = types.map((type) => schemaTs({ ...schema, type }, owner, requestMode, path));
+    if (requestMode && nullable) parts.push("null");
+    return unionTs(parts);
+  }
   const type = types[0];
-  if (type === "array") return `Array<${schemaTs(schema.items, owner, requestMode)}>`;
+  if (type === "array") {
+    return `Array<${schemaTs(schema.items, owner, requestMode, `${path}[]`)}>`;
+  }
   if (type === "object" || schema.properties || schema.additionalProperties) {
     const ignored = schemaIgnoredFields.get(owner);
     const required = new Set(schema.required ?? []);
     const props = Object.entries(schema.properties ?? {}).map(([key, value]) =>
       `${JSON.stringify(key)}${requestMode && !required.has(key) ? "?" : ""}: ${
-        ignored?.has(key) ? "any" : schemaTs(value, owner, requestMode)}`);
+        ignored?.has(key)
+          ? untypedAny(owner, `${path}.${key}`, "named exception")
+          : schemaTs(value, owner, requestMode, `${path}.${key}`)}`);
     const object = props.length ? `{ ${props.join("; ")} }` : "";
     const extra = typeof schema.additionalProperties === "object" && schema.additionalProperties
-      ? `Record<string, ${schemaTs(schema.additionalProperties, owner, requestMode)}>`
-      : schema.additionalProperties === true ? "Record<string, any>" : "";
-    return object && extra ? `(${object} & ${extra})` : object || extra || "any";
+      ? `Record<string, ${schemaTs(schema.additionalProperties, owner, requestMode, `${path}.*`)}>`
+      : schema.additionalProperties === true
+        ? `Record<string, ${untypedAny(owner, `${path}.*`, "untyped additionalProperties")}>`
+        : "";
+    const body = object && extra ? `(${object} & ${extra})` : object || extra;
+    const exact = requestMode && schema.additionalProperties === false;
+    if (body) return exact ? `(${body} & ${exactObject})` : body;
+    if (exact) return exactObject;
+    return untypedAny(owner, path, "object schema without properties");
   }
-  return type === "string" ? "string" : ["integer", "number"].includes(type) ? "number"
-    : type === "boolean" ? "boolean" : type === "null" ? "never" : "any";
+  if (type === undefined) return untypedAny(owner, path, "schema without a type");
+  if (type === "string") return "string";
+  if (type === "integer" || type === "number") return "number";
+  if (type === "boolean") return "boolean";
+  errors.push(`${owner}: ${path}: unsupported schema type ${JSON.stringify(type)}`);
+  return "never";
 }
-
+function buildGenerated(requestMode) {
+  anySites = [];
+  const source = Object.entries(schemas)
+    .map(([name, schema]) => `export type ${name} = ${schemaTs(schema, name, requestMode)};`).join("\n");
+  const count = (source.replaceAll(/"(?:[^"\\]|\\.)*"/g, '""').match(/\bany\b/g) ?? []).length;
+  if (count !== anySites.length) {
+    errors.push(
+      `generated ${requestMode ? "request " : "response "}types contain ${count} any tokens, ` +
+      `but ${anySites.length} came from untyped schemas or named exceptions`,
+    );
+  }
+  const unexpected = anySites.filter((site) => !/\((?:schema without a type|named exception)\)$/.test(site));
+  if (unexpected.length) {
+    errors.push(
+      `generated ${requestMode ? "request " : "response "}types contain any outside an untyped schema or named exception: ` +
+      unexpected.join("; "),
+    );
+  }
+  return { source, anySites: [...anySites] };
+}
 function exportedTypes() {
   return ["api.ts", "auth.ts"].flatMap((file) => {
     const source = readFileSync(join(FRONTEND, "lib", file), "utf8");
@@ -163,10 +229,11 @@ for (const [reason, entries] of Object.entries(fieldExceptions)) {
   }
 }
 
-const apiSource = Object.entries(schemas)
-  .map(([name, schema]) => `export type ${name} = ${schemaTs(schema, name, false)};`).join("\n");
-const requestApiSource = Object.entries(schemas)
-  .map(([name, schema]) => `export type ${name} = ${schemaTs(schema, name, true)};`).join("\n");
+const responseGenerated = buildGenerated(false);
+const requestGenerated = buildGenerated(true);
+const apiSource = responseGenerated.source;
+const requestApiSource = requestGenerated.source;
+
 const dashboardType = (type) => {
   const fields = ignoredFields.get(type.name);
   return fields ? `Omit<${type.name}, ${fields.map((field) => JSON.stringify(field)).join(" | ")}>` : type.name;
@@ -182,6 +249,27 @@ const checkLines = [
   "  : T extends object ? { [K in keyof T]: Clean<T[K]> } : T;",
   "type Optional<T> = T extends readonly (infer U)[] ? Optional<U>[]",
   "  : T extends object ? { [K in keyof T]?: Optional<T[K]> } : T;",
+  `type AllKeysFit<Result> = Exclude<Result, true> extends never ? true : Exclude<Result, true>;`,
+  `type KeysFit<Actual, Expected> = AllKeysFit<`,
+  `  Actual extends unknown`,
+  `    ? true extends (Expected extends unknown ? OneKeyFit<Actual, Expected> : never) ? true`,
+  `      : Exclude<Expected extends unknown ? OneKeyFit<Actual, Expected> : never, true>`,
+  `    : never>;`,
+  `type NestedKeysFit<Actual, Expected> = AllKeysFit<{`,
+  `  [K in keyof Actual]-?: K extends ${JSON.stringify(exactKey)} ? true`,
+  `    : K extends keyof Expected ? KeysFit<Actual[K], Expected[K]> : true`,
+  `}[keyof Actual]>;`,
+  `type OneKeyFit<Actual, Expected> = Actual extends readonly (infer A)[]`,
+  `  ? Expected extends readonly (infer E)[] ? KeysFit<A, E> : false`,
+  `  : Actual extends object`,
+  `    ? Expected extends object`,
+  `      ? ${JSON.stringify(exactKey)} extends keyof Expected`,
+  `        ? Exclude<keyof Actual, Exclude<keyof Expected, ${JSON.stringify(exactKey)}>> extends infer Extra`,
+  `          ? [Extra] extends [never] ? NestedKeysFit<Actual, Expected> : Extra`,
+  `          : never`,
+  `        : NestedKeysFit<Actual, Expected>`,
+  `      : false`,
+  `    : true;`,
 ];
 const lineNames = new Map();
 for (const type of compared) {
@@ -192,9 +280,19 @@ for (const type of compared) {
     lineNames.set(checkLines.length + 1, `${type.name} API -> dashboard`);
     checkLines.push(`const ${type.name}_ApiToDashboard: Clean<${dashboard}> = null! as Clean<Api.${type.schema}>;`);
   }
-  const target = request ? `Clean<RequestApi.${type.schema}>` : `Optional<Clean<Api.${type.schema}>>`;
-  lineNames.set(checkLines.length + 1, `${type.name} dashboard -> API`);
-  checkLines.push(`const ${type.name}_DashboardToApi: ${target} = null! as Clean<${dashboard}>;`);
+  if (request) {
+    lineNames.set(checkLines.length + 1, `${type.name} dashboard -> API`);
+    checkLines.push(`const ${type.name}_DashboardToApi: RequestApi.${type.schema} = null! as ${dashboard};`);
+    lineNames.set(checkLines.length + 1, `${type.name} request keys`);
+    checkLines.push(
+      `const ${type.name}_RequestKeys: KeysFit<${dashboard}, RequestApi.${type.schema}> = true;`,
+    );
+  } else {
+    lineNames.set(checkLines.length + 1, `${type.name} dashboard -> API`);
+    checkLines.push(
+      `const ${type.name}_DashboardToApi: Optional<Clean<Api.${type.schema}>> = null! as Clean<${dashboard}>;`,
+    );
+  }
 }
 
 if (!errors.length) {
