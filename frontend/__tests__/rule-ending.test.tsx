@@ -138,10 +138,12 @@ describe("the live rules in a report", () => {
 })
 
 describe("the end of a rule on its page", () => {
+  let view: ReturnType<typeof renderLive>
+
   const open = async (own: Partial<Mitigation> = {}) => {
     controller.route("GET", "/v1/mitigations/one", () => json(rule("one", ADDRESS, { action_type: "police", rate_bps: 1e8, policy_decision: DECISION, ...own })))
     const params = Promise.resolve({ id: "one" })
-    await act(async () => { renderLive(<Suspense><MitigationDetailPage params={params} /></Suspense>, "/mitigations/one") })
+    await act(async () => { view = renderLive(<Suspense><MitigationDetailPage params={params} /></Suspense>, "/mitigations/one") })
 
     return waitFor(() => screen.getByText("Ends", { selector: "dt" }).nextElementSibling!)
   }
@@ -173,6 +175,16 @@ describe("the end of a rule on its page", () => {
     await waitFor(() => expect(controller.calls("GET", "/v1/events/one").length).toBeGreaterThan(0))
     await act(async () => {})
     expect(end).toHaveTextContent(/At \d\d:\d\d/)
+    expect(end).not.toHaveTextContent("Extended")
+  })
+
+  it("is the deadline again when the read fails later", async () => {
+    serve([live({ automatic_stop_at: at(9_000) })])
+    const end = await open()
+    await waitFor(() => expect(end).toHaveTextContent("Extended automatically"))
+    controller.route("GET", "/v1/events/one", () => failure(502))
+    await again(view.mutate())
+    await waitFor(() => expect(end).toHaveTextContent(/At \d\d:\d\d/))
     expect(end).not.toHaveTextContent("Extended")
   })
 
