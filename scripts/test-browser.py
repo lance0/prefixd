@@ -350,19 +350,21 @@ prefixd-browser = "operator"
                     log = log.replace(secret, "[redacted]")
                 print(log, file=sys.stderr)
                 raise AssertionError("dashboard API types do not match the controller")
-            stage = "create ephemeral operator and active fixture"
-            command(
-                str(binaries[1]),
-                "operators",
-                "create",
-                "--username",
-                "browser-smoke",
-                "--password",
-                password,
-                "--role",
-                "operator",
-                env=env,
-            )
+            stage = "create ephemeral operators and active fixture"
+            # The layout checks need an admin, or the pages for admins stay empty.
+            for username, role in (("browser-smoke", "operator"), ("browser-layout", "admin")):
+                command(
+                    str(binaries[1]),
+                    "operators",
+                    "create",
+                    "--username",
+                    username,
+                    "--password",
+                    password,
+                    "--role",
+                    role,
+                    env=env,
+                )
             request("/auth/login", {"username": "browser-smoke", "password": password})
             assert_routes(request("/speaker/routes"), False)
             mitigation = request(
@@ -412,7 +414,7 @@ prefixd-browser = "operator"
             layout_env = {
                 **env,
                 "PREFIXD_LAYOUT_URL": origin,
-                "PREFIXD_LAYOUT_USERNAME": "browser-smoke",
+                "PREFIXD_LAYOUT_USERNAME": "browser-layout",
                 "PREFIXD_LAYOUT_PASSWORD": password,
             }
             layout = stack.process(

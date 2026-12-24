@@ -211,7 +211,7 @@ function Access() {
             note={people.data && sorted.length > 0 ? listText.format(ROLES.flatMap(({ value, label }) => (count(value) > 0 ? [several(count(value), label.toLowerCase())] : []))) : null}
             action={canManageIdentity ? <Button variant="outline" size="sm" onClick={() => begin({ kind: "add" })}><Plus aria-hidden="true" />Add person</Button> : null}
           >
-            {!canManageIdentity ? <p className="border-b px-4 py-3 text-pretty text-muted-foreground">Creating or deleting an account and setting a password need a signed-in Admin session. Without one, use <span className="font-mono text-[13px]">prefixdctl operators</span> on the host of the controller.</p> : null}
+            {!canManageIdentity ? <p className="border-b px-4 py-3 text-pretty text-muted-foreground">Creating or deleting an account and setting a password need a signed-in Admin session. Without one, use <span className="font-mono text-[0.8125rem]">prefixdctl operators</span> on the host of the controller.</p> : null}
             {people.data && people.error ? <Stale what="accounts" onRetry={() => { void people.mutate() }} /> : null}
             {!people.data ? (people.error ? <ErrorState title="The accounts could not be loaded" detail="Nothing about the accounts changed." onRetry={() => { void people.mutate() }} /> : <LoadingRows label="Loading operators" />)
               : sorted.length === 0 ? <EmptyState title="No accounts" description="Add an account to give someone access to this dashboard." />
@@ -232,7 +232,7 @@ function Access() {
                                 <ItemRow key={id} id={id} columns={PEOPLE_COLUMNS} isSelected={selected === id} onSelect={select} name={<Name>{username}</Name>} below={<span className="contents">{operator?.id === id ? "This is you" : null}</span>}>
                                   <span><span className="sr-only">Role: </span>{roleOf(role).label}</span>
                                   <span className="text-muted-foreground tabular-nums @max-2xl:hidden">{canManageIdentity ? <><span className="sr-only">Working tokens: </span>{own === undefined ? list.isLoading ? "…" : "Not known" : own === 0 ? ended > 0 ? `None, ${number(ended)} ended` : "None" : number(own)}</> : null}</span>
-                                  <span className="text-muted-foreground @max-2xl:col-span-2 @max-2xl:text-[13px]"><span className="@2xl:sr-only">Last sign-in: </span>{signIn}</span>
+                                  <span className="text-muted-foreground @max-2xl:col-span-full @max-2xl:text-[0.8125rem]"><span className="@2xl:sr-only">Last sign-in: </span>{signIn}</span>
                                 </ItemRow>
                               )
                             })}
@@ -260,7 +260,7 @@ function Access() {
                   <p className="border-t px-4 py-3 text-pretty text-muted-foreground">
                     {rows && rows.length > 0 ? "Last use is approximate. No recorded use does not mean a token is unused. " : null}
                     {signed.length > 0 ? <>
-                      {listText.formatToParts(signed.map(({ name }) => name)).map(({ type, value }, index) => (type === "element" ? <Link key={value} href={`/correlation?id=${encodeURIComponent(value)}`} className={cn("font-mono text-[13px]", LINK)}>{value}</Link> : <span key={index}>{value}</span>))}{" "}
+                      {listText.formatToParts(signed.map(({ name }) => name)).map(({ type, value }, index) => (type === "element" ? <Link key={value} href={`/correlation?id=${encodeURIComponent(value)}`} className={cn("font-mono text-[0.8125rem]", LINK)}>{value}</Link> : <span key={index}>{value}</span>))}{" "}
                       {signed.length === 1 ? "has" : "have"} no token: each message is signed with a secret from the environment of the controller.
                     </> : null}
                   </p>
@@ -328,7 +328,7 @@ function TokenNames({ rows, onSelect }: { rows: TokenRow[]; onSelect: (id: strin
 
   return (
     <>
-      {shown.map(({ token: { token_id: id, name } }, index) => <span key={id}>{index > 0 ? ", " : ""}<button type="button" data-opens={id} onClick={() => onSelect(id)} className={cn("font-mono text-[13px] wrap-anywhere", LINK)}>{name}</button></span>)}
+      {shown.map(({ token: { token_id: id, name } }, index) => <span key={id}>{index > 0 ? ", " : ""}<button type="button" data-opens={id} onClick={() => onSelect(id)} className={cn("font-mono text-[0.8125rem] wrap-anywhere", LINK)}>{name}</button></span>)}
       {rows.length > shown.length ? ` and ${number(rows.length - shown.length)} more` : ""}
     </>
   )
@@ -406,10 +406,10 @@ function TokenRows({ rows: all, isSearch, isIdleList, tokens: { now, isOld }, se
                   const { tone, words } = stateOf(row, now, isOld)
 
                   return (
-                    <ItemRow key={id} id={id} columns={TOKEN_COLUMNS} isSelected={selected === id} onSelect={onSelect} name={<Name className="font-mono text-[13px]">{name}</Name>} below={<Name>{tokenWords(row.token)}</Name>}>
+                    <ItemRow key={id} id={id} columns={TOKEN_COLUMNS} isSelected={selected === id} onSelect={onSelect} name={<Name className="font-mono text-[0.8125rem]">{name}</Name>} below={<Name>{tokenWords(row.token)}</Name>}>
                       <span className={cn("flex items-center gap-2 @2xl:order-3", tone === "bad" ? "font-medium text-destructive" : tone === "warn" ? "font-medium text-warning" : tone === "muted" && "text-muted-foreground")}><StatusDot tone={tone} /><span className="sr-only">State: </span>{words}</span>
                       <span className="min-w-0 @max-2xl:hidden @2xl:order-1"><span className="sr-only">Made by: </span><Name>{by}</Name></span>
-                      <span className="text-muted-foreground @max-2xl:col-span-2 @max-2xl:text-[13px] @2xl:order-2"><span className="@2xl:sr-only">Last use: </span>{used ? <Ago at={used} /> : "None recorded"}</span>
+                      <span className="text-muted-foreground @max-2xl:col-span-full @max-2xl:text-[0.8125rem] @2xl:order-2"><span className="@2xl:sr-only">Last use: </span>{used ? <Ago at={used} /> : "None recorded"}</span>
                     </ItemRow>
                   )
                 })}
@@ -455,7 +455,7 @@ function Directory({ query: { data: accounts, error, mutate }, shown, isForChang
                       {shown.slice(0, limit).map(({ account_id: id, actor, display_name: name, subject, last_login_at: last, deleted_at: deleted }) => (
                         <ItemRow key={id} id={id} columns={PEOPLE_COLUMNS} isSelected={selected === id} onSelect={onSelect} name={<Name>{name ?? subject}</Name>} below={<span className="contents">{me === id ? "This is you" : null}</span>}>
                           <span className={cn("@2xl:order-2", deleted && "text-muted-foreground")}><span className="sr-only">State: </span>{deleted ? "Deleted" : "Active"}</span>
-                          <span className="min-w-0 @max-2xl:col-span-2 @2xl:order-1"><span className="sr-only">Audit ID: </span><Name className="font-mono text-xs text-muted-foreground">{actor}</Name></span>
+                          <span className="min-w-0 @max-2xl:col-span-full @2xl:order-1"><span className="sr-only">Audit ID: </span><Name className="font-mono text-xs text-muted-foreground">{actor}</Name></span>
                           <span className="text-muted-foreground @max-2xl:hidden @2xl:order-3"><span className="sr-only">Last sign-in: </span><Ago at={last} /></span>
                         </ItemRow>
                       ))}

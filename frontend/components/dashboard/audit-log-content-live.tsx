@@ -167,7 +167,7 @@ export function AuditLogContentLive() {
         <SelectFilter label="By" value={values.actor_type} options={ACTOR_OPTIONS} onChange={(actor_type) => change({ actor_type })} />
         <SinceFilter value={values.since} onChange={(since) => change({ since })} />
         {actionsError && !actions ? (
-          <p role="status" className="col-span-2 flex flex-wrap items-center gap-x-3 text-muted-foreground">The kinds of change could not be read, so the filter has only those in the list.<Button variant="outline" size="sm" onClick={() => { void readActions() }}>Retry</Button></p>
+          <p role="status" className="col-span-full flex flex-wrap items-center gap-x-3 text-muted-foreground">The kinds of change could not be read, so the filter has only those in the list.<Button variant="outline" size="sm" onClick={() => { void readActions() }}>Retry</Button></p>
         ) : null}
         {LINKED.map(([name, label]) => (values[name] ? <FilterChip key={name} label={label} value={values[name]} onRemove={() => change({ [name]: "" })} /> : null))}
       </Filters>

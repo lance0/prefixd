@@ -101,7 +101,7 @@ export function Needs({ data: { needs, needsUnknown }, selection }: { data: Over
       <ul className="divide-y">
         {shown.map((need) => <NeedLine key={need.id} need={need} selection={selection} canAdd={canWithdraw} />)}
         {needsUnknown ? (
-          <li className="flex items-center gap-3 px-4 py-2.5"><CircleHelp aria-hidden="true" className="size-4 shrink-0 text-warning" /><p className="text-pretty"><span className="font-medium">Attacks without a rule could not all be read.</span> <span className="text-muted-foreground">There may be more than this page shows.</span></p></li>
+          <li className="flex items-center gap-3 px-4 py-2.5 @max-3xs:gap-2 @max-3xs:px-2.5"><CircleHelp aria-hidden="true" className="size-4 shrink-0 text-warning" /><p className="text-pretty"><span className="font-medium">Attacks without a rule could not all be read.</span> <span className="text-muted-foreground">There may be more than this page shows.</span></p></li>
         ) : null}
         {needs.length > shown.length ? (
           <li><button type="button" onClick={() => setShowsAll(true)} className="w-full px-4 py-2.5 text-left text-muted-foreground hover:text-foreground">Show {needs.length - shown.length} more</button></li>
@@ -115,16 +115,16 @@ function NeedLine({ need, selection, canAdd }: { need: Need; selection: Selectio
   const isSelected = selection.id === need.id
 
   return (
-    <li className={cn("relative flex items-center gap-3 px-4 py-2.5 hover:bg-foreground/3", isSelected && "bg-foreground/5")}>
+    <li className={cn("relative flex items-center gap-3 px-4 py-2.5 hover:bg-foreground/3 @max-3xs:flex-wrap @max-3xs:gap-2 @max-3xs:px-2.5", isSelected && "bg-foreground/5")}>
       <StatusIcon tone={need.tone} className="max-sm:mt-0.5 max-sm:self-start" />
-      <button type="button" data-item={need.id} aria-current={isSelected || undefined} onClick={() => selection.select(need.id)} className="min-w-0 flex-1 text-left text-pretty outline-none after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset">
-        <Address className="mr-3">{need.address}</Address>
+      <button type="button" data-item={need.id} aria-current={isSelected || undefined} onClick={() => selection.select(need.id)} className="min-w-0 flex-1 text-left text-pretty outline-none @max-3xs:basis-2/3 after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-ring focus-visible:after:ring-inset">
+        <Address className="mr-3 @max-3xs:mr-0 @max-3xs:block">{need.address}</Address>
         <span className={cn("font-medium", need.tone === "bad" ? "text-destructive" : "text-warning")}>{need.problem}</span>{" "}
         <span className="text-muted-foreground max-sm:hidden">{need.detail}</span>
       </button>
       {need.rule || !canAdd
-        ? <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
-        : <Button variant="outline" size="sm" className="relative bg-card" onClick={() => openAddRule()}>Add rule</Button>}
+        ? <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground @max-3xs:hidden" />
+        : <Button variant="outline" size="sm" className="relative bg-card @max-3xs:ml-auto" onClick={() => openAddRule()}>Add rule</Button>}
     </li>
   )
 }

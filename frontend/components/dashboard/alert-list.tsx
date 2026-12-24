@@ -83,7 +83,7 @@ export function AlertsView({ header, notices, rows, common, test, pages = "", te
       <Card className="gap-0 py-0">
         <div className="flex min-h-12 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b px-4 py-2">
           <p>{rows.length} {rows.length === 1 ? "destination" : "destinations"}</p>
-          {rows.length > 0 && test ? <div className="flex flex-wrap items-center gap-x-3 gap-y-2">{pages ? <p className="text-[13px] text-muted-foreground">{pages}</p> : null}{test}</div> : null}
+          {rows.length > 0 && test ? <div className="flex flex-wrap items-center gap-x-3 gap-y-2">{pages ? <p className="text-[0.8125rem] text-muted-foreground">{pages}</p> : null}{test}</div> : null}
         </div>
         {testError ? <p role="alert" className="border-b px-4 py-3 text-pretty text-destructive wrap-anywhere">The test could not be run. {testError}</p> : null}
         {rows.length === 0 ? <EmptyState title="No alerts are sent" description={empty} /> : (
@@ -106,7 +106,7 @@ export function AlertsView({ header, notices, rows, common, test, pages = "", te
                           <DestName dest={dest} /><span className="sr-only">{summary ? `, ${summary}` : ""}, destination {place + 1}</span>
                         </button>
                       )}
-                      {summary || isDraft ? <span className="flex min-w-0 items-center gap-2 pl-5 text-[13px] text-muted-foreground">{summary ? <span className="truncate">{summary}</span> : null}{isDraft ? <span className="shrink-0 font-medium text-warning">Not saved</span> : null}</span> : null}
+                      {summary || isDraft ? <span className="flex min-w-0 items-center gap-2 pl-5 text-[0.8125rem] text-muted-foreground">{summary ? <span className="truncate">{summary}</span> : null}{isDraft ? <span className="shrink-0 font-medium text-warning">Not saved</span> : null}</span> : null}
                     </span>
                     <span className="min-w-0 text-pretty text-muted-foreground @max-2xl:pl-5 @2xl:line-clamp-2">{news}</span>
                     {result ? <TestResult result={result} className="@max-2xl:pl-5" /> : null}
@@ -160,7 +160,7 @@ function DestinationPanel({ row: { dest, result, isDraft }, index, total, common
         <Heading aside={own ? "Its own choice" : "As for all"}>What it gets</Heading>
         <dl>
           {groups.map(({ group, chosen }) => <Fact key={group} icon={group === "Rules" ? Shield : Crosshair} label={group}>{chosen.length === 0 ? <span className="text-muted-foreground">Nothing</span> : <ul>{chosen.map(({ event, label }) => <li key={event}>{label}</li>)}</ul>}</Fact>)}
-          {others.length > 0 ? <Fact icon={ScrollText} label="Others"><ul>{others.map((event) => <li key={event}><span className="font-mono text-[13px]">{newsLabel(event)}</span>{NEVER_SENT.has(event) ? <span className="block text-muted-foreground">prefixd never sends it</span> : null}</li>)}</ul></Fact> : null}
+          {others.length > 0 ? <Fact icon={ScrollText} label="Others"><ul>{others.map((event) => <li key={event}><span className="font-mono text-[0.8125rem]">{newsLabel(event)}</span>{NEVER_SENT.has(event) ? <span className="block text-muted-foreground">prefixd never sends it</span> : null}</li>)}</ul></Fact> : null}
           <Fact icon={Settings} label="prefixd">{dest.operations ? "Problems, and when they are over" : <span className="text-muted-foreground">Nothing about its own problems</span>}</Fact>
         </dl>
       </section>
@@ -180,7 +180,7 @@ function DestinationPanel({ row: { dest, result, isDraft }, index, total, common
               </Fact>,
             ]
           })}
-          {headers.length > 0 ? <Fact icon={Tag} label="Headers"><span className="font-mono text-[13px]">{headers.join(", ")}</span></Fact> : null}
+          {headers.length > 0 ? <Fact icon={Tag} label="Headers"><span className="font-mono text-[0.8125rem]">{headers.join(", ")}</span></Fact> : null}
         </dl>
       </section>
       <MoreGuide />
