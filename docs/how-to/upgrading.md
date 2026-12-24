@@ -2033,7 +2033,8 @@ and plaintext HTTP is loopback-only, so no change is needed.
 **Compose**
 
 1. If `.env` sets `PREFIXD_RUSTBGPD_IMAGE`, remove that line. Otherwise it keeps
-   the old speaker. `dc` is the helper from [Stage the images](#stage-the-images).
+   the old speaker. `dc` and `ctl` are the helpers from
+   [Stage the images](#stage-the-images).
 
    ```bash
    dc config --images | grep rustbgpd:
@@ -2060,40 +2061,62 @@ and plaintext HTTP is loopback-only, so no change is needed.
    rules on each router with what you had before.
 
 **Bare metal:** run `rustbgpd --check` from 0.90.0 as the daemon's user, install
-the new version, restart `rustbgpd` and do step 4. The check now also fails on
-an unsafe gRPC socket directory.
+the new version, restart `rustbgpd`, and after one reconciliation interval
+compare `prefixdctl speaker list-routes` and the rules on each router with what
+you had before. The check now also fails on an unsafe gRPC socket directory.
 
 **Going back:** go back from 0.90.0 to 0.88.0 in this order. Step 1, step 4 and
 the locator check in step 3 concern confirmed config transactions. Skip them if
-none was ever applied: the shipped Compose mounts the config read-only, so
-rustbgpd cannot save one there. Runtime files live in the `rustbgpd-runtime`
-volume.
+none was ever applied, but still stop the speaker in step 3. The shipped Compose
+mounts the config read-only, so rustbgpd cannot save one there. Runtime files
+live in the `rustbgpd-runtime` volume, mounted at `/run/rustbgpd`.
 
 1. If `config status` shows a pending transaction, confirm or abort it with
    `config confirm ID` or `config abort ID`, run as described under **Before you
    start** above. The config cannot change while one is pending.
-2. Remove `retain_pre_policy` from every neighbor and peer group. 0.88.0 does
-   not start with a config file that contains it. If you remove it with a
-   confirmed transaction, confirm that one too: an abort puts the key back. A
-   config saved by 0.90.0 has the key only if you set it, but
+2. Remove `retain_pre_policy` from every neighbor and peer group, and remove
+   `max_prefixes_linkstate` and `max_prefixes_linkstate_vpn` if you added them.
+   0.88.0 refuses all three keys. If you remove them with a confirmed
+   transaction, confirm that one too: an abort puts the keys back. A config
+   saved by 0.90.0 has `retain_pre_policy` only if you set it, but
    `rbgp config effective` always prints it.
-3. Stop the daemon. If `<config file>.commit-confirm-locator.json` still
-   exists, do not delete it. Start 0.90.0 again so that it finishes the undo,
-   then repeat these steps. If it refuses to start because a policy or dataset
-   file changed or is gone, put the earlier file back first.
+3. With Compose, check for the locator while the speaker runs, then stop only
+   that service:
+
+   ```bash
+   dc exec -T rustbgpd test -e /etc/rustbgpd/config.toml.commit-confirm-locator.json
+   dc stop rustbgpd
+   ```
+
+   Exit code 0 from `test` means the locator exists; 1 means it does not. If
+   `<config file>.commit-confirm-locator.json` still exists, do not delete it.
+   Start 0.90.0 again (`dc start rustbgpd` with Compose) so that it finishes the
+   undo, then repeat these steps. If it refuses to start because a policy or
+   dataset file changed or is gone, put the earlier file back first. On bare
+   metal, check the file next to the config and stop `rustbgpd` instead.
 4. Delete `commit-confirm-v3-prior.toml` and `commit-confirm-v3-metadata.json`
    from `runtime_state_dir` if they are there. Otherwise 0.88.0 can refuse
-   every confirmed apply. Files that end in `.cleanup` can stay.
-5. Remove `max_prefixes_linkstate` and `max_prefixes_linkstate_vpn` if you
-   added them; 0.88.0 refuses both. With the speaker stopped, set
-   `PREFIXD_RUSTBGPD_IMAGE` in `.env` to the 0.88.0 image below and check:
+   every confirmed apply. Files that end in `.cleanup` can stay. With Compose,
+   the running controller container mounts the volume as UID 999:
+
+   ```bash
+   dc exec -T prefixd-rustbgpd rm -f /run/rustbgpd/commit-confirm-v3-prior.toml /run/rustbgpd/commit-confirm-v3-metadata.json
+   ```
+
+   On bare metal, delete both files from `runtime_state_dir`.
+5. **Compose:** with the speaker stopped, set `PREFIXD_RUSTBGPD_IMAGE` in
+   `.env` to the 0.88.0 image below, check it, and repeat steps 2 to 4 of
+   Compose above:
 
    ```bash
    dc config --images | grep rustbgpd:
    ```
 
-   Expect `rustbgpd:0.88.0` with its digest. Repeat steps 2 to 4 of Compose
-   above; expect `Version: 0.88.0`. prefixd still starts.
+   Expect `rustbgpd:0.88.0` with its digest, then `Version: 0.88.0`; prefixd
+   still starts. **Bare metal:** run `rustbgpd --check` from 0.88.0 as the
+   daemon's user, install 0.88.0, start `rustbgpd`, expect `Version: 0.88.0`
+   from `rbgp health`, and compare `prefixdctl speaker list-routes` and the
+   rules on each router.
 
 Known limits after you go back to 0.88.0: with `[policy] rpol_files` set, an
 abort or timeout of most confirmed transactions fails, and only a restart

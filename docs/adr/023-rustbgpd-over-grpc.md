@@ -355,8 +355,8 @@ Compose and the CI labs pin 0.90.0. The minimum stays 0.88.0, because a
 controller must not refuse a daemon that meets its contract. The qualified
 releases are 0.88.0 and 0.90.0, so both run the full fixture suite in CI. The
 vendored proto stays at 0.88.0, and prefixd has no version-dependent code. The
-fields that 0.90.0 adds to `rustbgpd.proto` are additive and prefixd uses none
-of them.
+fields, the enum value and the RPC that 0.90.0 adds to `rustbgpd.proto` are
+additive, and prefixd uses none of them.
 
 ### Consequences
 
