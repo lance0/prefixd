@@ -151,6 +151,50 @@ tests:
               summary: "Active blackhole exported to no peer"
               description: "1 active blackhole(s) on b are committed to no Established peer, reason selection_deferred, so no router is sent them. The speaker holds them from selection after a restart, which rustbgpd v0.81.0 and later do not do for prefixd's blackholes; check the speaker version. Health detail lists each blackhole under speaker.blackhole_exports."
 
+  # A known failure becomes unknown at minute 6, then recovers at minute 16.
+  - interval: 1m
+    input_series:
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="a"}'
+        values: '1x16'
+      - series: 'prefixd_blackhole_unexported{job="prefixd",instance="a",reason="export_policy"}'
+        values: '1x5 0x10'
+      - series: 'prefixd_blackhole_export_read_errors{job="prefixd",instance="a"}'
+        values: '0x5 1x9 0'
+      - series: 'prefixd_controller_fence_active{job="prefixd",instance="b"}'
+        values: '0x16'
+      - series: 'prefixd_blackhole_export_read_errors{job="prefixd",instance="b"}'
+        values: '1x16'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: PrefixdBlackholeNotExported
+        exp_alerts:
+          - exp_labels: {severity: warning, job: prefixd, instance: a, reason: export_policy}
+            exp_annotations:
+              summary: "Active blackhole exported to no peer"
+              description: "1 active blackhole(s) on a are committed to no Established peer, reason export_policy, so no router is sent them. Export policy denies them toward every Established peer; check the speaker's export policy. Health detail lists each blackhole under speaker.blackhole_exports."
+      - eval_time: 5m
+        alertname: PrefixdBlackholeExportUnknown
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PrefixdBlackholeNotExported
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: PrefixdBlackholeExportUnknown
+        exp_alerts: &unknown_export
+          - exp_labels: {severity: warning, job: prefixd, instance: a}
+            exp_annotations:
+              summary: "Blackhole export unknown"
+              description: "prefixd on a could not read blackhole export evidence. A cleared no-export warning does not prove recovery. Check speaker.blackhole_exports in health detail."
+      - eval_time: 15m55s
+        alertname: PrefixdBlackholeExportUnknown
+        exp_alerts: *unknown_export
+      - eval_time: 16m
+        alertname: PrefixdBlackholeExportUnknown
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: PrefixdBlackholeNotExported
+        exp_alerts: []
+
   # Startup exports the series at zero, so the first replacement fires. Only
   # the affected POP fires, and the alert clears once the last increase
   # leaves the one-hour window.

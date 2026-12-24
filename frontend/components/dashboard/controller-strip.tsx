@@ -136,6 +136,7 @@ const DEGRADED_TEXT = new Map([
   ["daemon_observation_failed", "Speaker daemon metadata could not be read."],
   ["daemon_not_ready", "The speaker daemon reported not ready."],
   ["blackhole_export_historical", "Blackhole export evidence is stale."],
+  ["blackhole_export_error", "Blackhole export evidence is incomplete or failed."],
   ["blackhole_export_unexported", "An active blackhole is not exported to any Established router."],
   ["flowspec_export_historical", "FlowSpec export evidence is stale."],
   ["flowspec_export_error", "FlowSpec export evidence is incomplete or failed."],

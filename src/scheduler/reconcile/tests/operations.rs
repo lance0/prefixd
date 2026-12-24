@@ -258,6 +258,48 @@ async fn observation_failures_measure_distinct_completions_and_not_scrapes() {
     );
 }
 
+/// The incident evaluator uses the session and reconciliation streams, not
+/// health detail. A missed export read must not interrupt a healthy run.
+#[tokio::test(start_paused = true)]
+async fn intermittent_blackhole_export_errors_leave_incident_inputs_healthy() {
+    let _metrics = RECONCILIATION_TEST_LOCK.lock().await;
+    let repo = Arc::new(MockRepository::new());
+    let speaker = Arc::new(MockAnnouncer::new());
+    let row = blackhole_row("192.0.2.1");
+    repo.insert_mitigation(&row).await.unwrap();
+    let state = blackhole_reconciler(repo, speaker.clone(), live_config(), false)
+        .state
+        .unwrap();
+    let scheduler = scheduler(state.clone());
+    let prefix = frozen(&row).prefix();
+    for failed in [false, true, false, true, false] {
+        if failed {
+            speaker.set_exports(prefix, Err("export unavailable".into()));
+        } else {
+            speaker.set_exports(
+                prefix,
+                Ok(vec![crate::bgp::PeerExport {
+                    peer_address: "192.0.2.10".into(),
+                    disposition: crate::bgp::ExportDisposition::Committed,
+                    reason: String::new(),
+                    explain_code: String::new(),
+                    detail: String::new(),
+                    advertised_path_id: 0,
+                }]),
+            );
+        }
+        scheduler.record_run().await;
+        let text = scrape(&state);
+        has(
+            &text,
+            &format!("prefixd_blackhole_export_read_errors {}", u8::from(failed)),
+        );
+        has(&text, "prefixd_speaker_observation_consecutive_failures 0");
+        has(&text, "prefixd_reconciliation_consecutive_failures 0");
+        advance(Duration::from_secs(30)).await;
+    }
+}
+
 struct Probe {
     repo: Arc<MockRepository>,
     calls: AtomicUsize,

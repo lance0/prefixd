@@ -1263,9 +1263,9 @@ counts are one example, not a minimum, and the 5 s count includes a possible
 deadline tie.
 
 A cutoff fails the unfinished walk and marks unread keys as over budget.
-A failed or cut-off read keeps the blackhole's
-warning from its last complete read, so a transient error neither clears nor
-raises degraded health. The pass keeps the result in memory. The mitigation
+A failed or cut-off read degrades health and marks any warning from the last
+successful read `retained: true`. Only fresh warnings count toward the
+unexported gauges and alert. The pass keeps the result in memory. The mitigation
 detail API, health detail and metrics read that snapshot and never call the
 speaker. Health compares each listed Established peer with its existing fresh
 session read: if that peer is now missing, disabled, not Established or held
@@ -1312,8 +1312,9 @@ from an exact matching non-Established session; conflicting or unavailable FSM
 observations leave it null. A successful session read also supplies unbound
 `interface:*` neighbors awaiting discovery, unless the export roster already
 contains a bound address on that interface. The two reads are separate snapshots.
-For a failed export read or an absent local route, only the optional session
-snapshot supplies this diagnostic list; null means membership was not observed.
+For an absent local route, only the optional session snapshot supplies this
+list. A failed refresh keeps the list from the last successful export read;
+null means membership was not observed.
 
 Reconciliation uses the 1,000-row batch RPCs for both blackholes
 (`BatchListPathExportDispositions`, rustbgpd 0.80.0) and FlowSpec
@@ -1384,7 +1385,7 @@ inventory-level failure before any keys are known; a complete inventory clears
 that marker. GoBGP reports unsupported, and dry-run and terminal
 mitigations carry no export evidence.
 
-A failed FlowSpec refresh retains the previous complete peer rows and their
+A failed refresh of either kind retains the previous complete peer rows and their
 observation time, explicitly labelled as retained evidence while current
 export is unknown. Its current disposition gauges count zero until another
 complete read. FlowSpec has separate `prefixd_flowspec_export_peers{disposition}`,

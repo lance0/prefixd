@@ -531,15 +531,18 @@ normal standby sends nothing and has no increase.
 
 ### Export alerts
 
-The `prefixd-blackhole-export` group in the same file has one rule, for
-rustbgpd deployments:
+The `prefixd-blackhole-export` group has two rules for rustbgpd deployments:
 
 | Alert | Fires when | Why it matters |
 | --- | --- | --- |
 | `PrefixdBlackholeNotExported` | `prefixd_blackhole_unexported{reason}` is above zero for 5 minutes | An active blackhole is committed to no Established peer, so no router is sent it. The `reason` label says why; `export_policy` is a speaker export filter that denies the route, and `selection_deferred` is the speaker's Graceful Restart selection hold after its restart. rustbgpd v0.81.0 and later do not apply that hold to prefixd's blackholes, so it is not expected on a supported speaker. At rustbgpd 0.79.0 an RPKI-Invalid filter does not cause it, because prefixd's blackholes validate NotFound there; a downstream router's RPKI filter never shows here |
+| `PrefixdBlackholeExportUnknown` | `prefixd_blackhole_export_read_errors` is above zero on the active controller | A read failed or the candidate set is unknown. No waiting period. |
 
-Health detail lists each such blackhole under `speaker.blackhole_exports`, and
-its mitigation detail shows every peer. The rule detects missing export only:
+Route both warnings together. A failed read stops counting toward the
+five-minute warning and triggers the unknown warning in the same evaluation.
+A partial pass can fire both for different blackholes. Check `retained` on
+each entry under `speaker.blackhole_exports` in health detail. Neither alert
+establishes enforcement:
 a committed route is in a peer's Adj-RIB-Out, which does not prove the router
 installed or enforces it. See
 [export evidence](../reference/speaker-backends.md#export-evidence).

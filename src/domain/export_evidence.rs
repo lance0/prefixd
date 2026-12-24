@@ -164,8 +164,7 @@ pub struct BlackholeExportEvidence {
     pub status: ExportObservation,
     /// Retained evidence from before the controller last lost ownership.
     pub historical: bool,
-    /// Controller time of the read; preserved with historical rows on a failed
-    /// refresh. Null when not observed or unsupported.
+    /// Time of the last successful export read for this rule, null until one succeeds.
     pub observed_at: Option<Timestamp>,
     /// One row per Established peer from a complete read, possibly historical.
     pub peers: Vec<PeerExport>,
@@ -175,7 +174,7 @@ pub struct BlackholeExportEvidence {
     pub not_established_peers: Option<Vec<NotEstablishedPeer>>,
     pub counts: DispositionCounts,
     /// Present when an observed route is committed to no Established peer.
-    /// On `error`, the last complete read's warning, kept so health does not flap.
+    /// On `error`, the last complete read's warning, not current export.
     pub warning: Option<ExportWarning>,
     pub error: Option<String>,
     /// Internal cause of an `Error` status; never serialized or documented.
@@ -184,24 +183,21 @@ pub struct BlackholeExportEvidence {
     read_cause: ExportReadCause,
 }
 
-#[derive(Debug, Clone)]
-struct FreshnessEvidence {
-    peers: Vec<PeerExport>,
-    observed_at: Timestamp,
-}
-
 fn evidence_peers_stale(
-    freshness: &FreshnessEvidence,
+    evidence: &BlackholeExportEvidence,
     sessions: &[PeerStatus],
     now: Timestamp,
 ) -> bool {
-    if freshness.observed_at > now {
+    let Some(observed_at) = evidence.observed_at else {
+        return false;
+    };
+    if observed_at > now {
         // The complete export read followed the peer observation; session ages
         // sampled before that cannot be compared with this evidence.
         return false;
     }
-    let evidence_age = (now - freshness.observed_at).as_millis() as f64 / 1000.0;
-    for listed in &freshness.peers {
+    let evidence_age = (now - observed_at).as_millis() as f64 / 1000.0;
+    for listed in &evidence.peers {
         let Some(current) = sessions
             .iter()
             .find(|session| {
@@ -260,6 +256,15 @@ impl BlackholeExportEvidence {
         sessions: Option<&[PeerStatus]>,
         observed_at: Timestamp,
     ) -> Self {
+        let read = match read {
+            Ok(read) => read,
+            Err(error) => {
+                return Self {
+                    error: Some(error.to_string()),
+                    ..Self::unobserved(ExportObservation::Error)
+                };
+            }
+        };
         let not_established_peers = sessions.map(|sessions| {
             sessions
                 .iter()
@@ -276,7 +281,7 @@ impl BlackholeExportEvidence {
             ..Self::unobserved(ExportObservation::Observed)
         };
         match read {
-            Ok(Some(peers)) => {
+            Some(peers) => {
                 // Export rows fence addressed membership; ListNeighbors only
                 // enriches FSM state and supplies interfaces awaiting discovery.
                 let mut down = Vec::new();
@@ -322,11 +327,7 @@ impl BlackholeExportEvidence {
                     evidence.warning = Some(unexported(&evidence.peers));
                 }
             }
-            Ok(None) => evidence.status = ExportObservation::NoLocalRoute,
-            Err(error) => {
-                evidence.status = ExportObservation::Error;
-                evidence.error = Some(error.to_string());
-            }
+            None => evidence.status = ExportObservation::NoLocalRoute,
         }
         evidence
     }
@@ -336,6 +337,10 @@ impl BlackholeExportEvidence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct UnexportedBlackhole {
     pub mitigation_id: Uuid,
+    /// Time of the successful read that produced this warning.
+    pub observed_at: Timestamp,
+    /// The last pass could not refresh this warning. Independent of `historical`.
+    pub retained: bool,
     #[schema(example = "203.0.113.10/32")]
     pub prefix: String,
     #[serde(flatten)]
@@ -347,7 +352,7 @@ pub struct UnexportedBlackhole {
 pub struct BlackholeExportSummary {
     /// At least part of this snapshot predates the last loss of ownership.
     pub historical: bool,
-    /// Controller time of the last pass that observed export; null before one.
+    /// Time of the last pass with a successful export read, null until then.
     pub observed_at: Option<Timestamp>,
     /// Active enforced blackholes in that pass.
     pub blackholes: usize,
@@ -365,6 +370,7 @@ pub struct BlackholeExportSummary {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, ToSchema)]
 pub struct FlowSpecExportSummary {
     pub historical: bool,
+    /// Time of the last pass with a successful export read, null until then.
     pub observed_at: Option<Timestamp>,
     pub rules: usize,
     pub counts: DispositionCounts,
@@ -406,9 +412,6 @@ struct StoredEvidence {
     prefix: String,
     evidence: BlackholeExportEvidence,
     epoch: u64,
-    /// Last complete observation, retained across failed refreshes for the
-    /// session freshness check.
-    freshness: Option<FreshnessEvidence>,
 }
 
 /// The last pass's evidence, held in memory. Reconciliation replaces it once
@@ -425,31 +428,28 @@ impl ExportEvidenceStore {
         routes: HashMap<Uuid, (String, BlackholeExportEvidence)>,
     ) {
         let mut snapshot = self.0.write().unwrap_or_else(|poison| poison.into_inner());
+        let mut last_success = snapshot.observed_at;
         let routes = routes
             .into_iter()
             .map(|(id, (prefix, mut evidence))| {
                 let mut route_epoch = epoch;
-                let previous = snapshot.routes.get(&id);
-                let freshness = if evidence.status == ExportObservation::Error {
-                    previous.and_then(|stored| stored.freshness.clone())
-                } else {
-                    evidence.observed_at.map(|observed_at| FreshnessEvidence {
-                        peers: evidence.peers.clone(),
-                        observed_at,
-                    })
-                };
-                if evidence.status == ExportObservation::Error
-                    && let Some(previous) = previous
-                    && previous.epoch != epoch
-                {
-                    // A failed refresh cannot turn evidence from a previous owner into current data.
-                    let error = evidence.error;
-                    let read_cause = evidence.read_cause;
-                    evidence = previous.evidence.clone();
-                    evidence.status = ExportObservation::Error;
-                    evidence.error = error;
-                    evidence.read_cause = read_cause;
-                    route_epoch = previous.epoch;
+                if evidence.status == ExportObservation::Error {
+                    // Move the complete observation as a unit. Only the failure
+                    // and its cause belong to this pass.
+                    if let Some(previous) = snapshot.routes.remove(&id) {
+                        route_epoch = previous.epoch;
+                        evidence = BlackholeExportEvidence {
+                            status: ExportObservation::Error,
+                            error: evidence.error,
+                            read_cause: evidence.read_cause,
+                            ..previous.evidence
+                        };
+                        if route_epoch == epoch {
+                            evidence.counts = Default::default();
+                        }
+                    }
+                } else if evidence.observed_at.is_some() {
+                    last_success = Some(observed_at);
                 }
                 (
                     id,
@@ -457,14 +457,13 @@ impl ExportEvidenceStore {
                         prefix,
                         evidence,
                         epoch: route_epoch,
-                        freshness,
                     },
                 )
             })
             .collect();
         *snapshot = Snapshot {
             inventory_error: None,
-            observed_at: Some(observed_at),
+            observed_at: last_success,
             epoch: Some(epoch),
             routes,
         };
@@ -545,13 +544,10 @@ impl ExportEvidenceStore {
         let snapshot = self.0.read().unwrap_or_else(|poison| poison.into_inner());
         let mut summary = Self::summarize_snapshot(&snapshot, epoch, true);
         if let Some(sessions) = sessions {
-            let stale = snapshot.routes.values().any(|stored| {
-                stored
-                    .freshness
-                    .as_ref()
-                    .is_some_and(|freshness| evidence_peers_stale(freshness, sessions, now))
-            });
-            summary.historical |= stale;
+            summary.historical |= snapshot
+                .routes
+                .values()
+                .any(|stored| evidence_peers_stale(&stored.evidence, sessions, now));
         }
         summary
     }
@@ -586,10 +582,13 @@ impl ExportEvidenceStore {
             summary.historical |= historical;
             match evidence.status {
                 ExportObservation::Error => summary.errors += 1,
-                ExportObservation::NoLocalRoute => summary.no_local_route += 1,
+                ExportObservation::NoLocalRoute if !inventory_failed => summary.no_local_route += 1,
                 _ => {}
             }
-            if historical && !with_historical {
+            // Tenure scopes the error count, not which pass read this row.
+            let retained =
+                snapshot.inventory_error.is_some() || evidence.status == ExportObservation::Error;
+            if (historical || retained) && !with_historical {
                 continue;
             }
             if !inventory_failed {
@@ -597,9 +596,11 @@ impl ExportEvidenceStore {
                 summary.counts.withheld += evidence.counts.withheld;
                 summary.counts.pending += evidence.counts.pending;
             }
-            if let Some(warning) = &evidence.warning {
+            if let (Some(warning), Some(observed_at)) = (&evidence.warning, evidence.observed_at) {
                 summary.unexported.push(UnexportedBlackhole {
                     mitigation_id: *id,
+                    observed_at,
+                    retained,
                     prefix: stored.prefix.clone(),
                     warning: warning.clone(),
                 });
@@ -682,6 +683,21 @@ mod tests {
         assert!(historical.historical);
         assert_eq!(historical.status, ExportObservation::Observed);
         assert_eq!(store.current_summary(Some(8)).errors, 0);
+
+        let warning = BlackholeExportEvidence::from_read(&Ok(Some(vec![])), None, observed_at);
+        store.replace(
+            observed_at,
+            8,
+            HashMap::from([(id, ("192.0.2.10/32".to_string(), warning))]),
+        );
+        store.inventory_failed(8, "inventory unavailable".into());
+        assert!(store.current_summary(Some(8)).unexported.is_empty());
+        for epoch in [Some(8), None, Some(9)] {
+            let summary = store.summary(epoch);
+            assert_eq!(summary.historical, epoch != Some(8));
+            assert!(summary.unexported[0].retained);
+            assert_eq!(summary.unexported[0].observed_at, observed_at);
+        }
     }
 
     #[test]
@@ -740,7 +756,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_refresh_keeps_freshness_evidence_and_empty_peer_error_answer() {
+    fn failed_refresh_keeps_peers_and_their_original_session_age() {
         let store = ExportEvidenceStore::default();
         let id = Uuid::new_v4();
         let now = Timestamp::now();
@@ -773,7 +789,8 @@ mod tests {
         );
         let answer = store.get(id, Some(1)).unwrap();
         assert_eq!(answer.status, ExportObservation::Error);
-        assert!(answer.peers.is_empty());
+        assert_eq!(answer.peers[0].peer_address, "192.0.2.1");
+        assert_eq!(answer.observed_at, Some(observed_at));
         let sessions = [established_session("192.0.2.1", Some(1.0))];
         let summary = store.health_summary(Some(1), Some(&sessions), now);
         assert!(summary.historical, "{summary:?}");
@@ -1136,6 +1153,7 @@ mod tests {
             now,
         );
         assert_eq!(failed.status, ExportObservation::Error);
+        assert_eq!(failed.observed_at, None);
         assert_eq!(failed.warning, None, "unknown export is not unexported");
         assert_eq!(failed.error.as_deref(), Some("internal error: read failed"));
         let missing = BlackholeExportEvidence::from_read(&Ok(None), None, now);

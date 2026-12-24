@@ -1,5 +1,23 @@
 # Upgrade Guide
 
+## Export evidence after 0.31
+
+Update health clients to check `historical` on each export summary and
+`retained` on each `unexported` entry. A retained warning is not a current
+export failure. `observed_at` now dates successful reads only. Blackhole
+read failures degrade health with `blackhole_export_error` even after a
+committed read. Reload the [alert rules](grafana.md#export-alerts) and route
+`PrefixdBlackholeExportUnknown` alongside `PrefixdBlackholeNotExported`.
+The new warning fires immediately on the active controller. A failed read
+can clear the five-minute warning without proving recovery.
+
+An isolated export read failure does not open an operations incident or
+interrupt a recovery hold. The evaluator uses peer-session reads and the
+reconciliation result, not the [health detail](../reference/api.md#health-detail-authenticated)
+status. A separate failure of either input still follows its usual thresholds.
+The recovery hold remains two reconciliation intervals or 60 seconds,
+whichever is longer.
+
 ## Upgrade checklist
 
 ### Every install

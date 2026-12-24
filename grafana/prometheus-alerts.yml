@@ -593,6 +593,22 @@ groups:
             check the speaker version.{{ end }} Health
             detail lists each blackhole under speaker.blackhole_exports.
 
+      # Replace a lost export verdict in the same evaluation. Standby
+      # controllers can still expose errors from their last active pass.
+      - alert: PrefixdBlackholeExportUnknown
+        expr: |
+          prefixd_blackhole_export_read_errors > 0
+          and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1)
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Blackhole export unknown"
+          description: >-
+            prefixd on {{ $labels.instance }} could not read blackhole export
+            evidence. A cleared no-export warning does not prove recovery.
+            Check speaker.blackhole_exports in health detail.
+
   # Webhook delivery failures and drops, counted by destination type. The
   # error series is seeded at zero per destination so the first failure fires.
   - name: prefixd-alerting

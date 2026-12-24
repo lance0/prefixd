@@ -248,6 +248,7 @@ describe("controller strip", () => {
   })
 
   it.each([
+    ["blackhole_export_error", "Blackhole export evidence is incomplete or failed."],
     ["schema_mismatch", "Database and controller schema versions differ."],
     ["schema_unavailable", "The applied database schema version could not be read."],
   ])("shows plain text for %s", async (code, text) => {

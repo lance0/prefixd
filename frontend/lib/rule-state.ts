@@ -159,23 +159,26 @@ function exportSummary(mitigation: Mitigation, health: HealthResponse | undefine
   return mitigation.action_type === "blackhole" ? health?.speaker?.blackhole_exports : health?.speaker?.flowspec_exports
 }
 
-/**
- * Whether a peer session changed since the last export read. A rule's own
- * evidence does not notice that; health does, but only for the whole family, so
- * no rule of the family can use the read then, for good news or for bad.
- */
+/** Health and detail refresh separately. A retained warning invalidates even a cached detail. */
 export function exportIsEarlier(mitigation: Mitigation, health: HealthResponse | undefined): boolean {
-  return exportSummary(mitigation, health)?.historical === true
+  const summary = exportSummary(mitigation, health)
+  if (!summary) return false
+  if (summary.historical) return true
+  if (!summary.errors) return false
+
+  return summary.errors >= ("rules" in summary ? summary.rules : summary.blackholes)
+    || summary.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id && rule.retained)
 }
 
 function isUnexported(mitigation: Mitigation, health: HealthResponse | undefined): boolean {
-  if (exportIsEarlier(mitigation, health)) return false
   const own = mitigation.export_evidence
+  const summary = exportSummary(mitigation, health)
+  if (summary?.historical || own?.historical || own?.status === "error") return false
 
-  // The rule page also has the rule's own evidence, from the same reconciliation pass.
-  if (own?.status === "observed" && !own.historical && own.warning) return true
+  const listed = summary?.unexported.find((rule) => rule.mitigation_id === mitigation.mitigation_id)
+  if (listed) return listed.retained === false
 
-  return Boolean(exportSummary(mitigation, health)?.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id))
+  return own?.status === "observed" && Boolean(own.warning) && !exportIsEarlier(mitigation, health)
 }
 
 /** States from the speaker and export reads, for a live enforced rule that should be in the speaker now. */

@@ -673,20 +673,28 @@ impl ReconciliationLoop {
             Ok(rules) => Some(rules),
             Err(error) => {
                 tracing::warn!(%error, "FlowSpec export inventory failed; retaining previous evidence");
-                if let (Some(state), Some(epoch)) = (&self.state, export_epoch) {
-                    state.fence.with_observation_epoch(|current| {
-                        if current == Some(epoch) {
-                            state.flowspec_export_evidence.inventory_failed(
-                                epoch,
-                                "FlowSpec export inventory unavailable".into(),
-                            );
-                        }
-                    });
-                }
-                // Observation-only failure: export health reports unknown evidence.
                 None
             }
         };
+        // A failed candidate lookup is not a pass over an empty set. Mark it
+        // before the other family's walk can spend the observation budget.
+        if let (Some(state), Some(epoch)) = (&self.state, export_epoch) {
+            state.fence.with_observation_epoch(|current| {
+                if current != Some(epoch) {
+                    return;
+                }
+                if blackholes.is_none() && self.announcer.export_observer().is_some() {
+                    state
+                        .export_evidence
+                        .inventory_failed(epoch, "Blackhole export inventory unavailable".into());
+                }
+                if flowspec.is_none() {
+                    state
+                        .flowspec_export_evidence
+                        .inventory_failed(epoch, "FlowSpec export inventory unavailable".into());
+                }
+            });
+        }
         if let Some(rows) = blackholes.as_mut() {
             rows.retain(|(id, _)| !pass_expiry.completed_blackholes.contains(id));
         }
@@ -6141,18 +6149,15 @@ mod tests {
         for row in &rows {
             let evidence = evidence(row);
             assert_eq!(evidence.status, ExportObservation::Error);
-            assert!(evidence.peers.is_empty());
+            assert_eq!(evidence.peers.len(), 1);
             assert_eq!(evidence.counts.committed, 0);
         }
         assert_eq!(evidence(&rows[0]).warning.unwrap().reason, "export_policy");
         assert_eq!(evidence(&rows[1]).warning, None);
         let summary = state.export_evidence.summary(Some(0));
         assert_eq!((summary.blackholes, summary.errors), (2, 2));
-        assert_eq!(
-            summary.unexported.len(),
-            1,
-            "a stall does not clear degraded"
-        );
+        assert_eq!(summary.unexported.len(), 1);
+        assert!(summary.unexported[0].retained);
     }
 
     /// One export read per active enforced blackhole per pass, never a write;

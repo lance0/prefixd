@@ -39,7 +39,7 @@ const cleanExports: Exports = {
   errors: 0, no_local_route: 0, unexported: [],
 }
 
-const unexported = [{ mitigation_id: "rule-1", prefix: "203.0.113.10/32", reason: "export_policy", message: "Export policy denies it." }]
+const unexported = [{ mitigation_id: "rule-1", prefix: "203.0.113.10/32", reason: "export_policy", message: "Export policy denies it.", observed_at: at(-10), retained: false }]
 
 function health(exports: Partial<Exports> = {}, overrides: Partial<HealthResponse> = {}): HealthResponse {
   return {
@@ -265,7 +265,16 @@ describe("what the state never claims", () => {
   })
 
   it("still reports an unexported rule when some other export read failed", () => {
-    expect(state({}, { health: health({ unexported, errors: 1 }) }).id).toBe("not_exported")
+    expect(state({}, { health: health({ unexported, rules: 2, errors: 1 }) }).id).toBe("not_exported")
+  })
+
+  it("does not promote a retained warning, even with a cached rule detail", () => {
+    const earlier = { ...unexported[0], retained: true }
+    const mixed = health({ rules: 2, errors: 1, unexported: [earlier, { ...unexported[0], mitigation_id: "other" }] })
+    expect(state({}, { health: mixed }).id).toBe("held")
+    expect(state({ export_evidence: ownEvidence({ warning }) }, { health: mixed }).id).toBe("held")
+    expect(state({ export_evidence: ownEvidence({ warning }) }, { health: health({ errors: 1 }) }).id).toBe("held")
+    expect(state({ export_evidence: ownEvidence({ status: "error", warning }) }, { health: health({ unexported }) }).id).toBe("held")
   })
 
   it("keeps rows for up to 15 seconds after a failed refresh", () => {

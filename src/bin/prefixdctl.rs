@@ -772,6 +772,7 @@ struct ExportSummary {
 
 #[derive(Debug, Deserialize)]
 struct UnexportedRule {
+    retained: bool,
     #[serde(default)]
     prefix: String,
     #[serde(default)]
@@ -1210,16 +1211,16 @@ fn export_evidence_text(evidence: ExportEvidenceView) -> Vec<String> {
             append_not_established(&mut lines, &evidence);
         }
         "error" => {
-            let failed_at = if evidence.peers.is_empty() {
-                evidence
-                    .observed_at
-                    .as_deref()
-                    .map_or_else(String::new, |time| format!("; read attempted at {time}"))
+            let last_read = if evidence.peers.is_empty() {
+                evidence.observed_at.as_deref().map_or_else(
+                    || "; no successful read yet".into(),
+                    |time| format!("; last complete read at {time}"),
+                )
             } else {
                 String::new()
             };
             lines.push(format!(
-                "Export:         export is unknown; the last export read failed{}; this is not an empty peer list{failed_at}",
+                "Export:         export is unknown; the last export read failed{}; this is not an empty peer list{last_read}",
                 export_error_suffix(evidence.error.as_deref())
             ));
             if !evidence.peers.is_empty() {
@@ -2345,7 +2346,8 @@ fn status_reason_lines(health: &HealthResponse) -> Vec<String> {
             continue;
         };
         // The health list is unbounded; cap it like the down-router lines.
-        for rule in exports.unexported.iter().take(STATUS_DETAIL_LINES) {
+        let mut current = exports.unexported.iter().filter(|rule| !rule.retained);
+        for rule in current.by_ref().take(STATUS_DETAIL_LINES) {
             lines.push(format!(
                 "  {kind} unexported {}: {} - {}",
                 human_text(&rule.prefix),
@@ -2353,7 +2355,7 @@ fn status_reason_lines(health: &HealthResponse) -> Vec<String> {
                 human_text(&rule.message),
             ));
         }
-        let more = exports.unexported.len().saturating_sub(STATUS_DETAIL_LINES);
+        let more = current.count();
         if more > 0 {
             lines.push(format!("  and {more} more"));
         }
@@ -4301,6 +4303,11 @@ mod tests {
                 "flowspec_exports": {
                     "rules": 1,
                     "unexported": [{
+                        "retained": true,
+                        "prefix": "203.0.113.9/32",
+                        "reason": "export_policy"
+                    }, {
+                        "retained": false,
                         "mitigation_id": "00000000-0000-0000-0000-000000000001",
                         "prefix": "203.0.113.10/32",
                         "reason": "no_established_peer",
@@ -4382,6 +4389,7 @@ mod tests {
         let unexported: Vec<_> = (0..40)
             .map(|index| {
                 serde_json::json!({
+                    "retained": false,
                     "prefix": format!("203.0.113.{index}/32"),
                     "reason": "no_established_peer",
                     "message": "No peer session is Established."
@@ -4465,6 +4473,7 @@ mod tests {
                 "capabilities": { "rule_reader": true, "peer_observer": true },
                 "flowspec_exports": {
                     "unexported": [{
+                        "retained": false,
                         "prefix": "203.0.113.10/32\nspoof",
                         "reason": "no_established_peer",
                         "message": "x\u{1b}[31my"
@@ -4696,7 +4705,7 @@ mod tests {
         })));
         assert!(
             error.contains(
-                "Export:         export is unknown; the last export read failed: RPC failed: Unavailable; this is not an empty peer list; read attempted at 2026-10-20T12:00:00Z"
+                "Export:         export is unknown; the last export read failed: RPC failed: Unavailable; this is not an empty peer list; last complete read at 2026-10-20T12:00:00Z"
             ),
             "{error}"
         );

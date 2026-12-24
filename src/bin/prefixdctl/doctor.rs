@@ -237,7 +237,19 @@ fn table_text(report: &DoctorReport) -> String {
         {
             write!(out, " -").unwrap();
         }
-        writeln!(out, " {}", human_text(&row.reason)).unwrap();
+        write!(out, " {}", human_text(&row.reason)).unwrap();
+        if row.check == "export"
+            && matches!(
+                row.reason.as_str(),
+                "read_failed" | "export_budget_exhausted"
+            )
+        {
+            match row.observed_at {
+                Some(at) => write!(out, " last_complete_read={at}").unwrap(),
+                None => out.push_str(" last_complete_read=none"),
+            }
+        }
+        out.push('\n');
     }
     out
 }
@@ -333,12 +345,23 @@ mod tests {
             checked_at: jiff::Timestamp::now(),
             leased_flowspec: true,
             result: Fail,
-            checks: vec![check],
+            checks: vec![
+                check,
+                DoctorCheck::new(
+                    "export",
+                    Fail,
+                    "read_failed",
+                    Some(jiff::Timestamp::UNIX_EPOCH),
+                ),
+                DoctorCheck::new("export", Unobserved, "export_budget_exhausted", None),
+            ],
             detector_watches: Some(vec![]),
             uptime_seconds: Some(90),
         };
         let text = table_text(&report);
         assert!(text.contains("Controller uptime: 90s"), "{text}");
+        assert!(text.contains("read_failed last_complete_read=1970-01-01T00:00:00Z"));
+        assert!(text.contains("export_budget_exhausted last_complete_read=none"));
         assert!(
             text.contains("fail detector_heartbeat fast\\u{202e}mon\\u{1b}\\n detector_silent"),
             "{text}"
