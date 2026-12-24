@@ -141,7 +141,7 @@ export function actionWords(rule: RuleActionFields): string {
 /** Why a reported attack has no live rule. The page of all reports has the same outcomes under their own names. */
 const NO_RULE = new Map<string, string>([
   ["safelisted", "The address is protected"], ["not_owned", "Not a customer address"], ["no_playbook", "No playbook matches"],
-  ["guardrail_rejected", "A limit refused it"], ["paused", "Automation is paused"], ["awaiting_corroboration", "Waiting for another detector"],
+  ["guardrail_rejected", "A limit refused it"], ["paused", "Automation was paused"], ["awaiting_corroboration", "Waiting for another detector"],
   ["failed", "The rule could not be added"], ["conflict", "Conflicts with another rule"], ["dry_run", "Dry run"],
   ["outgoing_only", "The address sends the attack"], ["mitigated", "Its rule has ended"], ["extended", "Its rule has ended"],
   ["attack_already_ended", "The attack had already ended"],

@@ -245,6 +245,32 @@ describe("what is going on now", () => {
     expect(state()).toMatchObject({ id: "not_exported", detail: expect.stringMatching(/from an earlier read/) })
   })
 
+  it("claims nothing about the rules while the speaker does not answer, and reads again as soon as it does", async () => {
+    const problem = { mitigation_id: "held", prefix: "203.0.113.1/32", kind: "no_matching_family" }
+    const exports = { historical: false, observed_at: at(-9), rules: 2, counts: { committed: 1, withheld: 1, pending: 0 }, errors: 0, no_local_route: 0, unexported: [problem] }
+    const slow = deferred<Response>()
+    let isDown = false
+    controller.route("GET", "/v1/health/detail", () => json({ status: "degraded", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 2, database: "connected", gobgp: { status: isDown ? "error" : "connected" }, auth_mode: "none", speaker: { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true, flowspec_export: true }, flowspec_exports: exports } }))
+    const readAt = at(0)
+    const good = json({ backend: "mock", read_at: readAt, observation_scope: "adapter_local_flow_spec", routes: [route("203.0.113.1")] })
+    controller.route("GET", "/v1/speaker/routes", () => (isDown ? slow.promise : good.clone()))
+    const { result, handles } = show()
+    const states = () => result.current.rules.map(({ state }) => state.id)
+    await waitFor(() => expect(states()).toEqual(["not_exported", "missing"]))
+    isDown = true
+    const before = controller.calls("GET", "/v1/speaker/routes").length
+    await act(() => handles.mutate()("health-detail"))
+    // The last answer about the rules was good, and the next one takes its time.
+    await waitFor(() => expect(states()).toEqual(["speaker_unreadable", "speaker_unreadable"]))
+    await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes").length).toBeGreaterThan(before))
+    await act(async () => { slow.resolve(failure(502)); await slow.promise })
+    expect(states()).toEqual(["speaker_unreadable", "speaker_unreadable"])
+    expect(result.current.context.speakerEvidence.lastReadAt).toBe(readAt)
+    isDown = false
+    await act(() => handles.mutate()("health-detail"))
+    await waitFor(() => expect(states()).toEqual(["not_exported", "missing"]))
+  })
+
   it.each(["/v1/mitigations", "/v1/signal-groups", "/v1/config/correlation", "/v1/events"])("never counts zero when %s cannot be read", async (path) => {
     mitigations = []
     const seen: ApiRequest[] = []

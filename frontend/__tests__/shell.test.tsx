@@ -182,6 +182,30 @@ describe("what needs a person", () => {
     expect(within(link).getByText("?")).toBeVisible()
   })
 
+  it("does not announce an address again that was only out of sight while the speaker could not be read", async () => {
+    vi.useFakeTimers()
+
+    try {
+      mitigations = [missing("203.0.113.1")]
+      signIn(controller, "credentials", operatorResponse("viewer"))
+      const app = renderApp(<TimeZoneProvider><WebSocketProvider><Shell>Page</Shell></WebSocketProvider></TimeZoneProvider>, { url: "/events" })
+      const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+      await wait(5000)
+      expect(menu().getByRole("link", { name: "Overview, 1 address needs you" })).toBeInTheDocument()
+      controller.route("GET", "/v1/speaker/routes", () => failure(502))
+      await act(async () => { await app.mutate()("speaker-routes").catch(() => {}) })
+      await wait(1000)
+      expect(menu().getByRole("link", { name: "Overview" })).toBeInTheDocument()
+      controller.route("GET", "/v1/speaker/routes", () => json({ backend: "mock", read_at: at(0), observation_scope: "adapter_local_flow_spec", routes: [] }))
+      await act(async () => { await app.mutate()("speaker-routes") })
+      await wait(20_000)
+      expect(menu().getByRole("link", { name: "Overview, 1 address needs you" })).toBeInTheDocument()
+      expect(screen.getByRole("status", { name: "News" })).toBeEmptyDOMElement()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it("announces a new address once, at most every 10 seconds, and not what was there at the start", async () => {
     vi.useFakeTimers()
 

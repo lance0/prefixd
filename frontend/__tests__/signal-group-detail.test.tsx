@@ -195,7 +195,7 @@ describe("SignalGroupDetailPage", () => {
 
     expect(screen.getByRole("heading", { level: 1, name: "203.0.113.10" })).toBeInTheDocument()
     expect(fact("Attack")).toHaveTextContent("UDP flood")
-    expect(screen.getByText("Resolved")).toBeInTheDocument()
+    expect(screen.getByText("Rule added")).toBeInTheDocument()
     expect(fact("Detectors")).toHaveTextContent("2")
     expect(screen.getByText("Enough detectors agree")).toBeInTheDocument()
 
@@ -232,7 +232,7 @@ describe("SignalGroupDetailPage", () => {
     // Header
     expect(screen.getByText("198.51.100.25")).toBeInTheDocument()
     expect(fact("Attack")).toHaveTextContent("SYN flood")
-    expect(screen.getByText("Open")).toBeInTheDocument()
+    expect(screen.getByText("Waits for reports")).toBeInTheDocument()
 
     // A group without a recorded playbook has no known requirement
     expectUnknownRequirement()
@@ -247,7 +247,7 @@ describe("SignalGroupDetailPage", () => {
     await renderPage("grp-3")
 
     // Status badge
-    expect(screen.getByText("Expired")).toBeInTheDocument()
+    expect(screen.getByText("No new rule")).toBeInTheDocument()
 
     // A group without a recorded playbook has no known requirement
     expectUnknownRequirement()

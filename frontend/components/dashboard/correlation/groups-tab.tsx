@@ -1,6 +1,7 @@
 "use client"
 
 import { useMemo } from "react"
+import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { GroupPanel, groupState } from "@/components/dashboard/correlation/group-details"
 import { WithDetails } from "@/components/dashboard/details"
@@ -19,10 +20,11 @@ import { VECTOR_OPTIONS, vectorName, type Names } from "@/lib/rule-row"
 import { timeLeftWords } from "@/lib/rule-words"
 
 const FILTERS = ["status", "vector", "since"] as const
-const DEFAULTS = { status: "open" }
+// Not only those that wait for reports: an attack that has its rule does not, and is what an operator looks for.
+const DEFAULTS = { status: "all" }
 const CHOICES = { since: SINCE_OPTIONS }
 
-const STATUS_OPTIONS: Option[] = [{ value: "all", label: "Any status" }, { value: "open", label: "Open" }, { value: "resolved", label: "Resolved" }, { value: "expired", label: "Expired" }]
+const STATUS_OPTIONS: Option[] = [{ value: "all", label: "Any status" }, { value: "open", label: "Waits for reports" }, { value: "resolved", label: "Rule added" }, { value: "expired", label: "No new rule" }]
 
 const idOf = (group: SignalGroup) => group.group_id
 const timeOf = (group: SignalGroup) => group.created_at
@@ -63,6 +65,12 @@ const columnsOf = (names: Names): Column<SignalGroup>[] => [
   { label: "Waits for reports", className: "w-40 text-right @max-3xl:hidden", cell: (group) => <Wait group={group} /> },
 ]
 
+function openWords({ count, has_more: hasMore }: { count: number; has_more: boolean }): string {
+  if (count === 0) return "None waits for more reports."
+
+  return `${hasMore ? "More than " : ""}${count} ${count === 1 && !hasMore ? "waits" : "wait"} for more reports.`
+}
+
 /** What the detectors reported together, attack by attack. */
 export function GroupsTab() {
   const { values, refusal, isFiltered, change, clear, selected, select } = useUrlFilters(FILTERS, DEFAULTS, CHOICES)
@@ -79,15 +87,15 @@ export function GroupsTab() {
       onOpenPage={() => router.push(`/correlation/groups/${selected}`)}
       panel={selected === null ? null : (props) => <GroupPanel key={selected} id={selected} group={list.rows?.find((group) => group.group_id === selected)} {...props} />}
     >
-      <PageHeader title="Attacks" note={<>Reports of one attack from all detectors together.{openIsOld ? " How many are open now is not known." : open ? ` ${open.has_more ? "More than " : ""}${open.count} ${open.count === 1 ? "is" : "are"} open now.` : ""}</>} />
+      <PageHeader title="Attacks" note={<>Reports of one attack from all detectors together.{openIsOld ? " How many wait for more reports is not known." : open ? ` ${openWords(open)}` : ""}</>} />
       <Filters onClear={isFiltered ? clear : null}>
         <SelectFilter label="Status" value={values.status} options={STATUS_OPTIONS} onChange={(status) => change({ status })} />
         <SelectFilter label="Attack" value={values.vector === "all" ? "" : values.vector} options={VECTOR_OPTIONS} onChange={(vector) => change({ vector })} />
         <SinceFilter value={values.since} onChange={(since) => change({ since })} />
       </Filters>
       <List
-        name={values.status === "open" ? "open attacks" : "attacks"} list={list} columns={columns} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
-        empty={{ title: "No attack is open now", detail: "An attack is open while more reports of it can arrive.", action: <Button variant="outline" size="sm" onClick={() => change({ status: "all" })}>Show all attacks</Button> }}
+        name="attacks" list={list} columns={columns} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
+        empty={{ title: "No attack is stored", detail: "Only reports about an address of a customer are listed here, and only while correlation is on.", action: <Button variant="outline" size="sm" nativeButton={false} role="link" render={<Link href="/events" />}>Show all reports</Button> }}
         failure={(error) => apiErrorMessage(error, "Detectors can still send reports.")}
       />
     </WithDetails>
