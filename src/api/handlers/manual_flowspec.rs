@@ -499,12 +499,12 @@ pub(super) async fn validate_manual_flowspec_on(
     request_body = CreateMitigationRequest,
     responses(
         (status = 200, description = "Controller-side checks passed at checked_at; nothing was saved", body = FlowSpecAdmissionPreview),
-        (status = 400, description = "Invalid FlowSpec input; blackhole preview is unsupported", body = FlowSpecAdmissionPreview),
+        (status = 400, description = "Invalid FlowSpec input; blackhole preview is unsupported. A malformed JSON body gets an `ErrorResponse`.", body = FlowSpecAdmissionPreview),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "Operator role required"),
         (status = 409, description = "Conflicting target or owner", body = FlowSpecAdmissionPreview),
-        (status = 422, description = "Guardrail refusal uses the preview response; malformed JSON shape uses the framework rejection body", body = FlowSpecAdmissionPreview),
-        (status = 503, description = "Safety-read failures or the five-second read-only deadline use the preview response; standby middleware returns the standard error response", body = FlowSpecAdmissionPreview)
+        (status = 422, description = "Guardrail refusal uses the preview response. A malformed JSON body gets an `ErrorResponse`.", body = FlowSpecAdmissionPreview),
+        (status = 503, description = "Safety-read failures or the five-second read-only deadline use the preview response. Before the handler runs, the answer is an `ErrorResponse`.", body = FlowSpecAdmissionPreview)
     )
 )]
 pub async fn preview_manual_flowspec(

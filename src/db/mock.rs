@@ -34,6 +34,8 @@ struct StoredAttack {
     mode: crate::config::OperationMode,
     refused: i32,
     ended: Option<(Timestamp, crate::domain::AttackEnd)>,
+    // Admission checks for any recorded unban, even if another end won.
+    recorded_unban: bool,
 }
 
 /// The rules that an unban decides on, the open attacks that it ends and the rules
@@ -399,18 +401,21 @@ fn record_ban_mitigation(events: &mut [AttackEvent], event_id: Uuid, mitigation_
 }
 
 impl MockRepository {
-    /// The stored end of an attack, or its stored unban with the same ID, which
-    /// can come before the ban.
+    /// Match the event read's ORDER BY at, cause, including a paired unban
+    /// received before the ban itself.
     fn attack_end(
         attack: &StoredAttack,
         ban: &AttackEvent,
         events: &[AttackEvent],
         unbans: &HashMap<Uuid, StoredUnban>,
     ) -> Option<(Timestamp, crate::domain::AttackEnd)> {
-        attack.ended.or_else(|| {
-            Self::own_unban(ban, events, unbans)
-                .map(|unban| (unban.ingested_at, crate::domain::AttackEnd::Unban))
-        })
+        let paired = Self::own_unban(ban, events, unbans)
+            .map(|unban| (unban.ingested_at, crate::domain::AttackEnd::Unban));
+        attack
+            .ended
+            .into_iter()
+            .chain(paired)
+            .min_by_key(|(at, by)| (*at, by.as_str()))
     }
 
     fn own_unban<'a>(
@@ -652,6 +657,7 @@ impl MockRepository {
                 && (events.iter()).any(|event| event.event_id == *id && ends(event))
             {
                 attack.ended = Some((at, end));
+                attack.recorded_unban = end == crate::domain::AttackEnd::Unban;
             }
         }
     }
@@ -1653,6 +1659,7 @@ impl RepositoryTrait for MockRepository {
                 mode,
                 refused: 0,
                 ended: None,
+                recorded_unban: false,
             };
             self.attacks.lock().unwrap().insert(event.event_id, attack);
         }
@@ -2058,8 +2065,18 @@ impl RepositoryTrait for MockRepository {
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
-        for (id, end, at) in ends {
-            self.end_matching(*end, *at, |event| event.event_id == *id);
+        // Unlike a fresh selection, a delayed batch can add another end.
+        let mut attacks = self.attacks.lock().unwrap();
+        for &(id, end, at) in ends {
+            if let Some(attack) = attacks.get_mut(&id) {
+                attack.recorded_unban |= end == crate::domain::AttackEnd::Unban;
+                if attack
+                    .ended
+                    .is_none_or(|(time, cause)| (at, end.as_str()) < (time, cause.as_str()))
+                {
+                    attack.ended = Some((at, end));
+                }
+            }
         }
         Ok(())
     }
@@ -2199,10 +2216,7 @@ impl RepositoryTrait for MockRepository {
                     .lock()
                     .unwrap()
                     .get(&event.event_id)
-                    .and_then(|attack| {
-                        matches!(attack.ended, Some((_, crate::domain::AttackEnd::Unban)))
-                            .then_some(DetectorEnd::Recorded)
-                    })
+                    .and_then(|attack| attack.recorded_unban.then_some(DetectorEnd::Recorded))
             };
         }
         Ok(admission)

@@ -304,6 +304,9 @@ scripts/test-rustbgpd.sh
 scripts/test-gobgp.sh
 ```
 
+For a longer PostgreSQL and in-memory attack comparison, run
+`PREFIXD_ATTACK_SEEDS=500 cargo test --locked --features test-utils --lib compare_attack_stores`.
+
 ### Dashboard tests
 
 Run `bun run test` in `frontend/`. Pure validation, formatting and API tests
