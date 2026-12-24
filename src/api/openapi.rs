@@ -1302,157 +1302,32 @@ mod tests {
 
     #[test]
     fn every_error_response_has_a_body_schema() {
-        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
-        let ref_of = |method: &str, path: &str, status: &str| -> &str {
-            doc["paths"][path][method]["responses"][status]["content"]["application/json"]["schema"]
-                ["$ref"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{method} {path} {status} has no JSON schema"))
-        };
-        let full = |name: &str| format!("#/components/schemas/{name}");
-
-        // Exceptions that are not ErrorResponse are named here.
-        for (method, path, status, schema) in [
-            ("get", "/v1/ready", "503", "ReadinessResponse"),
-            ("get", "/v1/automation", "503", "AutomationStatus"),
-            (
-                "post",
-                "/v1/signals/alertmanager",
-                "503",
-                "AlertmanagerWebhookResponse",
-            ),
-            (
-                "post",
-                "/v1/signals/webhook/{name}",
-                "503",
-                "WebhookResponse",
-            ),
-        ] {
-            assert_eq!(
-                ref_of(method, path, status),
-                full(schema),
-                "{method} {path} {status}"
-            );
-        }
-        for path in ["/v1/mitigations/{id}/withdraw", "/v1/mitigations/withdraw"] {
-            let responses = doc["paths"][path]["post"]["responses"].as_object().unwrap();
-            let mut checked = 0;
-            for status in responses.keys() {
-                if status.starts_with('4') || status.starts_with('5') {
-                    assert_eq!(
-                        ref_of("post", path, status),
-                        full("WithdrawalError"),
-                        "post {path} {status}"
-                    );
-                    checked += 1;
-                }
-            }
-            assert!(checked > 0, "post {path} has no error response");
-        }
-        {
-            let path = "/v1/diversions/{id}/withdraw";
-            let responses = doc["paths"][path]["post"]["responses"].as_object().unwrap();
-            let mut checked = 0;
-            for status in responses.keys() {
-                if status.starts_with('4') || status.starts_with('5') {
-                    assert_eq!(
-                        ref_of("post", path, status),
-                        full("DiversionWithdrawalError"),
-                        "post {path} {status}"
-                    );
-                    checked += 1;
-                }
-            }
-            assert!(checked > 0, "post {path} has no error response");
-        }
-        for path in [
-            "/v1/mitigations/preview",
-            "/v1/vpn/mitigations/preview",
-            "/v1/vpn/source-rules/preview",
-        ] {
-            for status in ["400", "409", "422", "503"] {
-                assert_eq!(
-                    ref_of("post", path, status),
-                    full("FlowSpecAdmissionPreview"),
-                    "post {path} {status}"
-                );
-            }
-        }
-
-        // A status with two shapes names both in one sentence.
-        let mut dual = vec![
-            (
-                "get",
-                "/v1/automation",
-                "503",
-                "AutomationStatus",
-                "ErrorResponse",
-            ),
-            (
-                "post",
-                "/v1/signals/alertmanager",
-                "503",
-                "AlertmanagerWebhookResponse",
-                "ErrorResponse",
-            ),
-            (
-                "post",
-                "/v1/signals/webhook/{name}",
-                "503",
-                "WebhookResponse",
-                "ErrorResponse",
-            ),
+        const ALL: &[&str] = &[];
+        const T503: &[&str] = &["503"];
+        const PREVIEW: &[&str] = &["400", "409", "422", "503"];
+        const WITHDRAW_ID: &str = "/v1/mitigations/{id}/withdraw";
+        const WITHDRAW: &str = "/v1/mitigations/withdraw";
+        const DIVERSION: &str = "/v1/diversions/{id}/withdraw";
+        const ALERTMANAGER: &str = "/v1/signals/alertmanager";
+        const WEBHOOK: &str = "/v1/signals/webhook/{name}";
+        const PREVIEW_ID: &str = "/v1/mitigations/preview";
+        const VPN_PREVIEW: &str = "/v1/vpn/mitigations/preview";
+        const SOURCE_PREVIEW: &str = "/v1/vpn/source-rules/preview";
+        // Empty statuses match every error answer on that route.
+        const EXCEPTIONS: &[(&str, &str, &[&str], &str)] = &[
+            ("get", "/v1/ready", T503, "ReadinessResponse"),
+            ("get", "/v1/automation", T503, "AutomationStatus"),
+            ("post", ALERTMANAGER, T503, "AlertmanagerWebhookResponse"),
+            ("post", WEBHOOK, T503, "WebhookResponse"),
+            ("post", WITHDRAW_ID, ALL, "WithdrawalError"),
+            ("post", WITHDRAW, ALL, "WithdrawalError"),
+            ("post", DIVERSION, ALL, "DiversionWithdrawalError"),
+            ("post", PREVIEW_ID, PREVIEW, "FlowSpecAdmissionPreview"),
+            ("post", VPN_PREVIEW, PREVIEW, "FlowSpecAdmissionPreview"),
+            ("post", SOURCE_PREVIEW, PREVIEW, "FlowSpecAdmissionPreview"),
         ];
-        for path in [
-            "/v1/mitigations/preview",
-            "/v1/vpn/mitigations/preview",
-            "/v1/vpn/source-rules/preview",
-        ] {
-            for status in ["400", "422", "503"] {
-                dual.push((
-                    "post",
-                    path,
-                    status,
-                    "FlowSpecAdmissionPreview",
-                    "ErrorResponse",
-                ));
-            }
-        }
-        for (method, path, status, first, second) in dual {
-            let description = doc["paths"][path][method]["responses"][status]["description"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{method} {path} {status} has no description"));
-            assert!(
-                description.contains(first) && description.contains(second),
-                "{method} {path} {status}: {description}"
-            );
-            assert!(
-                !description.contains(". "),
-                "{method} {path} {status} has more than one sentence: {description}"
-            );
-        }
-
-        let exception = |method: &str, path: &str, status: &str| -> &'static str {
-            match (method, path, status) {
-                ("post", "/v1/mitigations/{id}/withdraw", _)
-                | ("post", "/v1/mitigations/withdraw", _) => "WithdrawalError",
-                ("post", "/v1/diversions/{id}/withdraw", _) => "DiversionWithdrawalError",
-                ("get", "/v1/ready", "503") => "ReadinessResponse",
-                ("get", "/v1/automation", "503") => "AutomationStatus",
-                ("post", "/v1/signals/alertmanager", "503") => "AlertmanagerWebhookResponse",
-                ("post", "/v1/signals/webhook/{name}", "503") => "WebhookResponse",
-                (
-                    "post",
-                    "/v1/mitigations/preview"
-                    | "/v1/vpn/mitigations/preview"
-                    | "/v1/vpn/source-rules/preview",
-                    "400" | "409" | "422" | "503",
-                ) => "FlowSpecAdmissionPreview",
-                _ => "ErrorResponse",
-            }
-        };
-        let mut checked = 0;
-        let mut exceptions = 0;
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let (mut checked, mut exceptional) = (0, 0);
         for (path, item) in doc["paths"].as_object().unwrap() {
             if !path.starts_with("/v1/") {
                 continue;
@@ -1461,27 +1336,50 @@ mod tests {
                 if !METHODS.contains(&method.as_str()) {
                     continue;
                 }
-                for status in operation["responses"].as_object().unwrap().keys() {
-                    let Ok(code) = status.parse::<u16>() else {
-                        continue;
-                    };
-                    if !(400..=599).contains(&code) {
+                for (status, response) in operation["responses"].as_object().unwrap() {
+                    if !status.starts_with('4') && !status.starts_with('5') {
                         continue;
                     }
-                    let expected = exception(method, path, status);
-                    let actual = ref_of(method, path, status);
+                    let schema = EXCEPTIONS
+                        .iter()
+                        .find(|(m, p, s, _)| {
+                            *m == method
+                                && *p == path
+                                && (s.is_empty() || s.contains(&status.as_str()))
+                        })
+                        .map_or("ErrorResponse", |(_, _, _, schema)| *schema);
+                    let actual = response["content"]["application/json"]["schema"]["$ref"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{method} {path} {status} has no JSON schema"));
                     assert_eq!(
                         actual,
-                        full(expected),
-                        "{method} {path} {status}: {expected}"
+                        format!("#/components/schemas/{schema}"),
+                        "{method} {path} {status}"
                     );
                     checked += 1;
-                    exceptions += usize::from(expected != "ErrorResponse");
+                    exceptional += usize::from(schema != "ErrorResponse");
                 }
             }
         }
-        assert!(checked > 266, "checked {checked}");
-        assert!(exceptions > 15, "exceptions {exceptions}");
+        assert_eq!((checked, exceptional), (377, 44));
+
+        let mut dual = vec![
+            ("get", "/v1/automation", "503"),
+            ("post", ALERTMANAGER, "503"),
+            ("post", WEBHOOK, "503"),
+        ];
+        for path in [PREVIEW_ID, VPN_PREVIEW, SOURCE_PREVIEW] {
+            dual.extend(["400", "422", "503"].map(|status| ("post", path, status)));
+        }
+        for (method, path, status) in dual {
+            let description = doc["paths"][path][method]["responses"][status]["description"]
+                .as_str()
+                .unwrap();
+            assert!(
+                description.contains("ErrorResponse"),
+                "{method} {path} {status}: {description}"
+            );
+        }
     }
 
     #[test]

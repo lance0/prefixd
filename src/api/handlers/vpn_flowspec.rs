@@ -91,11 +91,11 @@ pub async fn create_vpn_mitigation(
 
 #[utoipa::path(post, path = "/v1/vpn/mitigations/preview", tag = "mitigations", request_body = VpnMitigationRequest,
     responses((status=200,description="Read-only scoped admission and family capability snapshot",body=FlowSpecAdmissionPreview),
-    (status=400,description="Returns FlowSpecAdmissionPreview for invalid VPN input and ErrorResponse for a malformed JSON body",body=FlowSpecAdmissionPreview),
+    (status=400,description="Invalid VPN input. A malformed JSON body gets an `ErrorResponse`.",body=FlowSpecAdmissionPreview),
     (status=401,description="Authentication required"),(status=403,description="Operator role required"),
     (status=409,description="Conflicting intent",body=FlowSpecAdmissionPreview),
-    (status=422,description="Returns FlowSpecAdmissionPreview for a guardrail refusal and ErrorResponse for a malformed JSON shape",body=FlowSpecAdmissionPreview),
-    (status=503,description="Returns FlowSpecAdmissionPreview when safety reads fail or the five-second read-only deadline passes, and ErrorResponse when the controller is in standby or the API token store unavailable (`credential store unavailable; retry`) or session lookup unavailable",body=FlowSpecAdmissionPreview)))]
+    (status=422,description="Guardrail refusal. A malformed JSON body gets an `ErrorResponse`.",body=FlowSpecAdmissionPreview),
+    (status=503,description="Safety reads are unavailable. Before the handler runs, the answer is an `ErrorResponse`.",body=FlowSpecAdmissionPreview)))]
 pub async fn preview_vpn_mitigation(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
@@ -120,11 +120,11 @@ pub async fn create_source_only_vpn(
 
 #[utoipa::path(post, path = "/v1/vpn/source-rules/preview", tag = "mitigations", request_body = SourceOnlyVpnRequest,
     responses((status=200,description="Read-only source-only preview; destination is any in the named VRF",body=FlowSpecAdmissionPreview),
-    (status=400,description="Returns FlowSpecAdmissionPreview for invalid source-only input and ErrorResponse for a malformed JSON body",body=FlowSpecAdmissionPreview),
+    (status=400,description="Invalid source-only input. A malformed JSON body gets an `ErrorResponse`.",body=FlowSpecAdmissionPreview),
     (status=401,description="Authentication required"),(status=403,description="Operator role required"),
     (status=409,description="Conflicting intent",body=FlowSpecAdmissionPreview),
-    (status=422,description="Returns FlowSpecAdmissionPreview for a safelist or quota refusal and ErrorResponse for a malformed JSON shape",body=FlowSpecAdmissionPreview),
-    (status=503,description="Returns FlowSpecAdmissionPreview when safety reads fail or the five-second read-only deadline passes, and ErrorResponse when the controller is in standby or the API token store unavailable (`credential store unavailable; retry`) or session lookup unavailable",body=FlowSpecAdmissionPreview)))]
+    (status=422,description="Safelist or quota refusal. A malformed JSON body gets an `ErrorResponse`.",body=FlowSpecAdmissionPreview),
+    (status=503,description="Safety reads are unavailable. Before the handler runs, the answer is an `ErrorResponse`.",body=FlowSpecAdmissionPreview)))]
 pub async fn preview_source_only_vpn(
     State(state): State<Arc<AppState>>,
     principal: AuthPrincipal,
