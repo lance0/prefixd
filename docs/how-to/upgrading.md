@@ -598,6 +598,26 @@ added meanwhile is decided too.
 The migration is one-way, like the others in this release. See
 [PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
 
+## Detector incidents and migration 038
+
+Migration 038 lets an [operational incident](alerting.md#when-a-detector-goes-silent)
+have the causes `detector_silent` and `detector_traffic_stale`. It replaces one
+check constraint on `operations_incidents` and changes no row; open incidents
+keep their ID. PostgreSQL reads the table once under a brief exclusive lock. It
+is a small table: resolved incidents are removed after 30 days.
+
+Only a source with `heartbeat_interval_seconds` can cause such an incident, so
+an upgrade without that setting changes nothing. With it, a missed heartbeat now
+sends `operations.degraded` to each destination with `operations: true`, also
+during an automation pause. Scripts that read `causes` from health detail, the
+WebSocket feed or a webhook must accept the two new values. While a watch waits
+for its first heartbeat, `operations` in health detail is `unknown` with the new
+reason `detector_waiting`. Upgrade the dashboard with the controller.
+
+The migration is one-way, like the others in this release: older binaries refuse
+schema 38, and their constraint would refuse the new causes. See
+[PostgreSQL migrations 029 to 038](#postgresql-migrations-029-to-038).
+
 ### Observed rules and migration 034
 
 Migration 034 creates the empty `observed_rules` table and its indexes. It
@@ -635,16 +655,17 @@ restore can revive withdrawn rules and lose pauses, consumed event IDs and
 revoked tokens.
 
 Migrations 030 (`events`), 032 (`mitigations`), 033 (`signal_groups`), 035,
-037 and 038 (`events` again) and 036 (`observed_rules`) take a brief `ACCESS EXCLUSIVE`
-lock on existing tables; 035 and 038 also read `events` once to build their
-partial indexes. Migration 029 adds tables and reads `speaker_pop_bindings`
-without locking `events` or `mitigations`; 031 and 034 create new tables. Each
-migration waits at most 2 seconds per lock attempt and retries up to five times
-with jittered exponential backoff, giving up after about 17.5 seconds per
-migration. The table `observed_rules` is created empty in the same start, so 036
-has no older session to wait for; allow up to about 105 seconds across the six
-locking migrations against pre-existing tables, before DDL execution or the
-separate wait for the migration advisory lock. See
+037 and 038 (`events` again), 036 (`observed_rules`) and 038 (`operations_incidents`)
+take a brief `ACCESS EXCLUSIVE` lock on existing tables; 035 and 038 (`events`)
+also read `events` once to build their partial indexes. Migration 029 adds tables
+and reads `speaker_pop_bindings` without locking `events` or `mitigations`; 031
+and 034 create new tables. Each migration waits at most 2 seconds per lock
+attempt and retries up to five times with jittered exponential backoff, giving up
+after about 17.5 seconds per migration. The tables `observed_rules` and
+`operations_incidents` are created empty in the same start, so 036 and 038
+(`operations_incidents`) have no older session to wait for; allow up to about 105
+seconds across the six locking migrations against pre-existing tables, before DDL
+execution or the separate wait for the migration advisory lock. See
 [Check the running schema version](#check-the-running-schema-version).
 
 ## PostgreSQL 16 to 18

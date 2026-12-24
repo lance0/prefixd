@@ -805,6 +805,106 @@ async fn migration_035_leaves_stored_events_without_an_attack() {
     assert_eq!(open.unwrap(), []);
 }
 
+/// The incidents of a filled 037 database keep their rows, IDs and the one open
+/// incident per POP. Only the two detector causes become valid. A blocked table
+/// leaves the old check and no version row.
+#[tokio::test]
+async fn migration_038_adds_only_the_detector_causes() {
+    use prefixd::db::RepositoryTrait;
+    use prefixd::domain::{CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE};
+
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 37).await;
+    sqlx::raw_sql(
+        "INSERT INTO operations_incidents (pop, causes, opened_at, updated_at, resolved_at)
+         SELECT 'pop-' || n % 5, ARRAY['withdrawal_pending', 'speaker_observation'],
+                now() - interval '2 hours', now() - interval '1 hour', now() - interval '1 hour'
+         FROM generate_series(1, 20000) AS n;
+         INSERT INTO operations_incidents (incident_id, pop, causes)
+         VALUES ('00000000-0000-4000-8000-000000000001', 'pop-1',
+                 ARRAY['reconciliation_failing']);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let insert = |pop: &'static str, causes: &'static str| {
+        sqlx::query(
+            "INSERT INTO operations_incidents (pop, causes)
+             VALUES ($1, string_to_array($2, ','))",
+        )
+        .bind(pop)
+        .bind(causes)
+        .execute(&pool)
+    };
+    assert!(insert("pop-2", "detector_silent").await.is_err());
+    let rows = "SELECT md5(string_agg(to_jsonb(i)::text, '' ORDER BY incident_id))
+                FROM operations_incidents AS i";
+    let before: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
+    let check = "SELECT pg_get_constraintdef(oid) FROM pg_constraint
+                 WHERE conname = 'operations_incidents_causes_check'";
+    let old_check: String = sqlx::query_scalar(check).fetch_one(&pool).await.unwrap();
+
+    let (version, name, sql) = MIGRATIONS[37];
+    assert_eq!((version, name), (38, "detector_incident_causes"));
+    let mut reader = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE operations_incidents IN ACCESS SHARE MODE")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    let mut blocked = pool.begin().await.unwrap();
+    prefixd::db::migrate::set_local_lock_timeout(&mut blocked)
+        .await
+        .unwrap();
+    let error = sqlx::raw_sql(sql).execute(&mut *blocked).await.unwrap_err();
+    let code = error.as_database_error().and_then(|error| error.code());
+    assert_eq!(code.as_deref(), Some("55P03"), "{error}");
+    blocked.rollback().await.unwrap();
+    reader.rollback().await.unwrap();
+    let kept: String = sqlx::query_scalar(check).fetch_one(&pool).await.unwrap();
+    assert_eq!(kept, old_check);
+
+    let started = Instant::now();
+    let migrated = prefixd::db::init_postgres_pool(&fixture.url).await.unwrap();
+    println!(
+        "start with migration 038, 20001 rows: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(recorded(&pool).await[37].1, name);
+    let started = Instant::now();
+    sqlx::raw_sql(sql).execute(&pool).await.expect("replay 038");
+    println!("038 alone, 20001 rows: {:?}", started.elapsed());
+    let after: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
+    assert_eq!(after, before);
+
+    for causes in ["", "bogus", "detector_silent,bogus"] {
+        assert!(insert("pop-2", causes).await.is_err(), "{causes:?}");
+    }
+    assert!(
+        insert("pop-1", "detector_silent").await.is_err(),
+        "a second open incident for one POP"
+    );
+    let repo = prefixd::db::Repository::new(migrated);
+    let open = repo.open_operations_incident("pop-1").await.unwrap();
+    let open = open.expect("the old open incident survives");
+    assert_eq!(
+        open.incident_id,
+        uuid::Uuid::from_u128(0x4000_8000_0000_0000_0001)
+    );
+    let causes = [
+        CAUSE_DETECTOR_SILENT.to_string(),
+        CAUSE_DETECTOR_TRAFFIC_STALE.to_string(),
+    ];
+    let known = Some((open.incident_id, open.causes.as_slice()));
+    let changed = repo
+        .record_operations_degraded("pop-1", &causes, known, None, None)
+        .await
+        .unwrap();
+    assert!(changed.updated && !changed.opened);
+    assert_eq!(changed.incident.incident_id, open.incident_id);
+    assert_eq!(changed.incident.causes, causes);
+}
+
 /// The unbans of a filled 036 database keep their rows and their replay, and
 /// carry no marker of the new way of deciding.
 #[tokio::test]

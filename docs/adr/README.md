@@ -54,7 +54,7 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [044](044-observe-playbooks.md) | Observe a playbook before enforcing it | Accepted (setting and recording built; totals planned) | 2026-12-22 |
 | [045](045-open-attacks.md) | Keep an attack open until its detector ends it | Accepted (slice 1 built) | 2026-12-22 |
 | [046](046-protection-loss.md) | Confirm large losses of protection | Accepted | 2026-12-22 |
-| [047](047-detector-heartbeats.md) | Know when a detector goes silent | Proposed | 2026-12-23 |
+| [047](047-detector-heartbeats.md) | Know when a detector goes silent | Accepted | 2026-12-23 |
 | [048](048-guarded-rule-calls.md) | Guard leased rule calls against late delivery | Proposed | 2026-12-23 |
 | [049](049-inventory-sync.md) | Import inventory from NetBox | Accepted for slice 1 | 2026-12-23 |
 

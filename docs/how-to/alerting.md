@@ -529,8 +529,10 @@ There is no switch to pause a destination; remove it to stop its alerts.
 ## Send operational incidents
 
 The active enforced controller records an operational incident for its POP when
-withdrawals stay pending, the speaker's session state can't be read, or
-reconciliation passes keep failing. The dashboard banner and health detail
+withdrawals stay pending, the speaker's session state can't be read,
+reconciliation passes keep failing, or a
+[watched detector](../reference/configuration.md#detector-heartbeats) goes
+silent. The dashboard banner and health detail
 always show it. A destination also receives it once it sets
 `operations: true`:
 
@@ -559,6 +561,8 @@ receives none, even with no filter at all.
 | `withdrawal_pending` | pending withdrawals |
 | `speaker_observation` | speaker session state unreadable |
 | `reconciliation_failing` | reconciliation passes failing |
+| `detector_silent` | detector heartbeat missing |
+| `detector_traffic_stale` | detector traffic counters not advancing |
 
 The message reads `Operations degraded at pop-a: pending withdrawals, speaker
 session state unreadable`, or `Operations recovered at pop-a`. Every alert for
@@ -609,6 +613,53 @@ a person to close; prefixd sends no resolve for it. The same holds for
 Dashboard notification mutes and quiet hours for `operations.degraded` and
 `operations.recovered` apply to dashboard toasts only; they don't change what
 alert destinations receive.
+
+### When a detector goes silent
+
+A source with a [heartbeat interval](../reference/configuration.md#detector-heartbeats)
+opens an incident when it misses that interval, at the next check. Checks run
+every five seconds after the first reconciliation pass. One silent source is
+enough, even if others still check in. With `heartbeat_traffic: true`, counters
+that stop advancing for the interval open the same incident with their own
+cause. The incident and its alerts change no rule.
+
+The alert names up to three sources with their limits and counts the rest:
+
+```text
+Operations degraded at pop-a: detector heartbeat missing. fastnetmon missed its
+90 s heartbeat; check process, path and token
+```
+
+```text
+Operations degraded at pop-a: detector traffic counters not advancing. Heartbeat
+received from fastnetmon; no counter progress for 90 s; check the flow export
+to the detector
+```
+
+`causes` and `causes_text` never contain a source name. If more sources join a
+cause that is already open, no new alert is sent: see **Detectors** or
+`prefixdctl status` for the current list.
+
+A cause clears once every affected source has been healthy without a break for
+60 seconds or two reconciliation intervals, whichever is longer. A beat that
+comes too late starts that time again, and a longer interval alone clears
+nothing: the source must check in again. After a restart, a takeover or a failed
+token-store lookup, prefixd no longer knows which source failed: the incident
+stays open until **every** watched source has checked in again, or every source
+with `heartbeat_traffic` has reported progress.
+
+An automation pause does not stop these alerts. For maintenance on a detector,
+remove its heartbeat settings on all controllers and reload. The incident then
+clears after the same time, and `operations.recovered` adds that a detector
+check was removed and the recovery of that detector is not confirmed. If the
+incident was open across a restart or takeover, it adds instead that the failed
+detector is not known, or both if a check was removed since.
+
+A location has one incident at a time, and PagerDuty and Opsgenie keep one page
+for it. While a silent detector holds that page open, a later fault such as
+`withdrawal_pending` or `reconciliation_failing` only joins it and does not page
+again. Send operational alerts also to a chat or webhook destination, which gets
+a message for each new cause, or remove the check of a detector that stays off.
 
 ## Send a test alert
 
