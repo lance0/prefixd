@@ -76,13 +76,13 @@ function PortGaps({ event }: { event: Event }) {
 }
 
 /** The live rules of an attack, and when each one stops by itself. */
-function AttackRules({ attack: { state, rules = [], rules_live: live }, ends }: { attack: Attack; ends: "known" | "loading" | "failed" }) {
+function AttackRules({ attack: { state, rules = [], rules_live: live }, ends, dryRun }: { attack: Attack; dryRun: boolean; ends: "known" | "loading" | "failed" }) {
   const { formatTime } = useTimeFormat()
 
   return (
     <>
       {rules.toSorted(byStop).map((rule) => {
-        const { at, isExtended, note } = endingOf(rule)
+        const { at, isExtended, note } = endingOf(rule, dryRun)
 
         return (
           <div key={rule.mitigation_id} className="mt-2">
@@ -122,7 +122,7 @@ function AttackFact({ id, attack: listed, isOld: isListOld }: { id: string; atta
           : attack.rules?.length ? null : attack.rule_expires_at ? <>Its next rule ends <time dateTime={attack.rule_expires_at} className="tabular-nums">{formatTime(attack.rule_expires_at)}</time></>
             : "Add a rule by hand if it still needs one."}
       </span>
-      {!isOld && attack.rules ? <AttackRules attack={attack} ends={ends} /> : null}
+      {!isOld && attack.rules ? <AttackRules attack={attack} ends={ends} dryRun={own.data?.outcome === "dry_run"} /> : null}
     </Fact>
   )
 }

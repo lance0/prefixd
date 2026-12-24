@@ -872,11 +872,18 @@ export interface Event {
   attack?: Attack | null
 }
 
-export interface AttackRule extends Pick<Mitigation, "mitigation_id" | "action_type" | "expires_at"> {
-  /** When prefixd stops extending the rule. Only `getEvent` has it, and older controllers do not. */
-  automatic_stop_at?: string
-  /** Why nothing extends the rule. Absent when nothing is wrong. */
-  renewal_blocked_reason?: string
+export type AttackRule = Pick<Mitigation, "mitigation_id" | "action_type" | "expires_at">
+
+export type RenewalBlockedReason = "blackhole" | "withdrawal_waiting" | "paused" | "safelisted"
+  | "ownership_conflict" | "policy_changed" | "no_renewing_attack" | "limit_reached"
+
+export interface DetailedRule extends AttackRule {
+  automatic_stop_at: string
+  renewal_blocked_reason?: RenewalBlockedReason
+}
+
+export interface DetailedEvent extends Event {
+  attack: (Omit<Attack, "rules"> & { rules: DetailedRule[] }) | null
 }
 
 export interface Attack {
@@ -2280,8 +2287,8 @@ export async function getEvents(params?: EventQuery): Promise<EventsResponse> {
 }
 
 /** One report, which also has when each rule of its attack stops by itself. */
-export function getEvent(id: string): Promise<Event> {
-  return fetchApi<Event>(`/v1/events/${encodeURIComponent(id)}`)
+export function getEvent(id: string): Promise<DetailedEvent> {
+  return fetchApi<DetailedEvent>(`/v1/events/${encodeURIComponent(id)}`)
 }
 
 interface ExportPage<T> {

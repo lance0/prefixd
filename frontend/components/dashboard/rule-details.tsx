@@ -21,7 +21,7 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { Skeleton } from "@/components/ui/skeleton"
-import { useEvent, useMitigation } from "@/hooks/use-api"
+import { useConfigSettings, useEvent, useMitigation } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
@@ -35,7 +35,7 @@ import { useNames } from "@/hooks/use-overview"
 import { mitigationTargetHref } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
 import { playbookHref } from "@/lib/playbook-words"
-import { endingOf } from "@/lib/rule-ending"
+import { atLifetimeLimit, endingOf } from "@/lib/rule-ending"
 import { canEnd, noRuleWords, RULE_DUE, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { heldNote, forRecord } from "@/lib/rule-state"
 import { ruleWords } from "@/lib/rule-words"
@@ -88,7 +88,9 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
   // A rule that was added by hand has no attack that extends it.
   const { data: report, isOld } = useEvent(!isOver && decision?.status === "recorded" ? mitigation.last_event_id : null)
   const live = !isOld && report?.attack?.state === "open" ? report.attack.rules?.find((rule) => rule.mitigation_id === row.id) : undefined
-  const ending = live?.automatic_stop_at ? endingOf(live) : null
+  const { data: config } = useConfigSettings()
+  const dryRun = mitigation.origin_mode === "dry-run" || report?.outcome === "dry_run"
+  const ending = live?.automatic_stop_at ? endingOf(live, dryRun, atLifetimeLimit(mitigation, config?.settings.guardrails)) : null
 
   return (
     <dl>

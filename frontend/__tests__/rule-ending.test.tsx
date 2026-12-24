@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import { EventsContentLive } from "@/components/dashboard/events-content-live"
 import { TIME_ZONE_STORAGE_KEY, TimeZoneProvider } from "@/components/time-zone-provider"
-import type { Attack, AttackRule, Mitigation } from "@/lib/api"
+import type { Attack, AttackRule, DetailedRule, Mitigation, RenewalBlockedReason } from "@/lib/api"
 import { formatTimestamp } from "@/lib/format"
 import { failure, json, operatorResponse, signIn, useFakeController } from "./support/fake-controller"
 import { at, renderLive, report, rule, serveInventory } from "./support/inventory"
@@ -13,26 +13,25 @@ const controller = useFakeController()
 const ADDRESS = "203.0.113.20"
 const DECISION: Mitigation["policy_decision"] = { status: "recorded", version: "v1", selection: { playbook: "udp", step_index: 0, rule_index: null, chunk_index: 0, original_vector: "udp_flood", effective_vector: "udp_flood", fallback_reason: null }, reason: "matched" }
 
-const REASONS: [string, RegExp][] = [
-  ["blackhole", /A blackhole is never extended\. Add a rule by hand/],
-  ["withdrawal_waiting", /Its removal is already waiting/],
-  ["paused", /Automation is paused\. Resume it before this time, or add a rule by hand\./],
-  ["safelisted", /on the list of protected addresses\. Take it off/],
-  ["ownership_conflict", /Another rule is for the same traffic.*Keep only one/],
-  ["policy_changed", /The playbooks do not ask for this rule any more\. Change them back/],
-  ["no_renewing_attack", /No open attack extends this rule/],
-  ["limit_reached", /It cannot be extended any longer\. Add a rule by hand/],
-  ["reason_of_next_year", /It is not extended, and the reason is not known here\. Add a rule by hand/],
+const REASONS: [RenewalBlockedReason, RegExp][] = [
+  ["blackhole", /A blackhole cannot be extended. After withdrawal, an admin can request another blackhole/],
+  ["withdrawal_waiting", /An unban is waiting. Use Extend lifetime.*clears the deferred unban/],
+  ["paused", /Automation is paused. Use Extend lifetime before expiry if the lifetime limit allows/],
+  ["safelisted", /Check the safelist entry/],
+  ["ownership_conflict", /Check who owns the rule before acting/],
+  ["policy_changed", /Check the playbook and inventory/],
+  ["no_renewing_attack", /Check the detector. Use Extend lifetime/],
+  ["limit_reached", /Use Extend lifetime.*At the limit, wait for withdrawal before adding a new rule/],
 ]
 
-const live = (own: Partial<AttackRule> = {}): AttackRule => ({ mitigation_id: "one", action_type: "police", expires_at: at(100), ...own })
+const live = (own: Partial<DetailedRule> = {}) => ({ mitigation_id: "one", action_type: "police", expires_at: at(100), ...own } satisfies AttackRule & Partial<DetailedRule>)
 /** As the list has it. */
 const listed = ({ mitigation_id, action_type, expires_at }: AttackRule): AttackRule => ({ mitigation_id, action_type, expires_at })
 const attackWith = (rules: AttackRule[]): Attack => ({ state: "open", coverage: "all", rules_refused: 0, rules_live: rules.length, rules, closes_at: at(20_000) })
 
-function serve(rules: AttackRule[], own: Partial<Attack> = {}) {
+function serve(rules: AttackRule[], own: Partial<Attack> = {}, outcome: "mitigated" | "dry_run" = "mitigated") {
   const attack = { ...attackWith(rules), ...own }
-  const event = report("one", ADDRESS, { source: "fastnetmon", attack: { ...attack, rules: rules.map(listed) } })
+  const event = report("one", ADDRESS, { source: "fastnetmon", outcome, attack: { ...attack, rules: rules.map(listed) } })
   controller.route("GET", "/v1/events", () => json({ events: [event], count: 1, next_cursor: null, has_more: false }))
   controller.route("GET", "/v1/events/one", () => json({ ...event, attack }))
 }
@@ -75,6 +74,23 @@ describe("the live rules in a report", () => {
     openReport()
     expect(await line(/^Limit, ends/)).toHaveTextContent(`Limit, ends ${formatTimestamp(end)}`)
     expect(details().getByText(words)).toBeInTheDocument()
+    expect(lines()[0]).toHaveAttribute("href", "/mitigations/one")
+  })
+
+  it("does not suggest extending a simulation", async () => {
+    serve([live({ automatic_stop_at: at(100), renewal_blocked_reason: "paused" })], {}, "dry_run")
+    openReport()
+    await line(/^Limit, ends/)
+    expect(details().getByText(/This simulation cannot be extended. Review the result before using enforced mode/)).toBeInTheDocument()
+    expect(details().queryByText(/Extend lifetime/)).toBeNull()
+  })
+
+  it("leaves an unfamiliar reason to the operator", async () => {
+    const future = { ...live(), renewal_blocked_reason: "reason_of_next_year" }
+    serve([future])
+    openReport()
+    await line(/^Limit, ends/)
+    expect(details().getByText("The reason for the stop is unknown.")).toBeInTheDocument()
   })
 
   it("say no more than the end on the last step, where nothing is wrong", async () => {
@@ -160,8 +176,26 @@ describe("the end of a rule on its page", () => {
     const stop = at(900)
     serve([live({ expires_at: stop, automatic_stop_at: stop, renewal_blocked_reason: "paused" })])
     const end = await open({ expires_at: stop })
-    await waitFor(() => expect(end).toHaveTextContent(/At \d\d:\d\d\. Automation is paused\. Resume it before this time/))
+    await waitFor(() => expect(end).toHaveTextContent(/At \d\d:\d\d\. Automation is paused\. Use Extend lifetime before expiry/))
     expect(within(end as HTMLElement).getByRole("timer")).toBeInTheDocument()
+  })
+
+  it.each([true, false])("distinguishes lifetime from attack age at the renewal limit (capped: %s)", async (capped) => {
+    const created = at(-600)
+    const stop = new Date(Date.parse(created) + 900_000).toISOString()
+    const settings = { mode: "enforced", pop: "iad1", timers: { min_ttl_seconds: 60, max_ttl_seconds: 1800 }, guardrails: { max_lifetime_seconds: capped ? 900 : 3600 } }
+    controller.route("GET", "/v1/config/settings", () => json({ settings, loaded_at: at(0) }))
+    serve([live({ expires_at: stop, automatic_stop_at: stop, renewal_blocked_reason: "limit_reached" })])
+    const end = await open({ created_at: created, expires_at: stop })
+    const button = await screen.findByRole("button", { name: "Extend lifetime" })
+
+    if (capped) {
+      await waitFor(() => expect(end).toHaveTextContent("The lifetime limit prevents an extension. Add a new rule only after withdrawal."))
+      expect(button).toHaveAttribute("aria-disabled", "true")
+    } else {
+      await waitFor(() => expect(end).toHaveTextContent("Use Extend lifetime on this rule before expiry."))
+      expect(button).not.toHaveAttribute("aria-disabled", "true")
+    }
   })
 
   it.each([
