@@ -836,3 +836,30 @@ patterns provide reusable foundations. A stopped controller can eventually stop
 attracting traffic only when the speaker lease and router cleanup both work as
 qualified. Scrubbing effectiveness and clean delivery remain separately measured
 operator evidence.
+
+## Amendment 2026-12-24: diversions and open attacks
+
+A diversion excludes every other rule for its victim, so a detector ban there is
+refused and its attack stays open without a rule ([ADR 045](045-open-attacks.md)).
+`attack.unprotected` reports an attack once. Sent while the diversion protects the
+victim, it says nothing useful, and the end of the diversion then passes in silence.
+
+`attack.unprotected` leaves an attack out only while all of this holds:
+
+- The durable row is `active`, has no withdrawal reason and has not reached its
+  lifetime.
+- This process admitted it in the current tenure of the fence, and its profile is
+  armed with fresh readiness. The stored status is not enough: a latch, a failed
+  pass and a restart end the authorization before a withdrawal is stored.
+- The match takes in the attack: the same single address, the scope of detector
+  rules, no protocol or the protocol of the attack, and nothing narrower. Ports or
+  sources can miss traffic, and a report does not promise to list them all.
+
+In every other state, and when the diversions cannot be read, the alert goes out and
+names the state. An attack whose diversion was confirmed is new again once it is not.
+The decision comes from the durable row and the current authorization on each pass, so
+a restart alerts rather than forgets. Coverage in the API, the metric and the pages
+does not change: such an attack still counts as one without a rule.
+
+`active` proves local confirmation, not that a router diverts or a scrubber cleans
+the traffic. The alert follows the same limit.

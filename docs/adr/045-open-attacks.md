@@ -455,7 +455,9 @@ and provides no protection.
 `attack.unprotected` is one message per customer with a count and up to ten attacks.
 The first is sent at once. More within five minutes wait for one summary, so a burst
 across passes is not lost. It is not repeated for the same attacks; the metric
-serves as the reminder. An attack counts as told once at least one destination took
+serves as the reminder. A confirmed scrubber diversion that matches the attack
+holds it back until the diversion ends; see [ADR 030](030-scrubber-diversion.md#amendment-2026-12-24-diversions-and-open-attacks).
+An attack counts as told once at least one destination took
 the message into its queue. A failed send after that is not repeated. This state is in memory, so after a restart the first
 complete read sends one message per customer again, under the same incident key. A
 failed attack read sends nothing and forgets nothing.

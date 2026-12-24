@@ -19,6 +19,7 @@ use tower::ServiceExt as _;
 use uuid::Uuid;
 
 mod age;
+mod diverted;
 mod ending;
 mod ending_life;
 mod ending_races;

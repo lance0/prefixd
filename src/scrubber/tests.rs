@@ -775,6 +775,96 @@ async fn an_expired_report_latches_even_when_fresh_readiness_later_returns() {
     );
 }
 
+/// `announced` follows the real lifecycle, also where the stored row still says
+/// `active`.
+#[tokio::test(start_paused = true)]
+async fn announced_ends_with_the_authorization_not_with_the_stored_status() {
+    for end in [
+        "nothing",
+        "time limit",
+        "withdrawal",
+        "not ready",
+        "readiness expired",
+        "failed save",
+        "failed read",
+        "fence",
+        "restart",
+    ] {
+        let repo = Arc::new(MockRepository::new());
+        let fake = Arc::new(Fake::new(repo.clone()));
+        let clock = Arc::new(crate::clock::ManualClock::new(Timestamp::now()));
+        let state = state_on_with_clock(
+            OperationMode::Enforced,
+            repo.clone(),
+            fake.clone(),
+            Some(clock.clone()),
+        )
+        .await;
+        ready(&state).await;
+        let announced = async |state: &AppState| {
+            let rows = repo.list_diversions(&state.settings.pop).await.unwrap();
+            let turn = state.fence.begin_turn().unwrap();
+            let announced = state.scrubber.announced(&rows, &turn, state.clock.now());
+            let status = rows.first().map(|row| row.status);
+            (announced.await.len(), status)
+        };
+        let active = Some(DiversionStatus::Active);
+        let row = state
+            .scrubber
+            .create(&state, &confirmed(&state, "a", 20).await, "admin")
+            .await
+            .unwrap();
+        assert_eq!(announced(&state).await, (1, active), "{end}");
+        let expected = match end {
+            "nothing" => (1, active),
+            "time limit" => {
+                clock.advance(jiff::SignedDuration::from_secs(60));
+                (0, active)
+            }
+            "withdrawal" => {
+                state
+                    .scrubber
+                    .withdraw(&state, row.id, "admin", "attack over".into())
+                    .await
+                    .unwrap();
+                (0, Some(DiversionStatus::Withdrawing))
+            }
+            // The probe of the fixture finds no monitor.
+            "not ready" => {
+                state.scrubber.tick(&state).await.unwrap();
+                (0, Some(DiversionStatus::Withdrawing))
+            }
+            "readiness expired" => {
+                tokio::time::advance(Duration::from_secs(11)).await;
+                (0, active)
+            }
+            "failed save" => {
+                repo.fail_diversion_saves.store(true, SeqCst);
+                let _ = state.scrubber.tick(&state).await;
+                (0, active)
+            }
+            "failed read" => {
+                repo.fail_diversion_reads.store(true, SeqCst);
+                assert!(state.scrubber.tick(&state).await.is_err());
+                repo.fail_diversion_reads.store(false, SeqCst);
+                (0, active)
+            }
+            "fence" => {
+                state.fence.set(false);
+                state.fence.set(true);
+                (0, active)
+            }
+            _ => {
+                let next = state_on(OperationMode::Enforced, repo.clone(), fake.clone()).await;
+                ready(&next).await;
+                assert_eq!(announced(&next).await, (0, active), "{end}");
+                continue;
+            }
+        };
+        assert_eq!(announced(&state).await, expected, "{end}");
+    }
+}
+
 #[tokio::test]
 async fn storage_and_fence_loss_stop_renewal_and_latch_in_memory() {
     let (state, repo, fake) = fixture(OperationMode::Enforced).await;

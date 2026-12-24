@@ -450,7 +450,7 @@ prefixd sends these events:
 | `mitigation.expired` | A mitigation's TTL expires and the controller withdraws it. Expiry needs the running controller. |
 | `event.outgoing_only` | A detector reported a ban as outgoing only, so the controller stored it without a rule. Sent when a new report is stored; a duplicate sends nothing. A lost database reply can lose the alert. |
 | `event.not_owned` | A stored ban matched no customer. No rule was created. The warning names the address, network, detector and reported rates. |
-| `attack.unprotected` | An open attack has no live rule, has some rules refused and at least one still live, or is `unknown` whether or not it has a live rule. Sent once per attack for its current live-rule state, independently of `attack.ending` and alert subscriptions. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
+| `attack.unprotected` | An open attack has no live rule, has some rules refused and at least one still live, or is `unknown` whether or not it has a live rule. Not while a scrubber diversion [protects the address](#open-attacks-without-a-rule). Sent once per attack for its current live-rule state, independently of `attack.ending` and alert subscriptions. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
 | `attack.ending` | A live rule of an open attack is due when at most 15 minutes remain to its automatic stop and at least half of the interval from its start has passed. One message per rule at this POP while the stop stays the same, never grouped. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
 
 ### Rules close to automatic stop
@@ -544,6 +544,20 @@ mitigation where one is still needed.
 - There is no message when a person withdrew the rule, when no playbook matched,
   when corroboration is missing or for a safelisted address. `event.not_owned`
   covers addresses outside the inventory.
+- There is no message while a [scrubber diversion](scrubber-diversion.md)
+  protects the address: its announcement is confirmed locally, its profile is
+  armed and ready, and it matches all traffic of the attack's protocol to the
+  address in the scope of detector rules. When that ends, for whatever reason,
+  the next pass reports the attacks that are still open.
+- Any other diversion silences nothing. The message says that it is not
+  confirmed yet, is no longer confirmed, is being withdrawn, or covers only part
+  of the attack's traffic, for example because it names ports. An attack whose
+  diversion covered a part is reported once more when the diversion ends.
+- While a diversion for the address is not `withdrawn`, prefixd refuses every
+  other rule there, also a manual one. Withdraw the diversion or wait until its
+  withdrawal is complete, then create the mitigation.
+- If the diversions cannot be read, the attacks are reported as if there were
+  none.
 - One pass sends at most eight messages. Other customers wait for the next pass,
   five seconds later.
 - After a restart or a takeover, each customer with such an attack is reported
