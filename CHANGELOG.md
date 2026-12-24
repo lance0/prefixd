@@ -7,1751 +7,687 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+prefixd 0.31.0 can keep FlowSpec rules active while a detector reports an open
+attack and warn before protection ends. Operators can pause automatic
+mitigation at one POP or try a playbook without sending rules to the speaker.
+The dashboard is new: it opens on what is under attack, what prefixd did about
+it and when each rule ends. This upgrade requires a verified backup and a coordinated
+stop of all controllers sharing a database. Keep the speaker running during
+the controller upgrade.
+
 ### Upgrade notes
 
-- **Review sources with [`reports_end: true`](docs/reference/configuration.md#open-attacks).**
-  An open attack can now keep a live detector FlowSpec rule past its initial TTL.
-  Enable this only for sources that reliably send an end.
-- **[Check playbook TTLs for sources that report ends](docs/how-to/upgrading.md#check-playbook-ttls-for-open-attacks).**
-  Startup now refuses a reachable first `police` or `discard` step longer
-  than the maximum attack age for that action, even with correlation off.
-- **Review log rules for database errors.** Value-bearing database errors now
-  log their SQLSTATE with table, column and constraint names instead of the
-  driver message; connection, missing object, syntax, timeout, permission,
-  P0001 and wrong-password or unknown-database errors keep their text.
-- **[Compare times as times, not as text](docs/how-to/upgrading.md#time-text-and-input).**
-  Some JSON fields now leave out trailing zeros of a fraction, for example
-  `10:00:00.12Z` instead of `10:00:00.120Z`. Times after 9999-12-30 22:00 UTC
-  and a few rare spellings of a report's time are refused.
-- **Check notification quiet hours in dashboard preferences.** Saved hours
-  keep the same numbers but now follow the display time zone in each browser,
-  including daylight saving changes. Select UTC to keep the old schedule.
-- **[Use a fresh detector ID for each attack](docs/how-to/upgrading.md#late-detector-reports).**
-  Accept `attack_already_ended` as a successful response and event outcome.
-- **[Accept `rule_kept` from an unban](docs/how-to/upgrading.md#stored-unban-decisions-and-migration-037).**
-  With `reports_end` on for any source, which new installs set, an unban leaves a
-  rule that another open attack still needs. Treat `rule_kept` as done, in answers
-  and as an event outcome.
-- **[Accept two new incident causes](docs/how-to/upgrading.md#detector-incidents-and-migration-038).**
-  Health detail, the WebSocket feed and webhooks can now report
-  `detector_silent` and `detector_traffic_stale`, only for sources with
-  `heartbeat_interval_seconds`. `operations.reason` in health detail can be
-  `detector_waiting`. Migration 038 is one-way: upgrade all
-  controllers that share the database together.
-- **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
-  It adds nullable columns and an index to `events` and the table `attack_ends`,
-  and blocks `events` while the index is built. Upgrade all controllers that
-  share the database together. A job with the
-  [retention SQL](docs/how-to/troubleshooting.md#database-growth)
-  needs its new last statement. Add `attack.unprotected` and `attack.ending` to
-  explicit alert filters, and remove both from filters and mutes before
-  downgrading.
-- **[Move FlowSpec TTL bounds to timers](docs/how-to/upgrading.md#flowspec-ttl-bounds).**
-  Move any `guardrails.min_ttl_seconds` or `guardrails.max_ttl_seconds`
-  override to `timers` before upgrading. Startup, reload and `--check`
-  refuse the old keys. Update settings clients and the dashboard together.
-  The shipped `prefixd.yaml` replaces `prefixd.yaml.example` and defaults
-  to enforced mode rather than dry-run.
-- **[Remove customer policy profiles](docs/how-to/upgrading.md#customer-policy-profiles).**
-  Upgrade the dashboard with the controller and update inventory and IP history
-  clients that require `policy_profile`. Delete the key from `inventory.yaml`
-  to clear the warning.
-- **[Destination port 0 means fragments or unknown](docs/how-to/upgrading.md#destination-port-0).**
-  Detector reports no longer create a rule for port 0. A report with only port
-  0 now skips playbooks with `require_top_ports: true` and can match a later,
-  broader playbook, including a blackhole. Before upgrading, preview a report
-  without ports for every source and size limit: it shows the new result.
-  Existing rules stay unchanged, and manual port 0
-  rules remain allowed.
-- **[Check scripts for protection loss refusals](docs/how-to/upgrading.md#review-protection-loss).**
-  Broad safelist additions and large inventory losses now need confirmation.
-  Handle HTTP 409 or `prefixdctl` exit 12. A refusal leaves all sections running
-  unchanged but does not revert files on disk.
-  Reload scripts must send an empty body, JSON `null` or a JSON object.
-  The reload counter reports protection refusals as `status="refused"`.
-- **[Replace the FastNetMon notify script](docs/how-to/upgrading.md#fastnetmon-restart-retries).**
-  Remove `EVENT_POST_ATTEMPTS` to use the full ten-minute retry window.
-- **[Check FlowSpec playbook TTLs](docs/how-to/upgrading.md#check-flowspec-playbook-ttls).**
-  Run the new `prefixd --check` before upgrading. An enforced playbook whose
-  first step is outside admission limits now blocks reload and save. Startup
-  warns instead.
-- **[Route uncovered address warnings](docs/how-to/upgrading.md#uncovered-address-warnings).**
-  Add `event.not_owned` to explicit alert filters. Unfiltered destinations
-  receive it automatically. Remove it from filters and mutes before downgrading.
-- **[Upgrade controllers before the FastNetMon script](docs/how-to/upgrading.md#fastnetmon-outgoing-reports).**
-  Check `min_bps` and `min_pps` against the new Community rates.
-  Add `event.outgoing_only` to explicit alert filters. Before downgrading,
-  remove it from filters and saved mutes and stop retries of skipped reports.
-- **Compose keeps existing PostgreSQL 16 data.** Fresh bootstrap installs use
-  18. Stage `docker-compose.postgres.yml` and `scripts/postgres-guard.sh` with
-  the base file. The first full `up` recreates the database container. The move
-  lists extra databases, roles, settings, extensions and schemas and stops
-  before the dump; [the guide](docs/how-to/upgrading.md#postgresql-16-to-18)
-  shows how to carry roles and settings before the restore. Changing the
-  selector alone does not migrate data.
-- **[Upgrade the controller before filtering audit exports](docs/how-to/upgrading.md#update-the-api-clients).**
-  Older controllers ignore new filters.
-- **[Check PostgreSQL connection limits](docs/reference/configuration.md#postgresql-connection-budget).**
-  Allow four extra connections per controller for searches and observations,
-  including on standby.
-- **[PostgreSQL 16 minimum](docs/how-to/upgrading.md#postgresql-16-minimum).**
-  PostgreSQL 16 is the minimum supported version, and 16 and 18 are tested.
-  prefixd does not check the server version and still starts against 14 or 15;
-  stop the controller, back up with `pg_dump`, restore into 16 or 18, compare
-  the restored data, and point the controller at it.
-- **[Check expiry before migration 033](docs/how-to/upgrading.md#corroboration-and-migration-033).**
-  The next new report must meet the current corroboration gate. Older
-  passes do not identify the policy that earned them.
-- **[Stage the Compose upgrade](docs/how-to/upgrading.md#docker-compose-upgrade).**
-  Keep the speaker running. Replace the controller alone, verify the rules
-  at the receiver, then switch clients and reload dashboard tabs. The new
-  `prefixdctl speaker list-routes` needs `read_at` from the new controller.
-  An older dashboard cannot save configuration.
-- **[Move rustbgpd to 0.89.1](docs/how-to/upgrading.md#move-rustbgpd-to-0891)
-  after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
-  the next plain `docker compose up -d` replaces the speaker. The minimum stays
-  0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **[Rule reports and migration 039](docs/how-to/upgrading.md#rule-reports-and-migration-039).**
-  Migration 039 adds a partial GIN index to `events` for bans that list a
-  rule. It rewrites no row, but it reads the table once and blocks new reports
-  while it builds. With one million bans on the test machine the build took
-  about 3 to 11 seconds and the index used 45 to 69 MB. The migration is
-  one-way, like the others in this release. Stop every controller that shares
-  the database and upgrade them together.
-- **Migrations 029–039 are one-way.** Stop inputs and all controllers sharing
-  the database, including standbys, then take and verify the final backup.
-  A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
-  To go back, isolate detectors and restore that backup. A restore can revive
-  withdrawn rules and lose pauses, consumed event IDs and token revocations.
-  `prefixdctl rollback` cannot undo these migrations.
-- **Budget for more rules per detector ban.** Instead of rejecting a long
-  destination port list with `422`, prefixd can split the first eight distinct
-  service-allowed ports across several rules and divide the police rate among
-  them. Each rule uses quota. Repeats count once in new manual and detector
-  rules. Existing rules keep their terms. [Review limits and alerts](docs/how-to/upgrading.md#destination-port-splitting-and-rates).
-- **Check each rule in multi-rule ban responses.** Some saved rules can now
-  return `unconfirmed` sooner, without an add attempt. The next successful
-  reconciliation pass can install missing rules that are still eligible.
-  See [Interactive speaker deadline](docs/reference/speaker-backends.md#interactive-speaker-deadline).
-- **`GET /v1/config/playbooks` now returns `mode` for every playbook.** Send it
-  back in the `PUT`. Without it, the save is refused while any playbook
-  observes. Before going back to an older version, delete each observing
-  playbook from `playbooks.yaml` and remove any other `mode` line: older
-  versions refuse the field, and removing only the field makes the playbook
-  [enforce](docs/how-to/upgrading.md#playbooks-that-only-observe).
-- **Add configuration revisions to every config `PUT`.** `GET
-  /v1/config/playbooks`, `/v1/config/alerting` and `/v1/config/correlation`
-  now return an opaque top-level `revision`, and their `PUT` requests must send
-  it back. Playbooks and alerting take a top-level `revision` field;
-  correlation now takes `{"config": {...}, "revision": "..."}`. Missing
-  revision is `400 validation_failed`; a mismatch returns `409
-  conflict_config_revision` with `details.reason` `version_changed`,
-  `file_changed` or `restart_required` and a fixed recovery message. Revisions
-  are keyed HMAC-SHA256 over the section, inline or standalone source, and
-  bytes, so a restart changes every revision, equal bytes across a source
-  switch differ, and inline alerting and correlation never share one. Without
-  `alerting.yaml`, reload compares inline alerting with the running copy:
-  equal alerting adopts the `prefixd.yaml` revision and source, while different
-  alerting blocks saves with `409 conflict_config_revision` and
-  `details.reason: restart_required`. Alerting `***` secrets merge after the
-  revision check and before validation. Serialized saves over 4 MiB are `400
-  validation_failed`. Saves, reload, startup and `prefixd --check` refuse a
-  FIFO or device in place of a configuration file instead of waiting on it.
-  Saves write a `0600` temporary file, preserve an existing file's mode, keep
-  new files `0600`, replace `.yaml.bak` copies through a private temporary
-  file without a wider mode, and remove temporary files on failure; a save
-  makes the controller's user the file owner and its primary group the group
-  owner unless the directory is setgid. Update the dashboard, scripts and
-  how-to clients, check existing `alerting.yaml`, `correlation.yaml` and
-  `.bak` modes and group access (use `chgrp` and `chmod g+s` on the directory
-  to keep operator access), and note that external edits can still race the
-  check-to-rename window. Inventory has no `PUT`. See
-  [configuration revisions](docs/reference/api.md#configuration-revisions),
-  [configuration file access](docs/how-to/upgrading.md#keep-configuration-file-access-after-upgrading)
-  and
-  [update configuration writers](docs/how-to/upgrading.md#update-configuration-writers).
-- **`GET /v1/config/correlation` now returns `secret_env`.** An HMAC adapter's
-  `auth.secret_env` is the name of an environment variable, and the `GET` left
-  it out while the `PUT` required it, so every dashboard correlation save
-  failed once such an adapter existed. Every signed-in role can now read the
-  name; the variable's value is never returned.
-- **Rename HMAC `secret_env` variables that are not plain names.** The value
-  must be `PREFIXD_WEBHOOK_` followed by one or more of `A-Z`, `0-9` or `_`,
-  even on a disabled adapter. Startup, reload and `PUT` refuse anything else
-  without repeating it, since it may be a secret pasted into the wrong field.
-  Run `prefixd --check` first. See
-  [update configuration writers](docs/how-to/upgrading.md#update-configuration-writers).
-- [Update account reports](docs/how-to/upgrading.md#update-account-reports)
-  for the new operator list column and directory audit actions.
-- **Export warnings are one summary line per pass.** Reconciliation no longer
-  logs `export read failed; export unknown` or `last complete export
-  observation has no committed Established peer` for each rule. A pass with
-  any export warning or read error logs one `export observation summary`
-  instead, with counts by kind and reason; a clean pass logs nothing. A rule's
-  `prefix` and `error` text no longer appear in logs: in
-  `GET /v1/mitigations/{id}`, read the top-level `dst_prefix` and
-  `export_evidence.error`. Health detail
-  `speaker.blackhole_exports` and `speaker.flowspec_exports` count read errors
-  and `prefixdctl doctor` reports reasons, but neither returns the error text.
-  Update log alerts that match the old messages. See
-  [monitoring updates](docs/how-to/upgrading.md#update-monitoring) and the
-  [summary fields](docs/reference/speaker-backends.md#export-evidence).
-- **[Review database timeout alerts](docs/how-to/upgrading.md#review-database-timeout-alerts).**
-  More write and idle paths report `cause=client_deadline` rather than
-  `cause=pool_timeout`. Outside lifecycle phases match `database work timed
-  out before commit`. The message identifies a deadline, not proof that
-  nothing committed.
-- **Reinstall the FastNetMon script after upgrading the controller.**
-  The new script needs error codes to retry HTTP failures and recognize
-  recorded bans. [Update the API clients](docs/how-to/upgrading.md#update-the-api-clients).
-- **Review new alerts before loading the [rules](grafana/prometheus-alerts.yml).**
-  Check routing and thresholds for missing targets and fence data, stalled
-  drains, withdrawals, speaker observation, reconciliation, BGP, quota,
-  alert delivery, token expiry and automation pauses. Manual creation no
-  longer counts storage errors as guardrail rejections. Match source-only
-  refusals on `InvalidSourceOnly` instead of `unknown`.
-  Zero-valued `prefixd_alerts_sent_total{status="error"}`,
-  `prefixd_alerts_dropped_total`, and bounded
-  `prefixd_event_rule_quota_rejections_total` series are now exported from
-  startup. Every controller adds `prefixd_build_info`; active controllers add
-  quota gauges.
-- **Handle `503` during sign-in and session restoration.** Keep the session
-  cookie and check PostgreSQL before asking the operator to sign in again.
-  After `503 storage_unavailable` at sign-in, check the current session before
-  retrying. See [authentication storage failures](docs/how-to/upgrading.md#handle-authentication-storage-failures).
-- **API error bodies now carry `code`.** `ErrorResponse` responses add a
-  required snake_case `code` (and optional `details`) alongside the existing
-  `error`, `retry_after_seconds` and `event_outcome` fields. The change is
-  additive for callers that already parse those fields; callers may begin
-  branching on `code`. Boundary rejections such as malformed JSON, unknown
-  routes, wrong methods, oversized bodies, body timeouts and rate limiting now
-  return the same JSON shape instead of an empty or plain-text body.
-  Read config validation lists from `details.errors`, not top-level `errors`.
-  Malformed correlation fields now get field-specific errors instead of an
-  empty `400`.
-  See [Error Responses](docs/reference/api.md#error-responses).
-- **Send detector bodies without duplicate JSON keys.** An event, batch item,
-  corroborator signal or Alertmanager, FastNetMon or generic webhook payload
-  that repeats a key in any object, even inside `raw_details` or an unmapped
-  vendor field, is now refused instead of keeping the last value. Single events
-  and corroborator signals return `422 invalid_body`, a batch rejects only that
-  item with `invalid_body`, and the signal adapters return `400`. Check
-  integrations that build JSON by concatenation or merge vendor data into
-  `raw_details`.
-- **[Check detector sources and sizes](docs/how-to/upgrading.md#check-detector-sources-and-sizes).**
-  A ban with a blank source, a negative `bps` or `pps`, a NUL character or an
-  adapter event ID over 1024 bytes is now refused, with `400` or as a failed
-  item. Detectors don't resend it, so fix the sender first.
-- **Send operator and configuration text without NUL, and use certificates in
-  mTLS mode.** A NUL in a mitigation reason, withdrawal or extension reason,
-  safelist prefix or reason, VPN scope, automation reason or diversion reason
-  now gets `400 validation_failed` naming the field, and nothing is stored or
-  sent to the speaker. NUL in the mitigation `customer_id`/`victim_ip` filters,
-  signal-group `vector` or corroborator cache `source` returns `400` instead of
-  `500`. Unknown action logs record a fixed classification, never submitted
-  text. Stored configuration text that reaches PostgreSQL or a mitigation
-  reason refuses NUL at load, reload, `--check`, saves and preview drafts. See
-  [configuration text](docs/how-to/upgrading.md#check-configuration-text-for-nul),
-  [operator text](docs/reference/api.md#operator-text) and
-  [mTLS password login](docs/how-to/upgrading.md#password-login-is-refused-in-mtls-mode).
-  `POST /v1/auth/login` now returns `403 login_disabled_mtls` in mTLS mode
-  without creating a session.
-- **Check inventory keys with `prefixd --check`.** `inventory.yaml` now reports
-  unknown keys at startup, reload and `--check` with the same warnings as the
-  other configuration files. The warning names the full path by position, such
-  as `customers[0].services[0].allowed_port`, and never the value. Unknown keys
-  are still ignored, and a failed inventory reload still keeps the previous
-  inventory. Run `prefixd --check --config /etc/prefixd` before upgrading. See
-  [inventory keys](docs/how-to/upgrading.md#check-inventory-keys).
-- **Read the diversion withdrawal marker.** `POST /v1/diversions/{id}/withdraw`
-  errors now include `withdrawal`: `not_saved`, `unknown` or `pending`.
-  `not_saved` means the controller refused before any durable write; `unknown`
-  means the write's outcome is unconfirmed; `pending` means withdrawal intent
-  was saved and completion is unconfirmed. Treat a missing marker as unknown.
-  See [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
-- **Check [withdrawal answers](docs/how-to/upgrading.md#withdrawal-answers).**
-  Only `200` means complete. `202` means saved but unconfirmed. Check
-  `withdrawal` on errors: `not_saved` applies to this attempt only. Check
-  state before retrying `unknown`, including a lost initial commit reply
-  (`503 withdrawal_unknown`) or `500 mutation_outcome_unknown`. An inactive
-  mitigation returns `400 mitigation_not_active`. Inspect every bulk item:
-  `failed` counts only `not_saved`, not `pending` or `unknown`.
-- **[Retry an unconfirmed logout](docs/reference/api.md#logout).** A failed
-  session delete could return success in 0.30.0. Expect `503 storage_unavailable`
-  or `500 internal_error`. The session may still be valid. A storage failure
-  loading the session or user also returns `503` without a cookie change.
-- **Allow gaps in historical records.** Older events have no [port coverage](docs/how-to/upgrading.md#record-event-port-coverage).
-  Older mitigations have no [recorded policy decision](docs/how-to/upgrading.md#policy-decisions-and-migration-032)
-  or reconstructed explanation. New detector mitigations report correlation
-  at admission, not the group's current state. WebSocket mitigation messages
-  can now carry that snapshot instead of `null`.
-- **[Opt in to operations alerts](docs/how-to/upgrading.md#operations-incidents-and-migration-031).**
-  Existing destinations receive no incident events until you set `operations: true`.
-- **Expect new safelist status codes.** A safelist delete sent to a standby
-  now answers `503` and leaves the entry; before, the standby deleted it. A
-  safelist add or delete now answers `500` if its audit write fails, and the
-  change rolls back. See
-  [Remove from Safelist](docs/reference/api.md#remove-from-safelist).
-- **Accept the new ban status `paused`.** Scripts that read the status of a ban
-  or the outcome of an event must treat it as received and not acted on, and must
-  not resend it.
-- **[Run `prefixd --check` on `playbooks.yaml`](docs/how-to/upgrading.md#check-playbook-order-and-matchers).**
-  Startup now refuses a playbook that an earlier one makes unreachable and
-  applies every check the playbook editor applies. The shipped ICMP discard
-  warns about a missing size floor but still passes. A `udp_amplification` event
-  that falls back to `udp_flood` uses the `udp_flood` playbook's correlation
-  thresholds. Before a downgrade, restore the earlier file or remove the
-  playbooks that use the new `match` fields. Deleting only the fields makes a
-  narrow playbook match every event of its vector.
-- **[Check playbook correlation overrides](docs/how-to/upgrading.md#check-playbook-correlation-overrides).**
-  Startup, reload and `PUT /v1/config/playbooks` reject `min_sources: 0` and
-  non-finite or out-of-range `confidence_threshold` values. Use a finite score
-  from 0.0 through 1.0.
-- **[Review router session health](docs/how-to/upgrading.md#review-router-session-health).**
-  Active enforced controllers with active non-dry-run mitigations now report
-  `degraded` when any enabled router peer is not Established. Health detail
-  adds `router_sessions` and a stable `reasons` list; `prefixdctl status`
-  prints the reasons.
-- **[Handle exit code 9 from `prefixdctl safelist add`](docs/reference/cli.md#add-to-safelist).**
-  A safelist entry can be saved while `withdrawal_error` reports that covered
-  rules were not all withdrawn. The command now prints the warning on stderr,
-  lists withdrawn mitigation IDs on stdout, exits 9, and with `-f json` prints
-  the response body. Inspect active mitigations before treating the address as
-  clear.
-- **[Check configuration symlinks](docs/how-to/upgrading.md#check-configuration-symlinks).**
-  Startup now refuses a dangling link instead of using inline settings.
-- **[Check webhook port formats](docs/how-to/upgrading.md#check-webhook-port-formats).**
-  Map each port list to a single array of JSON integers before upgrading.
-- **[Update detector clients](docs/how-to/upgrading.md#handle-awaiting_corroboration-in-detector-clients).**
-  Handle `awaiting_corroboration` instead of `accepted` when a ban falls
-  short of the group's confidence or source minimum.
-- **[Allow incomplete health checks](docs/how-to/upgrading.md#update-monitoring).**
-  Health detail can return `503` after five seconds, including authentication.
-  Treat `speaker.scrubbers_unavailable: true` and `active_mitigations: null`
-  as unknown. Shutdown logs now
-  omit `active_mitigations` when the count is unknown;
-  [update log parsers](docs/how-to/upgrading.md#update-monitoring) to treat a
-  missing field as unknown, not zero.
-- **Replace `mitigation.escalated` filters before upgrading.** Check both
-  `prefixd.yaml` and `alerting.yaml`. If this was the only event, choose
-  specific events or remove the destination. Clearing the list can enable
-  delivery. [Upgrade steps](docs/how-to/upgrading.md#remove-escalation-filters).
-- **Group Prometheus targets by fence domain.** When monitoring several
-  POPs or speaker targets, set `fence_domain` on each scrape target before
-  loading the [availability rules](docs/how-to/grafana.md#availability-alerts).
-- **Check speaker monitoring.** VPN family and lease capabilities now report
-  backend support, not successful RPCs. [Update log filters and health
-  checks](docs/how-to/upgrading.md#after-0300).
-- **Check enforced blackhole playbooks.** With no detector sources, a
-  blackhole step now passes startup validation on rustbgpd with
-  `blackhole.leased: true`, but save and reload refuse it with only FlowSpec
-  leased. With unleased blackholes enabled and detectors listed, startup
-  warns and `prefixd_blackhole_detector_unleased` reports `1` even when
-  FlowSpec is leased.
-- **Do not retry accepted VPN requests.** Preview can pass with the speaker
-  offline. Creation can save intent and return `202` for later reconciliation.
-- **Compose limits container logs with `json-file` by default.** Every service
-  in `docker-compose.yml` now sets `driver: json-file` (`max-size: "50m"`,
-  `max-file: "4"`; ~200 MB per service, ~1.6 GB per profile). The next plain
-  `docker compose up -d` after updating the checkout recreates every service,
-  including PostgreSQL and the speaker, so BGP sessions drop and routers lose
-  all of the speaker's rules, leased or not, until prefixd announces them
-  again; plan a maintenance window. If
-  `docker info --format '{{.LoggingDriver}}'` is not `json-file`, add the
-  `logging: !reset null` override (Docker Compose v2.24.4+) before recreating
-  containers. See
-  [Compose container log limits](docs/how-to/upgrading.md#compose-container-log-limits)
-  and [Log size](docs/how-to/deployment.md#log-size).
-- **Update matches on the old Unix socket refusal phrase.** The `cause` log
-  field and the `RPC failed: Unavailable: …` error for a refused rustbgpd Unix
-  socket now name the path, the failed check and the mode or UID instead of a
-  fixed phrase. See
-  [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
-- **[Update lease state monitors](docs/how-to/upgrading.md#update-lease-state-monitors).**
-  Health and `prefixd_injection_lease_state{state}` add `estimate_lapsed`
-  and `unknown`. Only a complete speaker read can confirm `expired` for
-  the held generation. Watch `lease_estimate_lapsed`, `lease_unknown` and
-  the independent renewal-overdue gauge too. Adoption uses the speaker's
-  remaining time, rounded up, which can exceed `lease_seconds`. An unanswered
-  renewal can shorten the estimate.
+#### Every installation
+
+- **[Check PostgreSQL
+  capacity](docs/how-to/upgrading.md#postgresql-16-minimum).** Move PostgreSQL
+  14 or 15 to 16 or 18 first, even if the controller starts. Reserve 15
+  connections per controller including standbys, up by four.
+- **[Move FlowSpec TTL
+  limits](docs/how-to/upgrading.md#flowspec-ttl-bounds).** Move
+  `guardrails.min_ttl_seconds` and `guardrails.max_ttl_seconds` overrides to
+  `timers`, delete both old keys and update settings clients. For trial
+  installs, set `mode: dry-run` explicitly: `configs/prefixd.yaml` runs
+  enforced and `prefixd.yaml.example` is gone.
+- **[Remove customer policy
+  profiles](docs/how-to/upgrading.md#customer-policy-profiles).** Remove
+  `policy_profile` from `inventory.yaml` to clear the warning. Inventory and
+  IP history responses omit the field; the setting never changed policy.
+- **[Check each configuration
+  directory](docs/how-to/upgrading.md#check-configuration-symlinks).** Run the
+  new `prefixd --check --config /etc/prefixd` with the service environment,
+  repair dangling links and use regular files. Keep all three required files
+  in place for reload and check warnings for ignored inventory keys.
+- **[Allow time for two index
+  builds](docs/how-to/upgrading.md#rule-reports-and-migration-039).**
+  Migrations 035 and 039 each scan `events` and block writes during the build;
+  035 also blocks reads. Check that leases and rule lifetimes outlast the
+  rehearsed outage.
+- **[Plan a one-way upgrade](docs/how-to/upgrading.md#upgrade-checklist).**
+  Freeze inputs, retries and operator writes, drain withdrawals, stop all
+  controllers including standbys and verify a final backup. Start the new
+  version to migrate automatically: 0.30.0 ignores automation pauses and
+  `prefixdctl rollback` cannot undo migrations 029 through 039.
+- **[Verify rules before resuming
+  delivery](docs/how-to/upgrading.md#update-the-clients).** Check schema
+  39/39, health, lease renewal where enabled and rules on each receiver.
+  Replace the dashboard, reload tabs and install matching `prefixdctl`: old
+  tabs cannot save and `speaker list-routes` needs `read_at`.
+- **[Restore to go back](docs/how-to/upgrading.md#schema-029-is-one-way).**
+  Isolate detectors outside prefixd, then restore the backup together with the
+  configuration files saved before the upgrade: 0.30.0 refuses the new
+  playbook fields and alert events. With an enforced blackhole step, it starts
+  only with a nonempty `blackhole.detector_sources`. It also refuses to start
+  while the speaker holds a leased rule that the backup does not know, so keep
+  the order in the guide. Compare restored intent with live rules and reapply
+  token revocations: a restore can revive withdrawn rules and lose pauses and
+  consumed event IDs.
+
+#### Compose, systemd and speakers
+
+- **[Stage Compose files
+  together](docs/how-to/upgrading.md#docker-compose-upgrade).** Verify the
+  release before replacing files, then stage `docker-compose.yml`,
+  `docker-compose.postgres.yml` and `scripts/postgres-guard.sh`. Bootstrap
+  defaults to PostgreSQL 18 but keeps existing 16 volumes on 16; changing the
+  selector does not migrate data.
+- **[Replace only the controller
+  first](docs/how-to/upgrading.md#docker-compose-upgrade).** A full `docker
+  compose up -d` recreates PostgreSQL and the speaker: BGP sessions drop and
+  the speaker loses all its rules, leased or not, until prefixd announces them
+  again. Routers drop them too, unless Graceful Restart keeps them. To keep
+  another logging driver, [override the new `json-file`
+  defaults](docs/how-to/upgrading.md#compose-container-log-limits) before
+  recreating containers.
+- **[Check the shutdown delay](docs/how-to/upgrading.md#controller-restart).**
+  Shipped Compose files now drain for five seconds, but the default remains
+  30. A changed value counts from the next start, so 0.30.0 still stops with
+  its old one. Allow enough time for a load balancer to reroute traffic.
+- **[Check Graceful
+  Restart](docs/how-to/upgrading.md#move-rustbgpd-to-0891).** With Graceful
+  Restart on any neighbor, upgrade prefixd first, then rustbgpd to 0.89.1
+  (minimum 0.88.0). Check remote proxy ping limits and `.env` for an old
+  `PREFIXD_RUSTBGPD_IMAGE` pin; withdraw diversions before restarting the
+  speaker.
+- **[Check blackhole leases
+  separately](docs/how-to/upgrading.md#check-speaker-support-and-blackhole-playbooks).**
+  With only FlowSpec leased, an enforced blackhole step without listed sources
+  blocks startup, saves and reloads. 0.30.0 could accept such a save while
+  running, so run the new `prefixd --check` before stopping it. Check
+  `blackhole.leased` and authorized sources: an empty list permits no detector,
+  and VPN and lease capabilities show backend support, not a successful
+  operation.
+- **[Treat VPN creation returning `202` as
+  accepted](docs/how-to/upgrading.md#check-speaker-support-and-blackhole-playbooks).**
+  Preview can pass with the speaker offline. Check saved intent and speaker
+  state instead of resending an unconfirmed request.
+
+#### Playbooks, inventory and safelists
+
+- **[Fix unreachable playbooks and invalid
+  overrides](docs/how-to/upgrading.md#check-playbook-order-and-matchers).**
+  Startup rejects unreachable playbooks, `min_sources` below 1 and confidence
+  thresholds outside the finite range 0 to 1. Check `udp_amplification`
+  fallback: the selected `udp_flood` thresholds apply.
+- **[Check first-step
+  TTLs](docs/how-to/upgrading.md#check-playbook-ttls-for-open-attacks).** An
+  enforced FlowSpec TTL outside admission limits blocks saves and reloads but
+  normally warns at startup. For `reports_end: true`, a reachable enforced
+  police or discard TTL above the action's maximum attack age blocks startup
+  even without correlation; leave room for retries.
+- **[Check expiry before migration
+  033](docs/how-to/upgrading.md#corroboration-and-migration-033).** Older
+  passes have no policy identifier. The next report must meet the current
+  gate, so extensions can stop even with `corroboration_met: true`.
+- **[Preview reports without
+  ports](docs/how-to/upgrading.md#destination-port-0).** For each detector and
+  size threshold, test the port 0 fallback: `[0]` skips `require_top_ports`
+  and can trigger a broader rule, even a blackhole. Existing rules and manual
+  port 0 remain valid.
+- **[Budget quota for split
+  bans](docs/how-to/upgrading.md#destination-port-splitting-and-rates).** A
+  long destination list can now create multiple rules instead of returning
+  `422`. Each uses quota, and police rates divide across planned chunks of the
+  first eight distinct allowed ports.
+- **[Review protection loss before
+  confirming](docs/how-to/upgrading.md#review-protection-loss).** Broad
+  safelist additions and large inventory losses can return `409` or CLI exit
+  12; review affected addresses before retrying as Admin. Send an empty reload
+  body, `null` or a JSON object, and fix rejected edits on disk before a
+  restart.
+- **[Compare standby
+  safelists](docs/how-to/upgrading.md#safelist-on-takeover).** A standby
+  imports configured prefixes at takeover, not at startup. Check for extra
+  exemptions before deploying.
+- **[Check safelist results](docs/how-to/upgrading.md#safelist-results).**
+  Expect `503` on standby and check state after `500
+  mutation_outcome_unknown`. On `withdrawal_error` or `prefixdctl safelist
+  add` exit 9, check active rules even though the entry was saved.
+
+#### Detector integrations
+
+- **[Upgrade controllers before
+  FastNetMon](docs/how-to/upgrading.md#fastnetmon-restart-retries).**
+  Reinstall the notify script on each host, remove `EVENT_POST_ATTEMPTS` for
+  the ten-minute retry budget and preserve JSON error codes through proxies.
+  Keep outgoing detection off until then and [review `min_bps` and
+  `min_pps`](docs/how-to/upgrading.md#fastnetmon-outgoing-reports) against the
+  new Community rates.
+- **[Enable renewal only for reliable
+  ends](docs/how-to/upgrading.md#open-attacks-and-migration-035).** A missing
+  `reports_end` stays off; new installs enable it for FastNetMon and
+  Alertmanager. Set `send_resolved: true` for Alertmanager and update jobs
+  using the retention SQL with its new final statement.
+- **[Use one stable ID per
+  attack](docs/how-to/upgrading.md#late-detector-reports).** Keep the ID for
+  retries and the end; a blank ID no longer deduplicates reports. Treat
+  `attack_already_ended` and unban `rule_kept` as complete and `422
+  attack_age_exceeded` as final, including in batch results.
+- **[Accept recorded bans without a
+  rule](docs/how-to/upgrading.md#handle-awaiting_corroboration-in-detector-clients).**
+  Handle `paused` and `awaiting_corroboration` in replies and stored outcomes
+  without resending. Check `reason` for unmet thresholds and individual items
+  even on `200`.
+- **[Validate detector
+  fields](docs/how-to/upgrading.md#check-detector-sources-and-sizes).** Fix
+  blank sources, negative `bps` or `pps` on bans, NUL characters and adapter
+  event IDs over 1,024 bytes at the sender. [Map each generic webhook port
+  list](docs/how-to/upgrading.md#check-webhook-port-formats) to one JSON array
+  of integers; an invalid list now rejects the ban. Inspect `failed` and
+  `results` for refusals.
+- **[Remove duplicate JSON
+  keys](docs/how-to/upgrading.md#update-the-api-clients).** Include nested
+  objects and unmapped fields. Expect `422 invalid_body` on single events and
+  corroborator signals, a failed item in a batch or `400` from a signal
+  adapter.
+- **[Read every rule in a ban
+  response](docs/how-to/upgrading.md#update-the-api-clients).** Check
+  `warning` and individual outcomes on `202`: a saved FlowSpec rule can be
+  `unconfirmed` without an add attempt after a timeout or the six-second add
+  window. Check reconciliation. A database failure before any rule is saved now
+  returns `503 storage_unavailable` instead of `500` on `/v1/events` and
+  `/v1/signals/fastnetmon`: retry with the same ID.
+
+#### API, CLI and dashboard clients
+
+- **[Read error codes instead of matching
+  messages](docs/how-to/upgrading.md#update-the-api-clients).** Expect `code`
+  and optional `details` even on request errors formerly returned as text or
+  empty bodies. Read validation lists from `details.errors`.
+- **[Parse timestamps](docs/how-to/upgrading.md#time-text-and-input).** Allow
+  fractions without trailing zeros and use RFC 3339 in detector reports. Check
+  the new upper bound and rejected spellings before sending historical or
+  synthetic dates.
+- **[Return the revision on every configuration
+  save](docs/how-to/upgrading.md#update-configuration-writers).** Send the
+  latest top-level `revision` with playbooks and alerting, and `{"config":
+  {...}, "revision": "..."}` for correlation. Missing revisions return `400`;
+  on `409 conflict_config_revision`, check `details.reason` before editing
+  again.
+- **[Check file ownership and
+  backups](docs/how-to/upgrading.md#keep-configuration-file-access-after-upgrading).**
+  Inspect modes on existing configuration and `.bak` files and set the
+  directory group and setgid bit if operators need group access. New files use
+  `0600`; serialized saves over 4 MiB fail.
+- **[Preserve each playbook's
+  `mode`](docs/how-to/upgrading.md#playbooks-that-only-observe).** Send every
+  mode back when saving, or the request fails while any playbook observes.
+  Before downgrading, restore the earlier file or remove whole observing and
+  newly scoped playbooks: stripping only the fields can enable or broaden
+  enforcement.
+- **[Check HMAC variable
+  names](docs/how-to/upgrading.md#update-configuration-writers).** Even
+  disabled adapters require `PREFIXD_WEBHOOK_` followed by one or more
+  uppercase ASCII letters, digits or underscores. Every signed-in role can
+  read `auth.secret_env`, not the value; preserve the name on save and rotate
+  any secret entered there.
+- **[Remove NUL from operator and configuration
+  text](docs/how-to/upgrading.md#check-configuration-text-for-nul).** Check
+  stored settings, drafts, reasons, scopes and query filters. Correct `400
+  validation_failed` rather than retrying unchanged.
+- **[Use certificates in mTLS
+  mode](docs/how-to/upgrading.md#password-login-is-refused-in-mtls-mode).**
+  Password login returns `403 login_disabled_mtls` without creating a session.
+  Use credentials mode for the dashboard.
+- **[Keep the cookie on session
+  outages](docs/how-to/upgrading.md#handle-authentication-storage-failures).**
+  On `503` during login or session recovery, check PostgreSQL and the current
+  session before signing in again. Retry failed logout after `503` or `500`:
+  the session can still be valid.
+- **[Distinguish pending withdrawals from
+  failures](docs/how-to/upgrading.md#withdrawal-answers).** For a single rule,
+  only `200` means done; `202` means pending and `not_saved` covers this
+  attempt only. Check `withdrawal` for rules and diversions, verify state on
+  missing or `unknown` markers, and inspect every bulk result because `failed`
+  counts only `not_saved`.
+- **[Allow gaps in older
+  records](docs/how-to/upgrading.md#policy-decisions-and-migration-032).**
+  Allow missing port coverage and policy decisions on older records. New
+  detector rules and WebSocket updates show correlation at admission; older
+  rows can show later group values.
+- **[Update audit and account
+  exports](docs/how-to/upgrading.md#update-account-reports).** Older
+  controllers ignore new audit filters; upgrade before exporting. Allow a
+  **Created by** column or nullable `created_by`, and include
+  `sso_account.create` and `sso_account.restore` in directory reports.
+- **[Review notification quiet hours](docs/how-to/upgrading.md#dashboard).**
+  Hours now follow the display time zone in each browser. Select UTC to keep
+  the previous schedule.
+
+#### Alerts, health checks and logs
+
+- **[Replace `mitigation.escalated` before
+  startup](docs/how-to/upgrading.md#remove-escalation-filters).** Check both
+  `prefixd.yaml` and `alerting.yaml`, and stop sending the obsolete mute.
+  Replace the event or remove the destination; clearing a list can widen
+  delivery.
+- **[Update explicit event
+  filters](docs/how-to/alerting.md#choose-events-per-destination).** Add
+  `event.not_owned`, `event.outgoing_only`, `attack.unprotected` and
+  `attack.ending` where needed; unfiltered destinations already include all
+  four. Before downgrading, remove all four from filters and saved mutes and
+  stop retries of outgoing-only reports.
+- **[Opt in to operations
+  alerts](docs/how-to/alerting.md#send-operational-incidents).** Set
+  `operations: true` per destination. Do not add `operations.degraded` or
+  `operations.recovered` to `events`: those names are refused. With
+  `heartbeat_interval_seconds`, [accept `detector_silent` and
+  `detector_traffic_stale`](docs/how-to/upgrading.md#detector-incidents-and-migration-038)
+  in health, WebSocket and webhook causes, plus `detector_waiting` in health
+  detail. After renaming a POP or changing the speaker backend, [close incidents
+  that cannot
+  clear](docs/how-to/upgrading.md#operations-incidents-and-migration-031).
+- **[Review Prometheus rules before
+  loading](docs/how-to/upgrading.md#update-monitoring).** Set `fence_domain`
+  per deployment, POP and speaker target, shared by active and standby
+  controllers. Upgrade controllers first, then check routing, thresholds, new
+  zero series and the `InvalidSourceOnly` refusal label.
+- **[Handle degraded and incomplete
+  health](docs/how-to/upgrading.md#review-router-session-health).** Read
+  `reasons` and `router_sessions`: one enabled peer down can degrade health
+  with live enforced rules. Allow `503` after five seconds;
+  `scrubbers_unavailable: true`, `active_mitigations: null` and missing
+  shutdown counts mean unknown.
+- **[Update lease
+  monitors](docs/how-to/upgrading.md#update-lease-state-monitors).** Watch
+  `estimate_lapsed`, `unknown` and `prefixd_injection_lease_renewal_overdue`.
+  Only a complete speaker read confirms `expired` for the held generation.
+- **[Update speaker logs](docs/how-to/upgrading.md#update-monitoring).** Match
+  `export observation summary` once per affected pass and read
+  `export_evidence.error` on the rule. Update Unix socket refusal matches and
+  use `prefixd_rustbgpd_read_aborts_total{outcome="failed"}` for failed walks.
+- **[Revise database
+  alerts](docs/how-to/upgrading.md#review-database-timeout-alerts).** [Match
+  SQLSTATE](docs/how-to/upgrading.md#update-monitoring) for errors that can
+  include data, and distinguish `client_deadline` from `pool_timeout`.
+  `database work timed out before commit` does not prove rollback.
 
 ### Security
 
-- **parse5** — Updated 8.0.1 → 8.1.1, which fixes a denial of service through
-  incorrect low-surrogate pairing (GHSA-wp8c-jm64-5g84, high). parse5 is used
-  only by jsdom for dashboard tests; the dashboard image is not affected.
-  `bun audit` reports no vulnerabilities.
-- **[Check the Junos release before opening a FlowSpec session](docs/how-to/juniper.md#junos-flowspec-flaws-october-2026).**
-  On 2026-10-14 Juniper published FlowSpec flaws that let a BGP neighbor crash
-  the routing process, or run code on Junos OS (JSA112187, CVE-2026-101990,
-  CVE-2026-102178, CVE-2026-101948, CVE-2026-101949). The Juniper guide now
-  names the first fixed release in each branch instead of asking only for 21.2R1
-  or later. The tested vJunos-router 25.4R1.12 is affected. The
-  [vendor page](docs/reference/vendors.md#before-you-open-a-flowspec-session)
-  lists what to check for other routers. prefixd itself is unchanged.
+- **[Check Junos before opening a FlowSpec
+  session](docs/how-to/juniper.md#junos-flowspec-flaws-october-2026).**
+  JSA112187 covers routing process crashes and possible code execution on
+  Junos OS. The tested vJunos-router 25.4R1.12 is affected. Use a fixed
+  release for the router branch.
 
 ### Added
 
-- **See which reports kept a rule alive.** `GET /v1/events?mitigation_id=`
-  and `prefixdctl events list --mitigation-id` list the bans whose
-  `outcome_mitigation_ids` contains one rule, newest first. A rule's full
-  record has a folded **Reports that kept this rule** list with time, source
-  and reported rate, read only when opened. Unbans, duplicates and refused
-  bans never match. A refused ban that renewed an earned smaller rule is
-  therefore not listed; its `outcome_reason` names that rule.
-- **WebSocket frames are in the API description.** `WsMessage` and its incident enums are components on `GET /v1/ws/feed`; the frames themselves are unchanged.
-- **[See which rules end first](docs/reference/api.md#open-attacks).**
-  Report details link to the first 20 live rules of an attack and show each
-  action and deadline. `GET /v1/events` returns them in `attack.rules`.
-- **See when protection stops by itself.** Report details and the details of a
-  rule show until when prefixd extends each live rule of an open attack, or why
-  it does not and what to do. A stop within 15 minutes stands out in report
-  details. The alert settings offer `attack.ending`.
-- **[Check when a detector last called in](docs/reference/configuration.md#detector-heartbeats).**
-  Opt in per source and send `POST /v1/detectors/heartbeat` with an ingest
-  token. Set the longest gap on Detectors and see the last heartbeat beside
-  the last attack report. Health detail, `prefixdctl status` and `doctor`
-  show receipt and traffic ages. Doctor fails on silent detectors or stale
-  traffic. Prometheus counts watches by state. Missing beats do not change
-  rules.
-  The [FastNetMon Community timer](docs/how-to/detectors/fastnetmon.md#community-heartbeats)
-  checks the collector and optionally tracks NetFlow or sFlow progress.
-  [Alertmanager Watchdog](docs/how-to/detectors/alertmanager.md) checks the
-  notification path without sending attack reports.
-- **[Get an alert when a detector goes silent](docs/how-to/alerting.md#when-a-detector-goes-silent).**
-  A watched source that misses its longest gap, or whose traffic counters stop,
-  opens the operational incident of its POP. `operations.degraded` names up to
-  three sources, their limits and what to check, and the dashboard links to
-  Detectors. After a restart or takeover the incident stays open until every
-  watched source has checked in again. Destinations need `operations: true`.
-- **See what changed while the live connection was lost.** After a reconnect
-  the dashboard shows one message with how many rules were added or ended
-  during the gap, linked to Rules. It follows the rule notification
-  preferences and quiet hours. When the answer fails or is incomplete, the
-  message only says that rules may have changed.
-- **See the setup steps on a new install.** Overview and Live show what is
-  left to connect until a first report is stored.
-- **Turn off single-key shortcuts in display preferences.** Search still
-  opens with Ctrl+K or Command+K. The dashboard announces the sign-in check
-  and offers a retry if the controller cannot answer.
-- **Open all matching rules or reports from dashboard search.** Source-only
-  rules show the source prefix instead of just `any`. Rule details explain
-  why a lifetime cannot be extended. Viewers can see which actions need an
-  operator, and other warnings no longer hide the authentication notice.
-- **[See attacks that outlive their rule](docs/reference/configuration.md#open-attacks).**
-  With `reports_end: true` for a source, an attack stays open until its detector
-  ends it. The Reports page and `GET /v1/events` show open attacks and whether
-  their rules are live, `prefixd_open_attacks` counts them, and the new
-  `attack.unprotected` alert names attacks without a live rule, partly refused
-  attacks and `unknown` attacks, independently of `attack.ending`. New installs
-  have the setting for `fastnetmon` and `alertmanager`; upgrades leave it off.
-  The controller renews qualifying FlowSpec rules at half TTL and counts
-  confirmed renewals and failed passes separately. A final automatic renewal can
-  be shorter than `timers.min_ttl_seconds` when the automatic stop is closer; the
-  minimum applies to the playbook TTL, new rules and operator extensions.
-- **[See when an open attack's protection will stop](docs/reference/api.md#get-event).**
-  `GET /v1/events/{id}` and `prefixdctl events show` show each live rule's
-  `automatic_stop_at` in UTC and `renewal_blocked_reason` when renewal is
-  blocked. The new `attack.ending` warning gives the stop in UTC, any reason
-  renewal is blocked, and the action that works for the rule. It is due when at
-  most 15 minutes remain to the automatic stop and at least half of the interval
-  from the rule's start has passed. When the rule can still be extended, the
-  text names its mitigation ID and says to extend the live enforced FlowSpec
-  rule by ID; the attack age does not cap an operator extension. A rule at
-  `guardrails.max_lifetime_seconds`, a blackhole and a dry-run simulation cannot
-  be extended, so their text says what can be done after the rule stops. Each
-  pass queues unprotected summaries first, then up to eight endings, earliest
-  first. `attack.unprotected` is independent: it reports an attack with no live
-  rule, a partly refused attack and an `unknown` attack once for that state,
-  whether or not an ending warning applies or any destination subscribes to
-  endings. A detector
-  that still sees an attack after it closes must report it under a fresh ID, or
-  a person creates a new rule after the rule stops. Add `attack.unprotected` and
-  `attack.ending` to explicit alert `events` lists.
-- **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
-  `prefixdctl inventory import netbox` previews tagged customers, prefixes,
-  services and assets. `--output` publishes the file. Timers can reload
-  additions, but removals require review and exit 13 until approved.
-- **Download the systemd units with the binaries.** The `prefixd-linux-*.tar.gz`
-  tarballs now carry `systemd/` with `prefixd.service` and the GoBGP and
-  rustbgpd drop-ins. Releases through v0.30.0 do not include the units. The
-  install contract checks that a newer tarball's units equal those at the tag,
-  and the deployment guide directs local unit changes to drop-ins.
-- **[Check whether a rule was exported to peers](docs/reference/cli.md#get-mitigation).**
-  `prefixdctl mitigations get` prints the detail API's `export_evidence` in
-  words: when it was read, how many Established sessions have the rule in their
-  outgoing table, and each session that does not with its reason. No evidence
-  yet, historical evidence and a speaker that does not report export have
-  separate texts. `-f json` keeps the field as sent, including values this CLI
-  does not recognize.
-- **[Walk an attack from report to review](docs/cookbook/attack-to-review.md).**
-  The new cookbook recipe follows one detector report through the rule, speaker
-  and peer export evidence, extension, confirmed withdrawal, audit, address
-  history, incident report, pending withdrawal and speaker-down recovery. Its
-  [dated receipt](docs/reference/qualification/attack-to-review-2026-12-23.md)
-  records the run on the rustbgpd profile with an FRR lab peer.
-- **Protection loss review.** Reload reports addresses and customers gained
-  and lost by family. Startup, health detail and `--check` warn about empty
-  inventory and customers fully covered by the safelist.
-- **[Find gaps in customer inventory](docs/reference/cli.md#inventory-coverage).**
-  `prefixdctl inventory coverage --prefixes FILE` lists uncovered parts of
-  announced IPv4 and IPv6 prefixes. The new `prefixd_events_not_owned_total`
-  counter and [Prometheus warning](docs/how-to/grafana.md#bans-outside-customer-inventory)
-  flag bans that matched no customer and created no rule.
-  Chat and pager destinations now receive `event.not_owned` for these bans,
-  grouped by detector and IPv4 /24 or IPv6 /48 for one hour.
-- **[See who created or ended a mitigation](docs/how-to/alerting.md#who-created-or-ended-a-mitigation).**
-  Chat shows who acted, for example `By alice (operator)`. Webhooks and
-  incident details include `actor_type` and `actor_id` with searchable names.
-  A retried withdrawal keeps the original requester.
+- **[Keep protection active during an open
+  attack](docs/reference/configuration.md#open-attacks).** For sources that
+  report ends, prefixd can renew a live detector FlowSpec rule at half TTL if
+  the attack still qualifies. Renewals stop at the action age or rule lifetime
+  limit, whichever comes first. The last renewal can be shorter than the
+  normal minimum. Renewal never recreates an expired rule or extends a manual
+  rule or blackhole.
+- **Find attacks that lost protection.** Reports, address history and customer
+  and detector details show whether open attacks still have rules.
+  `attack.rules` lists up to 20 live rules. `prefixd_open_attacks` counts
+  attacks by coverage. `attack.unprotected` warns about attacks without a live
+  rule, partial refusals and unknown coverage, independently of ending
+  warnings.
+- **[See when a rule will stop](docs/reference/api.md#get-event).** Report and
+  rule details explain when automatic protection ends and what action remains
+  possible. `prefixdctl events show` and the event API expose
+  `automatic_stop_at` and `renewal_blocked_reason`. Reports highlight stops
+  within 15 minutes. The `attack.ending` alert also waits until half the
+  interval has passed, measured from creation or, when renewal is blocked, the
+  last update.
+- **[Find the reports that kept a rule
+  alive](docs/reference/api.md#list-events).** Open **Reports that kept this
+  rule** in the full record for times, detectors and rates. The
+  `mitigation_id` filter on `GET /v1/events` and `prefixdctl events list
+  --mitigation-id` list bans that recorded the rule, newest first. A refused
+  ban that renewed a smaller rule names it in `outcome_reason` instead.
+- **[Pause automatic mitigation at one
+  POP](docs/reference/api.md#automation-pause).** An Admin can pause with a
+  reason. The pause survives restarts and takeover. Automatic rule creation
+  and extensions stop. Unbans, expiry, reconciliation, speaker lease renewal
+  and manual work continue. Check `GET /v1/automation/review` before resuming:
+  paused bans do not replay.
+- **[Watch for silent
+  detectors](docs/reference/configuration.md#detector-heartbeats).** Set a
+  maximum gap under Detectors. In credentials mode, send `POST
+  /v1/detectors/heartbeat` with a source-bound ingest token. Optionally check
+  that traffic counters advance. Status, health detail and `prefixdctl doctor`
+  distinguish stale traffic from a missed heartbeat. Monitoring continues
+  during a pause and changes no rules.
+- **[Follow operational
+  incidents](docs/how-to/alerting.md#send-operational-incidents).** One
+  incident per POP tracks delayed withdrawals, failed speaker observations,
+  repeated reconciliation failures and detector outages across takeover.
+  Health detail includes `operations` and the WebSocket feed sends
+  `operations_incident`. Subscribed destinations get `operations.degraded`
+  when causes change and `operations.recovered` on resolution, with the same
+  incident ID. OpenAPI now describes feed messages as `WsMessage`.
+- **[Plot reported rates](docs/reference/api.md#reported-attack-rates).** `GET
+  /v1/events/rates` returns 60 samples over 15, 30 or 60 minutes for the eight
+  highest attacks, the remainder and the total. These are detector reports,
+  not measurements at the router.
+- **[Match playbooks by source, customer, service or attack
+  size](docs/reference/configuration.md#match-criteria).** Set `source`,
+  `customer_id`, `service_id`, `min_pps` or `min_bps`. All specified
+  conditions must match. The first matching enforced playbook wins. Reorder
+  playbooks in the dashboard and check warnings for missing inventory entries
+  and discard or blackhole actions without a size threshold.
+- **[Test a report before
+  saving](docs/reference/api.md#preview-an-attack-event).** The dashboard,
+  `prefixdctl events preview` and `POST /v1/events/preview` compare a report
+  with loaded or draft playbooks. See the winner and excluded ports. Nothing
+  is saved or announced.
+- **[Observe a playbook without enforcing
+  it](docs/reference/configuration.md#observe-a-playbook-before-enforcing-it).**
+  New dashboard playbooks start in `observe` mode. Files without `mode` still
+  enforce. Switching a live playbook to observe shows which playbooks could
+  take over and requires confirmation if a discard or blackhole could take its
+  place. Existing rules stay in place.
+- **Compare proposed rules with real decisions.** The Playbooks page and `GET
+  /v1/playbooks/observations/rules` show what would have been created,
+  extended or refused. `GET /v1/playbooks/observations` totals results and
+  added rule time. Allow about 400 MB per POP for up to 200,000 rows and 30
+  days of observations.
+- **[See why a rule was added](docs/reference/api.md#get-mitigation).** Rule
+  details and `prefixdctl mitigations get` show the original playbook step,
+  port group, fallback and corroboration evidence even after withdrawal. Lists
+  and WebSocket messages include a `policy_decision` summary. The Attacks page
+  shows which thresholds still need to be met or when the requirements are
+  unknown.
+- **Check port coverage.** Reports, IP history and duplicate ban responses
+  include `port_coverage` for omitted, refused and unknown ports. Overview and
+  Rules show the first three destination ports and a count of the rest. Rule
+  CSV exports append `dst_ports` and `src_ports`.
+- **Review configuration edits before saving.** Playbook, alerting and
+  correlation editors show a summary and a comparison with secrets masked. A
+  conflicting revision disables saving and shows the newer copy beside the
+  draft. Copy unsaved work before replacing the draft.
+- **Review changes to protection.** Reload shows gains and losses by address
+  family and customer. Startup, takeover and configuration checks warn about
+  lost coverage. `prefixdctl inventory coverage` finds gaps in announced
+  prefixes. `event.not_owned` and `prefixd_events_not_owned_total` flag bans
+  outside customer inventory.
+- **Check destinations before adding manual rules.** Global and VPN FlowSpec
+  previews warn when no customer owns a single destination. The dashboard asks
+  for confirmation. The creation audit records `destination_owned` for
+  destination rules, not source-only VPN rules. Unmanaged ranges remain
+  ineligible.
+- **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).** `prefixdctl
+  inventory import netbox` previews tagged customers, prefixes, services and
+  assets. Use `--output` to replace the file. Exit 13 holds changes for review
+  without writing.
+- **Find pending withdrawals.** Filter with `status=withdrawing`. List and
+  detail responses include `withdrawal_pending`; Operators and Admins can see
+  the requester and reason. Health detail gives the backlog and oldest age. A
+  `possible late add` warning identifies a completed withdrawal or expiry
+  matching an unknown leased FlowSpec rule without deleting it.
 - **[Search the full audit log](docs/reference/api.md#list-audit-entries).**
-  `GET /v1/audit` and `prefixdctl audit list` filter by action, actor,
-  recorded operation ID and victim address, and accept literal searches.
-  Address searches include actions linked through the mitigation, such as
-  withdrawal and expiry. Request `include_actions=true` for recorded actions.
-  Searches wait up to the five-second read deadline, then return `503`.
-  A rule's own audit trail doesn't wait for a search slot.
-- **Review configuration changes before saving.** Playbook, alerting and
-  correlation editors in the dashboard open one review dialog before sending a
-  save. It names playbook mode, action, addition, removal and order changes;
-  alerting destination, operational incident and event-filter changes; and
-  correlation enabled state, thresholds, sources and adapter changes. Below
-  that, it diffs the version the draft started from against the exact request
-  body with three context lines and a **Show all lines** control. Secret values
-  never appear: changed alerting secrets read `changed`, and headers and
-  correlation HMAC `secret_env` values are masked. A playbook switch to
-  observe runs its controller check first and shows the takeover confirmations
-  in the same dialog. Editing, a reload or a new revision closes the dialog and
-  keeps the draft; a save with no changes sends nothing and says so. See the
-  [configuration guide](docs/reference/configuration.md#correlation).
-- **[Observe a playbook before enforcing it](docs/reference/configuration.md#observe-a-playbook-before-enforcing-it).**
-  Set `mode: observe` on a playbook to keep it out of every real decision.
-  Before a switch to observe, prefixd names the playbooks that may take over,
-  or that nothing may match, and lists the live rules that stay. A save needs a
-  confirmation when a discard or blackhole playbook may take over, and moves
-  one playbook at a time without other changes to enforced ones. The event
-  preview shows what an observing playbook would send.
-- **See what an observing playbook would have done with real attacks.**
-  [`GET /v1/playbooks/observations/rules`](docs/reference/api.md#list-observed-rules)
-  lists each rule it would have created or extended, or why it would have been
-  refused, next to what prefixd really did. A background worker records this, so
-  it cannot delay, change or refuse a real rule. prefixd keeps up to 200,000 rows
-  and 30 days for each POP, up to about 400 MB. See the
-  [connection budget](docs/reference/configuration.md#postgresql-connection-budget).
-  New metrics: `prefixd_observed_rules_total`,
-  `prefixd_observations_dropped_total` and `prefixd_observation_queue_length`.
-- **[Compare observing playbooks with real decisions](docs/reference/api.md#observed-playbook-totals).**
-  `GET /v1/playbooks/observations` shows which events each policy would have
-  acted on by outcome, why it refused others, and how many new rules it would
-  have added and for how long. The default window is seven days.
-- **[Read reported attack rates over time](docs/reference/api.md#reported-attack-rates).**
-  `GET /v1/events/rates` gives the `bps` and `pps` that detectors reported for
-  the last 15, 30 or 60 minutes in 60 steps: the eight highest attacks, the rest
-  added up and the total. A report counts until the next one, an unban or 15
-  minutes. These are detector reports, not measured traffic.
-- **Choose observe or enforce for a playbook in the dashboard.** In
-  **Playbooks**, Admins choose **Mode** per playbook; new
-  playbooks start at `observe` and every save sends `mode`. Operators and
-  Viewers see the mode but cannot change it. The page counts observing
-  playbooks, and the details of one show what it would have done.
-  The YAML editor requires an explicit mode on every edited entry and warns
-  when YAML promotes an observer or adds an enforced playbook. **Mitigate now**
-  skips observing playbooks and says when only an observer matches, clears
-  unedited playbook defaults when the match changes, and requires choosing an
-  action when none is supplied. A confirmed save failure stays visible and a
-  retry checks the switch again.
-  A save that makes a second switch or changes another playbook is refused by
-  the controller, and the dashboard shows that message and keeps the draft.
-  The switch checks the takeover list first, shows what may take over, whether
-  nothing may match, and the active rules recorded under the name with their
-  expiry, and asks for a confirmation for each discard or blackhole takeover.
-  A `takeover_unconfirmed` reply shows the new list and asks again; edits,
-  reloads and new revisions clear the confirmation, and a check-time conflict
-  keeps the draft with the save-conflict recovery. Switching to enforce explains
-  that new reports only apply and shows the controller's coverage refusal. The
-  sample preview lists observing playbooks separately after the real result; it
-  marks a trial too large only when its rules exceed the 256-rule preview limit,
-  and shows other refusals with their reason. The Administration **Status** tab
-  lists observing playbooks; reload status reports observe switches and an
-  incomplete switch list, and the correlation settings label observing
-  overrides.
-- **Test playbooks before you save them.** In **Playbooks**,
-  Admins can [test a sample attack](docs/reference/configuration.md#test-playbooks-before-you-save-them)
-  against their draft or the loaded playbooks. The panel shows the winning
-  playbook, its rules and why the others didn't win. Operators can test the
-  loaded playbooks. Nothing is saved or sent, and ingest checks again.
-- The dashboard's playbook, alerting and correlation editors no longer
-  overwrite another person's save. After a conflict, or when a newer version
-  arrives during an edit, saving stays off and the newer version is shown
-  beside the draft, which can be copied before the newer version replaces it.
-  Editors lock while a save runs, and the dashboard asks before its own links,
-  shortcuts or sign-out drop unsaved changes.
-- **[Connect Kentik with a Custom Webhook](docs/how-to/detectors/kentik.md).**
-  The recipe maps one incoming destination-IP host alarm through the generic
-  webhook adapter with a bearer header, filters active alarms only so a cleared
-  alarm cannot become a ban, and starts in dry-run.
-- Pipe `prefixdctl mitigations list --router-check` into
-  [`prefixd-router-check --rules -`](docs/reference/cli.md#prefixd-router-check)
-  to check live intent in the controller's POP by mitigation ID. Incomplete
-  pages and stale lists fail without a router verdict.
-- [Check Junos installation](docs/how-to/juniper.md#check-udp-discard-with-prefixd-router-check)
-  with the standalone `prefixd-router-check` binary. It compares exact UDP
-  host discard rules with read-only route and filter observations on
-  vJunos-router 25.4R1.12. It [counts disjoint rules](docs/reference/cli.md#prefixd-router-check)
-  from the same peer, including shipped ICMP discards and police rates.
-  Only UDP discards get installation verdicts. Overlapping active rules
-  give `unknown`.
-- **[Connect Wanguard 9 with a signed webhook](docs/how-to/detectors/wanguard.md).**
-  The recipe uses the generic webhook adapter for one incoming victim host in
-  dry-run, documents the Wanguard action settings and a signed sample request,
-  and explains the ban-only, TTL-only scope and the confidence threshold.
-- **[Try prefixd with FastNetMon Community on one machine](docs/tutorials/fastnetmon-starter.md).**
-  `docker-compose.fastnetmon.yml` adds FastNetMon Community to the local stack
-  in dry-run, with no router. `scripts/fastnetmon-demo.sh` sends a synthetic
-  flood and shows the event, the rule and FastNetMon's own unban withdrawing
-  it. The normal stack is unchanged unless you select the file.
-- A `possible late add` warning names the matching withdrawal when an
-  unknown leased rustbgpd FlowSpec rule matches a completed withdrawal or
-  expiry. The rule stays in the unknown count. See
-  [how to check it before manual removal](docs/how-to/troubleshooting.md#possible-late-flowspec-add).
-- Operators and Admins can [preview a detector event](docs/reference/api.md#preview-an-attack-event)
-  against the loaded playbooks, or
-  [a draft before saving it](docs/reference/configuration.md#test-playbooks-before-you-save-them),
-  with `POST /v1/events/preview` or `prefixdctl events preview`. A draft gets the
-  same checks as a save. Nothing is saved or announced. Policy and current checks
-  only. Ingest checks again. The report's `disallowed_dst_ports` and
-  `disallowed_protocol`, the dashboard and `prefixdctl` list the sample's
-  destination ports that the service's allowed UDP or TCP ports in the inventory
-  leave out. The dashboard and `prefixdctl` explain a sample refused because none
-  are allowed.
-- In **Playbooks**, edit [match criteria](docs/reference/configuration.md#match-criteria)
-  and move playbooks up or down. The first match wins. Switching between the
-  form and YAML keeps unsaved values.
-- **Choose playbooks by detector, customer and attack size.** `match` accepts
-  `source`, `customer_id`, `service_id`, `min_pps` and `min_bps`. Every field
-  set must match, and the [first match in file order](docs/reference/configuration.md#match-criteria)
-  wins. Customer and service come from the inventory, never from detector
-  labels. An event without a measurement never reaches a floor. A larger event
-  does not change the action or rate of an active rule with the same match; a
-  blackhole is added as a separate rule. The recorded
-  decision and `prefixdctl mitigations get` show the matched values. Startup,
-  reload, `--check` and `PUT` warn about a `discard` or `blackhole` playbook
-  that answers any size of attack, and about customers and services the
-  inventory does not contain. Mitigate now skips playbooks that set these
-  fields and prefills from the first general one.
-- **Read events, the audit log and signal groups from the CLI.**
-  `prefixdctl events list`, `audit list`, `signal-groups list` and
-  `signal-groups show` print tables or JSON with the filters the API has.
-  They and `mitigations list` accept `--cursor` to continue from a page and
-  `--all` to read every page. Each page is checked before it prints and must
-  arrive within 120 seconds, including for a plain `mitigations list`. If a
-  later page fails, `--all` exits nonzero and says the output is incomplete. See
-  [CLI history](docs/reference/cli.md#history).
-- **[API token expiry alerts](docs/how-to/grafana.md#api-token-expiry-alerts)**
-  warn 14 days before expiry and flag recently used ingest tokens that have
-  expired. A separate warning covers missing or stale samples. The counts
-  expose no credential identifiers.
-- **See API tokens that are about to expire.** Administration → API tokens
-  labels tokens that expire within 14 days, and expired tokens that were
-  recently used, with the exact expiry and last use. Expired ingest tokens in
-  recent use come first, since their detector may be locked out. A count above
-  the table ignores the creator filter. The table refreshes every minute, and a
-  failed refresh marks the list stale. The setup commands in the dashboard and
-  docs no longer overwrite an existing token file. See
-  [API tokens in the dashboard](docs/how-to/deployment.md#create-api-tokens).
-- **Watch a FlowSpec rule reach FRR on the local Compose stack.**
-  `docker-compose.lab.yml` adds one FRR peer to either quickstart profile
-  without editing the shipped configs or publishing BGP on the host. See
-  [the FRR lab overlay](docs/how-to/frr-lab.md). This is control-plane
-  evidence only; FRR receiving a rule does not prove traffic is filtered.
-- **The Overview health strip expands per-peer BGP session state for every
-  operator role.** The new authenticated `GET /v1/health/peers` projection
-  reports peer address, FSM state, administrative state and optional session age,
-  while keeping observation unsupported, observation error, a successful empty
-  list and stale data distinct. Peer session health is not mitigation
-  enforcement evidence. See
-  [peer sessions](docs/reference/api.md#peer-sessions-authenticated).
-- **The dashboard shows why the policy engine chose an action.** Hover over
-  or focus **View mitigation details** in the list for the reason. The
-  **Decision** card shows the selected playbook, step, rule, fallback and
-  correlation evidence at admission. It distinguishes an unreadable record
-  from an older mitigation with only current signal group data.
-- **[Rotate an API token](docs/reference/api.md#rotate-api-token)** with an
-  Admin session. The replacement keeps the same scope, source and POP. Save
-  its secret when issued and revoke the original after switching clients.
-  The original expiry still applies. In **Settings → Access → API tokens**,
-  choose **Rotate** to review the bindings, name and replacement expiry.
-  The dialog shows the new secret once and never revokes the original.
-- **See why a detector mitigation took its action.** [Mitigation detail](docs/reference/api.md#get-mitigation)
-  and `prefixdctl mitigations get` show the original playbook, rule, port
-  group, fallback and correlation evidence, even after withdrawal. List rows
-  and WebSocket mitigation messages carry a `policy_decision` summary. An event
-  that extends a mitigation under another playbook names both playbooks. A
-  decision this controller cannot read has `status: "unreadable"` and never
-  blocks expiry, withdrawal or reconciliation.
-- **See who created a local account.** Admin → Users and `prefixdctl operators
-  list` show the recorded creator or **Not recorded**. The audit log now
-  records when directory sign-in creates an account or restores one after
-  deletion. [Reset passwords when removing access](docs/how-to/oidc.md#remove-access)
-  even if the audit log shows no password change.
-- **Tell main and release builds apart.** `prefixdctl status`, the dashboard
-  and authenticated health detail show the controller's build channel, short
-  commit and dirty state when known. `prefixdctl version` describes the local
-  CLI. [Identify the running build](docs/how-to/upgrading.md#identify-the-running-build)
-  before reporting a problem.
-- **See why a router peer is disabled or held down.** Health detail, doctor,
-  `prefixdctl status`, `prefixdctl peers` and the dashboard distinguish a
-  rustbgpd operator disable from a configuration disable and identify prefix
-  and crash latches. [Administrative state](docs/reference/api.md#health-detail-authenticated)
-  is separate from the BGP session state. Doctor exit codes are unchanged.
-- **Check FlowSpec bring-up without announcing a route.** `prefixdctl doctor`
-  and `GET /v1/doctor` report controller ownership, lease health, peer sessions,
-  family negotiation and export evidence. Use `--expect-peer` to catch missing
-  peers. Exit 10 means a failed check; 11 means incomplete evidence without a
-  failure. [Doctor](docs/reference/cli.md#doctor) does not prove enforcement.
-- `GET /v1/speaker/routes` and `prefixdctl --format json speaker list-routes`
-  now include `read_at`, the controller time when the speaker read began.
-- **Monitor delivery, BGP sessions and quota headroom.** `prefixd_build_info`
-  reports the running package version on active and standby scrapes. Active
-  controllers publish `prefixd_quota_usage` and `prefixd_quota_limit` for
-  FlowSpec and blackhole POP/global budgets, plus `prefixd_quota_read_ok` and
-  `prefixd_quota_last_success_timestamp_seconds`, from one bounded concurrent
-  read every 15 seconds using admission's predicates. The shipped rules add
-  webhook delivery failures and drops, BGP session down on an active enforced
-  controller with a fresh error-free observation, quota near-limit warnings
-  and event-rule quota refusals. See
-  [metrics](docs/reference/api.md#self-observability-and-quota-series) and
-  [alert rules](docs/how-to/grafana.md#operational-alerts).
-- **Operational incidents in health, the dashboard and the WebSocket feed.**
-  The active enforced controller records one durable incident per POP for
-  withdrawal, speaker observation and reconciliation degradation, with
-  hysteresis and failover adoption. Health detail adds `operations`, the
-  WebSocket feed adds `operations_incident`, the dashboard shows the active
-  causes in the controller banner and Admin Status, and notification
-  preferences accept `operations.degraded`/`operations.recovered` mutes.
-- **[Send operational incidents to alert destinations](docs/how-to/alerting.md#send-operational-incidents).**
-  A destination with `operations: true` receives `operations.degraded`
-  (warning) when an incident opens or its causes change and
-  `operations.recovered` (info) when it resolves. PagerDuty and Opsgenie key
-  both on the incident ID, so recovery resolves the incident that degradation
-  opened. The generic webhook adds `incident_id`, `causes`, `causes_text`,
-  `opened_at` and `resolved_at`. Event filters don't select these events and
-  refuse their names. The dashboard editor has an **Operational incidents**
-  checkbox. Delivery is at most once.
-- **See gaps in destination port coverage.** `GET /v1/events`, IP history
-  and the duplicate ban's `409` `event_outcome` now include `port_coverage`.
-  The dashboard flags partial admissions and admission errors. Event details
-  list `omitted`, `refused` and `unknown` ports in detector order.
-- **[Verify a signed upgrade before changing the host](docs/how-to/upgrading.md#verify-before-upgrading).**
-  `prefixdctl update verify` checks a release online or offline with cosign
-  3.1.6 and reports the signed path, image digests and local Compose evidence.
-  It prints manual steps without replacing containers.
-- **Pause automatic mitigations at one POP.** When a detector sends bad data, an
-  Admin can [stop new automatic mitigations](docs/reference/api.md#automation-pause)
-  through `POST /v1/automation/pause` without a restart. Detector bans on every
-  route are stored with the outcome `paused` and create or extend nothing.
-  Unbans, expiry, reconciliation and manual actions continue. The pause needs a
-  reason, is in the audit log, holds across restarts and failovers and ends only
-  with `POST /v1/automation/resume`. Read `GET /v1/automation/review` first: an
-  attack that is still running under a paused event ID does not come back by
-  itself. Health detail and `prefixdctl status` show the pause, the Events page
-  shows paused bans and can filter them, `prefixd_automation_paused` reports it,
-  and a new alert fires after 30 minutes.
-- **[Check the running schema version](docs/how-to/upgrading.md#check-the-running-schema-version).**
-  Authenticated health detail and `prefixdctl status` report the applied and
-  expected migration versions, including on standby. A mismatch or unknown
-  applied version degrades active health without changing readiness.
-- **Warn when a manual rule protects an unowned address.** Manual FlowSpec
-  previews, global and VPN-scoped, add an optional `warning` when a single
-  destination address belongs to no customer; creation still succeeds and its
-  `create` audit entry records `destination_owned: false`. Owned destination
-  rules, including detector rules, record `destination_owned: true`;
-  source-only VPN rules omit it. Unmanaged CIDRs remain refused.
-  `prefixdctl mitigations create` prints the warning before creating, and the
-  manual form requires confirmation before creating a warned rule or a global
-  rule whose ownership check is unavailable; a fresh admission check clears an
-  earlier pending confirmation.
-- **Distinguish split rules in the dashboard.** The overview and mitigation
-  list show the first three destination ports and the number of remaining
-  ports. Open a mitigation for the full list. The mitigation CSV export adds
-  `dst_ports` and `src_ports` columns at the end.
-- **Report router session gaps in health.** `/v1/health/detail` adds
-  `router_sessions` from the existing fresh bounded peer read and a stable
-  `reasons` list for every degraded condition. Active enforced non-dry-run
-  mitigations with any enabled peer not Established degrade health; disabled
-  peers are excluded and latch states are named. The dashboard banner and
-  `prefixdctl status` show down routers and "No router session established";
-  stale export evidence after a listed peer leaves Established uses the
-  existing historical degradation treatment. No new speaker read or paging
-  alert rule is added.
-- **Expire rules close to their TTL.** While active, a one-second expiry check
-  withdraws this POP's due rules from the speaker without a full
-  reconciliation. Normally they are withdrawn from the speaker within about two
-  seconds; a running pass, lock, database or speaker can delay it. A failed
-  read or delete pauses the check until the next pass, and standby does not
-  check. See [timers](docs/reference/configuration.md#timers).
-- **Monitor withdrawal delays and stalled reconciliation.** The
-  [operations dashboard and Prometheus alerts](docs/how-to/grafana.md)
-  wait for a sample after the first pass before paging on old withdrawals.
-  During shutdown, a separate alert reports a stalled drain. Slow failed
-  passes still count toward repeated failures. Export evidence errors alone
-  no longer count as failed passes.
-- **See pending withdrawals.** The dashboard, API and `prefixdctl` show when a
-  withdrawal is saved but not confirmed yet ("Withdrawal pending since").
-  Mitigation list and detail have a new `withdrawal_pending` field; its actor
-  and reason need the Operator role. `status=withdrawing` lists these
-  mitigations, and `/v1/health/detail` reports their number and oldest age.
-  `prefixdctl` now escapes control characters in stored text.
+  Filter by action, actor, operation ID and victim address, or search for
+  literal text. Address searches include later actions on the rule. Searches
+  that exceed five seconds return `503`.
+- **Export longer histories.** Use `--cursor` or `--all` with `prefixdctl
+  events list`, `audit list`, `signal-groups list` and `mitigations list`.
+  Allow 120 seconds per page. A later failure exits nonzero and marks output
+  incomplete. `mitigations get` explains peer export evidence and `speaker
+  list-routes` includes the read time in JSON.
+- **[Identify who
+  acted](docs/how-to/alerting.md#who-created-or-ended-a-mitigation).** Chat
+  notifications name the requester. Webhooks and incident details include
+  `actor_type` and `actor_id`. Access and `prefixdctl operators list` show who
+  created a local account when recorded.
+- **[Rotate API tokens](docs/reference/api.md#rotate-api-token).** An Admin
+  session can issue a replacement with the original scope, detector and POP.
+  Choose a new expiry or explicitly set none. Save the new secret when shown
+  and revoke the old token after switching clients. Access flags tokens
+  expiring in the next 14 days or expired in the last 14 days, regardless of
+  table filters.
+- **Check router sessions without announcing a rule.** `GET /v1/health/peers`
+  and Overview show why a peer is disabled or held down. `prefixdctl doctor`
+  with `--expect-peer` checks for missing peers and address families. `GET
+  /v1/doctor` also reports ownership, leases and export. Exit 10 means a check
+  failed and 11 means evidence is incomplete.
+- **[Check UDP discard installation on virtual
+  Junos](docs/reference/cli.md#prefixd-router-check).** Pipe `prefixdctl
+  mitigations list --router-check` into `prefixd-router-check --rules -`. A
+  stale or incomplete list yields no verdict. Only UDP host discards on
+  vJunos-router 25.4R1.12 get verdicts. Overlaps yield `unknown`.
+- **Monitor quota headroom and stalled work.** Active controllers sample quota
+  usage every 15 seconds and report whether the read succeeded. Prometheus
+  rules cover missing samples, overdue withdrawals, stalled shutdown, delivery
+  errors, BGP sessions, token expiry and pauses over 30 minutes.
+- **Check the running build and schema.** Status and health detail include the
+  build channel, commit and dirty state when available, plus applied and
+  expected schema versions. A mismatch can degrade health without changing
+  readiness. `prefixdctl version` identifies the local CLI.
+- **[Verify an upgrade before changing the
+  host](docs/how-to/upgrading.md#verify-before-upgrading).** `prefixdctl
+  update verify` checks signed artifacts online or offline and compares live
+  mounts and network mode with Compose without replacing containers. Linux
+  release archives now include the systemd service and speaker drop-ins;
+  [compare local
+  edits](docs/how-to/upgrading.md#systemd-units-in-the-release-tarball) first.
+- **Catch up after a dashboard disconnect.** A reconnect message links to
+  rules added or ended during the gap, subject to notification preferences. If
+  the check is incomplete, the message says rules may have changed. New
+  installations show setup steps before the first report. Single-key shortcuts
+  can be disabled without losing keyboard search. Search links to all matching
+  rules or reports and shows source-only prefixes. Closing search restores
+  keyboard focus.
+- **Connect detectors and test locally.** See the new [custom and signed
+  webhook recipes](docs/README.md#how-to) and [FastNetMon
+  Community](docs/tutorials/fastnetmon-starter.md). Use the [FRR
+  overlay](docs/how-to/frr-lab.md) with either quickstart profile and [follow
+  an attack from report to review](docs/cookbook/attack-to-review.md).
+- **Practice recovery.** The [failover and backup
+  guide](docs/how-to/failover-and-backup.md) includes a drill for controller
+  loss, database promotion and restore with live speaker rules. Compare [what
+  stays
+  installed](docs/reference/speaker-backends.md#controller-stop-and-failure-behavior)
+  during an outage by rule type and lease setting.
+- **Set up directory sign-in on Compose.** The [OIDC
+  walkthrough](docs/how-to/oidc.md#compose-install-step-by-step) includes an
+  HTTPS example and a local Admin sign-in check for an issuer outage.
+- **Check receipt and filtering separately.** The [Juniper MX
+  walkthrough](docs/how-to/juniper.md) follows a test rule through withdrawal.
+  The [VPN
+  checks](docs/how-to/vpn-flowspec.md#check-the-rule-on-the-speaker-and-router)
+  distinguish global validation from VPN import. In the [FRR 10.7.1
+  lab](docs/reference/vendors.md#support-matrix), received redirect rules
+  redirected no packets.
 
 ### Changed
 
-- **[Handle late retries of interrupted bans](docs/how-to/upgrading.md#late-detector-reports).**
-  With `reports_end` on, `police` and `discard` deadlines count from first
-  receipt. A retry that cannot fit the full TTL returns `attack_age_exceeded`
-  instead of creating or extending a rule.
-- **An unban leaves a rule that another open attack still needs.** With
-  [`reports_end`](docs/reference/configuration.md#open-attacks) on for any source,
-  the first of two attacks on one rule no longer ends the rule for both, and the
-  last one withdraws it whichever came first. The answer names the kept rules in
-  `kept_mitigation_ids`; `GET /v1/events`, `prefixdctl events list` and the
-  dashboard show them. A resend that is still admitted repeats the stored decision.
-- **An unban decides on its rules after it has locked them.** A rule that was
-  linked or changed while it waited is decided as it is then, where the answer was
-  `409` or the rule was left behind.
-- **prefixd uses jiff instead of the unmaintained chrono for times.** The stored
-  instants, expiry and leases do not change, and there is no migration. See the
-  [upgrade guide](docs/how-to/upgrading.md#time-text-and-input) for the time text
-  and input that do. chrono stays in the build only for `openidconnect` and
-  `oauth2`, so the RUSTSEC-2026-0543 exception stays too.
-- **Changes can show older audit entries beyond the first 1,000.**
-  The first page updates automatically. After **Load more** adds older entries,
-  **Show latest changes** returns to the live list. For withdrawals and expiries that took
-  at least five seconds, the rule timeline shows the request time and actor
-  alongside the completion time. It also shows both actions in an escalation
-  and distinguishes leftover route cleanup from a requested withdrawal.
-- **A controller restart on Compose refuses reports for about 5 seconds, not 30.**
-  prefixd answers new reports with `503` while it drains, so that a load
-  balancer can move traffic away. The shipped `configs/prefixd.yaml` and
-  `configs/prefixd-gobgp.yaml` now set `shutdown.drain_timeout_seconds: 5`,
-  because the stack has no load balancer. Existing installations keep their own
-  file; set the same value there unless a load balancer checks `/v1/ready`. The
-  default without the setting stays 30.
-- Inventory and IP history no longer return `policy_profile`. The dashboard
-  no longer displays or searches it. The setting never affected mitigation.
-- **The prefixd bat is the logo of the dashboard** and its browser icon.
-- **The dashboard has a new look, menu and main page.** The menu at the side
-  has **Overview**, **Rules**, **Attacks**, **History**, **Playbooks** and
-  **Settings**. A click on an empty part of it, or the button in the top bar,
-  folds it to icons; on a phone it opens as a drawer. The main page has two
-  views, **Overview** and **Live**; the browser remembers the last one, and
-  `/?view=live` opens Live directly.
-  - Both views list what needs a person first: rules that are missing in the
-    speaker or not removed, attacks that wait for another detector, and attacks
-    whose rule failed, was refused by a limit, had a conflict or came while
-    automation was paused. If that could not be read, the page says so.
-  - **Overview** has the reported traffic, the attacks, the active rules and
-    the connected routers as numbers, a chart by attack, and a table of rules.
-    **Live** has the traffic across the whole page with a
-    marker for each added rule, a card for each attack, and the rules on a time
-    line.
-  - **Wall mode**, a button on **Live** or `/?view=live&wall=1`, shows Live on a
-    whole screen in letters that can be read from across a room, and can stay
-    open for weeks. It has no menu and nothing on it changes anything. When the
-    connection is lost, data is old or the session has ended, it says so across
-    the screen, and it loads itself again after an upgrade.
-  - A click, or `J` and `K`, opens the details of a rule beside the list with
-    everything that its own page shows. `Enter` opens that page and `W`
-    withdraws the rule.
-  - The chart shows the rates that detectors reported. If the loaded reports do
-    not cover the whole time, the chart is shorter and says where it begins. The
-    charts for 24 hours and 7 days and the activity feed are gone from the main
-    page; **History → Reports** has all reports.
-  - One line under the top bar shows the most serious controller warning on
-    every page, and how many more there are. It now also says that automation is
-    paused, who paused it and why, or that the state is unknown. The connection
-    status opens the state of the speaker, routers, database and automation.
-  - Old links keep working. Signal groups are now **Attacks**, events, the audit
-    log and the address history are in **History**, alerting is **Settings →
-    Alerts**, and the running settings, the speaker and its peers are in
-    **Settings → System**.
-- **Reports, Changes, One address and Attacks have the new look.** Each is one
-  list, newest first, with one row of filters and the details beside it, as in
-  Rules. On a phone the table becomes rows of two lines.
-  - The filters are in the address of the page, so a reload, Back and a shared
-    link keep them. One click clears them. Old links keep working.
-  - **Load more** replaces page numbers, up to the newest 1,000 rows, and the
-    list says when there are older ones. Every refresh reads all shown rows
-    again, so a late row or a changed result appears: every 5 seconds for up to
-    100 rows and every 15 for more, and always every 15 in **Changes**. Loading,
-    nothing there, nothing for these filters, a failed read and old data each
-    look different.
-  - **Reports** names every outcome. For an outgoing attack it shows the rate
-    that the address sends, and the details show both directions.
-  - **Changes** lets the controller filter, so a search covers the whole audit
-    log and not only the loaded page. The columns can no longer be sorted.
-  - **One address** shows reports and rules in one list, up to 1,000 of each,
-    and says when there can be older ones. A link to a rule or report of another
-    address says so instead of showing it here.
-  - The CSV files have new columns after the old ones: `action`, `direction`,
-    `outgoing_bps` and `outgoing_pps` for reports, `victim_ip` and `reason` for
-    changes.
-- **The page of a rule looks like the other pages**, and says the same as the
-  details beside the list. State, facts and rate come first, then what is
-  proven, the export to each peer, what happened, why the rule was added, and
-  the rule in full. After a failed refresh, what was read before no longer
-  counts as proof of now. Each rule and each attack is judged by the read
-  that it comes from: another rule of the same report, or a rule in the history
-  of an address, reads **Out of date** when that read failed, and not when only
-  another one did. A rule that has ended stays ended.
-- **Open attacks show in more places.** The history of an address and the details
-  of a customer and of a detector say when an attack is still open and whether it
-  has a rule. The form to protect an address says that it ends the open attacks
-  on it at every location.
-- **The dashboard has one word for each thing.** A mitigation is a rule, a
-  signal group an attack, an event a report and a source a detector on every
-  page. What could not be loaded, could not be read again, is not known or is
-  empty reads the same everywhere.
-  When a read gets no answer, what was read before stops counting as current
-  within a minute, before the request itself fails: reports, attacks, rules in
-  the search, diversions, scrubbers, protected addresses and detectors.
-  A page that comes back into view, or is opened again, waits 3 seconds for the
-  answers before it says that something could not be read.
-- **Messages about rules are one low line** that goes away after 5 seconds, one
-  for all rules at a time, with the address of a rule that ended. A rule that
-  is only extended, as each further report does, raises none.
-- **Rules is one list like the others**, with the details beside it.
-  - The filters for status, customer and location are in the address of the page.
-    Without a filter the list shows every rule that can still be in effect, so
-    also one that is being removed; its number is the one in the menu. Old links
-    keep working.
-  - **Add by hand** has the custom rule and the blackhole.
-  - Up to 100 rules can be selected and withdrawn together, also after **Load
-    more**. The buttons of a single rule moved from its row to its details, and
-    the five states of evidence are there under **What is proven**.
-  - Links from a customer, a playbook or a report open the rules of any status.
-- **A filter in the address that a list cannot use shows no rows.** An invalid
-  search in a link to Rules showed and exported every active rule. An unknown time
-  or **Show** choice did the same on Reports, Attacks, Changes, Customers, Access
-  and the history of an address. A search that is too long only because of its
-  spaces did so after a moment. The page now says why it is empty.
-- **Playbooks has the new look.** The list shows the playbooks in the order they
-  are tried, each with the attack it answers and what it does, in one line.
-  - The details of a playbook open beside the list and have their own address.
-    They show its conditions, all steps and links to reports and rules for that
-    kind of attack. Rules, reports and attacks link to the playbook.
-  - An observing playbook shows
-    [what it would have done](docs/reference/configuration.md#observe-a-playbook-before-enforcing-it)
-    in a selected time: reports, rules, addresses and reasons for a refusal.
-    Records of earlier settings under the same name are listed apart.
-  - The form shows the usual fields first. More conditions and later steps open
-    on demand. Every check, confirmation and message of a save is the same.
-  - **Test a report** opens beside the list or the form.
-  - **Settings → Alerts** is no longer a tab of this page. Old links keep
-    working.
-- **Detectors and Alerts have the new look.** Both are a list with the details
-  beside it, and each detector and destination has its own address.
-  - **Detectors** is one page instead of three tabs. It shows for each detector
-    the last report, how many came in 24 hours, how much it counts, and whether
-    it reports outgoing attacks. A detector without reports, one with its
-    webhook off and one that reports without being set up look different. A
-    failed read says **Not known**.
-  - The details show its last reports, the playbooks that ask for it, how it is
-    connected and the guide for that. For a detector that only confirms others,
-    an Admin sees the signals that wait for an attack.
-  - What detectors need together is one sentence, such as **Two detectors must
-    agree within 5 min**. The form shows it for the numbers that are typed.
-  - **Alerts** shows for each destination which news it gets, in words with the
-    event names beside them. An event that the dashboard does not know is shown
-    by its name and can be cleared.
-  - A secret field is empty and says that a secret is set. Leaving it empty
-    keeps the secret.
-  - **Send a test message** says how many destinations get it and that it can
-    page someone. The answer stands at each destination. The controller keeps no
-    record of deliveries, so the page does not say that an alert arrived.
-  - A refused save shows each reason at its field.
-- **Customers, Protected addresses and Scrubbers have the new look.**
-  - **Customers** answers whose an address or a prefix is: the customer, the
-    service, or that nobody owns it and what that means. The list shows for each
-    customer its prefixes, its active rules and its last report. A customer
-    without prefixes and reports about addresses that nobody owns stand out.
-    Inventories with thousands of customers stay fast.
-  - **Protected addresses** is no longer a tab of **System**. It answers whether
-    an address is protected, and by which entry. The form names the live rules
-    that a new entry withdraws and those that stay, or says that this is not
-    known. Removing an entry says what is possible after it.
-  - **Scrubbers** shows what is diverted first, with the customer, who started
-    it and why, and what happens next. Each state has its own words, and an
-    unknown one is shown as unknown. **Divert traffic** opens the form. Its
-    checks and its confirmation are the same as before.
-  - The rules that the speaker holds moved from the inventory page to
-    **System**, below the running settings.
-- **Access and System have the new look.**
-  - **Access** is one page for people, directory accounts and API tokens. It
-    names the tokens that are about to expire or that expired in use, and
-    **Show** lists who can change rules or what has no use recorded for 30
-    days. The search also finds what somebody created.
-  - The details of a person say what the role may do, how to take the access
-    away, and which tokens that person made; those keep working after the
-    account is deleted. Rotating and revoking a token moved to its details.
-    Every confirmation, role check and one-time secret is the same.
-  - A lost answer to adding or deleting an account, to a new password or to
-    creating a token is called unknown, not failed. For a token, the dialog
-    names the one to look for and revoke, because its secret is lost.
-  - **System** answers whether the controller works, what it may do (mode,
-    automation, location), and which speaker and routers it has. Routers are one
-    list with the problems first and how long each session is up. Whatever could
-    not be read says **Not known** or that the read failed.
-  - The last reports of a detector and the search say what came of each report,
-    also for an outgoing attack and an address that no customer owns.
-- **Clearer forms to add a rule.** **Add rule**, the custom rule and the
-  blackhole say in plain words what will be added, for how long, and what
-  happens to the traffic. **Mitigate now** is now **Add rule**.
-- **Dashboard shortcuts.** `/` opens the search as well as `Ctrl K`, `n` opens
-  the rule form on every page, and `g s` and `g y` open Scrubbers and System.
-  `Ctrl B` is gone; the button at the left of the top bar folds the menu.
-- **The withdrawal dialog names the address and says what withdrawing does.**
-  Its buttons are now **Withdraw rule** and **Keep rule**. Dashboard errors and
-  warnings stay on screen until they are dismissed.
-- **Compose ships rustbgpd 0.89.1.** After a planned speaker restart with
-  Graceful Restart on, a removed FlowSpec rule or blackhole no longer stays at a
-  slow or reconnecting router until the restart wait ends. prefixd still starts
-  on 0.88.0, and CI tests both versions.
-- **A corroborated signal group admits only the playbook it passed under.** An
-  event that selects another playbook must pass that playbook's own
-  [thresholds](docs/reference/configuration.md#match-criteria).
-- **An attack that grows keeps the police rule it already earned.** While a
-  playbook for larger attacks waits for corroboration, the source's own rule
-  from a smaller size is renewed instead of expiring, if
-  [current policy would still produce it](docs/reference/configuration.md#match-criteria).
-  The event answers `extended` with a `reason` that names both playbooks.
-- **Dashboard toolchain uses Bun 1.5.0.** `packageManager`, both CI Bun pins,
-  both `oven/bun` images (pinned to their exact registry digests),
-  `CONTRIBUTING.md` and the deployment baseline move from 1.4.5 to 1.5.0. The
-  committed `frontend/bun.lock` needs no change and dependency versions stay the
-  same. The built-in Vitest-compatible `bun test` runner is not adopted yet;
-  `bun run test` still runs Vitest.
-- **`correlation` on detector mitigations is the admission snapshot.**
-  Mitigations admitted since migration 032 report the group's confidence and
-  sources as they were at admission, with `corroboration_met: true`, instead of
-  the group's current values. `mitigation_updated` and the other WebSocket
-  mitigation messages now carry `correlation`; before, it was `null`. Detail no
-  longer rebuilds `explanation` for older correlated rows, so it is `null`
-  there. A recorded explanation names at most eight sources, one entry each.
-
-- **Reconciliation reads rustbgpd export evidence in batches.** FlowSpec and
-  blackhole walks share the same 10-second budget, and each walk is sized to
-  one 1,000-row page from the configured peer count, so a large peer roster
-  still refreshes evidence every pass. Log parsers should use the
-  [export summary fields](docs/reference/speaker-backends.md#export-evidence)
-  instead of per-rule `prefix`, `kind`, `reason` and `error` fields. A failed
-  walk's `export_evidence.error` now names `BatchListPathExportDispositions`
-  or `BatchListFlowSpecExportDispositions` and applies to every key of that
-  walk, up to 1,000.
-- **The dashboard, CLI and FastNetMon script use API error codes.** The
-  dashboard shows readable errors instead of raw responses. The CLI keeps its
-  exit codes. The CLI and dashboard report a withdrawal as not saved only for
-  the controller's confirmed refusal codes, now including
-  `conflict_active_mitigation`; any other code is an unknown outcome. The
-  controller sends `withdrawal: "unknown"` for a refusal code outside that
-  set. A refused admission preview keeps its check and reason for any coded
-  client refusal. A failed diversion withdrawal with no clear answer shows an
-  unknown outcome. Every diversion-withdraw error carries a server-set
-  `withdrawal` marker (`not_saved`, `unknown` or `pending`); the dashboard and
-  CLI read it instead of guessing from `fence_lost` or
-  `conflict_scrubber_state`. `prefixdctl doctor`
-  gives the credential hint only for a bare 401 or 403 or a matching
-  authentication code, and still never prints the response body. FastNetMon
-  retries `rate_limited` with a wait capped at 15 seconds by default and stops
-  on HTTP errors without a recognized retry code.
-- **Lifecycle database timeout logs distinguish client deadlines from pool
-  timeouts.** When the client runs out of time during checkout or while
-  setting up read, write or idle limits, the log reports `cause=client_deadline`.
-  A timeout from the pool still reports `cause=pool_timeout`.
-- **Decode errors no longer include submitted values.** FastNetMon,
-  Alertmanager and every JSON request body name the field, path and decode
-  category instead.
-- **Detector bodies refuse a duplicate key at any depth.** `/v1/events`, each
-  `/v1/events/batch` item, corroborator signals and the Alertmanager, FastNetMon
-  and generic webhook payloads refuse a repeated object key instead of reading
-  the last value, such as a second `action` or `status`. This covers
-  `raw_details`, unknown members and vendor payload fields that no mapping
-  reads. A duplicate in one batch item refuses only that item.
-- **Route-specific failures use the same error codes.** Failed batch,
-  signal and bulk items include a `code` without changing aggregate statuses.
-  Refused or unavailable previews, scrubber and report errors and unavailable
-  readiness, automation and health-detail responses also identify the cause.
-- **Alert and quota refusal counters start at zero per bounded label set.**
-  `prefixd_alerts_sent_total{status="error"}` and
-  `prefixd_alerts_dropped_total` are exported at zero for every destination
-  type, and `prefixd_event_rule_quota_rejections_total` at zero for bounded
-  quota, match-kind and action combinations, so the first failure or refusal is
-  visible to `increase()`.
-- **API errors carry stable machine-readable codes.** `ErrorResponse` gains a
-  required `code` from the OpenAPI `ApiErrorCode` enum and optional `details`;
-  conflict, unauthorized and forbidden errors carry typed causes so rewording a
-  message cannot change its code, `standby` and `fence_lost` are distinct `503`
-  codes, and every empty or non-JSON error body on `/v1` uses the JSON boundary
-  shape while preserving its status and headers. A status-only error gets the
-  generic code for its status, such as `authentication_required`, `conflict`
-  or `internal_error`, never a guessed cause. Framework rejection detail is
-  bounded in `details.reason`. Guarded scrubber window issuance and guarded
-  deletion check the request's fence turn before calling the speaker, so a
-  request whose tenure ended answers `503` `fence_lost`, not `standby`, even
-  after the controller regains the fence, and sends nothing. See
-  [Error Responses](docs/reference/api.md#error-responses).
-- **`prefixdctl update verify` compares running mounts and network mode.**
-  Running containers must match the rendered Compose volume and bind sources,
-  targets, read-only mode and network mode, and a bind that shadows
-  `/usr/local/bin/prefixd` is reported as drift. Bind sources are compared by
-  their physical host path, so a symlinked checkout is not drift. A test pins
-  the exact release-claim flags the verifier passes to `cosign verify-blob`.
-- **One evidence ladder for each mitigation.** The dashboard Overview, mitigation
-  list and detail page now show stored intent, sent-to-speaker, speaker
-  observation, export and router-enforcement evidence separately; unsupported
-  observations read `Not reported` and failed observations read `Unknown`, and
-  router enforcement reads `Not confirmed by the router`. An active row is
-  stored intent: it is stored before the announcement and stays active when
-  the announcement fails. So `Sent to speaker` reads `Not reported` for live
-  enforced rows. `Seen in speaker RIB` reports a rule with the same match and
-  action in the speaker's local inventory (the owner is not checked); it is
-  compared only with live enforced rows on this controller's POP, and reads
-  `Not yet` until a speaker read sent after the row's current version arrives. Export `committed` reads `Committed
-  to peer (Adj-RIB-Out)`; the peer can be a route reflector. The dashboard and
-  `prefixdctl status`, `mitigations list` and `mitigations get` label live rows
-  `active intent; not confirmed by the router`, or `dry run; nothing sent`;
-  `-f json` is unchanged. See
-  [export evidence](docs/reference/api.md#get-mitigation).
-- The release checklist now requires a [one-way restore drill](docs/how-to/upgrading.md#one-way-restore-drill)
-  for migrating releases. It checks for lost withdrawals, detector event IDs,
-  token revocations and automation pauses when restoring a backup.
-- **Unowned-address warnings no longer promise creation.** The manual preview
-  warning now says only that the address belongs to no customer in the
-  inventory, and a refused preview offers no `Create anyway` confirmation.
-  Editing the form clears a pending confirmation, and a global preview that
-  stops after ownership is known says admission checks could not finish.
-- **[Detector responses](docs/reference/api.md#ingest-attack-event) explain why a ban awaits corroboration.**
-  The new `reason` gives the group's value and minimum for each unmet threshold
-  and says when the detector sent no confidence or a generic webhook mapped a
-  score prefixd could not use. HTTP codes have not changed.
-- **Retention-only peers no longer affect `prefixd_bgp_session_up`.** The
-  scheduler excludes retention-only neighbor rows from its peer observation,
-  matching health.
-- **Detector bans can now create several rules instead of failing with `422`.**
-  prefixd [splits the first eight distinct service-allowed ports](docs/reference/api.md#destination-ports-and-splitting)
-  and divides the police rate across the rules. [Review quotas and alerts](docs/how-to/upgrading.md#destination-port-splitting-and-rates).
-- **Withdrawal answers distinguish saved work, completion and unknown outcomes.**
-  A single withdrawal returns `202` with the original immutable
-  `operation_id`, `requested_at`, `actor` and `reason` and the last known
-  `status` (which can be out of date) when intent is saved but completion is
-  unconfirmed, including a repeat request while that withdrawal is already
-  pending; reconciliation retries and that request sends no second speaker RPC.
-  Errors carry an allowlisted `error`, a stable `code` and `withdrawal` set to
-  `not_saved` or `unknown`: pre-save failures and storage outages are
-  `not_saved`, a lost initial withdrawal COMMIT reply is `503` with code
-  `withdrawal_unknown`, and a non-active mitigation uses code `mitigation_not_active`.
-  Stored-data decode errors keep `500`. Bulk withdrawal keeps HTTP `200` with
-  `withdrawn`, `pending`, `failed` (now only `not_saved`) and `unknown` counts,
-  and per-item results carry `status` `withdrawn`, `pending`, `not_saved` or
-  `unknown`, with `mitigation_status`, the original metadata, allowlisted
-  `error` and stable `code` as applicable. `prefixdctl mitigations withdraw`
-  exits 1 for `202` and unknown `503`. See
-  [Withdraw Mitigation](docs/reference/api.md#withdraw-mitigation).
-- **Manual preview refusals keep their check and reason.** Global, VPN
-  destination and source-only previews retain `failed_check` and `reason`, and
-  `prefixdctl mitigations create` prints them and sends no creation request
-  after a refused or unavailable preview.
-- **Scrubber operations limit database waits.** Arming a profile, creating a
-  diversion and withdrawing one each allow five seconds for database reads
-  and write preparation under the lifecycle lock. Speaker calls and commits
-  can take longer. If the controller cannot confirm a save during an operator
-  withdrawal, it latches every profile. The next pass withdraws all outstanding
-  diversions, including those on other profiles. After a `500`, check the
-  [profiles and diversions](docs/reference/api.md#manual-scrubber-diversion)
-  before retrying.
-- **Detector bans wait at most five seconds for database reads and write
-  preparation.** The event lookup, ownership, safelist and quota reads, the event
-  insert, correlation and all rules of a ban share this budget under the
-  lifecycle lock. COMMIT is not limited and can hold the lifecycle lock longer.
-  The last second is kept for a blackhole's add audit and the event outcome. A
-  ban that fails on the database before it creates or extends a rule now returns
-  `503` instead of `500` from `/v1/events` and `/v1/signals/fastnetmon`, so the
-  shipped FastNetMon script resends it with the same event ID. When only some
-  rules succeed and another one fails with a server error, the `202` answer has
-  a new `warning` field, also written to the server log and, if the database
-  allows it, to `outcome_reason`: the missing rules are not created by a resend
-  of the same event; create them by hand or send a new event ID. A controller
-  that loses its fence during the event insert or correlation returns `503` and
-  does not save that step. Cached corroborating signals join a group in one
-  transaction. Audits of refused events are written after the lock is released
-  and wait two seconds at most.
-- **Manual FlowSpec, VPN and blackhole creation wait at most five seconds for
-  database reads and write preparation.** Blackholes keep one second of that
-  for the audit after the add. COMMIT is not limited and can hold the lifecycle
-  lock longer. A timeout before COMMIT saves and sends nothing; a lost COMMIT
-  reply is reported as unknown. If the speaker refuses the add over route
-  ownership and retiring the saved mitigation fails, the `500` names that
-  mitigation; refresh it and its audit before retrying. For blackholes, a failed
-  safelist read after admission returns `202`, and a failed audit after an
-  accepted add keeps `201`. The preview keeps its existing
-  deadline. In `prefixd_guardrail_rejections_total`, storage errors during
-  manual creation no longer count, and source-only refusals answered with `400`
-  count as `reason="InvalidSourceOnly"`; both were `unknown`. Update alerts that
-  match that label.
-- **Scheduler database waits are bounded per rule.** A slow lookup or write
-  preparation fails that candidate without spending the next rule's time.
-  Persistent database delays can still prevent withdrawals. See
-  [scheduler database waits](docs/reference/speaker-backends.md#scheduler-database-waits).
-- **Safelist additions record and finish covered withdrawals in bounded
-  steps.** Covered blackhole and non-host FlowSpec withdrawal intents are saved
-  in one transaction before any delete, then finished one at a time, each with
-  its own five-second database budget under the lifecycle lock. A conflicting or
-  malformed row is logged and named in `withdrawal_error` without stopping the
-  others. If recording is not confirmed or a later delete fails, the response
-  still returns `201` with only acknowledged completions, and saved requests
-  stay pending for reconciliation. See
-  [Add to Safelist](docs/reference/api.md#add-to-safelist).
-- **rustbgpd replies must confirm the result.** Blackhole adds without an
-  outcome remain unconfirmed. A missing page version or inconsistent row
-  count fails the entire blackhole inventory read.
-- **A FlowSpec export inventory failure applies only to the controller tenure
-  that recorded it.** After the controller loses and regains the fence, an
-  earlier tenure's failure no longer counts in health
-  `speaker.flowspec_exports.errors` or raises the `flowspec_export_error`
-  degraded reason; `flowspec_export_historical` still fires while that
-  tenure's evidence remains. `/v1/mitigations/{id}` shows the stored
-  `export_evidence.status` with `historical: true` instead of `error`. On a
-  standby, `prefixd_flowspec_export_read_errors` no longer stays at 1 or more
-  because of an inventory failure; a stored route whose own read failed still
+- **The dashboard has a new design.** Every page is rebuilt with one layout for
+  lists, details and forms, in light and dark. Details open beside the list,
+  and each page also works on a phone and with the keyboard alone.
+- **Overview and Live share the home page.** The dashboard remembers the last
+  view. Open `/?view=live&wall=1` for a full-screen display with warnings for
+  stale data or a lost connection. Detector rates replace the old charts and
+  activity feed.
+- **The dashboard calls mitigations rules, events reports, signal groups
+  attacks and sources detectors.** History groups Reports, Changes and One
+  address. Settings includes Alerts, Access and System. Old links still work.
+  The bat is the new logo.
+- **Share a filtered list.** Rules, Reports, Changes, One address and Attacks
+  keep filters in the URL, not the number of loaded rows. Invalid filters show
+  an explanation instead of unfiltered results. Changes searches the full
+  audit log and can load past 1,000 entries.
+- **Check direction before acting on a report.** The Reports page shows the
+  outgoing rate for outgoing attacks and both directions in the details.
+  Report CSV exports append `action`, `direction`, `outgoing_bps` and
+  `outgoing_pps`. Changes exports append `victim_ip` and `reason`.
+- **The Rules list opens on active and withdrawing rules**. Select up to 100
+  rules to withdraw together. The confirmation names the address for a single
+  withdrawal. The rule timeline separates the request from completion,
+  including a withdrawal that needed a retry. Routine extensions no longer
+  trigger notifications.
+- **Check what the speaker confirmed.** Rule details distinguish saved intent,
+  speaker acceptance, a rule still held by the speaker and export to peers.
+  Unsupported, failed and stale reads have different labels. Export to a peer
+  does not prove router enforcement. Human-readable CLI output distinguishes
+  active intent from a dry run.
+- **Add rule replaces Mitigate now.** Find custom rules and blackholes under
+  **Add by hand**. Preview refusals retain `failed_check` and `reason`. Press
+  `/` for search, `n` to add a rule, `g s` for Scrubbers or `g y` for System.
+  In Live, `J` and `K` select a rule and `Enter` opens it.
+- **Review settings beside the list.** Check report counts and weights under
+  Detectors, affected rules under Protected addresses and speaker rules under
+  System. Scrubbers lists outstanding diversions first.
+- **An unban can leave a shared rule in place.** With end reporting on for any
+  source, `kept_mitigation_ids` lists rules still needed by another open
+  attack or whose last change has no recorded end. A retry uses the stored
+  decision, even after a hold ends. Selection accounts for changes while the
+  unban waited for the rules.
+- **A larger attack must qualify for the selected playbook.** A pass under a
+  different playbook no longer suffices. While the larger attack waits for
+  corroboration, the same detector can keep a smaller police rule if current
+  policy still allows it. The answer is `extended` with a reason naming both
+  playbooks. A refused larger rule can also leave the smaller one renewed:
+  check `details.renewed` even on a refusal.
+- **Outgoing-only reports warn instead of limiting the sender.** An explicit
+  outgoing ban with incoming rates below one tenth of outgoing rates in both
+  packets and bits returns `outgoing_only`. Check the host and outbound
+  traffic: FastNetMon Community may report no further attack on the host until
+  the ban ends.
+- **API errors distinguish `503 standby` from `503 fence_lost`.** Batch,
+  signal and bulk failures carry individual codes. Decode errors identify the
+  field without repeating submitted values. The dashboard proxy reports `502
+  upstream_unreachable` when it cannot reach the controller.
+- **A pending withdrawal keeps the original request.** A repeat returns `202`
+  with the original operation ID, time, actor and reason without sending
+  another delete. A lost commit reply can return `503 withdrawal_unknown`; an
+  unconfirmed session write can return `500 mutation_outcome_unknown`. An
+  inactive rule returns `400 mitigation_not_active`. The CLI exits 1 for
+  pending or unknown results. Bulk `200` responses add `pending` and `unknown`
   counts.
-- **Development only: the dashboard is linted with
-  [Cloudflare's shared Oxlint rules](https://github.com/cloudflare/oxlint-config).**
-  `@cloudflare/oxlint-config` 0.3.0 and `tsrs` 7.1.0 replace the vendored
-  anti-slop plugin and `@oxlint/plugins`. `bun run lint` now also uses type
-  information, so it reports promises that nobody handles.
-- **Outage checks target one Compose stack.** `scripts/chaos-test.py` replaces
-  `scripts/chaos-test.sh`. It uses the rendered Compose project and service
-  names, follows `PREFIXD_API`, fails on an ambiguous or mismatched stack,
-  waits for explicit states, restores stopped services on any exit, checks the
-  rustbgpd and GoBGP speaker outages, and withdraws only its own
-  sample-inventory rules.
+- **Database waits apply to the whole ban.** One detector event shares five
+  seconds of reads and write preparation across its rules. Commit can take
+  longer. A storage outage before any success returns `503`; a native batch
+  returns `207` with a rejected item. If another rule succeeded, check the
+  `202` warning. Replaying that ID does not fill in missing rules.
+- **Manual rules and scrubber operations allow five seconds for database reads
+  and write preparation.** An unconfirmed diversion withdrawal can block all
+  profiles and trigger withdrawal of outstanding diversions across profiles on
+  the next pass. Before commit, a storage outage on diversion withdrawal
+  returns `503 storage_unavailable` with `not_saved`.
+- **Safelist additions record covered withdrawals before sending deletes.**
+  Each withdrawal gets five seconds of database preparation. The `201` lists
+  only confirmed completions.
+- **Export checks share ten seconds per pass.** The controller sizes requests
+  for the peer count and observed response time. After takeover, an earlier
+  FlowSpec inventory failure no longer counts as current. Earlier evidence
+  remains `historical` until refreshed. `prefixd_bgp_session_up` excludes
+  retention-only peers.
+- **Incomplete rustbgpd replies no longer count as success.** A blackhole add
+  without an outcome stays unconfirmed. Missing page versions or inconsistent
+  row counts fail the blackhole inventory read.
 
 ### Fixed
 
-- **Large text fits on a phone.** With text at 200% on a 390-pixel screen, no
-  page of the main menu scrolls sideways any more. The header, the History
-  tabs, filters, cards and "What is proven" wrap instead of being cut off.
-  Addresses and the other text with a fixed size now follow the text size of
-  the browser too.
-- **An empty detector event ID no longer makes later attacks look like
-  duplicates.** An event ID that is empty or only whitespace is stored as no ID
-  on every ingest route, so each delivery counts as new and gets its own rule.
-  The answer shows a null `external_event_id`, as for a missing ID. Other IDs
-  keep their exact text. A webhook ID prefix is added only to a non-empty ID.
-- **Plain words for a router without a session.** The export list of a diversion
-  showed the code `not_established`; it now says "No session, so sent nothing". A
-  report without a recorded detector shows "Unknown detector", not an empty link.
-- **API description accuracy.** Watch enums use their wire values, VPN create
-  responses document the mitigation with `202`, the config read and
-  alerting-test responses have schemas, a playbook rule action lists only
-  `police` and `discard`, and a FlowSpec action lists only `discard`, `police`
-  and `mark`. Every error answer has a schema.
-- **Dashboard API type check and enum schemas.** The browser smoke checks
-  dashboard API types and routes against `/openapi.json`. Generated clients get
-  enums for rule status and action, operation mode, role, health, preview and takeover states.
-- **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
-  lock the rules in the same order.
-- **Dashboard live views keep updating during a burst of rule messages.**
-  Rule, scrubber and operations messages now share one refresh at a time per
-  feed instead of starting a read for every message, and the last change is
-  read again after the burst. A slow read is replaced after five seconds.
-- **Dashboard search keeps the keyboard focus.** The search field now shows that
-  it has the focus. Closing the search returns to where it was opened, and after
-  opening a result the focus is on the Search button.
-- **Remote rustbgpd connections recover after a silent network drop.**
-  HTTP/2 keepalive lets the next lease renewal open a fresh HTTPS connection.
-  Check [proxy ping limits](docs/reference/speaker-backends.md#remote-mtls).
-- **Audit records keep the request's time and identify orphan cleanup.**
-  A completed withdrawal's `withdraw` or `expire` entry now adds `requested_at`
-  and always keeps the request's actor, reason and operation ID when a retry
-  or reconciliation completes it later. An orphan blackhole cleanup entry
-  records `operation_id: null`, `pop`, `prefix`, `next_hop`, `owner`,
-  `communities` and `large_communities`. Audit filter queries add only the
-  conditions that are set, so PostgreSQL can use its indexes with generic
-  prepared plans. `GET /v1/stats`, `/v1/pops`, `/v1/stats/timeseries` and
-  `/v1/ip/{ip}/history` OpenAPI responses now list `401` authentication
-  required.
-- **Outgoing unbans no longer mark incoming observations without a stored
-  event.** Observed rules now keep the report direction even when the
-  enforced playbook refused the event before storage.
-- **Unreadable stored events no longer trigger endless webhook retries.**
-  Alertmanager and generic webhooks report `internal_error` in the failed
-  item and return `200` unless another item needs a retry. Check `failed`
-  even on success. Native batches still return `207` for rejected items.
-  If the speaker cannot list local routes before an unleased detector
-  blackhole, the item now requests a retry with `storage_unavailable`.
-- **Playbook saves, checks and reloads now check the limits the next start
-  will use.** A playbook that fits the running timers and blackhole limits but
-  not `prefixd.yaml` on disk is refused before it can prevent a restart, with
-  the message naming `after the next restart (prefixd.yaml)`. The next-start
-  check uses the configured backend's capabilities, keeping the running
-  speaker's where they are stricter for the same backend. A next-start refusal
-  becomes a warning when the running playbooks already have the same issue
-  under those limits, so playbooks can be repaired one at a time. FlowSpec TTL
-  conflicts only warn there, as at startup. If `prefixd.yaml` cannot be read or
-  parsed (including a FIFO or device), a save still succeeds and returns a
-  warning without the file's contents.
-- A late ban no longer creates or extends a rule after its matching unban
-  arrived first, including when the ban was waiting for a withdrawal.
-- Detector bans wait up to three seconds per request for pending withdrawals before admitting available rules.
-- Detector unbans release the rule lock between saved withdrawals and before
-  refusal audits. Each withdrawal limits database reads and write preparation
-  to five seconds total. The [13-second unban deadline](docs/reference/api.md)
-  covers all targets together. Unconfirmed withdrawals return
-  `503 withdrawal_incomplete` and reconciliation retries pending operations.
-  A completion COMMIT in progress can still hold the lock past the response.
-- **Standby takeover warns about lost customer protection.** After importing
-  the configured safelist, prefixd checks for customers whose addresses are
-  fully exempt in either address family. An unavailable check only logs a warning.
-- **Lost safelist COMMIT replies answer `500 mutation_outcome_unknown`.**
-  Adding or removing a safelist entry now distinguishes a lost COMMIT reply
-  from a failure before commit, which stays `500 internal_error`. The dashboard
-  says the result is not known, reads the list again and shows whether the
-  entry is there. `prefixdctl safelist add` and `safelist remove` name the
-  entries and covered rules to check before retrying. A lost add does not run
-  the immediate sweep; reconciliation withdraws covered enforced-origin
-  blackhole and non-host FlowSpec rules from the stored entry, while covered
-  dry-run rules stay until they expire.
-- `scripts/compose-bootstrap.sh` waits for the controller's `/v1/health` before
-  reading the database, so a run immediately after `docker compose up` no
-  longer fails with `relation "operators" does not exist` while startup
-  migrations are still running. See the
-  [cold start](docs/reference/qualification/cold-start-2026-12-23.md).
-- Repeat detector bans can no longer refresh a host FlowSpec rule with a
-  playbook TTL outside the timer bounds. Observe mode reports the same refusal.
-- A locked table can no longer stall a full reconciliation pass indefinitely
-  during inventory reads, signal expiry or cache cleanup. Each read or write
-  preparation has five seconds. A failed read never counts as an empty inventory.
-  Each pass expires up to 10,000 signal groups and removes up to 10,000 expired
-  corroborating signals, oldest first. Later passes drain the remaining backlog.
-- **Detector reports with destination port 0 no longer make a port 0 rule.**
-  Flow records use 0 for fragments or unknown ports, which a FlowSpec port
-  component never matches. Policy removes 0 before allowed-port filtering,
-  the eight-port limit and rule splitting, so a report of only 0 behaves like
-  no ports. The event keeps the reported list, and `port_coverage` records
-  `port_zero_reported` when a destination-port outcome is stored and cannot
-  cover non-first fragments. Manual rules on port 0 are unchanged. See
-  [upgrade notes](docs/how-to/upgrading.md#destination-port-0).
-- IP history and incident reports name the customer of an address from its
-  configured prefix as well as from listed service assets. A report by
-  mitigation ID follows the saved customer and keeps a saved service ID; the
-  service name appears only when the inventory lists that ID under that saved
-  customer.
-- A standby no longer adds its configured safelist to the active controller's
-  database at startup. It imports once before accepting bans or reconciling
-  on takeover, skipping entries deleted since the standby started. A later
-  reconnect does not restore deleted entries.
-- FastNetMon Community retries bans and unbans through controller restarts
-  and gateway failures. An unban cancels matching waiting bans, except
-  that outgoing unbans preserve incoming bans. A new ban waits for an
-  earlier unban of the same address, even across directions. If the script
-  cannot establish order before the first attempt, it warns and sends a ban
-  once but refuses an unban. Native host
-  webhook senders must [check before retrying an unban](docs/reference/api.md#retrying-after-a-connection-error)
-  if a later ban may have arrived and no stored unban ID is known.
-  Large packet dumps no longer exceed the command-line limit. Source
-  port counts use the full dump even when the recorded text is truncated.
-- Report FlowSpec playbook TTL conflicts in `prefixdctl status` and
-  authenticated health detail. The FastNetMon guide now pairs the police
-  step with a timer limit that permits it.
-- **[Outgoing reports](docs/reference/api.md#outgoing-reports) no longer limit
-  the sender** when incoming traffic is below a tenth of outgoing traffic in
-  both packets and bits. Check the warning: FastNetMon Community may not
-  report another attack on the host until its ban ends.
-- **The blackhole dialog asks for the address again after Cancel.** It kept both
-  entries, so the next blackhole could be sent without typing the address twice.
-- **Aborted rustbgpd reads report a changed speaker view** instead of blaming
-  local intent. `prefixd_rustbgpd_read_aborts_total` separates aborts that
-  a restart recovered from those that ended in a failed read.
-- **Overview and Live tell outgoing attacks apart.** They no longer say that an
-  attack is reported on an address that sends it, and they say when the rule for
-  a new attack is not known yet.
-  When a detector ends an outgoing attack, an incoming one on the same address
-  stays open, as its rule does.
-- **The title and the number of attacks on Overview, Live and the wall add up.**
-  Both count the same attacks: those that detectors report, that have a rule or
-  that wait for another detector. The title says how many have no rule, and how
-  many of those need a person. It left out the second group before.
-- **The dashboard shows a rule change at once.** After a withdrawal or a message
-  from the live feed, it could show a list that it had asked for just before.
-- **Two rules that match the same traffic no longer make a ban partially
-  fail.** When an amplification step had equal matches, a healthy database
-  still answered `202` with a partial-admission warning and rejected one rule
-  as `storage_unavailable`. prefixd now admits one rule, keeping the first in
-  ranked admission order, and drops the duplicate without a warning.
-- **The attack page explains what a signal group is actually waiting for.**
-  It uses the group's playbook thresholds when known, says how many detectors
-  or how much confidence is missing, and says the requirement is unknown
-  instead of showing a default when it cannot be resolved.
-- **Changing a playbook no longer carries over its old corroboration pass.**
-  Saving withdraws nothing. The next new report uses the new rules; repeated
-  event IDs do not count again. After tightening the gate, a live rule may
-  stop being extended and expire at its TTL.
-- **A working rule no longer expires because a larger rule was refused.** When
-  an attack grew into a playbook whose rule was refused, such as a portless
-  `discard` or a blackhole over its quota, the smaller police rule ran out while
-  the attack went on. prefixd now
-  [renews it](docs/reference/configuration.md#keep-a-working-rule-after-a-refusal)
-  if current policy would still produce it. The refusal keeps its status, `code`
-  and `error`; `details.renewed` in the answer and the audit entry names the
-  rule. If the database doesn't confirm the renewal, the audit entry has
-  `renewal_unconfirmed` instead.
-- **Orphan blackhole cleanup verifies the exact local route before deleting it.**
-  A blackhole withdrawn while reconciliation walked the speaker inventory could
-  be deleted and audited a second time. Cleanup now rereads that one local
-  path under the lifecycle lock before dispatch: an identical route is deleted
-  and audited once, an absent route is already gone with no audit, and a
-  changed, foreign, expired or ambiguous route is left untouched. A failed,
-  partial or timed-out read deletes nothing and retries on the next pass; a
-  timed-out read also skips the remaining orphan candidates for that pass,
-  while the rest of the pass still runs.
-- **TTL expiry no longer waits for a long FlowSpec or blackhole repair pass to
-  finish.** During a long repair pass, a due-expiry check runs between repair
-  candidates at most once per second outside the lifecycle lock. Orphan cleanup
-  does not run the check, so its deletes can delay expiry by their own mutation
-  budget. A failed check stops further checks for that pass and pauses expiry
-  ticks until the next normal pass.
-- A background add or delete now spends at most 30 seconds waiting on the
-  speaker, including retries. A queued withdrawal no longer waits through
-  three separate 30-second timeouts for one change.
-- **Unknown keys in `inventory.yaml` are reported instead of silently ignored.**
-  Startup, reload and `prefixd --check` name the full key path by position,
-  such as `customers[0].services[0].allowed_port`, and never the value. A typo
-  that previously dropped port limits now produces a warning; `policy_profile`
-  remains accepted.
-- A multi-rule detector ban no longer holds up withdrawals for one timeout
-  per rule. FlowSpec adds stop at the first timeout or after six seconds
-  across the event. A slow speaker can still accept eight rules at 500 ms each.
-- **Operator text with a NUL character gets a `400` instead of a `500` or a
-  stored row.** Manual, VPN and source-only mitigation creation, safelist
-  additions and removals answered `500`; lifetime extension stored the escaped
-  value in audit details, diversions accepted it, and withdrawals and automation
-  used a generic reason error. Every route now returns `400 validation_failed`
-  naming the field and never the value before any write or speaker call. See
-  [operator text](docs/reference/api.md#operator-text).
-- **Password login is refused in mTLS mode with its own cause.** The old route
-  verified a local password, stamped `last_login_at` and created a session that
-  mTLS requests ignore. It now returns `403 login_disabled_mtls` before any
-  lookup or write. `none` mode keeps `login_disabled`; credentials mode is
-  unchanged. See
-  [mTLS password login](docs/how-to/upgrading.md#password-login-is-refused-in-mtls-mode).
-- **Bad detector values get a `400` instead of a rule or an endless retry.**
-  Every ingest route refuses a blank source, a ban with a negative `bps` or
-  `pps`, and a NUL character, which PostgreSQL can't store and which used to
-  answer a retryable `503`. Signal adapters now apply the 1024-byte event ID
-  limit too. An unban drops a bad size, confidence, source port list or raw
-  payload, and a generic webhook unban a bad time, instead of refusing the
-  withdrawal. See
-  [refused values](docs/reference/api.md#refused-values).
-- **`prefixdctl` errors never repeat your credential.** If a server's error
-  message echoes the API token or session cookie, stderr shows `[redacted]`.
-  An unwritable stderr no longer replaces the exit code with a panic.
-- **[`prefixdctl mitigations list`](docs/reference/cli.md#read-more-than-one-page)
-  warns when more matches exist.** A plain listing now suggests `--all` on
-  stderr when the controller reports another page. Table and JSON output
-  and the exit code stay the same.
-- **`prefixdctl mitigations list` escapes filters and table text.** A `&`, `#`
-  or space in `--customer` or `--status` now reaches the controller as part of
-  the value, so do not percent-encode it yourself. Control characters in
-  detector text print escaped, and closing the output pipe early, as `head`
-  does, no longer prints a panic.
-- **The dashboard recovers by itself after a long controller outage.** Panels
-  stopped refreshing after about 30 seconds of errors, until you returned to
-  the tab or retried, while the page said it was retrying. Failed reads now
-  retry until they succeed, at most 30 seconds apart. Documented refusals such
-  as `403 forbidden` and `404 not_found` are no longer retried. The live feed
-  also keeps reconnecting instead of stopping after ten attempts, and a panel
-  with no data keeps its error and **Retry** button in place during a retry. See
-  [realtime and polling](docs/how-to/deployment.md#realtime-and-polling).
-- **The `prefixdctl` setup for a new API token keeps the secret out of the
-  environment.** The dashboard's snippet and the CLI reference set
-  `PREFIXD_TOKEN_FILE` to the token file instead of exporting its contents in
-  `PREFIXD_TOKEN`. If you used the old snippet, unset `PREFIXD_TOKEN` when you
-  switch; setting both is a usage error.
-- **The login page explains why the dashboard is unavailable in `mtls`
-  mode.** When it can read the mode, it no longer offers a password or SSO
-  form. Use `credentials` for the dashboard and reserve `mtls` for direct API
-  clients. See [authentication modes](docs/reference/configuration.md#authentication).
-- **Restarting prefixd no longer resets the lease countdown.** Health starts
-  `remaining_seconds` at the time rustbgpd reports for the adopted generation,
-  even if the previous controller used a longer or shorter lease. A missing
-  generation now stops startup even on a row awaiting removal. See
-  [injection lease recovery](docs/reference/speaker-backends.md#injection-lease).
-- **Diversion withdrawal storage failures before commit report `not_saved`.**
-  A pool checkout or statement failure before COMMIT, including a database
-  timeout, now returns `503 storage_unavailable` with
-  `"withdrawal": "not_saved"` instead of a `500`. Only a lost initial COMMIT
-  reply is `unknown` (`503 withdrawal_unknown`), including when the controller
-  also lost its fence (`503 fence_lost`). A scheduled pass or a create that
-  loses the COMMIT reply of a withdrawal it saved now stops the turn and
-  latches every profile, as for any other lost COMMIT. See
-  [manual scrubber diversion](docs/reference/api.md#manual-scrubber-diversion).
-- **The dashboard and `prefixdctl` check withdrawal refusals before reporting
-  that nothing was saved.** Both treat `not_saved` as unknown unless the error
-  code and HTTP status confirm a refusal for that withdrawal. For example,
-  `503 withdrawal_unknown` cannot confirm that a diversion withdrawal saved
-  nothing. Check the outcome before retrying.
-- **Export checks account for fixed request latency.** With 20 peers, a
-  three-second round trip and negligible row cost, steady passes in a
-  controlled test refreshed 150 rules instead of three. If a multi-key walk
-  predicted to fit times out, prefixd returns to measured cost per row. A
-  much faster walk starts a fresh estimate. Coverage can drop while the
-  estimate adjusts. See
-  [export evidence](docs/reference/speaker-backends.md#export-evidence).
-- **Injection lease expiry is confirmed by the speaker, not inferred from an
-  elapsed estimate.** Health and `prefixd_injection_lease_state{state}` add
-  `estimate_lapsed` (the local estimate passed and confirmation is pending,
-  null `remaining_seconds`) and `unknown` (confirmation failed, timed out, was
-  malformed or stale, is unsupported, or was consumed in transit, null
-  `remaining_seconds`). `expired`
-  now requires a complete owner read confirming the old held generation is no
-  longer live, with `remaining_seconds: 0`; matching zero, complete absence or
-  a different generation confirms only that old pair. At the earlier of a full
-  lease since confirmed live proof or the sampled remote deadline, a bounded,
-  single-flight owner read checks the speaker off the request path and retries
-  unresolved reads at a bounded cadence. It runs only for an active controller
-  or a renewing standby; a stopped standby stays `standby` and does not read.
-  It never blocks renewal, restart detection, health, doctor or scrape. A
-  matching positive read updates only the displayed remote countdown, measured
-  from the monotonic request start plus the reported remaining milliseconds,
-  rounded up, and schedules another check; it does not refresh local proof,
-  `renew_until`, attempt history or local overdue, and it triggers no write,
-  re-add, renewal change or TTL exemption. A restart or refused renewal still
-  invalidates immediately and re-adds under the fence while retaining the lost
-  pair for confirmation. Health adds `lease_estimate_lapsed` and
-  `lease_unknown` degraded reasons with the same known-empty suppression, and
-  the dashboard shows both states. Doctor fails confirmed `expired`
-  (preceding stopped, overdue and missing-generation failures) and reports
-  `estimate_lapsed` unobserved unless an independent failure applies.
-  It distinguishes `stale` and `consumed` samples from `read_failed` and
-  `timeout`. Unsupported reads stay unobserved. A lost renewal reply can no
-  longer let a later owner read overstate the remaining lease.
-  `prefixd_injection_lease_state` is one-hot from one snapshot per scrape so
-  overlapping scrapes cannot leave it non-one-hot or freeze `live`.
-  `renewal_overdue` is still true only for `live` or `renewal_failing`, and
-  the independent `prefixd_injection_lease_renewal_overdue` gauge and
-  `PrefixdLeasedMitigationsAtRisk` alert are unchanged. Dry-run, stopped
-  standby, disabled and GoBGP behavior are unchanged, and this changes no
-  routing, renewal schedule or TTL bound.
-- **A standby start accepts an owned leased rule or route committed during the
-  startup read race.** When the speaker holds rules or routes under this
-  controller's injection owner that the first ledger read cannot explain,
-  startup now re-reads the POP's active rows and then its pending withdrawals
-  once, and refuses only on what remains. The fresh ledger must pass the same
-  lease-setting checks as the first read, and a terminal leftover still
-  explains a route. A failed re-read refuses startup instead of explaining the
-  rule. See
-  [leased FlowSpec](docs/reference/configuration.md#leased-flowspec) and
-  [leased blackholes](docs/reference/configuration.md#leased-blackholes).
-- **One export warning per pass with export warnings or read errors.** The
-  summary replaces a warning for each rule, and two batch reads replace one
-  read per rule for 1,050 rules and one peer. This resolves the 0.29.0 known
-  limitation about per-rule export reads and logs with no peer Established.
-  Mitigation detail and health still show which rules have no committed
-  export.
-- **`prefixdctl status` explains degraded health and escapes reason text.**
-  Human output already prints each stable health reason; it now also prints
-  the bounded export reason from the existing speaker summary for
-  unexported FlowSpec rules and blackholes, such as `no_established_peer`, at
-  most 32 lines per list followed by `and N more`, and runs all reason and
-  export text through terminal-safe escaping. An unreadable export summary
-  is skipped rather than failing status. JSON status
-  keeps its established shape, and exit codes are unchanged. In dry-run mode
-  simulated mitigations are excluded from export evidence, so one fresh
-  dry-run mitigation shows `Status: healthy` with no reason lines unless
-  another condition degrades health. See
-  [`prefixdctl status`](docs/reference/cli.md#status).
-- **A refused Unix rustbgpd socket names the failed check, path and owner or
-  mode.** Startup errors and the `retrying rustbgpd RPC` log now say whether a
-  directory or socket has the wrong mode or owner, is a symlink or not a socket,
-  has a noncanonical parent, or has a mismatched peer UID, with the actual and
-  required values. See
-  [Unix socket owner checks](docs/reference/speaker-backends.md#unix-socket-owner-checks).
-- **A controller restart loop no longer keeps leased rules past their TTL.**
-  Before its first renewal, an enforced controller seeds the renewal bound from
-  the POP's stored active leased rows that the startup lease check already
-  reads, so failed restarts cannot reset the bound to a fresh margin. An
-  already-past latest expiry or an empty stored set stops renewal at once until
-  a read or leased write confirms active intent. Runtime reads keep the margin,
-  and health estimates a lease's lapse from the last confirmed-live
-  observation and its remaining time, whether or not renewal stopped (see the
-  `expired` entry above), and a startup stop logs `injection lease renewal
-  stopped at startup`. If that read fails, startup fails with the storage
-  error before any renewal, like the other startup checks; this is not a new
-  startup refusal.
-- **`prefixdctl` human output escapes invisible format characters.** Besides
-  control characters, table and text output now escapes line and paragraph
-  separators, bidirectional controls, zero-width characters other than the
-  joiners U+200C and U+200D, the byte order mark and tag characters as
-  `\u{...}`, so a server-supplied value such as a peer name cannot reorder or
-  hide terminal text. Doctor escapes every text field of its table, including
-  peer names. Combining marks and other visible Unicode, including the joiners
-  that Persian, Indic and emoji text need, print unchanged. OIDC display names drop the same set, which now also covers the
-  soft hyphen, invisible operators, deprecated format controls and tag
-  characters.
-- **Bounded reads cut by the client statement limit log `database request
-  failed` with `sqlstate="57014"`.** The API status, code and public message are
-  unchanged. The error's message no longer includes the driver text, so no
-  log line that prints it does.
-- **Sign-in failures show readable messages instead of raw JSON.** `401` and
-  the `400 validation_failed` the controller returns for a malformed username or
-  an empty or over-long password show "Invalid username or password"; a `401`
-  shows it without waiting for the response body. Rate limiting, an unavailable
-  sign-in store or session store, and an unreachable controller have fixed
-  messages; any
-  other failure shows the HTTP status and asks the operator to try again.
-  Server error text is never displayed. A connection that drops while the
-  response body is read counts as unreachable. When the dashboard proxy cannot
-  reach the controller, its `502` body now also carries
-  `"code": "upstream_unreachable"`, so clients can tell it from a `502` the
-  controller sent. The code is registered in `ApiErrorCode` and the OpenAPI
-  document; the controller never emits it.
-- **API errors no longer repeat rejected path or query values.** If a
-  parameter cannot be decoded, `details.reason` names the parameter and
-  the problem. The HTTP status and error code stay the same.
-- **Password sign-in returns `503 storage_unavailable` without setting a
-  cookie if session rotation or save fails.** PostgreSQL limits how long
-  sign-in, session and token-stamp writes can run so blocked writes release
-  their connections even after the client disconnects. A timeout updating
-  `last_login` or `last_used` no longer blocks a valid sign-in or token use.
-  Idle session refreshes and last-login stamps, like token-use stamps, are
-  skipped when the pool has no spare connection, so they cannot take the last
-  slot that admission and withdrawal need.
-- **An in-flight mitigation no longer flashes Failed in the evidence ladder.**
-  If the speaker read began in the first eight seconds after the row was
-  created, a miss stays Not yet until a new read. A later read that still
-  misses the rule shows Failed, and TTL extensions do not restart the wait.
-  Browser clock skew and page refresh ticks no longer change the verdict.
-- **Reloading alerting settings no longer lets a trigger retry reopen a
-  resolved incident.** PagerDuty and Opsgenie resolves wait for in-flight
-  triggers and stop pending trigger retries across reloads, for both
-  mitigations and operational incidents. Removing or replacing a destination
-  stops its pending trigger retries.
-- **A stalled controller no longer holds write locks indefinitely between
-  statements.** PostgreSQL ends an idle repository write transaction after
-  at most five seconds of inactivity, releasing its locks for the next
-  controller. Running statements and commits keep their existing limits.
-- **A session check outage keeps you signed in.** A signed-in operator is
-  never signed out by a 5xx or an unreachable session check; 401, 403 and
-  other client errors still sign out. Retries use bounded exponential backoff
-  (1 s up to 30 s) until the check succeeds or the session is rejected. At
-  first load, the dashboard shows an accessible "Can't confirm your session
-  with the controller. Retrying automatically." state with a "Retry now"
-  button instead of redirecting to sign-in. The header's controller health
-  banner covers an outage after sign-in. OIDC deployments behave the same.
-- **Canceled authentication reads no longer tie up connections behind table
-  locks.** PostgreSQL now limits session, operator, directory grant and API
-  token lookups even after a client disconnects. `GET /v1/scrubbers` returns
-  `503` if it cannot read the profile snapshot within three seconds. A
-  lookup that finds every connection busy waits for one within its three
-  seconds, behind any queued write, and answers `503` only if none frees. A
-  burst of requests with one API token now writes one `last_used_at` stamp at a
-  time, and a stamp is skipped rather than waiting for a connection, so
-  `last_used_at` can lag under load.
-- **Other rules from an event say when they could not be loaded.** If the
-  first lookup for a mitigation's sibling rules fails, the "Other rules from
-  this event" card now shows a short error and no list instead of disappearing
-  as though the event had no other rules. An empty successful lookup and the
-  loading state keep the card hidden.
-- **A failed sign-out keeps you signed in on screen.** The dashboard used to
-  clear the operator and go to the sign-in page even when the server failed to
-  end the session, so the session cookie could still work. Now only a
-  successful sign-out signs you out; a `401` is treated as already signed out.
-  Any other error, or a network failure, shows "Sign-out did not finish" with
-  Retry and Dismiss buttons.
-- **A slow database no longer delays listener shutdown.** The controller now
-  counts active mitigations within the drain period. If a count fails or
-  times out, the shutdown log warns and omits `active_mitigations` instead
-  of reporting zero.
-- **Safelist deletes require the active controller and are audited.**
-  `DELETE /v1/safelist/{prefix}` now takes the lifecycle lock and checks a
-  fresh fence turn before commit; a standby or lost fence answers `503` and
-  leaves the entry. Adds and deletes write `safelist_add` or `safelist_remove`
-  audit rows (operator, prefix, and add reason; delete reason is null) in the
-  same transaction as the change, so an audit failure rolls it back. Saved
-  withdrawals from an add still finish if the entry is deleted.
-- **Signal groups keep customer, service and interface dimensions that join after the read.** A stale save now unions them with the stored values instead of dropping them, as POPs already did.
-- **Safelist additions show when covered rules may remain in place.** The
-  dashboard and `prefixdctl safelist add` now surface `withdrawal_error` as a
-  warning instead of unqualified success, list withdrawn mitigation IDs, link
-  to mitigations of every status, and note that covered host FlowSpec rules are
-  not withdrawn. `prefixdctl` exits 9 on partial success and still accepts the
-  empty add body that older controllers send. See
-  [Add to Safelist](docs/reference/cli.md#add-to-safelist).
-- **`prefixdctl mitigations withdraw -f json` prints the withdrawal answer as JSON.**
-  A pending answer includes the operation ID and still exits with status 1.
-- **Detector bans now report the standard database error** when the controller
-  cannot confirm a withdrawal commit. The response remains `503`.
-- **Repeated destination ports count once** in new detector and manual rules,
-  previews and the web form. Repeats no longer use up the port limit or appear
-  twice on the speaker. Events keep the list as the detector sent it. The
-  default limit remains five distinct ports per rule.
-- **Reload refuses unreadable files and missing startup files** instead of
-  silently skipping them, including when the configuration volume is empty.
-  The running configuration stays unchanged. When `alerting.yaml` or
-  `correlation.yaml` replaces inline settings, startup, reload and
-  `prefixd --check` no longer require environment variables for the
-  unused inline destinations or adapters.
-- **Generic webhooks reject malformed destination ports** instead of dropping
-  invalid entries and potentially applying a rule to every port on the host.
-  Unbans ignore both port fields.
-- **Health detail returns `503` after five seconds**, including time spent
-  authenticating. After authentication, slow active counts and scrubber
-  reads can return as unknown alongside completed observations. GoBGP RPC
-  errors report the operation and code without the speaker's message.
-- **An eBGP router on the Docker host's own subnet can peer.** Its packets have
-  TTL 1 and cannot pass Docker's published port, so the session never reached
-  `Established`. The optional `docker-compose.router.yml` puts rustbgpd on the
-  host's network; IPv6 BGP sessions need it at any distance. See
-  [peer with a router](docs/tutorials/quickstart.md#peer-with-a-router).
-  The default stack is unchanged, and installs with a working session need no
-  action.
-
-### Documentation
-
-- **[Set up directory sign-in on a Compose install](docs/how-to/oidc.md#compose-install-step-by-step).**
-  The walkthrough starts from the quickstart stack and adds a certificate,
-  HTTPS nginx, a client-secret file, configuration, start and check commands,
-  and the local Admin fallback for an issuer outage. The optional
-  `docker-compose.https.yml` and `configs/nginx-https.conf` files provide one
-  HTTPS ingress example and callback logging. The guide also states Keycloak's
-  required ECDSA and EdDSA key providers and records the dated Compose test
-  coverage.
-- **[Run a standby and restore a backup](docs/how-to/failover-and-backup.md).**
-  The guide includes a local drill for controller loss, PostgreSQL outages,
-  replica promotion and recovery with live speaker rules.
-- **Compare controller stop behavior by rule kind and lease.**
-  [Controller stop and failure behavior](docs/reference/speaker-backends.md#controller-stop-and-failure-behavior)
-  covers FlowSpec and blackhole rules on rustbgpd and GoBGP across a controller
-  stop, a controller crash loop, a PostgreSQL outage and a speaker restart. It
-  states that `blackhole.leased` defaults to false and recommends enabling it
-  beside leased FlowSpec. A restart loop that fails after the startup checks
-  renews the lease on each start and can keep leased rules past their TTLs, so
-  alert on restart loops as well as `PrefixdDown`. README, quickstart,
-  deployment and architecture link to the table, and the lease and downgrade
-  notes are linked from it.
-- **[VPN FlowSpec checks](docs/how-to/vpn-flowspec.md#check-the-rule-on-the-speaker-and-router).**
-  Check the VPN family on the speaker, verify receipt and filtering on the
-  router, and stop a bad rule. The IOS XR notes distinguish global validation
-  from VPN import. We have not tested IOS XR.
-- **Juniper guide.** A [step-by-step guide](docs/how-to/juniper.md) takes a
-  Juniper MX router from first check to one blocked test address and back out
-  again. A dated [receipt](docs/reference/qualification/junos-end-to-end-2026-12-20.md)
-  covers prefixd 0.30.0 to a virtual Junos router, and the lab files are in
-  [`lab/`](lab/README.md#juniper-lab-vjunos-router-rustbgpd).
-- **FRR does not act on redirect rules.** The
-  [vendor matrix](docs/reference/vendors.md#support-matrix) now says so, from a
-  dated [lab run](docs/reference/qualification/redirect-frr-2026-12-23.md) with
-  FRR 10.7.1.
+- **Restarting the controller no longer resets the lease countdown.** Health
+  uses the time left on the generation rustbgpd reports. Restart loops no
+  longer reset the renewal limit based on the latest stored expiry of leased
+  rules. An individual rule can still outlive its TTL while another shares the
+  lease.
+- **A standby can start during a leased rule addition.** Startup rechecks
+  active rules and pending withdrawals before refusing an unexplained speaker
+  route. A failed read still stops startup.
+- **Remote rustbgpd connections recover after a silent network drop.** HTTP/2
+  keepalive lets the next call reconnect. Check [proxy ping
+  limits](docs/reference/speaker-backends.md#remote-mtls); an interrupted call
+  can still fail and a slow reconnect can cost a lease.
+- **Blackhole cleanup no longer deletes or audits a route twice.** Before
+  deleting an apparent orphan, prefixd checks the exact local route again. A
+  changed, foreign or ambiguous route stays untouched. An incomplete read
+  cannot authorize a delete.
+- **Expiry no longer waits for a full repair pass.** The active controller
+  checks once a second and between repair candidates, normally withdrawing due
+  rules within about two seconds. A failed read or delete pauses checks until
+  the next pass. A background add or delete has 30 seconds of speaker time
+  across retries.
+- **A locked table no longer stalls reconciliation indefinitely.** Each repair
+  or cleanup candidate has five seconds for database reads and write
+  preparation. A failed read never counts as an empty inventory.
+- **Export checks account for round-trip time** instead of shrinking batches
+  when most of the delay is per request. An aborted read reports a changed
+  speaker view rather than assuming local intent changed.
+- **A bulk acknowledgment no longer deadlocks with a detector unban.** Unbans
+  also release the rule lock between saved withdrawals. The 13-second
+  withdrawal wait covers all targets together. On `503 withdrawal_incomplete`,
+  reconciliation still retries saved withdrawals.
+- **Audits now distinguish delayed withdrawals from cleanup.** Withdrawal and
+  expiry entries include `requested_at` and the original actor, reason and
+  operation ID. Blackhole cleanup records the route and owner without a
+  withdrawal operation ID.
+- **A late ban cannot undo a matching end.** A stored end suppresses the ban
+  for up to 24 hours. A ban now waits up to three seconds in total for pending
+  withdrawals before admitting available rules.
+- **A duplicate match in an amplification playbook no longer causes a partial
+  failure.** The first match wins. Repeated destination ports count once in
+  new manual and detector rules and previews. Reports retain the original
+  list.
+- **A repeat ban cannot refresh a host FlowSpec rule outside the timer
+  limits.** Checks and saves also consider settings on disk for the next
+  restart. Existing conflicts can warn so operators can repair playbooks one
+  at a time.
+- **A malformed webhook port list cannot silently widen a rule.** Generic
+  webhook bans fail instead of discarding bad port values. An unban can still
+  proceed without invalid optional measurements.
+- **Unreadable stored events no longer cause endless webhook retries.**
+  Alertmanager and generic webhooks flag `internal_error` on the item and
+  return `200` unless another item needs a retry. Native batches report `207`.
+  A failed local route lookup before an unleased detector blackhole requests a
+  retry instead.
+- **FastNetMon Community preserves delivery order across retries.** A later
+  ban waits for an earlier unban at the same address. An outgoing unban
+  cancels only waiting outgoing bans. Large dumps no longer exceed the
+  command-line limit or truncate source port counts.
+- **A standby no longer changes the active safelist at startup.** At first
+  takeover it skips entries deleted since it started. Deletion now requires
+  the active controller and an audit record. A lost commit reply prompts a
+  state check instead of a claim that nothing changed.
+- **Customer history includes addresses covered by a prefix.** IP history and
+  incident reports no longer require an exact asset match. Signal groups
+  retain customer, service and interface information that arrives during an
+  update.
+- **Reload refuses missing or unreadable required files** instead of skipping
+  a section. A separate configuration file no longer requires environment
+  variables used only by the inline settings it replaces.
+- **Reloading alerts no longer reopens a resolved incident.** A pending
+  trigger retry cannot undo a later resolution, including after a destination
+  is removed.
+- **Database stalls cause less disruption.** Idle controller write
+  transactions release locks after five seconds between statements. Canceled
+  authentication reads no longer tie up connections indefinitely, and token
+  last-use times can lag under load. A slow count no longer delays shutdown.
+- **The dashboard recovers after a controller outage.** The live feed
+  reconnects and temporary read failures retry, unlike `403` and `404`. During
+  a burst of rule messages, the dashboard refreshes each feed once at a time
+  and reads the last change again. A failed lookup of related rules no longer
+  looks like an empty list.
+- **Failed session checks no longer force sign-in.** A failed sign-out leaves
+  the session visible and offers a retry. Login errors explain invalid
+  credentials, an unavailable controller or disabled password login instead of
+  showing raw JSON.
+- **Canceling a blackhole clears the confirmation.** Enter the address again
+  on the next request.
+- **`prefixdctl` hides credentials in errors** and escapes control and
+  invisible formatting characters in human-readable output. Unset
+  `PREFIXD_TOKEN` when switching to the dashboard's `PREFIXD_TOKEN_FILE`
+  setup. Setting both to nonempty values is an error.
+- **CLI filters treat values literally.** Special characters in `mitigations
+  list` filters no longer change the query. Remove any percent-encoding your
+  scripts add. The command suggests `--all` when more rows exist. `mitigations
+  withdraw -f json` prints JSON even when the withdrawal is pending.
+- **OpenAPI now describes VPN creation on `202`, configuration and alert test
+  responses, valid action values and `401` errors on statistics, POP and IP
+  history reads.**
+- **Compose bootstrap waits for controller startup** before reading operator
+  accounts. Running it just after `docker compose up` no longer races the
+  creation of the operators table.
+- **[Directly connected eBGP routers can reach
+  rustbgpd](docs/tutorials/quickstart.md#peer-with-a-router).** The optional
+  `docker-compose.router.yml` uses host networking for TTL 1 neighbors and
+  IPv6 BGP sessions.
+- **Main dashboard pages fit a 390-pixel screen at 200% text.** A diversion
+  export with no peer session now explains why nothing was sent.
 
 ## [0.30.0] - 2026-12-20
 

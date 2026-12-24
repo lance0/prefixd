@@ -1652,8 +1652,8 @@ that the scheduler uses:
 | `blackhole` | Blackhole rules are not renewed and cannot be extended. Create a new rule after the rule stops if protection is still needed. |
 | `withdrawal_waiting` | An unban is waiting for its hold deadline, or a withdrawal is pending. A rule with a pending delete no longer counts as live. A true operator extension clears a deferred unban and keeps the rule installed; a pending withdrawal refuses extension. |
 | `paused` | Extend the live rule by ID if needed. Resuming automation helps only if another renewal is possible, not after the final grant. |
-| `safelisted` | A safelist entry covers the victim; remove it if protection is needed. Extension is refused while it applies. |
-| `ownership_conflict` | Another rule owns the match, or ownership is ambiguous. Resolve the conflict so one rule owns it; extension is refused meanwhile. |
+| `safelisted` | A safelist entry covers the victim; remove it if protection is needed. Extension is refused while it applies. The entry also ended the attack, so renewal does not resume: extend the live rule by ID after the removal. |
+| `ownership_conflict` | Another rule owns the match, or ownership is ambiguous. Resolve the conflict so one rule owns it. An extension can still be accepted meanwhile, but renewal stays blocked. |
 | `policy_changed` | Current policy no longer selects this rule. Restore the playbook or extend the live rule by ID for longer protection. |
 | `no_renewing_attack` | No open attack can renew this rule. Check the detector, or extend the live rule by ID for longer protection. |
 | `limit_reached` | The rule reached its maximum age or `guardrails.max_lifetime_seconds`. At the age limit, extend the live enforced FlowSpec rule by ID; the attack age does not cap an operator extension. At the lifetime cap, an extension that would move the deadline is refused with `422`; create a new rule after the rule stops. |
