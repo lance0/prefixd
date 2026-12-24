@@ -387,11 +387,20 @@ apply; local acceptance does not prove router receipt. A configured peer that
 never reconnects no longer holds selection. `MarkReplayComplete` releases only
 the separate End-of-RIB replay grace window. The shipped example keeps Graceful
 Restart disabled on its placeholder neighbor; enable it on real peers that
-support it. With Graceful Restart on, use v0.89.1: on v0.88.0, a FlowSpec rule
+support it. With Graceful Restart on, use v0.90.0: on v0.88.0, a FlowSpec rule
 or host blackhole removed around that hold
-[can stay at a router until it ends](../how-to/upgrading.md#move-rustbgpd-to-0891).
-On v0.80.x, before the minimum rose, the hold also applied to
-injected routes.
+[can stay at a router until it ends](../how-to/upgrading.md#move-rustbgpd-to-0900).
+Where the speaker also serves large tables, clients with both IPv4 and IPv6
+unicast from 10,000 routes can get their first table in one step during a
+planned restart while one family still waits and already has a route, such as an
+injected blackhole. With Add-Path send it also happens without that route. With
+400,000 IPv4 routes, 20 clients held the daemon about 10 seconds and 100 clients
+about 31 seconds, and `rbgp health` fails after 30 seconds.
+`bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
+rises. It ends by itself, so do not restart the daemon for it. prefixd adds its
+blackholes again soon after a speaker restart, so plan restarts of such a
+speaker for a quiet window. On v0.80.x, before the minimum rose, the hold also
+applied to injected routes.
 
 The v0.81.0 guarded speaker boundary supports direct target-IP actions through
 separate, revision-fenced RPCs. The ordinary reader and scrubber reader validate
@@ -414,7 +423,7 @@ rule as its own only when owner, key, community and revision match a durable
 row. Any other destination-less local rule, guarded by another owner or
 unowned, is an occupied key that affects every victim of its family, or of both
 families when it has no prefix component. The speaker contract is unchanged;
-the released fixtures cover it on v0.88.0 and v0.89.1.
+the released fixtures cover it on v0.88.0 and v0.90.0.
 
 [Manual scrubber diversion](../how-to/scrubber-diversion.md) is disabled by
 default. It requires configured per-POP profiles, qualified forwarding and export
@@ -509,11 +518,11 @@ safely. This does not change route injection or withdrawal. See the
 ## Released controller qualification
 
 The scoped controller promotion is released: v0.88.0 is the minimum controller
-contract version, for global and VPN paths alike. Compose pins v0.89.1, which is
+contract version, for global and VPN paths alike. Compose pins v0.90.0, which is
 also the default local fixture version. CI runs the lifecycle, TTL and restart
 suite against each released image in
 [releases.json](../../tests/fixtures/rustbgpd/releases.json), the qualified
-releases: v0.88.0 and v0.89.1. It also checks that startup refuses the
+releases: v0.88.0 and v0.90.0. It also checks that startup refuses the
 released v0.87.0 image. Image OCI source revisions match the dereferenced
 release-tag commits. This qualifies the local controller boundary on Linux
 amd64, independently of router interoperability.
@@ -522,7 +531,7 @@ Run the same isolated suite locally with Docker available:
 
 ```bash
 PREFIXD_RUSTBGPD_TEST_VERSION=0.88.0 scripts/test-rustbgpd.sh
-PREFIXD_RUSTBGPD_TEST_VERSION=0.89.1 scripts/test-rustbgpd.sh
+PREFIXD_RUSTBGPD_TEST_VERSION=0.90.0 scripts/test-rustbgpd.sh
 # each run includes the v0.87.0 refusal
 ```
 
