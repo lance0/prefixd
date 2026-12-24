@@ -229,10 +229,11 @@ export function AnswerLinks({ children }: { children: ReactNode }) {
 }
 
 export function Fact({ icon: Icon, label, children }: { icon: LucideIcon; label: string; children: ReactNode }) {
+  // With large text the two do not fit side by side.
   return (
-    <div className="grid grid-cols-[7.5rem_1fr] items-start gap-3 py-1.5">
-      <dt className="flex items-center gap-2 text-muted-foreground"><Icon aria-hidden="true" className="size-3.5 shrink-0" />{label}</dt>
-      <dd className="min-w-0 wrap-anywhere">{children}</dd>
+    <div className="flex flex-wrap items-start gap-x-3 py-1.5">
+      <dt className="flex w-30 shrink-0 items-center gap-2 text-muted-foreground"><Icon aria-hidden="true" className="size-3.5 shrink-0" />{label}</dt>
+      <dd className="min-w-0 grow basis-36 wrap-anywhere">{children}</dd>
     </div>
   )
 }

@@ -191,6 +191,7 @@ got = open("CHANGELOG.md").read()
 assert got == want, got
 EOF
     grep -q "^A summary.$" "$tmp/out" || fail "selftest: release-notes preview missing"
+    grep -Fxq "Release notes: 32 of 120,000 characters" "$tmp/out" || fail "selftest: preview length"
     echo "ok: prepares $next"
     echo "release-prepare selftest: ok"
 }
@@ -272,7 +273,7 @@ for lock in Cargo.lock fuzz/Cargo.lock; do
 done
 
 echo "--- release body preview (scripts/release-notes.py $new) ---"
-"$scripts/release-notes.py" "$new"
+"$scripts/release-notes.py" --preview "$new"
 cat <<EOF
 --- prepared $cur -> $new; nothing is committed ---
 Still check by hand before opening "chore(release): prepare v$new":

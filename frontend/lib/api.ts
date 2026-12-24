@@ -872,6 +872,20 @@ export interface Event {
   attack?: Attack | null
 }
 
+export type AttackRule = Pick<Mitigation, "mitigation_id" | "action_type" | "expires_at">
+
+export type RenewalBlockedReason = "blackhole" | "withdrawal_waiting" | "paused" | "safelisted"
+  | "ownership_conflict" | "policy_changed" | "no_renewing_attack" | "limit_reached"
+
+export interface DetailedRule extends AttackRule {
+  automatic_stop_at: string
+  renewal_blocked_reason?: RenewalBlockedReason
+}
+
+export interface DetailedEvent extends Event {
+  attack: (Omit<Attack, "rules"> & { rules: DetailedRule[] }) | null
+}
+
 export interface Attack {
   state: "open" | "ended" | "unknown"
   /** Absent once ended. */
@@ -880,7 +894,7 @@ export interface Attack {
   rules_live: number
   rule_expires_at?: string
   /** First 20 live links by expiry, then ID. Absent on older controllers. */
-  rules?: Pick<Mitigation, "mitigation_id" | "action_type" | "expires_at">[]
+  rules?: AttackRule[]
   closes_at: string
   ended_at?: string
   ended_by?: AttackEnd
@@ -2272,6 +2286,11 @@ export async function getEvents(params?: EventQuery): Promise<EventsResponse> {
   const query = searchParams.toString()
 
   return fetchApi<EventsResponse>(`/v1/events${query ? `?${query}` : ""}`)
+}
+
+/** One report, which also has when each rule of its attack stops by itself. */
+export function getEvent(id: string): Promise<DetailedEvent> {
+  return fetchApi<DetailedEvent>(`/v1/events/${encodeURIComponent(id)}`)
 }
 
 interface ExportPage<T> {

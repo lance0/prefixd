@@ -10,7 +10,7 @@ import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
 import { useNowView } from "@/components/dashboard/now-provider"
-import { Ago, RuleEnd, StatusIcon } from "@/components/dashboard/rule-parts"
+import { Ago, RuleEnd, StatusIcon, StopTime } from "@/components/dashboard/rule-parts"
 import { RuleProof, RuleRecord } from "@/components/dashboard/rule-record"
 import { OriginTag } from "@/components/dashboard/status-pill"
 import { useCoverage } from "@/components/dashboard/overview/parts"
@@ -21,7 +21,7 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { Skeleton } from "@/components/ui/skeleton"
-import { useMitigation } from "@/hooks/use-api"
+import { useConfigSettings, useEvent, useMitigation } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
@@ -35,6 +35,7 @@ import { useNames } from "@/hooks/use-overview"
 import { mitigationTargetHref } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
 import { playbookHref } from "@/lib/playbook-words"
+import { atLifetimeLimit, endingOf } from "@/lib/rule-ending"
 import { canEnd, noRuleWords, RULE_DUE, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { heldNote, forRecord } from "@/lib/rule-state"
 import { ruleWords } from "@/lib/rule-words"
@@ -84,6 +85,12 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
   const decision = mitigation.policy_decision
   const playbook = decision?.status === "recorded" ? decision.selection.playbook : null
   const isOver = row.state.group === "ended"
+  // A rule that was added by hand has no attack that extends it.
+  const { data: report, isOld } = useEvent(!isOver && decision?.status === "recorded" ? mitigation.last_event_id : null)
+  const live = !isOld && report?.attack?.state === "open" ? report.attack.rules?.find((rule) => rule.mitigation_id === row.id) : undefined
+  const { data: config } = useConfigSettings()
+  const dryRun = mitigation.origin_mode === "dry-run" || report?.outcome === "dry_run"
+  const ending = live?.automatic_stop_at ? endingOf(live, dryRun, atLifetimeLimit(mitigation, config?.settings)) : null
 
   return (
     <dl>
@@ -97,7 +104,8 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
       <Fact icon={CalendarClock} label={isOver ? "Ended" : "Ends"}>
         {isOver
           ? formatMoment(row.end)
-          : <><RuleEnd row={row} /><span className="block text-muted-foreground">{attack?.open ? `At ${formatTick(mitigation.expires_at)} if reports stop` : `At ${formatTick(mitigation.expires_at)}`}</span></>}
+          : ending?.isExtended ? <>Extended automatically<span className="block text-muted-foreground">Until <StopTime at={ending.at} /> if the attack stays open</span></>
+          : <><RuleEnd row={row} /><span className="block text-pretty text-muted-foreground">{ending ? `At ${formatTick(mitigation.expires_at)}. ${ending.note ?? ""}` : attack?.open ? `At ${formatTick(mitigation.expires_at)} if reports stop` : `At ${formatTick(mitigation.expires_at)}`}</span></>}
       </Fact>
     </dl>
   )
