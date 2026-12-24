@@ -138,14 +138,34 @@ you already run FastNetMon: it can post to this dry-run controller at
 ## Monitor the collector
 
 This optional exercise needs controller and dashboard images with detector
-heartbeats. The kit stays in dry-run. Use a private evaluation machine with
-rootful Docker: the companion shares FastNetMon's network and PID namespaces,
-reads a root-only token and sends HTTP over the kit network.
+heartbeats. The images Compose pins may predate them; the detector edit dialog
+then has no **Longest gap (seconds)** field. Build both images from a checkout
+that has detector heartbeats, point Compose at the local tags, and restart the
+controller and dashboard:
 
-1. In **Detectors**, edit `fastnetmon`, set **Longest gap (seconds)** to `90`,
-   review and save. Leave **Expects traffic counters** off for the quiet demo.
-   For a steady feed, check it and set `FASTNETMON_COUNTER=netflow` or
-   `FASTNETMON_COUNTER=sflow` in `.env`.
+```bash
+printf 'PREFIXD_IMAGE=prefixd:heartbeat\nPREFIXD_DASHBOARD_IMAGE=prefixd-dashboard:heartbeat\n' >> .env
+docker compose --profile rustbgpd build prefixd-rustbgpd dashboard
+docker compose up -d --wait --no-build nginx prefixd-rustbgpd
+```
+
+The kit stays in dry-run. Use a private evaluation machine with rootful Docker:
+the companion shares FastNetMon's network and PID namespaces, reads a root-only
+token and sends HTTP over the kit network.
+
+Operational incidents and operational alerts open only on an active enforced
+controller. The kit's dry-run controller shows the watch states in
+`prefixdctl status`, health detail and the dashboard, but opens no
+[incident](../how-to/alerting.md#when-a-detector-goes-silent). To exercise
+incidents against FastNetMon, run the controller with `mode: enforced` and an
+alert destination that sets `operations: true`; see
+[send operational incidents](../how-to/alerting.md#send-operational-incidents).
+
+1. In **Settings** > **Detectors**, edit `fastnetmon`, set **Longest gap
+   (seconds)** to `90`, review and save. Leave **Expects traffic counters** off
+   for the quiet demo. For a steady feed, check it and set
+   `FASTNETMON_COUNTER=netflow` or `FASTNETMON_COUNTER=sflow` in `.env`; the
+   companion reads that variable when it starts, so recreate it after a change.
 2. In a fresh demo, run `cp lab/interop/configs/fastnetmon.conf .prefixd/`
    and add `FASTNETMON_CONF=./.prefixd/fastnetmon.conf` to `.env`. If a custom
    copy already exists, use that instead. In the copy replace `prometheus = off`
@@ -162,12 +182,21 @@ reads a root-only token and sends HTTP over the kit network.
    docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixdctl status < .prefixd/cli.token
    ```
 
+   That copy holds the same grant as the ban hook, so revoking the token to
+   test recovery also stops FastNetMon's ban reports. Mint a separate ingest
+   token bound to `fastnetmon` for the companion when the two must be revoked
+   apart.
+
 Allow a timer cycle for startup. The companion checks PID 1 and the same
 loopback metrics as the [host timer](../how-to/detectors/fastnetmon.md#check-results).
 It has separate temporary counter state. Stopping FastNetMon also stops
 the companion. Check that the watch turns silent after the gap, then start
-both again as above. The kit stays in dry-run, so it shows the watch but opens
-no [incident](../how-to/alerting.md#when-a-detector-goes-silent).
+both again as above. For a traffic watch, progress arrives only with a
+heartbeat, so stale traffic opens on the first beat that reports an age at or
+past the gap: up to the gap, one sender period and one check. If a live
+FlowSpec rule must stay installed while flows stop for that test, raise
+`ban_time` in the custom `fastnetmon.conf`; the demo's 20 seconds unbans the
+victim and ends its attack before the gap.
 
 If FastNetMon crashes, Docker restarts it without the companion, and the watch
 stays silent. Recreate only the companion, which keeps the collector's ban list:
