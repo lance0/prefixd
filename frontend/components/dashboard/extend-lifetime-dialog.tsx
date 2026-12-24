@@ -68,7 +68,7 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
     if (mitigation.action_type === "mark") return "A mark action cannot be extended."
     if (mitigation.action_type !== "discard" && mitigation.action_type !== "police") return "Only drop and rate limit rules can be extended."
     if (!sourceOnly && mitigation.customer_id === null) return "This rule has no customer and cannot be extended."
-    if (atLifetimeLimit(mitigation, settings.guardrails)) return "This rule has reached its lifetime limit."
+    if (atLifetimeLimit(mitigation, settings)) return "This rule has reached its lifetime limit."
     if (sourceOnly && !scopePolicy) return "This rule's VPN scope has no source-only policy."
     if (!Number.isInteger(minimum) || !Number.isInteger(maximum) || maximum < minimum) return "No valid lifetime range is available."
 

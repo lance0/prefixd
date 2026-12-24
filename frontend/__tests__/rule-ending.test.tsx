@@ -6,6 +6,7 @@ import { EventsContentLive } from "@/components/dashboard/events-content-live"
 import { TIME_ZONE_STORAGE_KEY, TimeZoneProvider } from "@/components/time-zone-provider"
 import type { Attack, AttackRule, DetailedRule, Mitigation, RenewalBlockedReason } from "@/lib/api"
 import { formatTimestamp } from "@/lib/format"
+import { endingOf } from "@/lib/rule-ending"
 import { failure, json, operatorResponse, signIn, useFakeController } from "./support/fake-controller"
 import { at, renderLive, report, rule, serveInventory } from "./support/inventory"
 
@@ -145,6 +146,14 @@ describe("the live rules in a report", () => {
     expect(lines().map((link) => link.textContent)).toEqual(["Limit"])
   })
 
+  it("are gone with an attack that the controller no longer gives", async () => {
+    serve([live({ automatic_stop_at: at(9_000) })])
+    controller.route("GET", "/v1/events/one", () => json({ ...report("one", ADDRESS), attack: null }))
+    openReport()
+    await waitFor(() => expect(controller.calls("GET", "/v1/events/one").length).toBeGreaterThan(0))
+    await waitFor(() => expect(details().queryByText("Attack now")).toBeNull())
+  })
+
   it("are not read again for a report without one", async () => {
     serve([], { coverage: "none", rules_live: 0 })
     openReport()
@@ -196,6 +205,12 @@ describe("the end of a rule on its page", () => {
       await waitFor(() => expect(end).toHaveTextContent("Use Extend lifetime on this rule before expiry."))
       expect(button).not.toHaveAttribute("aria-disabled", "true")
     }
+  })
+
+  it.each(["safelisted", "ownership_conflict", "policy_changed", "later_reason"])("does not suggest a new rule at the lifetime limit for %s", (reason) => {
+    // SAFETY: a later controller can send a reason that this dashboard does not know.
+    const { note } = endingOf(live({ renewal_blocked_reason: reason as RenewalBlockedReason }), false, true)
+    expect(note).not.toMatch(/new rule|Extend lifetime/)
   })
 
   it.each([

@@ -90,7 +90,7 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
   const live = !isOld && report?.attack?.state === "open" ? report.attack.rules?.find((rule) => rule.mitigation_id === row.id) : undefined
   const { data: config } = useConfigSettings()
   const dryRun = mitigation.origin_mode === "dry-run" || report?.outcome === "dry_run"
-  const ending = live?.automatic_stop_at ? endingOf(live, dryRun, atLifetimeLimit(mitigation, config?.settings.guardrails)) : null
+  const ending = live?.automatic_stop_at ? endingOf(live, dryRun, atLifetimeLimit(mitigation, config?.settings)) : null
 
   return (
     <dl>

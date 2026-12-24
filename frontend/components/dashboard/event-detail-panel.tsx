@@ -105,11 +105,13 @@ function AttackFact({ id, attack: listed, isOld: isListOld }: { id: string; atta
   // Only this read has when the rules stop. The deadline in the list is only the next one.
   const own = useEvent(listed.rules?.length ? id : null)
   const isCurrent = own.data !== undefined && !own.isOld
-  const attack = (isCurrent && own.data?.attack) || listed
+  // The own report can be without an attack, for example from a standby controller.
+  const attack = isCurrent ? own.data?.attack : listed
   const isOld = isListOld && !isCurrent
   // An older controller does not have this read.
   const ends = isCurrent || (own.error && apiErrorStatus(own.error) === 404) ? "known" : own.error || own.isOld ? "failed" : "loading"
 
+  if (!attack) return null
   // That it has ended does not change any more.
   if (isOld && attack.state !== "ended") return <Fact icon={Activity} label="Attack now">Not known<span className="block text-muted-foreground">It was open when this report was last read.</span></Fact>
 

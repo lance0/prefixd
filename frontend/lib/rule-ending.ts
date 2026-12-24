@@ -1,16 +1,18 @@
-import { isRecord, type AttackRule, type DetailedRule, type JsonValue, type Mitigation, type RenewalBlockedReason } from "./api"
+import { isRecord, readVpnScopes, type AttackRule, type DetailedRule, type JsonValue, type Mitigation, type RenewalBlockedReason } from "./api"
 
 /** A stop that is this close stands out. */
 export const STOPS_SOON_MS = 15 * 60_000
 
 /** Only the rule page has both the creation time and the configured lifetime. */
-export function atLifetimeLimit(rule: Mitigation, guardrails: JsonValue | undefined) {
-  const limit = isRecord(guardrails) ? guardrails.max_lifetime_seconds : undefined
+export function atLifetimeLimit(rule: Mitigation, settings: { [key: string]: JsonValue } | undefined) {
+  const limit = isRecord(settings?.guardrails) ? settings.guardrails.max_lifetime_seconds : undefined
 
-  if (limit === null) return false
-  if (typeof limit !== "number") return undefined
+  if (limit !== null && typeof limit !== "number") return undefined
+  // A source-only rule also has the limit of its VPN scope. The smaller one counts.
+  const scope = rule.dst_prefix === "" && rule.vpn_scope ? readVpnScopes(settings)[rule.vpn_scope.name] : undefined
+  const seconds = Math.min(limit ?? Infinity, scope?.max_source_only_ttl_seconds ?? Infinity)
 
-  return Date.parse(rule.created_at) + limit * 1000 <= Date.parse(rule.expires_at)
+  return Date.parse(rule.created_at) + seconds * 1000 <= Date.parse(rule.expires_at)
 }
 
 const reasons: Record<RenewalBlockedReason, string> = {
@@ -31,8 +33,8 @@ function advice(reason: RenewalBlockedReason, dryRun: boolean, capped?: boolean)
 
   if (dryRun) return `${why} This simulation cannot be extended. Review the result before using enforced mode.`
   if (reason === "blackhole") return `${why} After withdrawal, an admin can request another blackhole.`
-  if (capped) return `${why} The lifetime limit prevents an extension. Add a new rule only after withdrawal.`
   if (reason === "safelisted" || reason === "ownership_conflict" || reason === "policy_changed" || !known) return why
+  if (capped) return `${why} The lifetime limit prevents an extension. Add a new rule only after withdrawal.`
 
   const remedy = capped === undefined
     ? "Use Extend lifetime before expiry if the lifetime limit allows. At the limit, wait for withdrawal before adding a new rule."
