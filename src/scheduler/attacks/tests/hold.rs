@@ -353,6 +353,20 @@ playbooks:
     }
 }
 
+/// The answer to an extension that ends before the hold shows the new expiry.
+async fn a_short_extension_answers_with_the_capped_hold(db: Db) {
+    let w = held(&db);
+    send(&w, ban("held")).await;
+    let rule = only(&w).await;
+    let answer = extend(&w, &rule, 180).await;
+    assert_eq!(answer["extended"], true, "{answer}");
+    let after = shown(&w).await;
+    assert!(after.expires_at > rule.expires_at);
+    assert!(after.unban_hold_requested_until > Some(after.expires_at));
+    let end = json!(crate::time::rfc3339(after.expires_at));
+    assert_eq!(answer["mitigation"]["unban_hold_until"], end, "{answer}");
+}
+
 /// An extension leaves the hold alone, before and after a deferral, so a new
 /// unban can use what the TTL had cut. A stored one is only repeated.
 async fn an_extension_exposes_the_rest_of_the_hold(db: Db) {
@@ -692,6 +706,7 @@ super::crossings::stores!(
     only_a_ban_replaces_the_hold,
     renewal_after_a_reload_keeps_the_hold_of_the_ban,
     an_optional_renewal_uses_the_earned_hold,
+    a_short_extension_answers_with_the_capped_hold,
     an_extension_exposes_the_rest_of_the_hold,
     a_shared_rule_and_a_pending_delete_keep_their_decisions,
     an_open_attack_does_not_renew_a_deferred_rule,
