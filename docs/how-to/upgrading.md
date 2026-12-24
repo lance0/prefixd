@@ -4,7 +4,7 @@
 
 ### Every install
 
-1. Save a copy of the configuration files; 0.30.0 needs them if you go back. Move `guardrails` TTL limits to `timers`. **Before you stop 0.30.0**, run the new binary's `prefixd --check` and fix every refusal: the new controller does not start with one. [FlowSpec TTL bounds](#flowspec-ttl-bounds)
+1. Save a copy of the configuration files; 0.30.0 needs them if you go back. Move `guardrails` TTL limits to `timers`. **Before you stop 0.30.0**, run the new binary's `prefixd --check` and fix every refusal. Most of them also stop the new controller from starting; a playbook TTL outside the limits only warns at startup but blocks later saves and reloads. [FlowSpec TTL bounds](#flowspec-ttl-bounds)
 2. Remove `policy_profile` from every customer in `inventory.yaml`. [Customer policy profiles](#customer-policy-profiles)
 3. Stop detector inputs, queued retries and changes by operators, and let pending withdrawals finish. [Controller restart](#controller-restart)
 4. Record the active rules on every receiver. **Check that their lease and lifetime outlast a rehearsed restart**; the default lease leaves about 40 seconds, then rustbgpd removes the rules until the new controller restores them. [Controller restart](#controller-restart)
