@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.31.0] - 2026-12-24
+## [0.31.0] - 2026-12-25
 
 prefixd 0.31.0 can keep FlowSpec rules active while a detector reports an open
 attack and warn before protection ends. Operators can pause automatic
