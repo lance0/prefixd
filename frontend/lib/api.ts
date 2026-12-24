@@ -1742,7 +1742,7 @@ export interface CreateFlowSpecRequest {
   src_prefix?: string
   /** udp, tcp, icmp, icmpv6 or any. Source ports, fragment and packet length need udp. */
   protocol: string
-  action: "discard" | "police" | "mark"
+  action: "discard" | "police" | "mark" | "blackhole"
   rate_bps?: number
   dscp?: number
   ttl_seconds: number
@@ -3072,7 +3072,7 @@ export interface EventPreview {
   policy: {
     /** Which playbooks the controller tested. */
     kind: PreviewPolicy["kind"]
-    status: "not_reached" | "no_match" | "refused" | "selected"
+    status: "not_reached" | "outgoing_only" | "no_match" | "refused" | "selected"
     attempts: PreviewAttempt[]
     rules: PreviewRule[]
     /** Allowed ports over the limit. */

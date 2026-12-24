@@ -70,15 +70,24 @@ pub struct FlowSpecAdmissionCandidate {
     pub expires_at_cap: Option<Timestamp>,
 }
 
+/// The preview never observes the speaker; this documents the fixed value.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FlowSpecSpeakerState {
+    Unobserved,
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct FlowSpecAdmissionPreview {
     pub outcome: FlowSpecAdmissionOutcome,
     pub checked_at: Timestamp,
     /// The controller's configured operation mode, not evidence of enforcement.
+    #[schema(value_type = crate::config::OperationMode)]
     pub mode: String,
     /// Candidate state remains unobserved. VPN preview checks backend scope
     /// support locally, but cannot establish candidate ownership, acceptance,
     /// export or enforcement.
+    #[schema(value_type = FlowSpecSpeakerState)]
     pub speaker_state: String,
     /// Present after input and inventory preparation, even if admission is refused.
     pub candidate: Option<FlowSpecAdmissionCandidate>,

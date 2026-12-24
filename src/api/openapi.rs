@@ -186,6 +186,23 @@ use crate::error::ApiErrorCode;
             crate::domain::FlowSpecNlri,
             crate::domain::FlowSpecAction,
             crate::domain::FlowSpecActionType,
+            crate::domain::MitigationStatus,
+            crate::domain::OperatorRole,
+            crate::config::OperationMode,
+            super::handlers::RouterSessionsStatus,
+            super::handlers::PeerSessionsStatus,
+            super::handlers::DaemonHealthStatus,
+            super::handlers::OperationsStatus,
+            super::handlers::OperationsReason,
+            super::handlers::FlowSpecSpeakerState,
+            super::handlers::SourceOnlyAction,
+            super::handlers::event_preview::InventoryStatus,
+            super::handlers::event_preview::PolicyKind,
+            super::handlers::event_preview::PolicyPreviewStatus,
+            super::handlers::event_preview::DisallowedProtocol,
+            super::handlers::event_preview::PreviewCheck,
+            super::handlers::event_preview::ObservedPreviewStatus,
+            crate::policy::MatchResult,
             super::handlers::DaemonHealthObservation,
             crate::domain::LeaseHealth,
             crate::domain::BlackholeExportEvidence,
@@ -847,7 +864,15 @@ mod tests {
         assert_eq!(field["type"], "array", "{field}");
         assert!(field.to_string().contains("inventory"), "{field}");
         let protocol = &schemas["PolicyPreview"]["properties"]["disallowed_protocol"];
-        assert_eq!(protocol["type"], serde_json::json!(["string", "null"]));
+        assert!(
+            protocol.to_string().contains("DisallowedProtocol")
+                && protocol.to_string().contains("null"),
+            "{protocol}"
+        );
+        assert_eq!(
+            schemas["DisallowedProtocol"]["enum"],
+            serde_json::json!(["udp", "tcp"])
+        );
         assert!(schemas["Attempt"]["properties"]["disallowed"].is_null());
     }
 
@@ -1400,6 +1425,230 @@ mod tests {
                 description.contains("ErrorResponse"),
                 "{method} {path} {status}: {description}"
             );
+        }
+    }
+
+    #[test]
+    fn documented_closed_sets_match_wire_values() {
+        macro_rules! enum_values {
+            ($ty:ty, [$($variant:ident),+ $(,)?]) => {{
+                fn exhaustive(value: &$ty) {
+                    match value {
+                        $(<$ty>::$variant => {}),+
+                    }
+                }
+                let values = [$(<$ty>::$variant),+];
+                let mut expected = Vec::new();
+                for value in values {
+                    exhaustive(&value);
+                    expected.push(
+                        serde_json::to_value(value)
+                            .unwrap()
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+                expected
+            }};
+        }
+        fn enum_values(doc: &serde_json::Value, schema: &str, field: &str) -> Vec<String> {
+            let mut value = &doc["components"]["schemas"][schema]["properties"][field];
+            for branch in ["oneOf", "anyOf"] {
+                if let Some(items) = value[branch].as_array() {
+                    value = items
+                        .iter()
+                        .find(|item| item.get("enum").is_some() || item.get("$ref").is_some())
+                        .unwrap_or_else(|| panic!("{schema}.{field}: {value}"));
+                }
+            }
+            if let Some(reference) = value["$ref"].as_str() {
+                value = &doc["components"]["schemas"][reference.rsplit('/').next().unwrap()];
+            }
+            value["enum"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{schema}.{field}: missing enum: {value}"))
+                .iter()
+                .map(|item| item.as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let cases = [
+            (
+                "MitigationResponse",
+                "status",
+                enum_values!(
+                    crate::domain::MitigationStatus,
+                    [Pending, Active, Escalated, Expired, Withdrawn, Rejected]
+                ),
+            ),
+            (
+                "MitigationResponse",
+                "action_type",
+                enum_values!(
+                    crate::domain::ActionType,
+                    [Police, Discard, Mark, Blackhole]
+                ),
+            ),
+            (
+                "MitigationResponse",
+                "origin_mode",
+                enum_values!(crate::config::OperationMode, [DryRun, Enforced]),
+            ),
+            (
+                "CreateMitigationRequest",
+                "action",
+                enum_values!(
+                    crate::domain::ActionType,
+                    [Police, Discard, Mark, Blackhole]
+                ),
+            ),
+            (
+                "HealthResponse",
+                "mode",
+                enum_values!(crate::config::OperationMode, [DryRun, Enforced]),
+            ),
+            (
+                "FlowSpecAdmissionPreview",
+                "mode",
+                enum_values!(crate::config::OperationMode, [DryRun, Enforced]),
+            ),
+            (
+                "FlowSpecAdmissionPreview",
+                "speaker_state",
+                enum_values!(crate::api::handlers::FlowSpecSpeakerState, [Unobserved]),
+            ),
+            (
+                "FlowSpecAdmissionPreview",
+                "outcome",
+                enum_values!(
+                    crate::api::handlers::FlowSpecAdmissionOutcome,
+                    [Admissible, Refused, Unavailable]
+                ),
+            ),
+            (
+                "LoginResponse",
+                "role",
+                enum_values!(crate::domain::OperatorRole, [Viewer, Operator, Admin]),
+            ),
+            (
+                "OperatorInfo",
+                "role",
+                enum_values!(crate::domain::OperatorRole, [Viewer, Operator, Admin]),
+            ),
+            (
+                "Takeover",
+                "action",
+                enum_values!(crate::config::PlaybookAction, [Police, Discard, Blackhole]),
+            ),
+            (
+                "RouterSessionsHealth",
+                "status",
+                enum_values!(
+                    crate::api::handlers::RouterSessionsStatus,
+                    [Observed, NoPeers, Unknown, Error]
+                ),
+            ),
+            (
+                "PeerSessionsResponse",
+                "status",
+                enum_values!(
+                    crate::api::handlers::PeerSessionsStatus,
+                    [Observed, NoPeers, Unsupported, Error]
+                ),
+            ),
+            (
+                "DaemonHealthObservation",
+                "status",
+                enum_values!(
+                    crate::api::handlers::DaemonHealthStatus,
+                    [Observed, Error, Unsupported]
+                ),
+            ),
+            (
+                "OperationsHealth",
+                "status",
+                enum_values!(
+                    crate::api::handlers::OperationsStatus,
+                    [Ok, Degraded, Unknown, NotEvaluated]
+                ),
+            ),
+            (
+                "OperationsHealth",
+                "reason",
+                enum_values!(
+                    crate::api::handlers::OperationsReason,
+                    [ReadFailed, NotConfirmed]
+                ),
+            ),
+            (
+                "SourceOnlyVpnRequest",
+                "action",
+                enum_values!(crate::api::handlers::SourceOnlyAction, [Discard, Police]),
+            ),
+            (
+                "InventoryMatch",
+                "status",
+                enum_values!(
+                    crate::api::handlers::event_preview::InventoryStatus,
+                    [Owned, PrefixConflict, Unowned]
+                ),
+            ),
+            (
+                "PolicyPreview",
+                "kind",
+                enum_values!(
+                    crate::api::handlers::event_preview::PolicyKind,
+                    [Loaded, Draft]
+                ),
+            ),
+            (
+                "PolicyPreview",
+                "status",
+                enum_values!(
+                    crate::api::handlers::event_preview::PolicyPreviewStatus,
+                    [NotReached, OutgoingOnly, NoMatch, Refused, Selected]
+                ),
+            ),
+            (
+                "PolicyPreview",
+                "disallowed_protocol",
+                enum_values!(
+                    crate::api::handlers::event_preview::DisallowedProtocol,
+                    [Udp, Tcp]
+                ),
+            ),
+            (
+                "ObservedPreview",
+                "status",
+                enum_values!(
+                    crate::api::handlers::event_preview::ObservedPreviewStatus,
+                    [Selected, Refused, TooLarge]
+                ),
+            ),
+            (
+                "PreviewRule",
+                "check",
+                enum_values!(
+                    crate::api::handlers::event_preview::PreviewCheck,
+                    [Passed, Refused, NotRun]
+                ),
+            ),
+            (
+                "MatchEntry",
+                "result",
+                enum_values!(
+                    crate::policy::MatchResult,
+                    [Observing, Failed, Selected, Shadowed, NotReached]
+                ),
+            ),
+        ];
+        for (schema, field, mut expected) in cases {
+            let mut actual = enum_values(&doc, schema, field);
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected, "{schema}.{field}");
         }
     }
 

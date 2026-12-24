@@ -25,7 +25,7 @@ pub struct DeferredUnban {
     pub deferred_at: Timestamp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MitigationStatus {
     /// Pre-admission state inside the controller: `Mitigation::from_intent`

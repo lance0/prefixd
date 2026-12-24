@@ -93,8 +93,9 @@ mod health;
 pub(crate) mod heartbeat;
 pub use health::{
     __path_health, __path_health_detail, __path_health_peers, __path_ready, ComponentHealth,
-    DaemonHealthObservation, HealthResponse, OperationsHealth, PeerSessionEntry,
-    PeerSessionsResponse, PublicHealthResponse, ReadinessResponse, ReadinessStatus, SchemaHealth,
+    DaemonHealthObservation, DaemonHealthStatus, HealthResponse, OperationsHealth,
+    OperationsReason, OperationsStatus, PeerSessionEntry, PeerSessionsResponse, PeerSessionsStatus,
+    PublicHealthResponse, ReadinessResponse, ReadinessStatus, RouterSessionsStatus, SchemaHealth,
     SpeakerHealth, WithdrawalBacklogHealth, health, health_detail, health_peers, ready,
 };
 
@@ -102,7 +103,8 @@ mod manual_flowspec;
 mod vpn_flowspec;
 pub use manual_flowspec::{
     __path_preview_manual_flowspec, FlowSpecAdmissionCandidate, FlowSpecAdmissionCheck,
-    FlowSpecAdmissionOutcome, FlowSpecAdmissionPreview, preview_manual_flowspec,
+    FlowSpecAdmissionOutcome, FlowSpecAdmissionPreview, FlowSpecSpeakerState,
+    preview_manual_flowspec,
 };
 pub use vpn_flowspec::*;
 
@@ -460,6 +462,7 @@ pub struct MitigationResponse {
     /// Current status: active, expired or withdrawn for rows this version
     /// creates. Stored legacy rows may still return pending, escalated or
     /// rejected; live intent is active and escalated.
+    #[schema(value_type = crate::domain::MitigationStatus)]
     pub status: String,
     /// Customer ID from inventory
     pub customer_id: Option<String>,
@@ -472,6 +475,7 @@ pub struct MitigationResponse {
     /// Attack vector type
     pub vector: String,
     /// Action type (discard, police, mark for VPN destination rules, blackhole)
+    #[schema(value_type = ActionType)]
     pub action_type: String,
     /// Rate limit in bps (for police action)
     pub rate_bps: Option<u64>,
@@ -523,7 +527,7 @@ pub struct MitigationResponse {
     pub acknowledged_by: Option<String>,
     /// Operation mode that admitted this mitigation: `dry-run` or `enforced`.
     /// `null` when the row predates origin tracking; never infer enforcement from it.
-    #[schema(example = "dry-run")]
+    #[schema(value_type = Option<crate::config::OperationMode>, example = "dry-run")]
     pub origin_mode: Option<String>,
     /// Deadline before which a detector unban is deferred (ADR 036). `null`
     /// when the detector unban hold is off for this ban.
@@ -1028,6 +1032,7 @@ pub struct CreateMitigationRequest {
     tcp_flags: Option<TcpFlagsMatch>,
     /// discard, police, mark (VPN destination only), or blackhole. A blackhole drops all traffic to the victim
     /// and requires the Admin role, a nonempty reason and `confirm_victim_ip`.
+    #[schema(value_type = ActionType)]
     action: String,
     /// Blackhole only: must exactly equal `victim_ip`, or the request returns 400.
     #[serde(default)]

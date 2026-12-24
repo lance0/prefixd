@@ -29,13 +29,13 @@ const aliases = {
   CreateFlowSpecRequest: "CreateMitigationRequest", CreateBlackholeRequest: "CreateMitigationRequest",
   ProtectionLossImpact: "Impact", ProtectionLossRefusal: "ProtectionReview", ProtectionLossDelta: "Delta",
   ProtectionLossCustomer: "Sample", ObserveSwitchReport: "SwitchReport", ObserveSwitchTakeover: "Takeover",
-  CachedCorroboratorSignal: "CorroboratingSignal",
+  CachedCorroboratorSignal: "CorroboratingSignal", PreviewAttempt: "Attempt",
 };
 const noSchema = {
   "dashboard-only model": [
     "JsonValue", "WithdrawalTargetState", "WithdrawalRead", "WithdrawalResult", "EventDirection",
     "ReloadConfigOptions", "ReloadStatus", "AddSafelistOptions", "BulkWithdrawEvent", "EventQuery",
-    "AuditQuery", "UpdatePlaybooksOptions", "Operator", "PreviewAttempt", "OperatorRole",
+    "AuditQuery", "UpdatePlaybooksOptions", "Operator",
   ],
   "parsed from untyped settings": ["VpnScopePolicies", "VpnScopePolicy"],
   "nested in a mapped type or schema": ["AuditDetails"],
@@ -47,6 +47,7 @@ const fieldExceptions = {
   "accepts later values": [
     "AlertingDestination.events", "AlertingConfigResponse.events",
     "UpdateAlertingRequest.events", "RouterSessionsHealth.admin_state",
+    "AttackEvent.action",
   ],
 };
 
@@ -118,7 +119,7 @@ const ignoredFields = new Map();
 for (const [reason, entries] of Object.entries(fieldExceptions)) {
   for (const entry of entries) {
     const [name, field] = entry.split(".");
-    if (!exportedNames.has(name)) {
+    if (!exportedNames.has(name) && !schemas[name]) {
       errors.push(`stale field exception: ${entry}`);
       continue;
     }
