@@ -447,6 +447,10 @@ fn extend(
     if crate::domain::is_prefix_destination(&event.victim_ip) {
         same_customer(owner, intent)?;
         guardrails(state).validate_rule(intent, live.now.safelisted)?;
+    } else if live.now.safelisted {
+        return Err(crate::domain::extension_safelisted(
+            &intent.match_criteria.dst_prefix,
+        ));
     }
     let mut rule = owner.clone();
     extend_detector_rule(

@@ -4,6 +4,7 @@ import type { ReactNode } from "react"
 import Link from "next/link"
 import { CircleAlert, TriangleAlert } from "lucide-react"
 import { operationsCauseText } from "@/components/dashboard/status-pill"
+import { useNowView } from "@/components/dashboard/now-provider"
 import { heldPeerAdminState } from "@/components/dashboard/peer-admin-state"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
@@ -12,6 +13,7 @@ import { useDataFreshness } from "@/hooks/use-data-freshness"
 import type { HealthResponse } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { formatRelative } from "@/lib/format"
+import { exportReadFailed, speakerIsSilent, type RuleStateContext } from "@/lib/rule-state"
 import { cn } from "@/lib/utils"
 
 /** 120 s is the evaluator's withdrawal Degraded threshold (`signals_for` in src/scheduler/operations.rs); keep them in step. */
@@ -25,6 +27,13 @@ export interface Warning {
   lead: ReactNode
   rest?: ReactNode
 }
+
+const RESUME_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/how-to/troubleshooting.md#automatic-mitigations-are-paused"
+
+/** That rules are not known to work, that nothing new is protected, that anyone can change it: these never wait behind a click. */
+const ALWAYS_SHOWN = new Set(["speaker", "automation", "auth"])
+
+export const isAlwaysShown = ({ id }: Warning) => ALWAYS_SHOWN.has(id)
 
 /** Text that changes by itself. A screen reader does not announce it again and again. */
 function Ticking({ children }: { children: ReactNode }) {
@@ -117,7 +126,10 @@ function automationWarning(health: HealthResponse, formatMoment: (value: string)
       id: "automation",
       serious: false,
       lead: "Automation is paused.",
-      rest: `Detectors add and extend nothing. Existing rules still end on time, and you can still act.${by || at ? ` ${/[.!?]$/.test(who) ? who : `${who}.`}` : ""}`,
+      rest: <>
+        Detectors add and extend nothing, and rules still end on time.{by || at ? ` ${/[.!?]$/.test(who) ? who : `${who}.`}` : ""}{" "}
+        An admin resumes it with <a href={RESUME_GUIDE} target="_blank" rel="noopener noreferrer" className="font-mono text-[0.8125rem] underline underline-offset-4">POST /v1/automation/resume<span className="sr-only"> (how to, opens in a new tab)</span></a>.
+      </>,
     }
   }
 
@@ -152,12 +164,38 @@ const DEGRADED_TEXT = new Map([
   ["schema_unavailable", "The applied database schema version could not be read."],
 ])
 
+/** One sentence for what the speaker holds and exports while it does not answer, the same as the rules say. */
+function speakerWarning(health: HealthResponse, evidence: RuleStateContext["speakerEvidence"], formatMoment: (value: string) => string): Warning | null {
+  if (health.status === "standby" || evidence.speaker.state !== "error") return null
+  // It can still answer the controller about exports when only this list failed.
+  const what = speakerIsSilent({ speakerEvidence: evidence, health }) ? "holds or exports" : "holds"
+
+  return {
+    id: "speaker",
+    serious: true,
+    lead: "The speaker could not be read.",
+    rest: `Whether it ${what} the rules is not known.${evidence.lastReadAt ? ` Last read ${formatMoment(evidence.lastReadAt)}.` : ""}`,
+  }
+}
+
+const SPEAKER_CODES = new Set(["peer_observation_failed", "daemon_observation_failed"])
+
 /** Every other reason for "degraded", without those that a more exact warning above already names. */
-function degradedWarnings(health: HealthResponse, named: { lease: boolean; router: boolean }): Warning[] {
+function degradedWarnings(health: HealthResponse, evidence: RuleStateContext["speakerEvidence"], named: { lease: boolean; router: boolean; speaker: boolean }): Warning[] {
   if (health.status !== "degraded") return []
+  const isSilent = speakerIsSilent({ speakerEvidence: evidence, health })
+
+  // The controller still names what it found before the speaker stopped to answer.
+  const isFromBefore = (code: string) => (code.endsWith("_export_unexported") || code.endsWith("_export_no_local_route"))
+    && (isSilent || exportReadFailed(code.startsWith("blackhole") ? health.speaker?.blackhole_exports : health.speaker?.flowspec_exports))
 
   const texts = (health.reasons ?? []).flatMap(({ code }) => {
     if ((named.router && code === "router_session_down") || (named.lease && code.startsWith("lease_"))) return []
+
+    // For FlowSpec the failed read is a reason of its own.
+    if (!isSilent && isFromBefore(code) && code.startsWith("blackhole")) return ["Blackhole exports could not be read."]
+
+    if (isFromBefore(code) || (named.speaker && (SPEAKER_CODES.has(code) || (isSilent && code.includes("_export_"))))) return []
 
     return [DEGRADED_TEXT.get(code) ?? "Controller health is degraded."]
   })
@@ -227,7 +265,7 @@ function operationsWarning(health: HealthResponse, formatTime: (value: string) =
  * Every warning in the order of importance. Standby and dry run come first, because
  * they change what all the others mean; then the serious ones before the milder.
  */
-function warningsOf(health: HealthResponse, receiptAge: number, formatTime: (value: string) => string, formatMoment: (value: string) => string): Warning[] {
+function warningsOf(health: HealthResponse, evidence: RuleStateContext["speakerEvidence"], receiptAge: number, formatTime: (value: string) => string, formatMoment: (value: string) => string): Warning[] {
   const mode: Warning[] = []
 
   if (health.status === "standby") {
@@ -242,11 +280,13 @@ function warningsOf(health: HealthResponse, receiptAge: number, formatTime: (val
 
   const lease = leaseWarning(health, receiptAge)
   const router = routerWarning(health)
+  const speaker = speakerWarning(health, evidence, formatMoment)
 
   const found = [
     lease,
+    speaker,
     router,
-    ...degradedWarnings(health, { lease: lease !== null, router: router !== null }),
+    ...degradedWarnings(health, evidence, { lease: lease !== null, router: router !== null, speaker: speaker !== null }),
     operationsWarning(health, formatTime),
     ...protectionWarnings(health),
     ...playbookTtlWarnings(health),
@@ -268,6 +308,7 @@ export function waitText(ageMs: number): string {
 
 export function useWarnings(): Warning[] {
   const { data: health, error, isStale, receiptAge } = useHealthDetail()
+  const { context: { speakerEvidence } } = useNowView()
   // The feed does not matter here: only answers to requests say how old the page is.
   const page = useDataFreshness("polling")
   const { formatClock, formatTime, formatMoment } = useTimeFormat()
@@ -290,14 +331,14 @@ export function useWarnings(): Warning[] {
 
   if (isStale || receiptAge === null) return [{ id: "health", serious: true, lead: "Controller health is stale.", rest: "Retrying automatically." }]
 
-  return warningsOf(health, receiptAge, formatTime, formatMoment)
+  return warningsOf(health, speakerEvidence, receiptAge, formatTime, formatMoment)
 }
 
 export function WarningText({ serious, lead, rest }: Warning) {
   return <><strong className={cn("font-medium", serious ? "text-destructive" : "text-warning")}>{lead}</strong>{rest ? <> {rest}</> : null}</>
 }
 
-/** Never hide unrestricted access behind the list of other warnings. */
+/** The first warning and those that never wait behind the list of the others. */
 export function ControllerStrip() {
   const [first, ...others] = useWarnings()
 
@@ -306,15 +347,16 @@ export function ControllerStrip() {
   // Said, but not shown: a line that comes and goes would move the page with every load.
   if (first.id === "checking") return <p role="status" aria-label="Controller warning" className="sr-only">{first.lead}</p>
 
-  const auth = others.find(({ id }) => id === "auth")
-  const more = auth ? others.filter((warning) => warning !== auth) : others
+  const shown = others.filter(isAlwaysShown)
+  const more = others.filter((warning) => !isAlwaysShown(warning))
   const Icon = first.serious ? TriangleAlert : CircleAlert
 
+  // The header stays in place, so with large text on a phone the strip must leave room for the page.
   return (
-    <div className={cn("flex items-start justify-between gap-x-4 border-t px-4 py-2 max-md:flex-wrap lg:px-6", first.serious ? "bg-destructive/10" : "bg-warning/10")}>
+    <div className={cn("flex max-h-[40dvh] items-start justify-between gap-x-4 overflow-y-auto border-t px-4 py-2 max-md:flex-wrap lg:px-6", first.serious ? "bg-destructive/10" : "bg-warning/10")}>
       <p role="status" aria-label="Controller warning" className="flex min-w-0 gap-2.5 text-pretty wrap-anywhere">
         <Icon aria-hidden="true" className={cn("mt-0.5 size-4 shrink-0", first.serious ? "text-destructive" : "text-warning")} />
-        <span><WarningText key={first.id} {...first} />{auth ? <span className="block"><WarningText {...auth} /></span> : null}</span>
+        <span><WarningText key={first.id} {...first} />{shown.map((warning) => <span key={warning.id} className="mt-1 block"><WarningText {...warning} /></span>)}</span>
       </p>
       {more.length > 0 ? (
         <Popover>

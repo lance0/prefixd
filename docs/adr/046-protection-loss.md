@@ -15,3 +15,7 @@ The lifecycle lock serializes local writers only. Another POP can change the sto
 Bind confirmation to the action, reviewed candidate, running inventory and safelist. Refuse the whole reload on mismatch. Keep the current trigger separate from the stale approval flag. Never bypass the existing role or controller fence.
 
 Warn at startup rather than refusing service. Compute coverage on demand. No threshold setting or durable approval. Small successive losses, changed ownership at unchanged addresses and policy mistakes can escape this check.
+
+## Amendment, 2026-12-24: a changed customer ID
+
+"Renames cost no coverage" is about eligibility for new rules. It promises nothing for live rules. A rule keeps the customer ID of its admission, and repair and renewal both require the current owner to have that ID. After a reload that changes only the ID, the next full reconciliation pass withdraws enforced rules for networks. Rules for single addresses run to their current deadline without renewal, and an operator extension of a FlowSpec rule is refused; a new ban still extends them within the usual limits if its TTL ends later than that deadline. The reload asks for no confirmation. Change IDs when the customer has no live rule.

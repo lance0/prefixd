@@ -710,8 +710,9 @@ pub trait RepositoryTrait: Send + Sync {
     /// atomically. Recheck the expected row and pending withdrawal after taking
     /// the mutation lock, including an earlier request's in-flight commit.
     /// The event is `updated.last_event_id`, or `waiting_event` for a renewal
-    /// while the event's own playbook waits. A renewal also refuses a rule that
-    /// is due by the database clock, deferred or safelisted.
+    /// while the event's own playbook waits. A rule that is safelisted by now is
+    /// refused as `Safelisted`. For a renewal that is `BanAdmissionChanged`, as
+    /// is a rule that is due by the database clock or deferred.
     /// `fence` is checked last and the pause revision held, as in
     /// `admit_mitigation`.
     async fn extend_mitigation_for_event(

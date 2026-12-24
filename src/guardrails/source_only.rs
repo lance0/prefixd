@@ -37,7 +37,8 @@ pub(crate) fn source_only_policy<'a>(
     Ok(configured)
 }
 
-/// Reused before creation or extension; source-only exposure never inherits destination permission.
+/// Reused before creation, extension or repair; source-only exposure never inherits destination permission.
+/// Every caller also checks the source against the stored safelist.
 pub(crate) async fn validate_source_only(
     state: &AppState,
     intent: &MitigationIntent,
@@ -73,19 +74,6 @@ pub(crate) async fn validate_source_only(
     let overlap = |protected: ipnet::IpNet| {
         source.contains(&protected.addr()) || protected.contains(&source.addr())
     };
-    for prefix in &state.settings.safelist.prefixes {
-        let protected = prefix
-            .parse::<ipnet::IpNet>()
-            .or_else(|_| prefix.parse::<std::net::IpAddr>().map(ipnet::IpNet::from))
-            .map_err(|_| PrefixdError::Config("invalid configured safelist prefix".into()))?;
-        if overlap(protected) {
-            return Err(PrefixdError::GuardrailViolation(
-                crate::error::GuardrailError::Safelisted {
-                    ip: source.to_string(),
-                },
-            ));
-        }
-    }
     let inventory = state.inventory.read().await;
     inventory.validate()?;
     for customer in &inventory.customers {

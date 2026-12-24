@@ -278,10 +278,11 @@ export function RuleProof({ mitigation, isOld, level }: PartProps & { isOld: boo
 /** Everything that is stored about one rule. It loads its parts when it is shown. */
 export function RuleRecord({ mitigation, now, isOld, isPage }: RuleRecordProps) {
   const { context } = useNowView()
-  const evidence = mitigation.export_evidence
-  const earlier = isOld || (evidence && evidence.status !== "error" && exportIsEarlier(mitigation, context.health))
   const level = isPage ? "h2" : undefined
   const part: PartProps = { mitigation, level }
+  const own = mitigation.export_evidence
+  // The same as what is proven says. A failed read says it by itself.
+  const isEarlier = isOld || (own?.status === "observed" || own?.status === "no_local_route" ? exportIsEarlier(mitigation, context) : false)
 
   const why: ReactNode = (
     <>
@@ -296,7 +297,7 @@ export function RuleRecord({ mitigation, now, isOld, isPage }: RuleRecordProps) 
     <>
       <Removal {...part} />
       {isPage ? <RuleProof {...part} isOld={isOld} /> : null}
-      {evidence ? <ExportEvidence evidence={earlier ? { ...evidence, historical: true } : evidence} now={now} kind={mitigation.action_type === "blackhole" ? "blackhole" : "flowspec"} level={level} /> : null}
+      {own ? <ExportEvidence evidence={isEarlier ? { ...own, historical: true } : own} now={now} kind={mitigation.action_type === "blackhole" ? "blackhole" : "flowspec"} level={level} /> : null}
       <RuleTimeline mitigation={mitigation} now={now} level={level} />
     </>
   )

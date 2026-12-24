@@ -324,7 +324,9 @@ the controller upgrade.
   `attack.rules` lists up to 20 live rules. `prefixd_open_attacks` counts
   attacks by coverage. `attack.unprotected` warns about attacks without a live
   rule, partial refusals and unknown coverage, independently of ending
-  warnings.
+  warnings. It stays silent while a confirmed [scrubber
+  diversion](docs/how-to/alerting.md#open-attacks-without-a-rule) covers the
+  attack, and warns when that diversion ends first.
 - **[See when a rule will stop](docs/reference/api.md#get-event).** Report and
   rule details explain when automatic protection ends and what action remains
   possible. `prefixdctl events show` and the event API expose
@@ -412,7 +414,9 @@ the controller upgrade.
 - **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).** `prefixdctl
   inventory import netbox` previews tagged customers, prefixes, services and
   assets. Use `--output` to replace the file. Exit 13 holds changes for review
-  without writing.
+  without writing. Move customers when they have [no live
+  rule](docs/how-to/netbox.md#moving-from-a-hand-written-file). A new customer
+  ID withdraws enforced network rules and stops the renewal of host rules.
 - **Find pending withdrawals.** Filter with `status=withdrawing`. List and
   detail responses include `withdrawal_pending`; Operators and Admins can see
   the requester and reason. Health detail gives the backlog and oldest age. A
@@ -513,6 +517,9 @@ the controller upgrade.
   outgoing rate for outgoing attacks and both directions in the details.
   Report CSV exports append `action`, `direction`, `outgoing_bps` and
   `outgoing_pps`. Changes exports append `victim_ip` and `reason`.
+- **Attacks lists every attack by default.** The states are now "Waits for
+  reports", "Rule added" and "No new rule" instead of Open, Resolved and
+  Expired. API values and links stay the same.
 - **The Rules list opens on active and withdrawing rules**. Select up to 100
   rules to withdraw together. The confirmation names the address for a single
   withdrawal. The rule timeline separates the request from completion,
@@ -639,6 +646,14 @@ the controller upgrade.
   ban waits for an earlier unban at the same address. An outgoing unban
   cancels only waiting outgoing bans. Large dumps no longer exceed the
   command-line limit or truncate source port counts.
+- **Only the stored safelist decides about live rules.** An entry deleted
+  through the API but still in `prefixd.yaml` refused extensions and source-only
+  VPN rules and stopped automatic renewal. The other way round, a new ban still
+  extended the live rule of a single address on the safelist. A ban that would
+  otherwise add or extend a rule there is now refused as `safelisted`, and the
+  live rule ends at its deadline. A restart, or the first takeover by a standby
+  that started after the deletion, imports the file again: remove the entry from
+  every file and restart such standbys.
 - **A standby no longer changes the active safelist at startup.** At first
   takeover it skips entries deleted since it started. Deletion now requires
   the active controller and an audit record. A lost commit reply prompts a
@@ -662,6 +677,9 @@ the controller upgrade.
   a burst of rule messages, the dashboard refreshes each feed once at a time
   and reads the last change again. A failed lookup of related rules no longer
   looks like an empty list.
+- **The dashboard no longer repeats old speaker evidence.** While the speaker
+  does not answer, rules read "Not confirmed" with the time of the last read.
+  Paused automation stays visible beside other warnings.
 - **Failed session checks no longer force sign-in.** A failed sign-out leaves
   the session visible and offers a retry. Login errors explain invalid
   credentials, an unavailable controller or disabled password login instead of

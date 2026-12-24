@@ -220,6 +220,8 @@ async fn source_only_extension_keeps_short_ceiling_and_rechecks_source_safelist(
         .get_mut("V4")
         .unwrap()
         .allow_source_only = true;
+    // In the file, but no longer stored: it refuses neither creation nor extension.
+    settings.safelist.prefixes = vec!["198.51.100.0/25".into()];
     let app = create_test_router(state(settings, repo.clone(), speaker));
     let admitted = post(
         &app,
@@ -295,7 +297,9 @@ async fn source_only_policy_refusals_use_documented_statuses() {
         .get_mut("V4")
         .unwrap()
         .allow_source_only = true;
-    configured.safelist.prefixes = vec!["198.51.100.0/25".into()];
+    repo.insert_safelist("198.51.100.0/25", "operator", None)
+        .await
+        .unwrap();
     let app = create_test_router(state(configured, repo, speaker));
     post(
         &app,

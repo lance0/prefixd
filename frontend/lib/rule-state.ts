@@ -127,9 +127,24 @@ export function currentSpeaker(context: RuleStateContext): SpeakerInventoryEvide
   return { ...speaker, covers: speakerReadIsOld(context) ? () => false : coversRule }
 }
 
+/**
+ * Whether the speaker did not answer when it was last asked. Until it does, nothing
+ * that was read before says what it holds or exports now.
+ */
+export function speakerIsSilent({ speakerEvidence: { failedLast }, health }: Pick<RuleStateContext, "speakerEvidence" | "health">): boolean {
+  return failedLast === true || health?.gobgp.status === "error"
+}
+
 /** Whether the speaker holds the rule. */
 export function seenInSpeaker(mitigation: Mitigation, context: RuleStateContext) {
-  return speakerEvidence(mitigation, currentSpeaker(context), context.speakerEvidence.controllerPop)
+  const { controllerPop } = context.speakerEvidence
+  const seen = speakerEvidence(mitigation, currentSpeaker(context), controllerPop)
+  const isUnsupported = mitigation.export_evidence?.status === "unsupported"
+
+  // A blackhole is in no list of the speaker, only in the export read, which is from before then.
+  // Which location answers is not known after a failed health read, and that makes the export read no newer.
+  return mitigation.action_type === "blackhole" && (!controllerPop || mitigation.pop === controllerPop) && !isUnsupported
+    && exportIsEarlier(mitigation, context) ? "unknown" : seen
 }
 
 type NotChecked = { id: "unsupported" | "other_location" | "blackhole"; why: string }
@@ -159,31 +174,31 @@ function exportSummary(mitigation: Mitigation, health: HealthResponse | undefine
   return mitigation.action_type === "blackhole" ? health?.speaker?.blackhole_exports : health?.speaker?.flowspec_exports
 }
 
-/** Health and detail refresh separately. A retained warning invalidates even a cached detail. */
-export function exportIsEarlier(mitigation: Mitigation, health: HealthResponse | undefined): boolean {
-  const summary = exportSummary(mitigation, health)
-  if (!summary) return false
-  if (summary.historical) return true
-  if (!summary.errors) return false
-
-  return summary.errors >= ("rules" in summary ? summary.rules : summary.blackholes)
-    || summary.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id && rule.retained)
+/** Complete failure also invalidates cached successes, which have no entry in unexported. */
+export function exportReadFailed(summary: { errors: number; rules?: number; blackholes?: number } | undefined): boolean {
+  return summary !== undefined && summary.errors > 0 && summary.errors >= (summary.rules ?? summary.blackholes ?? 0)
 }
 
-function isUnexported(mitigation: Mitigation, health: HealthResponse | undefined): boolean {
-  const own = mitigation.export_evidence
-  const summary = exportSummary(mitigation, health)
-  if (summary?.historical || own?.historical || own?.status === "error") return false
+/** Health and rule detail refresh separately. A retained warning invalidates cached detail. */
+export function exportIsEarlier(mitigation: Mitigation, context: Pick<RuleStateContext, "speakerEvidence" | "health">): boolean {
+  const summary = exportSummary(mitigation, context.health)
+  return speakerIsSilent(context) || summary?.historical === true || exportReadFailed(summary)
+    || Boolean(summary?.errors && summary.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id && rule.retained))
+}
 
-  const listed = summary?.unexported.find((rule) => rule.mitigation_id === mitigation.mitigation_id)
+function isUnexported(mitigation: Mitigation, context: RuleStateContext): boolean {
+  if (exportIsEarlier(mitigation, context)) return false
+
+  const listed = exportSummary(mitigation, context.health)?.unexported.find((rule) => rule.mitigation_id === mitigation.mitigation_id)
   if (listed) return listed.retained === false
 
-  return own?.status === "observed" && Boolean(own.warning) && !exportIsEarlier(mitigation, health)
+  const own = mitigation.export_evidence
+  return own?.status === "observed" && !own.historical && Boolean(own.warning)
 }
 
 /** States from the speaker and export reads, for a live enforced rule that should be in the speaker now. */
 function evidenceStates(mitigation: Mitigation, context: RuleStateContext): RuleState[] {
-  const { health, now, formatTime } = context
+  const { now, formatTime } = context
   const seen = seenInSpeaker(mitigation, context)
   const readAt = evidenceReadAt(mitigation, context)
   const found: RuleState[] = []
@@ -200,7 +215,7 @@ function evidenceStates(mitigation: Mitigation, context: RuleStateContext): Rule
     })
   }
 
-  if (isUnexported(mitigation, health)) {
+  if (isUnexported(mitigation, context)) {
     found.push({
       id: "not_exported", group: "needs_you", line: "broken",
       problem: "Not exported to any peer.",
@@ -218,8 +233,8 @@ function evidenceStates(mitigation: Mitigation, context: RuleStateContext): Rule
     unconfirmed("checking", null, `Checking the speaker. Added ${durationWords(now - Date.parse(mitigation.created_at))} ago.`)
   } else if (seen === "unknown") {
     unconfirmed("speaker_unreadable", "The speaker could not be read.", sentences(
+      `Whether it ${exportIsEarlier(mitigation, context) || mitigation.export_evidence?.status === "error" ? "holds or exports" : "holds"} this rule is not known.`,
       readAt === null ? "No earlier read is known." : `Last read ${formatTime(readAt)}.`,
-      "The rule may still be active.",
     ))
   } else if (seen === "not_reported") {
     const { id, why } = notChecked(mitigation, context)
@@ -331,7 +346,7 @@ export function heldNote(health: HealthResponse | undefined, healthIsCurrent: bo
     return { text: "This speaker does not report exports. Routers do not report whether they apply a rule.", uncertain: false }
   }
 
-  if (!healthIsCurrent || !exports || exports.historical || exports.errors > 0) {
+  if (!healthIsCurrent || !exports || exports.historical || exports.errors > 0 || health?.gobgp.status === "error") {
     return { text: "Export state could not be read.", uncertain: true }
   }
 
