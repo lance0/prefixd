@@ -376,8 +376,14 @@ async function checkLargeText(signedIn: BrowserContext, ruleId: string): Promise
   assert(response.ok(), `reading a report failed with ${response.status()}`)
   // SAFETY: this is the list of reports. Without one its details are not measured.
   const [newest] = (await response.json() as EventsResponse).events
-  // The pages of one rule and one group are left out until their facts fit. The details beside the list show the same parts.
-  const paths = [...ALL_PAGES.map(({ href }) => href), LIVE.href, `/mitigations?id=${ruleId}`, ...(newest ? [`/events?id=${newest.event_id}`] : [])]
+  const groups = await signedIn.request.get(`${api}/signal-groups?limit=1`)
+  assert(groups.ok(), `reading an attack failed with ${groups.status()}`)
+  // SAFETY: the isolated withdrawal fixture has rules but no detector reports or groups.
+  const [group] = (await groups.json() as SignalGroupsResponse).groups
+  const paths = [...ALL_PAGES.map(({ href }) => href), LIVE.href, `/mitigations?id=${ruleId}`, `/mitigations/${ruleId}`]
+
+  if (newest) paths.push(`/events?id=${newest.event_id}`)
+  if (group) paths.push(`/correlation/groups/${group.group_id}`)
   const page = await signedIn.newPage()
   await page.setViewportSize({ width: 390, height: 844 })
 
@@ -385,6 +391,7 @@ async function checkLargeText(signedIn: BrowserContext, ruleId: string): Promise
     await open(page, path, true)
 
     if (path.includes("?id=")) await page.getByRole("dialog").waitFor({ timeout })
+    if (path.startsWith("/mitigations/") || path.startsWith("/correlation/groups/")) await page.locator("main dt").first().waitFor({ timeout })
     // Every size would go through a transition of its own, one element after the other.
     await page.addStyleTag({ content: "* { transition: none !important }" })
     report(path, 390, await page.evaluate(() => {

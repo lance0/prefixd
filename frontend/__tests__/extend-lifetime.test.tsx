@@ -58,6 +58,32 @@ describe("operator lifetime extension", () => {
     expect(await screen.findByLabelText("Remaining lifetime (seconds)")).toHaveAttribute("max", "60")
   })
 
+  it.each([null, 3600])("rejects a source-only rule at the limit of its scope (limit for all rules: %s)", async (limit) => {
+    signIn(controller, "credentials", operatorResponse("operator"))
+    controller.route("GET", "/v1/config/settings", () => json({ settings: {
+      pop: "test-pop", mode: "enforced",
+      timers: { min_ttl_seconds: 30, max_ttl_seconds: 1800 },
+      guardrails: { max_lifetime_seconds: limit },
+      bgp: { vpn_scopes: { TRANSIT: {
+        family: "ipv4", rd: "64500:40", route_targets: ["64500:777"],
+        allow_source_only: true, min_source_prefix_length: 24,
+        max_source_only_ttl_seconds: 600, max_source_only_active: 10,
+      } } },
+    }, loaded_at: new Date(now).toISOString() }))
+    renderApp(<ExtendLifetimeDialog mitigation={{
+      ...mitigation,
+      customer_id: null,
+      victim_ip: "any",
+      dst_prefix: "",
+      src_prefix: "198.51.100.0/24",
+      vpn_scope: { name: "TRANSIT", identity: { family: "ipv4", rd: "64500:40" }, route_targets: ["64500:777"] },
+      created_at: new Date(now - 300_000).toISOString(),
+      expires_at: new Date(now + 300_000).toISOString(),
+    }} now={now} onUpdated={vi.fn(async () => {})} />)
+    expect(await screen.findByText("This rule has reached its lifetime limit.")).toBeVisible()
+    expect(screen.getByRole("button", { name: "Extend lifetime" })).toHaveAttribute("aria-disabled", "true")
+  })
+
   it("rejects a source-only rule whose VPN scope has no policy", async () => {
     setup("operator", {
       customer_id: null,

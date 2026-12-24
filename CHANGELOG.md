@@ -389,6 +389,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[See which rules end first](docs/reference/api.md#open-attacks).**
   Report details link to the first 20 live rules of an attack and show each
   action and deadline. `GET /v1/events` returns them in `attack.rules`.
+- **See when protection stops by itself.** Report details and the details of a
+  rule show until when prefixd extends each live rule of an open attack, or why
+  it does not and what to do. A stop within 15 minutes stands out in report
+  details. The alert settings offer `attack.ending`.
 - **[Check when a detector last called in](docs/reference/configuration.md#detector-heartbeats).**
   Opt in per source and send `POST /v1/detectors/heartbeat` with an ingest
   token. Set the longest gap on Detectors and see the last heartbeat beside

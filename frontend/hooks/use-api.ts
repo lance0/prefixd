@@ -229,6 +229,11 @@ export function useEvents(params?: Parameters<typeof api.getEvents>[0] | null) {
   return useOwnRead(key, () => api.getEvents(params ?? undefined), refreshInterval(params?.limit ?? 0))
 }
 
+/** For the one report or rule that is open, never for a row of a list. */
+export function useEvent(id: string | null) {
+  return useOwnRead(id ? ["event", id] : null, id ? () => api.getEvent(id) : null)
+}
+
 /** It is written with the report, so it is read once. */
 export function useObservedRules(eventId: string) {
   return useSWR(["observed-rules", eventId], async () => (await api.getObservedRules({ event_id: eventId })).observations, { revalidateOnFocus: false })
