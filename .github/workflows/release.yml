@@ -118,10 +118,18 @@ jobs:
             elif git rev-parse --verify --quiet "$sha^" >/dev/null &&
               [ "$(cargo_version "$sha^")" = "$version" ]; then
               skip="$sha did not change the Cargo.toml version"
-            elif ! git show "$sha:CHANGELOG.md" >"$RUNNER_TEMP/CHANGELOG.md" ||
-              ! scripts/release-notes.py "$version" "$RUNNER_TEMP/CHANGELOG.md" >/dev/null 2>&1; then
-              skip="CHANGELOG.md has no dated, nonempty ## [$version] section"
-              echo "::warning::not tagging $tag: $skip"
+            else
+              git show "$sha:CHANGELOG.md" >"$RUNNER_TEMP/CHANGELOG.md"
+              scripts/release-notes.py "$version" "$RUNNER_TEMP/CHANGELOG.md" \
+                >/dev/null 2>"$RUNNER_TEMP/notes-error" || {
+                status=$?
+                if [ "$status" -ne 3 ]; then
+                  cat "$RUNNER_TEMP/notes-error" >&2
+                  exit "$status"
+                fi
+                skip="CHANGELOG.md has no dated, nonempty ## [$version] section"
+                echo "::warning::not tagging $tag: $skip"
+              }
             fi
             if [ -n "$skip" ]; then
               echo "No release: $skip."

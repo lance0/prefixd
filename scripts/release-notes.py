@@ -3,12 +3,15 @@
 
 Usage:
   scripts/release-notes.py X.Y.Z [CHANGELOG.md]
+  scripts/release-notes.py --preview X.Y.Z
   scripts/release-notes.py --tag-info vX.Y.Z
   scripts/release-notes.py --selftest
 
 Fails unless CHANGELOG.md has a dated, nonempty `## [X.Y.Z] - YYYY-MM-DD`
 section. The heading line is dropped because the release page shows the
 version; a summary paragraph before the first `###` group is kept.
+Exit 3 means no dated, nonempty section. Oversized notes fail with exit 1.
+--preview includes the character count before the body.
 
 --tag-info reads the local tag list and prints a GITHUB_OUTPUT line,
 `previous=` the newest final release tag older than vX.Y.Z (empty when there
@@ -41,10 +44,17 @@ INLINE_LINK = re.compile(r"(\]\()([^)\s]+)")
 REF_DEF = re.compile(r"^(\s{0,3}\[[^\]]+\]:\s+)(\S+)")
 SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 DEFAULT_REPO = "lance0/prefixd"
+# Reserve 5,000 of GitHub's 125,000 characters for release.yml's artifact
+# list, image digests, manifest link, checksums and comparison link.
+MAX_CHARS = 120_000
 TAG = re.compile(r"v(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?")
 
 
 class NotesError(Exception):
+    pass
+
+
+class NoSection(NotesError):
     pass
 
 
@@ -56,11 +66,11 @@ def extract(changelog: str, version: str) -> str:
             if not re.fullmatch(
                 rf"## \[{re.escape(version)}\] - \d{{4}}-\d{{2}}-\d{{2}}", line.rstrip()
             ):
-                raise NotesError(f"heading must read '## [{version}] - YYYY-MM-DD': {line!r}")
+                raise NoSection(f"heading must read '## [{version}] - YYYY-MM-DD': {line!r}")
             start = i + 1
             break
     if start is None:
-        raise NotesError(f"no '## [{version}]' section in CHANGELOG.md")
+        raise NoSection(f"no '## [{version}]' section in CHANGELOG.md")
     body = []
     for line in lines[start:]:
         if line.startswith("## "):
@@ -68,7 +78,7 @@ def extract(changelog: str, version: str) -> str:
         body.append(line)
     text = "\n".join(body).strip("\n")
     if not text.strip():
-        raise NotesError(f"'## [{version}]' section is empty")
+        raise NoSection(f"'## [{version}]' section is empty")
     return text + "\n"
 
 
@@ -134,7 +144,13 @@ def absolutize(text: str, repo: str, tag: str) -> str:
 
 
 def notes(changelog: str, version: str, repo: str = DEFAULT_REPO) -> str:
-    return reflow(absolutize(extract(changelog, version), repo, f"v{version}"))
+    body = reflow(absolutize(extract(changelog, version), repo, f"v{version}"))
+    if len(body) > MAX_CHARS:
+        raise NotesError(
+            f"Release notes for {version} contain {len(body):,} characters "
+            f"(limit {MAX_CHARS:,}). Shorten the CHANGELOG section before tagging."
+        )
+    return body
 
 
 def tag_info(tag: str, tags: list[str]) -> str:
@@ -244,6 +260,19 @@ keep
     got = notes(links, "1.3.0", "o/r")
     assert got == want, f"link mismatch:\n{got}"
     assert notes(changelog, "1.1.0") == "- Older entry.\n"
+    header = "## [1.3.0] - 2026-11-15\n"
+    link = "[guide](docs/a.md)"
+    expanded = f"[guide]({base}/docs/a.md)\n"
+    padding = "é" * (120_000 - len(expanded))
+    assert notes(header + padding + link, "1.3.0", "o/r") == padding + expanded
+    try:
+        notes(header + padding + "x" + link, "1.3.0", "o/r")
+    except NoSection:
+        raise AssertionError("oversized notes must fail the release, not skip it") from None
+    except NotesError as e:
+        assert "120,001" in str(e) and "120,000" in str(e)
+    else:
+        raise AssertionError("accepted oversized notes after link expansion")
     for bad, version in [
         (changelog, "9.9.9"),
         ("## [2.0.0]\n\n- x\n", "2.0.0"),
@@ -252,7 +281,7 @@ keep
     ]:
         try:
             notes(bad, version)
-        except NotesError:
+        except NoSection:
             continue
         raise AssertionError(f"expected failure for {version!r}")
     # A version must not match by prefix: 1.2.0 must not select 1.2.0-rc.1.
@@ -294,6 +323,9 @@ def main(argv: list[str]) -> int:
             return 1
         print(f"previous={previous}")
         return 0
+    preview = argv[:1] == ["--preview"]
+    if preview:
+        argv = argv[1:]
     if len(argv) not in (1, 2):
         print(__doc__, file=sys.stderr)
         return 2
@@ -302,10 +334,16 @@ def main(argv: list[str]) -> int:
         changelog = f.read()
     try:
         repo = os.environ.get("GITHUB_REPOSITORY") or DEFAULT_REPO
-        sys.stdout.write(notes(changelog, argv[0], repo))
+        body = notes(changelog, argv[0], repo)
+    except NoSection as e:
+        print(f"::error file={path}::{e}", file=sys.stderr)
+        return 3
     except NotesError as e:
         print(f"::error file={path}::{e}", file=sys.stderr)
         return 1
+    if preview:
+        print(f"Release notes: {len(body):,} of {MAX_CHARS:,} characters")
+    sys.stdout.write(body)
     return 0
 
 
