@@ -4784,9 +4784,11 @@ prefixdctl migrations
 ### v0.30.0 → 0.31.0
 
 Follow the [upgrade checklist](#upgrade-checklist) in order; it links to every
-step. rustbgpd v0.88.0 remains the minimum. Keep the speaker running and stop
-every controller that shares the database: migrations 029 to 039 are
-[one-way](#schema-029-is-one-way), and going back needs the final backup.
+step. Keep the speaker running and stop every controller that shares the
+database: migrations 029 to 039 are [one-way](#schema-029-is-one-way), and going
+back needs the final backup. rustbgpd v0.88.0 remains the minimum. Compose now
+pins v0.90.0: [move the speaker](#move-rustbgpd-to-0900) afterward, as a
+separate step.
 See [changes in 0.31.0](#changes-in-0310) for the details by topic.
 
 ### v0.29.1 → 0.30.0

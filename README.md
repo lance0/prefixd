@@ -41,7 +41,7 @@ FlowSpec rule active while its attack is still reported, warns before
 protection ends and brings a new dashboard. The upgrade is one-way and needs a
 short stop of every controller that shares a database: follow the
 [0.30.0 → 0.31.0 upgrade guide](docs/how-to/upgrading.md#v0300--0310). rustbgpd
-v0.88.0 is the minimum; Compose pins v0.89.1.
+v0.88.0 is the minimum; Compose pins v0.90.0.
 
 ## Choose your path
 
