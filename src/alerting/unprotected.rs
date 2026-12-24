@@ -1,5 +1,6 @@
 use super::{Alert, AlertEventType, AlertSeverity, AlertingService};
 use crate::domain::{AttackCoverage, AttackRow};
+use crate::scrubber::DiversionStatus;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -16,7 +17,35 @@ const QUIET: Duration = Duration::from_secs(300);
 const MESSAGES_PER_PASS: usize = 8;
 const LISTED: usize = 10;
 /// Slack refuses a text over 3,000 characters. This leaves room for the ending.
-const LIST_BYTES: usize = 2700;
+const LIST_BYTES: usize = 2550;
+
+/// What an outstanding scrubber diversion for its victim means for an open attack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Diverted {
+    /// It is announced and matches the attack.
+    All,
+    /// It is announced, but the attack can have traffic that it does not match.
+    Part,
+    /// It protects nothing now.
+    Not(DiversionStatus),
+}
+
+impl Diverted {
+    pub(crate) fn announced(self) -> bool {
+        !matches!(self, Self::Not(_))
+    }
+
+    fn note(self) -> &'static str {
+        match self {
+            Self::All | Self::Part => "; a scrubber diversion covers only part of its traffic",
+            Self::Not(DiversionStatus::Pending) => "; its scrubber diversion is not confirmed yet",
+            Self::Not(DiversionStatus::Withdrawing) => {
+                "; its scrubber diversion is being withdrawn"
+            }
+            Self::Not(_) => "; its scrubber diversion is no longer confirmed",
+        }
+    }
+}
 
 /// The attacks already in a message, for one tenure of the fence. It follows the
 /// open attacks and has no cap of its own.
@@ -24,25 +53,32 @@ const LIST_BYTES: usize = 2700;
 pub(crate) struct UnprotectedWindow {
     /// An attack that had a live rule is new again once it has none.
     told: HashSet<(Uuid, bool)>,
+    /// Those with an announced diversion in the last pass that could read them.
+    announced: HashSet<Uuid>,
     sent: HashMap<Option<String>, Instant>,
 }
 
 impl UnprotectedWindow {
-    /// Called only after a complete pass.
+    /// Called only after a complete pass. `diverted` is `None` when the diversions
+    /// could not be read: then no attack is left out.
     pub(crate) fn notify(
         &mut self,
         alerting: &Arc<AlertingService>,
         pop: &str,
         dry_run: bool,
         customers: HashMap<Option<String>, Vec<AttackRow>>,
+        diverted: Option<HashMap<Uuid, Diverted>>,
     ) {
         // An attack counts as told once a destination took the message into its
         // queue. Otherwise the next pass tries again.
         if !alerting.has_any_recipient(&AlertEventType::AttackUnprotected) {
             return;
         }
-        for (customer, attacks) in self.due(customers) {
-            let alert = warning(pop, customer.as_deref(), &attacks).mark_dry_run(dry_run);
+        let due = self.due(customers, diverted.as_ref());
+        let diverted = diverted.unwrap_or_default();
+        for (customer, attacks) in due {
+            let alert =
+                warning(pop, customer.as_deref(), &attacks, &diverted).mark_dry_run(dry_run);
             if alerting.notify(alert) {
                 self.mark(customer, &attacks);
             }
@@ -52,10 +88,23 @@ impl UnprotectedWindow {
     fn due(
         &mut self,
         mut customers: HashMap<Option<String>, Vec<AttackRow>>,
+        diverted: Option<&HashMap<Uuid, Diverted>>,
     ) -> Vec<(Option<String>, Vec<AttackRow>)> {
         let at = Instant::now();
         self.sent.retain(|_, sent| at.duration_since(*sent) < QUIET);
 
+        if let Some(diverted) = diverted {
+            let announced: HashSet<_> = (diverted.iter())
+                .filter(|(_, diverted)| diverted.announced())
+                .map(|(id, _)| *id)
+                .collect();
+            // An attack that loses its diversion is new again.
+            let before = std::mem::replace(&mut self.announced, announced);
+            (self.told).retain(|(id, _)| !before.contains(id) || self.announced.contains(id));
+            for attacks in customers.values_mut() {
+                attacks.retain(|attack| diverted.get(&attack.event_id) != Some(&Diverted::All));
+            }
+        }
         if !self.told.is_empty() {
             let current: HashSet<_> = customers.values().flatten().map(key).collect();
             self.told.retain(|key| current.contains(key));
@@ -87,7 +136,12 @@ fn urgency(attack: &AttackRow) -> (Timestamp, Uuid) {
     (attack.ingested_at, attack.event_id)
 }
 
-fn warning(pop: &str, customer: Option<&str>, attacks: &[AttackRow]) -> Alert {
+fn warning(
+    pop: &str,
+    customer: Option<&str>,
+    attacks: &[AttackRow],
+    diverted: &HashMap<Uuid, Diverted>,
+) -> Alert {
     let mut message = format!(
         "{} open attack{} at {pop} without a complete set of rules, for {}.",
         attacks.len(),
@@ -100,12 +154,13 @@ fn warning(pop: &str, customer: Option<&str>, attacks: &[AttackRow]) -> Alert {
     let mut listed = 0;
     for attack in attacks.iter().take(LISTED) {
         let line = format!(
-            "\n{} {} from {}, since {}: {}",
+            "\n{} {} from {}, since {}: {}{}",
             attack.victim_ip,
             clip(&attack.vector),
             clip(&attack.source),
             utc(attack.ingested_at),
-            problem(attack)
+            problem(attack),
+            (diverted.get(&attack.event_id)).map_or("", |diverted| diverted.note())
         );
         if message.len() + line.len() > LIST_BYTES {
             break;
@@ -119,6 +174,11 @@ fn warning(pop: &str, customer: Option<&str>, attacks: &[AttackRow]) -> Alert {
     message.push_str(
         "\nprefixd creates no rule for these by itself. Check the open attacks on the Reports page and create a manual mitigation where one is still needed.",
     );
+    if attacks.iter().any(|a| diverted.contains_key(&a.event_id)) {
+        message.push_str(
+            "\nAn address with a scrubber diversion gets no other rule until the diversion is withdrawn. Check the Scrubbers page.",
+        );
+    }
     let hash = Sha256::new()
         .chain_update(pop)
         .chain_update([0, u8::from(customer.is_some())])
@@ -193,7 +253,12 @@ mod tests {
     fn the_longest_message_fits_every_destination() {
         let long = "\u{20ac}".repeat(300);
         let attacks: Vec<_> = (0..60).map(|index| attack(index, &long)).collect();
-        let alert = warning("iad1", Some(&long), &attacks);
+        let diverted = (attacks.iter())
+            .map(|attack| (attack.event_id, Diverted::Part))
+            .collect();
+        let alert = warning("iad1", Some(&long), &attacks, &diverted);
+        assert!(alert.message.contains("covers only part of its traffic"));
+        assert!(alert.message.ends_with("Check the Scrubbers page."));
         assert!(alert.message.contains("\n203.0.113.0 "));
         assert!(alert.message.contains(" more.\nprefixd creates no rule"));
         let slack = crate::alerting::slack::build_payload(&alert, None).to_string();
@@ -206,7 +271,8 @@ mod tests {
         assert_eq!(opsgenie["details"]["customer_id"], long);
 
         let short: Vec<_> = (0..12).map(|index| attack(index, "udp_flood")).collect();
-        let alert = warning("iad1", None, &short);
+        let alert = warning("iad1", None, &short, &HashMap::new());
+        assert!(!alert.message.contains("scrubber"));
         assert!(
             alert
                 .message
@@ -219,7 +285,15 @@ mod tests {
     impl UnprotectedWindow {
         /// The messages of one pass, all taken by a destination.
         fn tell(&mut self, customers: HashMap<Option<String>, Vec<AttackRow>>) -> usize {
-            let due = self.due(customers);
+            self.tell_diverted(customers, None)
+        }
+
+        fn tell_diverted(
+            &mut self,
+            customers: HashMap<Option<String>, Vec<AttackRow>>,
+            diverted: Option<&HashMap<Uuid, Diverted>>,
+        ) -> usize {
+            let due = self.due(customers, diverted);
             for (customer, attacks) in &due {
                 self.mark(customer.clone(), attacks);
             }
@@ -254,7 +328,7 @@ mod tests {
         let mut window = UnprotectedWindow::default();
         let mut pass = || {
             let customers = HashMap::from([(None, vec![attack(1, "x")])]);
-            window.notify(&alerting, "iad1", false, customers);
+            window.notify(&alerting, "iad1", false, customers, None);
             std::mem::take(&mut *alerting.lock_notified()).len()
         };
         let (first, second) = (fill(0), fill(1));
@@ -284,5 +358,62 @@ mod tests {
         assert_eq!(window.tell(one(0)), 1);
         tokio::time::advance(QUIET).await;
         assert_eq!(window.tell(one(0)), 0);
+    }
+
+    /// Each step is one pass more than five minutes after the last one.
+    #[tokio::test(start_paused = true)]
+    async fn an_attack_is_told_again_when_it_loses_its_diversion() {
+        use DiversionStatus::{Active, Pending, Withdrawing};
+        let id = attack(1, "x").event_id;
+        for (steps, name) in [
+            (
+                vec![
+                    (Some(Some(Diverted::All)), 0),
+                    (Some(Some(Diverted::Not(Withdrawing))), 1),
+                    (Some(None), 0),
+                ],
+                "covered from the start",
+            ),
+            (
+                vec![
+                    (Some(None), 1),
+                    (Some(Some(Diverted::Not(Pending))), 0),
+                    (Some(Some(Diverted::All)), 0),
+                    (Some(Some(Diverted::Not(Active))), 1),
+                    (Some(Some(Diverted::Not(Withdrawing))), 0),
+                ],
+                "diverted after the alert",
+            ),
+            (
+                vec![
+                    (Some(Some(Diverted::Part)), 1),
+                    (Some(Some(Diverted::Part)), 0),
+                    (None, 0),
+                    (Some(Some(Diverted::Part)), 0),
+                    (Some(None), 1),
+                    (Some(None), 0),
+                ],
+                "partly covered",
+            ),
+            (
+                vec![
+                    (Some(Some(Diverted::All)), 0),
+                    (None, 1),
+                    (Some(Some(Diverted::All)), 0),
+                    (Some(None), 1),
+                ],
+                "one failed read",
+            ),
+        ] {
+            let mut window = UnprotectedWindow::default();
+            for (step, (read, expected)) in steps.into_iter().enumerate() {
+                tokio::time::advance(QUIET).await;
+                let diverted =
+                    read.map(|state| state.map(|state| (id, state)).into_iter().collect());
+                let customers = HashMap::from([(None, vec![attack(1, "x")])]);
+                let told = window.tell_diverted(customers, diverted.as_ref());
+                assert_eq!(told, expected, "{name}, step {step}");
+            }
+        }
     }
 }

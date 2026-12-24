@@ -9,6 +9,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use tokio::time::{Instant, MissedTickBehavior};
 
+mod diverted;
 mod ending;
 use super::operations::publish;
 use crate::alerting::UnprotectedWindow;
@@ -227,9 +228,20 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut AttackWindow) -> Vec<A
         None
     };
     let mut customers: HashMap<_, Vec<_>> = HashMap::new();
+    let mut diverted = None;
     if unprotected {
+        let rows: Vec<_> = (rows.into_iter())
+            .filter(AttackRow::needs_attention)
+            .collect();
+        diverted = match diverted::read(state, turn, &rows).await {
+            Ok(diverted) => Some(diverted),
+            Err(error) => {
+                tracing::warn!(%error, "scrubber diversions could not be read; open attacks alert as if there were none");
+                None
+            }
+        };
         let inventory = state.inventory.read().await;
-        for row in rows.into_iter().filter(AttackRow::needs_attention) {
+        for row in rows {
             let customer = crate::domain::parse_flowspec_destination(&row.victim_ip)
                 .ok()
                 .and_then(|destination| {
@@ -246,6 +258,7 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut AttackWindow) -> Vec<A
             &state.settings.pop,
             state.is_dry_run(),
             customers,
+            diverted,
         );
         if let Some(warnings) = warnings {
             window.ending.notify(

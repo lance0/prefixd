@@ -12,7 +12,7 @@ mod timestamp_tests;
 mod unprotected;
 
 pub(crate) use ending::{EndingWarning, EndingWindow};
-pub(crate) use unprotected::UnprotectedWindow;
+pub(crate) use unprotected::{Diverted, UnprotectedWindow};
 
 use crate::domain::{AttackEvent, Mitigation, WithdrawalRequest};
 use crate::observability::{ActorType, CreationActor};
