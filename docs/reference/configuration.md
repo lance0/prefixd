@@ -1053,9 +1053,11 @@ grant still authorizes reports. Use distinct source names and grants for
 independent monitors. A second sender with the same name can mask silence.
 
 Leave traffic monitoring off on quiet feeds. Changing the interval preserves
-receipts. Turning traffic monitoring off drops only traffic evidence. Remove
-both settings and reload to retire a watch. Restoring it starts a new wait.
-A restart, takeover or failed token-store lookup clears local evidence.
+receipts, but a longer one does not end an open fault: that needs a new
+heartbeat or new progress. Turning traffic monitoring off drops only traffic
+evidence. Remove both settings and reload to retire a watch. Restoring it starts a new wait.
+A restart, takeover or failed token-store lookup clears local evidence. A
+heartbeat's lookup fails if it takes longer than one second.
 After a failure, prefixd checks the token store every five seconds and starts
 the wait when a read succeeds. Automation pause leaves watches running.
 

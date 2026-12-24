@@ -100,16 +100,18 @@ liveness-only beat clears an existing traffic fault.
 Start the clock on becoming active or enabling a watch, even if no beat
 ever arrives. Show fresh evidence at once, but allow a full interval before
 opening either fault. At the limit a gap is overdue. Changing the interval
-keeps the evidence and applies the new limit. For maintenance remove the
-interval, and `heartbeat_traffic` with it, or the whole source, and reload.
+keeps the evidence and applies the new limit. After a fault only a beat, or
+progress, newer than the change ends it: a longer interval alone is no
+recovery. For maintenance remove the interval, and `heartbeat_traffic` with it, or the whole source, and reload.
 Restoring the watch starts over. Turning off traffic monitoring retires only
 the traffic check.
 
 Standby returns `503`. Fence loss discards samples; reject late results from
 the old [tenure](042-controller-fence.md) or a retired watch. While token
 checks are unavailable, return `503`, reset all watches to waiting and try
-one bounded token lookup per five-second check. Restart the interval when
-the store answers, even if no detector returns. Rejection of a revoked token
+one bounded token lookup per five-second check. A beat's lookup that takes
+longer than one second is unavailable too, even if the sender has
+disconnected. Restart the interval when the store answers, even if no detector returns. Rejection of a revoked token
 is an answer, not an outage. Wall-clock jumps do not age receipts.
 
 A restart can delay detection by a full interval plus one check. More frequent
@@ -156,8 +158,11 @@ Incident clarification: a removed check retires its source, and the cause clears
 after the hold. That proves nothing about the detector, so `operations.recovered`
 then says that its recovery is not confirmed. The alert takes sources and
 limits from the check that made the change; other members or ages of the same
-cause send nothing. An adopted cause names no source. While a watch waits or
-is blind, health reports the incident check as `not_confirmed`.
+cause send nothing. An adopted cause names no source, and its recovery says
+that the failed detector is not known after a restart. While the source is
+unknown, any check removed during the fault counts as retired. Health reports
+`detector_waiting` if waiting watches are all that is missing, and
+`not_confirmed` while token checks are unavailable.
 
 ## Alternatives
 

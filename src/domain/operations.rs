@@ -30,6 +30,9 @@ pub struct DetectorNews {
     /// A source stopped counting because its check was removed from the
     /// settings. That says nothing about the detector.
     pub is_check_removed: bool,
+    /// The incident was adopted with a detector cause. The stored row does not
+    /// say which detector failed.
+    pub is_source_unknown: bool,
 }
 
 impl DetectorNews {
@@ -81,6 +84,18 @@ impl DetectorNews {
             };
             text += "; ";
             text += check;
+        }
+        text
+    }
+
+    /// What the recovery of an incident does not prove about the detectors.
+    pub fn recovered_text(&self) -> String {
+        let mut text = String::new();
+        if self.is_source_unknown {
+            text += ". The failed detector is not known after a restart";
+        }
+        if self.is_check_removed {
+            text += ". A detector check was removed, so recovery of that detector is not confirmed";
         }
         text
     }

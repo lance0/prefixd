@@ -429,11 +429,7 @@ impl Alert {
                 format!(
                     "Operations recovered at {}{}",
                     incident.pop,
-                    if detectors.is_check_removed {
-                        ". A detector check was removed, so recovery of that detector is not confirmed"
-                    } else {
-                        ""
-                    }
+                    detectors.recovered_text()
                 ),
             ),
         };
@@ -5527,6 +5523,7 @@ mod tests {
         silent: Vec::new(),
         stale: Vec::new(),
         is_check_removed: false,
+        is_source_unknown: false,
     };
 
     fn operations_incident(resolved: bool) -> crate::domain::OperationsIncident {
@@ -5683,6 +5680,7 @@ mod tests {
                 silent: own(silent),
                 stale: own(stale),
                 is_check_removed: false,
+                is_source_unknown: false,
             };
             let alert = Alert::operations_incident(&incident, &news);
             assert_eq!(alert.causes, incident.causes);
@@ -5721,6 +5719,7 @@ mod tests {
             silent: vec![("fastnetmon".into(), 90)],
             stale: vec![],
             is_check_removed: true,
+            is_source_unknown: false,
         };
         let open = Alert::operations_incident(&operations_incident(false), &news);
         assert!(!open.message.contains("fastnetmon"), "{}", open.message);

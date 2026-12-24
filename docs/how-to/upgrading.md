@@ -604,7 +604,9 @@ Only a source with `heartbeat_interval_seconds` can cause such an incident, so
 an upgrade without that setting changes nothing. With it, a missed heartbeat now
 sends `operations.degraded` to each destination with `operations: true`, also
 during an automation pause. Scripts that read `causes` from health detail, the
-WebSocket feed or a webhook must accept the two new values.
+WebSocket feed or a webhook must accept the two new values. While a watch waits
+for its first heartbeat, `operations` in health detail is `unknown` with the new
+reason `detector_waiting`. Upgrade the dashboard with the controller.
 
 The migration is one-way, like the others in this release: older binaries refuse
 schema 38, and their constraint would refuse the new causes. See

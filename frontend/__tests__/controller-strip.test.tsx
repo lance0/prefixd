@@ -514,9 +514,9 @@ describe("controller strip", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Authentication disabled. Anyone who can reach this page has full access.")
   })
 
-  it("leaves an evaluation that is not confirmed yet to the Live panel", async () => {
+  it.each(["not_confirmed", "detector_waiting"] as const)("leaves an evaluation that is %s to the Live panel", async (reason) => {
     served!.withdrawal_backlog = { status: "observed", pending: 1, oldest_age_seconds: 119 }
-    served!.operations = { status: "unknown", reason: "not_confirmed", incident: null }
+    served!.operations = { status: "unknown", reason, incident: null }
     await show()
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
   })

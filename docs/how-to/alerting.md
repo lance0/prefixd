@@ -642,7 +642,8 @@ cause that is already open, no new alert is sent: see **Detectors** or
 
 A cause clears once every affected source has been healthy without a break for
 60 seconds or two reconciliation intervals, whichever is longer. A beat that
-comes too late starts that time again. After a restart, a takeover or a failed
+comes too late starts that time again, and a longer interval alone clears
+nothing: the source must check in again. After a restart, a takeover or a failed
 token-store lookup, prefixd no longer knows which source failed: the incident
 stays open until **every** watched source has checked in again, or every source
 with `heartbeat_traffic` has reported progress.
@@ -650,8 +651,15 @@ with `heartbeat_traffic` has reported progress.
 An automation pause does not stop these alerts. For maintenance on a detector,
 remove its heartbeat settings on all controllers and reload. The incident then
 clears after the same time, and `operations.recovered` adds that a detector
-check was removed and the recovery of that detector is not confirmed. A
-controller that takes over without the setting cannot say so.
+check was removed and the recovery of that detector is not confirmed. If the
+incident was open across a restart or takeover, it adds instead that the failed
+detector is not known after a restart, or both if a check was removed since.
+
+A location has one incident at a time, and PagerDuty and Opsgenie keep one page
+for it. While a silent detector holds that page open, a later fault such as
+`withdrawal_pending` or `reconciliation_failing` only joins it and does not page
+again. Send operational alerts also to a chat or webhook destination, which gets
+a message for each new cause, or remove the check of a detector that stays off.
 
 ## Send a test alert
 

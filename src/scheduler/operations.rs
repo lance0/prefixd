@@ -113,6 +113,9 @@ pub(crate) struct Snapshot {
     /// it evaluated, succeeded, and no degradation was inside its
     /// confirmation hold. `None` after any other step.
     pub incidents_evaluated_at: Option<Instant>,
+    /// When it last finished a step that would have been clean, had no
+    /// detector watch still waited. `None` after any other step.
+    pub detectors_waiting_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -316,8 +319,9 @@ pub(crate) enum ConditionSignal {
 }
 
 impl IncidentSignals {
-    /// Every supported input was read and none confirms a degradation.
-    fn clean(&self) -> bool {
+    /// Every supported input was read and none confirms a degradation. A
+    /// detector watch can still wait.
+    fn is_quiet(&self) -> bool {
         self.complete
             && [
                 self.withdrawal,
@@ -351,6 +355,9 @@ impl DetectorSignal {
 fn watch_signal(watch: &WatchEvidence, cause: &str) -> Option<(ConditionSignal, Instant)> {
     if cause == CAUSE_DETECTOR_SILENT {
         let signal = match watch.detail.liveness {
+            // A longer interval makes an old beat current again. That is no
+            // recovery: the source has not checked in since it was overdue.
+            WatchLiveness::Current if !watch.is_live_confirmed => ConditionSignal::Unknown,
             WatchLiveness::Current => ConditionSignal::Healthy,
             WatchLiveness::Silent => ConditionSignal::Degraded,
             WatchLiveness::Waiting | WatchLiveness::Unknown => ConditionSignal::Unknown,
@@ -359,6 +366,7 @@ fn watch_signal(watch: &WatchEvidence, cause: &str) -> Option<(ConditionSignal, 
     }
     let signal = match watch.detail.traffic {
         WatchTraffic::NotMonitored => return None,
+        WatchTraffic::Current if !watch.is_traffic_confirmed => ConditionSignal::Unknown,
         WatchTraffic::Current => ConditionSignal::Healthy,
         WatchTraffic::Stale => ConditionSignal::Degraded,
         WatchTraffic::Waiting | WatchTraffic::Unobserved => ConditionSignal::Unknown,
@@ -371,6 +379,8 @@ pub(crate) struct IncidentSignals {
     /// Every supported input was read. A failed, stale or unconfirmed read
     /// makes evidence incomplete; an unsupported speaker capability does not.
     pub complete: bool,
+    /// A readable detector watch has no evidence yet.
+    pub detector_waiting: bool,
     pub withdrawal: ConditionSignal,
     pub speaker: ConditionSignal,
     pub reconciliation: ConditionSignal,
@@ -383,6 +393,18 @@ pub(crate) enum IncidentAction {
     None,
     Upsert(Vec<String>),
     Resolve(Uuid),
+}
+
+/// The watches of one detector cause.
+#[derive(Default)]
+struct Checks {
+    /// The sources that failed. `None` when they are not known: the cause came
+    /// from the durable row, or all receipts were discarded since. Every watch
+    /// must then show fresh evidence.
+    failed: Option<BTreeSet<String>>,
+    /// The watches of the last step, or all since `failed` became unknown. One
+    /// that disappears then may have been the failed one.
+    seen: BTreeSet<String>,
 }
 
 /// In-memory confirmation timers for one active fence epoch. The durable row
@@ -402,14 +424,15 @@ pub(crate) struct IncidentEvaluator {
     last_reread: Option<Instant>,
     /// Committed transitions waiting for the alerting lock, in commit order.
     alerts: Option<AlertQueue>,
-    /// The sources that failed under each active detector cause. `None` when
-    /// they are not known: the cause came from the durable row, or all receipts
-    /// were discarded since. Every watch must then show fresh evidence.
-    affected: BTreeMap<&'static str, Option<BTreeSet<String>>>,
-    /// Detector causes that no longer wait for a source because its check was
-    /// removed, for the recovery text.
-    retired: BTreeSet<&'static str>,
+    checks: BTreeMap<&'static str, Checks>,
+    /// Checks removed while their cause waited for them, for the recovery text.
+    /// One that is restored and healthy leaves again.
+    retired: BTreeSet<(&'static str, String)>,
+    /// A detector cause of this incident came from the durable row.
+    is_source_unknown: bool,
     watches_reset_at: Option<Instant>,
+    /// Whether only waiting detector watches kept the last step from being clean.
+    is_only_waiting: bool,
     #[cfg(test)]
     queued: usize,
 }
@@ -425,7 +448,8 @@ impl IncidentEvaluator {
                 for cause in DETECTOR_CAUSES {
                     let is_in = |causes: &[String]| causes.iter().any(|known| known == cause);
                     if is_in(&open.causes) && !(ours && is_in(&self.recorded_causes)) {
-                        self.affected.insert(cause, None);
+                        self.checks.entry(cause).or_default().failed = None;
+                        self.is_source_unknown = true;
                     }
                 }
                 // Causes already active keep the recovery timers this
@@ -464,62 +488,73 @@ impl IncidentEvaluator {
     fn judge_detectors(&mut self, evidence: Option<&Evidence>, signals: &mut IncidentSignals) {
         if self.active.is_empty() {
             self.retired.clear();
+            self.is_source_unknown = false;
         }
-        let judged = DETECTOR_CAUSES.map(|cause| {
+        let Some(evidence) = evidence else {
+            signals.complete = false;
+            return;
+        };
+        signals.complete &= !evidence.blind;
+        let is_reset = evidence.reset_at != self.watches_reset_at;
+        self.watches_reset_at = evidence.reset_at;
+        [signals.detector_silent, signals.detector_traffic] = DETECTOR_CAUSES.map(|cause| {
             let is_active = self.active.contains_key(cause);
-            let affected = self.affected.entry(cause).or_default();
+            let checks = self.checks.entry(cause).or_default();
             if !is_active {
-                *affected = Some(BTreeSet::new());
+                checks.failed = Some(BTreeSet::new());
+            } else if is_reset {
+                checks.failed = None;
             }
-            let Some(evidence) = evidence else {
-                return DetectorSignal::UNKNOWN;
-            };
-            if is_active && evidence.reset_at != self.watches_reset_at {
-                *affected = None;
-            }
-            let watches: Vec<_> = evidence
+            let watches: BTreeMap<_, _> = evidence
                 .watches
                 .iter()
                 .filter_map(|watch| Some((&watch.detail.source, watch_signal(watch, cause)?)))
                 .collect();
-            signals.complete &= !evidence.blind
-                && watches
-                    .iter()
-                    .all(|(_, (signal, _))| *signal != ConditionSignal::Unknown);
-            let mut signal = ConditionSignal::Healthy;
-            for (source, _) in watches
-                .iter()
-                .filter(|(_, (signal, _))| *signal == ConditionSignal::Degraded)
-            {
-                signal = ConditionSignal::Degraded;
-                if let Some(affected) = affected {
-                    affected.insert((*source).clone());
+            for (source, (signal, _)) in &watches {
+                match signal {
+                    ConditionSignal::Degraded => {
+                        if let Some(failed) = &mut checks.failed {
+                            failed.insert((*source).clone());
+                        }
+                    }
+                    ConditionSignal::Healthy => {
+                        self.retired.remove(&(cause, (*source).clone()));
+                    }
+                    ConditionSignal::Unknown => signals.detector_waiting = true,
                 }
-            }
-            let needed: Vec<_> = watches
-                .iter()
-                .filter(|(source, _)| affected.as_ref().is_none_or(|set| set.contains(*source)))
-                .map(|(_, judged)| *judged)
-                .collect();
-            if signal == ConditionSignal::Healthy
-                && (evidence.blind
-                    || needed
-                        .iter()
-                        .any(|(signal, _)| *signal == ConditionSignal::Unknown))
-            {
-                signal = ConditionSignal::Unknown;
             }
             if is_active {
-                match affected {
-                    Some(set) if needed.len() == set.len() => {
-                        self.retired.remove(cause);
-                    }
-                    None if !watches.is_empty() => {}
-                    _ => {
-                        self.retired.insert(cause);
-                    }
-                }
+                let awaited = checks.failed.as_ref().unwrap_or(&checks.seen);
+                self.retired.extend(
+                    awaited
+                        .iter()
+                        .filter(|source| !watches.contains_key(source))
+                        .map(|source| (cause, source.clone())),
+                );
             }
+            if checks.failed.is_some() {
+                checks.seen.clear();
+            }
+            checks
+                .seen
+                .extend(watches.keys().map(|source| (*source).clone()));
+            let needed: Vec<_> = watches
+                .iter()
+                .filter(|(source, _)| {
+                    let failed = checks.failed.as_ref();
+                    failed.is_none_or(|failed| failed.contains(**source))
+                })
+                .map(|(_, judged)| *judged)
+                .collect();
+            let mut all = watches.values().map(|(signal, _)| signal);
+            let mut awaited = needed.iter().map(|(signal, _)| signal);
+            let signal = if all.any(|signal| *signal == ConditionSignal::Degraded) {
+                ConditionSignal::Degraded
+            } else if evidence.blind || awaited.any(|signal| *signal == ConditionSignal::Unknown) {
+                ConditionSignal::Unknown
+            } else {
+                ConditionSignal::Healthy
+            };
             DetectorSignal {
                 signal,
                 broken_at: needed
@@ -529,12 +564,6 @@ impl IncidentEvaluator {
                     .max(),
             }
         });
-        if let Some(evidence) = evidence {
-            self.watches_reset_at = evidence.reset_at;
-        } else {
-            signals.complete = false;
-        }
-        [signals.detector_silent, signals.detector_traffic] = judged;
     }
 
     /// Whether a degradation is still inside its confirmation hold.
@@ -573,6 +602,16 @@ impl IncidentEvaluator {
                 confirmed.push(cause.to_string());
             }
         }
+        // A cause that the durable row does not have needs a degradation right
+        // now. Without one it recovered, or the write that cleared it landed
+        // and only its answer was lost. An unknown cause neither opens nor
+        // clears an incident, so it is dropped here and must be confirmed again
+        // before it can open one. That can delay a reopen by one confirmation
+        // hold, for example when inputs were unreadable during a database outage.
+        self.active.retain(|cause, _| {
+            self.recorded_causes.contains(cause)
+                || signal_for(signals, cause) == ConditionSignal::Degraded
+        });
         let keys: Vec<String> = self.active.keys().cloned().collect();
         let mut recovered = Vec::new();
         for cause in keys {
@@ -606,15 +645,6 @@ impl IncidentEvaluator {
             .cloned()
             .collect();
         let Some(incident_id) = self.incident_id else {
-            // No durable row. Only a cause degraded right now opens one. A
-            // healthy cause recovered, or our own resolve landed. An unknown
-            // cause neither opens nor clears an incident, so it is dropped
-            // here and must be confirmed again before it can open one. That
-            // can delay a reopen by one confirmation hold, for example when
-            // inputs were unreadable during a database outage.
-            self.active
-                .retain(|cause, _| signal_for(signals, cause) == ConditionSignal::Degraded);
-            let causes: Vec<String> = self.active.keys().cloned().collect();
             return if causes.is_empty() {
                 IncidentAction::None
             } else {
@@ -685,6 +715,7 @@ impl IncidentEvaluator {
         turn: &Turn,
         stop: &watch::Receiver<bool>,
     ) -> crate::error::Result<bool> {
+        self.is_only_waiting = false;
         if state.is_dry_run() || state.is_shutting_down() {
             return Ok(false);
         }
@@ -804,7 +835,8 @@ impl IncidentEvaluator {
                 tracing::warn!(%error, "operations incident retention cleanup failed");
             }
         }
-        Ok(signals.clean())
+        self.is_only_waiting = signals.is_quiet() && signals.detector_waiting;
+        Ok(signals.is_quiet() && !signals.detector_waiting)
     }
 
     /// An evaluator for one fence tenure that queues its alerts on `alerts`,
@@ -834,6 +866,7 @@ impl IncidentEvaluator {
             silent: overdue(CAUSE_DETECTOR_SILENT),
             stale: overdue(CAUSE_DETECTOR_TRAFFIC_STALE),
             is_check_removed: !self.retired.is_empty(),
+            is_source_unknown: self.is_source_unknown,
         }
     }
 
@@ -853,8 +886,10 @@ impl IncidentEvaluator {
     /// clean step with no degradation inside its confirmation hold.
     fn publish_step(&self, state: &AppState, turn: &Turn, result: &crate::error::Result<bool>) {
         let clean = matches!(result, Ok(true)) && !self.holding();
+        let waiting = self.is_only_waiting;
         publish(state, turn, |snapshot, _| {
             snapshot.incidents_evaluated_at = clean.then(Instant::now);
+            snapshot.detectors_waiting_at = waiting.then(Instant::now);
         });
     }
 }
@@ -930,6 +965,7 @@ fn signals_for(state: &AppState, snapshot: &Snapshot) -> IncidentSignals {
     IncidentSignals {
         first_pass,
         complete: withdrawal_read && speaker_read && reconciliation != ConditionSignal::Unknown,
+        detector_waiting: false,
         withdrawal,
         speaker,
         reconciliation,
@@ -1221,6 +1257,7 @@ mod incident_evaluator_tests {
         IncidentSignals {
             first_pass: true,
             complete: true,
+            detector_waiting: false,
             withdrawal,
             speaker,
             reconciliation,

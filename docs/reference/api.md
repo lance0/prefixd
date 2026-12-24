@@ -248,7 +248,7 @@ old beats. Stagger senders and bound each attempt to two seconds.
 | `413` | More than 1024 bytes including whitespace, also for streamed bodies |
 | `415` | Missing or wrong media type |
 | `429` | [Rate limit](#rate-limiting) reached |
-| `503` | Standby, lost ownership, watch reset or token store unavailable |
+| `503` | Standby, lost ownership, watch reset, or token store unavailable or slower than one second |
 
 The controller checks the global rate and common request limits first, then
 ownership, mode, credential and watch before reading the body. A well-formed
@@ -5134,10 +5134,14 @@ this POP.
   - `not_confirmed`: no clean evaluator step within 15 seconds. The step has
     not run yet in this tenure, failed or stalled; an input it needs was not
     read (a failed or stale withdrawal sample, a speaker observation failure,
-    a stale or failing reconciliation stream, or a detector watch that is
-    `waiting`, `unknown` or `unobserved`); or a pending-withdrawal
+    a stale or failing reconciliation stream, or the token store that
+    heartbeats need); or a pending-withdrawal
     degradation is inside its 30-second confirmation hold. Evidence the
     evaluator cannot read neither opens nor clears an incident.
+  - `detector_waiting`: the last step, within 15 seconds, was clean except for a
+    detector watch without evidence yet, for example one that waits for its
+    first heartbeat. That is normal for up to the watch's interval after a
+    start, a takeover or a new watch.
 - `not_evaluated`: a standby, dry-run mode, or before the first reconciliation
   pass of the current tenure.
 

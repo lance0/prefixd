@@ -32,7 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **[Accept two new incident causes](docs/how-to/upgrading.md#detector-incidents-and-migration-038).**
   Health detail, the WebSocket feed and webhooks can now report
   `detector_silent` and `detector_traffic_stale`, only for sources with
-  `heartbeat_interval_seconds`. Migration 038 is one-way: upgrade all
+  `heartbeat_interval_seconds`. `operations.reason` in health detail can be
+  `detector_waiting`. Migration 038 is one-way: upgrade all
   controllers that share the database together.
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
   It adds nullable columns and an index to `events` and the table `attack_ends`,
@@ -106,7 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
   the next plain `docker compose up -d` replaces the speaker. The minimum stays
   0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **Migrations 029–037 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–038 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive

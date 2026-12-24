@@ -193,10 +193,11 @@ function operationsWarning(health: HealthResponse, formatTime: (value: string) =
   const operations = health.operations
 
   if (operations?.status === "unknown") {
-    if (operations.reason !== "not_confirmed") return { id: "operations", serious: true, lead: "Operations incident state is unavailable." }
+    if (operations.reason !== "not_confirmed" && operations.reason !== "detector_waiting") return { id: "operations", serious: true, lead: "Operations incident state is unavailable." }
     const oldest = health.withdrawal_backlog?.oldest_age_seconds ?? 0
 
-    // otherwise the connection panel says it; it is normal for a few minutes after a start.
+    // otherwise the connection panel says it; it is normal for a few minutes after a start,
+    // and until a detector with a long interval checks in for the first time.
     if (oldest < OLD_WITHDRAWAL_SECONDS) return null
 
     return {

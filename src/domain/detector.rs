@@ -31,6 +31,9 @@ struct Watch {
     /// them, so a gap between two evaluator steps still breaks a recovery.
     live_since: Instant,
     traffic_since: Instant,
+    /// When new settings met overdue counters. A longer interval can make the
+    /// old progress look current, so only later progress ends that fault.
+    progress_after: Option<Instant>,
 }
 
 /// Every watch as one evaluator step sees it.
@@ -44,6 +47,9 @@ pub(crate) struct WatchEvidence {
     pub detail: WatchDetail,
     pub live_since: Instant,
     pub traffic_since: Instant,
+    /// The last beat, or the last progress, is newer than the last break.
+    pub is_live_confirmed: bool,
+    pub is_traffic_confirmed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -135,6 +141,12 @@ impl Registry {
             if let Some(watch) = self.sources.get_mut(name) {
                 let generation = self.generation;
                 watch.change(now, |watch| {
+                    if matches!(
+                        watch.detail("", now, None).traffic,
+                        WatchTraffic::Stale | WatchTraffic::Unobserved
+                    ) {
+                        watch.progress_after = Some(now);
+                    }
                     watch.interval = interval;
                     if watch.traffic_start.is_some() != traffic_start.is_some() {
                         watch.traffic_start = traffic_start;
@@ -154,6 +166,7 @@ impl Registry {
                         progress: None,
                         live_since: now,
                         traffic_since: now,
+                        progress_after: None,
                     },
                 );
             }
@@ -276,8 +289,8 @@ impl Watches {
         });
     }
 
-    /// The evaluator is the sole prober. An indexed miss exercises the same
-    /// credential budget without issuing a credential or stamping a token.
+    /// The evaluator is the sole prober. An indexed miss makes the same bounded
+    /// read without issuing a credential or stamping a token.
     pub(crate) async fn probe(&self, state: &AppState, turn: &Turn) {
         let generation = self.observe(&state.fence, |r, _| {
             (r.blind && r.epoch == Some(turn.epoch())).then_some(r.generation)
@@ -313,6 +326,8 @@ impl Watches {
                         detail: watch.detail(name, now, reason),
                         live_since: watch.live_since,
                         traffic_since: watch.traffic_since,
+                        is_live_confirmed: watch.last >= Some(watch.live_since),
+                        is_traffic_confirmed: watch.is_traffic_confirmed(),
                     })
                     .collect(),
             })
@@ -388,6 +403,16 @@ impl Watch {
         if before.traffic != WatchTraffic::Current {
             self.traffic_since = now;
         }
+    }
+
+    fn is_traffic_confirmed(&self) -> bool {
+        self.progress.is_some_and(|(receipt, age)| {
+            self.progress_after.is_none_or(|after| {
+                receipt
+                    .checked_sub(Duration::from_secs(age))
+                    .is_some_and(|progress| progress >= after)
+            })
+        })
     }
 
     fn detail(&self, name: &str, now: Instant, reason: Option<WatchReset>) -> WatchDetail {
