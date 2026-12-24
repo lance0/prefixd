@@ -206,7 +206,7 @@ export function Statement({ icon, lead, rest }: { icon: ReactNode; lead: ReactNo
   return (
     <div className="flex gap-2.5">
       {icon}
-      <div className="min-w-0 text-pretty">
+      <div className="min-w-0 text-pretty wrap-break-word">
         <p className="font-medium">{lead}</p>
         {rest ? <p className="mt-0.5 text-muted-foreground">{rest}</p> : null}
       </div>

@@ -21,9 +21,9 @@ import { Setup } from "./setup"
 function Stat({ label, value, note, aside }: { label: string; value: ReactNode; note: ReactNode; aside?: ReactNode }) {
   return (
     <Card className="gap-0 p-4">
-      <dt className="flex h-5 items-center gap-1 text-muted-foreground">{label}{aside}</dt>
+      <dt className="flex min-h-5 items-center gap-1 text-muted-foreground [&_button]:-my-1">{label}{aside}</dt>
       <dd className="mt-1.5">
-        <span className="block h-8 text-2xl leading-8 font-semibold tracking-tight">{value}</span>
+        <span className="block min-h-8 text-2xl leading-8 font-semibold tracking-tight">{value}</span>
         <span className="mt-1 block h-4 truncate text-xs leading-4 text-muted-foreground">{note}</span>
       </dd>
     </Card>
@@ -48,7 +48,7 @@ function Stats({ data }: { data: OverviewData }) {
     : covered === on ? "All have a rule" : [`${covered} with a rule`, without > 0 && `${without} without`, late > 0 && `${late} not known yet`].filter(Boolean).join(", ")
 
   return (
-    <dl className="grid grid-cols-2 gap-3 md:gap-4 @2xl:grid-cols-4">
+    <dl className="grid grid-cols-2 gap-3 md:gap-4 @max-3xs:grid-cols-1 @2xl:grid-cols-4">
       <Stat label="Reported traffic" value={hasReports && total !== null ? <BigRate bps={total} /> : unknown(rates.status === "loading")} note={!hasReports ? null : isOld ? "Out of date" : silent > 0 ? `${silent} ${silent === 1 ? "attack has" : "attacks have"} no rate` : highest ? `Highest ${highest}` : attacks.length > 0 ? "No rate this hour" : "Nothing this hour"} />
       <Stat label="Attacks" value={hasReports ? openCount : unknown(rates.status === "loading")} note={!hasReports || !hasRules ? null : isOld || status === "stale" ? "Out of date" : !countsKnown ? "There may be more" : covering} />
       <Stat label="Active rules" aside={<RouterNote />} value={hasRules ? rules.length : unknown(status === "loading")} note={!hasRules ? null : status === "stale" ? "Out of date" : troubled > 0 ? `${troubled} not confirmed or in trouble` : endedWords(ended.length, endedIs)} />
@@ -69,8 +69,8 @@ const Traffic = memo(function Traffic({ slotOf }: Pick<OverviewData, "slotOf">) 
     <Card className="gap-2">
       <CardHeader>
         <CardTitle className="text-sm"><h2>Reported traffic by attack</h2></CardTitle>
-        <CardDescription className="text-pretty">Highest rate that detectors reported in 2 minutes. {coverage}</CardDescription>
-        <CardAction>
+        <CardDescription className="col-start-1 text-pretty">Highest rate that detectors reported in 2 minutes. {coverage}</CardDescription>
+        <CardAction className="@max-3xs/card-header:col-start-1 @max-3xs/card-header:row-start-3 @max-3xs/card-header:justify-self-start">
           <div role="group" aria-label="Time shown" className="flex rounded-lg bg-muted p-[3px]">
             {RANGES.map(([value, label]) => (
               <button key={value} type="button" aria-pressed={minutes === value} onClick={() => setMinutes(value)} className="h-6 rounded-md px-2.5 text-xs text-muted-foreground hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs max-md:h-8 dark:aria-pressed:bg-foreground/12">{label}</button>
@@ -107,7 +107,7 @@ const COMPARE: Record<SortKey, (a: Line, b: Line) => number> = {
 
 /** Which columns a narrow table leaves out. The panel has all of it. */
 const CELL: Record<SortKey, string> = {
-  status: "w-36 @max-2xl:hidden", address: "", rule: "@max-xl:hidden", attack: "@max-4xl:hidden", rate: "text-right", end: "w-28 pl-6 @max-xl:w-24 @max-xl:pl-3",
+  status: "w-36 @max-2xl:hidden", address: "", rule: "@max-xl:hidden", attack: "@max-4xl:hidden", rate: "text-right @max-3xs:hidden", end: "w-28 pl-6 @max-xl:w-24 @max-xl:pl-3 @max-3xs:w-px",
 }
 
 const RuleLine = memo(function RuleLine({ row, attack, reportsAreKnown, color, isSelected, onSelect }: Line & { reportsAreKnown: boolean; color: string; isSelected: boolean; onSelect: (id: string) => void }) {
@@ -122,7 +122,7 @@ const RuleLine = memo(function RuleLine({ row, attack, reportsAreKnown, color, i
           <button type="button" data-item={row.id} aria-current={isSelected || undefined} className="rounded-sm py-0.5"><Address>{row.address}</Address></button>
           <span className="truncate text-muted-foreground @max-2xl:hidden">{row.service}</span>
         </span>
-        <span className="block truncate pl-4 text-xs text-muted-foreground @2xl:hidden">{row.tone === "ok" || row.tone === "muted" ? vectorName(mitigation.vector) : <StatusWord row={row} />}</span>
+        <span className="block truncate pl-4 text-xs text-muted-foreground @max-3xs:pl-0 @max-3xs:whitespace-normal @2xl:hidden">{row.tone === "ok" || row.tone === "muted" ? vectorName(mitigation.vector) : <StatusWord row={row} />}</span>
       </td>
       <td className={cn("pr-3", CELL.rule)}><span className="flex items-center gap-2.5 whitespace-nowrap"><RuleAction rule={mitigation} /><span className="text-muted-foreground @max-3xl:hidden">{matchWords(mitigation)}</span></span></td>
       <td className={cn("pr-3 whitespace-nowrap", CELL.attack)}>{vectorName(mitigation.vector)}</td>
@@ -166,9 +166,9 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
 
   return (
     <Card className="@container gap-0 py-0" role="region" aria-label="Rules">
-      <div className="flex min-h-14 flex-wrap items-center justify-between gap-x-2 px-4 max-[23rem]:py-2">
+      <div className="flex min-h-14 flex-wrap items-center justify-between gap-x-2 px-4 @max-[21rem]:py-2">
         <Tabs value={tab} onValueChange={(value) => { setTab(value === "ended" ? "ended" : "active"); setSort(null) }}>
-          <TabsList aria-label="Rules shown">
+          <TabsList aria-label="Rules shown" className="@max-3xs:h-auto @max-3xs:flex-wrap @max-3xs:justify-start">
             <TabsTrigger value="active" className="px-2.5">Active <span className="text-muted-foreground tabular-nums in-data-active:text-foreground/80">{status === "current" || status === "stale" ? rules.length : null}</span></TabsTrigger>
             <TabsTrigger value="ended" className="px-2.5">Ended this hour <span className="text-muted-foreground tabular-nums in-data-active:text-foreground/80">{endedIs === "known" ? ended.length : endedIs === "newest" ? `${ended.length}+` : null}</span></TabsTrigger>
           </TabsList>
@@ -188,7 +188,7 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
           <thead>
             <tr className="h-9 border-t bg-muted/40 text-xs text-muted-foreground">
               {columns.map(([key, label]) => (
-                <th key={key} scope="col" aria-sort={sort?.key === key ? (sort.isDown ? "descending" : "ascending") : undefined} className={cn("text-left font-normal", CELL[key], key === "status" && "pl-4", key === "address" && "w-1/3 pl-4 @2xl:pl-2", key === "end" && "pr-4")}>
+                <th key={key} scope="col" aria-sort={sort?.key === key ? (sort.isDown ? "descending" : "ascending") : undefined} className={cn("text-left font-normal", CELL[key], key === "status" && "pl-4", key === "address" && "w-1/3 pl-4 @max-3xs:w-auto @2xl:pl-2", key === "end" && "pr-4")}>
                   <button type="button" onClick={() => toggle(key)} className={cn("inline-flex h-9 items-center gap-1 rounded-sm whitespace-nowrap hover:text-foreground", sort?.key === key && "text-foreground")}>
                     {label}{sort?.key === key ? (sort.isDown ? <ArrowDown aria-hidden="true" className="size-3" /> : <ArrowUp aria-hidden="true" className="size-3" />) : null}
                   </button>

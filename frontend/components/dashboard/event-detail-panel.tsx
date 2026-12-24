@@ -49,10 +49,10 @@ function Rates({ event }: { event: Event }) {
       <Heading aside={direction ? `Reported as ${direction.direction}` : null}>Reported rate</Heading>
       <dl>
         {lines.map(({ label, icon: Icon, bps, pps }) => (
-          <div key={label} className="grid grid-cols-[7.5rem_1fr_1fr] gap-3 py-1.5">
-            <dt className="flex h-5 items-center gap-2 text-muted-foreground"><Icon aria-hidden="true" className="size-3.5 shrink-0" />{label}</dt>
-            <dd><Rate value={bps} unit="bps" text={formatBps(bps)} /></dd>
-            <dd><Rate value={pps} unit="pps" text={formatPps(pps)} /></dd>
+          <div key={label} className="flex flex-wrap gap-x-3 py-1.5">
+            <dt className="flex h-5 w-30 items-center gap-2 text-muted-foreground"><Icon aria-hidden="true" className="size-3.5 shrink-0" />{label}</dt>
+            <dd className="grow basis-24"><Rate value={bps} unit="bps" text={formatBps(bps)} /></dd>
+            <dd className="grow basis-24"><Rate value={pps} unit="pps" text={formatPps(pps)} /></dd>
           </div>
         ))}
       </dl>

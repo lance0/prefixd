@@ -263,7 +263,7 @@ export function RulePanel({ row: listed, attack, Title, onClose }: PanelProps & 
       <RuleSummary row={row} attack={attack} />
       <RuleProof mitigation={mitigation} level={undefined} isOld={isOld} />
       <div>
-        <Button variant="outline" size="sm" aria-expanded={isOpen} onClick={() => setOpen(!isOpen)} className="w-full justify-between">
+        <Button variant="outline" size="sm" aria-expanded={isOpen} onClick={() => setOpen(!isOpen)} className="w-full justify-between text-left max-md:h-auto max-md:min-h-9 max-md:py-1 max-md:whitespace-normal">
           Decision, history and full record<ChevronDown aria-hidden="true" className={cn("transition-transform", isOpen && "rotate-180")} />
         </Button>
         {isOpen ? <div className="pt-4"><RuleRecord mitigation={mitigation} now={now} isOld={isOld} isPage={false} /></div> : null}

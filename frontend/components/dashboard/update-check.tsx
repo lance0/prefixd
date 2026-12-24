@@ -86,7 +86,7 @@ function ReleaseStatus({ version }: { version: string }) {
 
   return (
     <div className="space-y-2 text-pretty text-muted-foreground">
-      <Button type="button" variant="outline" size="sm" onClick={() => { void check() }} disabled={checking} aria-describedby={disclosureId}>
+      <Button type="button" variant="outline" size="sm" className="max-w-full max-md:h-auto max-md:min-h-9 max-md:py-1 max-md:whitespace-normal" onClick={() => { void check() }} disabled={checking} aria-describedby={disclosureId}>
         <RefreshCw className={checking ? "size-4 motion-safe:animate-spin" : "size-4"} aria-hidden="true" />
         {checking ? "Checking…" : "Check for updates"}
       </Button>
