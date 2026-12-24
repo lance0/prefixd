@@ -418,6 +418,7 @@ struct ClassSlot {
     /// `None` until the first read, and again after any failed write for this
     /// class: an unknown COMMIT outcome means the durable row must be read again.
     last_reread: Option<Instant>,
+    last_busy_warning: Option<Instant>,
 }
 
 impl ClassSlot {
@@ -470,6 +471,8 @@ pub(crate) struct IncidentEvaluator {
     watches_reset_at: Option<Instant>,
     /// Whether only waiting detector watches kept the last step from being clean.
     is_only_waiting: bool,
+    /// Whether `step` already logged per-class write failure(s) for this step.
+    write_error_logged: bool,
     #[cfg(test)]
     queued: usize,
 }
@@ -788,6 +791,7 @@ impl IncidentEvaluator {
         stop: &watch::Receiver<bool>,
     ) -> crate::error::Result<bool> {
         self.is_only_waiting = false;
+        self.write_error_logged = false;
         if state.is_dry_run() || state.is_shutting_down() {
             return Ok(false);
         }
@@ -813,15 +817,12 @@ impl IncidentEvaluator {
                 self.detector.last_reread = Some(now);
             });
         }
-        // Read the watches after the wait above and before any write, so a
-        // reset or a removed watch cannot act through an older read.
-        let evidence = state.detector_watches.evidence(&state.fence, epoch);
-        // The wait must not count as health.
-        let now = Instant::now();
-        self.judge_detectors(evidence.as_ref(), &mut signals);
         if let Err(error) = reread {
             // Write nothing, but this step's evidence still counts: an
             // unhealthy signal restarts its recovery hold.
+            let evidence = state.detector_watches.evidence(&state.fence, epoch);
+            let now = Instant::now();
+            self.judge_detectors(evidence.as_ref(), &mut signals);
             self.observe(&signals, now);
             return Err(error);
         }
@@ -830,8 +831,22 @@ impl IncidentEvaluator {
         );
         let pop = &state.settings.pop;
         let mut write_error: Option<PrefixdError> = None;
+        let mut detector_evidence: Option<Evidence> = None;
         for kind in OperationsIncidentKind::ALL {
-            let action = self.decide_kind(kind, &signals, now, recovery_hold);
+            let step_now = if kind == OperationsIncidentKind::Detector {
+                // Read the watches right before the detector class acts (after
+                // any controller write finishes), so a reset or removed watch
+                // during a slow controller write cannot open a detector page
+                // from an older read.
+                detector_evidence = state.detector_watches.evidence(&state.fence, epoch);
+                self.judge_detectors(detector_evidence.as_ref(), &mut signals);
+                Instant::now()
+            } else {
+                // Re-anchor after `read_open` so the database wait does not
+                // count as health.
+                Instant::now()
+            };
+            let action = self.decide_kind(kind, &signals, step_now, recovery_hold);
             let written = match action {
                 IncidentAction::None => Ok(()),
                 IncidentAction::Upsert(causes) => {
@@ -860,17 +875,13 @@ impl IncidentEvaluator {
                                 self.slot_mut(kind).note_unconfirmed();
                                 if transition.incident.is_open() {
                                     self.adopt_slot(kind, Some(transition.incident));
-                                    self.slot_mut(kind).last_reread = Some(now);
+                                    self.slot_mut(kind).last_reread = Some(step_now);
                                 }
                                 return;
                             }
                             if transition.opened || transition.updated {
                                 broadcast_incident(state, &transition.incident, "open");
-                                let news = if kind == OperationsIncidentKind::Detector {
-                                    self.detector_news(evidence.as_ref())
-                                } else {
-                                    DetectorNews::default()
-                                };
+                                let news = self.detector_news(detector_evidence.as_ref());
                                 self.alert(state, &transition.incident, &news);
                             }
                             self.slot_mut(kind).note_upsert(transition, causes);
@@ -892,17 +903,9 @@ impl IncidentEvaluator {
                         .map(|resolved| match resolved {
                             Some(incident) => {
                                 broadcast_incident(state, &incident, "resolved");
-                                let news = if kind == OperationsIncidentKind::Detector {
-                                    self.detector_news(evidence.as_ref())
-                                } else {
-                                    DetectorNews::default()
-                                };
+                                let news = self.detector_news(detector_evidence.as_ref());
                                 self.alert(state, &incident, &news);
                                 self.slot_mut(kind).note_resolved();
-                                if kind == OperationsIncidentKind::Detector {
-                                    self.retired.clear();
-                                    self.is_source_unknown = false;
-                                }
                             }
                             // The row is gone or changed: read it again before acting.
                             None => self.slot_mut(kind).note_unconfirmed(),
@@ -910,19 +913,26 @@ impl IncidentEvaluator {
                 }
             };
             if let Err(error) = written {
-                self.slot_mut(kind).note_unconfirmed();
+                let slot = self.slot_mut(kind);
+                slot.note_unconfirmed();
                 if matches!(
                     error,
                     PrefixdError::Standby | PrefixdError::FenceLost | PrefixdError::ShuttingDown
                 ) {
+                    self.write_error_logged = false;
                     return Err(error);
                 }
+                if should_warn(&error, &mut slot.last_busy_warning) {
+                    tracing::warn!(%error, kind = %kind, "operations incident write failed");
+                }
+                self.write_error_logged = true;
                 write_error.get_or_insert(error);
             }
         }
         if let Some(error) = write_error {
             return Err(error);
         }
+        let now = Instant::now();
         if self
             .last_cleanup
             .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3600))
@@ -1115,7 +1125,7 @@ pub(crate) type AlertQueue = mpsc::UnboundedSender<crate::alerting::Alert>;
 /// waits for the alerting lock a configuration reload can hold. Delivery is at
 /// most once; nothing replays an alert lost to a crash or a failed delivery.
 /// The worker drains the queue and exits once every sender is dropped.
-// ponytail: unbounded, but the evaluator queues at most one transition every 5 s.
+// ponytail: unbounded, but the evaluator queues at most two transitions every 5 s.
 fn alert_queue(state: &AppState) -> AlertQueue {
     let (sender, mut queue) = mpsc::unbounded_channel();
     let alerting = Arc::clone(&state.alerting);
@@ -1206,7 +1216,7 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
             }
             evaluator.publish_step(&state, &turn, &result);
             if let Err(error) = result {
-                if should_warn(&error, &mut last_busy_warning) {
+                if !evaluator.write_error_logged && should_warn(&error, &mut last_busy_warning) {
                     tracing::warn!(%error, "operations incident evaluation failed");
                 }
                 if matches!(error, PrefixdError::Standby | PrefixdError::FenceLost) {

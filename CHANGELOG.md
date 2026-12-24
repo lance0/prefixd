@@ -64,24 +64,27 @@ the controller upgrade.
   consumed event IDs.
 
 - **[Stop all controllers for migration
-  041](docs/how-to/upgrading.md#separate-detector-incidents-and-migration-041).**
-  The migration is one-way and older binaries refuse schema 41. Back up at
-  schema 40 and upgrade every controller sharing the database together with the
-  dashboard. `GET /v1/health/detail` replaces `operations.incident` with
-  `operations.incidents` (a list ordered `controller`, then `detector`, with no
-  legacy `incident` field) and adds `kind` (`controller` or `detector`).
-  WebSocket `operations_incident` frames add `kind`; generic webhooks and
-  PagerDuty/Opsgenie details add `incident_kind`. Open mixed incidents narrow
-  to `controller` (stripping detector causes); controller-only and
-  detector-only open incidents keep their `incident_id` and `causes`.
-
-- **[Stop all controllers for migration
   040](docs/how-to/upgrading.md#unban-hold-and-migration-040).** The migration
   is one-way and older binaries refuse schema 40. Back up at schema 39 and
   upgrade every controller that shares the database together. SQL reports that
   read `mitigations.unban_hold_until` need the new column name. In the API,
   `unban_hold_until` can now rise together with `expires_at`. A rule from before
   the upgrade keeps its shorter hold until its next ban.
+
+- **[Stop all controllers for migration
+  041](docs/how-to/upgrading.md#separate-detector-incidents-and-migration-041).**
+  The migration is one-way and older binaries refuse schema 41. Back up at
+  schema 40 and upgrade every controller sharing the database together with the
+  dashboard. Migration 041 holds an `ACCESS EXCLUSIVE` lock on
+  `operations_incidents` for the full migration, so reads and writes of this
+  small table wait until it commits. `GET /v1/health/detail` replaces
+  `operations.incident` with `operations.incidents` (a list ordered
+  `controller`, then `detector`, with no legacy `incident` field) and adds
+  `kind` (`controller` or `detector`). WebSocket `operations_incident` frames
+  add `kind`; generic webhooks and PagerDuty/Opsgenie details add
+  `incident_kind`. Open mixed incidents narrow to `controller` (stripping
+  detector causes); controller-only and detector-only open incidents keep their
+  `incident_id` and `causes`.
 
 #### Compose, systemd and speakers
 

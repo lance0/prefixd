@@ -444,11 +444,20 @@ impl Alert {
                 AlertEventType::OperationsRecovered,
                 AlertSeverity::Info,
                 "Operations Recovered",
-                format!(
-                    "Operations recovered at {}{}",
-                    incident.pop,
-                    detectors.recovered_text()
-                ),
+                if causes_text.is_empty() {
+                    format!(
+                        "Operations recovered at {}{}",
+                        incident.pop,
+                        detectors.recovered_text()
+                    )
+                } else {
+                    format!(
+                        "Operations recovered at {}: {}{}",
+                        incident.pop,
+                        causes_text.join(", "),
+                        detectors.recovered_text()
+                    )
+                },
             ),
         };
         Self {
@@ -5661,10 +5670,13 @@ mod tests {
         let recovered = Alert::operations_incident(&incident, &NO_NEWS);
         assert_eq!(recovered.event_type, AlertEventType::OperationsRecovered);
         assert_eq!(recovered.severity.label(), "info");
-        assert_eq!(recovered.message, "Operations recovered at pop-a");
+        assert_eq!(
+            recovered.message,
+            "Operations recovered at pop-a: speaker session state unreadable, pending withdrawals"
+        );
         assert_eq!(recovered.resolved_at, incident.resolved_at);
         assert!(recovered.resolves());
-        // Every chat format names the incident.
+        // Every chat format names the incident and what recovered.
         let id = incident.incident_id.to_string();
         for text in [
             slack::build_payload(&recovered, None).to_string(),
@@ -5673,7 +5685,12 @@ mod tests {
             telegram::build_message(&recovered),
         ] {
             assert!(text.contains(&id), "{text}");
-            assert!(text.contains("Operations recovered at pop-a"), "{text}");
+            assert!(
+                text.contains(
+                    "Operations recovered at pop-a: speaker session state unreadable, pending withdrawals"
+                ),
+                "{text}"
+            );
         }
         // Lifecycle payloads carry no operational fields.
         let lifecycle = serde_json::to_value(Alert::test_alert()).unwrap();
@@ -5752,7 +5769,7 @@ mod tests {
         let controller_recovered = Alert::operations_incident(&operations_incident(true), &news);
         assert_eq!(
             controller_recovered.message,
-            "Operations recovered at pop-a"
+            "Operations recovered at pop-a: speaker session state unreadable, pending withdrawals"
         );
         let mut detector_resolved = operations_incident(true);
         detector_resolved.kind = crate::domain::OperationsIncidentKind::Detector;
@@ -5760,8 +5777,8 @@ mod tests {
         let recovered = Alert::operations_incident(&detector_resolved, &news);
         assert_eq!(
             recovered.message,
-            "Operations recovered at pop-a. A detector check was removed, so recovery of \
-             that detector is not confirmed"
+            "Operations recovered at pop-a: detector heartbeat missing. A detector check was \
+             removed, so recovery of that detector is not confirmed"
         );
     }
 

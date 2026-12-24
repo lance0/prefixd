@@ -2139,7 +2139,7 @@ async fn migration_041_splits_operations_incidents_by_kind() {
         .is_err()
     );
 
-    // Older binary refuses schema 41: simulate a schema ahead of LATEST_VERSION.
+    // A schema newer than this binary is refused by the startup version guard.
     sqlx::query("INSERT INTO schema_migrations (version, name) VALUES ($1, 'future_after_41')")
         .bind(LATEST_VERSION + 1)
         .execute(&pool)
@@ -2154,6 +2154,6 @@ async fn migration_041_splits_operations_incidents_by_kind() {
                 known: 41
             } if found == 42
         ),
-        "{refused:?}"
+        "startup guard must refuse schema newer than binary: {refused:?}"
     );
 }

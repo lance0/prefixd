@@ -251,6 +251,10 @@ pub struct MockRepository {
     /// Writes for this incident class fail before COMMIT; the sibling class still commits.
     #[cfg(test)]
     pub fail_operations_write_kind: Mutex<Option<crate::domain::OperationsIncidentKind>>,
+    /// One-shot callback executed during `record_operations_degraded` for the matching class
+    /// right after the write commits and before the call returns.
+    #[cfg(test)]
+    pub on_operations_write: MockKindHook,
     /// The next degraded upsert commits, then reports an error, as a lost COMMIT
     /// acknowledgement does.
     #[cfg(test)]
@@ -319,6 +323,14 @@ pub struct MockPause {
 
 #[cfg(test)]
 pub type MockHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
+#[cfg(test)]
+pub type MockKindHook = Mutex<
+    Option<(
+        crate::domain::OperationsIncidentKind,
+        Box<dyn FnOnce() + Send>,
+    )>,
+>;
 
 /// A diversion save's audit action and what happens around its commit.
 #[cfg(test)]
@@ -987,6 +999,8 @@ impl MockRepository {
             fail_operations_writes: Default::default(),
             #[cfg(test)]
             fail_operations_write_kind: Default::default(),
+            #[cfg(test)]
+            on_operations_write: Default::default(),
             #[cfg(test)]
             lose_operations_upsert_ack: Default::default(),
             #[cfg(test)]
@@ -3157,6 +3171,15 @@ impl RepositoryTrait for MockRepository {
         };
         incidents.push(row.clone());
         drop(incidents);
+        #[cfg(test)]
+        if let Some((_, hook)) = self
+            .on_operations_write
+            .lock()
+            .unwrap()
+            .take_if(|(expected, _)| *expected == kind)
+        {
+            hook();
+        }
         #[cfg(test)]
         if self
             .lose_operations_upsert_ack

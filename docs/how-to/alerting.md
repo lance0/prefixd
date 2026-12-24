@@ -656,7 +656,10 @@ receives none, even with no filter at all.
 | `detector_traffic_stale` | detector traffic counters not advancing |
 
 The message reads `Operations degraded at pop-a: pending withdrawals, speaker
-session state unreadable`, or `Operations recovered at pop-a`. A POP can hold
+session state unreadable`, or `Operations recovered at pop-a: pending
+withdrawals, speaker session state unreadable` (naming the causes that ended so
+one class recovering does not read like an all-clear while the other class is
+open). A POP can hold
 two open operational incidents at once: one `controller` incident
 (`withdrawal_pending`, `speaker_observation`, `reconciliation_failing`) and one
 `detector` incident (`detector_silent`, `detector_traffic_stale`). Every alert
@@ -821,7 +824,7 @@ details.
 | `attack.unprotected` | Attack Without a Rule | warning | `1 open attack at iad1 without a complete set of rules, for customer <id>.` Then one line per attack and what to do |
 | `attack.ending` | Mitigation Ending | warning | `Mitigation for 203.0.113.10 (udp_flood) at iad1: discard, automatic stop 2026-01-18 10:32:00 UTC.` Then any blocked reason and the action that works for the rule; see [rules close to automatic stop](#rules-close-to-automatic-stop) |
 | `operations.degraded` | Operations Degraded | warning | `Operations degraded at iad1: pending withdrawals` |
-| `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1` |
+| `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1: pending withdrawals` |
 
 | Destination | Format |
 |-------------|--------|
