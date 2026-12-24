@@ -86,10 +86,11 @@ the controller upgrade.
   30. A changed value counts from the next start, so 0.30.0 still stops with
   its old one. Allow enough time for a load balancer to reroute traffic.
 - **[Check Graceful
-  Restart](docs/how-to/upgrading.md#move-rustbgpd-to-0891).** With Graceful
-  Restart on any neighbor, upgrade prefixd first, then rustbgpd to 0.89.1
+  Restart](docs/how-to/upgrading.md#move-rustbgpd-to-0900).** With Graceful
+  Restart on any neighbor, upgrade prefixd first, then rustbgpd to 0.90.0
   (minimum 0.88.0). Check remote proxy ping limits and `.env` for an old
-  `PREFIXD_RUSTBGPD_IMAGE` pin; withdraw diversions before restarting the
+  `PREFIXD_RUSTBGPD_IMAGE` pin; set `admin_down` or `graceful_restart = false`
+  on neighbors known to be away; withdraw diversions before restarting the
   speaker.
 - **[Check blackhole leases
   separately](docs/how-to/upgrading.md#check-speaker-support-and-blackhole-playbooks).**
