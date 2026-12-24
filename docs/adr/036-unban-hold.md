@@ -59,6 +59,8 @@ would also lengthen the unprotected gap after a withdrawal.
 
 Every detector ban that creates or extends a mitigation sets
 `unban_hold_until = min(ban time + hold_seconds, expires_at)`.
+(The [2026-12-24 amendment](#amendment-2026-12-24-hold-through-a-renewed-ttl)
+replaces this formula and the column name.)
 
 When a detector unban selects a live mitigation:
 
@@ -274,7 +276,9 @@ the detector's wait and the hold, never their sum.
   `min(…, expires_at)` cap means it holds until expiry. Startup, reload and
   `prefixd --check` warn and name each such playbook.
 - **Timing.** The hold is resolved at ban time and stored as
-  `unban_hold_until`, so a change applies to later bans only.
+  `unban_hold_until`, so a change applies to later bans only. (Since the
+  [2026-12-24 amendment](#amendment-2026-12-24-hold-through-a-renewed-ttl), the
+  column is `unban_hold_requested_until` and holds the uncut time.)
 
 The hold is off by default. Whether a router samples before or after FlowSpec
 is a platform fact prefixd cannot observe, and on a platform that samples
