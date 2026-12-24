@@ -1969,7 +1969,8 @@ them can be lost. Before you restart, set `admin_down = true` or
 `graceful_restart = false` on neighbors you know are away, or delete them.
 During this wait, do not reload an export policy that newly permits blackholes
 for a neighbor: a blackhole that reached it only through that reload can stay
-there after its withdrawal until the wait ends. Blackholes that prefixd adds or
+there after its withdrawal until the wait ends, or in rare cases until the
+session resets. Blackholes that prefixd adds or
 withdraws under an unchanged policy are not affected.
 
 **Kernel blackhole routes:** if your config sets or ever set
