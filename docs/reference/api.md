@@ -6261,8 +6261,9 @@ the same object as `GET /v1/scrubbers` `profiles`, after re-arm and each
 lifecycle pass. `operations_incident` carries the full incident snapshot after
 an incident opens, its active causes change, or it resolves; `status` is `open`
 or `resolved`, and `causes` lists codes from `withdrawal_pending`,
-`speaker_observation` and `reconciliation_failing`. It is sent after the
-database commit. None replaces a refresh after `resync_required`.
+`speaker_observation`, `reconciliation_failing`, `detector_silent` and
+`detector_traffic_stale`. It is sent after the database commit. None replaces a
+refresh after `resync_required`.
 
 Event ingestion is not a frame type: the feed carries mitigation and scrubber
 lifecycle changes, and event lists retain their periodic API refresh.

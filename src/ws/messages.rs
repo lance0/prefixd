@@ -26,6 +26,8 @@ pub enum OperationsIncidentCause {
     WithdrawalPending,
     SpeakerObservation,
     ReconciliationFailing,
+    DetectorSilent,
+    DetectorTrafficStale,
 }
 
 /// One operations incident frame, carrying the full current snapshot.
@@ -284,7 +286,9 @@ mod tests {
             serde_json::json!([
                 "withdrawal_pending",
                 "speaker_observation",
-                "reconciliation_failing"
+                "reconciliation_failing",
+                "detector_silent",
+                "detector_traffic_stale"
             ])
         );
 
