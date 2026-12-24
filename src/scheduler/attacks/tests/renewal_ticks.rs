@@ -726,7 +726,7 @@ async fn the_winning_step_controls_both_half_time_and_the_capped_deadline() {
     settings.guardrails.max_lifetime_seconds = None;
     settings.timers.open_attack_max_age_seconds.police = 122;
     assert_eq!(deadline(&settings, t + seconds(92)), Some(t + seconds(122)));
-    assert_eq!(deadline(&settings, t + seconds(93)), None);
+    assert_eq!(deadline(&settings, t + seconds(93)), Some(t + seconds(122)));
     m.expires_at = t + seconds(123);
     assert_eq!(
         next_deadline(&settings, &m, t + seconds(90), votes.into_iter()),

@@ -3,8 +3,9 @@
 ## Status
 
 Accepted 2026-12-22. Slice 1 is built. Slice 2 includes the unban of §6 with
-`rule_kept`, the playbook TTL check and admission by age. Renewal is built;
-`attack.ending` is not built.
+`rule_kept`, the playbook TTL check and admission by age. Slice 2 renewal,
+`attack.ending`, the event detail fields, `prefixdctl` and the operator
+documents are built; the dashboard update is not built, and 0.31 waits for it.
 
 ## Amendment 2026-12-23: renewing a shared rule
 
@@ -31,12 +32,10 @@ the saved decision even after a settings change. Retry only a pending
 delete from that decision.
 
 **Warnings.** Show each rule's deadline, automatic stop and reason renewal
-is blocked, without a renewal history. Send `attack.ending` 15 minutes
-before the automatic stop. If nothing extends the rule, use the later of
-15 minutes before expiry and halfway from `updated_at` to expiry (§7).
-For an unknown attack with a live rule, send it on the next pass. Never
-also send `attack.unprotected` for that attack in the same state. If the
-last rule expires while the attack remains open, report the loss then.
+is blocked, without a renewal history. Warn once per unchanged stop when at
+most 15 minutes remain and at least half the interval has passed (§7).
+Report partial refusals and unknown answers separately, once per attack,
+even when the rule is shared or its ending was already reported.
 
 **Takeover.** The old controller can use its previous playbook until it
 notices the lost database session, normally within about four seconds
@@ -161,9 +160,9 @@ If it cannot be read, nothing is renewed, counted or alerted. A ban still being
 processed is not `unknown`: it has the lifecycle lock until its answer is written.
 The pass reads without that lock, then takes it only to read the bans without a final
 answer again. If that fails or takes too long, those attacks are not known yet: the
-pass logs a warning and leaves out the count of `unknown`, and they get no alert and
-no end. All others are counted and alerted as usual. The list uses what the last pass
-saw.
+pass logs a warning, omits the `unknown` count and records no end for those
+attacks. It still counts answered attacks, but sends no alerts and keeps the
+previous warning state until a complete read. The list uses what the last pass saw.
 
 **Coverage is computed.** A rule is live if it is active, its deadline has not
 passed and it has no pending withdrawal, whether or not the expiry check has run.
@@ -282,8 +281,10 @@ source. It works with correlation off.
 
 The one-second check renews a rule when at most half of its TTL step is left. The
 new deadline is now plus the current playbook TTL, or the rule's stop if that is
-earlier. It is written only if it is later than the present one and leaves at least
-the minimum TTL. Otherwise the rule keeps its deadline.
+earlier. Check the minimum TTL on the playbook step, not on the time left to
+the stop. A final renewal of a live rule may therefore leave less than the
+minimum. It must still move the deadline forward. This exception does not
+apply to a new rule or an operator extension.
 
 **Order.** Controller turn, lifecycle lock, `automation_controls` and the POP's
 speaker binding for share, rules by ID for update. After the last wait, one
@@ -412,8 +413,13 @@ an error can be followed by a success.
 ### 7. What an operator sees
 
 - Events and the dashboard show open, ended (and by what) or `unknown`, coverage,
-  the reason, and the deadline and stop in UTC. `GET /v1/events` filters on attacks
-  that are `none` or `unknown`.
+  the reason, and the deadline and stop in UTC. `GET /v1/events/{id}` adds each
+  live rule's `automatic_stop_at` and `renewal_blocked_reason`, and
+  `prefixdctl events show` prints them. `GET /v1/events` filters on attacks that
+  are `none` or `unknown`. A dashboard update for these fields follows separately.
+  If renewal skips a busy row with `SKIP LOCKED`, `renewal_blocked_reason`
+  stays absent. The next check can retry the same rule; contention changes
+  neither its eligibility nor its automatic stop.
 - `prefixd_open_attacks{pop,coverage}` counts them, with `unknown` as its own
   value. A failed read removes the series; it never reports zero.
 - The pre-resume review of [ADR 039](039-pause-automated-mitigations.md) also
@@ -423,14 +429,28 @@ an error can be followed by a success.
 
 | Alert | Sent |
 | --- | --- |
-| `attack.ending`, warning (slice 2) | For an open attack, 15 minutes before the rule's automatic stop, or at once if less time remains. If nothing extends the rule, use the timing below. An `unknown` attack with a live rule warns on the next successful pass regardless of time. One message per rule and warning deadline, never grouped, with the exact end time and what a person can do |
-| `attack.unprotected`, warning | When an attack becomes `none`, or opens with a rule refused by quota, rate, another owner or the speaker, or is `unknown` without a live rule. Not for a person's withdrawal, a missing playbook or a missing corroboration; `event.not_owned` covers inventory |
+| `attack.ending`, warning (slice 2) | One message per rule while its stop stays the same, never grouped. After a warning for a different stop, a return to the previous stop warns again when due. Text gives UTC to whole seconds, any reason renewal is blocked and what to do. The incident key uses the exact stop |
+| `attack.unprotected`, warning | When an attack becomes `none`, has a partial refusal, or is `unknown` with or without a live rule. Not for a person's withdrawal, a missing playbook or a missing corroboration; `event.not_owned` covers inventory. Independent of `attack.ending` |
 
-For a blackhole or any other rule that nothing extends, warn on the first
-pass at or after both `expires_at - 900 seconds` and the midpoint between
-`updated_at` and `expires_at`. A 120-second blackhole warns after 60 seconds
-if the attack is still open. A write that advances `updated_at` without
-moving expiry can delay the warning but cannot bring it forward.
+Each pass queues unprotected summaries first, then at most eight unsent
+endings ordered by stop and rule ID. Each message names the remaining count
+when more are due. With no ending subscriber, skip the outlook read. With
+one, use its current action and deadline, skipping rules that disappeared.
+An incomplete attack read skips both alerts. A failed outlook read skips only
+endings and preserves their history; summaries need only the attack read.
+Detail retries inconsistent reads once before `503`.
+
+Warn when at most 900 seconds remain to the automatic stop and at least half
+the interval to it has passed. Count from `created_at` even after the last
+renewal. Only if renewal is blocked, count from `updated_at` instead. A
+120-second blackhole warns after 60 seconds if the attack is still open.
+
+If protection must continue, extend the live enforced FlowSpec rule by ID,
+subject to current ownership, safelists, TTL bounds and total lifetime. The
+attack age does not cap an operator extension. A second rule with the same
+match would conflict. At the lifetime cap or for a blackhole, reassess after
+withdrawal before admitting another rule. A simulation cannot be extended
+and provides no protection.
 
 `attack.unprotected` is one message per customer with a count and up to ten attacks.
 The first is sent at once. More within five minutes wait for one summary, so a burst
@@ -438,7 +458,7 @@ across passes is not lost. It is not repeated for the same attacks; the metric
 serves as the reminder. An attack counts as told once at least one destination took
 the message into its queue. A failed send after that is not repeated. This state is in memory, so after a restart the first
 complete read sends one message per customer again, under the same incident key. A
-failed read sends nothing and forgets nothing.
+failed attack read sends nothing and forgets nothing.
 
 ## Example and failures
 
@@ -447,15 +467,19 @@ FastNetMon Community with `ban_time` 1900, police TTL 120 and lease 60:
 | Case | Result |
 | --- | --- |
 | Normal end | Rule until 120 seconds, renewed at 60 and then once a minute. The unban comes at about 1900 to 1960 if the attack is over, and the rule is withdrawn |
-| Lost unban | Warning at 5:45 hours, last deadline at 6:00, then `attack.unprotected`. The unban of a later ban for the same victim ends both attacks |
+| Lost unban | Warning at 5:45 hours, last deadline and attack close at 6:00, no second alert. The attack ends by `max_age`; a detector that still sees it must report it under a fresh ID or a person creates the rule by hand. The unban of a later ban for the same victim ends both attacks |
 | FastNetMon restarts | It keeps bans [in memory only][fnm-mem] and [exits without unbans][fnm-exit]. A running attack gets a new ID; a finished one is a lost unban |
 | Pause at 600 | Rule ends by 720, then the alert. FastNetMon stays silent. The review shows what to create by hand. After a shorter pause the live rule is renewed again |
-| prefixd is back before the deadline, 60 to 120 seconds away | A leased rule leaves the speaker after one lease and returns with prefixd |
-| **prefixd is down longer than that** | **The rule is gone and does not come back.** The attack stays open and is shown as `none`. `attack.unprotected` is sent after the first read, and a person creates the rule |
+| prefixd returns before expiry | If the lease lapsed, reconciliation can restore the still-live rule |
+| prefixd returns after expiry | The expired rule is not added again. A still-open attack without another rule is shown as `none` and triggers `attack.unprotected` |
 
-The FastNetMon guide therefore recommends a TTL of 600 seconds once slice 2 is in:
-its deadline is then always at least five minutes away when prefixd stops. An unban
-still withdraws it at once.
+The FastNetMon guide recommends 600 seconds. Halfway through a full step,
+a running controller has five minutes to recover from an interruption of
+rule renewal. During a database outage, lease renewal remains subject to the
+owner-wide bound in §5. If prefixd stops, rustbgpd removes leased rules within
+one lease (60 seconds by default) plus RIB queue lag, regardless of TTL.
+Unleased rules can outlive expiry on a running speaker until prefixd returns
+and removes them.
 
 The documented cleanup keeps events for 7 days, longer than any attack is open.
 After that, a report with the same ID is new, as today.
@@ -501,7 +525,8 @@ and the list of live rules, land these changes in order:
   and lease notification together. Prove the rule and load requirements below.
 - **C. Operator view.** Show `automatic_stop_at` and `renewal_blocked_reason`,
   add `attack.ending`, update the dashboard and document operation and upgrades.
-  Do not release 0.31 between B and C.
+  The controller, CLI, event detail and documents are built. The dashboard
+  lands separately. Do not release 0.31 between B and C.
 
 Before B merges, the [lease model](../../formal/leases/README.md) must pass
 both `just check-leases` and `just check-leases-deep`, and the

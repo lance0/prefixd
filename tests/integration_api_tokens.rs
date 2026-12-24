@@ -2791,6 +2791,7 @@ const ROUTE_ACCESS: &[(&str, &str, RouteAccess)] = &[
     ("get", "/v1/audit", RouteAccess::Operator),
     ("get", "/v1/events", RouteAccess::Viewer),
     ("get", "/v1/events/rates", RouteAccess::Viewer),
+    ("get", "/v1/events/{id}", RouteAccess::Viewer),
     ("get", "/v1/mitigations", RouteAccess::Viewer),
     ("get", "/v1/mitigations/{id}", RouteAccess::Viewer),
     ("get", "/v1/automation", RouteAccess::Viewer),

@@ -83,6 +83,12 @@ pub(super) enum EventCommands {
         page: PageArgs,
     },
 
+    /// Show one event and the rules of its attack
+    Show {
+        /// Event ID
+        id: uuid::Uuid,
+    },
+
     /// Test one sample ban against the loaded playbooks or a draft (operator role
     /// or above). Policy and current checks only; nothing is saved or sent to a router
     Preview {
@@ -564,6 +570,7 @@ pub(super) async fn cmd_events(
             range,
             page,
         } => (source, vector, outcome, mitigation_id, search, range, page),
+        EventCommands::Show { id } => return show_event(client, id, format).await,
         EventCommands::Preview { file } => {
             return super::event_preview::run(client, &file, format).await;
         }
@@ -590,6 +597,154 @@ pub(super) async fn cmd_events(
         ("end", range.end),
     ];
     list(client, listing, &filters, page, format).await
+}
+
+async fn show_event(client: &Client, id: uuid::Uuid, format: OutputFormat) -> Result<(), CliError> {
+    let event: Value = client.get(&format!("/v1/events/{id}")).await?;
+    let text = event_output(&event, format)?;
+    emit(&text).map(|_| ())
+}
+
+/// The controller's event object is the contract; JSON keeps every API field.
+fn event_output(event: &Value, format: OutputFormat) -> Result<String, CliError> {
+    if event["event_id"].as_str().is_none() {
+        return Err("parse error: the response is not an event".into());
+    }
+    Ok(match format {
+        OutputFormat::Json => {
+            let mut text = serde_json::to_string_pretty(event)
+                .map_err(|error| CliError::failure(error.to_string()))?;
+            text.push('\n');
+            text
+        }
+        OutputFormat::Table => event_detail_text(event),
+    })
+}
+
+fn id_list(row: &Value, field: &str) -> String {
+    let ids: Vec<_> = row[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(human_text)
+        .collect();
+    if ids.is_empty() {
+        "-".into()
+    } else {
+        ids.join(", ")
+    }
+}
+
+/// One event and the attack it opened. Each live rule shows its expiry, the
+/// stop renewal holds it to, and why renewal is blocked when it is.
+fn event_detail_text(event: &Value) -> String {
+    let mut text = String::new();
+    let outcome = match cell(event, "outcome") {
+        outcome if event["outcome"] == "dry_run" => format!("{outcome} ({DRY_RUN_NOTE})"),
+        outcome => outcome,
+    };
+    let mut fields = vec![
+        ("Event ID:", cell(event, "event_id")),
+        ("External ID:", cell(event, "external_event_id")),
+        ("Source:", cell(event, "source")),
+        ("Victim IP:", cell(event, "victim_ip")),
+        ("Vector:", cell(event, "vector")),
+        ("Protocol:", cell(event, "protocol")),
+        ("Action:", cell(event, "action")),
+        ("Event time:", cell(event, "event_timestamp")),
+        ("Ingested:", cell(event, "ingested_at")),
+        ("Confidence:", cell(event, "confidence")),
+        ("Bps:", cell(event, "bps")),
+        ("Pps:", cell(event, "pps")),
+        ("Destination ports:", cell(event, "top_dst_ports_json")),
+    ];
+    if !event["top_src_ports_json"].is_null() {
+        fields.push(("Source ports:", cell(event, "top_src_ports_json")));
+    }
+    fields.push(("Outcome:", outcome));
+    fields.push(("Reason:", cell(event, "outcome_reason")));
+    fields.push(("Mitigation IDs:", id_list(event, "outcome_mitigation_ids")));
+    if event["kept_mitigation_ids"]
+        .as_array()
+        .is_some_and(|ids| !ids.is_empty())
+    {
+        fields.push(("Kept IDs:", id_list(event, "kept_mitigation_ids")));
+    }
+    for (label, value) in fields {
+        let _ = writeln!(text, "{label:<19}{value}");
+    }
+
+    let attack = &event["attack"];
+    if !attack.is_object() {
+        let _ = writeln!(text, "\n{:<19}-", "Attack:");
+        return text;
+    }
+    let state = cell(attack, "state");
+    let summary = match cell(attack, "coverage") {
+        coverage if coverage == "-" => state,
+        coverage => format!("{state}, coverage {coverage}"),
+    };
+    let _ = writeln!(text, "\n{:<19}{summary}", "Attack:");
+    let _ = writeln!(text, "{:<19}{}", "Rules live:", cell(attack, "rules_live"));
+    let _ = writeln!(
+        text,
+        "{:<19}{}",
+        "Rules refused:",
+        cell(attack, "rules_refused")
+    );
+    if !attack["rule_expires_at"].is_null() {
+        let _ = writeln!(
+            text,
+            "{:<19}{}",
+            "Next rule ends:",
+            cell(attack, "rule_expires_at")
+        );
+    }
+    let _ = writeln!(text, "{:<19}{}", "Closes at:", cell(attack, "closes_at"));
+    if !attack["ended_at"].is_null() {
+        let ended = match cell(attack, "ended_by") {
+            by if by == "-" => cell(attack, "ended_at"),
+            by => format!("{} by {by}", cell(attack, "ended_at")),
+        };
+        let _ = writeln!(text, "{:<19}{ended}", "Ended:");
+    }
+    match attack["rules"].as_array() {
+        Some(rules) if !rules.is_empty() => {
+            let _ = writeln!(text, "\nLive rules:");
+            let _ = writeln!(
+                text,
+                "{:<36}  {:<10}  {:<30}  {:<30}  RENEWAL_BLOCKED_REASON",
+                "MITIGATION_ID", "ACTION", "EXPIRES_AT", "AUTOMATIC_STOP_AT"
+            );
+            let _ = writeln!(text, "{}", "-".repeat(120));
+            for rule in rules {
+                let _ = writeln!(
+                    text,
+                    "{:<36}  {:<10}  {:<30}  {:<30}  {}",
+                    cell(rule, "mitigation_id"),
+                    cell(rule, "action_type"),
+                    cell(rule, "expires_at"),
+                    cell(rule, "automatic_stop_at"),
+                    cell(rule, "renewal_blocked_reason"),
+                );
+            }
+            if let Some(total) = attack["rules_live"].as_u64()
+                && total > rules.len() as u64
+            {
+                let _ = writeln!(text, "Showing {} of {total} live rules.", rules.len());
+            }
+            let _ = writeln!(
+                text,
+                "Rules are controller intent, not proof of router enforcement."
+            );
+        }
+        Some(_) => {
+            let _ = writeln!(text, "\nLive rules: none");
+        }
+        None => {}
+    }
+    text
 }
 
 pub(super) async fn cmd_audit(
@@ -736,6 +891,196 @@ mod tests {
     use axum::{body::Body, http::Uri};
     use std::sync::Arc;
     use tokio::sync::Notify;
+
+    fn event_detail_event() -> Value {
+        serde_json::json!({
+            "event_id": "550e8400-e29b-41d4-a716-446655440000",
+            "external_event_id": "fm-evt-1234",
+            "source": "fastnetmon",
+            "event_timestamp": "2026-01-18T10:29:58Z",
+            "ingested_at": "2026-01-18T10:30:00Z",
+            "victim_ip": "203.0.113.10",
+            "vector": "udp_flood",
+            "protocol": 17,
+            "bps": 1200000000,
+            "pps": 800000,
+            "top_dst_ports_json": "[53,123]",
+            "confidence": 0.95,
+            "action": "ban",
+            "outcome": "mitigated",
+            "outcome_reason": null,
+            "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"],
+            "attack": {
+                "state": "open",
+                "coverage": "some",
+                "rules_refused": 1,
+                "rules_live": 3,
+                "rule_expires_at": "2026-01-18T10:32:00Z",
+                "rules": [
+                    {
+                        "mitigation_id": "660e8400-e29b-41d4-a716-446655440001",
+                        "action_type": "blackhole",
+                        "expires_at": "2026-01-18T10:32:00Z",
+                        "automatic_stop_at": "2026-01-18T10:32:00Z",
+                        "renewal_blocked_reason": "blackhole"
+                    },
+                    {
+                        "mitigation_id": "660e8400-e29b-41d4-a716-446655440002",
+                        "action_type": "police",
+                        "expires_at": "2026-01-18T10:35:00Z",
+                        "automatic_stop_at": "2026-01-18T16:30:00Z"
+                    }
+                ],
+                "closes_at": "2026-01-18T16:30:00Z"
+            }
+        })
+    }
+
+    #[test]
+    fn event_detail_shows_each_rule_stop_and_renewal_reason() {
+        let text = event_detail_text(&event_detail_event());
+        let attack = text
+            .lines()
+            .find(|line| line.starts_with("Attack:"))
+            .unwrap();
+        assert_eq!(
+            attack.split_whitespace().collect::<Vec<_>>(),
+            ["Attack:", "open,", "coverage", "some"],
+            "{text}"
+        );
+        assert!(text.contains("AUTOMATIC_STOP_AT"), "{text}");
+        assert!(text.contains("RENEWAL_BLOCKED_REASON"), "{text}");
+        let blocked = text
+            .lines()
+            .find(|line| line.starts_with("660e8400-e29b-41d4-a716-446655440001"))
+            .unwrap();
+        assert!(blocked.contains("blackhole"), "{blocked:?}");
+        assert_eq!(blocked.matches("2026-01-18T10:32:00Z").count(), 2);
+        assert!(blocked.ends_with("blackhole"), "{blocked:?}");
+        let renewable = text
+            .lines()
+            .find(|line| line.contains("660e8400-e29b-41d4-a716-446655440002"))
+            .unwrap();
+        assert!(renewable.contains("police"), "{renewable:?}");
+        assert!(renewable.contains("2026-01-18T10:35:00Z"), "{renewable:?}");
+        assert!(renewable.contains("2026-01-18T16:30:00Z"), "{renewable:?}");
+        assert!(renewable.ends_with("  -"), "{renewable:?}");
+        assert!(text.contains("Showing 2 of 3 live rules."), "{text}");
+        assert!(text.contains("not proof of router enforcement"), "{text}");
+    }
+
+    #[test]
+    fn event_output_keeps_api_fields_in_json_and_refuses_a_non_event() {
+        let event = event_detail_event();
+        let printed = event_output(&event, OutputFormat::Json).unwrap();
+        let echoed: Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(echoed, event);
+        assert!(printed.contains("\"automatic_stop_at\""));
+        assert!(printed.contains("\"renewal_blocked_reason\""));
+        let error = event_output(
+            &serde_json::json!({"error": "not found"}),
+            OutputFormat::Table,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "parse error: the response is not an event"
+        );
+    }
+
+    #[test]
+    fn event_detail_labels_simulation_and_escapes_detector_text() {
+        let mut event = event_detail_event();
+        event["source"] = "detector\u{1b}[2J".into();
+        event["outcome"] = "dry_run".into();
+        event["outcome_reason"] = "refused\u{1b}[31m".into();
+        event["attack"]["rules"][0]["renewal_blocked_reason"] = "paused\u{1b}[0m".into();
+        let text = event_detail_text(&event);
+        assert!(text.contains("dry_run (dry run; nothing sent)"), "{text}");
+        assert!(text.contains("\\u{1b}[2J"), "{text}");
+        assert!(text.contains("\\u{1b}[31m"), "{text}");
+        assert!(text.contains("paused\\u{1b}[0m"), "{text}");
+        assert!(!text.contains('\u{1b}'), "{text}");
+    }
+
+    #[test]
+    fn event_detail_handles_a_missing_or_ended_attack() {
+        let event = serde_json::json!({
+            "event_id": "550e8400-e29b-41d4-a716-446655440000",
+            "outcome": "safelisted",
+            "outcome_mitigation_ids": [],
+            "attack": null
+        });
+        let text = event_detail_text(&event);
+        let attack = text
+            .lines()
+            .find(|line| line.starts_with("Attack:"))
+            .unwrap();
+        assert_eq!(
+            attack.split_whitespace().collect::<Vec<_>>(),
+            ["Attack:", "-"]
+        );
+        assert!(!text.contains("Live rules"), "{text}");
+
+        let ended = serde_json::json!({
+            "event_id": "550e8400-e29b-41d4-a716-446655440000",
+            "outcome": "mitigated",
+            "outcome_mitigation_ids": [],
+            "attack": {
+                "state": "ended",
+                "rules_refused": 0,
+                "rules_live": 0,
+                "rules": [],
+                "closes_at": "2026-01-18T16:30:00Z",
+                "ended_at": "2026-01-18T16:30:00Z",
+                "ended_by": "max_age"
+            }
+        });
+        let text = event_detail_text(&ended);
+        let attack = text
+            .lines()
+            .find(|line| line.starts_with("Attack:"))
+            .unwrap();
+        assert_eq!(
+            attack.split_whitespace().collect::<Vec<_>>(),
+            ["Attack:", "ended"]
+        );
+        let ended_line = text
+            .lines()
+            .find(|line| line.starts_with("Ended:"))
+            .unwrap();
+        assert_eq!(
+            ended_line.split_whitespace().collect::<Vec<_>>(),
+            ["Ended:", "2026-01-18T16:30:00Z", "by", "max_age"]
+        );
+        assert!(text.contains("Live rules: none"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn event_show_reads_one_event_once() {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let records = seen.clone();
+        let event = event_detail_event().to_string();
+        let app = axum::Router::new().fallback(move |uri: Uri| {
+            let records = records.clone();
+            let event = event.clone();
+            async move {
+                records.lock().unwrap().push(uri.to_string());
+                Body::from(event)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::new(api, None).unwrap();
+        let id = uuid::Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").unwrap();
+        show_event(&client, id, OutputFormat::Json).await.unwrap();
+        server.abort();
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec!["/v1/events/550e8400-e29b-41d4-a716-446655440000"]
+        );
+    }
 
     #[test]
     fn an_event_names_the_rules_that_an_unban_kept() {

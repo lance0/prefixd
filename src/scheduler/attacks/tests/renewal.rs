@@ -188,10 +188,14 @@ async fn shared_rule_keeps_its_writer_and_hold_until_the_last_end(db: Db) {
     assert!(check(&w, 0).await[0].is_active());
 }
 
-/// The rule keeps the vector of the ban that created it. Any ban that earns the
-/// same match, action and rate holds it.
-async fn an_attack_with_another_vector_renews_and_ends_a_shared_rule(db: Db) {
-    let w = World::at(&db, past(70), |_| {});
+fn tcp(vector: &str, action: &str) -> Value {
+    let mut body = report(vector, action);
+    body["vector"] = json!(vector);
+    body
+}
+
+/// Leave only the ACK attack holding the rule created by the SYN attack.
+pub(super) async fn transfer_tcp_rule(w: &World) {
     w.state.playbooks.write().await.value = Playbooks::from_yaml(
         "
 playbooks:
@@ -204,20 +208,19 @@ playbooks:
 ",
     )
     .unwrap();
-    let tcp = |vector: &str, action| {
-        let mut body = report(vector, action);
-        body["vector"] = json!(vector);
-        body
-    };
-    send(&w, tcp("syn_flood", "ban")).await;
+    send(w, tcp("syn_flood", "ban")).await;
+    assert_eq!(send(w, tcp("ack_flood", "ban")).await["status"], "extended");
     assert_eq!(
-        send(&w, tcp("ack_flood", "ban")).await["status"],
-        "extended"
-    );
-    assert_eq!(
-        send(&w, tcp("syn_flood", "unban")).await["status"],
+        send(w, tcp("syn_flood", "unban")).await["status"],
         "rule_kept"
     );
+}
+
+/// The rule keeps the vector of the ban that created it. Any ban that earns the
+/// same match, action and rate holds it.
+async fn an_attack_with_another_vector_renews_and_ends_a_shared_rule(db: Db) {
+    let w = World::at(&db, past(70), |_| {});
+    transfer_tcp_rule(&w).await;
     w.advance(70);
     let renewed = &check(&w, 1).await[0];
     assert_eq!(renewed.vector.as_str(), "syn_flood");
@@ -402,14 +405,31 @@ async fn an_earlier_stop_caps_the_grant_and_cannot_repeat(db: Db) {
     check(&w, 0).await;
 }
 
-async fn no_short_final_grant_or_revival(db: Db) {
-    let w = World::at(&db, past(100), |s| {
-        s.guardrails.max_lifetime_seconds = Some(125)
+async fn short_final_grant_reaches_the_stop_without_revival(db: Db) {
+    let w = World::at(&db, past(35), |s| {
+        alerting(s);
+        s.timers.min_ttl_seconds = 60;
+        s.guardrails.max_lifetime_seconds = Some(70);
     });
+    w.state.playbooks.write().await.value =
+        Playbooks::from_yaml(&PLAYBOOKS.replace("120", "60")).unwrap();
+    let stop = w.clock.now() + SignedDuration::from_secs(70);
     send(&w, ban("short")).await;
-    w.advance(100);
+    w.advance(35);
+    let mut window = AttackWindow::default();
+    w.pass(&mut window).await;
+    let alerts = w.attack_alerts().await;
+    assert_eq!(alerts.len(), 1);
+    assert!(
+        alerts[0]
+            .message
+            .contains(&stop.strftime("%Y-%m-%d %H:%M:%S UTC").to_string())
+    );
+    assert_eq!(check(&w, 1).await[0].expires_at, stop);
     check(&w, 0).await;
-    advance(&db, &w, 20).await;
+    w.pass(&mut window).await;
+    assert!(w.attack_alerts().await.is_empty());
+    advance(&db, &w, 36).await;
     let uncapped = World::at(&db, w.clock.clone(), |_| {});
     check(&uncapped, 0).await;
 }
@@ -548,7 +568,7 @@ mod both {
         changed_match_skips_only_that_sibling,
         dry_run_does_not_cross_modes,
         an_earlier_stop_caps_the_grant_and_cannot_repeat,
-        no_short_final_grant_or_revival,
+        short_final_grant_reaches_the_stop_without_revival,
         unknown_refused_and_partial_answers_are_distinct,
         pending_safelisted_and_deferred_rules_do_not_move,
         manual_and_blackhole_rules_are_not_renewed,

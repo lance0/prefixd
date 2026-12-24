@@ -3244,6 +3244,28 @@ impl RepositoryTrait for Repository {
         self.read_renewal_bans(settings, windows, selected).await
     }
 
+    async fn renewal_inputs(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        ids: &[Uuid],
+    ) -> Result<(Vec<AttackEvent>, Vec<Mitigation>)> {
+        let mut db = self.bounded_read_connection().await?;
+        let bans = Self::linked_bans(&mut db, settings, now, ids, None).await?;
+        // Older owners can spell the same IPv6 network differently and
+        // have different scope hashes. Use the renewal pass's POP inventory.
+        let rows = sqlx::query_as::<_, MitigationRow>(ACTIVE_MITIGATIONS)
+            .bind(&settings.pop)
+            .fetch_all(&mut *db)
+            .await?;
+        Ok((
+            bans,
+            rows.into_iter()
+                .map(Mitigation::from_row)
+                .collect::<Result<_>>()?,
+        ))
+    }
+
     async fn renew_rules(
         &self,
         batch: &crate::domain::RenewalBatch<'_>,
@@ -3270,8 +3292,8 @@ impl RepositoryTrait for Repository {
                     $join,
                     " CROSS JOIN LATERAL (
                          SELECT count(*) AS rules_live, min(m.expires_at) AS live_until,
-                                (array_agg(ROW(m.mitigation_id, m.action_type, m.expires_at)
-                                           ORDER BY m.expires_at, m.mitigation_id))[1:20] AS rules
+                                array_agg(ROW(m.mitigation_id, m.action_type, m.expires_at)
+                                          ORDER BY m.expires_at, m.mitigation_id) AS rules
                          FROM mitigations m
                          WHERE m.mitigation_id = ANY(e.outcome_mitigation_ids)
                            AND ",

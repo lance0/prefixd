@@ -113,7 +113,11 @@ pub(super) async fn live_rules_cap_details_not_count(db: Db) {
         )
         .unwrap();
     }
-    let w = World::with_playbooks(&db, &books, |s| s.quotas.max_active_per_customer = 30);
+    let w = World::with_playbooks(&db, &books, |s| {
+        alerting(s);
+        s.quotas.max_active_per_customer = 30;
+        s.guardrails.max_lifetime_seconds = Some(300);
+    });
     w.event(pair("many")).await;
     let mut rules = w.rules().await;
     assert_eq!(rules.len(), 21);
@@ -125,4 +129,22 @@ pub(super) async fn live_rules_cap_details_not_count(db: Db) {
         attack["rules"],
         json!(rules[..20].iter().map(detail).collect::<Vec<_>>())
     );
+    let mut window = AttackWindow::default();
+    w.advance(150);
+    for (batch, remaining) in rules.chunks(8).zip([13, 5, 0]) {
+        w.pass(&mut window).await;
+        let alerts = w.attack_alerts().await;
+        assert_eq!(alerts.len(), batch.len());
+        for (alert, rule) in alerts.iter().zip(batch) {
+            assert_eq!(alert.event_type, AlertEventType::AttackEnding);
+            assert_eq!(alert.mitigation_id, Some(rule.mitigation_id.to_string()));
+            if remaining == 0 {
+                assert!(!alert.message.contains("more rules"));
+            } else {
+                assert!(alert.message.contains(&format!("{remaining} more rules")));
+            }
+        }
+    }
+    w.pass(&mut window).await;
+    assert!(w.attack_alerts().await.is_empty());
 }
