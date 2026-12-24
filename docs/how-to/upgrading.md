@@ -467,7 +467,10 @@ or a `500` on the corroborator route. A very long adapter event ID also got a
 `503`. An unban now drops a negative size, an out-of-range confidence, more than
 64 source ports or raw details that contain NUL, so none of them stops a
 withdrawal. It still needs a usable source. An event ID is optional except where
-the adapter requires one, but any ID sent must be valid.
+the adapter requires one, but any ID sent must be valid. An empty or
+whitespace-only event ID is now stored as none, so every delivery counts as new
+and a second ban with it no longer answers `409 duplicate`; a sender that relied
+on that must send a distinct ID per attack.
 
 An Alertmanager or FastNetMon hostgroup unban repeats its ban's event ID. If a
 live rule came from an adapter ID over 1024 bytes that an earlier release could
