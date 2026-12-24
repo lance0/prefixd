@@ -2080,20 +2080,12 @@ live in the `rustbgpd-runtime` volume, mounted at `/run/rustbgpd`.
    transaction, confirm that one too: an abort puts the keys back. A config
    saved by 0.90.0 has `retain_pre_policy` only if you set it, but
    `rbgp config effective` always prints it.
-3. With Compose, check for the locator while the speaker runs, then stop only
-   that service:
-
-   ```bash
-   dc exec -T rustbgpd test -e /etc/rustbgpd/config.toml.commit-confirm-locator.json
-   dc stop rustbgpd
-   ```
-
-   Exit code 0 from `test` means the locator exists; 1 means it does not. If
-   `<config file>.commit-confirm-locator.json` still exists, do not delete it.
-   Start 0.90.0 again (`dc start rustbgpd` with Compose) so that it finishes the
-   undo, then repeat these steps. If it refuses to start because a policy or
-   dataset file changed or is gone, put the earlier file back first. On bare
-   metal, check the file next to the config and stop `rustbgpd` instead.
+3. Stop the daemon; with Compose, stop only that service with
+   `dc stop rustbgpd`. If `<config file>.commit-confirm-locator.json` still
+   exists next to the config file, do not delete it. Start 0.90.0 again
+   (`dc start rustbgpd` with Compose) so that it finishes the undo, then repeat
+   these steps. If it refuses to start because a policy or dataset file changed
+   or is gone, put the earlier file back first.
 4. Delete `commit-confirm-v3-prior.toml` and `commit-confirm-v3-metadata.json`
    from `runtime_state_dir` if they are there. Otherwise 0.88.0 can refuse
    every confirmed apply. Files that end in `.cleanup` can stay. With Compose,
