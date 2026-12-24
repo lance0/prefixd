@@ -1,8 +1,11 @@
 mod handler;
 mod messages;
 
+pub(crate) use handler::__path_ws_handler;
 pub use handler::ws_handler;
-pub use messages::{OperationsIncidentEvent, WsMessage};
+pub use messages::{
+    OperationsIncidentCause, OperationsIncidentEvent, OperationsIncidentStatus, WsMessage,
+};
 
 use tokio::sync::broadcast;
 
