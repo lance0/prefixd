@@ -54,9 +54,12 @@ the controller upgrade.
   Replace the dashboard, reload tabs and install matching `prefixdctl`: old
   tabs cannot save and `speaker list-routes` needs `read_at`.
 - **[Restore to go back](docs/how-to/upgrading.md#schema-029-is-one-way).**
-  Isolate detectors outside prefixd before restoring the backup. Compare
-  restored intent with live rules and reapply token revocations: a restore can
-  revive withdrawn rules and lose pauses and consumed event IDs.
+  Isolate detectors outside prefixd, then restore the backup together with the
+  configuration files saved before the upgrade: 0.30.0 refuses the new playbook
+  fields and alert events. It also refuses to start while the speaker holds a
+  leased rule that the backup does not know, so keep the order in the guide.
+  Compare restored intent with live rules and reapply token revocations: a
+  restore can revive withdrawn rules and lose pauses and consumed event IDs.
 
 #### Compose, systemd and speakers
 
@@ -67,10 +70,13 @@ the controller upgrade.
   defaults to PostgreSQL 18 but keeps existing 16 volumes on 16; changing the
   selector does not migrate data.
 - **[Replace only the controller
-  first](docs/how-to/upgrading.md#compose-container-log-limits).** A full
-  `docker compose up -d` recreates PostgreSQL and the speaker, dropping BGP
-  sessions. To keep another logging driver, override the new `json-file`
-  defaults before recreating containers.
+  first](docs/how-to/upgrading.md#docker-compose-upgrade).** A full `docker
+  compose up -d` recreates PostgreSQL and the speaker: BGP sessions drop and
+  the speaker loses all its rules, leased or not, until prefixd announces them
+  again. Routers drop them too, unless Graceful Restart keeps them. To keep
+  another logging driver, [override the new `json-file`
+  defaults](docs/how-to/upgrading.md#compose-container-log-limits) before
+  recreating containers.
 - **[Check the shutdown delay](docs/how-to/upgrading.md#controller-restart).**
   Shipped Compose files now drain for five seconds, but the default remains
   30. Allow enough time for a load balancer to reroute traffic.
@@ -82,10 +88,12 @@ the controller upgrade.
   speaker.
 - **[Check blackhole leases
   separately](docs/how-to/upgrading.md#check-speaker-support-and-blackhole-playbooks).**
-  Leasing only FlowSpec blocks saves and reloads of enforced blackhole steps
-  without listed sources. Check `blackhole.leased` and authorized sources: an
-  empty list permits no detector, and VPN and lease capabilities show backend
-  support, not a successful operation.
+  With only FlowSpec leased, an enforced blackhole step without listed sources
+  blocks startup, saves and reloads. 0.30.0 could accept such a save while
+  running, so run the new `prefixd --check` before stopping it. Check
+  `blackhole.leased` and authorized sources: an empty list permits no detector,
+  and VPN and lease capabilities show backend support, not a successful
+  operation.
 - **[Treat VPN creation returning `202` as
   accepted](docs/how-to/upgrading.md#check-speaker-support-and-blackhole-playbooks).**
   Preview can pass with the speaker offline. Check saved intent and speaker
@@ -139,8 +147,9 @@ the controller upgrade.
   FastNetMon](docs/how-to/upgrading.md#fastnetmon-restart-retries).**
   Reinstall the notify script on each host, remove `EVENT_POST_ATTEMPTS` for
   the ten-minute retry budget and preserve JSON error codes through proxies.
-  Keep outgoing detection off until then and review `min_bps` and `min_pps`
-  against the new Community rates.
+  Keep outgoing detection off until then and [review `min_bps` and
+  `min_pps`](docs/how-to/upgrading.md#fastnetmon-outgoing-reports) against the
+  new Community rates.
 - **[Enable renewal only for reliable
   ends](docs/how-to/upgrading.md#open-attacks-and-migration-035).** A missing
   `reports_end` stays off; new installs enable it for FastNetMon and
@@ -159,9 +168,10 @@ the controller upgrade.
 - **[Validate detector
   fields](docs/how-to/upgrading.md#check-detector-sources-and-sizes).** Fix
   blank sources, negative `bps` or `pps` on bans, NUL characters and adapter
-  event IDs over 1,024 bytes at the sender. Map each generic webhook port list
-  to one JSON array of integers and inspect `failed` and `results` for
-  refusals.
+  event IDs over 1,024 bytes at the sender. [Map each generic webhook port
+  list](docs/how-to/upgrading.md#check-webhook-port-formats) to one JSON array
+  of integers; an invalid list now rejects the ban. Inspect `failed` and
+  `results` for refusals.
 - **[Remove duplicate JSON
   keys](docs/how-to/upgrading.md#update-the-api-clients).** Include nested
   objects and unmapped fields. Expect `422 invalid_body` on single events and
@@ -171,8 +181,9 @@ the controller upgrade.
   response](docs/how-to/upgrading.md#update-the-api-clients).** Check
   `warning` and individual outcomes on `202`: a saved FlowSpec rule can be
   `unconfirmed` without an add attempt after a timeout or the six-second add
-  window. Check reconciliation and retry `503 storage_unavailable` with the
-  same ID.
+  window. Check reconciliation. A database failure before any rule is saved now
+  returns `503 storage_unavailable` instead of `500` on `/v1/events` and
+  `/v1/signals/fastnetmon`: retry with the same ID.
 
 #### API, CLI and dashboard clients
 
@@ -248,16 +259,21 @@ the controller upgrade.
   Replace the event or remove the destination; clearing a list can widen
   delivery.
 - **[Update explicit event
-  filters](docs/how-to/upgrading.md#uncovered-address-warnings).** Add
+  filters](docs/how-to/alerting.md#choose-events-per-destination).** Add
   `event.not_owned`, `event.outgoing_only`, `attack.unprotected` and
   `attack.ending` where needed; unfiltered destinations already include all
   four. Before downgrading, remove all four from filters and saved mutes and
   stop retries of outgoing-only reports.
 - **[Opt in to operations
-  alerts](docs/how-to/upgrading.md#detector-incidents-and-migration-038).**
-  Set `operations: true` per destination. With `heartbeat_interval_seconds`,
-  accept `detector_silent` and `detector_traffic_stale` in health, WebSocket
-  and webhook causes, plus `detector_waiting` in health detail.
+  alerts](docs/how-to/alerting.md#send-operational-incidents).** Set
+  `operations: true` per destination. Do not add `operations.degraded` or
+  `operations.recovered` to `events`: those names are refused. With
+  `heartbeat_interval_seconds`, [accept `detector_silent` and
+  `detector_traffic_stale`](docs/how-to/upgrading.md#detector-incidents-and-migration-038)
+  in health, WebSocket and webhook causes, plus `detector_waiting` in health
+  detail. After renaming a POP or changing the speaker backend, [close incidents
+  that cannot
+  clear](docs/how-to/upgrading.md#operations-incidents-and-migration-031).
 - **[Review Prometheus rules before
   loading](docs/how-to/upgrading.md#update-monitoring).** Set `fence_domain`
   per deployment, POP and speaker target, shared by active and standby
@@ -278,10 +294,10 @@ the controller upgrade.
   `export_evidence.error` on the rule. Update Unix socket refusal matches and
   use `prefixd_rustbgpd_read_aborts_total{outcome="failed"}` for failed walks.
 - **[Revise database
-  alerts](docs/how-to/upgrading.md#review-database-timeout-alerts).** Match
-  SQLSTATE for errors that can include data, and distinguish `client_deadline`
-  from `pool_timeout`. `database work timed out before commit` does not prove
-  rollback.
+  alerts](docs/how-to/upgrading.md#review-database-timeout-alerts).** [Match
+  SQLSTATE](docs/how-to/upgrading.md#update-monitoring) for errors that can
+  include data, and distinguish `client_deadline` from `pool_timeout`.
+  `database work timed out before commit` does not prove rollback.
 
 ### Security
 
@@ -654,9 +670,9 @@ the controller upgrade.
   `PREFIXD_TOKEN` when switching to the dashboard's `PREFIXD_TOKEN_FILE`
   setup. Setting both to nonempty values is an error.
 - **CLI filters treat values literally.** Special characters in `mitigations
-  list` no longer change the query. The command suggests `--all` when more
-  rows exist. `mitigations withdraw -f json` prints JSON even when the
-  withdrawal is pending.
+  list` filters no longer change the query. Remove any percent-encoding your
+  scripts add. The command suggests `--all` when more rows exist. `mitigations
+  withdraw -f json` prints JSON even when the withdrawal is pending.
 - **OpenAPI now describes VPN creation on `202`, configuration and alert test
   responses, valid action values and `401` errors on statistics, POP and IP
   history reads.**
