@@ -765,10 +765,6 @@ controller received the ban. Each action's own age limits the deadline at
 [ban admission](api.md#interrupted-ban-retries). Lowering the age does not
 shorten a rule already installed.
 
-Expiry is checked once per reconciliation pass, so a rule can stay up to one
-`reconciliation_interval_seconds` after its TTL ends, plus the time the withdrawal
-takes: about 30 seconds with the defaults.
-
 `unban_hold_seconds` keeps a detector ban installed for at least that long
 after the latest ban. An unban inside the hold does not withdraw the rule; the
 controller lowers the mitigation's expiry to the hold deadline and the existing
@@ -793,17 +789,27 @@ accepted and warned about; the hold then lasts until expiry.
 
 While the active controller runs, a one-second check withdraws rules for this
 POP from the speaker whose expiry is at or before now. A long FlowSpec or
-blackhole repair pass also runs that check between repair candidates, at most
-once per second and outside the lifecycle mutex, so slow repairs do not hold
-expiry until the pass ends. Orphan cleanup does not run the check, so its
-deletes can delay expiry by their own mutation budget. Normally a rule is
-withdrawn from the speaker within about two seconds of its expiry. The
-lifecycle mutex, database lock and statement waits, and the speaker call or
-retry can still delay it; the one-second gate can skip a repair boundary, and a
-due rule is withdrawn by the expiry tick or a later repair candidate. A failed
-read or delete stops further checks for that pass and pauses expiry ticks until
-the next normal pass; a failed save leaves that row for the next pass. Standby
-does not check.
+blackhole repair pass also runs that check between repair candidates, outside
+the lifecycle mutex, so slow repairs do not hold expiry until the pass ends.
+Orphan cleanup does not run the check, so its deletes can delay expiry by their
+own mutation budget. Normally a rule is withdrawn from the speaker within about
+two seconds of its expiry. The lifecycle mutex, database lock and statement
+waits, and the speaker call or retry can still delay it; the gate can skip a
+repair boundary, and a due rule is withdrawn by the expiry tick or a later
+repair candidate. A failed read or delete stops further expiry checks for that
+pass and pauses expiry ticks until the next normal pass; a failed save leaves
+that row for the next pass. Standby does not check.
+
+The active controller checks open-attack renewal independently of expiry and
+reconciliation. It waits one second after each check, even on failure.
+Selection has three seconds outside the lifecycle mutex. Only a nonempty
+selection queues for the mutex. It warns once after ten seconds in the queue,
+then keeps waiting. Once inside, renewal has 1.5 seconds to reread and commit
+up to 500 rules in batches of 100. A slow call holding the mutex can still
+delay renewal. A database row locked by another writer waits until a later
+check; other rules can renew.
+If the open-attack pass or renewal task stops unexpectedly, prefixd exits
+with an error so the service manager can restart it.
 
 `timers.quiet_period_after_withdraw_seconds` was removed in 0.30.0 and is
 refused at load.
@@ -1081,15 +1087,15 @@ source that is missing after a takeover counts as removed, not as silent.
 
 #### Open attacks
 
-A rule ends at its TTL even if the attack goes on. Many detectors report an
-attack once and stay silent until it is over, so nothing brings the rule back.
+Many detectors report an attack once and stay silent until it is over.
 With `reports_end: true` for a source, prefixd keeps each of its attacks open
 until the end arrives, shows which open attacks have no rule and sends
 [`attack.unprotected`](../how-to/alerting.md#open-attacks-without-a-rule).
 
-**An open attack does not automatically renew or recreate a rule.**
-Set a playbook TTL that covers the attack, or
-create a manual mitigation when the alert arrives.
+At half the current playbook TTL remaining, prefixd can extend a live detector
+FlowSpec rule if an open attack still qualifies for that same rule. Renewal
+stops at the attack age or rule lifetime limit, whichever comes first. It
+never recreates an expired rule or extends a blackhole or manual mitigation.
 
 ```yaml
 sources:
@@ -1136,6 +1142,11 @@ sources:
 - Load, reload, `prefixd --check` and `PUT /v1/config/correlation` refuse
   `reports_end: true` for a corroborating source, for `fastnetmon-hostgroup`,
   and for a webhook adapter without `fields.source_id` and `fields.action`.
+- Adding or renaming an inventory service does not by itself stop renewal.
+  The customer must stay the same, and the current playbook must still
+  select the same match (including ports), action and rate. The attack type
+  may differ from the one that created the rule.
+- A rule with an old-format scope hash is not renewed.
 
 `prefixd --check` prints the setting and the ages for each source, and
 `GET /v1/health/detail` returns them as `open_attacks`.

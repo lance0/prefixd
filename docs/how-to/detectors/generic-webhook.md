@@ -318,12 +318,12 @@ The first clear can withdraw a newer rule, so do not send delayed clears.
 If a matching end arrived before the ban, expect HTTP 200 with item status
 `attack_already_ended`. No rule was created. Use a fresh ID for each attack.
 
-With `reports_end: true`, prefixd shows each ban as open until its unban and sends
-`attack.unprotected` when an open attack has no rule. It keeps no rule alive: a rule
-still ends at its playbook TTL. Without an end, all attacks close at the longer of
-the two `timers.open_attack_max_age_seconds` values (six hours from receipt by
-default). Without `reports_end`, prefixd shows no open attack; when the detector stops
-reporting without an end, the last rule expires at its playbook TTL.
+With `reports_end: true`, prefixd shows each ban as open until its unban, sends
+`attack.unprotected` when an open attack has no rule, and renews a qualifying live
+FlowSpec rule at half TTL up to its stop. Without an end, all attacks close at the
+longer of the two `timers.open_attack_max_age_seconds` values (six hours from receipt
+by default). Without `reports_end`, prefixd shows no open attack; when the detector
+stops reporting without an end, the last rule expires at its playbook TTL.
 
 ## Delivery and retries
 

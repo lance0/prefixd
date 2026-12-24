@@ -1101,7 +1101,7 @@ keeps no state.
   | --- | --- |
   | Both from the source that created the rule, in any order | Kept, then withdrawn or deferred |
   | The creating source last | Not touched, then withdrawn or deferred |
-  | The creating source first | Kept. The other source cannot withdraw it, so it ends at its TTL |
+  | The creating source first | Kept. The other source cannot withdraw it; renewal can extend it while that attack stays open |
 
   For this, an unban also decides on the live rules of its own source that the
   attacks it ends created or extended, even if a later report changed them. The ban
@@ -1486,7 +1486,8 @@ any repeats; `"[]"` means no ports were reported.
 `attack` describes the attack that a ban opened when its source has
 [`reports_end: true`](configuration.md#open-attacks). It is computed when the
 list is read. It shows what prefixd wants installed, not what a router enforces.
-This version only shows and alerts; it keeps no rule alive.
+A qualifying live FlowSpec rule is renewed at half TTL up to its stop; other
+rules end at their deadline.
 
 | Field | Meaning |
 |-------|---------|
@@ -6710,6 +6711,11 @@ Scrapes and health requests do not run the observations.
 | `prefixd_withdrawals_pending` | Incomplete withdrawal requests for this POP, including local-only work. An unban on hold does not count until it becomes a request. |
 | `prefixd_withdrawal_oldest_age_seconds` | Age at the last successful read, zero for an empty queue or a future oldest request. Absent until a successful read starts after the first completed reconciliation pass of this tenure. |
 | `prefixd_speaker_observation_supported` | `1` if the reconciler could attempt a peer-session read, `0` if unsupported. Not a success flag. |
+
+Two counters track [open attack renewal](configuration.md#open-attacks):
+`prefixd_attack_rules_renewed_total` counts rules whose new expiry the database
+confirmed. `prefixd_attack_renewal_failures_total` counts failed passes, including
+timeouts. Neither measures speaker lease renewal or router enforcement.
 
 An independent task samples withdrawals every 15 seconds. It uses an idle
 connection first. With spare capacity it can spend up to 500 ms opening a

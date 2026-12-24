@@ -348,7 +348,8 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(prefixd::scheduler::run_withdrawal_observer(state.clone()));
     tokio::spawn(prefixd::api::handlers::run_observer(state.clone()));
     tokio::spawn(prefixd::scheduler::run_incident_evaluator(state.clone()));
-    tokio::spawn(prefixd::scheduler::run_open_attacks(state.clone()));
+    let attacks = tokio::spawn(prefixd::scheduler::run_open_attacks(state.clone()));
+    let renewals = tokio::spawn(prefixd::scheduler::run_attack_renewals(state.clone()));
 
     // Start reconciliation loop
     let reconciler = ReconciliationLoop::new(
@@ -374,21 +375,44 @@ async fn main() -> anyhow::Result<()> {
 
     let router = create_router(state.clone(), auth_layer);
 
-    // Check if TLS is configured
-    if let Some(tls_config) = &config.settings.http.tls {
-        start_tls_server(
-            &listen,
-            router,
-            tls_config,
-            config.settings.http.auth.mode == AuthMode::Mtls,
-            state,
-        )
-        .await?;
-    } else {
-        start_plain_server(&listen, router, state).await?;
-    }
+    let server = async {
+        if let Some(tls_config) = &config.settings.http.tls {
+            start_tls_server(
+                &listen,
+                router,
+                tls_config,
+                config.settings.http.auth.mode == AuthMode::Mtls,
+                state.clone(),
+            )
+            .await
+        } else {
+            start_plain_server(&listen, router, state.clone()).await
+        }
+    };
+    tokio::try_join!(
+        server,
+        supervise_attack_tasks(attacks, renewals, || state.is_shutting_down())
+    )?;
     tracing::info!("graceful shutdown complete");
 
+    Ok(())
+}
+
+async fn supervise_attack_tasks(
+    attacks: tokio::task::JoinHandle<()>,
+    renewals: tokio::task::JoinHandle<()>,
+    shutting_down: impl Fn() -> bool,
+) -> anyhow::Result<()> {
+    let shutting_down = &shutting_down;
+    let watch = |task: tokio::task::JoinHandle<()>, name: &'static str| async move {
+        task.await?;
+        anyhow::ensure!(shutting_down(), "{name} stopped unexpectedly");
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(
+        watch(attacks, "open attack pass"),
+        watch(renewals, "open attack renewal")
+    )?;
     Ok(())
 }
 
@@ -476,4 +500,28 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+#[tokio::test]
+async fn either_attack_task_failure_stops_a_running_server_but_shutdown_drains() {
+    for (pass, panic) in [(true, false), (false, false), (true, true), (false, true)] {
+        let task = tokio::spawn(async move {
+            assert!(!panic, "injected task panic");
+        });
+        let other = tokio::spawn(std::future::pending::<()>());
+        let abort = other.abort_handle();
+        let (attacks, renewals) = if pass { (task, other) } else { (other, task) };
+        let server = std::future::pending::<anyhow::Result<()>>();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::try_join!(server, supervise_attack_tasks(attacks, renewals, || false))
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        abort.abort();
+        assert_eq!(result.is::<tokio::task::JoinError>(), panic);
+    }
+    supervise_attack_tasks(tokio::spawn(async {}), tokio::spawn(async {}), || true)
+        .await
+        .unwrap();
 }

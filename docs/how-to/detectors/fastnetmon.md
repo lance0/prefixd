@@ -803,10 +803,11 @@ reason `Detector unban: fastnetmon`.
 
 ### Long attacks
 
-FastNetMon reports an attack once and stays silent until its unban, so a rule
-ends at its TTL while the attack may go on. With
+FastNetMon reports an attack once and stays silent until its unban, so without
+renewal a rule ends at its TTL while the attack may go on. With
 [`reports_end: true`](../../reference/configuration.md#open-attacks) for
-`fastnetmon`, prefixd shows the attack as open until the unban and sends
+`fastnetmon`, prefixd shows the attack as open until the unban, renews a
+qualifying live FlowSpec rule at half TTL up to its stop, and sends
 `attack.unprotected` when it has no rule. New installs have the setting; existing
 installs add it to the source in `correlation.yaml`:
 
@@ -821,11 +822,11 @@ sources:
 
 `reports_end` is per source, works with correlation off, and applies to both the
 script's `POST /v1/events` and the native endpoint's ban. `prefixd --check` prints
-the effective setting and maximum ages. It does not keep the rule alive, so a
-playbook TTL should [cover `ban_time`](#cover-the-community-ban-window). An
-attack without an end closes at the longer of the two
-`timers.open_attack_max_age_seconds` values: six hours from receipt by default
-for both police and discard. The rule still ends at its TTL.
+the effective setting and maximum ages. A qualifying live detector FlowSpec rule
+is renewed at half TTL until the attack's maximum age or the rule lifetime cap;
+a rule that stops qualifying ends at its deadline. An attack without an end closes
+at the longer of the two `timers.open_attack_max_age_seconds` values: six hours
+from receipt by default for both police and discard.
 
 The script can deliver a report up to ten minutes late. prefixd counts the age
 from the time it receives the ban, and an unban ends every attack that is stored
@@ -850,10 +851,11 @@ expires after 120 seconds, not when FastNetMon clears the ban. For a
 `ban_time` of 1900 seconds, budget another 200 seconds for the periodic
 unban check and delivery: set `ttl_seconds: 2100` on each FlowSpec step
 Community can select, including fallbacks. This margin is not a guarantee.
-FastNetMon can keep an IPv4 ban while the attack continues. After the TTL
-there is no rule unless another report or an operator creates one. If the
-unban is lost, legitimate traffic can instead be limited or dropped for
-the full TTL.
+FastNetMon can keep an IPv4 ban while the attack continues. With `reports_end`
+on, renewal keeps a qualifying rule until its stop; without renewal, after the
+TTL there is no rule unless another report or an operator creates one. If the
+unban is lost, legitimate traffic can instead be limited or dropped for the
+remaining TTL or, with renewal, up to the attack's maximum age.
 
 Raise `timers.max_ttl_seconds` from 1800 to at least 2100 in `prefixd.yaml`.
 If set, `guardrails.max_lifetime_seconds` limits the total time from creation

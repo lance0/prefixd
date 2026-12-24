@@ -75,11 +75,12 @@ The demo exits nonzero and names the step if anything didn't happen. It refuses
 to run against a controller that is not in dry-run.
 
 New installations set `reports_end: true` for `fastnetmon` in the sample
-`correlation.yaml`, so prefixd shows the attack as open until FastNetMon's unban.
-prefixd keeps no rule alive: the rule expires at its playbook TTL if the unban
-does not arrive. If FastNetMon stops or loses its ban list without an unban, the
-attack closes at the longer of the two `timers.open_attack_max_age_seconds`
-values: six hours from receipt by default for both police and discard.
+`correlation.yaml`, so prefixd shows the attack as open until FastNetMon's unban
+and renews a qualifying live FlowSpec rule at half TTL up to its stop. A rule
+whose attack closes without an unban ends at its deadline. If FastNetMon stops or
+loses its ban list without an unban, the attack closes at the longer of the two
+`timers.open_attack_max_age_seconds` values: six hours from receipt by default
+for both police and discard.
 
 ## Send it your own traffic
 

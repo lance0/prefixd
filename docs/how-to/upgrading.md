@@ -60,6 +60,11 @@ refuses an affected rule. Observing steps warn without blocking a save.
 
 ### Check playbook TTLs for open attacks
 
+Review each source that has `reports_end: true`. A single ban can now keep a
+qualifying detector FlowSpec rule active through repeated TTLs, up to the
+[action age or rule lifetime](../reference/configuration.md#open-attacks).
+Turn the setting off for detectors that do not send reliable ends.
+
 Before starting the new binary, run `prefixd --check --config /etc/prefixd`.
 With `reports_end: true`, a source must not be able to select an enforced
 first step longer than `timers.open_attack_max_age_seconds` for its action.
@@ -516,8 +521,9 @@ as `NO_MITIGATION` when no mitigation ID comes back.
 ## Open attacks and migration 035
 
 prefixd can now keep an attack open until its detector ends it, show the open
-attacks without a rule and alert on them. **This version only shows and alerts.
-It keeps no rule alive past its TTL.** An unban that closes a stored attack
+attacks without a rule and alert on them. With a qualifying live detector
+FlowSpec rule, an open attack renews it at half TTL up to the action age or rule
+lifetime cap; other rules keep their TTL. An unban that closes a stored attack
 also stops an unfinished ban from creating a rule on retry, even if the
 detector sent a different ID for the unban or none.
 

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Review sources with [`reports_end: true`](docs/reference/configuration.md#open-attacks).**
+  An open attack can now keep a live detector FlowSpec rule past its initial TTL.
+  Enable this only for sources that reliably send an end.
 - **[Check playbook TTLs for sources that report ends](docs/how-to/upgrading.md#check-playbook-ttls-for-open-attacks).**
   Startup now refuses a reachable first `police` or `discard` step longer
   than the maximum attack age for that action, even with correlation off.
@@ -421,8 +424,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ends it. The Reports page and `GET /v1/events` show open attacks and whether
   their rules are live, `prefixd_open_attacks` counts them, and the new
   `attack.unprotected` alert names those without a rule. New installs have the
-  setting for `fastnetmon` and `alertmanager`; upgrades leave it off. This
-  version only shows and alerts. It does not keep a rule alive past its TTL.
+  setting for `fastnetmon` and `alertmanager`; upgrades leave it off. The
+  controller renews qualifying FlowSpec rules at half TTL and counts confirmed
+  renewals and failed passes separately.
 - **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
   `prefixdctl inventory import netbox` previews tagged customers, prefixes,
   services and assets. `--output` publishes the file. Timers can reload
