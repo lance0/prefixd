@@ -179,7 +179,7 @@ function KeptReports({ mitigationId }: { mitigationId: string }) {
     { name: "events", idOf: (event) => event.event_id, pageSize: 20, read: (limit) => readPage(limit) },
     { mitigation_id: mitigationId },
   )
-  const { rows, error, isStale, readAt, retry, more, loadMore, hasMore } = list
+  const { rows, error, isStale, readAt, retry, more, loadMore, hasMore, showLatest } = list
   const loadAndGoOn = async (button: HTMLElement) => {
     const first = await loadMore()
     const { activeElement: focused } = document
@@ -189,17 +189,18 @@ function KeptReports({ mitigationId }: { mitigationId: string }) {
 
   return (
     <div className="@container pt-3">
-      <p className="text-pretty text-muted-foreground">Reports from before outcomes were stored, or removed by retention, can be missing.</p>
+      <p className="text-pretty text-muted-foreground">A refused report that renewed this rule is not listed; its reason names the rule. Reports from before outcomes were stored, or removed by retention, can be missing.</p>
       {!rows ? (error ? <ErrorState title="The reports could not be loaded" detail={apiErrorMessage(error)} onRetry={retry} /> : <LoadingRows label="Loading reports that kept this rule" rows={3} />) : (
         <>
-          {isStale && rows.length > 0 ? <StaleState title="These reports could not be read again." readAt={readAt} onRetry={retry} /> : null}
+          {isStale ? <StaleState title="These reports could not be read again." readAt={readAt} onRetry={retry} /> : null}
+          {showLatest ? <Button variant="outline" size="sm" onClick={showLatest} className="mt-3">Show latest reports</Button> : null}
           {rows.length === 0 ? <p className="mt-3 text-muted-foreground">No ban that lists this rule is stored.</p> : (
             <>
               <ul className="mt-3">
                 {rows.map((event) => (
                   <li key={event.event_id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-baseline gap-x-3 border-t py-2 first:border-t-0 @max-3xs:grid-cols-1 @max-3xs:gap-y-1">
                     <time dateTime={event.ingested_at} className="text-muted-foreground tabular-nums @max-3xs:col-span-full">{formatTime(event.ingested_at)}</time>
-                    <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} data-item={event.event_id} className="min-w-0 rounded-sm truncate hover:underline"><bdi>{event.source}</bdi></Link>
+                    <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} data-opens={event.event_id} className="min-w-0 rounded-sm truncate hover:underline"><bdi>{event.source}</bdi></Link>
                     <span className="shrink-0"><ReportRate event={event} /></span>
                   </li>
                 ))}

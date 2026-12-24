@@ -9798,6 +9798,76 @@ async fn test_event_mitigation_filter_pages_past_one_thousand_without_gaps() {
     }
 }
 
+/// Without its own step for the rule, PostgreSQL expects the reports of a rule
+/// everywhere in the time index of the source and reads all newer events first.
+#[tokio::test]
+async fn test_event_mitigation_filter_with_a_source_reads_the_rule_index() {
+    use prefixd::db::{EventListParams, ListParams, Repository, RepositoryTrait};
+
+    let ctx = TestContext::new().await;
+    let rule = uuid::Uuid::from_u128(0x1234_5678);
+    sqlx::query(
+        "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, outcome, outcome_mitigation_ids)
+         SELECT gen_random_uuid(), 'plan-' || n, 'rule-test', now(),
+                now() - make_interval(secs => n), '203.0.113.10', 'udp_flood', 'ban', 'extended',
+                ARRAY[CASE WHEN n > 19000 THEN $1 ELSE gen_random_uuid() END]
+         FROM generate_series(1, 20000) AS n",
+    )
+    .bind(rule)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE events")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    // One connection, so that it reports its own reads before they are checked.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(ctx.pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let listed = Repository::new(pool.clone())
+        .list_events_filtered(&EventListParams {
+            pagination: ListParams {
+                limit: 20,
+                ..Default::default()
+            },
+            source: Some("rule-test".into()),
+            mitigation_id: Some(rule),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 20);
+    assert!(
+        listed
+            .iter()
+            .all(|event| event.outcome.outcome_mitigation_ids == [rule])
+    );
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let scans: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT indexrelname::text, idx_scan FROM pg_stat_user_indexes
+         WHERE indexrelname IN ('idx_events_outcome_mitigation_ids', 'idx_events_source')
+         ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        scans,
+        [
+            ("idx_events_outcome_mitigation_ids".to_string(), 1),
+            ("idx_events_source".to_string(), 0)
+        ]
+    );
+}
+
 #[tokio::test]
 async fn test_event_outcomes_replay_filter_and_write_once_postgres_mock_parity() {
     use prefixd::db::{EventListParams, ListParams, MockRepository, RepositoryTrait};

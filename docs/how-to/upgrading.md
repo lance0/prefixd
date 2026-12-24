@@ -635,7 +635,8 @@ before upgrading. Observations and audit searches use separate pools.
 
 Migration 039 adds a partial GIN index on `events (outcome_mitigation_ids)`
 for bans that list at least one rule. It rewrites no rows, but it reads
-`events` once to build the index and blocks new reports while it builds. With
+`events` once to build the index. New reports and outcomes wait for the whole
+build, and reads go on; the wait limit for the lock does not limit the build. With
 one million bans on the test machine (PostgreSQL 16 and 18), the build took
 about 3 to 11 seconds and the index used 45 to 69 MB. See
 [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039).
@@ -655,15 +656,18 @@ restore can revive withdrawn rules and lose pauses, consumed event IDs and
 revoked tokens.
 
 Migrations 030 (`events`), 032 (`mitigations`), 033 (`signal_groups`), 035 and
-037 (`events` again) and 039 (`events` again) take a brief `ACCESS EXCLUSIVE`
-lock on existing tables; 035 and 039 also read `events` once to build their
-partial indexes. Migration 036 (`observed_rules`) and migration 038
+037 (`events` again) take an `ACCESS EXCLUSIVE` lock on existing tables, which
+blocks reads and writes. It is brief except in 035, which holds it while it
+reads `events` once to build a partial index. Migration 039 (`events` again)
+takes a `SHARE` lock: reads go on, and writes wait for the whole index build.
+Migration 036 (`observed_rules`) and migration 038
 (`operations_incidents`) take a brief `ACCESS EXCLUSIVE` lock on tables created
 empty in the same start, so 036 and 038 have no older session to wait for.
 Migration 029 adds tables and reads `speaker_pop_bindings` without locking
 `events` or `mitigations`; 031 and 034 create new tables. Each migration waits
 at most 2 seconds per lock attempt and retries up to five times with jittered
-exponential backoff, giving up after about 17.5 seconds per migration. Allow up
+exponential backoff, giving up after about 17.5 seconds per migration. That
+limits only the wait for the lock, not the index builds of 035 and 039. Allow up
 to about 105 seconds across the six locking migrations against pre-existing
 tables, before DDL execution or the separate wait for the migration advisory
 lock. See
@@ -1005,15 +1009,16 @@ not just a live session. The default 60-second lease renews about every 20
 seconds, so only about 40 seconds may remain when you begin.
 
 [Migration lock waits](#postgresql-migrations-029-to-039) alone can
-outlast that lease. On the upgrade from 0.30.0, migrations 030, 032, 033, 035,
-037 and 039 need `ACCESS EXCLUSIVE` on `events`, `mitigations`, `signal_groups`,
-`events`, `events` and `events`, respectively; migrations 036 and 038 lock
-tables created empty in the same start, so they wait for no older session. With
+outlast that lease. On the upgrade from 0.30.0, migrations 030, 032, 033, 035
+and 037 need `ACCESS EXCLUSIVE` on `events`, `mitigations`, `signal_groups`,
+`events` and `events`, respectively, and 039 needs `SHARE` on `events`;
+migrations 036 and 038 lock tables created empty in the same start, so they wait
+for no older session. With
 one contested lock per migration and success late on each fifth attempt, waits
 and backoff together can approach 105 seconds, before DDL execution or the
 separate wait for the migration advisory lock. Migration 039 also holds its lock
-while it builds its index, about 3 to 11 seconds per million bans on the test
-machine.
+while it builds its index, which took about 3 to 11 seconds with one million
+bans on the test machine. For a larger database, time it on a copy.
 
 If time is short or unknown, postpone and resume inputs on the old stack.
 If the lease lapses, rustbgpd removes

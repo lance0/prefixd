@@ -1391,7 +1391,7 @@ Authorization: Bearer <token>
 | `vector` | string | Exact case-sensitive vector, 1–256 UTF-8 bytes without NUL; omit for all vectors. |
 | `outcome` | string | Comma-separated exact [outcomes](#event-outcomes); every token must be valid and nonempty. `not_recorded` matches events without a recorded outcome. Omit for every outcome. |
 | `attack` | string | Only [open attacks](#open-attacks) of this POP with one of these comma-separated coverages: `all`, `some`, `none`, `unknown`; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule. |
-| `mitigation_id` | UUID | Only bans whose `outcome_mitigation_ids` contains this rule. Unbans, duplicates and refused bans never match; an unknown UUID returns an empty list. |
+| `mitigation_id` | UUID | Only bans whose `outcome_mitigation_ids` contains this rule. Unbans, duplicates and refused bans never match. That includes a refused ban that renewed this rule as the earned smaller one: only its `outcome_reason` names the rule, as `renewed <id> instead`. An unknown UUID returns an empty list. |
 | `limit` | integer | Max results (default 100, max 1000) |
 | `cursor` | string | Opaque `e1` continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
@@ -1425,8 +1425,9 @@ A link with an event UUID as `id` opens the details of that event, however old.
 A search text over 256 bytes is not sent, and the last valid results stay.
 A rule's full record has a folded **Reports that kept this rule** list, read
 only when opened, with time, source and reported rate, 20 at first and **Load
-more**. Reports from before outcomes were stored, or removed by retention, can
-be missing.
+more**. If newer reports arrive after that, **Show latest reports** shows them.
+Reports from before outcomes were stored, or removed by retention, can be
+missing. A refused report that renewed the rule is not listed either.
 
 Event CSV export walks all matching pages and downloads only after the traversal
 succeeds. Failed pages, repeated cursors, duplicate rows and nonadvancing tuples

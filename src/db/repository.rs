@@ -3096,13 +3096,16 @@ impl RepositoryTrait for Repository {
         filters: &super::EventListParams,
     ) -> Result<Vec<AttackEvent>> {
         let params = &filters.pagination;
-        // Keep the rule condition out of an `IS NULL OR` branch, so a generic
-        // plan can prove the partial index predicate and use it.
-        let rule_filter = if filters.mitigation_id.is_some() {
-            " AND action = 'ban' AND cardinality(outcome_mitigation_ids) > 0
-                AND outcome_mitigation_ids @> ARRAY[$12::uuid]"
+        // The rule condition stands outside an `IS NULL OR` branch, so a generic
+        // plan can prove the partial index predicate and use it. OFFSET 0 applies
+        // it first: with a source, PostgreSQL could walk the index on source and
+        // time instead and read every newer event before an old rule's reports.
+        let from = if filters.mitigation_id.is_some() {
+            "(SELECT * FROM events
+                WHERE action = 'ban' AND cardinality(outcome_mitigation_ids) > 0
+                  AND outcome_mitigation_ids @> ARRAY[$12::uuid] OFFSET 0) events"
         } else {
-            ""
+            "events"
         };
         // The only interpolated text is one of the two fixed fragments above;
         // every value is bound below.
@@ -3115,7 +3118,7 @@ impl RepositoryTrait for Repository {
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
                    action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop,
                    COALESCE(unban_kept_ids, '{{}}') AS kept_mitigation_ids
-            FROM events
+            FROM {}
             WHERE ($2::timestamptz IS NULL OR (ingested_at, event_id) < ($2, $5))
               AND ($3::timestamptz IS NULL OR ingested_at >= $3)
               AND ($4::timestamptz IS NULL OR ingested_at < $4)
@@ -3125,11 +3128,11 @@ impl RepositoryTrait for Repository {
                    OR strpos(event_id::text, lower($8)) > 0)
               AND ($9::text[] IS NULL OR CASE WHEN outcome = ANY($10) THEN outcome
                    ELSE 'not_recorded' END = ANY($9))
-              AND ($11::uuid[] IS NULL OR event_id = ANY($11)){}
+              AND ($11::uuid[] IS NULL OR event_id = ANY($11))
             ORDER BY ingested_at DESC, event_id DESC LIMIT $1
             "#
             ),
-            rule_filter
+            from
         );
         let mut query = sqlx::query_as::<_, AttackEvent>(sqlx::AssertSqlSafe(sql.as_str()));
         query = query

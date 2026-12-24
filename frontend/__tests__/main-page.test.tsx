@@ -128,6 +128,21 @@ describe.each(views)("the %s", (view) => {
     expect(screen.queryByRole("region", { name: "Needs you" })).not.toBeInTheDocument()
   })
 
+  it("stays on the last rule with J while the reports of that rule are listed", async () => {
+    await open(view)
+    await item("203.0.113.2")
+    press("j")
+    press("j")
+    const panel = await details()
+    fireEvent.click(within(panel).getByRole("button", { name: "Decision, history and full record" }))
+    fireEvent.click(await within(panel).findByRole("button", { name: "Reports that kept this rule" }))
+    const reports = within(panel).getByRole("region", { name: "Reports that kept this rule" })
+    expect(await within(reports).findAllByRole("listitem")).toHaveLength(2)
+    press("j")
+    expect(within(await details()).getByRole("heading", { level: 2, name: "203.0.113.2" })).toBeInTheDocument()
+    expect(within(reports).getAllByRole("listitem")).toHaveLength(2)
+  })
+
   it("moves with J and K, opens the page with Enter and gives the focus back on Escape", async () => {
     const { router } = await open(view)
     await item("203.0.113.1")

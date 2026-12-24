@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import type { Event, Mitigation } from "@/lib/api"
 import { formatBps } from "@/lib/format"
-import { json, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { failure, json, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -37,8 +37,9 @@ async function renderPage() {
   controller.route("GET", `/v1/mitigations/${id}`, () => json(mitigation))
   controller.route("GET", "/v1/mitigations", () => json({ mitigations: [mitigation], count: 1, next_cursor: null, has_more: false }))
   controller.route("GET", "/v1/audit", () => json({ entries: [], count: 0, next_cursor: null, has_more: false }))
+  let app!: ReturnType<typeof renderApp>
   await act(async () => {
-    renderApp(
+    app = renderApp(
       <Suspense fallback={null}>
         <MitigationDetailPage params={Promise.resolve({ id })} />
       </Suspense>,
@@ -48,6 +49,9 @@ async function renderPage() {
   await waitFor(() => expect(controller.calls("GET", `/v1/mitigations/${id}`)).toHaveLength(1))
   await settle()
   await settle()
+
+  /** Reads the lists of events again, as the live feed does. */
+  return () => act(async () => { await app.mutate()((key) => Array.isArray(key) && key[0] === "events" && key[1] === "list") })
 }
 
 describe("reports that kept a rule", () => {
@@ -74,7 +78,7 @@ describe("reports that kept a rule", () => {
     expect(read.query.has("cursor")).toBe(false)
 
     const section = screen.getByRole("region", { name: "Reports that kept this rule" })
-    expect(section).toHaveTextContent("Reports from before outcomes were stored, or removed by retention, can be missing.")
+    expect(section).toHaveTextContent("A refused report that renewed this rule is not listed; its reason names the rule. Reports from before outcomes were stored, or removed by retention, can be missing.")
     const rows = await within(section).findAllByRole("listitem")
     expect(rows).toHaveLength(20)
     expect(rows[0]).toHaveTextContent("fastnetmon")
@@ -91,6 +95,46 @@ describe("reports that kept a rule", () => {
     await waitFor(() => expect(within(section).getAllByRole("listitem")).toHaveLength(21))
     expect(within(section).queryByRole("button", { name: "Load more" })).not.toBeInTheDocument()
     await waitFor(() => expect(within(section).getByRole("link", { name: "detector-21" })).toHaveFocus())
+  })
+
+  it("keeps the shown reports after Load more and offers the newer ones", async () => {
+    let first = [report(1), report(2)]
+    controller.route("GET", "/v1/events", ({ query }) => query.has("cursor")
+      ? json({ events: [report(3)], count: 1, next_cursor: null, has_more: false })
+      : json({ events: first, count: 2, next_cursor: "e1.next", has_more: true }))
+    const refresh = await renderPage()
+    fireEvent.click(screen.getByRole("button", { name: "Reports that kept this rule" }))
+    const section = screen.getByRole("region", { name: "Reports that kept this rule" })
+    const shown = () => within(section).getAllByRole("link").map(({ textContent }) => textContent)
+    fireEvent.click(await within(section).findByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(shown()).toEqual(["fastnetmon", "detector-2", "detector-3"]))
+    expect(within(section).queryByRole("button", { name: "Show latest reports" })).not.toBeInTheDocument()
+
+    first = [report(0), report(1)]
+    await refresh()
+    expect(shown()).toEqual(["fastnetmon", "detector-2", "detector-3"])
+    fireEvent.click(within(section).getByRole("button", { name: "Show latest reports" }))
+    expect(shown()).toEqual(["detector-0", "fastnetmon"])
+    expect(within(section).queryByRole("button", { name: "Show latest reports" })).not.toBeInTheDocument()
+  })
+
+  it("says that an empty list could not be read again, with a retry", async () => {
+    let isBroken = false
+    controller.route("GET", "/v1/events", () => isBroken ? failure(503) : json({ events: [], count: 0, next_cursor: null, has_more: false }))
+    const refresh = await renderPage()
+    fireEvent.click(screen.getByRole("button", { name: "Reports that kept this rule" }))
+    const section = screen.getByRole("region", { name: "Reports that kept this rule" })
+    await within(section).findByText("No ban that lists this rule is stored.")
+    expect(within(section).queryByRole("status")).not.toBeInTheDocument()
+
+    isBroken = true
+    await refresh()
+    const notice = await within(section).findByRole("status")
+    expect(notice).toHaveTextContent("These reports could not be read again.")
+    isBroken = false
+    fireEvent.click(within(notice).getByRole("button", { name: "Retry" }))
+    await waitFor(() => expect(notice).not.toBeInTheDocument())
+    expect(within(section).getByText("No ban that lists this rule is stored.")).toBeInTheDocument()
   })
 
   it("stops at the newest 1,000 reports and says older ones are not shown", async () => {

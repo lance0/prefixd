@@ -396,7 +396,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `outcome_mitigation_ids` contains one rule, newest first. A rule's full
   record has a folded **Reports that kept this rule** list with time, source
   and reported rate, read only when opened. Unbans, duplicates and refused
-  bans never match.
+  bans never match. A refused ban that renewed an earned smaller rule is
+  therefore not listed; its `outcome_reason` names that rule.
 - **WebSocket frames are in the API description.** `WsMessage` and its incident enums are components on `GET /v1/ws/feed`; the frames themselves are unchanged.
 - **[See which rules end first](docs/reference/api.md#open-attacks).**
   Report details link to the first 20 live rules of an attack and show each
