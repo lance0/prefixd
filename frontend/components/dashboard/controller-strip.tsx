@@ -191,6 +191,9 @@ function degradedWarnings(health: HealthResponse, evidence: RuleStateContext["sp
   const texts = (health.reasons ?? []).flatMap(({ code }) => {
     if ((named.router && code === "router_session_down") || (named.lease && code.startsWith("lease_"))) return []
 
+    // For FlowSpec the failed read is a reason of its own.
+    if (!isSilent && isFromBefore(code) && code.startsWith("blackhole")) return ["Blackhole exports could not be read."]
+
     if (isFromBefore(code) || (named.speaker && (SPEAKER_CODES.has(code) || (isSilent && code.includes("_export_"))))) return []
 
     return [DEGRADED_TEXT.get(code) ?? "Controller health is degraded."]

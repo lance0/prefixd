@@ -201,10 +201,12 @@ function isUnexported(mitigation: Mitigation, context: RuleStateContext): boolea
   // The rule page also has the rule's own evidence, from the same reconciliation pass.
   if (own?.status === "observed" && !own.historical && own.warning) return true
 
-  // The list of health keeps a rule whose own read failed.
-  if (own?.status === "error") return false
+  const summary = exportSummary(mitigation, context.health)
 
-  return Boolean(exportSummary(mitigation, context.health)?.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id))
+  // The list of health keeps a rule whose own read failed. Without any failure there, health is the newer of the two.
+  if (own?.status === "error" && summary && summary.errors > 0) return false
+
+  return Boolean(summary?.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id))
 }
 
 /** States from the speaker and export reads, for a live enforced rule that should be in the speaker now. */

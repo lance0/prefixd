@@ -159,6 +159,14 @@ describe("controller strip", () => {
     expect(await screen.findByRole("dialog", { name: "More warnings" })).toHaveTextContent(/^FlowSpec export evidence is incomplete or failed\.$/)
   })
 
+  it("says that no blackhole export could be read, for which the controller has no reason of its own", async () => {
+    served!.status = "degraded"
+    served!.reasons = [{ code: "blackhole_export_unexported", message: "" }]
+    served!.speaker!.blackhole_exports = { historical: false, observed_at: "2026-12-21T02:00:00Z", blackholes: 1, counts: { committed: 0, withheld: 1, pending: 0 }, errors: 1, no_local_route: 0, unexported: [] }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Blackhole exports could not be read.")
+  })
+
   it("says once that the speaker could not be read, with the time of the last read", async () => {
     signIn(controller, "none", null)
     let isDown = false
