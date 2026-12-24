@@ -29,7 +29,7 @@ import { cn } from "@/lib/utils"
 
 const TITLE = { title: "System", note: "Whether this controller works, what it may do, and what it is connected to." }
 const LINK = "rounded-sm py-0.5 underline underline-offset-4"
-const MONO = "font-mono text-[13px]"
+const MONO = "font-mono text-[0.8125rem]"
 
 const number = (value: number) => value.toLocaleString("en-US")
 

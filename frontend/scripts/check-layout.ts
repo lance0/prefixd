@@ -11,8 +11,8 @@
  * On every page and width: sideways overflow, exactly one page title, targets
  * under 24 px, and menus and dialogs that do not fit or stay open.
  *
- * With --accessibility: axe, tab order, and sideways scrolling on a phone with
- * text at 200%.
+ * With --accessibility: axe, tab order, and on a phone with text at 200%
+ * sideways scrolling and text that does not grow.
  */
 import assert from "node:assert/strict"
 import { readdirSync } from "node:fs"
@@ -384,14 +384,26 @@ async function checkLargeText(signedIn: BrowserContext, ruleId: string): Promise
     await open(page, path, true)
 
     if (path.includes("?id=")) await page.getByRole("dialog").waitFor({ timeout })
-    await page.evaluate(() => { document.documentElement.style.fontSize = "200%" })
-    await page.waitForFunction(() => getComputedStyle(document.documentElement).fontSize === "32px", null, { timeout })
-    report(path, 390, await page.evaluate(() => [...document.querySelectorAll("html, body *")].flatMap((element) => {
-      const over = element.scrollWidth - element.clientWidth
-      const scrolls = element === document.documentElement || /auto|scroll/.test(getComputedStyle(element).overflowX)
+    // Every size would go through a transition of its own, one element after the other.
+    await page.addStyleTag({ content: "* { transition: none !important }" })
+    report(path, 390, await page.evaluate(() => {
+      const root = document.documentElement
+      const sizeOf = (element: Element) => getComputedStyle(element).fontSize
+      const nameOf = (element: Element) => `"${(element.textContent.trim() || element.getAttribute("aria-label") || element.tagName).slice(0, 30)}"`
+      const texts = [...document.querySelectorAll("body *")].filter((element) => element.checkVisibility({ visibilityProperty: true })
+        && (element.matches("input, select, textarea") || [...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())))
+      const before = new Map(texts.map((element) => [element, sizeOf(element)]))
+      root.style.fontSize = "200%"
+      const small = texts.filter((element) => sizeOf(element) === before.get(element))
+      const wide = [root, ...document.querySelectorAll("body *")].filter((element) => element.scrollWidth > element.clientWidth + 1
+        && (element === root || /auto|scroll/.test(getComputedStyle(element).overflowX)) && element.checkVisibility())
 
-      return scrolls && over > 1 && element.checkVisibility() ? [`scrolls sideways: ${over} px in ${element.getAttribute("aria-label") ?? element.tagName}`] : []
-    })), " with text at 200%")
+      return [
+        ...texts.length === 0 ? ["no text was measured"] : [],
+        ...wide.map((element) => `scrolls sideways: ${element.scrollWidth - element.clientWidth} px in ${element.getAttribute("aria-label") ?? element.tagName}`),
+        ...small.map((element) => `text stays ${sizeOf(element)}: ${nameOf(element)}`),
+      ]
+    }), " with text at 200%")
   }
 
   await page.close()

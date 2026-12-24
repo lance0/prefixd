@@ -91,7 +91,7 @@ function DialogFooter({ className, ...props }: React.ComponentProps<'div'>) {
     <div
       data-slot="dialog-footer"
       className={cn(
-        'bg-popover sticky -bottom-6 z-1 -mx-6 -mb-6 flex justify-end gap-2 border-t px-6 py-4 max-md:-bottom-4 max-md:-mx-4 max-md:-mb-4 max-md:px-4 max-md:*:flex-1',
+        'bg-popover sticky -bottom-6 z-1 -mx-6 -mb-6 flex flex-wrap justify-end gap-2 border-t px-6 py-4 max-md:-bottom-4 max-md:-mx-4 max-md:-mb-4 max-md:px-4 max-md:*:flex-1',
         className,
       )}
       {...props}

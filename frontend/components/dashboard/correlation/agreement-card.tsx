@@ -59,7 +59,7 @@ export function AgreementCard({ config, detectors, onEdit }: {
           <ul>
             {own.map((playbook) => (
               <li key={playbook.name} className="flex flex-wrap items-baseline gap-x-4 py-1">
-                <Link href={playbookHref(playbook.name)} className="min-w-0 rounded-sm font-mono text-[13px] wrap-anywhere underline-offset-4 hover:underline">{playbook.name}</Link>
+                <Link href={playbookHref(playbook.name)} className="min-w-0 rounded-sm font-mono text-[0.8125rem] wrap-anywhere underline-offset-4 hover:underline">{playbook.name}</Link>
                 <span className="text-muted-foreground">{ownWords(playbook)}</span>
               </li>
             ))}

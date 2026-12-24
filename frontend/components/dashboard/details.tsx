@@ -162,9 +162,10 @@ export function PanelFrame({ Title, onClose, title, isAddress = true, href, note
 }) {
   return (
     <div data-panel className="flex min-h-0 flex-1 flex-col">
-      <div className="border-b px-5 pt-4 pb-4">
-        <div className="flex items-start gap-1">
-          <div className="min-w-0 flex-1">
+      <div className="@container border-b px-5 pt-4 pb-4">
+        {/* With large text the buttons stand above the title, which has the whole line. */}
+        <div className="flex items-start gap-1 @max-3xs:flex-wrap-reverse @max-3xs:justify-end">
+          <div className="min-w-0 flex-1 @max-3xs:basis-full">
             <Title className={cn("text-base leading-6 font-medium wrap-anywhere", isAddress && "font-mono")}>{title}</Title>
             <p className="wrap-anywhere text-muted-foreground">{note}</p>
           </div>
@@ -173,7 +174,7 @@ export function PanelFrame({ Title, onClose, title, isAddress = true, href, note
         </div>
         {actions ? <div className="mt-3 flex flex-wrap gap-2 empty:hidden">{actions}</div> : null}
       </div>
-      <div className="min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-5 py-4">{children}</div>
+      <div className="@container min-h-0 flex-1 space-y-6 overflow-y-auto overscroll-contain px-5 py-4">{children}</div>
     </div>
   )
 }

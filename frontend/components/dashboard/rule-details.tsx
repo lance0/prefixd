@@ -91,7 +91,7 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
       <Fact icon={Crosshair} label="Attack">{vectorName(mitigation.vector)}</Fact>
       {row.service || row.customer ? <Fact icon={Server} label="Service">{row.service ?? null}{row.customer ? <span className={cn(row.service && "block text-muted-foreground")}>{mitigation.customer_id ? <Link href={`/inventory?id=${encodeURIComponent(mitigation.customer_id)}`} className="rounded-sm hover:underline">{row.customer}</Link> : row.customer}</span> : null}</Fact> : null}
       {attack ? <Fact icon={Radar} label="Reported by">{attack.detectors.join(", ")}<span className="block text-muted-foreground">Last report <Ago at={attack.last.ingested_at} /></span></Fact> : null}
-      {playbook ? <Fact icon={NotebookText} label="Playbook"><Link href={playbookHref(playbook)} className="rounded-sm font-mono text-[13px] hover:underline">{playbook}</Link></Fact> : null}
+      {playbook ? <Fact icon={NotebookText} label="Playbook"><Link href={playbookHref(playbook)} className="rounded-sm font-mono text-[0.8125rem] hover:underline">{playbook}</Link></Fact> : null}
       <Fact icon={CalendarPlus} label="Added">{formatMoment(mitigation.created_at)}</Fact>
       {!isOver && Date.parse(mitigation.updated_at) - row.start > 5_000 ? <Fact icon={RefreshCw} label="Last change"><Ago at={mitigation.updated_at} /></Fact> : null}
       <Fact icon={CalendarClock} label={isOver ? "Ended" : "Ends"}>

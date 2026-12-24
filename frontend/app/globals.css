@@ -173,6 +173,14 @@
   }
 }
 
+/* So narrow is a container only with large text on a phone. An address or a name goes to the next line there instead of losing its end. */
+@container (width < 16rem) {
+  .truncate:not(select) {
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+}
+
 /* A dialog field that hides the utility outline still marks keyboard focus. */
 :where([role="dialog"], [role="alertdialog"]) :where(input, textarea, select).outline-hidden:focus-visible {
   outline: 2px solid var(--ring);

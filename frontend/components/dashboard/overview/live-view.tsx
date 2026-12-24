@@ -67,11 +67,11 @@ const AttackCard = memo(function AttackCard({ attack, rule, rulesAreKnown, isRul
 
   return (
     <li className={cn("relative flex animate-[appear_200ms_ease-out] flex-col rounded-xl bg-card ring-1 ring-foreground/10 hover:ring-foreground/25 motion-reduce:animate-none", isSelected && "ring-2 ring-foreground/40")}>
-      <div className="flex items-center gap-2 px-3.5 pt-3">
+      <div className="flex items-center gap-2 px-3.5 pt-3 @max-3xs:flex-wrap">
         <span aria-hidden="true" className="size-2 shrink-0 rounded-[3px]" style={{ background: color }} />
         {/* The whole card opens the details. */}
         <button type="button" data-item={id} aria-current={isSelected || undefined} onClick={() => onSelect(id)} className="outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-ring"><Address>{attack.address}</Address></button>
-        <span className="ml-auto truncate text-xs text-muted-foreground">{vectorName(attack.vector)}</span>
+        <span className="ml-auto truncate text-xs text-muted-foreground @max-3xs:ml-4">{vectorName(attack.vector)}</span>
       </div>
       <div className="flex min-h-12 items-center justify-between gap-x-4 px-3.5 @max-3xs:flex-wrap">
         <p className="shrink-0 text-xl font-semibold tracking-tight">
@@ -81,7 +81,7 @@ const AttackCard = memo(function AttackCard({ attack, rule, rulesAreKnown, isRul
         </p>
         {attack.peak === null ? <span className="text-xs text-muted-foreground">{place}</span> : <Spark attack={attack} color={color} className="h-7 w-full max-w-48 min-w-12" />}
       </div>
-      <div className="flex h-9 items-center gap-2 border-t px-3.5 text-[13px]">
+      <div className="flex min-h-9 items-center gap-2 border-t px-3.5 text-[0.8125rem] @max-3xs:py-2">
         {rule ? (
           <>
             {rule.tone === "ok" ? <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0 text-success" /> : <StatusIcon tone={rule.tone} className="size-3.5" />}

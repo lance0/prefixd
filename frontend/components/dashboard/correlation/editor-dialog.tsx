@@ -145,7 +145,7 @@ export function TextField({ label, code, help, error, value, onChange, mono = fa
           aria-invalid={error !== undefined}
           aria-describedby={[error ? `${id}-error` : null, help ? `${id}-help` : null].filter(Boolean).join(" ") || undefined}
           onChange={(event) => onChange(event.target.value)}
-          className={`${mono ? "font-mono text-[13px]" : ""} ${number ? "tabular-nums" : ""}`}
+          className={`${mono ? "font-mono text-[0.8125rem]" : ""} ${number ? "tabular-nums" : ""}`}
         />
         {unit ? <span aria-hidden="true" className="shrink-0 text-muted-foreground">{unit}</span> : null}
       </div>

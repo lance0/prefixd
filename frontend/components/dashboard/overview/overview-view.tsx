@@ -24,7 +24,7 @@ function Stat({ label, value, note, aside }: { label: string; value: ReactNode; 
       <dt className="flex min-h-5 items-center gap-1 text-muted-foreground [&_button]:-my-1">{label}{aside}</dt>
       <dd className="mt-1.5">
         <span className="block min-h-8 text-2xl leading-8 font-semibold tracking-tight">{value}</span>
-        <span className="mt-1 block h-4 truncate text-xs leading-4 text-muted-foreground">{note}</span>
+        <span className="mt-1 block min-h-4 truncate text-xs leading-4 text-muted-foreground">{note}</span>
       </dd>
     </Card>
   )
@@ -107,22 +107,22 @@ const COMPARE: Record<SortKey, (a: Line, b: Line) => number> = {
 
 /** Which columns a narrow table leaves out. The panel has all of it. */
 const CELL: Record<SortKey, string> = {
-  status: "w-36 @max-2xl:hidden", address: "", rule: "@max-xl:hidden", attack: "@max-4xl:hidden", rate: "text-right @max-3xs:hidden", end: "w-28 pl-6 @max-xl:w-24 @max-xl:pl-3 @max-3xs:w-px",
+  status: "w-36 @max-2xl:hidden", address: "", rule: "@max-xl:hidden", attack: "@max-4xl:hidden", rate: "text-right @max-3xs:hidden", end: "w-28 pl-6 @max-xl:w-24 @max-xl:pl-3 @max-3xs:w-auto",
 }
 
 const RuleLine = memo(function RuleLine({ row, attack, reportsAreKnown, color, isSelected, onSelect }: Line & { reportsAreKnown: boolean; color: string; isSelected: boolean; onSelect: (id: string) => void }) {
   const { mitigation } = row
 
   return (
-    <tr onClick={() => onSelect(row.id)} className={cn("h-12 cursor-pointer border-t hover:bg-foreground/3 @max-2xl:h-15", isSelected && "bg-foreground/5 hover:bg-foreground/5")}>
+    <tr onClick={() => onSelect(row.id)} className={cn("h-12 cursor-pointer border-t hover:bg-foreground/3 @max-2xl:h-15 @max-3xs:h-auto @max-3xs:py-2", isSelected && "bg-foreground/5 hover:bg-foreground/5")}>
       <td className={cn("pl-4", CELL.status)}><span className="flex items-center gap-2 whitespace-nowrap"><StatusDot tone={row.tone} /><StatusWord row={row} /></span></td>
-      <td className="max-w-0 min-w-0 pr-3 pl-4 @2xl:pl-2">
+      <td className="max-w-0 min-w-0 pr-3 pl-4 @max-3xs:block @max-3xs:max-w-none @2xl:pl-2">
         <span className="flex items-center gap-2">
           <StatusDot tone={row.tone} className="@2xl:hidden" />
           <button type="button" data-item={row.id} aria-current={isSelected || undefined} className="rounded-sm py-0.5"><Address>{row.address}</Address></button>
           <span className="truncate text-muted-foreground @max-2xl:hidden">{row.service}</span>
         </span>
-        <span className="block truncate pl-4 text-xs text-muted-foreground @max-3xs:pl-0 @max-3xs:whitespace-normal @2xl:hidden">{row.tone === "ok" || row.tone === "muted" ? vectorName(mitigation.vector) : <StatusWord row={row} />}</span>
+        <span className="block truncate pl-4 text-xs text-muted-foreground @2xl:hidden">{row.tone === "ok" || row.tone === "muted" ? vectorName(mitigation.vector) : <StatusWord row={row} />}</span>
       </td>
       <td className={cn("pr-3", CELL.rule)}><span className="flex items-center gap-2.5 whitespace-nowrap"><RuleAction rule={mitigation} /><span className="text-muted-foreground @max-3xl:hidden">{matchWords(mitigation)}</span></span></td>
       <td className={cn("pr-3 whitespace-nowrap", CELL.attack)}>{vectorName(mitigation.vector)}</td>
@@ -132,7 +132,7 @@ const RuleLine = memo(function RuleLine({ row, attack, reportsAreKnown, color, i
           <span className="min-w-18"><RuleRate row={row} attack={attack} reportsAreKnown={reportsAreKnown} /></span>
         </span>
       </td>
-      <td className={cn("pr-4", CELL.end)}><RuleEnd row={row} ring /></td>
+      <td className={cn("pr-4", CELL.end, "@max-3xs:block @max-3xs:pl-8")}><RuleEnd row={row} ring /></td>
     </tr>
   )
 })
@@ -184,7 +184,7 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
           <p className="mt-1 text-muted-foreground">{isFailed ? "The page keeps trying." : isEnded ? note ?? "Older rules are in the full list." : status === "stale" ? "There can be new ones. The page keeps trying." : "Playbooks add a rule when a detector reports an attack."}</p>
         </div>
       ) : (
-        <table className="w-full">
+        <table className="w-full @max-3xs:block @max-3xs:[&_:is(thead,tbody,tr)]:block">
           <thead>
             <tr className="h-9 border-t bg-muted/40 text-xs text-muted-foreground">
               {columns.map(([key, label]) => (
