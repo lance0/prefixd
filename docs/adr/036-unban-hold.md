@@ -479,3 +479,31 @@ router evidence and needs a dated receipt for each platform.
 - Should holds apply to detector blackholes? This design allows a hold on a
   blackhole playbook, because RTBH can blind sampling too, but no platform
   has been qualified.
+
+## Amendment 2026-12-24: Hold through a renewed TTL
+
+The cap in §5 still applies: an unban must never buy another second of
+protection. Applying it once at ban time loses part of an inherited hold
+when [an open attack](045-open-attacks.md) earns another TTL. With a
+300-second hold and a 120-second step, renewals at 60 and 120 move expiry
+to 240. An unban at 130 defers withdrawal until 240. It cannot grant the
+remaining 60 seconds.
+
+Store the latest ban time plus its resolved hold, or null for zero.
+A ban that renews the earned rule while a larger playbook waits sets it
+from the earned playbook. Automatic renewal and operator extension leave
+that timestamp alone. Neither starts a new hold.
+
+Report `unban_hold_until` as the earlier of that timestamp and current
+`expires_at`, or null when off. Use the same calculation under the row
+lock. Before that deadline, defer until then and set expiry to it. At or
+after it, do not defer. Keep the ban timestamp plus hold intact. A true
+operator extension clears the deferral as in §3; only a fresh unban can
+use the remaining hold. Renewal cannot move a deferred expiry. Lease
+bounds still follow expiry alone.
+
+Migration 040 renames `mitigations.unban_hold_until` to
+`unban_hold_requested_until`. Keep old deadlines as written until another
+ban sets one. The original duration cannot be recovered from a clipped
+deadline. Stop all controllers sharing the database for the upgrade.
+An older binary refuses the newer schema.
