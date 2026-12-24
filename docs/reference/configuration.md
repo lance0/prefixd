@@ -1132,7 +1132,8 @@ sources:
   and for a webhook adapter without `fields.source_id` and `fields.action`.
 - Adding or renaming an inventory service does not by itself stop renewal.
   The customer must stay the same, and the current playbook must still
-  select the same match (including ports), action and rate.
+  select the same match (including ports), action and rate. The attack type
+  may differ from the one that created the rule.
 - A rule with an old-format scope hash is not renewed.
 
 `prefixd --check` prints the setting and the ages for each source, and

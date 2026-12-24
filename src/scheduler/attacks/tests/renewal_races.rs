@@ -81,6 +81,101 @@ async fn config_guards_are_bounded_while_the_decision_update_is_blocked() {
     assert_eq!(w.rules().await, [before]);
 }
 
+/// Only Tokio's clock moves during the wait. The trigger reads the limit that
+/// PostgreSQL applies to the decision.
+#[tokio::test]
+async fn a_config_wait_shortens_the_decision_or_ends_the_attempt() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_database, pool) = postgres().await;
+    Db::sql(&pool, "CREATE TABLE decision_limit (ms int)").await;
+    Db::sql(
+        &pool,
+        "CREATE FUNCTION keep_limit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            INSERT INTO decision_limit SELECT setting::int FROM pg_settings
+            WHERE name = 'statement_timeout';
+            RETURN NEW;
+        END $$",
+    )
+    .await;
+    Db::sql(
+        &pool,
+        "CREATE TRIGGER keep_limit BEFORE UPDATE ON mitigations
+        FOR EACH ROW EXECUTE FUNCTION keep_limit()",
+    )
+    .await;
+    for (waited, renews) in [(400, true), (1_000, false)] {
+        reset(&pool).await;
+        let (w, before) = due(&pool).await;
+        let state = &w.state;
+        let turn = w.turn();
+        let barrier = lock_control(&pool, &state.settings.pop).await;
+        let renewal = renew_due(state, &turn);
+        tokio::pin!(renewal);
+        let pid = tokio::select! {
+            result = &mut renewal => panic!("no control wait: {result:?}"),
+            pid = lock_waiter(&pool, "%automation_controls%FOR SHARE%") => pid,
+        };
+        let books = state.playbooks.write().await;
+        barrier.rollback().await.unwrap();
+        // The rows are locked and only the config lock is missing.
+        tokio::select! {
+            result = &mut renewal => panic!("no config wait: {result:?}"),
+            _ = async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+                     WHERE pid = $1 AND l.relation = 'mitigations'::regclass
+                       AND l.mode = 'RowShareLock' AND a.state = 'idle in transaction')",
+                )
+                .bind(pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                {}
+            } => {}
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(waited)).await;
+        tokio::time::resume();
+        drop(books);
+        let result = renewal.await;
+        let limits: Vec<i32> = sqlx::query_scalar("DELETE FROM decision_limit RETURNING ms")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        if renews {
+            assert_eq!(result.unwrap(), 1);
+            // 1,500 ms less the wait and the 500 ms release reserve.
+            assert!(matches!(limits[..], [1..=600]), "{limits:?}");
+        } else {
+            assert!(
+                matches!(result, Err(PrefixdError::DatabaseBudgetExceeded)),
+                "{result:?}"
+            );
+            assert!(limits.is_empty(), "{limits:?}");
+            assert_eq!(w.rules().await, [before]);
+        }
+        assert!(state.playbooks.try_write().is_ok());
+        assert!(state.correlation_config.try_write().is_ok());
+        assert!(state.inventory.try_write().is_ok());
+        // The client rolls back; the server need not end the session.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sqlx::query("SELECT 1 FROM mitigations FOR UPDATE").execute(&pool),
+        )
+        .await
+        .expect("the row is free")
+        .unwrap();
+        let alive: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1)")
+                .bind(pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(alive, "the session was ended, not rolled back");
+    }
+}
+
 #[tokio::test]
 async fn the_decision_sees_changes_committed_during_the_control_wait() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
