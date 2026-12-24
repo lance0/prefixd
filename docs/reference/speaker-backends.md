@@ -1276,10 +1276,12 @@ A failed or cut-off read degrades health and marks that rule's warning from
 the last successful read `retained: true`. A warning is also `retained: true`
 when its ownership tenure ended, the candidate inventory failed in the current
 tenure, or one of that rule's listed Established peers changed state or
-restarted. Only fresh (`retained: false`) warnings count toward the unexported
-gauges, the `*_export_unexported` health reason and the alert, even when
-another rule makes the family `historical`. The pass keeps the result in
-memory. The mitigation
+restarted. Only fresh (`retained: false`) warnings produce the
+`*_export_unexported` health reason, even when another rule makes the family
+`historical`. The unexported gauges and the alert exclude failed reads and
+earlier ownership tenures, but do not compare peer sessions: after a peer
+change, a warning stays counted until the next pass. The pass keeps the result
+in memory. The mitigation
 detail API, health detail and metrics read that snapshot and never call the
 speaker. Health compares each listed Established peer with its existing fresh
 session read: if that peer is now missing, disabled, not Established or held

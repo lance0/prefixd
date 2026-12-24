@@ -6970,8 +6970,10 @@ rows of active enforced blackholes by `committed`, `withheld` and `pending`;
 `prefixd_blackhole_unexported{reason}` counts blackholes committed to no
 Established peer by the `warning.reason` values above; and
 `prefixd_blackhole_export_read_errors` counts blackholes whose read failed.
-The peer and reason gauges exclude failed reads and previous ownership epochs.
-A retained warning cannot keep the blackhole alert firing. Read-error gauges
+The peer and reason gauges exclude failed reads and previous ownership epochs,
+so a warning from either cannot keep the blackhole alert firing. They do not
+compare peer sessions: after a peer change, a warning stays counted until the
+next pass. Read-error gauges
 continue to count attempted read failures;
 ownership loss alone does not invent a failed RPC. `committed` is Adj-RIB-Out state, not enforcement. The shipped
 [`PrefixdBlackholeNotExported`](../how-to/grafana.md#export-alerts) alert uses
