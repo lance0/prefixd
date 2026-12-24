@@ -1878,6 +1878,7 @@ on_both!(
     detail_explains_every_renewal_block,
     changing_rules_do_not_silence_other_attacks,
     detail_reads_all_holders_without_a_lifecycle_lock,
+    detail_and_ending_follow_the_remaining_attack_type,
     partial_refusal_never_duplicates_an_ending,
     an_expired_or_withdrawing_rule_is_not_live,
     another_pop_neither_ends_counts_nor_alerts,

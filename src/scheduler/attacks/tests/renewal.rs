@@ -188,10 +188,14 @@ async fn shared_rule_keeps_its_writer_and_hold_until_the_last_end(db: Db) {
     assert!(check(&w, 0).await[0].is_active());
 }
 
-/// The rule keeps the vector of the ban that created it. Any ban that earns the
-/// same match, action and rate holds it.
-async fn an_attack_with_another_vector_renews_and_ends_a_shared_rule(db: Db) {
-    let w = World::at(&db, past(70), |_| {});
+fn tcp(vector: &str, action: &str) -> Value {
+    let mut body = report(vector, action);
+    body["vector"] = json!(vector);
+    body
+}
+
+/// Leave only the ACK attack holding the rule created by the SYN attack.
+pub(super) async fn transfer_tcp_rule(w: &World) {
     w.state.playbooks.write().await.value = Playbooks::from_yaml(
         "
 playbooks:
@@ -204,20 +208,19 @@ playbooks:
 ",
     )
     .unwrap();
-    let tcp = |vector: &str, action| {
-        let mut body = report(vector, action);
-        body["vector"] = json!(vector);
-        body
-    };
-    send(&w, tcp("syn_flood", "ban")).await;
+    send(w, tcp("syn_flood", "ban")).await;
+    assert_eq!(send(w, tcp("ack_flood", "ban")).await["status"], "extended");
     assert_eq!(
-        send(&w, tcp("ack_flood", "ban")).await["status"],
-        "extended"
-    );
-    assert_eq!(
-        send(&w, tcp("syn_flood", "unban")).await["status"],
+        send(w, tcp("syn_flood", "unban")).await["status"],
         "rule_kept"
     );
+}
+
+/// The rule keeps the vector of the ban that created it. Any ban that earns the
+/// same match, action and rate holds it.
+async fn an_attack_with_another_vector_renews_and_ends_a_shared_rule(db: Db) {
+    let w = World::at(&db, past(70), |_| {});
+    transfer_tcp_rule(&w).await;
     w.advance(70);
     let renewed = &check(&w, 1).await[0];
     assert_eq!(renewed.vector.as_str(), "syn_flood");

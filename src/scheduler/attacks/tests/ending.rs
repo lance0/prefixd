@@ -121,6 +121,41 @@ pub(super) async fn detail_reads_all_holders_without_a_lifecycle_lock(db: Db) {
     );
 }
 
+pub(super) async fn detail_and_ending_follow_the_remaining_attack_type(db: Db) {
+    let w = World::new(&db, |s| {
+        alerting(s);
+        s.guardrails.max_lifetime_seconds = Some(600);
+    });
+    renewal::transfer_tcp_rule(&w).await;
+    let stored = w.rules().await.pop().unwrap();
+    assert_eq!(stored.vector.as_str(), "syn_flood");
+    let stop = stored.created_at + SignedDuration::from_secs(600);
+    let detail = rule(&w, "ack_flood").await;
+    assert_eq!(detail["mitigation_id"], json!(stored.mitigation_id));
+    assert_eq!(detail["automatic_stop_at"], json!(stop));
+    assert!(stop > stored.expires_at);
+    assert!(detail.get("renewal_blocked_reason").is_none(), "{detail}");
+
+    w.pass(&mut AttackWindow::default()).await;
+    let alerts = w.attack_alerts().await;
+    assert_eq!(alerts.len(), 1);
+    let warning = &alerts[0];
+    assert_eq!(warning.event_type, AlertEventType::AttackEnding);
+    assert_eq!(
+        warning.mitigation_id,
+        Some(stored.mitigation_id.to_string())
+    );
+    assert_eq!(warning.vector.as_deref(), Some("ack_flood"));
+    assert!(
+        warning.message.contains(&format!(
+            "(ack_flood) at iad1: police, automatic stop {}",
+            stop.strftime("%Y-%m-%d %H:%M:%S UTC")
+        )),
+        "{}",
+        warning.message
+    );
+}
+
 pub(super) async fn partial_refusal_never_duplicates_an_ending(db: Db) {
     let w = World::new(&db, |s| {
         alerting(s);
