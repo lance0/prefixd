@@ -232,9 +232,21 @@ impl Snapshot {
         before: &Self,
         policy: &AttackPolicy,
         now: Timestamp,
-        source: &str,
+        (source, own, family): (&str, &str, Option<&str>),
         answer: &Value,
     ) -> anyhow::Result<()> {
+        // ADR 045 section 3: the exact ID, or for a detector also its vector family.
+        for old in before.attacks.iter().filter(|a| a.ended_by.is_none()) {
+            let new = self.attacks.iter().find(|a| a.event_id == old.event_id);
+            if new.is_some_and(|a| a.ended_by.as_deref() == Some("unban")) {
+                let id = before.event(old.event_id).external_event_id.as_deref();
+                anyhow::ensure!(
+                    old.source == source
+                        && (id == Some(own) || family.is_some_and(|f| old.vector.starts_with(f))),
+                    "ended an attack that the unban does not select"
+                );
+            }
+        }
         for old in &before.rules {
             let id = old.mitigation_id;
             let new = self.rules.iter().find(|r| r.mitigation_id == id).unwrap();
@@ -422,31 +434,32 @@ impl<'a> Run<'a> {
         let now = self.w.clock.now();
         match op {
             FailBan => anyhow::ensure!(status.is_server_error(), "expected failed admission"),
-            Retry
+            Retry => {
                 if let Some(first) = self
                     .before
                     .attacks
                     .iter()
-                    .find(|a| a.victim_ip == "203.0.113.31") =>
-            {
-                let limit = first.ingested_at + SignedDuration::from_secs(3600);
-                if now + SignedDuration::from_secs(120) > limit {
-                    anyhow::ensure!(
-                        status == StatusCode::UNPROCESSABLE_ENTITY
-                            && answer["code"] == "attack_age_exceeded"
-                            && self.before.rules == after.rules,
-                        "late retry: {status} {answer}"
-                    );
-                } else {
-                    anyhow::ensure!(
-                        status == StatusCode::ACCEPTED
-                            && after
-                                .rules
-                                .iter()
-                                .any(|r| r.triggering_event_id == first.event_id
-                                    && r.expires_at == now + SignedDuration::from_secs(120)),
-                        "in-budget retry: {status} {answer}"
-                    );
+                    .find(|a| a.victim_ip == "203.0.113.31")
+                {
+                    let limit = first.ingested_at + SignedDuration::from_secs(3600);
+                    if now + SignedDuration::from_secs(120) > limit {
+                        anyhow::ensure!(
+                            status == StatusCode::UNPROCESSABLE_ENTITY
+                                && answer["code"] == "attack_age_exceeded"
+                                && self.before.rules == after.rules,
+                            "late retry: {status} {answer}"
+                        );
+                    } else {
+                        anyhow::ensure!(
+                            status == StatusCode::ACCEPTED
+                                && after
+                                    .rules
+                                    .iter()
+                                    .any(|r| r.triggering_event_id == first.event_id
+                                        && r.expires_at == now + SignedDuration::from_secs(120)),
+                            "in-budget retry: {status} {answer}"
+                        );
+                    }
                 }
             }
             Sources(_) => anyhow::ensure!(status.is_success(), "source update: {status} {answer}"),
@@ -477,7 +490,18 @@ impl<'a> Run<'a> {
                             }
                         }
                     } else {
-                        after.check_end(&self.before, &policy, now, source, end)?;
+                        let own = match op {
+                            // The fingerprint and `startsAt` of `alertmanager`.
+                            Resolve(_) => format!("{id}:2026-12-22T00:00:00.000000000Z"),
+                            _ => id.to_string(),
+                        };
+                        let family = match op {
+                            Resolve(_) => None,
+                            SynEnd(_) => Some("syn"),
+                            _ => Some("udp"),
+                        };
+                        let unban = (source, own.as_str(), family);
+                        after.check_end(&self.before, &policy, now, unban, end)?;
                         self.decisions.insert(
                             key,
                             if policy.sources.is_empty() {
