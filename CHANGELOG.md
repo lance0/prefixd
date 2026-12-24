@@ -55,11 +55,13 @@ the controller upgrade.
   tabs cannot save and `speaker list-routes` needs `read_at`.
 - **[Restore to go back](docs/how-to/upgrading.md#schema-029-is-one-way).**
   Isolate detectors outside prefixd, then restore the backup together with the
-  configuration files saved before the upgrade: 0.30.0 refuses the new playbook
-  fields and alert events. It also refuses to start while the speaker holds a
-  leased rule that the backup does not know, so keep the order in the guide.
-  Compare restored intent with live rules and reapply token revocations: a
-  restore can revive withdrawn rules and lose pauses and consumed event IDs.
+  configuration files saved before the upgrade: 0.30.0 refuses the new
+  playbook fields and alert events. With an enforced blackhole step, it starts
+  only with a nonempty `blackhole.detector_sources`. It also refuses to start
+  while the speaker holds a leased rule that the backup does not know, so keep
+  the order in the guide. Compare restored intent with live rules and reapply
+  token revocations: a restore can revive withdrawn rules and lose pauses and
+  consumed event IDs.
 
 #### Compose, systemd and speakers
 
@@ -79,7 +81,8 @@ the controller upgrade.
   recreating containers.
 - **[Check the shutdown delay](docs/how-to/upgrading.md#controller-restart).**
   Shipped Compose files now drain for five seconds, but the default remains
-  30. Allow enough time for a load balancer to reroute traffic.
+  30. A changed value counts from the next start, so 0.30.0 still stops with
+  its old one. Allow enough time for a load balancer to reroute traffic.
 - **[Check Graceful
   Restart](docs/how-to/upgrading.md#move-rustbgpd-to-0891).** With Graceful
   Restart on any neighbor, upgrade prefixd first, then rustbgpd to 0.89.1

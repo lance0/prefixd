@@ -10,7 +10,7 @@
 4. Record the active rules on every receiver. **Check that their lease and lifetime outlast a rehearsed restart**; the default lease leaves about 40 seconds, then rustbgpd removes the rules until the new controller restores them. [Controller restart](#controller-restart)
 5. Stop every controller that shares the database, then take a final backup off the database volume and verify it. [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039)
 6. Start the new controller; it applies migrations 029 to 039 itself. [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039)
-7. Confirm schema 39/39, health, rules and lease renewal. [Check the running schema version](#check-the-running-schema-version)
+7. Confirm schema 39/39, health, rules and lease renewal. Without an Established peer, `degraded` is expected while rules are active. [Controller restart](#controller-restart), [Check the running schema version](#check-the-running-schema-version)
 8. Compare rules, deadlines and speaker routes on every receiver. [Lease re-adds and repairs](#lease-re-adds-and-repairs)
 9. Replace the dashboard, reload open tabs and install matching `prefixdctl`. [Update the clients](#update-the-clients)
 10. Start detector inputs again and check health and delivery. [Late detector reports](#late-detector-reports)
@@ -28,7 +28,7 @@
 | Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.89.1. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
 | GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; skip lease checks and verify namespace and routes. [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
 | several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039) | Before, during |
-| blackhole playbooks | Review blackhole leasing and detector sources, and run the new `prefixd --check` before you stop 0.30.0. It refuses an enforced blackhole step without its own lease or a listed source, as do startup, reload and save, even if 0.30.0 runs with that step now. [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | Before |
+| blackhole playbooks | Review blackhole leasing and detector sources, and run the new `prefixd --check` before you stop 0.30.0. It refuses an enforced blackhole step without its own lease or a listed source, as do startup, reload and save, even if 0.30.0 runs with that step now. The copy for going back needs `blackhole.detector_sources`. [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks), [Schema 029 is one-way](#schema-029-is-one-way) | Before |
 | PostgreSQL 14 or 15 | Move to 16 or 18 first. prefixd does not check the version and still starts. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
 | a connection pooler or a low `max_connections` | Allow four more connections per controller for searches and observations. [Update the API clients](#update-the-api-clients) | Before |
 | moving PostgreSQL from 16 to 18 | Rehearse it, then do it in a separate window with its own backup and comparison. [PostgreSQL 16 to 18](#postgresql-16-to-18) | Before or after |
@@ -645,7 +645,8 @@ is a small table: resolved incidents are removed after 30 days.
 Only a source with `heartbeat_interval_seconds` can cause such an incident, so
 an upgrade without that setting changes nothing. With it, a missed heartbeat now
 sends `operations.degraded` to each destination with `operations: true`, also
-during an automation pause. Scripts that read `causes` from health detail, the
+during an automation pause. After the heartbeat returns, the incident stays open
+for at least 60 more seconds. Scripts that read `causes` from health detail, the
 WebSocket feed or a webhook must accept the two new values. While a watch waits
 for its first heartbeat, `operations` in health detail is `unknown` with the new
 reason `detector_waiting`. Upgrade the dashboard with the controller.
@@ -1008,11 +1009,12 @@ floor. This check skips the live speaker and database.
 ### Controller restart
 
 Check `shutdown.drain_timeout_seconds`. The shipped Compose files now set
-5 seconds; the default without the key stays 30. During the drain, new
-reports get `503`. For a single controller without a load balancer, set 5
-in the existing file too. With a load balancer, allow time to notice the
-change in `/v1/ready` and reroute traffic. Check the service manager's stop
-timeout against the [shutdown budget](../reference/configuration.md#shutdown).
+5 seconds; the default without the key stays 30. **A controller drains for the
+time it loaded at its start.** Editing the file does not shorten this stop of
+0.30.0, only later stops of the new controller. During the drain, new reports
+get `503`. For a single controller without a load balancer, set 5 in the
+existing file too. With a load balancer, allow time to notice the change in
+`/v1/ready` and reroute traffic. Check the service manager's stop timeout against the [shutdown budget](../reference/configuration.md#shutdown).
 
 Stop detector delivery and queued retries outside prefixd, freeze operator
 writes and let pending withdrawals finish. Record the rules on each receiving
@@ -1114,6 +1116,10 @@ dc exec -T prefixd-rustbgpd bash -c '
 
 Expect migrations 029–039 once, schema **39/39**, healthy status, no pending
 withdrawals and the same eligible IDs, expiry times, rules and lease generation.
+While no router peer is Established, active rules make health `degraded`: on
+rustbgpd with `flowspec_export_unexported` or `blackhole_export_unexported`, and
+with `router_session_down` if a peer is configured. With Established peers it should
+become healthy; otherwise follow its `reasons`.
 Wait for a successful pass. Expect zero failed passes and zero repairs.
 [Lease re-adds](#lease-re-adds-and-repairs) of unchanged rules are normal.
 Check session uptime, withdrawals and the same rules at each receiver again.
@@ -1164,10 +1170,17 @@ Stop every controller on the migrated database, on each host:
 dc stop prefixd-rustbgpd
 ```
 
-Put back the configuration saved before the upgrade, including the named
-volume. The older controller refuses alert events it does not know, such as
-`event.not_owned`, and the new playbook fields. Then start the older controller
-and dashboard at once, without touching the migrated database or the speaker:
+Put the configuration from step 4 back in **both** places:
+
+- `configs/prefixd.yaml` in the checkout (GoBGP: `configs/prefixd-gobgp.yaml`),
+  which is mounted over the volume.
+- `playbooks.yaml`, `inventory.yaml`, `correlation.yaml` and `alerting.yaml` in
+  the `prefixd-config` volume, owned by UID and GID 999. Remove an
+  `alerting.yaml` that the saved copy does not have. With
+  `docker-compose.inventory.yml`, `inventory.yaml` is in the checkout instead.
+
+Then start the older controller and dashboard at once, without touching the
+migrated database or the speaker:
 
 ```bash
 export COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.restore.yml
@@ -1175,10 +1188,10 @@ dc up -d --no-deps --no-build --wait --wait-timeout 90 prefixd-rustbgpd &&
 dc up -d --no-deps --no-build dashboard
 ```
 
-If the start fails, read `dc logs prefixd-rustbgpd`. For a rule that the ledger
-`neither desires nor is withdrawing`, follow step 6 of that list. The shipped
-restart policy tries again by itself, and each refused start leaves the lease to
-expire.
+If the start fails, read `dc logs prefixd-rustbgpd`. The shipped restart policy
+repeats a failed start with growing delays. For a rule that the ledger `neither
+desires nor is withdrawing`, run `dc stop prefixd-rustbgpd`, wait for the line of
+step 6 in `dc logs -f rustbgpd`, then start again at once.
 
 Verify readiness, schema 28, tokens, login, alert configuration, dashboard and
 the active rule IDs, deadlines and speaker routes against the saved database
@@ -2072,54 +2085,84 @@ A restore loses more than the new tables:
 - **API tokens** that were created or revoked after the backup. A revoked token
   works again.
 
-To go back to 0.30.0, keep this order. With leased FlowSpec, 0.30.0 refuses to
-start while the speaker holds a rule under its injection owner that the restored
-database does not know, such as a rule created after the backup. Leased
-blackholes have the same check. A refused start does not renew the lease.
+To go back to 0.30.0, keep this order. With leased rules, 0.30.0 does not start
+while the speaker holds a rule under its injection owner that the restored
+database does not know, such as a rule created after the backup.
 
 1. Isolate every detector **outside prefixd**: stop its delivery and its queued
-   retries, or block it at the proxy or firewall. A pause or a revoked token does
-   not survive the restore. Stop changes by operators too.
-2. While the new controller still runs, withdraw every rule that was created
-   after the backup, then let pending withdrawals and held unbans finish. **This
-   removes the protection of those addresses until step 7.** Do the same for
-   GoBGP and unleased rules: 0.30.0 starts with them, but it does not know them,
-   so they stay on the speaker past their TTL. Use the time of the backup in:
+   retries, or block it at the proxy or firewall. Stop changes by operators too.
+2. While the new controller still runs, list the rules created since the upgrade
+   and save the output:
 
    ```sql
-   SELECT mitigation_id, victim_ip, created_at FROM mitigations
-   WHERE status IN ('active', 'escalated') AND created_at > '<backup time>';
+   SELECT mitigation_id, victim_ip, created_at, expires_at, action_type,
+          action_params_json, match_json
+   FROM mitigations
+   WHERE status IN ('active', 'escalated') AND created_at >
+         (SELECT applied_at FROM schema_migrations WHERE version = 29);
    ```
 
-   If the new controller does not run, go on: step 6 covers the leased rules.
-   Look for unleased ones on the speaker in step 7.
+   Withdraw each of them, then let pending withdrawals and held unbans finish.
+   **They do not come back:** the backup does not know them, so step 7 creates
+   them by hand. Withdraw GoBGP and unleased rules too, or 0.30.0 leaves them on
+   the speaker past their TTL. If the new controller does not run, only save the
+   list.
+
+   The query fits the final backup, taken with all controllers stopped. For
+   another backup, compare `created_at` with a time just before its `pg_dump`
+   started. Too early is harmless: the backup brings the rule back until its
+   TTL. Too late misses a rule: step 6 fails, or an unleased rule stays on the
+   speaker.
 3. Restore the backup into a separate database and check that its schema is 28.
-   Keep the migrated database. Its `audit_log`, `events`, `automation_controls`,
-   `automation_paused_events` and `api_tokens` tables are the only record of the
-   pause, of what it held back and of the revoked tokens.
-4. Get the configuration files from before the upgrade ready and run the 0.30.0
-   `prefixd --check` on them. 0.30.0 refuses the new playbook fields and alert
-   events.
+   Keep the migrated database: only it knows the pause, what the pause held back
+   and the revoked tokens.
+4. Prepare the configuration files from before the upgrade and run the 0.30.0
+   `prefixd --check` on them. It refuses new playbook fields and alert events,
+   but it does not test blackhole support. **With an enforced blackhole step,
+   0.30.0 starts only if `blackhole.detector_sources` is not empty**, even if it
+   accepted the step while it ran. `blackhole.leased: true` alone is not enough.
+   If the list is empty, do one of these in the copy:
+   - Remove the step. 0.30.0 refused every detector there anyway. Check which
+     playbook matches instead.
+   - List only the detectors that may blackhole, and set `blackhole.leased: true`
+     with rustbgpd. Without it, their blackholes are unleased and outlive their
+     TTL while prefixd is down.
 5. Stop **all** controllers on the migrated database, standby ones too, and keep
-   them stopped. The fence does not see a controller on another database, and a
-   standby still renews the lease. Then put the old configuration back.
-6. Start one 0.30.0 controller on the restored database at once, with the
-   detectors still isolated. Within the remaining lease it keeps the rules that
-   it knows. If it reports rules or routes that its ledger `neither desires nor
-   is withdrawing`, make sure that no other controller runs and wait until the
-   lease has expired (`blackhole.lease_seconds`, 60 seconds by default, plus the
-   speaker's queue lag). rustbgpd then removes **all** leased rules of that
-   owner. Start 0.30.0 again; it announces the restored rules whose TTL has not
-   passed. Do not change the owner or turn the lease off to get past the
-   refusal.
-7. Compare the speaker's rules, the deadlines and the pending withdrawals with
-   the migrated database. 0.30.0 announces a rule again that was withdrawn after
-   the backup, and it uses the deadlines from the backup, so a rule that was
-   renewed or extended since ends earlier. Withdraw what should not be there and
-   create missing rules by hand.
-8. Check that the detectors are still isolated. Revoke every token again that was
-   revoked after the backup, and create the missing ones.
+   them stopped: a standby still renews the lease, and the fence does not see a
+   controller on another database. Then put the prepared configuration in place.
+6. Start one 0.30.0 controller on the restored database at once. Within the
+   remaining lease, the rules that it knows stay. If a rule is unknown, it exits:
+
+   ```text
+   Error: configuration error: the speaker holds FlowSpec rules under injection owner <owner> that this controller's ledger neither desires nor is withdrawing (for <prefixes>); another controller with POP <pop> may be using this speaker. Stop it, or let its lease expire
+   ```
+
+   For a leased blackhole it says `holds routes`. Stop it, and make sure that no
+   other controller runs. A refused start does not renew the lease. Wait until
+   the rustbgpd log shows `injection lease expired; withdrew the owner's routes`,
+   by default about 60 seconds after the last renewal. This removes **all**
+   leased rules of that owner. Start 0.30.0 again at once; it announces the
+   restored rules whose TTL has not passed. Do not change the owner or turn the
+   lease off.
+7. Compare rules, deadlines and pending withdrawals on the speaker with the
+   migrated database, blackholes too. 0.30.0 announces rules again that were
+   withdrawn after the backup, and a rule that was renewed or extended since ends
+   at its old deadline. Withdraw what should not be there, and create the rules
+   from step 2 that are still needed.
+8. Revoke every token again that was revoked after the backup, and create the
+   missing ones.
 9. Allow the detectors again, one by one.
+
+This order was tried on 2026-12-24 with Compose, rustbgpd 0.88.0 and PostgreSQL
+16.16, without a router. When step 2 was left out, as after a crash, 0.30.0
+refused to start, the lease ended 60 seconds after the last renewal, and the
+known FlowSpec rules were gone for about 35 seconds. The second start brought
+them back.
+
+If you later start the new controller on the migrated database again, it also
+refuses to start while the speaker holds a leased rule that only 0.30.0 knows.
+Withdraw that rule in 0.30.0 first, or let the lease end. Never delete a rule on
+the speaker by hand while a controller runs.
 
 Detectors and scripts that read the ban status see a new value, `paused`. Treat
 it as received and not acted on; do not resend it. An older `prefixdctl` and
