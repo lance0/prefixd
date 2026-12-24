@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-24
+
 prefixd 0.31.0 can keep FlowSpec rules active while a detector reports an open
 attack and warn before protection ends. Operators can pause automatic
 mitigation at one POP or try a playbook without sending rules to the speaker.
@@ -5717,7 +5719,8 @@ Startup now refuses the configuration keys removed in 0.20.0, and requires
 - Safelist prevents mitigation of protected infrastructure
 - Guardrails block overly broad mitigations
 
-[Unreleased]: https://github.com/lance0/prefixd/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/lance0/prefixd/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/lance0/prefixd/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/lance0/prefixd/compare/v0.29.1...v0.30.0
 [0.29.1]: https://github.com/lance0/prefixd/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/lance0/prefixd/compare/v0.28.0...v0.29.0

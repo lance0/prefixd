@@ -954,7 +954,7 @@ exceptions first. For [bare metal](#bare-metal-upgrade), use the service manager
 
 ### Stage the images
 
-Read the [changes since 0.30.0](#after-0300) first. Use Bash in the deployment
+Read the [changes since 0.30.0](#changes-in-0310) first. Use Bash in the deployment
 directory. Run one block at a time in the same shell. **Stop on any error.**
 Keep the old controller running through preflight. For a release,
 [verify the upgrade](#verify-before-upgrading) and
@@ -1267,7 +1267,7 @@ Check [Customer policy profiles](#customer-policy-profiles),
 and [Review router session health](#review-router-session-health) for the
 dashboard behavior that changed.
 
-## After 0.30.0
+## Changes in 0.31.0
 
 ### Customer policy profiles
 
@@ -1284,7 +1284,7 @@ the field to be present.
 
 ### Systemd units in the release tarball
 
-Releases after 0.30.0 carry the systemd units under `systemd/` in
+Releases from 0.31.0 on carry the systemd units under `systemd/` in
 `prefixd-linux-*.tar.gz`: `prefixd.service`, the GoBGP drop-in under
 `prefixd.service.d/` and the rustbgpd drop-in under `rustbgpd.service.d/`.
 Releases through v0.30.0 have no units in the tarball; keep using the copy in
@@ -2515,7 +2515,7 @@ rules could lapse while the controller is down.
 
 ## Verify before upgrading
 
-`update verify` first ships in the release after 0.30.0. Use the host
+`update verify` first ships in 0.31.0. Use the host
 `prefixdctl` from that release's `prefixd-linux-*.tar.gz` for your
 architecture, checked as described in [Verify a signed release](#verify-a-signed-release).
 Install cosign 3.1.6 separately.
@@ -2872,7 +2872,7 @@ controlled deployment.
 
 ## Compose container log limits
 
-After 0.30.0, `docker-compose.yml` sets Docker's `json-file` logging driver
+Since 0.31.0, `docker-compose.yml` sets Docker's `json-file` logging driver
 with `max-size: "50m"` and `max-file: "4"` on every service (at most about
 200 MB per service, or about 1.6 GB across all 8 services in a profile).
 
@@ -4673,6 +4673,14 @@ prefixdctl migrations
 ---
 
 ## Version-Specific Notes
+
+### v0.30.0 → 0.31.0
+
+Follow the [upgrade checklist](#upgrade-checklist) in order; it links to every
+step. rustbgpd v0.88.0 remains the minimum. Keep the speaker running and stop
+every controller that shares the database: migrations 029 to 039 are
+[one-way](#schema-029-is-one-way), and going back needs the final backup.
+See [changes in 0.31.0](#changes-in-0310) for the details by topic.
 
 ### v0.29.1 → 0.30.0
 
