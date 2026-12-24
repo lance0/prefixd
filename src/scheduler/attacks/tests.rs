@@ -664,6 +664,7 @@ fn everything() -> crate::db::EventListParams {
         vector: None,
         outcomes: None,
         ids: None,
+        mitigation_id: None,
     }
 }
 
@@ -1893,6 +1894,7 @@ on_both!(
     an_unban_ends_only_attacks_of_the_last_day,
     a_new_rule_does_not_inherit_the_attacks_of_the_old_one,
     every_route_names_the_kept_rules,
+    reports_that_listed_a_rule,
     a_waiting_retry_skips_an_earned_rule_that_no_longer_fits,
     an_unowned_retry_has_no_deadline_to_check,
     a_new_tracked_report_caps_its_deadline_at_the_action_age,

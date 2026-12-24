@@ -2461,6 +2461,11 @@ impl RepositoryTrait for MockRepository {
                     .is_none_or(|ids| ids.contains(&e.event_id))
             })
             .filter(|e| {
+                filters.mitigation_id.is_none_or(|id| {
+                    e.action == "ban" && e.outcome.outcome_mitigation_ids.contains(&id)
+                })
+            })
+            .filter(|e| {
                 query.as_ref().is_none_or(|q| {
                     [&e.victim_ip, &e.event_id.to_string()]
                         .iter()

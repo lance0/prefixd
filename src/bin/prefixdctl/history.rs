@@ -68,6 +68,10 @@ pub(super) enum EventCommands {
         #[arg(long)]
         outcome: Option<String>,
 
+        /// Only bans that list this rule (UUID)
+        #[arg(long)]
+        mitigation_id: Option<String>,
+
         /// Find part of an IP address or event ID
         #[arg(long)]
         search: Option<String>,
@@ -556,15 +560,16 @@ pub(super) async fn cmd_events(
     command: EventCommands,
     format: OutputFormat,
 ) -> Result<(), CliError> {
-    let (source, vector, outcome, search, range, page) = match command {
+    let (source, vector, outcome, mitigation_id, search, range, page) = match command {
         EventCommands::List {
             source,
             vector,
             outcome,
+            mitigation_id,
             search,
             range,
             page,
-        } => (source, vector, outcome, search, range, page),
+        } => (source, vector, outcome, mitigation_id, search, range, page),
         EventCommands::Show { id } => return show_event(client, id, format).await,
         EventCommands::Preview { file } => {
             return super::event_preview::run(client, &file, format).await;
@@ -586,6 +591,7 @@ pub(super) async fn cmd_events(
         ("source", source),
         ("vector", vector),
         ("outcome", outcome),
+        ("mitigation_id", mitigation_id),
         ("q", search),
         ("start", range.start),
         ("end", range.end),
@@ -1129,6 +1135,7 @@ mod tests {
             source: None,
             vector: None,
             outcome: None,
+            mitigation_id: None,
             search: None,
             range: RangeArgs {
                 start: None,

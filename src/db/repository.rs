@@ -3096,13 +3096,29 @@ impl RepositoryTrait for Repository {
         filters: &super::EventListParams,
     ) -> Result<Vec<AttackEvent>> {
         let params = &filters.pagination;
-        let events = sqlx::query_as::<_, AttackEvent>(
-            concat!(r#"
-            SELECT event_id, external_event_id, source, "#, event_time_sql!(), r#" AS event_timestamp, ingested_at,
+        // The rule condition stands outside an `IS NULL OR` branch, so a generic
+        // plan can prove the partial index predicate and use it. OFFSET 0 applies
+        // it first: with a source, PostgreSQL could walk the index on source and
+        // time instead and read every newer event before an old rule's reports.
+        let from = if filters.mitigation_id.is_some() {
+            "(SELECT * FROM events
+                WHERE action = 'ban' AND cardinality(outcome_mitigation_ids) > 0
+                  AND outcome_mitigation_ids @> ARRAY[$12::uuid] OFFSET 0) events"
+        } else {
+            "events"
+        };
+        // The only interpolated text is one of the two fixed fragments above;
+        // every value is bound below.
+        let sql = format!(
+            concat!(
+                r#"
+            SELECT event_id, external_event_id, source, "#,
+                event_time_sql!(),
+                r#" AS event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
                    action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop,
-                   COALESCE(unban_kept_ids, '{}') AS kept_mitigation_ids
-            FROM events
+                   COALESCE(unban_kept_ids, '{{}}') AS kept_mitigation_ids
+            FROM {}
             WHERE ($2::timestamptz IS NULL OR (ingested_at, event_id) < ($2, $5))
               AND ($3::timestamptz IS NULL OR ingested_at >= $3)
               AND ($4::timestamptz IS NULL OR ingested_at < $4)
@@ -3114,27 +3130,37 @@ impl RepositoryTrait for Repository {
                    ELSE 'not_recorded' END = ANY($9))
               AND ($11::uuid[] IS NULL OR event_id = ANY($11))
             ORDER BY ingested_at DESC, event_id DESC LIMIT $1
-            "#),
-        )
-        .bind(params.limit as i64)
-        .bind(params.cursor.map(|c| c.timestamp.to_sqlx()))
-        .bind(params.start.map(ToSqlx::to_sqlx))
-        .bind(params.end.map(ToSqlx::to_sqlx))
-        .bind(params.cursor.map(|c| c.id))
-        .bind(filters.source.as_deref())
-        .bind(filters.vector.as_deref())
-        .bind(filters.query.as_deref())
-        .bind(filters.outcomes.as_ref().map(|outcomes| {
-            outcomes
-                .iter()
-                .map(|outcome| outcome.as_str())
-                .collect::<Vec<_>>()
-        }))
-        // NULL and values this version does not know read as not_recorded.
-        .bind(crate::domain::EventOutcome::ALL.map(crate::domain::EventOutcome::as_str).to_vec())
-        .bind(filters.ids.as_deref())
-        .fetch_all(&self.pool)
-        .await?;
+            "#
+            ),
+            from
+        );
+        let mut query = sqlx::query_as::<_, AttackEvent>(sqlx::AssertSqlSafe(sql.as_str()));
+        query = query
+            .bind(params.limit as i64)
+            .bind(params.cursor.map(|c| c.timestamp.to_sqlx()))
+            .bind(params.start.map(ToSqlx::to_sqlx))
+            .bind(params.end.map(ToSqlx::to_sqlx))
+            .bind(params.cursor.map(|c| c.id))
+            .bind(filters.source.as_deref())
+            .bind(filters.vector.as_deref())
+            .bind(filters.query.as_deref())
+            .bind(filters.outcomes.as_ref().map(|outcomes| {
+                outcomes
+                    .iter()
+                    .map(|outcome| outcome.as_str())
+                    .collect::<Vec<_>>()
+            }))
+            // NULL and values this version does not know read as not_recorded.
+            .bind(
+                crate::domain::EventOutcome::ALL
+                    .map(crate::domain::EventOutcome::as_str)
+                    .to_vec(),
+            )
+            .bind(filters.ids.as_deref());
+        if let Some(mitigation_id) = filters.mitigation_id {
+            query = query.bind(mitigation_id);
+        }
+        let events = query.fetch_all(&self.pool).await?;
         Ok(events)
     }
 

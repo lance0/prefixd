@@ -9642,6 +9642,233 @@ async fn test_event_search_is_literal_complete_and_matches_postgres() {
 }
 
 #[tokio::test]
+async fn test_event_mitigation_filter_pages_past_one_thousand_without_gaps() {
+    use prefixd::db::{EventListParams, ListCursor, ListParams, MockRepository, RepositoryTrait};
+    use prefixd::domain::{AttackEvent, AttackEventInput, EventOutcome, EventOutcomeRecord};
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let ctx = TestContext::new().await;
+    let repositories: [Arc<dyn RepositoryTrait>; 2] =
+        [ctx.repo.clone(), Arc::new(MockRepository::new())];
+    let rule = Uuid::from_u128(0x1234_5678);
+    let base = "2026-10-27T10:00:00Z".parse::<jiff::Timestamp>().unwrap();
+    let event_id = |id: u128| Uuid::from_u128(0x1000_0000_0000_0000_0000_0000_0000_0000 + id);
+
+    for repo in repositories {
+        for id in 1..=1005_u128 {
+            let mut event = AttackEvent::from_input(
+                serde_json::from_value::<AttackEventInput>(serde_json::json!({
+                    "event_id": format!("rule-{id}"),
+                    "timestamp": base + jiff::SignedDuration::from_secs(id as i64),
+                    "source": "rule-test",
+                    "victim_ip": "203.0.113.10",
+                    "vector": "udp_flood",
+                }))
+                .unwrap(),
+            );
+            event.event_id = event_id(id);
+            event.ingested_at = base + jiff::SignedDuration::from_secs(id as i64);
+            repo.insert_event(&event).await.unwrap();
+            repo.record_event_outcome(
+                event.event_id,
+                &EventOutcomeRecord::new(EventOutcome::Mitigated, None, vec![rule]),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let other = Uuid::from_u128(0xdead_beef);
+        for id in 5000..5050_u128 {
+            let mut event = AttackEvent::from_input(
+                serde_json::from_value::<AttackEventInput>(serde_json::json!({
+                    "event_id": format!("other-{id}"),
+                    "timestamp": base + jiff::SignedDuration::from_secs(id as i64),
+                    "source": "rule-test",
+                    "victim_ip": "203.0.113.10",
+                    "vector": "udp_flood",
+                }))
+                .unwrap(),
+            );
+            event.event_id = event_id(id);
+            event.ingested_at = base + jiff::SignedDuration::from_secs(id as i64);
+            repo.insert_event(&event).await.unwrap();
+            repo.record_event_outcome(
+                event.event_id,
+                &EventOutcomeRecord::new(EventOutcome::Mitigated, None, vec![other]),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        for id in 6000..6005_u128 {
+            let mut event = AttackEvent::from_input(
+                serde_json::from_value::<AttackEventInput>(serde_json::json!({
+                    "event_id": format!("unban-{id}"),
+                    "action": "unban",
+                    "timestamp": base + jiff::SignedDuration::from_secs(id as i64),
+                    "source": "rule-test",
+                    "victim_ip": "203.0.113.10",
+                    "vector": "udp_flood",
+                }))
+                .unwrap(),
+            );
+            event.event_id = event_id(id);
+            event.ingested_at = base + jiff::SignedDuration::from_secs(id as i64);
+            repo.insert_event(&event).await.unwrap();
+            repo.record_event_outcome(
+                event.event_id,
+                &EventOutcomeRecord::new(EventOutcome::Withdrawn, None, vec![rule]),
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let mut seen = Vec::new();
+        let mut cursor = None;
+        let mut first = true;
+        for page_index in 0..=4 {
+            let page = repo
+                .list_events_filtered(&EventListParams {
+                    pagination: ListParams {
+                        limit: 400,
+                        cursor,
+                        ..Default::default()
+                    },
+                    mitigation_id: Some(rule),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert!(page_index < 4, "cursor did not advance the walk");
+            if first {
+                first = false;
+                assert_eq!(page.len(), 400);
+                // A report that arrives while the walk is open is newer than
+                // the first page and must not disturb the continuation.
+                let mut newer = AttackEvent::from_input(
+                    serde_json::from_value::<AttackEventInput>(serde_json::json!({
+                        "event_id": "rule-new",
+                        "timestamp": base + jiff::SignedDuration::from_secs(10_000),
+                        "source": "rule-test",
+                        "victim_ip": "203.0.113.10",
+                        "vector": "udp_flood",
+                    }))
+                    .unwrap(),
+                );
+                newer.event_id = event_id(2000);
+                newer.ingested_at = base + jiff::SignedDuration::from_secs(10_000);
+                repo.insert_event(&newer).await.unwrap();
+                repo.record_event_outcome(
+                    newer.event_id,
+                    &EventOutcomeRecord::new(EventOutcome::Mitigated, None, vec![rule]),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            seen.extend(page.iter().map(|event| event.event_id));
+            if page.len() < 400 {
+                break;
+            }
+            let last = page.last().unwrap();
+            cursor = Some(ListCursor {
+                timestamp: last.ingested_at,
+                id: last.event_id,
+            });
+        }
+        let expected: Vec<_> = (1..=1005_u128).rev().map(event_id).collect();
+        assert_eq!(seen, expected, "gap, duplicate or wrong order in the walk");
+        assert!(!seen.contains(&event_id(2000)));
+
+        let fresh = repo
+            .list_events_filtered(&EventListParams {
+                pagination: ListParams {
+                    limit: 1,
+                    ..Default::default()
+                },
+                mitigation_id: Some(rule),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].event_id, event_id(2000));
+    }
+}
+
+/// Without its own step for the rule, PostgreSQL expects the reports of a rule
+/// everywhere in the time index of the source and reads all newer events first.
+#[tokio::test]
+async fn test_event_mitigation_filter_with_a_source_reads_the_rule_index() {
+    use prefixd::db::{EventListParams, ListParams, Repository, RepositoryTrait};
+
+    let ctx = TestContext::new().await;
+    let rule = uuid::Uuid::from_u128(0x1234_5678);
+    sqlx::query(
+        "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, outcome, outcome_mitigation_ids)
+         SELECT gen_random_uuid(), 'plan-' || n, 'rule-test', now(),
+                now() - make_interval(secs => n), '203.0.113.10', 'udp_flood', 'ban', 'extended',
+                ARRAY[CASE WHEN n > 19000 THEN $1 ELSE gen_random_uuid() END]
+         FROM generate_series(1, 20000) AS n",
+    )
+    .bind(rule)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    sqlx::query("ANALYZE events")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+
+    // One connection, so that it reports its own reads before they are checked.
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(ctx.pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let listed = Repository::new(pool.clone())
+        .list_events_filtered(&EventListParams {
+            pagination: ListParams {
+                limit: 20,
+                ..Default::default()
+            },
+            source: Some("rule-test".into()),
+            mitigation_id: Some(rule),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 20);
+    assert!(
+        listed
+            .iter()
+            .all(|event| event.outcome.outcome_mitigation_ids == [rule])
+    );
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let scans: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT indexrelname::text, idx_scan FROM pg_stat_user_indexes
+         WHERE indexrelname IN ('idx_events_outcome_mitigation_ids', 'idx_events_source')
+         ORDER BY 1",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        scans,
+        [
+            ("idx_events_outcome_mitigation_ids".to_string(), 1),
+            ("idx_events_source".to_string(), 0)
+        ]
+    );
+}
+
+#[tokio::test]
 async fn test_event_outcomes_replay_filter_and_write_once_postgres_mock_parity() {
     use prefixd::db::{EventListParams, ListParams, MockRepository, RepositoryTrait};
     use prefixd::domain::{AttackEvent, EventOutcome, EventOutcomeRecord};

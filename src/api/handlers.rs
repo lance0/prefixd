@@ -785,6 +785,7 @@ pub struct ListEventsQuery {
     vector: Option<String>,
     outcome: Option<String>,
     attack: Option<String>,
+    mitigation_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -4578,6 +4579,7 @@ fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Resul
         ("vector" = Option<String>, Query, description = "Exact case-sensitive vector, 1-256 UTF-8 bytes without NUL; omit for every vector."),
         ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, attack_already_ended, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, rule_kept, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
         ("attack" = Option<String>, Query, description = "Only open attacks at this controller's POP whose rules are in one of these comma-separated states: all, some, none, unknown; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule"),
+        ("mitigation_id" = Option<Uuid>, Query, description = "Only bans whose outcome_mitigation_ids contains this mitigation UUID; unbans, duplicates and refused bans never match. An unknown rule returns an empty list"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100, max 1000)"),
         ("cursor" = Option<String>, Query, description = "Opaque e1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
         ("start" = Option<String>, Query, description = "Inclusive RFC3339 start; empty or malformed supplied values are invalid"),
@@ -4585,7 +4587,7 @@ fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Resul
     ),
     responses(
         (status = 200, description = "List of events", body = EventsListResponse),
-        (status = 400, description = "Invalid search/source/vector/outcome/attack/date filter or invalid/superseded event cursor", body = ErrorResponse)
+        (status = 400, description = "Invalid search/source/vector/outcome/attack/mitigation_id/date filter or invalid/superseded event cursor", body = ErrorResponse)
     )
 )]
 pub async fn list_events(
@@ -4633,6 +4635,20 @@ pub async fn list_events(
                 "invalid event outcome filter; expected comma-separated {}",
                 EventOutcome::ALL.map(EventOutcome::as_str).join(", ")
             )))
+            .into_response());
+        }
+    };
+    let mitigation_id = match filters
+        .mitigation_id
+        .as_deref()
+        .map(Uuid::parse_str)
+        .transpose()
+    {
+        Ok(id) => id,
+        Err(_) => {
+            return Ok(AppError(PrefixdError::InvalidRequest(
+                "invalid event mitigation_id filter; expected a UUID".into(),
+            ))
             .into_response());
         }
     };
@@ -4695,6 +4711,7 @@ pub async fn list_events(
             vector: filters.vector,
             outcomes,
             ids: attacks.as_ref().map(|open| open.keys().copied().collect()),
+            mitigation_id,
         })
         .await
         .map_err(internal_error)?;

@@ -174,6 +174,8 @@ pub struct EventListParams {
     pub outcomes: Option<Vec<crate::domain::EventOutcome>>,
     /// Only these events.
     pub ids: Option<Vec<Uuid>>,
+    /// Only bans whose `outcome_mitigation_ids` contains this rule.
+    pub mitigation_id: Option<Uuid>,
 }
 
 /// Observed-rule filters. Pages follow the storage order, newest first.

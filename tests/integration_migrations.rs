@@ -1745,3 +1745,80 @@ async fn automation_migration_upgrades_a_busy_028_and_a_replay_keeps_the_pause()
             .is_err()
     );
 }
+
+/// A filled 038 database keeps every event row when the rule-report index is
+/// added, and replaying the migration changes nothing.
+#[tokio::test]
+async fn migration_039_adds_the_rule_report_index_without_rewriting_events() {
+    use prefixd::db::RepositoryTrait;
+
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 38).await;
+    sqlx::raw_sql(
+        "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, outcome, outcome_mitigation_ids)
+         SELECT gen_random_uuid(), 'ban-' || n, 'fastnetmon', now(), now() - make_interval(secs => n),
+                '203.0.113.10', 'udp_flood', 'ban', 'mitigated',
+                ARRAY['00000000-0000-4000-8000-000000000001'::uuid]
+         FROM generate_series(1, 500) AS n;
+         INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, outcome, outcome_mitigation_ids)
+         SELECT gen_random_uuid(), 'unban-' || n, 'fastnetmon', now(), now() - make_interval(secs => n),
+                '203.0.113.10', 'udp_flood', 'unban', 'withdrawn',
+                ARRAY['00000000-0000-4000-8000-000000000001'::uuid]
+         FROM generate_series(1, 50) AS n;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rows = "SELECT md5(string_agg(to_jsonb(e)::text, '' ORDER BY event_id)) FROM events AS e";
+    let before: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
+
+    let migrated = prefixd::db::init_postgres_pool(&fixture.url).await.unwrap();
+    assert_eq!(recorded(&pool).await[38].1, "event_rule_reports");
+    let (_, _, sql) = MIGRATIONS[38];
+    sqlx::raw_sql(sql).execute(&pool).await.expect("replay 039");
+    let after: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
+    assert_eq!(after, before, "039 changed stored events");
+
+    let definition: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes
+         WHERE schemaname = 'public' AND tablename = 'events'
+           AND indexname = 'idx_events_outcome_mitigation_ids'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        definition.contains("USING gin (outcome_mitigation_ids)"),
+        "{definition}"
+    );
+    assert!(
+        definition.contains(
+            "WHERE ((action = 'ban'::text) AND (cardinality(outcome_mitigation_ids) > 0))"
+        ),
+        "{definition}"
+    );
+    let valid: bool = sqlx::query_scalar(
+        "SELECT indisvalid FROM pg_index
+         WHERE indexrelid = 'idx_events_outcome_mitigation_ids'::regclass",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(valid);
+    let listed = prefixd::db::Repository::new(migrated)
+        .list_events_filtered(&prefixd::db::EventListParams {
+            pagination: prefixd::db::ListParams {
+                limit: 20,
+                ..Default::default()
+            },
+            mitigation_id: Some("00000000-0000-4000-8000-000000000001".parse().unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 20);
+    assert!(listed.iter().all(|event| event.action == "ban"));
+}

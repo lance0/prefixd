@@ -1391,6 +1391,7 @@ Authorization: Bearer <token>
 | `vector` | string | Exact case-sensitive vector, 1–256 UTF-8 bytes without NUL; omit for all vectors. |
 | `outcome` | string | Comma-separated exact [outcomes](#event-outcomes); every token must be valid and nonempty. `not_recorded` matches events without a recorded outcome. Omit for every outcome. |
 | `attack` | string | Only [open attacks](#open-attacks) of this POP with one of these comma-separated coverages: `all`, `some`, `none`, `unknown`; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule. |
+| `mitigation_id` | UUID | Only bans whose `outcome_mitigation_ids` contains this rule. Unbans, duplicates and refused bans never match. That includes a refused ban that renewed this rule as the earned smaller one: only its `outcome_reason` names the rule, as `renewed <id> instead`. An unknown UUID returns an empty list. |
 | `limit` | integer | Max results (default 100, max 1000) |
 | `cursor` | string | Opaque `e1` continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
@@ -1405,7 +1406,10 @@ cause `500`, including the lookahead row used for
 `has_more`. Response fields are unchanged; terminal pages have `next_cursor: null`.
 
 Search and exact filters combine before pagination; `%`, `_` and `\` in `q`
-are ordinary characters, not wildcard syntax. Invalid filters return `400`.
+are ordinary characters, not wildcard syntax. Invalid filters return `400`,
+including a value of `mitigation_id` that is not a UUID. The rule filter
+matches stored bans only, so an unban that names the rule (withdrawn, deferred
+or kept) is never listed, and a duplicate or refused report is not listed.
 
 The dashboard shows these events under **History → Reports**, newest first. It
 begins with 100, adds 100 with each **Load more** up to 1,000, and says when
@@ -1419,6 +1423,11 @@ reason. The filter offers each outcome plus "Any refusal or failure"
 sends. A note under the list points to **Changes** for refusals before storage.
 A link with an event UUID as `id` opens the details of that event, however old.
 A search text over 256 bytes is not sent, and the last valid results stay.
+A rule's full record has a folded **Reports that kept this rule** list, read
+only when opened, with time, source and reported rate, 20 at first and **Load
+more**. If newer reports arrive after that, **Show latest reports** shows them.
+Reports from before outcomes were stored, or removed by retention, can be
+missing. A refused report that renewed the rule is not listed either.
 
 Event CSV export walks all matching pages and downloads only after the traversal
 succeeds. Failed pages, repeated cursors, duplicate rows and nonadvancing tuples
@@ -1517,8 +1526,10 @@ outcome recording or replay. The linked mitigation's current status remains
 authoritative; withdrawal and reconciliation may have changed it later.
 This covers single, batch and signal-adapter events.
 `outcome_mitigation_ids` lists the mitigations the event created, extended or
-withdrew (`[]` when none). `kept_mitigation_ids` lists the mitigations an unban
-left as they were, and is omitted when there are none.
+withdrew (`[]` when none). A failed ban can keep IDs committed before its
+failure. `kept_mitigation_ids` lists the mitigations an unban left as they
+were, and is omitted when there are none. The `mitigation_id` event filter
+reads bans by `outcome_mitigation_ids` only.
 `outcome_reason` is `null` for a clean admission or
 withdrawal. For `awaiting_corroboration`, and for a ban that only renewed an
 earned rule, it matches the response `reason`; a renewal's `warning` follows it.

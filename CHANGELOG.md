@@ -111,7 +111,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
   the next plain `docker compose up -d` replaces the speaker. The minimum stays
   0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **Migrations 029–038 are one-way.** Stop inputs and all controllers sharing
+- **[Rule reports and migration 039](docs/how-to/upgrading.md#rule-reports-and-migration-039).**
+  Migration 039 adds a partial GIN index to `events` for bans that list a
+  rule. It rewrites no row, but it reads the table once and blocks new reports
+  while it builds. With one million bans on the test machine the build took
+  about 3 to 11 seconds and the index used 45 to 69 MB. The migration is
+  one-way, like the others in this release. Stop every controller that shares
+  the database and upgrade them together.
+- **Migrations 029–039 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -385,6 +392,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **See which reports kept a rule alive.** `GET /v1/events?mitigation_id=`
+  and `prefixdctl events list --mitigation-id` list the bans whose
+  `outcome_mitigation_ids` contains one rule, newest first. A rule's full
+  record has a folded **Reports that kept this rule** list with time, source
+  and reported rate, read only when opened. Unbans, duplicates and refused
+  bans never match. A refused ban that renewed an earned smaller rule is
+  therefore not listed; its `outcome_reason` names that rule.
 - **WebSocket frames are in the API description.** `WsMessage` and its incident enums are components on `GET /v1/ws/feed`; the frames themselves are unchanged.
 - **[See which rules end first](docs/reference/api.md#open-attacks).**
   Report details link to the first 20 live rules of an attack and show each

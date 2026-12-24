@@ -58,6 +58,8 @@ export interface ListSource<T> {
   /** The newest rows. */
   read: (limit: number) => Promise<ListPage<T>>
   idOf: (row: T) => string
+  /** Rows read at first and with each Load more. Defaults to PAGE_ROWS. */
+  pageSize?: number
   /** Milliseconds between two reads, for a list that is costly to search. */
   interval?: number
 }
@@ -101,7 +103,8 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
 
   // SAFETY: only this hook writes under its key.
   const loaded = () => cache.get(of)?.data as Loaded<T> | undefined
-  const sizeOf = (known: Loaded<T> | undefined) => known?.size ?? PAGE_ROWS
+  const pageSize = source.pageSize ?? PAGE_ROWS
+  const sizeOf = (known: Loaded<T> | undefined) => known?.size ?? pageSize
 
   // A number, because with a new function SWR would begin to wait again each time that something is drawn.
   const interval = source.interval ?? refreshInterval(sizeOf(loaded()))
@@ -149,7 +152,7 @@ export function useList<T extends object>(source: ListSource<T>, query: object |
 
         return first && shownNow.current === of ? source.idOf(first) : null
       }
-      const longer = await mutate((known) => read(Math.min(MOST_ROWS, sizeOf(known) + PAGE_ROWS), known), { revalidate: false })
+      const longer = await mutate((known) => read(Math.min(MOST_ROWS, sizeOf(known) + pageSize), known), { revalidate: false })
       settle(null)
       const rows = longer?.rows ?? []
       const next = rows[rows.findLastIndex((row) => before.has(source.idOf(row))) + 1]
