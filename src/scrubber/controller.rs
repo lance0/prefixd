@@ -1227,6 +1227,66 @@ impl ScrubberController {
         }
     }
 
+    /// This process admitted the row in this tenure of the fence, its profile is
+    /// armed with fresh readiness, and its lifetime has not passed.
+    fn current(&self, runtime: &Runtime, row: &Diversion, now: Timestamp) -> bool {
+        row.controller_incarnation == self.incarnation
+            && Some(row.controller_epoch) == runtime.epoch
+            && runtime
+                .profiles
+                .get(&row.profile.id)
+                .is_some_and(ProfileState::eligible)
+            && row.expires_at > now
+    }
+
+    /// The diversions among `rows` whose announcement was confirmed locally and
+    /// that nothing has stopped since. The stored status alone does not say so: a
+    /// latched profile, a failed pass or a restart ends the authorization before
+    /// any withdrawal is stored. This waits for a running lifecycle pass, and
+    /// `rows` are from before it: a withdrawal in between shows one read later.
+    pub(crate) async fn announced(
+        &self,
+        rows: &[Diversion],
+        turn: &Turn,
+        clock: &dyn crate::clock::Clock,
+    ) -> std::collections::HashSet<Uuid> {
+        let runtime = self.runtime.lock().await;
+        let now = clock.now();
+        rows.iter()
+            .filter(|row| {
+                row.status == DiversionStatus::Active
+                    && row.withdrawal_reason.is_none()
+                    && !row.dry_run
+                    && runtime.epoch == Some(turn.epoch())
+                    && self.current(&runtime, row, now)
+            })
+            .map(|row| row.id)
+            .collect()
+    }
+
+    /// Make `row` one that this process admitted in `turn` under an armed profile.
+    #[cfg(all(test, feature = "test-utils"))]
+    pub(crate) async fn authorize_for_test(&self, row: &mut Diversion, turn: &Turn) {
+        row.controller_incarnation = self.incarnation;
+        row.controller_epoch = turn.epoch();
+        let mut runtime = self.runtime.lock().await;
+        runtime.epoch = Some(turn.epoch());
+        runtime.profiles.insert(
+            row.profile.id.clone(),
+            ProfileState {
+                armed: true,
+                ready: true,
+                valid_until: Some(Instant::now() + Duration::from_secs(3600)),
+                ..Default::default()
+            },
+        );
+    }
+
+    #[cfg(all(test, feature = "test-utils"))]
+    pub(crate) async fn latch_for_test(&self) {
+        Self::latch_all(&mut *self.runtime.lock().await, "test");
+    }
+
     /// Whether durable intent still authorizes a live diversion.
     fn authorized(
         &self,
@@ -1242,13 +1302,7 @@ impl ScrubberController {
             .dst_prefix
             .parse()
             .map_err(|_| PrefixdError::InvalidRequest("invalid saved diversion".into()))?;
-        Ok(row.controller_incarnation == self.incarnation
-            && Some(row.controller_epoch) == runtime.epoch
-            && runtime
-                .profiles
-                .get(&row.profile.id)
-                .is_some_and(ProfileState::eligible)
-            && row.expires_at > state.clock.now()
+        Ok(self.current(runtime, row, state.clock.now())
             && Self::profile(state, &row.profile.id).is_ok_and(|p| {
                 p.snapshot() == row.profile
                     && Self::scope_agrees(state, p, &row.rule).unwrap_or(false)
