@@ -63,8 +63,8 @@ function exportedLine(mitigation: Mitigation, context: RuleStateContext, peerNam
   if (!evidence) return { label, value: "Not known", tone: "unknown" }
   const at = evidence.observed_at
 
-  // From before this controller last lost ownership or a peer session changed, or from a page that no longer refreshes.
-  if (at && (evidence.historical || exportIsEarlier(mitigation, context.health) || rowsAreStale(context.freshness))) return { label, value: "Read earlier; unknown now", tone: "unknown", at }
+  // From before this controller last lost ownership, a peer session changed or the speaker stopped answering, or from a page that no longer refreshes.
+  if (at && (evidence.historical || (evidence.status !== "error" && exportIsEarlier(mitigation, context)) || rowsAreStale(context.freshness))) return { label, value: "Read earlier; unknown now", tone: "unknown", at }
 
   switch (evidence.status) {
     case "error":
@@ -101,8 +101,8 @@ export function proofLines(mitigation: Mitigation, context: RuleStateContext, pe
   ]
 }
 
-/** With large text the three parts of a line do not fit side by side. */
-const STACKED = "@max-3xs:block @max-3xs:[&_:is(tbody,tr,th,td)]:block @max-3xs:[&_:is(th,td)]:py-0 @max-3xs:[&_tr]:py-1"
+/** On a phone and in the side panel the time is below the value; with large text all three parts are below each other. */
+const STACKED = "@min-3xs:@max-md:[&_tr]:grid @min-3xs:@max-md:[&_tr]:grid-cols-[2fr_3fr] @min-3xs:@max-md:[&_td:last-child]:col-start-2 @min-3xs:@max-md:[&_td:last-child]:pt-0 @min-3xs:@max-md:[&_td:last-child]:text-left @min-3xs:@max-md:[&_td:last-child:empty]:hidden @min-3xs:@max-md:[&_th]:row-span-2 @min-3xs:@max-md:[&_th]:w-auto @max-3xs:block @max-3xs:[&_:is(tbody,tr,th,td)]:block @max-3xs:[&_:is(th,td)]:py-0 @max-3xs:[&_tr]:py-1"
 
 /** What is known about one rule, always all five lines. None of them follows from another. */
 export function Proof({ mitigation, context, peerName = (address) => address }: {

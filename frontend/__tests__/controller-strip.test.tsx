@@ -27,7 +27,10 @@ beforeEach(() => {
 
     return json(wire)
   })
+  controller.route("GET", "/v1/speaker/routes", readSpeaker)
 })
+
+const readSpeaker = () => json({ backend: "mock", read_at: "2026-12-21T02:00:00Z", observation_scope: "adapter_local_flow_spec", routes: [] })
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks() })
 
@@ -140,6 +143,54 @@ describe("controller strip", () => {
     }
     await show()
     expect(screen.getByRole("status")).toHaveTextContent("An active FlowSpec rule is not exported to any Established router.")
+  })
+
+  it.each([
+    ["the speaker does not answer", { gobgp: "error", errors: 0 }],
+    ["no export could be read", { gobgp: "connected", errors: 1 }],
+  ])("does not repeat what was exported before when %s", async (_name, { gobgp, errors }) => {
+    served!.status = "degraded"
+    served!.gobgp = { status: gobgp }
+    served!.reasons = ["peer_observation_failed", "flowspec_export_unexported", "flowspec_export_error"].map((code) => ({ code, message: "" }))
+    served!.speaker!.flowspec_exports = { historical: false, observed_at: "2026-12-21T02:00:00Z", rules: 1, counts: { committed: 0, withheld: 1, pending: 0 }, errors, no_local_route: 0, unexported: [] }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent("Router peer observation failed.")
+    fireEvent.click(screen.getByRole("button", { name: "1 more warning" }))
+    expect(await screen.findByRole("dialog", { name: "More warnings" })).toHaveTextContent(/^FlowSpec export evidence is incomplete or failed\.$/)
+  })
+
+  it("says once that the speaker could not be read, with the time of the last read", async () => {
+    signIn(controller, "none", null)
+    let isDown = false
+    vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })
+    controller.route("GET", "/v1/speaker/routes", () => (isDown ? failure(502) : readSpeaker()))
+    const { mutate } = renderApp(<WebSocketProvider><Shell>Page</Shell></WebSocketProvider>)
+    await waitFor(() => expect(controller.calls("GET", "/v1/speaker/routes")).not.toHaveLength(0))
+    await settle()
+    isDown = true
+    monotonic = 2000
+    served!.status = "degraded"
+    served!.gobgp = { status: "error" }
+    served!.reasons = ["peer_observation_failed", "daemon_observation_failed", "flowspec_export_unexported", "flowspec_export_error"].map((code) => ({ code, message: "" }))
+    await act(() => mutate()("health-detail"))
+    await waitFor(() => expect(screen.getByLabelText("Controller warning")).toHaveTextContent(/^The speaker could not be read\. Whether it holds or exports the rules is not known\. Last read .*02:00:00.*UTC\./))
+    expect(screen.queryByRole("button", { name: /more warning/ })).not.toBeInTheDocument()
+  })
+
+  it("keeps an export problem when only the list of the speaker could not be read", async () => {
+    signIn(controller, "none", null)
+    vi.stubGlobal("WebSocket", class { static OPEN = 1; readyState = 0; close() {} })
+    controller.route("GET", "/v1/speaker/routes", () => failure(502))
+    served!.status = "degraded"
+    served!.reasons = [{ code: "flowspec_export_unexported", message: "" }]
+    const { mutate } = renderApp(<WebSocketProvider><Shell>Page</Shell></WebSocketProvider>)
+    const strip = () => screen.getByLabelText("Controller warning")
+    await waitFor(() => expect(strip()).toHaveTextContent("The speaker could not be read."))
+    monotonic = 2000
+    await act(() => mutate()("health-detail"))
+    await waitFor(() => expect(strip()).toHaveTextContent(/^The speaker could not be read\. Whether it holds the rules is not known\./))
+    fireEvent.click(screen.getByRole("button", { name: "1 more warning" }))
+    expect(await screen.findByRole("dialog", { name: "More warnings" })).toHaveTextContent("An active FlowSpec rule is not exported to any Established router.")
   })
 
   it("shows a down router with active rules using its description", async () => {
@@ -436,21 +487,22 @@ describe("controller strip", () => {
       incident: { incident_id: "incident-1", pop: "test", causes: ["withdrawal_pending"], opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:01:00Z", resolved_at: null },
     }
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent(/^Dry run\. This controller sends no routing changes\.$/)
-    fireEvent.click(screen.getByRole("button", { name: "3 more warnings" }))
+    expect(screen.getByRole("status")).toHaveTextContent(/^Dry run\. This controller sends no routing changes\.Automation is paused\./)
+    fireEvent.click(screen.getByRole("button", { name: "2 more warnings" }))
     const items = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem")
     expect(items.map((item) => item.querySelector("strong")?.textContent?.replace(/ since.*/, ""))).toEqual([
-      "Router edge2 is not connected.", "Operations incident open", "Automation is paused.",
+      "Router edge2 is not connected.", "Operations incident open",
     ])
   })
 
-  it("does not hide a database failure behind paused automation", async () => {
+  it("shows a database failure and paused automation without a click", async () => {
     served!.status = "degraded"
     served!.reasons = [{ code: "database_unavailable", message: "" }]
     served!.automation = { state: "paused" }
     await show()
     expect(screen.getByRole("status")).toHaveTextContent("The number of active rules could not be read.")
-    expect(screen.getByRole("button", { name: "1 more warning" })).toBeInTheDocument()
+    expect(screen.getByRole("status")).toHaveTextContent("Automation is paused. Detectors add and extend nothing,")
+    expect(screen.queryByRole("button", { name: /more warning/ })).not.toBeInTheDocument()
   })
 
   it("orders every kind of warning by how serious it is", async () => {
@@ -464,13 +516,12 @@ describe("controller strip", () => {
     await show()
     expect(screen.getByRole("status")).toHaveTextContent("Standby.")
     expect(screen.getByRole("status")).toHaveTextContent("Authentication disabled. Anyone who can reach this page has full access.")
-    fireEvent.click(screen.getByRole("button", { name: "4 more warnings" }))
+    fireEvent.click(screen.getByRole("button", { name: "3 more warnings" }))
     const texts = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem").map((item) => item.textContent)
     expect(texts).toEqual([
       "Controller operation mode is unknown. Refresh health before acting.",
       "Injection lease expired. Leased rules may no longer be active.",
       "Operations incident state is unavailable.",
-      "Whether automation is paused is unknown. Detectors may be adding nothing.",
     ])
   })
 
@@ -491,9 +542,9 @@ describe("controller strip", () => {
   })
 
   it.each([
-    [{ state: "paused", paused_at: "2026-12-21T02:00:00Z", paused_by: "alice", reason: "maintenance" }, /you can still act\. Paused by alice at 21 Dec( 2026)? 02:00:00 UTC: maintenance\.$/],
-    [{ state: "paused", paused_at: "2026-12-21T02:00:00Z" }, /you can still act\. Paused at 21 Dec( 2026)? 02:00:00 UTC\.$/],
-    [{ state: "paused" }, /^Automation is paused\. Detectors add and extend nothing\. Existing rules still end on time, and you can still act\.$/],
+    [{ state: "paused", paused_at: "2026-12-21T02:00:00Z", paused_by: "alice", reason: "maintenance" }, /still end on time\. Paused by alice at 21 Dec( 2026)? 02:00:00 UTC: maintenance\. An admin resumes it with/],
+    [{ state: "paused", paused_at: "2026-12-21T02:00:00Z" }, /still end on time\. Paused at 21 Dec( 2026)? 02:00:00 UTC\. An admin resumes it with/],
+    [{ state: "paused" }, /^Automation is paused\. Detectors add and extend nothing, and rules still end on time\. An admin resumes it with POST \/v1\/automation\/resume \(how to, opens in a new tab\)\.$/],
     [{ state: "unknown" }, /^Whether automation is paused is unknown\. Detectors may be adding nothing\.$/],
     [{ state: "future" }, /^Whether automation is paused is unknown\. Detectors may be adding nothing\.$/],
   ])("says what is known about paused automation: %j", async (automation, text) => {

@@ -1,5 +1,5 @@
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { speakerEvidence, useSpeakerEvidence } from "@/hooks/use-speaker-evidence"
 import type { Mitigation, SpeakerRoutesResponse } from "@/lib/api"
 import { appWrapper, deferred, json, useFakeController } from "./support/fake-controller"
@@ -40,6 +40,16 @@ describe("freshness of the speaker evidence", () => {
 
     second.resolve(json(empty))
     await waitFor(() => expect(observed()).toBe("failed"))
+  })
+
+  it("takes the read for a new row also when the browser's clock did not move in between", async () => {
+    vi.spyOn(performance, "now").mockReturnValue(1000)
+    controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "none" }))
+    controller.route("GET", "/v1/speaker/routes", () => json(empty))
+    const { wrapper } = appWrapper({ withoutAuth: true })
+    const { result } = renderHook(() => useSpeakerEvidence([row]), { wrapper })
+    await waitFor(() => expect(result.current.coversRule(row)).toBe(true))
+    vi.restoreAllMocks()
   })
 
   it("never lets a read already in flight when a row appears cover that row", async () => {

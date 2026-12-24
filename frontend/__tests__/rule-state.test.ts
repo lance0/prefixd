@@ -54,18 +54,22 @@ function health(exports: Partial<Exports> = {}, overrides: Partial<HealthRespons
   }
 }
 
+/** Health of a controller whose speaker does not answer. It still lists what it found before. */
+const silent = (exports: Partial<Exports> = {}, overrides: Partial<HealthResponse> = {}) => health(exports, { gobgp: { status: "error" }, ...overrides })
+
 interface Situation {
   speaker?: SpeakerInventoryEvidence
   controllerPop?: string | null
   lastReadAt?: string
+  failedLast?: boolean
   health?: HealthResponse | null
   freshness?: RuleStateContext["freshness"]
   now?: number
   coversRule?: boolean
 }
 
-function context({ speaker = holds, controllerPop = "iad1", lastReadAt, coversRule = true, health: detail = health(), freshness = { page: "live", rowsAgeMs: 1_000 }, now = NOW }: Situation = {}): RuleStateContext {
-  return { speakerEvidence: { speaker, controllerPop, coversRule: () => coversRule, lastReadAt }, health: detail ?? undefined, freshness, now, formatTime }
+function context({ speaker = holds, controllerPop = "iad1", lastReadAt, failedLast, coversRule = true, health: detail = health(), freshness = { page: "live", rowsAgeMs: 1_000 }, now = NOW }: Situation = {}): RuleStateContext {
+  return { speakerEvidence: { speaker, controllerPop, coversRule: () => coversRule, lastReadAt, failedLast }, health: detail ?? undefined, freshness, now, formatTime }
 }
 
 function pending(secondsAgo: number, overrides: Partial<WithdrawalPending> = {}): WithdrawalPending {
@@ -128,8 +132,8 @@ const ROWS: Row[] = [
   ["13 announcement in flight at the read", { created_at: at(-6) }, { speaker: read([], at(-1)) }, "checking", "not_confirmed", "quiet", "Checking the speaker. Added 6 seconds ago."],
   ["13 last read too old to show it held", {}, { speaker: read([inSpeaker], at(-76)) }, "checking", "not_confirmed", "quiet", "Checking the speaker. Last read 11:58:44."],
   ["13 last read too old to show it missing", {}, { speaker: read([], at(-76)) }, "checking", "not_confirmed", "quiet", "Checking the speaker. Last read 11:58:44."],
-  ["14 read failed", {}, { speaker: { state: "error" }, lastReadAt: at(-90) }, "speaker_unreadable", "not_confirmed", "quiet", "The speaker could not be read. Last read 11:58:30. The rule may still be active."],
-  ["14 never read", {}, { speaker: { state: "error" } }, "speaker_unreadable", "not_confirmed", "quiet", "The speaker could not be read. No earlier read is known. The rule may still be active."],
+  ["14 read failed", {}, { speaker: { state: "error" }, lastReadAt: at(-90) }, "speaker_unreadable", "not_confirmed", "quiet", "The speaker could not be read. Whether it holds or exports this rule is not known. Last read 11:58:30."],
+  ["14 never read", {}, { speaker: { state: "error" } }, "speaker_unreadable", "not_confirmed", "quiet", "The speaker could not be read. Whether it holds or exports this rule is not known. No earlier read is known."],
   ["15 unsupported", {}, { speaker: { state: "unsupported" } }, "unsupported", "not_confirmed", "quiet", "Not checked. This speaker does not list its rules."],
   ["16 another location", { pop: "fra1" }, {}, "other_location", "not_confirmed", "quiet", "Not checked. This rule belongs to location fra1."],
   ["16 unknown location", {}, { controllerPop: null }, "other_location", "not_confirmed", "quiet", "Not checked. The location of this controller is not known."],
@@ -161,6 +165,14 @@ const PAIRS: Pair[] = [
   ["missing + not exported", {}, { speaker: empty, health: health({ unexported }) }, ["missing", "not_exported"]],
   ["checking + not exported", {}, { speaker: { state: "loading" }, health: health({ unexported }) }, ["not_exported", "checking"]],
   ["speaker unreadable + not exported", {}, { speaker: { state: "error" }, health: health({ unexported }) }, ["not_exported", "speaker_unreadable"]],
+  ["speaker silent in health + not exported", {}, { speaker: { state: "error" }, health: silent({ unexported }) }, ["speaker_unreadable"]],
+  ["speaker silent in the last read + not exported", {}, { speaker: { state: "error" }, failedLast: true, health: health({ unexported }) }, ["speaker_unreadable"]],
+  ["speaker silent + not exported, by the rule's own evidence", { export_evidence: ownEvidence({ warning }) }, { speaker: { state: "error" }, health: silent() }, ["speaker_unreadable"]],
+  ["speaker silent + blackhole not exported", blackhole, { speaker: { state: "error" }, health: silent({}, { speaker: { ...health().speaker!, blackhole_exports: { ...cleanExports, blackholes: 1, unexported } } }) }, ["speaker_unreadable"]],
+  ["speaker silent + blackhole that was exported", { ...blackhole, export_evidence: ownEvidence() }, { speaker: { state: "error" }, health: silent() }, ["speaker_unreadable"]],
+  ["speaker silent + dry run", { origin_mode: "dry-run" }, { speaker: { state: "error" }, health: silent({ unexported }) }, ["simulated"]],
+  ["speaker silent + a speaker that lists no rules", {}, { speaker: { state: "unsupported" }, health: silent() }, ["unsupported"]],
+  ["no export could be read + not exported before", {}, { health: health({ unexported, errors: 1 }) }, ["held"]],
   ["unsupported + not exported", {}, { speaker: { state: "unsupported" }, health: health({ unexported }) }, ["not_exported", "unsupported"]],
   ["unknown location + not exported", {}, { controllerPop: null, health: health({ unexported }) }, ["not_exported", "other_location"]],
   ["blackhole + not exported", blackhole, { health: health({}, { speaker: { ...health().speaker!, blackhole_exports: { ...cleanExports, blackholes: 1, unexported } } }) }, ["not_exported", "blackhole"]],
@@ -216,7 +228,7 @@ describe("what the state never claims", () => {
     const heldRows = [...ROWS.map(([name, overrides, situation]) => [name, overrides, situation] as const), ...PAIRS.map(([name, overrides, situation]) => [name, overrides, situation] as const)]
       .flatMap(([name, overrides, situation]) => (state(overrides, situation).group === "held" ? [name] : []))
 
-    expect(heldRows).toEqual(["18 held", "18 held, the read is as old as allowed", "18 held, extended after the read", "18 held, legacy status", "18 held blackhole, on the rule page"])
+    expect(heldRows).toEqual(["18 held", "18 held, the read is as old as allowed", "18 held, extended after the read", "18 held, legacy status", "18 held blackhole, on the rule page", "no export could be read + not exported before"])
   })
 
   it("keeps an unconfirmed removal visible on a stale row", () => {
@@ -265,7 +277,14 @@ describe("what the state never claims", () => {
   })
 
   it("still reports an unexported rule when some other export read failed", () => {
-    expect(state({}, { health: health({ unexported, errors: 1 }) }).id).toBe("not_exported")
+    const found = state({}, { health: health({ unexported, errors: 1, rules: 2 }) })
+    expect(found.id).toBe("not_exported")
+    expect(words(found)).toContain("Not every export could be read again, so this can be from an earlier read.")
+  })
+
+  it("does not take the time of a failed read for the last good one", () => {
+    const failed = { ...blackhole, export_evidence: ownEvidence({ status: "error", observed_at: at(-1) }) }
+    expect(words(state(failed, { speaker: { state: "error" }, health: silent() }))).not.toContain("11:59:59")
   })
 
   it("keeps rows for up to 15 seconds after a failed refresh", () => {
@@ -283,6 +302,7 @@ describe("the note of the held group", () => {
     ["old health", health(), false, COULD_NOT, true],
     ["historical evidence", health({ historical: true }), true, COULD_NOT, true],
     ["read errors", health({ errors: 1 }), true, COULD_NOT, true],
+    ["a speaker that does not answer", silent(), true, COULD_NOT, true],
     ["no export block", health({}, { speaker: { ...health().speaker!, flowspec_exports: undefined } }), true, COULD_NOT, true],
     ["no read yet", health({ observed_at: null }), true, "Export state has not been read yet.", true],
     ["rules without a route", health({ no_local_route: 2 }), true, "The last export read found 2 rules missing from the speaker.", true],

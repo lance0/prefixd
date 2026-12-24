@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { CircleAlert, ShieldCheck, ShieldOff, TriangleAlert } from "lucide-react"
 import { useSWRConfig } from "swr"
-import { useWarnings, WarningText, type Warning } from "@/components/dashboard/controller-strip"
+import { isAlwaysShown, useWarnings, WarningText, type Warning } from "@/components/dashboard/controller-strip"
 import { useNowView } from "@/components/dashboard/now-provider"
 import { LaneBars, lanesOf, type Lane } from "@/components/dashboard/overview/live-view"
 import { BigRate, canDraw, figuresOf, NothingDrawn, RatesChart, readiness, useCoverage } from "@/components/dashboard/overview/parts"
@@ -83,13 +83,15 @@ function Updated({ at }: { at: number | null }) {
 
 /** What is wrong with the controller itself: the first warning, and what the others are about. Here nobody can open them. */
 function Warnings({ warnings }: { warnings: Warning[] }) {
-  const [first, ...others] = warnings
+  const [first, ...rest] = warnings
+  // There can be more than there is room for.
+  const others = rest.toSorted((a, b) => Number(isAlwaysShown(b)) - Number(isAlwaysShown(a)))
 
   if (!first) return null
   const Icon = first.serious ? TriangleAlert : CircleAlert
 
   return (
-    <div role="region" aria-label="Warnings" className={cn("flex shrink-0 items-start gap-3 rounded-lg px-3.5 py-1.5 text-lg leading-snug", first.serious ? "bg-destructive/15" : "bg-warning/15")}>
+    <div role="region" aria-label="Warnings" className={cn("flex shrink-0 items-start gap-3 rounded-lg px-3.5 py-1.5 text-lg leading-snug [&_a]:no-underline", first.serious ? "bg-destructive/15" : "bg-warning/15")}>
       <Icon aria-hidden="true" className={cn("mt-1 size-5 shrink-0", first.serious ? "text-destructive" : "text-warning")} />
       <div className="min-w-0">
         <p className="line-clamp-1 portrait:line-clamp-2"><WarningText {...first} /></p>

@@ -30,6 +30,7 @@ const COLUMNS = "@2xl:grid-cols-[minmax(0,1.5fr)_minmax(0,1.2fr)_minmax(0,.7fr)_
 const PAGE = 100
 const NO_RULES = new Map<string, never>()
 const LINK = "rounded-sm py-0.5 underline underline-offset-4"
+const EDIT_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/tutorials/quickstart.md#configuration-and-persistence"
 const INVENTORY_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/reference/configuration.md#inventoryyaml"
 
 const number = (value: number) => value.toLocaleString("en-US")
@@ -155,7 +156,7 @@ function Loaded({ data, header, canReload, onRetry }: LoadedProps) {
             </div>
           ) : null}
           <p className="border-t px-4 py-3 text-pretty text-muted-foreground">
-            The list is the file <span className="font-mono text-[0.8125rem]">inventory.yaml</span>, loaded <time dateTime={data.loaded_at}>{formatMoment(data.loaded_at)}</time>. Change it there, then {canReload ? "press Reload" : "an admin reloads it here"}. Only the log of the controller names keys in it that it does not know.
+            The list is the file <span className="font-mono text-[0.8125rem]">inventory.yaml</span>, loaded <time dateTime={data.loaded_at}>{formatMoment(data.loaded_at)}</time>. Change it there, then {canReload ? "press Reload" : "an admin reloads it here"}. <a href={EDIT_GUIDE} target="_blank" rel="noopener noreferrer" className={LINK}>How to change it with Docker Compose<span className="sr-only"> (opens in a new tab)</span></a>. Only the log of the controller names keys in it that it does not know.
           </p>
         </Card>
       )}

@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react"
-import { useControllerPop, useSpeakerRoutes } from "@/hooks/use-api"
+import { useEffect, useMemo, useRef, useState } from "react"
+import { fetchHealthDetailSnapshot, useControllerPop, useSpeakerRoutes } from "@/hooks/use-api"
+import { useSWR } from "@/hooks/use-swr"
 import { apiErrorCode } from "@/lib/api"
 import type {
   BlackholeExportEvidence,
@@ -44,6 +45,9 @@ const ANNOUNCEMENT_IN_FLIGHT_MS = 8_000
 /** The shared speaker read is slower than the one of the inventory page. */
 export const SPEAKER_REFRESH_MS = 30_000
 
+/** While the speaker leaves other questions unanswered, an answer about its rules is old sooner. */
+const SILENT_REFRESH_MS = 5_000
+
 export function speakerInventoryFromQuery(
   query: {
     data?: SpeakerRoutesResponse
@@ -79,6 +83,17 @@ export interface SpeakerEvidence {
   coversRule: (mitigation: Mitigation) => boolean
   /** Controller time of the last complete read, kept after a failed one; unset before the first. */
   lastReadAt?: string
+  /** The read of the rules failed, and no health detail came after it. What health says of the speaker can be from before. */
+  failedLast?: boolean
+}
+
+/** Since when this is true, on the monotonic client clock, or null. */
+function useSince(isTrue: boolean): number | null {
+  const [since, setSince] = useState<number | null>(null)
+
+  if (isTrue !== (since !== null)) setSince(isTrue ? performance.now() : null)
+
+  return since
 }
 
 function rowVersion(mitigation: Mitigation): string {
@@ -90,9 +105,17 @@ function rowVersion(mitigation: Mitigation): string {
  * was sent after this view first saw the row's current version, and a new row
  * version triggers a fresh read, so a read that predates a row never reads as
  * Failed or Confirmed for it. Both times use the same monotonic client clock.
+ *
+ * Health asks the speaker for its peers every 5 seconds. When that fails, a read
+ * of the rules from before it says nothing about now, so it counts as failed
+ * until a newer one succeeds.
  */
 export function useSpeakerEvidence(rows: Mitigation[] | undefined): SpeakerEvidence {
-  const query = useSpeakerRoutes(SPEAKER_REFRESH_MS)
+  const { data: health } = useSWR("health-detail", fetchHealthDetailSnapshot)
+  const isSilent = health?.gobgp.status === "error"
+  const silentSince = useSince(isSilent)
+  const query = useSpeakerRoutes(isSilent ? SILENT_REFRESH_MS : SPEAKER_REFRESH_MS)
+  const failedSince = useSince(query.error !== undefined)
   const controllerPop = useControllerPop()
   const [seenAt, setSeenAt] = useState<ReadonlyMap<string, number>>(() => new Map())
   const versions = rows?.map(rowVersion).join("\n") ?? ""
@@ -110,19 +133,33 @@ export function useSpeakerEvidence(rows: Mitigation[] | undefined): SpeakerEvide
     void mutate()
   }, [versions, seenAt, mutate])
 
+  // At once, when the speaker stops to answer and when it answers again: a retry can be 30 seconds away.
+  const wasSilent = useRef(false)
+
+  useEffect(() => {
+    if (wasSilent.current === isSilent) return
+    wasSilent.current = isSilent
+    void mutate()
+  }, [isSilent, mutate])
+
   const requestedAt = query.data?.requestedAt
 
+  // A new row and the read for it can have the same time, because browsers round their clock.
   const sentAfter = (key: string) => {
     const seen = seenAt.get(key)
 
-    return requestedAt !== undefined && seen !== undefined && requestedAt > seen
+    return requestedAt !== undefined && seen !== undefined && requestedAt >= seen
   }
 
+  const speaker = speakerInventoryFromQuery(query, (mitigation) => sentAfter(rowVersion(mitigation)))
+  const isFromBefore = speaker.state === "ready" && silentSince !== null && requestedAt !== undefined && requestedAt < silentSince
+
   return {
-    speaker: speakerInventoryFromQuery(query, (mitigation) => sentAfter(rowVersion(mitigation))),
+    speaker: isFromBefore ? { state: "error" } : speaker,
     controllerPop,
     coversRule: ({ mitigation_id: id, created_at: createdAt }) => (listed.has(id) ? sentAfter(id) : query.data !== undefined && Date.parse(query.data.read_at) > Date.parse(createdAt)),
     lastReadAt: query.data?.read_at,
+    failedLast: speaker.state === "error" && failedSince !== null && !(health && health.receivedAt > failedSince),
   }
 }
 

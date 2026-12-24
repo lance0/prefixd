@@ -23,7 +23,7 @@ import { apiErrorMessage, getEvents, type Event, type Mitigation } from "@/lib/a
 import { formatConfidence } from "@/lib/confidence"
 import { decisionReason } from "@/lib/decision"
 import { ruleRow } from "@/lib/rule-row"
-import { forRecord } from "@/lib/rule-state"
+import { exportIsEarlier, forRecord } from "@/lib/rule-state"
 import { cn } from "@/lib/utils"
 
 interface PartProps {
@@ -277,8 +277,12 @@ export function RuleProof({ mitigation, isOld, level }: PartProps & { isOld: boo
 
 /** Everything that is stored about one rule. It loads its parts when it is shown. */
 export function RuleRecord({ mitigation, now, isOld, isPage }: RuleRecordProps) {
+  const { context } = useNowView()
   const level = isPage ? "h2" : undefined
   const part: PartProps = { mitigation, level }
+  const own = mitigation.export_evidence
+  // The same as what is proven says. A failed read says it by itself.
+  const isEarlier = isOld || (own?.status === "observed" || own?.status === "no_local_route" ? exportIsEarlier(mitigation, context) : false)
 
   const why: ReactNode = (
     <>
@@ -293,7 +297,7 @@ export function RuleRecord({ mitigation, now, isOld, isPage }: RuleRecordProps) 
     <>
       <Removal {...part} />
       {isPage ? <RuleProof {...part} isOld={isOld} /> : null}
-      {mitigation.export_evidence ? <ExportEvidence evidence={isOld ? { ...mitigation.export_evidence, historical: true } : mitigation.export_evidence} now={now} kind={mitigation.action_type === "blackhole" ? "blackhole" : "flowspec"} level={level} /> : null}
+      {own ? <ExportEvidence evidence={isEarlier ? { ...own, historical: true } : own} now={now} kind={mitigation.action_type === "blackhole" ? "blackhole" : "flowspec"} level={level} /> : null}
       <RuleTimeline mitigation={mitigation} now={now} level={level} />
     </>
   )

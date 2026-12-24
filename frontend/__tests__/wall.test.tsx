@@ -234,6 +234,12 @@ describe("what it shows", () => {
     expect(screen.queryByText("All quiet")).not.toBeInTheDocument()
   })
 
+  it("says that automation is paused beside the first warning, before what is less urgent", async () => {
+    controller.route("GET", "/v1/health/detail", () => json({ status: "degraded", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 2, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials", reasons: [{ code: "database_unavailable", message: "" }], protection_warnings: ["No safelist entry."], automation: { state: "paused" } }))
+    open(WALL.href)
+    await waitFor(() => expect(screen.getByRole("region", { name: "Warnings" })).toHaveTextContent(/could not be read\..*Automation is paused\..*No safelist entry\./))
+  })
+
   it("says why an outgoing attack has no rule", async () => {
     live = []
     controller.route("GET", "/v1/events", () => list("events", [{ ...report("203.0.113.1"), outcome: "outgoing_only" }]))

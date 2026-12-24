@@ -39,7 +39,7 @@ describe("running settings, now under System", () => {
 })
 
 describe("signal groups, now under History", () => {
-  it.each([[sampleGroups, false, "2 are open now."], [sampleGroups.slice(0, 1), false, "1 is open now."], [sampleGroups, true, "More than 2 are open now."], [[], false, "0 are open now."]] as const)("counts the open groups: %#", async (groups, more, shown) => {
+  it.each([[sampleGroups, false, "2 wait for more reports."], [sampleGroups.slice(0, 1), false, "1 waits for more reports."], [sampleGroups, true, "More than 2 wait for more reports."], [[], false, "None waits for more reports."]] as const)("counts the attacks that wait for more reports: %#", async (groups, more, shown) => {
     controller.route("GET", "/v1/signal-groups", ({ query }) => {
       const page = groups.slice(0, Number(query.get("limit") ?? 50))
 
