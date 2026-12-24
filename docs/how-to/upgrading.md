@@ -151,8 +151,8 @@ ran. Delete it to keep the current behavior. Moving it first changes which
 playbook answers attacks. A `udp_flood` entry that follows another `udp_flood`
 entry with the same `match` is the common case.
 
-Startup and reload now also run every check that `PUT /v1/config/playbooks`
-runs. Fix these in the file first:
+The shipped ICMP discard warns about a missing size floor but still passes.
+Startup, reload and `PUT /v1/config/playbooks` reject the following:
 
 - an empty `playbooks` list, a playbook without steps, or an empty, repeated or
   over-long name;
@@ -229,6 +229,19 @@ Reload used to ignore the request body. Scripts sending anything other than
 an empty body, JSON `null` or a JSON object must switch to an empty body.
 `confirm_protection_loss` accepts a string or `null`. Count expected refusals
 separately from errors in `prefixd_config_reload_total{status="refused"}`.
+
+### Safelist results
+
+Send adds and deletes to the active controller. A standby returns `503`.
+A failed audit write rolls back the change with `500 internal_error`.
+A lost commit reply instead returns `500 mutation_outcome_unknown`: check
+the [safelist](../reference/api.md#safelist) and active rules before retrying.
+
+An add can save the entry but return `withdrawal_error`. In that case
+[`prefixdctl safelist add`](../reference/cli.md#add-to-safelist) exits 9
+and prints the warning on stderr. Read completed withdrawal IDs on stdout
+or use `-f json` for the full response. Inspect remaining active rules;
+the sweep excludes host FlowSpec rules.
 
 ## Destination port 0
 
@@ -989,6 +1002,13 @@ floor. This check skips the live speaker and database.
 
 ### Controller restart
 
+Check `shutdown.drain_timeout_seconds`. The shipped Compose files now set
+5 seconds; the default without the key stays 30. During the drain, new
+reports get `503`. For a single controller without a load balancer, set 5
+in the existing file too. With a load balancer, allow time to notice the
+change in `/v1/ready` and reroute traffic. Check the service manager's stop
+timeout against the [shutdown budget](../reference/configuration.md#shutdown).
+
 Stop detector delivery and queued retries outside prefixd, freeze operator
 writes and let pending withdrawals finish. Record the rules on each receiving
 router. For example, on a rustbgpd receiver, run
@@ -1190,6 +1210,11 @@ named volumes do not import their configuration.
 
 ## Dashboard
 
+Check quiet hours in each browser. Saved hours keep the same numbers but
+follow the display time zone, including daylight saving changes. Select UTC
+to keep the old schedule. This affects [dashboard notifications](../reference/api.md#notification-preferences),
+not delivery to alert destinations.
+
 Upgrade the dashboard with the controller; an older dashboard cannot save
 playbooks, alerting or correlation after
 [configuration revisions](#update-configuration-writers), and an older tab
@@ -1287,6 +1312,37 @@ them at runtime has no effect. No Compose changes are required.
 
 ### Update the API clients
 
+Unset `PREFIXD_TOKEN` before using `PREFIXD_TOKEN_FILE` from the dashboard
+setup instructions. The CLI refuses both together.
+
+For API token rotation, choose a replacement name and set `expires_at`
+explicitly to a future timestamp or `null`. The old token keeps its own
+expiry and remains valid until then unless revoked. Verify delivery with the
+replacement before [revoking the old token](../reference/api.md#rotate-api-token).
+
+Branch on the snake_case `code` in [API errors](../reference/api.md#error-responses),
+including malformed JSON, unknown routes, wrong methods, body limits, timeouts
+and rate limits on JSON routes. Keep reading `error`, `retry_after_seconds`
+and `event_outcome` when present. Read configuration and preference validation
+lists from `details.errors` instead of top-level `errors`. A bad correlation
+field can now return a field error instead of an empty `400`.
+
+Remove repeated JSON keys at every level, even in `raw_details` or vendor
+fields with no mapping. Single events and corroborator signals return `422
+invalid_body`. An event batch rejects only the affected item with
+`invalid_body`. Alertmanager, FastNetMon and generic webhook adapters reject
+the payload with `400`. Check senders that build JSON from several sources.
+
+Check each rule of a split ban. Each admitted rule consumes quota. The
+police rate is divided among all planned destination chunks, including
+those refused.
+A `202` can include a saved rule with `announcement_outcome: "unconfirmed"`
+even if the controller sent no add: all FlowSpec adds for the event share
+[six seconds](../reference/speaker-backends.md#interactive-speaker-deadline)
+and the first timeout stops further adds. Check the next successful
+reconciliation for rules that remain eligible. Do not assume the same event
+ID will recreate a refused rule.
+
 Upgrade the controller before using the new [audit filters](../reference/api.md#list-audit-entries)
 with `prefixdctl audit list`. Older controllers ignore unknown filters and
 can return more entries than requested.
@@ -1345,6 +1401,10 @@ revision, so its saves are refused. A new dashboard against an older controller
 turns **Save** off and says that the controller needs upgrading. Neither case
 writes anything.
 
+`GET /v1/config/correlation` returns `auth.secret_env` to every signed-in
+role. Keep that name in the `PUT`. The response never includes the value of
+the environment variable.
+
 An HMAC webhook adapter's `auth.secret_env` must now be `PREFIXD_WEBHOOK_`
 followed by one or more of `A-Z`, `0-9` or `_`, on disabled adapters too. A
 disabled adapter with any other name, or an enabled one with lowercase letters
@@ -1366,6 +1426,10 @@ through the API; there is no `PUT /v1/config/inventory`. See
 [editing through the API](../reference/configuration.md#editing-through-the-api).
 
 ### Keep configuration file access after upgrading
+
+Use regular files. Startup, reload, `--check` and saves refuse devices and
+FIFOs. A failed save removes temporary files. A replacement backup never
+gets a wider mode than the file. See the [save rules](../reference/api.md#configuration-revisions).
 
 Earlier saves could leave `alerting.yaml`, `correlation.yaml`, or their
 `.bak` copies more readable than intended. Saves now create a temporary file
@@ -1484,6 +1548,11 @@ the write may have landed.
 
 ### Handle authentication storage failures
 
+A failed [logout](../reference/api.md#logout) can leave the session valid.
+Retry after `503 storage_unavailable` or `500 internal_error` rather than
+treating the operator as signed out. A failed session or user lookup before
+logout can also return `503` without changing the cookie.
+
 If PostgreSQL cannot answer a credential lookup, expect `503` instead of
 `401` or `500`. A database failure while loading a session or its user is
 `503`. A corrupt record still returns `500`. Keep the cookie and check
@@ -1536,6 +1605,10 @@ original detector decision. Older and manual mitigations have no record.
 Clients must allow a missing decision and a missing correlation explanation.
 An extension does not fill in missing history.
 
+For new correlated detector rules, `correlation` describes the group at
+admission, including in WebSocket messages. Older rows can show the last
+known group values instead. See [mitigation detail](../reference/api.md#get-mitigation).
+
 ### Operations incidents and migration 031
 
 Migration 031 creates the `operations_incidents` table and its indexes. It
@@ -1581,6 +1654,12 @@ and `playbooks.yaml`. When changing one file, leave the other two in place.
 Only `alerting.yaml` and `correlation.yaml` are optional.
 
 ### Withdrawal answers
+
+Trust `not_saved` only when the status and `code` confirm the refusal.
+For example, `503 withdrawal_unknown` cannot confirm that nothing was saved.
+The dashboard and CLI treat contradictory answers as unknown. A
+`fence_lost` code alone cannot distinguish an unsaved diversion request
+from one pending completion.
 
 0.30.0 could return a bare status even after saving a withdrawal. Read the
 new `withdrawal` marker before retrying. Use `code` for the cause, including
@@ -1635,6 +1714,11 @@ Preview refusals for global, VPN destination and source-only requests keep
 does not send the creation request after a refused or unavailable preview.
 
 ### Update lease state monitors
+
+Do not cap the displayed countdown at `lease_seconds`. On adoption, the
+controller rounds the speaker's remaining time up to whole seconds, which
+can exceed the configured duration. A renewal with no reply can shorten
+the estimate. See [injection lease](../reference/speaker-backends.md#injection-lease).
 
 Health `speaker.lease.state` and `prefixd_injection_lease_state{state}` add
 `estimate_lapsed` and `unknown`. `expired` is now narrower: it means a
@@ -1706,6 +1790,28 @@ See [health detail](../reference/api.md#health-detail-authenticated),
 
 ### Update monitoring
 
+Review routing and thresholds in the [Prometheus rules](../../grafana/prometheus-alerts.yml)
+for missing targets and fence data, stalled drains, overdue withdrawals,
+speaker observations, reconciliation, BGP, quotas, delivery failures, token
+expiry and automation pauses. Each controller exports `prefixd_build_info`;
+check quota gauges on the active controller. A zero series at startup for
+`prefixd_alerts_sent_total{status="error"}`, `prefixd_alerts_dropped_total`
+or `prefixd_event_rule_quota_rejections_total` does not indicate an event.
+Storage errors on manual creation no longer count as guardrail refusals.
+Match source-only refusals on `InvalidSourceOnly` instead of `unknown`.
+
+Update database log filters. For errors that can include submitted values,
+look for SQLSTATE and any available table, column and constraint names.
+Connection, missing object, syntax, timeout, permission, wrong password,
+unknown database and `P0001` errors keep the driver text. A decode failure
+can name a column without showing its value. For an unknown detector action,
+match the classification instead of the submitted text.
+
+For a refused rustbgpd Unix socket, the `cause` field and the
+`RPC failed: Unavailable:` message now name the path, failed check and mode
+or UID instead of a fixed phrase. See
+[Unix socket owner checks](../reference/speaker-backends.md#unix-socket-owner-checks).
+
 Prepare health checks before upgrading the controller.
 A failed database read returns `active_mitigations: null` rather than zero.
 Treat `speaker.scrubbers_unavailable: true` as unknown, not disabled.
@@ -1775,6 +1881,11 @@ use `for: 1m`; no new paging alert is added here. See
 [health detail](../reference/api.md#health-detail-authenticated).
 
 ### Move rustbgpd to 0.89.1
+
+For remote HTTPS connections, check the [proxy ping limits](../reference/speaker-backends.md#remote-mtls)
+before upgrading prefixd, even if the speaker version stays the same. Allow
+idle HTTP/2 pings at the interval for the configured lease. A proxy that
+closes connections for `too_many_pings` can interrupt lease renewal.
 
 Compose now ships rustbgpd 0.89.1. **The minimum stays 0.88.0**, and prefixd
 starts on both. There is no container image for 0.89.0.
