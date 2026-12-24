@@ -2019,7 +2019,8 @@ listing. A lease row without a generation stops startup with `missing lease
 generation`, even if the row has zero time left. An enforced controller, standby
 included, seeds its renewal bound from the POP's active rows that the startup
 lease check already reads; if that read fails, startup fails with the storage
-error before any renewal, like the other startup checks. Dry-run controllers do not seed renewal and never renew.
+error before any renewal, like the other startup checks. Dry-run controllers do
+not seed renewal and never renew.
 Update log filters to match `injection lease recovered` and
 `injection lease recovery failed`.
 
