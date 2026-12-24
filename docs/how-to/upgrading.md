@@ -1175,8 +1175,9 @@ Put the configuration from step 4 back in **both** places:
 - `configs/prefixd.yaml` in the checkout (GoBGP: `configs/prefixd-gobgp.yaml`),
   which is mounted over the volume.
 - `playbooks.yaml`, `inventory.yaml`, `correlation.yaml` and `alerting.yaml` in
-  the `prefixd-config` volume, owned by UID and GID 999. Remove an
-  `alerting.yaml` that the saved copy does not have. With
+  the `prefixd-config` volume, owned by UID and GID 999. Remove a
+  `correlation.yaml` or `alerting.yaml` that the saved copy does not have:
+  0.30.0 would use it instead of the settings in `prefixd.yaml`. With
   `docker-compose.inventory.yml`, `inventory.yaml` is in the checkout instead.
 
 Then start the older controller and dashboard at once, without touching the
