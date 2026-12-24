@@ -1,4 +1,5 @@
-//! One renewal batch follows expiry, including on ticks with nothing to expire.
+//! Renewal must keep running even when the speaker never answers.
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -24,12 +25,42 @@ impl Drop for LockTimer {
     }
 }
 
+pub async fn run_attack_renewals(state: Arc<AppState>) {
+    let mut shutdown = state.subscribe_shutdown();
+    let mut fence = state.fence.subscribe();
+    let mut failed = false;
+    while !state.is_shutting_down() {
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return,
+            ready = fence.wait_for(|active| *active) => if ready.is_err() { return; },
+        }
+        let Ok(turn) = state.fence.begin_turn() else {
+            continue;
+        };
+        let result = renew_due(&state, &turn).await;
+        if state.is_shutting_down() {
+            return;
+        }
+        if turn.ensure().is_err() {
+            continue;
+        }
+        match &result {
+            Err(error) if !failed => tracing::warn!(%error, "open attack renewal failed"),
+            Ok(_) if failed => tracing::info!("open attack renewal recovered"),
+            _ => {}
+        }
+        failed = result.is_err();
+        tokio::select! {
+            _ = shutdown.recv() => return,
+            _ = turn.lost() => {},
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+        }
+    }
+}
+
 pub(crate) async fn renew_due(state: &AppState, turn: &Turn) -> Result<usize> {
-    let deadline = Instant::now() + Duration::from_millis(crate::domain::RENEWAL_ATTEMPT_MS as u64);
-    let result = tokio::time::timeout_at(deadline, attempt(state, turn, deadline))
-        .await
-        .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded));
-    match result {
+    match attempt(state, turn).await {
         Ok(n) => {
             if n != 0 {
                 metrics::ATTACK_RULES_RENEWED.inc_by(n as f64);
@@ -44,40 +75,77 @@ pub(crate) async fn renew_due(state: &AppState, turn: &Turn) -> Result<usize> {
     }
 }
 
-async fn attempt(state: &AppState, turn: &Turn, deadline: Instant) -> Result<usize> {
-    turn.ensure_for(&state.fence)?;
+async fn probe(state: &AppState, deadline: Instant) -> Result<bool> {
     {
         let sources = state.correlation_config.read().await;
         if !sources.sources.keys().any(|s| sources.reports_end(s)) {
-            return Ok(0);
+            return Ok(false);
         }
     }
-    let window = {
-        let books = state.playbooks.read().await;
-        let Some(window) = renewal_window(&books) else {
-            return Ok(0);
-        };
-        window
+    let Some(window) = renewal_window(&*state.playbooks.read().await) else {
+        return Ok(false);
     };
-    let settings = &state.settings;
-    let repo = state.repo.clone().for_bounded_reads(deadline)?;
-    // The first read can be stale. The write vetoes a rule with any new
-    // successful link. The next tick starts over without a cursor or cache.
-    let (now, bans) = repo
-        .renewal_bans(settings, state.clock.now(), window)
-        .await?;
-    if bans.is_empty() {
+    state
+        .repo
+        .clone()
+        .for_bounded_reads(deadline)?
+        .has_due_renewal(&state.settings, state.clock.now(), window)
+        .await
+}
+
+async fn attempt(state: &AppState, turn: &Turn) -> Result<usize> {
+    turn.ensure_for(&state.fence)?;
+    let mut shutdown = state.subscribe_shutdown();
+    if state.is_shutting_down() {
         return Ok(0);
     }
-    let _guard = state.mitigation_lock.lock().await;
+    // Only the hint is timed here. Preserve our place in the fair queue
+    // even if a speaker mutation takes longer than the database budget.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let lost = turn.lost();
+    tokio::pin!(lost);
+    tokio::select! {
+        biased;
+        _ = shutdown.recv() => return Ok(0),
+        _ = &mut lost => return Ok(0),
+        hint = tokio::time::timeout_at(deadline, probe(state, deadline)) => {
+            if !hint.map_err(|_| PrefixdError::DatabaseBudgetExceeded)?? {
+                return Ok(0);
+            }
+        }
+    }
+    let _guard = tokio::select! {
+        biased;
+        _ = shutdown.recv() => return Ok(0),
+        _ = &mut lost => return Ok(0),
+        guard = state.mitigation_lock.lock() => guard,
+    };
     #[cfg(test)]
     let _timer = LockTimer(std::time::Instant::now());
+    let deadline = Instant::now() + Duration::from_millis(crate::domain::RENEWAL_ATTEMPT_MS as u64);
+    tokio::time::timeout_at(deadline, renew_locked(state, turn, deadline))
+        .await
+        .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded))
+}
+
+async fn renew_locked(state: &AppState, turn: &Turn, deadline: Instant) -> Result<usize> {
     turn.ensure_for(&state.fence)?;
     if let Some(binding) = state.verified_speaker_binding()?
         && let Some(lease) = &state.lease
         && binding.owner() != lease.owner()
     {
         return Err(crate::domain::binding_mismatch());
+    }
+    let settings = &state.settings;
+    let Some(window) = renewal_window(&*state.playbooks.read().await) else {
+        return Ok(0);
+    };
+    let repo = state.repo.clone().for_bounded_reads(deadline)?;
+    let (now, bans) = repo
+        .renewal_bans(settings, state.clock.now(), window)
+        .await?;
+    if bans.is_empty() {
+        return Ok(0);
     }
     let pop = Some(settings.pop.as_str());
     let pending = repo.pending_withdrawals(pop).await?;

@@ -212,9 +212,7 @@ async fn the_current_enforced_step_and_inventory_must_still_select_this_rule(db:
     let original = w.state.inventory.read().await.customers.clone();
     let mut changed = original.clone();
     changed[0].customer_id = "different".into();
-    let mut service = original.clone();
-    service[0].services[0].service_id = "other".into();
-    for customers in [vec![], changed, service] {
+    for customers in [vec![], changed] {
         *w.state.inventory.write().await = Inventory::new(customers);
         check(&w, 0).await;
     }
@@ -235,6 +233,53 @@ async fn the_current_enforced_step_and_inventory_must_still_select_this_rule(db:
         new.expires_at - new.updated_at,
         SignedDuration::from_secs(300)
     );
+}
+
+async fn a_service_label_alone_does_not_end_protection(db: Db) {
+    let w = World::at(&db, past(70), |_| {});
+    send(&w, ban("service")).await;
+    w.advance(70);
+    let mut customers = w.state.inventory.read().await.customers.clone();
+    let service = &mut customers[0].services[0];
+    assert_eq!(
+        only(&w).await.service_id.as_deref(),
+        Some(service.service_id.as_str())
+    );
+    service.service_id = "renamed".into();
+    *w.state.inventory.write().await = Inventory::new(customers);
+    // A service selector still matters; the label is not part of the route.
+    w.state.playbooks.write().await.value = Playbooks::from_yaml(&PLAYBOOKS.replace(
+        "vector: udp_flood",
+        "vector: udp_flood, service_id: svc_dns",
+    ))
+    .unwrap();
+    check(&w, 0).await;
+    w.state.playbooks.write().await.value = Playbooks::from_yaml(PLAYBOOKS).unwrap();
+    check(&w, 1).await;
+}
+
+pub(super) async fn store_unban(w: &World, id: &str) {
+    let input = serde_json::from_value(report(id, "unban")).unwrap();
+    let mut event = crate::domain::AttackEvent::from_input(input);
+    event.ingested_at = w.clock.now();
+    w.state
+        .repo
+        .insert_legacy_unban_for_test(&event, &w.state.settings.pop, &[])
+        .await
+        .unwrap();
+}
+
+async fn a_stored_matching_unban_without_an_end_vetoes_renewal(db: Db) {
+    let w = World::at(&db, past(70), |_| {});
+    send(&w, ban("paired")).await;
+    send(&w, ban_for("other", "203.0.113.11")).await;
+    w.advance(70);
+    let before = w.rules().await;
+    store_unban(&w, "paired").await;
+    let after = check(&w, 1).await;
+    for (old, new) in before.iter().zip(after) {
+        assert_eq!(old.expires_at == new.expires_at, old.victim_ip == VICTIM);
+    }
 }
 
 async fn changed_match_skips_only_that_sibling(db: Db) {
@@ -414,6 +459,8 @@ mod both {
         latest_stop_wins_before_lifetime_then_the_shortest_step,
         shared_rule_keeps_its_writer_and_hold_until_the_last_end,
         the_current_enforced_step_and_inventory_must_still_select_this_rule,
+        a_service_label_alone_does_not_end_protection,
+        a_stored_matching_unban_without_an_end_vetoes_renewal,
         changed_match_skips_only_that_sibling,
         dry_run_does_not_cross_modes,
         an_earlier_stop_caps_the_grant_and_cannot_repeat,

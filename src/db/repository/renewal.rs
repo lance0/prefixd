@@ -3,7 +3,36 @@
 use super::*;
 use crate::domain::{RENEWAL_ATTEMPT_MS, RenewalBatch, RenewalPolicy};
 
+macro_rules! due_rules_sql {
+    () => {
+        concat!("SELECT m.mitigation_id FROM mitigations m
+                 WHERE m.pop = $1 AND m.origin_mode = $2 AND m.action_type IN ('police','discard')
+                   AND m.deferred_unban_operation_id IS NULL AND m.policy_decision IS NOT NULL
+                   AND m.withdrawn_at IS NULL AND m.expires_at <= t + $3 * interval '1 millisecond'
+                   AND ", live_rule_sql!("t"))
+    };
+}
+
 impl Repository {
+    pub(super) async fn probe_renewal(
+        &self,
+        settings: &crate::config::Settings,
+        window: jiff::SignedDuration,
+    ) -> Result<bool> {
+        let mut db = self.bounded_read_connection().await?;
+        Ok(sqlx::query_scalar(concat!(
+            "WITH timing AS MATERIALIZED (SELECT clock_timestamp() AS t)
+             SELECT EXISTS(",
+            due_rules_sql!(),
+            ") FROM timing"
+        ))
+        .bind(&settings.pop)
+        .bind(settings.mode.as_str())
+        .bind(window.as_millis() as f64)
+        .fetch_one(&mut *db)
+        .await?)
+    }
+
     pub(super) async fn read_renewal_bans(
         &self,
         settings: &crate::config::Settings,
@@ -13,12 +42,8 @@ impl Repository {
         // A separate statement keeps even the events table lock off idle ticks.
         let (now, ids): (jiff_sqlx::Timestamp, Vec<Uuid>) = sqlx::query_as(concat!(
             "WITH timing AS MATERIALIZED (SELECT clock_timestamp() AS t)
-             SELECT t, ARRAY(SELECT m.mitigation_id FROM mitigations m
-                 WHERE m.pop = $1 AND m.origin_mode = $2 AND m.action_type IN ('police','discard')
-                   AND m.deferred_unban_operation_id IS NULL AND m.policy_decision IS NOT NULL
-                   AND m.withdrawn_at IS NULL AND m.expires_at <= t + $3 * interval '1 millisecond'
-                   AND ",
-            live_rule_sql!("t"),
+             SELECT t, ARRAY(",
+            due_rules_sql!(),
             ") FROM timing"
         ))
         .bind(&settings.pop)

@@ -27,12 +27,13 @@ impl MockRepository {
         })
     }
 
-    pub(super) fn read_renewal_bans(
+    pub(super) fn with_due_ids<T>(
         &self,
         settings: &crate::config::Settings,
         now: Timestamp,
         window: jiff::SignedDuration,
-    ) -> Result<(Timestamp, Vec<AttackEvent>)> {
+        read: impl FnOnce(&mut dyn Iterator<Item = Uuid>) -> T,
+    ) -> Result<T> {
         #[cfg(test)]
         if self
             .fail_active_reads
@@ -40,28 +41,35 @@ impl MockRepository {
         {
             return Err(PrefixdError::StorageUnavailable);
         }
-        let ids: HashSet<_> = {
-            let rules = self.mitigations.lock().unwrap();
-            let pending = self.withdrawals.lock().unwrap();
-            let cutoff = now + window;
-            rules
-                .iter()
-                .filter(|m| {
-                    m.pop == settings.pop
-                        && m.origin_mode == Some(settings.mode)
-                        && m.expires_at <= cutoff
-                        && m.withdrawn_at.is_none()
-                        && m.deferred_by.is_none()
-                        && m.policy_decision.is_some()
-                        && matches!(
-                            m.action_type,
-                            crate::domain::ActionType::Police | crate::domain::ActionType::Discard
-                        )
-                        && is_live(m, &pending, now)
-                })
-                .map(|m| m.mitigation_id)
-                .collect()
-        };
+        let rules = self.mitigations.lock().unwrap();
+        let pending = self.withdrawals.lock().unwrap();
+        let cutoff = now + window;
+        let mut ids = rules
+            .iter()
+            .filter(|m| {
+                m.pop == settings.pop
+                    && m.origin_mode == Some(settings.mode)
+                    && m.expires_at <= cutoff
+                    && m.withdrawn_at.is_none()
+                    && m.deferred_by.is_none()
+                    && m.policy_decision.is_some()
+                    && matches!(
+                        m.action_type,
+                        crate::domain::ActionType::Police | crate::domain::ActionType::Discard
+                    )
+                    && is_live(m, &pending, now)
+            })
+            .map(|m| m.mitigation_id);
+        Ok(read(&mut ids))
+    }
+
+    pub(super) fn read_renewal_bans(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        window: jiff::SignedDuration,
+    ) -> Result<(Timestamp, Vec<AttackEvent>)> {
+        let ids: HashSet<_> = self.with_due_ids(settings, now, window, |ids| ids.collect())?;
         if ids.is_empty() {
             return Ok((now, Vec::new()));
         }

@@ -1,18 +1,18 @@
-//! Synchronized deadlines, changing link sets and expiry priority (ADR 045 §5).
+//! Synchronized deadlines, changing link sets and independent expiry/renewal (ADR 045 §5).
 use super::renewal_ticks::scheduler;
 use super::*;
 use crate::domain::{MitigationStatus, WithdrawalRequest};
 use crate::observability::metrics::METRICS_TEST_LOCK;
 use crate::scheduler::renewal::{LOCK_HELD, renew_due};
 
-async fn controller(pool: &PgPool, ttl: i32) -> World {
+async fn controller_on(db: &Db, ttl: i32) -> World {
     let yaml = format!(
         "playbooks:
   - name: load
     match: {{vector: udp_flood}}
     steps: [{{action: police, rate_bps: 5000000, ttl_seconds: {ttl}}}]"
     );
-    let w = World::with_playbooks(&Db::Postgres(pool.clone()), &yaml, |_| {});
+    let w = World::with_playbooks(db, &yaml, |_| {});
     *w.state.inventory.write().await = Inventory::new(vec![crate::config::Customer {
         customer_id: "load".into(),
         name: "Load".into(),
@@ -20,6 +20,73 @@ async fn controller(pool: &PgPool, ttl: i32) -> World {
         services: vec![],
     }]);
     w
+}
+
+async fn controller(pool: &PgPool, ttl: i32) -> World {
+    controller_on(&Db::Postgres(pool.clone()), ttl).await
+}
+
+/// The same workload on the in-memory store, with every event and rule intact.
+async fn seed_mock(repo: &MockRepository, w: &World, count: i32, ttl: i32) {
+    let (status, answer) = w.event(ban_for("template", "2001:db8::1")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let template_event = repo
+        .list_events_filtered(&everything())
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let template_rule = w.rules().await.pop().unwrap();
+    let now = w.clock.now();
+    let deadline = now + SignedDuration::from_millis(i64::from(ttl) * 500);
+    let mut first = template_rule.clone();
+    first.expires_at = deadline;
+    repo.update_mitigation(&first).await.unwrap();
+    for n in 1..count {
+        let victim = format!("2001:db8::{:x}", n + 1);
+        let event_id = Uuid::new_v4();
+        let mut rule = template_rule.clone();
+        rule.mitigation_id = Uuid::new_v4();
+        rule.victim_ip.clone_from(&victim);
+        rule.match_criteria.dst_prefix = format!("{victim}/128");
+        rule.scope_hash = rule.match_criteria.scope_hash_for(rule.action_type);
+        rule.triggering_event_id = event_id;
+        rule.last_event_id = event_id;
+        rule.created_at = now;
+        rule.updated_at = now;
+        rule.expires_at = deadline;
+        repo.insert_mitigation(&rule).await.unwrap();
+        let mut event = template_event.clone();
+        event.event_id = event_id;
+        event.external_event_id = Some(format!("seed-{n}"));
+        event.victim_ip = victim;
+        event.outcome = crate::domain::EventOutcomeRecord::new(
+            crate::domain::EventOutcome::Mitigated,
+            None,
+            vec![rule.mitigation_id],
+        );
+        repo.insert_event(&event).await.unwrap();
+    }
+}
+
+async fn all_rules(w: &World, limit: u32) -> Vec<crate::domain::Mitigation> {
+    let params = MitigationListParams {
+        limit,
+        ..Default::default()
+    };
+    w.state
+        .repo
+        .list_mitigations(None, None, None, None, &params)
+        .await
+        .unwrap()
+}
+
+async fn renewed_count(w: &World, limit: u32) -> usize {
+    all_rules(w, limit)
+        .await
+        .iter()
+        .filter(|rule| rule.updated_at > rule.created_at)
+        .count()
 }
 
 /// Copy the actual admission's complete rows, changing only identity, match
@@ -79,6 +146,104 @@ async fn measure(w: &World, expected: usize) -> (Duration, Option<Duration>) {
     println!("due={expected} attempt={elapsed:?} lifecycle={held:?} result={result:?}");
     assert_eq!(result.unwrap(), expected);
     (elapsed, held)
+}
+
+/// One failed first attempt is a real 1.5 s timeout. The next check starts one
+/// second after its completion, and one second after each successful batch's
+/// completion, so every rule is renewed before its half-step deadline.
+#[tokio::test(start_paused = true)]
+async fn failed_first_attempt_client_timeout_then_one_second_from_completion() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let failures = &*crate::observability::metrics::ATTACK_RENEWAL_FAILURES;
+    let renewed = &*crate::observability::metrics::ATTACK_RULES_RENEWED;
+    let attempt_ms = crate::domain::RENEWAL_ATTEMPT_MS as u64;
+    for (count, ttl) in [(500, 30), (1000, 60)] {
+        let limit = u32::try_from(count).unwrap() + 1;
+        let repo = Arc::new(MockRepository::new());
+        let w = controller_on(&Db::Mock(repo.clone()), ttl).await;
+        seed_mock(repo.as_ref(), &w, count, ttl).await;
+        let pause = Arc::new(crate::db::MockPause::default());
+        *repo.after_attack_read.lock().unwrap() = Some(pause.clone());
+        let failures_before = failures.get();
+        let renewed_before = renewed.get();
+        let run = crate::scheduler::run_attack_renewals(w.state.clone());
+        tokio::pin!(run);
+        // The first check is immediate. Its preflight succeeds and the fresh
+        // read under the lifecycle lock is held until the real client timeout.
+        tokio::select! {
+            _ = &mut run => panic!("renewal task stopped during the first attempt"),
+            _ = pause.entered.notified() => {}
+        }
+        advance(&w, attempt_ms + 1).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(
+            failures.get() - failures_before,
+            1.0,
+            "actual attempt timeout"
+        );
+        assert_eq!(renewed.get(), renewed_before);
+        assert_eq!(renewed_count(&w, limit).await, 0);
+
+        // The retry is not a fixed tick: it starts one second after the failed
+        // attempt completed.
+        advance(&w, 999).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(renewed_count(&w, limit).await, 0);
+        advance(&w, 1).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(renewed_count(&w, limit).await, 100);
+        assert_eq!(failures.get() - failures_before, 1.0);
+
+        // Hold the second successful batch. The third batch follows one second
+        // after its completion, not one second after its start.
+        let hold = Arc::new(crate::db::MockPause::default());
+        *repo.after_attack_read.lock().unwrap() = Some(hold.clone());
+        advance(&w, 1_000).await;
+        tokio::select! {
+            _ = &mut run => panic!("renewal task stopped before the second batch"),
+            _ = hold.entered.notified() => {}
+        }
+        advance(&w, 400).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        hold.release.notify_one();
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(renewed_count(&w, limit).await, 200);
+
+        for batch in 3..=count / 100 {
+            advance(&w, 999).await;
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert_eq!(
+                renewed_count(&w, limit).await,
+                usize::try_from((batch - 1) * 100).unwrap()
+            );
+            advance(&w, 1).await;
+            assert!(futures_util::poll!(run.as_mut()).is_pending());
+            assert_eq!(
+                renewed_count(&w, limit).await,
+                usize::try_from(batch * 100).unwrap()
+            );
+        }
+        assert_eq!(
+            renewed_count(&w, limit).await,
+            usize::try_from(count).unwrap()
+        );
+        assert_eq!(renewed.get() - renewed_before, f64::from(count));
+        let now = w.clock.now();
+        let rules = all_rules(&w, limit).await;
+        assert!(
+            rules
+                .iter()
+                .all(|rule| rule.updated_at > rule.created_at && rule.expires_at > now)
+        );
+        w.state.trigger_shutdown();
+        run.await;
+    }
+}
+
+async fn advance(w: &World, millis: u64) {
+    w.clock
+        .advance(SignedDuration::from_millis(i64::try_from(millis).unwrap()));
+    tokio::time::advance(Duration::from_millis(millis)).await;
 }
 
 #[tokio::test]
@@ -183,31 +348,29 @@ async fn postgres_a_locked_rule_is_skipped_without_waiting_and_renews_next_tick(
 }
 
 #[tokio::test]
-async fn a_half_second_first_read_still_renews_one_hundred_rules() {
+async fn a_half_second_locked_read_still_renews_one_hundred_rules() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (_database, pool) = crate::db::turn_tests::postgres().await;
     let w = controller(&pool, 60).await;
     seed(&pool, &w, 100, 60, 0).await;
+    // The due-ID preflight reads mitigations and stays cheap. Only the fresh
+    // bans read under the lifecycle lock waits, and it keeps its 1.5 s budget.
     let mut barrier = pool.begin().await.unwrap();
-    sqlx::query("LOCK TABLE mitigations IN ACCESS EXCLUSIVE MODE")
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
         .execute(&mut *barrier)
         .await
         .unwrap();
-    let (elapsed, _) = while_waiting(
-        &pool,
-        "WITH timing AS MATERIALIZED%",
-        measure(&w, 100),
-        async {
-            // Start the delay only once PostgreSQL reports the first read waiting.
-            sqlx::query("SELECT pg_sleep(0.5)")
-                .execute(&mut *barrier)
-                .await
-                .unwrap();
-            barrier.rollback().await.unwrap();
-        },
-    )
+    let (elapsed, held) = while_waiting(&pool, "%FROM events%", measure(&w, 100), async {
+        // Start the delay only once PostgreSQL reports the fresh read waiting.
+        sqlx::query("SELECT pg_sleep(0.5)")
+            .execute(&mut *barrier)
+            .await
+            .unwrap();
+        barrier.rollback().await.unwrap();
+    })
     .await;
     assert!(elapsed >= Duration::from_millis(500));
+    assert!(held.unwrap() >= Duration::from_millis(500));
 }
 
 #[tokio::test]
@@ -373,7 +536,7 @@ async fn arrivals(db: Db) {
                 *repo.after_attack_read.lock().unwrap() = Some(pause.clone());
                 tokio::pin!(writer);
                 tokio::select! {
-                    result = &mut writer => panic!("missed preliminary read: {result:?}"),
+                    result = &mut writer => panic!("missed fresh locked read: {result:?}"),
                     _ = pause.entered.notified() => {}
                 }
                 arrive.await;
@@ -407,7 +570,8 @@ async fn three_hundred_links_one_per_tick_never_stall_a_retry() {
     arrivals(Db::Postgres(pool)).await;
 }
 
-async fn priority(db: Db, enabled: bool) {
+/// Expiry/withdrawal and renewal are independent; either may run first.
+async fn priority(db: Db, enabled: bool, renewal_first: bool) {
     let clock = Arc::new(ManualClock::new(now() - SignedDuration::from_secs(121)));
     let w = World::at(&db, clock, |s| {
         if !enabled {
@@ -431,23 +595,15 @@ async fn priority(db: Db, enabled: bool) {
         WithdrawalRequest::new(&before[1], false, "operator", "alice", "test".into(), true)
             .unwrap();
     w.state.repo.begin_withdrawal(&request, None).await.unwrap();
-    let reconciler = scheduler(&w);
-    let pass = reconciler.reconcile();
-    tokio::pin!(pass);
-    for _ in 0..2 {
-        w.speaker.block_deletes.store(true, SeqCst);
-        tokio::select! {
-            result = &mut pass => panic!("missed delete: {result:?}"),
-            _ = w.speaker.delete_entered.notified() => {}
-        }
-        assert_eq!(
-            w.rules().await[2],
-            before[2],
-            "both deletes precede renewal"
-        );
-        w.speaker.release_delete.notify_one();
+    if renewal_first {
+        let renewed = renew_due(&w.state, &w.turn()).await.unwrap();
+        assert_eq!(renewed, usize::from(enabled));
+        scheduler(&w).reconcile().await.unwrap();
+    } else {
+        scheduler(&w).reconcile().await.unwrap();
+        let renewed = renew_due(&w.state, &w.turn()).await.unwrap();
+        assert_eq!(renewed, usize::from(enabled));
     }
-    pass.await.unwrap();
     let after = w.rules().await;
     assert_eq!(after[0].status, MitigationStatus::Expired);
     assert_eq!(after[1].status, MitigationStatus::Withdrawn);
@@ -464,12 +620,62 @@ async fn priority(db: Db, enabled: bool) {
 }
 
 #[tokio::test]
-async fn expiry_and_withdrawal_run_first_with_or_without_renewal() {
+async fn expiry_withdrawal_and_renewal_are_independent() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let (_database, pool) = crate::db::turn_tests::postgres().await;
     for enabled in [false, true] {
-        priority(Db::mock(), enabled).await;
-        reset(&pool).await;
-        priority(Db::Postgres(pool.clone()), enabled).await;
+        for renewal_first in [false, true] {
+            priority(Db::mock(), enabled, renewal_first).await;
+            reset(&pool).await;
+            priority(Db::Postgres(pool.clone()), enabled, renewal_first).await;
+        }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_thousand_repair_candidates_finish_while_renewal_fails() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let repo = Arc::new(MockRepository::new());
+    let w = controller_on(&Db::Mock(repo.clone()), 60).await;
+    seed_mock(repo.as_ref(), &w, 1_000, 60).await;
+    // The admission of the template reached the speaker; start with every one
+    // of the 1,000 active rules missing, so each is a repair candidate.
+    w.speaker.inner.restart().await;
+    let adds_before = w.speaker.flowspec_adds.load(SeqCst);
+    let failures = &*crate::observability::metrics::ATTACK_RENEWAL_FAILURES;
+    let before = failures.get();
+    let run = crate::scheduler::run_attack_renewals(w.state.clone());
+    tokio::pin!(run);
+    let reconciler = scheduler(&w);
+    let pass = reconciler.reconcile();
+    tokio::pin!(pass);
+    let start = tokio::time::Instant::now();
+    w.speaker.block_flowspec_adds.store(true, SeqCst);
+    // Each repair takes 10 ms. Force every concurrent renewal to exhaust
+    // its locked budget. Drive both tasks on the same paused clock.
+    for _ in 0..1_000 {
+        *repo.after_attack_read.lock().unwrap() = Some(Arc::default());
+        tokio::select! {
+            biased;
+            _ = &mut run => panic!("renewal stopped"),
+            result = &mut pass => panic!("repair ended early: {result:?}"),
+            _ = w.speaker.flowspec_add_entered.notified() => {}
+        }
+        advance(&w, 10).await;
+        w.speaker.block_flowspec_adds.store(true, SeqCst);
+        w.speaker.release_flowspec_add.notify_one();
+    }
+    tokio::select! {
+        _ = &mut run => panic!("renewal stopped"),
+        result = &mut pass => result.unwrap(),
+    }
+    let elapsed = start.elapsed();
+    let attempts = failures.get() - before;
+    println!("1000 repairs: {elapsed:?}, {attempts} renewal timeouts");
+    assert_eq!(w.speaker.flowspec_adds.load(SeqCst) - adds_before, 1_000);
+    assert!((9.0..=11.0).contains(&attempts));
+    assert!(
+        elapsed <= Duration::from_secs(27),
+        "repair pass: {elapsed:?}"
+    );
 }

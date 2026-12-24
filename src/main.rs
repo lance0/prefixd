@@ -348,7 +348,8 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(prefixd::scheduler::run_withdrawal_observer(state.clone()));
     tokio::spawn(prefixd::api::handlers::run_observer(state.clone()));
     tokio::spawn(prefixd::scheduler::run_incident_evaluator(state.clone()));
-    tokio::spawn(prefixd::scheduler::run_open_attacks(state.clone()));
+    let attacks = tokio::spawn(prefixd::scheduler::run_open_attacks(state.clone()));
+    let renewals = tokio::spawn(prefixd::scheduler::run_attack_renewals(state.clone()));
 
     // Start reconciliation loop
     let reconciler = ReconciliationLoop::new(
@@ -387,6 +388,7 @@ async fn main() -> anyhow::Result<()> {
     } else {
         start_plain_server(&listen, router, state).await?;
     }
+    tokio::try_join!(attacks, renewals)?;
     tracing::info!("graceful shutdown complete");
 
     Ok(())

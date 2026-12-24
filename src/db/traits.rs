@@ -554,6 +554,14 @@ pub trait RepositoryTrait: Send + Sync {
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
 
+    /// Only a scheduling hint. Do not read events or authorize a grant.
+    async fn has_due_renewal(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        window: jiff::SignedDuration,
+    ) -> Result<bool>;
+
     /// Check the half-step window before reading any events. PostgreSQL
     /// samples its own clock; the in-memory store uses the lifecycle clock.
     /// Reports here are for policy evaluation, not event history.

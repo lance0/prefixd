@@ -765,10 +765,6 @@ controller received the ban. Each action's own age limits the deadline at
 [ban admission](api.md#interrupted-ban-retries). Lowering the age does not
 shorten a rule already installed.
 
-Expiry is checked once per reconciliation pass, so a rule can stay up to one
-`reconciliation_interval_seconds` after its TTL ends, plus the time the withdrawal
-takes: about 30 seconds with the defaults.
-
 `unban_hold_seconds` keeps a detector ban installed for at least that long
 after the latest ban. An unban inside the hold does not withdraw the rule; the
 controller lowers the mitigation's expiry to the hold deadline and the existing
@@ -795,8 +791,6 @@ While the active controller runs, a one-second check withdraws rules for this
 POP from the speaker whose expiry is at or before now. A long FlowSpec or
 blackhole repair pass also runs that check between repair candidates, outside
 the lifecycle mutex, so slow repairs do not hold expiry until the pass ends.
-The one-second gate between repair candidates is measured from the end of the
-previous check, so a slow check does not make the next candidate due at once.
 Orphan cleanup does not run the check, so its deletes can delay expiry by their
 own mutation budget. Normally a rule is withdrawn from the speaker within about
 two seconds of its expiry. The lifecycle mutex, database lock and statement
@@ -806,14 +800,12 @@ repair candidate. A failed read or delete stops further expiry checks for that
 pass and pauses expiry ticks until the next normal pass; a failed save leaves
 that row for the next pass. Standby does not check.
 
-After expiry in the same check, and on its own one-second tick, the controller
-renews open-attack rules that are due at half TTL. Renewal also runs between
-repairs with the same one-second gate measured from the end of the last check.
-A failed expiry or a paused expiry leaves renewal running; only a lost turn or
-fence stops both. After a failed renewal, no new attempt starts for 10 seconds
-from the end of that attempt, across ticks and repair passes. With normal tick
-scheduling, a 30-second rule can retry once inside its 15-second window. A rule
-locked by another transaction is skipped (next tick tries it again).
+The active controller checks open-attack renewal independently of expiry and
+reconciliation. It waits one second after each check, even on failure. If a
+rule may be due, renewal waits its turn for the lifecycle mutex, then has
+1.5 seconds to reread and commit. A slow call holding the mutex can still
+delay renewal. A database row locked by another writer waits until a later
+check; other rules can renew.
 
 `timers.quiet_period_after_withdraw_seconds` was removed in 0.30.0 and is
 refused at load.
@@ -1134,6 +1126,9 @@ sources:
 - Load, reload, `prefixd --check` and `PUT /v1/config/correlation` refuse
   `reports_end: true` for a corroborating source, for `fastnetmon-hostgroup`,
   and for a webhook adapter without `fields.source_id` and `fields.action`.
+- Adding or renaming an inventory service does not by itself stop renewal.
+  The customer must stay the same, and the current playbook must still
+  select the same match (including ports), action and rate.
 - A rule with an old-format scope hash is not renewed.
 
 `prefixd --check` prints the setting and the ages for each source, and

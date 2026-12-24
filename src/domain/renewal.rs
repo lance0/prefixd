@@ -16,7 +16,7 @@ use crate::fence::Turn;
 use crate::policy::{PolicyEngine, apply_default_scope, check_candidates, resolve_inventory};
 use crate::state::ConfigVersion;
 
-/// One deadline from the first read through COMMIT. PostgreSQL reserves
+/// One deadline from lifecycle lock acquisition through COMMIT. PostgreSQL reserves
 /// 500 ms for connection release, leaving up to one second for the work.
 pub(crate) const RENEWAL_ATTEMPT_MS: i32 = 1_500;
 
@@ -125,7 +125,6 @@ impl<'a> RenewalPolicy<'a> {
                 let i = &selected.intent;
                 (refusal.is_none()
                     && i.customer_id == m.customer_id
-                    && i.service_id == m.service_id
                     && i.match_criteria == m.match_criteria
                     && i.action_type == m.action_type
                     && i.action_params.rate_bps == m.action_params.rate_bps

@@ -1975,6 +1975,15 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
+    async fn has_due_renewal(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        window: jiff::SignedDuration,
+    ) -> Result<bool> {
+        self.with_due_ids(settings, now, window, |ids| ids.next().is_some())
+    }
+
     async fn renewal_bans(
         &self,
         settings: &crate::config::Settings,

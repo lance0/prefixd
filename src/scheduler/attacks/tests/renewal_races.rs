@@ -87,6 +87,7 @@ async fn the_decision_sees_changes_committed_during_the_control_wait() {
     let (_database, pool) = postgres().await;
     for change in [
         "end",
+        "paired unban",
         "safelist",
         "policy",
         "inventory",
@@ -107,6 +108,7 @@ async fn the_decision_sees_changes_committed_during_the_control_wait() {
                         sqlx::query("INSERT INTO attack_ends VALUES ($1, clock_timestamp(), 'unban')")
                             .bind(before.triggering_event_id).execute(&mut *barrier).await.unwrap();
                     }
+                    "paired unban" => super::renewal::store_unban(&w, "due").await,
                     "safelist" => {
                         sqlx::query("INSERT INTO safelist (prefix,added_at,added_by) VALUES ($1,clock_timestamp(),'test')")
                             .bind(VICTIM).execute(&mut *barrier).await.unwrap();
