@@ -141,7 +141,7 @@ export function SinceFilter({ value, onChange }: { value: string; onChange: (val
 /** A filter that comes from a link or from the details, and can only be taken away. */
 export function FilterChip({ label, value, onRemove }: { label: string; value: string; onRemove: () => void }) {
   return (
-    <span className="col-span-full inline-flex h-9 max-w-full items-center justify-self-start rounded-lg bg-secondary pl-3 max-md:h-10">
+    <span className="col-span-full inline-flex min-h-9 max-w-full items-center justify-self-start rounded-lg bg-secondary pl-3 max-md:min-h-10">
       <span className="shrink-0 text-muted-foreground">{label}&nbsp;</span>
       <span className="truncate" title={value}>{value}</span>
       <button type="button" onClick={onRemove} aria-label={`Remove the filter ${label} ${value}`} className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"><X aria-hidden="true" className="size-3.5" /></button>

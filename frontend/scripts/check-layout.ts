@@ -19,6 +19,7 @@ import { readdirSync } from "node:fs"
 import { resolve } from "node:path"
 import { chromium, type APIRequestContext, type BrowserContext, type Page } from "playwright"
 import type { EventsResponse, MitigationsResponse, SignalGroupsResponse } from "../lib/api"
+import { ALL_PAGES, LIVE } from "../lib/navigation"
 
 const WIDTHS = [320, 390, 768, 1024, 1180, 1440, 1920]
 const timeout = 15_000
@@ -376,7 +377,7 @@ async function checkLargeText(signedIn: BrowserContext, ruleId: string): Promise
   // SAFETY: this is the list of reports. Without one its details are not measured.
   const [newest] = (await response.json() as EventsResponse).events
   // The pages of one rule and one group are left out until their facts fit. The details beside the list show the same parts.
-  const paths = [...appRoutes().filter((route) => route !== "/login" && !route.includes("[id]")), "/?view=live", `/mitigations?id=${ruleId}`, ...(newest ? [`/events?id=${newest.event_id}`] : [])]
+  const paths = [...ALL_PAGES.map(({ href }) => href), LIVE.href, `/mitigations?id=${ruleId}`, ...(newest ? [`/events?id=${newest.event_id}`] : [])]
   const page = await signedIn.newPage()
   await page.setViewportSize({ width: 390, height: 844 })
 
