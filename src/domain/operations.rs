@@ -92,7 +92,7 @@ impl DetectorNews {
     pub fn recovered_text(&self) -> String {
         let mut text = String::new();
         if self.is_source_unknown {
-            text += ". The failed detector is not known after a restart";
+            text += ". The failed detector is not known";
         }
         if self.is_check_removed {
             text += ". A detector check was removed, so recovery of that detector is not confirmed";

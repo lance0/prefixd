@@ -653,7 +653,7 @@ remove its heartbeat settings on all controllers and reload. The incident then
 clears after the same time, and `operations.recovered` adds that a detector
 check was removed and the recovery of that detector is not confirmed. If the
 incident was open across a restart or takeover, it adds instead that the failed
-detector is not known after a restart, or both if a check was removed since.
+detector is not known, or both if a check was removed since.
 
 A location has one incident at a time, and PagerDuty and Opsgenie keep one page
 for it. While a silent detector holds that page open, a later fault such as

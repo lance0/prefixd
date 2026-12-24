@@ -8,6 +8,12 @@ use crate::AppState;
 use crate::correlation::CorrelationConfig;
 use crate::fence::{ControllerFence, Turn};
 
+/// The limit of a beat's token lookup and of the probe after an outage. Both
+/// must use it: a more patient probe would end an outage that every beat then
+/// starts again, and a dead detector would never look silent. It is shorter
+/// than the two seconds after which the shipped sender disconnects.
+pub(crate) const LOOKUP_LIMIT: Duration = Duration::from_secs(1);
+
 pub(crate) struct Watches(Mutex<Registry>);
 
 #[derive(Default)]
@@ -290,13 +296,14 @@ impl Watches {
     }
 
     /// The evaluator is the sole prober. An indexed miss makes the same bounded
-    /// read without issuing a credential or stamping a token.
+    /// read as a beat without issuing a credential or stamping a token.
     pub(crate) async fn probe(&self, state: &AppState, turn: &Turn) {
         let generation = self.observe(&state.fence, |r, _| {
             (r.blind && r.epoch == Some(turn.epoch())).then_some(r.generation)
         });
         let Some(generation) = generation else { return };
-        if state.repo.get_api_token_by_hash(&[0; 32]).await.is_ok() {
+        let read = state.repo.get_api_token_by_hash(&[0; 32]);
+        if matches!(tokio::time::timeout(LOOKUP_LIMIT, read).await, Ok(Ok(_))) {
             self.observe(&state.fence, |r, now| {
                 if r.blind && r.generation == generation && r.epoch == Some(turn.epoch()) {
                     r.blind = false;

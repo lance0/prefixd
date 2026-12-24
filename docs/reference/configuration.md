@@ -1055,11 +1055,15 @@ independent monitors. A second sender with the same name can mask silence.
 Leave traffic monitoring off on quiet feeds. Changing the interval preserves
 receipts, but a longer one does not end an open fault: that needs a new
 heartbeat or new progress. Turning traffic monitoring off drops only traffic
-evidence. Remove both settings and reload to retire a watch. Restoring it starts a new wait.
-A restart, takeover or failed token-store lookup clears local evidence. A
-heartbeat's lookup fails if it takes longer than one second.
+evidence. Remove both settings and reload to retire a watch. Restoring it
+starts a new wait. A restart, takeover or failed token-store lookup clears
+local evidence. A heartbeat's lookup fails if it takes longer than one second.
 After a failure, prefixd checks the token store every five seconds and starts
-the wait when a read succeeds. Automation pause leaves watches running.
+the wait when a read succeeds within one second. While the store stays slower
+than that, heartbeats get `503`, every watch shows `unknown` with the reason
+`credential_store_unavailable`, `operations` in health detail stays
+`not_confirmed`, and no silent detector is reported. Automation pause leaves
+watches running.
 
 On **Detectors**, edit the source and set **Longest gap (seconds)**.
 Select **Expects traffic counters** only if the detector measures traffic

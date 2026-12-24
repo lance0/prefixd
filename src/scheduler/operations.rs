@@ -442,6 +442,17 @@ impl IncidentEvaluator {
     /// recovery evidence, so clearing one needs a fresh hold in this epoch.
     /// Without a row, nothing is recorded: active causes are written again.
     pub(crate) fn adopt(&mut self, open: Option<OperationsIncident>) {
+        if self.incident_id != open.as_ref().map(|open| open.incident_id) {
+            // What is known about the detectors belongs to the old incident.
+            // Nothing failed yet in the next one, which is not `None`, unknown.
+            self.retired.clear();
+            self.is_source_unknown = false;
+            for cause in DETECTOR_CAUSES {
+                let checks = self.checks.entry(cause).or_default();
+                checks.failed = Some(BTreeSet::new());
+                checks.seen.clear();
+            }
+        }
         match open {
             Some(open) => {
                 let ours = self.incident_id == Some(open.incident_id);

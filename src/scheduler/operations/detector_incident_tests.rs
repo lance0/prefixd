@@ -280,7 +280,7 @@ async fn takeover_scenario(repo: Arc<dyn RepositoryTrait>) {
     );
     assert_eq!(
         alerts[0].message,
-        "Operations recovered at pop-a. The failed detector is not known after a restart"
+        "Operations recovered at pop-a. The failed detector is not known"
     );
 }
 
@@ -834,10 +834,7 @@ async fn a_check_removed_while_the_source_is_unknown_is_no_recovery() {
         let removed = if is_removed_before { "" } else { REMOVED };
         assert_eq!(
             rig.alerts().await[0].message,
-            format!(
-                "Operations recovered at pop-a. The failed detector is not known after a \
-                 restart{removed}"
-            )
+            format!("Operations recovered at pop-a. The failed detector is not known{removed}")
         );
         // The next incident has nothing to do with it.
         rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
@@ -924,6 +921,135 @@ async fn a_lost_answer_does_not_bring_a_recovered_cause_back() {
     assert_eq!(rig.alerts().await.len(), 1);
     rig.run(13, &[("fastnetmon", None)]).await;
     assert!(rig.open().await.is_none());
+}
+
+/// The resolve commits, but its answer is lost, and a speaker fault opens the
+/// next incident in the same step. Nothing about the old detectors is in it.
+#[tokio::test(start_paused = true)]
+async fn a_new_incident_inherits_nothing_from_a_lost_resolve() {
+    let both = [("fastnetmon", 60, false), ("watchdog", 60, false)];
+    let sources = [("watchdog", None), ("fastnetmon", None)];
+    for is_adopted in [false, true] {
+        let repo = mock();
+        let causes = [CAUSE_DETECTOR_SILENT.to_string()];
+        if is_adopted {
+            repo.record_operations_degraded("pop-a", &causes, None, None, None)
+                .await
+                .unwrap();
+        }
+        let mut rig = Rig::new(controller(repo.clone(), "pop-a", &both));
+        if !is_adopted {
+            rig.run(12, &sources[..1]).await;
+            rig.configure(&both[1..]);
+        }
+        let beating = &sources[..1 + usize::from(is_adopted)];
+        rig.run(12, beating).await;
+        let old = rig.open().await.unwrap().incident_id;
+        repo.fail_operations_writes.store(true, SeqCst);
+        pass(5 * SEC).await;
+        for (source, _) in beating {
+            rig.beat(source, None);
+        }
+        assert!(rig.try_step(healthy_snapshot(&rig.state)).await.is_err());
+        repo.fail_operations_writes.store(false, SeqCst);
+        repo.resolve_operations_incident("pop-a", old, &causes, None, None)
+            .await
+            .unwrap()
+            .expect("the old incident was open");
+        rig.configure(&both[1..]);
+        rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+        let new = rig.open().await.unwrap();
+        assert_ne!(new.incident_id, old);
+        assert_eq!(new.causes, [CAUSE_SPEAKER_OBSERVATION]);
+        rig.run(13, &sources[..1]).await;
+        assert!(rig.open().await.is_none());
+        assert_eq!(
+            rig.alerts().await.last().unwrap().message,
+            "Operations recovered at pop-a",
+            "adopted: {is_adopted}"
+        );
+    }
+}
+
+/// Another row replaces the adopted one. A check that was gone before says
+/// nothing about the new incident.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_row_forgets_the_checks_of_the_old_one() {
+    let repo = mock();
+    let causes = [CAUSE_DETECTOR_SILENT.to_string()];
+    let open = || repo.record_operations_degraded("pop-a", &causes, None, None, None);
+    let old = open().await.unwrap().incident.incident_id;
+    let both = [("fastnetmon", 60, false), ("watchdog", 60, false)];
+    let mut rig = Rig::new(controller(repo.clone(), "pop-a", &both));
+    rig.run(1, &[("watchdog", None)]).await;
+    rig.configure(&both[1..]);
+    repo.resolve_operations_incident("pop-a", old, &causes, None, None)
+        .await
+        .unwrap()
+        .expect("the old incident was open");
+    open().await.unwrap();
+    rig.run(14, &[("watchdog", None)]).await;
+    assert!(rig.open().await.is_none());
+    assert_eq!(
+        rig.alerts().await.last().unwrap().message,
+        "Operations recovered at pop-a. The failed detector is not known"
+    );
+}
+
+/// A store slower than a beat's limit stays an outage. The probe does not end
+/// it, and the dead source opens its incident once the store is quick again.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_stays_slow_stays_an_outage() {
+    use axum::http::{Request, StatusCode, header};
+    use tower::ServiceExt;
+
+    let repo = mock();
+    let scope = crate::domain::TokenScope::Ingest;
+    let token = repo.mint_token_for_test("dog", scope, Some("watchdog"));
+    let sources = [("fastnetmon", 60, false), ("watchdog", 60, false)];
+    let mut rig = Rig::new(controller(repo.clone(), "pop-a", &sources));
+    let app = crate::api::create_test_router(rig.state.clone());
+    let beat = || {
+        let request = Request::post("/v1/detectors/heartbeat")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    *repo.lookup_delay.lock().unwrap() = Duration::from_millis(1500);
+    for _ in 0..40 {
+        assert_eq!(beat().await, StatusCode::SERVICE_UNAVAILABLE);
+        pass(5 * SEC).await;
+        let state = rig.state.clone();
+        state.detector_watches.probe(&state, &rig.turn).await;
+        let (_, rows) = state.detector_watches.snapshot(&state.fence);
+        for row in rows {
+            let reason = row.reset_reason.map(|reason| reason.as_str());
+            assert_eq!(reason, Some("credential_store_unavailable"));
+        }
+        let clean = rig.step().await;
+        rig.evaluator.publish_step(&state, &rig.turn, &Ok(clean));
+        let health = state.observations.current(Some(rig.turn.epoch()));
+        assert!(!clean && health.detectors_waiting_at.is_none());
+    }
+    assert!(rig.open().await.is_none());
+
+    *repo.lookup_delay.lock().unwrap() = Duration::ZERO;
+    let state = rig.state.clone();
+    state.detector_watches.probe(&state, &rig.turn).await;
+    for tick in 1..=12 {
+        pass(5 * SEC).await;
+        assert_eq!(beat().await, StatusCode::NO_CONTENT);
+        rig.step().await;
+        assert_eq!(rig.open().await.is_some(), tick == 12, "tick {tick}");
+    }
+    let message = &rig.alerts().await[0].message;
+    assert!(
+        message.contains(". fastnetmon missed its 60 s"),
+        "{message}"
+    );
 }
 
 /// Health names a waiting detector only if nothing else is missing.

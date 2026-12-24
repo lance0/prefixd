@@ -1,6 +1,5 @@
 //! Detector identity comes only from a source-bound grant, never the body.
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::Extension;
 use axum::body::Bytes;
@@ -16,17 +15,13 @@ use crate::AppState;
 use crate::api::auth::{AuthPrincipal, Principal};
 use crate::api::ratelimit::{RateLimitClass, rate_limited};
 use crate::config::{AuthMode, present};
-use crate::domain::detector::Refusal;
+use crate::domain::detector::{LOOKUP_LIMIT, Refusal};
 use crate::error::PrefixdError;
 use crate::fence::Turn;
 use crate::observability::metrics::HTTP_RATE_LIMITED;
 
 #[cfg(test)]
 mod tests;
-
-/// Shorter than the store's own limit and than the two seconds after which the
-/// shipped sender disconnects, so the sender gets the answer.
-const LOOKUP_LIMIT: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
