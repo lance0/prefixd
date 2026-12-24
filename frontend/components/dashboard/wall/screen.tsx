@@ -83,9 +83,8 @@ function Updated({ at }: { at: number | null }) {
 
 /** What is wrong with the controller itself: the first warning, and what the others are about. Here nobody can open them. */
 function Warnings({ warnings }: { warnings: Warning[] }) {
-  const [first, ...rest] = warnings
-  // There can be more than there is room for.
-  const others = rest.toSorted((a, b) => Number(isAlwaysShown(b)) - Number(isAlwaysShown(a)))
+  const [first, ...others] = warnings
+  const rest = others.filter((warning) => !isAlwaysShown(warning))
 
   if (!first) return null
   const Icon = first.serious ? TriangleAlert : CircleAlert
@@ -95,7 +94,8 @@ function Warnings({ warnings }: { warnings: Warning[] }) {
       <Icon aria-hidden="true" className={cn("mt-1 size-5 shrink-0", first.serious ? "text-destructive" : "text-warning")} />
       <div className="min-w-0">
         <p className="line-clamp-1 portrait:line-clamp-2"><WarningText {...first} /></p>
-        {others.length > 0 ? <p className="line-clamp-1 portrait:line-clamp-2">{others.map(({ id, serious, lead }) => <span key={id}><WarningText id={id} serious={serious} lead={lead} /> </span>)}</p> : null}
+        {others.filter(isAlwaysShown).map(({ id, serious, lead }) => <p key={id}><WarningText id={id} serious={serious} lead={lead} /></p>)}
+        {rest.length > 0 ? <p className="line-clamp-1 portrait:line-clamp-2">{rest.map(({ id, serious, lead }) => <span key={id}><WarningText id={id} serious={serious} lead={lead} /> </span>)}</p> : null}
       </div>
     </div>
   )

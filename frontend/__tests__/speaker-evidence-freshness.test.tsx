@@ -2,7 +2,7 @@ import { act, cleanup, renderHook, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { speakerEvidence, useSpeakerEvidence } from "@/hooks/use-speaker-evidence"
 import type { Mitigation, SpeakerRoutesResponse } from "@/lib/api"
-import { appWrapper, deferred, json, useFakeController } from "./support/fake-controller"
+import { appWrapper, deferred, failure, json, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -16,6 +16,8 @@ const row: Mitigation = {
 }
 
 const empty: SpeakerRoutesResponse = { backend: "rustbgpd", read_at: "2026-10-18T11:59:30Z", observation_scope: "retained_local_flow_spec_intent", routes: [] }
+
+const healthWith = (gobgp: string) => ({ status: "healthy", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: gobgp }, auth_mode: "none" })
 
 afterEach(cleanup)
 
@@ -50,6 +52,77 @@ describe("freshness of the speaker evidence", () => {
     const { result } = renderHook(() => useSpeakerEvidence([row]), { wrapper })
     await waitFor(() => expect(result.current.coversRule(row)).toBe(true))
     vi.restoreAllMocks()
+  })
+
+  it("does not take a finished read from before the row for the read of it when the browser's clock did not move", async () => {
+    vi.spyOn(performance, "now").mockReturnValue(1000)
+    const second = deferred<Response>()
+    let reads = 0
+    controller.route("GET", "/v1/health/detail", () => json(healthWith("connected")))
+    controller.route("GET", "/v1/speaker/routes", () => (++reads === 1 ? json(empty) : second.promise))
+    const { wrapper } = appWrapper({ withoutAuth: true })
+    const noRows: Mitigation[] = []
+    const { result, rerender } = renderHook(({ rows }) => useSpeakerEvidence(rows), { wrapper, initialProps: { rows: noRows } })
+    await waitFor(() => expect(result.current).toMatchObject({ controllerPop: "iad1", speaker: { state: "ready" } }))
+    rerender({ rows: [row] })
+    await waitFor(() => expect(reads).toBe(2))
+    expect(result.current.coversRule(row)).toBe(false)
+    expect(speakerEvidence(row, result.current.speaker, result.current.controllerPop)).toBe("not_yet")
+    second.resolve(json(empty))
+    await waitFor(() => expect(speakerEvidence(row, result.current.speaker, result.current.controllerPop)).toBe("failed"))
+    vi.restoreAllMocks()
+  })
+
+  it("does not use a read from before the speaker was silent, also after it answers again, and each time anew", async () => {
+    let gobgp = "connected"
+    let next = deferred<Response>()
+    const pending = async () => (await next.promise).clone()
+    let routes: () => Response | Promise<Response> = () => json(empty)
+    controller.route("GET", "/v1/health/detail", () => json(healthWith(gobgp)))
+    controller.route("GET", "/v1/speaker/routes", () => routes())
+    const { wrapper, handles } = appWrapper({ withoutAuth: true })
+    const { result } = renderHook(() => useSpeakerEvidence([row]), { wrapper })
+    const state = () => result.current.speaker.state
+    const readHealth = (status: string) => { gobgp = status; return act(async () => { await handles.mutate()("health-detail") }) }
+    await waitFor(() => expect(state()).toBe("ready"))
+    await waitFor(() => expect(result.current.coversRule(row)).toBe(true))
+
+    routes = pending
+    await readHealth("error")
+    expect(state()).toBe("error")
+    await readHealth("connected")
+    expect(state()).toBe("error")
+    await act(async () => { next.resolve(json(empty)); await next.promise })
+    await waitFor(() => expect(state()).toBe("ready"))
+
+    // The list can still be read while the peers cannot.
+    routes = () => json(empty)
+    await readHealth("error")
+    await waitFor(() => expect(state()).toBe("ready"))
+    next = deferred<Response>()
+    routes = pending
+    await readHealth("error")
+    expect(state()).toBe("error")
+    await act(async () => { next.resolve(json(empty)); await next.promise })
+    await waitFor(() => expect(state()).toBe("ready"))
+  })
+
+  it("compares health with the latest failed read, not with the first of them", async () => {
+    let routes = () => json(empty)
+    controller.route("GET", "/v1/health/detail", () => json(healthWith("connected")))
+    controller.route("GET", "/v1/speaker/routes", () => routes())
+    const { wrapper, handles } = appWrapper({ withoutAuth: true })
+    const { result } = renderHook(() => useSpeakerEvidence([row]), { wrapper })
+    const readRoutes = () => act(async () => { await handles.mutate()("speaker-routes").catch(() => {}) })
+    await waitFor(() => expect(result.current.coversRule(row)).toBe(true))
+    expect(result.current.failedLast).toBe(false)
+    routes = () => failure(502)
+    await readRoutes()
+    expect(result.current).toMatchObject({ failedLast: true, speaker: { state: "error" } })
+    await act(async () => { await handles.mutate()("health-detail") })
+    expect(result.current).toMatchObject({ failedLast: false, speaker: { state: "error" } })
+    await readRoutes()
+    expect(result.current).toMatchObject({ failedLast: true, speaker: { state: "error" } })
   })
 
   it("never lets a read already in flight when a row appears cover that row", async () => {

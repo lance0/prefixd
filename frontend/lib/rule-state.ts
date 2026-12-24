@@ -245,7 +245,7 @@ function evidenceStates(mitigation: Mitigation, context: RuleStateContext): Rule
     unconfirmed("checking", null, `Checking the speaker. Added ${durationWords(now - Date.parse(mitigation.created_at))} ago.`)
   } else if (seen === "unknown") {
     unconfirmed("speaker_unreadable", "The speaker could not be read.", sentences(
-      "Whether it holds or exports this rule is not known.",
+      `Whether it ${exportIsEarlier(mitigation, context) || mitigation.export_evidence?.status === "error" ? "holds or exports" : "holds"} this rule is not known.`,
       readAt === null ? "No earlier read is known." : `Last read ${formatTime(readAt)}.`,
     ))
   } else if (seen === "not_reported") {

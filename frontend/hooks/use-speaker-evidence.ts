@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react"
-import { fetchHealthDetailSnapshot, useControllerPop, useSpeakerRoutes } from "@/hooks/use-api"
+import { useEffect, useMemo, useState } from "react"
+import { fetchHealthDetailSnapshot, nextOrder, useControllerPop, useSpeakerRoutes } from "@/hooks/use-api"
 import { useSWR } from "@/hooks/use-swr"
 import { apiErrorCode } from "@/lib/api"
 import type {
@@ -45,9 +45,6 @@ const ANNOUNCEMENT_IN_FLIGHT_MS = 8_000
 /** The shared speaker read is slower than the one of the inventory page. */
 export const SPEAKER_REFRESH_MS = 30_000
 
-/** While the speaker leaves other questions unanswered, an answer about its rules is old sooner. */
-const SILENT_REFRESH_MS = 5_000
-
 export function speakerInventoryFromQuery(
   query: {
     data?: SpeakerRoutesResponse
@@ -83,17 +80,17 @@ export interface SpeakerEvidence {
   coversRule: (mitigation: Mitigation) => boolean
   /** Controller time of the last complete read, kept after a failed one; unset before the first. */
   lastReadAt?: string
-  /** The read of the rules failed, and no health detail came after it. What health says of the speaker can be from before. */
+  /** The latest read of the rules failed, and no health detail was asked for after that. What health says of the speaker can be from before. */
   failedLast?: boolean
 }
 
-/** Since when this is true, on the monotonic client clock, or null. */
-function useSince(isTrue: boolean): number | null {
-  const [since, setSince] = useState<number | null>(null)
+/** The place of the latest failure in the order of requests, also after it is over; 0 before the first. Each failure is a new object. */
+function useLastFailure(failure: object | undefined): number {
+  const [last, setLast] = useState<{ failure?: object; order: number }>({ order: 0 })
 
-  if (isTrue !== (since !== null)) setSince(isTrue ? performance.now() : null)
+  if (failure && failure !== last.failure) setLast({ failure, order: nextOrder() })
 
-  return since
+  return last.order
 }
 
 function rowVersion(mitigation: Mitigation): string {
@@ -104,18 +101,18 @@ function rowVersion(mitigation: Mitigation): string {
  * The speaker inventory as evidence for these rules. A read covers a row only when it
  * was sent after this view first saw the row's current version, and a new row
  * version triggers a fresh read, so a read that predates a row never reads as
- * Failed or Confirmed for it. Both times use the same monotonic client clock.
+ * Failed or Confirmed for it. What came first is told by `nextOrder`, never by a clock.
  *
  * Health asks the speaker for its peers every 5 seconds. When that fails, a read
  * of the rules from before it says nothing about now, so it counts as failed
- * until a newer one succeeds.
+ * until a newer one succeeds, also when health is good again before that.
  */
 export function useSpeakerEvidence(rows: Mitigation[] | undefined): SpeakerEvidence {
   const { data: health } = useSWR("health-detail", fetchHealthDetailSnapshot)
   const isSilent = health?.gobgp.status === "error"
-  const silentSince = useSince(isSilent)
-  const query = useSpeakerRoutes(isSilent ? SILENT_REFRESH_MS : SPEAKER_REFRESH_MS)
-  const failedSince = useSince(query.error !== undefined)
+  const silentAt = useLastFailure(isSilent ? health : undefined)
+  const query = useSpeakerRoutes(SPEAKER_REFRESH_MS)
+  const failedAt = useLastFailure(query.error)
   const controllerPop = useControllerPop()
   const [seenAt, setSeenAt] = useState<ReadonlyMap<string, number>>(() => new Map())
   const versions = rows?.map(rowVersion).join("\n") ?? ""
@@ -126,40 +123,35 @@ export function useSpeakerEvidence(rows: Mitigation[] | undefined): SpeakerEvide
     const current = versions ? versions.split("\n") : []
 
     if (current.every((version) => seenAt.has(version))) return
-    const now = performance.now()
+    const now = nextOrder()
     const keys = current.flatMap((version) => [version, version.split("@")[0]])
 
     setSeenAt((previous) => new Map(keys.map((key) => [key, previous.get(key) ?? now])))
     void mutate()
   }, [versions, seenAt, mutate])
 
-  // At once, when the speaker stops to answer and when it answers again: a retry can be 30 seconds away.
-  const wasSilent = useRef(false)
-
+  // At once, after each health detail without an answer of the speaker and when it answers again: a retry can be 30 seconds away.
   useEffect(() => {
-    if (wasSilent.current === isSilent) return
-    wasSilent.current = isSilent
-    void mutate()
-  }, [isSilent, mutate])
+    if (silentAt > 0) void mutate()
+  }, [silentAt, isSilent, mutate])
 
-  const requestedAt = query.data?.requestedAt
+  const order = query.data?.order
 
-  // A new row and the read for it can have the same time, because browsers round their clock.
   const sentAfter = (key: string) => {
     const seen = seenAt.get(key)
 
-    return requestedAt !== undefined && seen !== undefined && requestedAt >= seen
+    return order !== undefined && seen !== undefined && order > seen
   }
 
   const speaker = speakerInventoryFromQuery(query, (mitigation) => sentAfter(rowVersion(mitigation)))
-  const isFromBefore = speaker.state === "ready" && silentSince !== null && requestedAt !== undefined && requestedAt < silentSince
+  const isFromBefore = speaker.state === "ready" && order !== undefined && order < silentAt
 
   return {
     speaker: isFromBefore ? { state: "error" } : speaker,
     controllerPop,
     coversRule: ({ mitigation_id: id, created_at: createdAt }) => (listed.has(id) ? sentAfter(id) : query.data !== undefined && Date.parse(query.data.read_at) > Date.parse(createdAt)),
     lastReadAt: query.data?.read_at,
-    failedLast: speaker.state === "error" && failedSince !== null && !(health && health.receivedAt > failedSince),
+    failedLast: speaker.state === "error" && !(health && health.order > failedAt),
   }
 }
 

@@ -238,6 +238,10 @@ describe("what it shows", () => {
     controller.route("GET", "/v1/health/detail", () => json({ status: "degraded", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 2, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials", reasons: [{ code: "database_unavailable", message: "" }], protection_warnings: ["No safelist entry."], automation: { state: "paused" } }))
     open(WALL.href)
     await waitFor(() => expect(screen.getByRole("region", { name: "Warnings" })).toHaveTextContent(/could not be read\..*Automation is paused\..*No safelist entry\./))
+    // On a line of its own that is never cut off, whatever else there is.
+    const line = within(screen.getByRole("region", { name: "Warnings" })).getByText("Automation is paused.").closest("p")
+    expect(line).toHaveTextContent(/^Automation is paused\.$/)
+    expect(line).not.toHaveClass("line-clamp-1")
   })
 
   it("says why an outgoing attack has no rule", async () => {

@@ -132,8 +132,8 @@ const ROWS: Row[] = [
   ["13 announcement in flight at the read", { created_at: at(-6) }, { speaker: read([], at(-1)) }, "checking", "not_confirmed", "quiet", "Checking the speaker. Added 6 seconds ago."],
   ["13 last read too old to show it held", {}, { speaker: read([inSpeaker], at(-76)) }, "checking", "not_confirmed", "quiet", "Checking the speaker. Last read 11:58:44."],
   ["13 last read too old to show it missing", {}, { speaker: read([], at(-76)) }, "checking", "not_confirmed", "quiet", "Checking the speaker. Last read 11:58:44."],
-  ["14 read failed", {}, { speaker: { state: "error" }, lastReadAt: at(-90) }, "speaker_unreadable", "not_confirmed", "quiet", "The speaker could not be read. Whether it holds or exports this rule is not known. Last read 11:58:30."],
-  ["14 never read", {}, { speaker: { state: "error" } }, "speaker_unreadable", "not_confirmed", "quiet", "The speaker could not be read. Whether it holds or exports this rule is not known. No earlier read is known."],
+  ["14 read failed", {}, { speaker: { state: "error" }, lastReadAt: at(-90) }, "speaker_unreadable", "not_confirmed", "quiet", "The speaker could not be read. Whether it holds this rule is not known. Last read 11:58:30."],
+  ["14 never read", {}, { speaker: { state: "error" } }, "speaker_unreadable", "not_confirmed", "quiet", "The speaker could not be read. Whether it holds this rule is not known. No earlier read is known."],
   ["15 unsupported", {}, { speaker: { state: "unsupported" } }, "unsupported", "not_confirmed", "quiet", "Not checked. This speaker does not list its rules."],
   ["16 another location", { pop: "fra1" }, {}, "other_location", "not_confirmed", "quiet", "Not checked. This rule belongs to location fra1."],
   ["16 unknown location", {}, { controllerPop: null }, "other_location", "not_confirmed", "quiet", "Not checked. The location of this controller is not known."],
@@ -280,6 +280,17 @@ describe("what the state never claims", () => {
     const found = state({}, { health: health({ unexported, errors: 1, rules: 2 }) })
     expect(found.id).toBe("not_exported")
     expect(words(found)).toContain("Not every export could be read again, so this can be from an earlier read.")
+  })
+
+  it.each<[string, Partial<Mitigation>, HealthResponse, string]>([
+    ["holds", {}, health(), "holds"],
+    ["holds, beside an export problem", {}, health({ unexported }), "holds"],
+    ["holds or exports, when the speaker is silent", {}, silent(), "holds or exports"],
+    ["holds or exports, when no export could be read", {}, health({ errors: 1 }), "holds or exports"],
+    ["holds or exports, when the rule's own export could not be read", { export_evidence: ownEvidence({ status: "error" }) }, health(), "holds or exports"],
+  ])("says that it is not known whether the speaker %s", (_name, overrides, detail, what) => {
+    const found = ruleStates({ ...rule, ...overrides }, context({ speaker: { state: "error" }, health: detail })).find(({ id }) => id === "speaker_unreadable")
+    expect(found?.detail).toContain(`Whether it ${what} this rule is not known.`)
   })
 
   it("does not take the time of a failed read for the last good one", () => {
