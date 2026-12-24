@@ -23,6 +23,9 @@ it("records each browser receipt even when API JSON is identical", async () => {
   expect(first).toEqual({ ...response, receivedAt: expect.any(Number), order: expect.any(Number) })
   expect(second).toEqual({ ...first, receivedAt: expect.any(Number), order: expect.any(Number) })
   expect(second.receivedAt).toBeGreaterThan(first.receivedAt)
+  // Two at once are two requests: an older one would carry the order of a later one.
+  await Promise.all([getHealthDetail(), fetchHealthDetailSnapshot()])
+  expect(controller.calls("GET", "/v1/health/detail")).toHaveLength(4)
   // Receipt time belongs to the client snapshot, never to the API response.
   expect(await getHealthDetail()).not.toHaveProperty("receivedAt")
 })

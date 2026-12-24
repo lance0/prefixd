@@ -171,6 +171,7 @@ const PAIRS: Pair[] = [
   ["speaker silent + blackhole not exported", blackhole, { speaker: { state: "error" }, health: silent({}, { speaker: { ...health().speaker!, blackhole_exports: { ...cleanExports, blackholes: 1, unexported } } }) }, ["speaker_unreadable"]],
   ["speaker silent + blackhole that was exported", { ...blackhole, export_evidence: ownEvidence() }, { speaker: { state: "error" }, health: silent() }, ["speaker_unreadable"]],
   ["speaker silent + blackhole that was exported + unknown location", { ...blackhole, export_evidence: ownEvidence() }, { controllerPop: null, speaker: { state: "error" }, health: silent() }, ["speaker_unreadable"]],
+  ["no blackhole export could be read + exported before", { ...blackhole, export_evidence: ownEvidence() }, { health: health({}, { speaker: { ...health().speaker!, blackhole_exports: { ...cleanExports, blackholes: 1, errors: 1 } } }) }, ["speaker_unreadable"]],
   ["speaker silent + dry run", { origin_mode: "dry-run" }, { speaker: { state: "error" }, health: silent({ unexported }) }, ["simulated"]],
   ["speaker silent + a speaker that lists no rules", {}, { speaker: { state: "unsupported" }, health: silent() }, ["unsupported"]],
   ["no export could be read + not exported before", {}, { health: health({ unexported, errors: 1 }) }, ["held"]],
