@@ -1973,6 +1973,12 @@ there after its withdrawal until the wait ends, or in rare cases until the
 session resets. Blackholes that prefixd adds or
 withdraws under an unchanged policy are not affected.
 
+**Speakers with 10,000 or more unicast routes:** neighbors that take IPv4 and
+IPv6 unicast can get their first table in one long step after a planned restart
+if prefixd adds a blackhole early. `rbgp health` can fail meanwhile. It ends by
+itself; do not restart the daemon again. The [speaker
+reference](../reference/speaker-backends.md#rustbgpd-configuration) has the measured times.
+
 **Kernel blackhole routes:** if your config sets or ever set
 `install_blackhole_discard = true` (not in the shipped files; default false),
 blackhole routes that an older version left in the kernel and no longer tracked
