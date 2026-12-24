@@ -64,6 +64,18 @@ the controller upgrade.
   consumed event IDs.
 
 - **[Stop all controllers for migration
+  041](docs/how-to/upgrading.md#separate-detector-incidents-and-migration-041).**
+  The migration is one-way and older binaries refuse schema 41. Back up at
+  schema 40 and upgrade every controller sharing the database together with the
+  dashboard. `GET /v1/health/detail` replaces `operations.incident` with
+  `operations.incidents` (a list ordered `controller`, then `detector`, with no
+  legacy `incident` field) and adds `kind` (`controller` or `detector`).
+  WebSocket `operations_incident` frames add `kind`; generic webhooks and
+  PagerDuty/Opsgenie details add `incident_kind`. Open mixed incidents narrow
+  to `controller` (stripping detector causes); controller-only and
+  detector-only open incidents keep their `incident_id` and `causes`.
+
+- **[Stop all controllers for migration
   040](docs/how-to/upgrading.md#unban-hold-and-migration-040).** The migration
   is one-way and older binaries refuse schema 40. Back up at schema 39 and
   upgrade every controller that shares the database together. SQL reports that
@@ -507,6 +519,15 @@ the controller upgrade.
 
 ### Changed
 
+- **Separate pages for controller and detector operations incidents.** Each POP
+  now tracks at most one open `controller` incident (`withdrawal_pending`,
+  `speaker_observation`, `reconciliation_failing`) and one open `detector`
+  incident (`detector_silent`, `detector_traffic_stale`) independently, so a
+  silent detector no longer holds open the single PagerDuty or Opsgenie page
+  over a later controller failure. `GET /v1/health/detail` reports
+  `operations.incidents` (with `kind`), WebSocket frames add `kind`, webhook
+  and pager payloads add `incident_kind`, and the dashboard renders both
+  classes across the warning strip, wall display, System page and live toasts.
 - **The dashboard has a new design.** Every page is rebuilt with one layout for
   lists, details and forms, in light and dark. Details open beside the list,
   and each page also works on a phone and with the keyboard alone.

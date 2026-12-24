@@ -440,6 +440,7 @@ struct AuditRow {
 struct OperationsIncidentRow {
     incident_id: Uuid,
     pop: String,
+    kind: String,
     causes: Vec<String>,
     #[sqlx(try_from = "jiff_sqlx::Timestamp")]
     opened_at: Timestamp,
@@ -449,16 +450,23 @@ struct OperationsIncidentRow {
     resolved_at: Option<Timestamp>,
 }
 
-impl From<OperationsIncidentRow> for OperationsIncident {
-    fn from(row: OperationsIncidentRow) -> Self {
-        Self {
-            incident_id: row.incident_id,
-            pop: row.pop,
-            causes: row.causes,
-            opened_at: row.opened_at,
-            updated_at: row.updated_at,
-            resolved_at: row.resolved_at,
-        }
+impl OperationsIncidentRow {
+    fn into_domain(self) -> Result<OperationsIncident> {
+        let kind = crate::domain::OperationsIncidentKind::parse(&self.kind).ok_or_else(|| {
+            PrefixdError::Internal(format!(
+                "invalid stored operations incident kind: {}",
+                self.kind
+            ))
+        })?;
+        Ok(OperationsIncident {
+            incident_id: self.incident_id,
+            pop: self.pop,
+            kind,
+            causes: self.causes,
+            opened_at: self.opened_at,
+            updated_at: self.updated_at,
+            resolved_at: self.resolved_at,
+        })
     }
 }
 
@@ -1069,10 +1077,14 @@ impl Repository {
         Ok(tx.commit().await?)
     }
 
-    /// Serializes incident writes for one POP, including the absent-row case.
-    async fn lock_operations_pop(connection: &mut PgConnection, pop: &str) -> Result<()> {
+    /// Serializes incident writes for one `(pop, kind)`, including the absent-row case.
+    async fn lock_operations_incident(
+        connection: &mut PgConnection,
+        pop: &str,
+        kind: crate::domain::OperationsIncidentKind,
+    ) -> Result<()> {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("prefixd:operations:{pop}"))
+            .bind(format!("prefixd:operations:{pop}:{}", kind.as_str()))
             .execute(connection)
             .await?;
         Ok(())
@@ -4125,22 +4137,26 @@ impl RepositoryTrait for Repository {
     async fn record_operations_degraded(
         &self,
         pop: &str,
+        kind: crate::domain::OperationsIncidentKind,
         causes: &[String],
         expected: Option<(Uuid, &[String])>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<OperationsIncidentTransition> {
         let raw: Vec<&str> = causes.iter().map(String::as_str).collect();
-        let causes = crate::domain::normalize_operations_causes(&raw)
+        let causes = crate::domain::normalize_operations_causes_for_kind(kind, &raw)
             .ok_or_else(|| PrefixdError::Config("invalid operations incident cause".into()))?;
+        let kind_str = kind.as_str();
         let (row, opened, updated, stale) = self
             .incident_write(fence, stop, async |tx| {
-                Self::lock_operations_pop(tx, pop).await?;
+                Self::lock_operations_incident(tx, pop, kind).await?;
                 let existing = sqlx::query_as::<_, OperationsIncidentRow>(
-                    "SELECT incident_id, pop, causes, opened_at, updated_at, resolved_at
-                     FROM operations_incidents WHERE pop = $1 AND resolved_at IS NULL FOR UPDATE",
+                    "SELECT incident_id, pop, kind, causes, opened_at, updated_at, resolved_at
+                     FROM operations_incidents
+                     WHERE pop = $1 AND kind = $2 AND resolved_at IS NULL FOR UPDATE",
                 )
                 .bind(pop)
+                .bind(kind_str)
                 .fetch_optional(&mut *tx)
                 .await?;
                 Ok(match existing {
@@ -4149,7 +4165,7 @@ impl RepositoryTrait for Repository {
                     // caller has not adopted.
                     Some(row)
                         if !crate::domain::operations_episode_matches(
-                            &row.clone().into(),
+                            &row.clone().into_domain()?,
                             expected,
                         ) =>
                     {
@@ -4158,7 +4174,8 @@ impl RepositoryTrait for Repository {
                     Some(row) if row.causes != causes => {
                         let row = sqlx::query_as::<_, OperationsIncidentRow>(
                             "UPDATE operations_incidents SET causes = $2, updated_at = now()
-                             WHERE incident_id = $1 RETURNING incident_id, pop, causes, opened_at, updated_at, resolved_at",
+                             WHERE incident_id = $1
+                             RETURNING incident_id, pop, kind, causes, opened_at, updated_at, resolved_at",
                         )
                         .bind(row.incident_id)
                         .bind(&causes)
@@ -4173,11 +4190,13 @@ impl RepositoryTrait for Repository {
                     None => match expected {
                         Some((closed, _)) => {
                             let row = sqlx::query_as::<_, OperationsIncidentRow>(
-                                "SELECT incident_id, pop, causes, opened_at, updated_at, resolved_at
-                                 FROM operations_incidents WHERE incident_id = $1 AND pop = $2",
+                                "SELECT incident_id, pop, kind, causes, opened_at, updated_at, resolved_at
+                                 FROM operations_incidents
+                                 WHERE incident_id = $1 AND pop = $2 AND kind = $3",
                             )
                             .bind(closed)
                             .bind(pop)
+                            .bind(kind_str)
                             .fetch_optional(&mut *tx)
                             .await?
                             .ok_or_else(|| {
@@ -4190,11 +4209,12 @@ impl RepositoryTrait for Repository {
                         }
                         None => {
                             let row = sqlx::query_as::<_, OperationsIncidentRow>(
-                                "INSERT INTO operations_incidents (pop, causes)
-                                 VALUES ($1, $2)
-                                 RETURNING incident_id, pop, causes, opened_at, updated_at, resolved_at",
+                                "INSERT INTO operations_incidents (pop, kind, causes)
+                                 VALUES ($1, $2, $3)
+                                 RETURNING incident_id, pop, kind, causes, opened_at, updated_at, resolved_at",
                             )
                             .bind(pop)
+                            .bind(kind_str)
                             .bind(&causes)
                             .fetch_one(&mut *tx)
                             .await?;
@@ -4205,7 +4225,7 @@ impl RepositoryTrait for Repository {
             })
             .await?;
         Ok(OperationsIncidentTransition {
-            incident: row.into(),
+            incident: row.into_domain()?,
             opened,
             updated,
             stale,
@@ -4215,43 +4235,50 @@ impl RepositoryTrait for Repository {
     async fn resolve_operations_incident(
         &self,
         pop: &str,
+        kind: crate::domain::OperationsIncidentKind,
         incident_id: Uuid,
         causes: &[String],
         fence: Option<crate::fence::HeldEpoch<'_>>,
         stop: Option<&tokio::sync::watch::Receiver<bool>>,
     ) -> Result<Option<OperationsIncident>> {
+        let kind_str = kind.as_str();
         let row = self
             .incident_write(fence, stop, async |tx| {
-                Self::lock_operations_pop(tx, pop).await?;
-                // Only the episode, with exactly the causes, the caller has
+                Self::lock_operations_incident(tx, pop, kind).await?;
+                // Only the episode, class, and exact causes the caller has
                 // recovery evidence for.
                 Ok(sqlx::query_as::<_, OperationsIncidentRow>(
                     "UPDATE operations_incidents SET resolved_at = now(), updated_at = now()
-                     WHERE pop = $1 AND resolved_at IS NULL AND incident_id = $2
-                       AND causes @> $3::text[] AND causes <@ $3::text[]
-                     RETURNING incident_id, pop, causes, opened_at, updated_at, resolved_at",
+                     WHERE pop = $1 AND kind = $2 AND resolved_at IS NULL AND incident_id = $3
+                       AND causes @> $4::text[] AND causes <@ $4::text[]
+                     RETURNING incident_id, pop, kind, causes, opened_at, updated_at, resolved_at",
                 )
                 .bind(pop)
+                .bind(kind_str)
                 .bind(incident_id)
                 .bind(causes)
                 .fetch_optional(&mut *tx)
                 .await?)
             })
             .await?;
-        Ok(row.map(Into::into))
+        row.map(OperationsIncidentRow::into_domain).transpose()
     }
 
-    async fn open_operations_incident(&self, pop: &str) -> Result<Option<OperationsIncident>> {
-        self.read_phase("open_operations_incident", async |db| {
+    async fn open_operations_incidents(&self, pop: &str) -> Result<Vec<OperationsIncident>> {
+        self.read_phase("open_operations_incidents", async |db| {
             let mut connection = db.bounded_read_connection().await?;
-            let row = sqlx::query_as::<_, OperationsIncidentRow>(
-                "SELECT incident_id, pop, causes, opened_at, updated_at, resolved_at
-                 FROM operations_incidents WHERE pop = $1 AND resolved_at IS NULL",
+            let rows = sqlx::query_as::<_, OperationsIncidentRow>(
+                "SELECT incident_id, pop, kind, causes, opened_at, updated_at, resolved_at
+                 FROM operations_incidents
+                 WHERE pop = $1 AND resolved_at IS NULL
+                 ORDER BY CASE kind WHEN 'controller' THEN 0 ELSE 1 END, opened_at, incident_id",
             )
             .bind(pop)
-            .fetch_optional(&mut *connection)
+            .fetch_all(&mut *connection)
             .await?;
-            Ok(row.map(Into::into))
+            rows.into_iter()
+                .map(OperationsIncidentRow::into_domain)
+                .collect()
         })
         .await
     }

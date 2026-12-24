@@ -710,6 +710,43 @@ tables, before DDL execution or the separate wait for the migration advisory
 lock. See
 [Check the running schema version](#check-the-running-schema-version).
 
+## Separate detector incidents and migration 041
+
+Controller faults (`withdrawal_pending`, `speaker_observation`,
+`reconciliation_failing`) and detector faults (`detector_silent`,
+`detector_traffic_stale`) now open and resolve separate incidents per POP so a
+silent detector cannot keep the single PagerDuty or Opsgenie page open over a
+later controller failure.
+
+Migration 041 adds `kind` (`controller` or `detector`) to
+`operations_incidents`, enforces class-matched causes on open rows, and
+replaces `operations_incidents_one_open` on `(pop)` with
+`operations_incidents_one_open_per_kind` on `(pop, kind) WHERE resolved_at IS
+NULL`. It runs in one transaction under the usual
+[lock wait limit](#postgresql-migrations-029-to-039) on a small table (30 days
+of resolved incidents).
+
+- **Stop all controllers together.** The migration is one-way and moves the
+  database to schema 41; older binaries refuse it. Stop the active controller
+  and every standby that shares the database, take and verify a backup at
+  schema 40, and upgrade them all. Do not run mixed versions.
+- **Open incidents across the upgrade:** Controller-only and detector-only open
+  rows keep their `incident_id` and `causes`, so pre-upgrade pages resolve
+  normally and the other class can open a second page immediately. An open row
+  that mixes both classes becomes `controller` with detector causes removed
+  (closing its existing page when controller causes clear); a detector that is
+  still silent after restart opens a new `detector` page after one heartbeat
+  interval. Resolved rows keep their original `causes` as history.
+- **Update API and webhook clients, and upgrade the dashboard with the
+  controller.** `GET /v1/health/detail` replaces `operations.incident` with
+  `operations.incidents` (a list ordered `controller`, then `detector`, with no
+  legacy `incident` field) and adds `kind` to each incident. WebSocket
+  `operations_incident` frames add `kind`. Generic webhooks and PagerDuty and
+  Opsgenie details add `incident_kind`.
+- **Go back only by restore.** There is no down migration. Restore the
+  pre-upgrade backup with all writers stopped and check provider pages opened
+  after the upgrade.
+
 ## Unban hold and migration 040
 
 This section matters for behavior only if `timers.unban_hold_seconds` or a
@@ -1715,12 +1752,13 @@ Do this only for those two causes. The controller resolves every other
 incident after recovery. Closing an incident whose cause is still live hides
 it until the controller reopens it.
 
-To close one, stop all controllers sharing the database, then resolve the row.
+To close one, stop all controllers sharing the database, then resolve the row
+(filter by `kind = 'controller'` or `kind = 'detector'` to close one class).
 For a renamed POP, `<pop>` is the old POP name.
 
 ```sql
 UPDATE operations_incidents SET resolved_at = now(), updated_at = now()
-WHERE pop = '<pop>' AND resolved_at IS NULL;
+WHERE pop = '<pop>' AND kind = 'controller' AND resolved_at IS NULL;
 ```
 
 Start the controllers again. A cause that is still present opens a new

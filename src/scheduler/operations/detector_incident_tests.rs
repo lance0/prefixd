@@ -121,9 +121,29 @@ impl Rig {
         }
     }
 
-    async fn open(&self) -> Option<OperationsIncident> {
+    async fn open_all(&self) -> Vec<OperationsIncident> {
         let pop = &self.state.settings.pop;
-        self.state.repo.open_operations_incident(pop).await.unwrap()
+        self.state
+            .repo
+            .open_operations_incidents(pop)
+            .await
+            .unwrap()
+    }
+
+    async fn open(&self) -> Option<OperationsIncident> {
+        let open = self.open_all().await;
+        assert!(
+            open.len() <= 1,
+            "expected at most one open incident, found {open:?}"
+        );
+        open.into_iter().next()
+    }
+
+    async fn open_kind(&self, kind: OperationsIncidentKind) -> Option<OperationsIncident> {
+        self.open_all()
+            .await
+            .into_iter()
+            .find(|row| row.kind == kind)
     }
 
     async fn causes(&self) -> Vec<String> {
@@ -327,9 +347,16 @@ async fn takeover_with_a_stale_traffic_cause_needs_fresh_progress_in_postgres() 
 async fn takeover_with_a_silent_cause_needs_every_watch() {
     let repo = mock();
     let causes = [CAUSE_DETECTOR_SILENT.to_string()];
-    repo.record_operations_degraded("pop-a", &causes, None, None, None)
-        .await
-        .unwrap();
+    repo.record_operations_degraded(
+        "pop-a",
+        OperationsIncidentKind::Detector,
+        &causes,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     let sources = [("fastnetmon", 600, false), ("watchdog", 60, false)];
     let mut rig = Rig::new(controller(repo, "pop-a", &sources));
     rig.run(60, &[("watchdog", None)]).await;
@@ -348,9 +375,16 @@ async fn a_late_row_of_the_previous_owner_needs_every_watch() {
     let mut rig = Rig::new(controller(repo.clone(), "pop-a", &sources));
     rig.run(2, &[("watchdog", None)]).await;
     let causes = [CAUSE_DETECTOR_SILENT.to_string()];
-    repo.record_operations_degraded("pop-a", &causes, None, None, None)
-        .await
-        .unwrap();
+    repo.record_operations_degraded(
+        "pop-a",
+        OperationsIncidentKind::Detector,
+        &causes,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     rig.run(60, &[("watchdog", None)]).await;
     assert_eq!(rig.causes().await, causes, "a waiting watch was healthy");
     rig.run(13, &[("watchdog", None), ("fastnetmon", None)])
@@ -556,22 +590,46 @@ async fn silence_opens_no_counter_fault_and_counters_can_be_turned_off() {
 }
 
 /// A detector cause shares the POP's incident with a speaker cause.
+/// Speaker and detector causes open separate incidents per class: recovering
+/// the speaker resolves the controller incident while the detector incident
+/// stays open.
 #[tokio::test(start_paused = true)]
-async fn detector_and_speaker_causes_share_one_incident() {
+async fn detector_and_speaker_causes_open_separate_incidents() {
     let mut rig = Rig::new(controller(mock(), "pop-a", &[("fastnetmon", 60, false)]));
     rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
-    let id = rig.open().await.unwrap().incident_id;
+    let ctrl = rig
+        .open_kind(OperationsIncidentKind::Controller)
+        .await
+        .unwrap();
     pass(60 * SEC).await;
     rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
-    let row = rig.open().await.unwrap();
-    assert_eq!(row.incident_id, id);
-    assert_eq!(
-        row.causes,
-        [CAUSE_DETECTOR_SILENT, CAUSE_SPEAKER_OBSERVATION]
-    );
+    let rows = rig.open_all().await;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].incident_id, ctrl.incident_id);
+    assert_eq!(rows[0].kind, OperationsIncidentKind::Controller);
+    assert_eq!(rows[0].causes, [CAUSE_SPEAKER_OBSERVATION]);
+    assert_ne!(rows[1].incident_id, ctrl.incident_id);
+    assert_eq!(rows[1].kind, OperationsIncidentKind::Detector);
+    assert_eq!(rows[1].causes, [CAUSE_DETECTOR_SILENT]);
     rig.run(14, &[]).await;
-    assert_eq!(rig.causes().await, [CAUSE_DETECTOR_SILENT]);
-    assert_eq!(rig.alerts().await.len(), 3);
+    assert!(
+        rig.open_kind(OperationsIncidentKind::Controller)
+            .await
+            .is_none()
+    );
+    let remaining = rig
+        .open_kind(OperationsIncidentKind::Detector)
+        .await
+        .unwrap();
+    assert_eq!(remaining.incident_id, rows[1].incident_id);
+    assert_eq!(remaining.causes, [CAUSE_DETECTOR_SILENT]);
+    let alerts = rig.alerts().await;
+    assert_eq!(alerts.len(), 3);
+    assert_eq!(alerts[2].event_type, AlertEventType::OperationsRecovered);
+    assert_eq!(
+        alerts[2].incident_id.as_deref(),
+        Some(ctrl.incident_id.to_string().as_str())
+    );
 }
 
 /// Pause and a jump of the wall clock change nothing. Dry run records nothing.
@@ -708,11 +766,11 @@ async fn a_revoked_token_opens_one_incident_through_the_running_evaluator() {
         for _ in 0..50 {
             tokio::task::yield_now().await;
         }
-        let is_open = repo
-            .open_operations_incident("pop-a")
+        let is_open = !repo
+            .open_operations_incidents("pop-a")
             .await
             .unwrap()
-            .is_some();
+            .is_empty();
         if is_open && opened_at.is_none() {
             opened_at = Some(second + 1);
         }
@@ -869,9 +927,16 @@ async fn a_check_removed_while_the_source_is_unknown_is_no_recovery() {
     for is_removed_before in [true, false] {
         let repo = mock();
         let causes = [CAUSE_DETECTOR_SILENT.to_string()];
-        repo.record_operations_degraded("pop-a", &causes, None, None, None)
-            .await
-            .unwrap();
+        repo.record_operations_degraded(
+            "pop-a",
+            OperationsIncidentKind::Detector,
+            &causes,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         let sources = &both[usize::from(is_removed_before)..];
         let mut rig = Rig::new(controller(repo, "pop-a", sources));
         rig.run(1, &watchdog).await;
@@ -894,20 +959,28 @@ async fn a_check_removed_while_the_source_is_unknown_is_no_recovery() {
     }
 }
 
-/// A removed check clears its cause while a speaker fault keeps the incident
-/// open. The final recovery still says so, unless the check is back and healthy.
+/// A removed check clears its cause while another detector cause keeps the
+/// detector incident open. The final recovery still says so, unless the check
+/// is back and healthy.
 #[tokio::test(start_paused = true)]
 async fn a_restored_check_ends_the_doubt_about_its_detector() {
-    let both = [("fastnetmon", 60, false), ("watchdog", 60, false)];
+    let both = [("fastnetmon", 60, false), ("watchdog", 60, true)];
     for is_restored in [true, false] {
         let mut rig = Rig::new(controller(mock(), "pop-a", &both));
+        rig.beat("watchdog", Some(Some(0)));
+        rig.beat("fastnetmon", None);
+        rig.step().await;
         rig.run(12, &[("watchdog", None)]).await;
+        assert_eq!(
+            rig.causes().await,
+            [CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE]
+        );
         rig.configure(&both[1..]);
         for tick in 0..20 {
             pass(5 * SEC).await;
             rig.beat("watchdog", None);
             if tick == 15 {
-                assert_eq!(rig.causes().await, [CAUSE_SPEAKER_OBSERVATION]);
+                assert_eq!(rig.causes().await, [CAUSE_DETECTOR_TRAFFIC_STALE]);
                 if is_restored {
                     rig.configure(&both);
                 }
@@ -915,9 +988,9 @@ async fn a_restored_check_ends_the_doubt_about_its_detector() {
             if tick >= 15 && is_restored {
                 rig.beat("fastnetmon", None);
             }
-            rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+            rig.step().await;
         }
-        let sources = [("watchdog", None), ("fastnetmon", None)];
+        let sources = [("watchdog", Some(Some(1))), ("fastnetmon", None)];
         let beating = &sources[..1 + usize::from(is_restored)];
         rig.run(13, beating).await;
         assert!(rig.open().await.is_none());
@@ -927,51 +1000,66 @@ async fn a_restored_check_ends_the_doubt_about_its_detector() {
     }
 }
 
-/// The write that clears one of two causes commits, but its answer is lost.
-/// The recovered cause does not return, and the other one clears later.
+/// The write that clears one of two detector causes commits, but its answer is
+/// lost. The recovered cause does not return, and the other one clears later.
 #[tokio::test(start_paused = true)]
 async fn a_lost_answer_does_not_bring_a_recovered_cause_back() {
     let repo = mock();
     let mut rig = Rig::new(controller(
         repo.clone(),
         "pop-a",
-        &[("fastnetmon", 60, false)],
+        &[("fastnetmon", 60, false), ("watchdog", 60, true)],
     ));
-    rig.run(11, &[]).await;
-    pass(5 * SEC).await;
-    rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+    rig.beat("fastnetmon", None);
+    rig.beat("watchdog", Some(Some(0)));
+    rig.step().await;
+    rig.run(12, &[("watchdog", None)]).await;
     let opened = rig.open().await.unwrap();
-    assert_eq!(opened.causes.len(), 2);
+    assert_eq!(
+        opened.causes,
+        [CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE]
+    );
     for _ in 0..12 {
         pass(5 * SEC).await;
         rig.beat("fastnetmon", None);
-        rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+        rig.beat("watchdog", None);
+        rig.step().await;
     }
     assert_eq!(rig.causes().await, opened.causes, "inside the hold");
-    let speaker = [CAUSE_SPEAKER_OBSERVATION.to_string()];
+    let stale_only = [CAUSE_DETECTOR_TRAFFIC_STALE.to_string()];
     repo.fail_operations_writes.store(true, SeqCst);
     pass(5 * SEC).await;
     rig.beat("fastnetmon", None);
-    let lost = rig.try_step(speaker_degraded(&rig.state)).await;
+    rig.beat("watchdog", None);
+    let lost = rig.try_step(healthy_snapshot(&rig.state)).await;
     assert!(lost.is_err());
     repo.fail_operations_writes.store(false, SeqCst);
     let expected = Some((opened.incident_id, opened.causes.as_slice()));
-    repo.record_operations_degraded("pop-a", &speaker, expected, None, None)
-        .await
-        .unwrap();
+    repo.record_operations_degraded(
+        "pop-a",
+        OperationsIncidentKind::Detector,
+        &stale_only,
+        expected,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     for _ in 0..3 {
         pass(5 * SEC).await;
         rig.beat("fastnetmon", None);
-        rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
-        assert_eq!(rig.causes().await, speaker, "the cause came back");
+        rig.beat("watchdog", None);
+        rig.step().await;
+        assert_eq!(rig.causes().await, stale_only, "the cause came back");
     }
     assert_eq!(rig.alerts().await.len(), 1);
-    rig.run(13, &[("fastnetmon", None)]).await;
+    rig.run(13, &[("fastnetmon", None), ("watchdog", Some(Some(1)))])
+        .await;
     assert!(rig.open().await.is_none());
 }
 
-/// The resolve commits, but its answer is lost, and a speaker fault opens the
-/// next incident in the same step. Nothing about the old detectors is in it.
+/// The resolve commits, but its answer is lost, and a speaker fault opens a
+/// controller incident in the same step. Nothing about the old detectors is in it.
 #[tokio::test(start_paused = true)]
 async fn a_new_incident_inherits_nothing_from_a_lost_resolve() {
     let both = [("fastnetmon", 60, false), ("watchdog", 60, false)];
@@ -980,9 +1068,16 @@ async fn a_new_incident_inherits_nothing_from_a_lost_resolve() {
         let repo = mock();
         let causes = [CAUSE_DETECTOR_SILENT.to_string()];
         if is_adopted {
-            repo.record_operations_degraded("pop-a", &causes, None, None, None)
-                .await
-                .unwrap();
+            repo.record_operations_degraded(
+                "pop-a",
+                OperationsIncidentKind::Detector,
+                &causes,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
         }
         let mut rig = Rig::new(controller(repo.clone(), "pop-a", &both));
         if !is_adopted {
@@ -999,14 +1094,22 @@ async fn a_new_incident_inherits_nothing_from_a_lost_resolve() {
         }
         assert!(rig.try_step(healthy_snapshot(&rig.state)).await.is_err());
         repo.fail_operations_writes.store(false, SeqCst);
-        repo.resolve_operations_incident("pop-a", old, &causes, None, None)
-            .await
-            .unwrap()
-            .expect("the old incident was open");
+        repo.resolve_operations_incident(
+            "pop-a",
+            OperationsIncidentKind::Detector,
+            old,
+            &causes,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("the old incident was open");
         rig.configure(&both[1..]);
         rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
         let new = rig.open().await.unwrap();
         assert_ne!(new.incident_id, old);
+        assert_eq!(new.kind, OperationsIncidentKind::Controller);
         assert_eq!(new.causes, [CAUSE_SPEAKER_OBSERVATION]);
         rig.run(13, &sources[..1]).await;
         assert!(rig.open().await.is_none());
@@ -1024,16 +1127,32 @@ async fn a_new_incident_inherits_nothing_from_a_lost_resolve() {
 async fn a_replaced_row_forgets_the_checks_of_the_old_one() {
     let repo = mock();
     let causes = [CAUSE_DETECTOR_SILENT.to_string()];
-    let open = || repo.record_operations_degraded("pop-a", &causes, None, None, None);
+    let open = || {
+        repo.record_operations_degraded(
+            "pop-a",
+            OperationsIncidentKind::Detector,
+            &causes,
+            None,
+            None,
+            None,
+        )
+    };
     let old = open().await.unwrap().incident.incident_id;
     let both = [("fastnetmon", 60, false), ("watchdog", 60, false)];
     let mut rig = Rig::new(controller(repo.clone(), "pop-a", &both));
     rig.run(1, &[("watchdog", None)]).await;
     rig.configure(&both[1..]);
-    repo.resolve_operations_incident("pop-a", old, &causes, None, None)
-        .await
-        .unwrap()
-        .expect("the old incident was open");
+    repo.resolve_operations_incident(
+        "pop-a",
+        OperationsIncidentKind::Detector,
+        old,
+        &causes,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .expect("the old incident was open");
     open().await.unwrap();
     rig.run(14, &[("watchdog", None)]).await;
     assert!(rig.open().await.is_none());
@@ -1252,4 +1371,458 @@ async fn a_slow_token_store_opens_no_incident_over_http() {
     rig.step().await;
     assert!(rig.open().await.is_none(), "a slow store looked silent");
     server.abort();
+}
+
+/// Detector silence while a controller incident is open pages on its own, and
+/// a controller fault while a detector incident is open pages on its own.
+/// Recovering one class resolves only that class's page.
+async fn separate_class_incidents_scenario(repo: Arc<dyn RepositoryTrait>) {
+    let sources = [("fastnetmon", 60, false)];
+    let mut rig = Rig::new(controller(repo.clone(), "pop-a", &sources));
+    rig.beat("fastnetmon", None);
+    assert!(rig.step().await);
+
+    // Direction 1: controller degrades first, then detector goes silent.
+    let mut ctrl_bad = speaker_degraded(&rig.state);
+    rig.try_step(ctrl_bad.clone()).await.unwrap();
+    let alerts = rig.alerts().await;
+    assert_eq!(alerts.len(), 1, "controller incident opened");
+    let ctrl_id = alerts[0].incident_id.clone().expect("controller id");
+    assert_eq!(alerts[0].event_type, AlertEventType::OperationsDegraded);
+    assert_eq!(alerts[0].causes, [CAUSE_SPEAKER_OBSERVATION]);
+
+    pass(60 * SEC).await;
+    ctrl_bad = speaker_degraded(&rig.state);
+    rig.try_step(ctrl_bad.clone()).await.unwrap();
+    let alerts = rig.alerts().await;
+    assert_eq!(alerts.len(), 2, "detector silence opened its own page");
+    let det_id = alerts[1].incident_id.clone().expect("detector id");
+    assert_ne!(det_id, ctrl_id, "detector must not reuse controller page");
+    assert_eq!(alerts[1].event_type, AlertEventType::OperationsDegraded);
+    assert_eq!(alerts[1].causes, [CAUSE_DETECTOR_SILENT]);
+
+    // Controller recovers while detector stays silent: only controller closes.
+    rig.step().await;
+    pass(HOLD).await;
+    rig.step().await;
+    let alerts = rig.alerts().await;
+    assert_eq!(alerts.len(), 3, "controller recovery sent");
+    assert_eq!(alerts[2].event_type, AlertEventType::OperationsRecovered);
+    assert_eq!(alerts[2].incident_id.as_deref(), Some(ctrl_id.as_str()));
+
+    // Detector recovers independently.
+    rig.beat("fastnetmon", None);
+    rig.step().await;
+    for _ in 0..12 {
+        pass(5 * SEC).await;
+        rig.beat("fastnetmon", None);
+        rig.step().await;
+    }
+    let alerts = rig.alerts().await;
+    assert_eq!(alerts.len(), 4, "detector recovery sent");
+    assert_eq!(alerts[3].event_type, AlertEventType::OperationsRecovered);
+    assert_eq!(alerts[3].incident_id.as_deref(), Some(det_id.as_str()));
+
+    // Direction 2: detector goes silent first, then controller degrades.
+    pass(60 * SEC).await;
+    rig.step().await;
+    let alerts = rig.alerts().await;
+    assert_eq!(alerts.len(), 5, "second detector incident opened");
+    let det_id_2 = alerts[4].incident_id.clone().expect("detector id 2");
+    assert_eq!(alerts[4].event_type, AlertEventType::OperationsDegraded);
+    assert_eq!(alerts[4].causes, [CAUSE_DETECTOR_SILENT]);
+
+    rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+    let alerts = rig.alerts().await;
+    assert_eq!(alerts.len(), 6, "controller fault opened its own page");
+    let ctrl_id_2 = alerts[5].incident_id.clone().expect("controller id 2");
+    assert_ne!(
+        ctrl_id_2, det_id_2,
+        "controller must not reuse detector page"
+    );
+    assert_eq!(alerts[5].event_type, AlertEventType::OperationsDegraded);
+    assert_eq!(alerts[5].causes, [CAUSE_SPEAKER_OBSERVATION]);
+
+    // Detector recovers while controller stays degraded: only detector closes.
+    rig.beat("fastnetmon", None);
+    rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+    for _ in 0..12 {
+        pass(5 * SEC).await;
+        rig.beat("fastnetmon", None);
+        rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+    }
+    let alerts = rig.alerts().await;
+    assert_eq!(alerts.len(), 7, "detector recovery closed only detector");
+    assert_eq!(alerts[6].event_type, AlertEventType::OperationsRecovered);
+    assert_eq!(alerts[6].incident_id.as_deref(), Some(det_id_2.as_str()));
+
+    // Controller recovers independently while detector keeps beating.
+    rig.step().await;
+    for _ in 0..12 {
+        pass(5 * SEC).await;
+        rig.beat("fastnetmon", None);
+        rig.step().await;
+    }
+    let alerts = rig.alerts().await;
+    assert_eq!(
+        alerts.len(),
+        8,
+        "controller recovery closed only controller"
+    );
+    assert_eq!(alerts[7].event_type, AlertEventType::OperationsRecovered);
+    assert_eq!(alerts[7].incident_id.as_deref(), Some(ctrl_id_2.as_str()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn separate_class_incidents_page_independently_in_memory() {
+    separate_class_incidents_scenario(mock()).await;
+}
+
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn separate_class_incidents_page_independently_in_postgres() {
+    let (_database, pool) = crate::db::turn_tests::postgres().await;
+    separate_class_incidents_scenario(Arc::new(crate::db::Repository::new(pool))).await;
+}
+
+/// Recovery holds are independent across classes: a detector flap or token-store
+/// blind period never resets a controller recovery hold, and a controller fault
+/// never resets a detector recovery hold.
+#[tokio::test(start_paused = true)]
+async fn independent_recovery_holds_across_classes() {
+    let sources = [("fastnetmon", 60, false)];
+    let mut rig = Rig::new(controller(mock(), "pop-a", &sources));
+    rig.beat("fastnetmon", None);
+    rig.step().await;
+
+    // Open both classes.
+    rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+    pass(60 * SEC).await;
+    rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+    assert_eq!(rig.open_all().await.len(), 2);
+
+    // Controller turns healthy at t0; detector stays silent and token store goes
+    // blind midway. Controller still resolves after exactly 60 s.
+    rig.step().await;
+    pass(30 * SEC).await;
+    let ticket = rig
+        .state
+        .detector_watches
+        .begin(&rig.state.fence, &rig.turn)
+        .unwrap();
+    rig.state.detector_watches.outage(&rig.state.fence, ticket);
+    rig.step().await;
+    assert!(
+        rig.open_kind(OperationsIncidentKind::Controller)
+            .await
+            .is_some()
+    );
+    pass(30 * SEC).await;
+    rig.step().await;
+    assert!(
+        rig.open_kind(OperationsIncidentKind::Controller)
+            .await
+            .is_none(),
+        "detector blind period delayed controller recovery past 60 s"
+    );
+    assert!(
+        rig.open_kind(OperationsIncidentKind::Detector)
+            .await
+            .is_some()
+    );
+
+    // Clear token-store blindness, then recover detector while controller faults
+    // midway: detector still resolves after 60 s of healthy beats.
+    rig.state
+        .detector_watches
+        .probe(&rig.state, &rig.turn)
+        .await;
+    rig.beat("fastnetmon", None);
+    rig.step().await;
+    for tick in 0..12 {
+        pass(5 * SEC).await;
+        rig.beat("fastnetmon", None);
+        if tick == 6 {
+            rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+        } else {
+            rig.step().await;
+        }
+    }
+    assert!(
+        rig.open_kind(OperationsIncidentKind::Detector)
+            .await
+            .is_none(),
+        "controller fault delayed detector recovery past 60 s"
+    );
+    assert!(
+        rig.open_kind(OperationsIncidentKind::Controller)
+            .await
+            .is_some()
+    );
+}
+
+/// Takeover with both classes open adopts both in one query with zero alerts;
+/// `is_source_unknown` stays isolated to the detector recovery message and
+/// never leaks into controller recovery text.
+async fn dual_takeover_scenario(repo: Arc<dyn RepositoryTrait>) {
+    let sources = [("fastnetmon", 60, false)];
+    let mut old = Rig::new(controller(repo.clone(), "pop-a", &sources));
+    old.beat("fastnetmon", None);
+    old.step().await;
+    old.try_step(speaker_degraded(&old.state)).await.unwrap();
+    pass(60 * SEC).await;
+    old.try_step(speaker_degraded(&old.state)).await.unwrap();
+    let before = old.open_all().await;
+    assert_eq!(before.len(), 2);
+    let ctrl_id = before[0].incident_id.to_string();
+    let det_id = before[1].incident_id.to_string();
+    assert_eq!(before[0].kind, OperationsIncidentKind::Controller);
+    assert_eq!(before[1].kind, OperationsIncidentKind::Detector);
+
+    let next_state = controller(repo.clone(), "pop-a", &sources);
+    next_state.fence.set(false);
+    pass(10 * SEC).await;
+    next_state.fence.set(true);
+    old.state.fence.set(false);
+
+    let mut next = Rig::new(next_state);
+    // First step adopts both open rows without sending any alert.
+    next.step().await;
+    assert_eq!(next.alerts().await.len(), 0, "takeover must not page twice");
+
+    // Controller recovers first: no detector caveat in its recovery text.
+    pass(HOLD).await;
+    next.step().await;
+    assert!(
+        next.open_kind(OperationsIncidentKind::Controller)
+            .await
+            .is_none()
+    );
+    assert!(
+        next.open_kind(OperationsIncidentKind::Detector)
+            .await
+            .is_some()
+    );
+    let alerts = next.alerts().await;
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].event_type, AlertEventType::OperationsRecovered);
+    assert_eq!(alerts[0].incident_id.as_deref(), Some(ctrl_id.as_str()));
+    assert_eq!(
+        alerts[0].incident_kind,
+        Some(OperationsIncidentKind::Controller)
+    );
+    assert_eq!(alerts[0].message, "Operations recovered at pop-a");
+
+    // Detector recovers next: carries the adopted unknown-source caveat.
+    next.beat("fastnetmon", None);
+    next.step().await;
+    for _ in 0..12 {
+        pass(5 * SEC).await;
+        next.beat("fastnetmon", None);
+        next.step().await;
+    }
+    assert!(next.open_all().await.is_empty());
+    let alerts = next.alerts().await;
+    assert_eq!(alerts.len(), 2);
+    assert_eq!(alerts[1].event_type, AlertEventType::OperationsRecovered);
+    assert_eq!(alerts[1].incident_id.as_deref(), Some(det_id.as_str()));
+    assert_eq!(
+        alerts[1].incident_kind,
+        Some(OperationsIncidentKind::Detector)
+    );
+    assert_eq!(
+        alerts[1].message,
+        "Operations recovered at pop-a. The failed detector is not known"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn takeover_with_both_classes_open_isolates_caveat_in_memory() {
+    dual_takeover_scenario(mock()).await;
+}
+
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn takeover_with_both_classes_open_isolates_caveat_in_postgres() {
+    let (_database, pool) = crate::db::turn_tests::postgres().await;
+    dual_takeover_scenario(Arc::new(crate::db::Repository::new(pool))).await;
+}
+
+/// Lost commit reply on an open write adopts the committed row without paging
+/// twice and still delivers the recovery alert; a non-fence failure on one
+/// class does not block the sibling class and withholds `incidents_evaluated_at`.
+#[tokio::test(start_paused = true)]
+async fn lost_commit_reply_and_single_class_write_failure_isolate_classes() {
+    let repo = mock();
+    let sources = [("fastnetmon", 60, false)];
+    let mut rig = Rig::new(controller(repo.clone(), "pop-a", &sources));
+    rig.beat("fastnetmon", None);
+    assert!(rig.step().await);
+
+    // Fail ONLY controller writes while both classes degrade: detector still
+    // opens its row and alerts, while controller retries next step.
+    *repo.fail_operations_write_kind.lock().unwrap() = Some(OperationsIncidentKind::Controller);
+    pass(60 * SEC).await;
+    let res = rig.try_step(speaker_degraded(&rig.state)).await;
+    assert!(res.is_err(), "controller write failure must fail the step");
+    rig.evaluator.publish_step(&rig.state, &rig.turn, &res);
+    assert!(
+        rig.state
+            .observations
+            .current(Some(rig.turn.epoch()))
+            .incidents_evaluated_at
+            .is_none(),
+        "failed class write must withhold incidents_evaluated_at"
+    );
+    let det = rig
+        .open_kind(OperationsIncidentKind::Detector)
+        .await
+        .expect("detector row opened despite controller write failure");
+    assert!(
+        rig.open_kind(OperationsIncidentKind::Controller)
+            .await
+            .is_none()
+    );
+    assert_eq!(rig.alerts().await.len(), 1);
+    assert_eq!(
+        rig.alerts().await[0].incident_id.as_deref(),
+        Some(det.incident_id.to_string().as_str())
+    );
+    *repo.fail_operations_write_kind.lock().unwrap() = None;
+
+    // Now controller's open write commits, but its reply is lost.
+    repo.lose_operations_upsert_ack.store(true, SeqCst);
+    pass(5 * SEC).await;
+    assert!(rig.try_step(speaker_degraded(&rig.state)).await.is_err());
+    let ctrl = rig
+        .open_kind(OperationsIncidentKind::Controller)
+        .await
+        .expect("controller open committed despite lost ack");
+    // No degraded alert for the lost ack; next step adopts it without paging.
+    assert_eq!(rig.alerts().await.len(), 1);
+    pass(5 * SEC).await;
+    rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+    assert_eq!(
+        rig.alerts().await.len(),
+        1,
+        "adopted row must not page twice"
+    );
+
+    // When controller recovers, it still delivers `operations.recovered`.
+    rig.step().await;
+    pass(HOLD).await;
+    rig.step().await;
+    assert!(
+        rig.open_kind(OperationsIncidentKind::Controller)
+            .await
+            .is_none()
+    );
+    let alerts = rig.alerts().await;
+    assert_eq!(alerts.len(), 2, "recovery alert must still arrive");
+    assert_eq!(alerts[1].event_type, AlertEventType::OperationsRecovered);
+    assert_eq!(
+        alerts[1].incident_id.as_deref(),
+        Some(ctrl.incident_id.to_string().as_str())
+    );
+}
+
+/// Synchronized flapping of both classes stays bounded by the confirmation and
+/// recovery holds, and produces distinct provider keys (`incident_id`) and
+/// `incident_kind` values per class.
+#[tokio::test(start_paused = true)]
+async fn synchronized_flapping_of_both_classes_is_bounded_by_holds() {
+    let sources = [("fastnetmon", 60, false)];
+    let mut rig = Rig::new(controller(mock(), "pop-a", &sources));
+    rig.beat("fastnetmon", None);
+    rig.step().await;
+
+    // Over 180 s of synchronized flapping (controller flapping every 5 s,
+    // detector alternating silence and beats), confirmation + 60 s recovery
+    // holds bound transitions to <= 1 open + 1 resolve per ~120 s per class.
+    for tick in 0..36 {
+        pass(5 * SEC).await;
+        if tick < 12 {
+            // Let detector reach 60 s silence; controller degrades immediately.
+            rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+        } else if tick % 2 == 0 {
+            rig.beat("fastnetmon", None);
+            rig.step().await;
+        } else {
+            rig.try_step(speaker_degraded(&rig.state)).await.unwrap();
+        }
+    }
+    let alerts = rig.alerts().await;
+    let ctrl_alerts: Vec<_> = alerts
+        .iter()
+        .filter(|a| a.incident_kind == Some(OperationsIncidentKind::Controller))
+        .collect();
+    let det_alerts: Vec<_> = alerts
+        .iter()
+        .filter(|a| a.incident_kind == Some(OperationsIncidentKind::Detector))
+        .collect();
+    assert_eq!(
+        ctrl_alerts.len(),
+        1,
+        "controller flapping must stay inside hold: {ctrl_alerts:?}"
+    );
+    assert!(
+        det_alerts.len() <= 2,
+        "detector transitions bounded to <= 1 open + 1 resolve in 180 s: {det_alerts:?}"
+    );
+    assert_eq!(det_alerts[0].event_type, AlertEventType::OperationsDegraded);
+    assert_eq!(
+        det_alerts[1].event_type,
+        AlertEventType::OperationsRecovered
+    );
+    assert_eq!(det_alerts[0].incident_id, det_alerts[1].incident_id);
+    assert_ne!(ctrl_alerts[0].incident_id, det_alerts[0].incident_id);
+}
+
+/// Standby evaluates nothing, writes nothing, sends no alerts, and health
+/// detail reports `not_evaluated` with an empty `incidents` list.
+#[tokio::test(start_paused = true)]
+async fn standby_evaluates_writes_and_alerts_nothing_for_both_classes() {
+    use axum::http::{Request, header};
+    use tower::ServiceExt;
+
+    let repo = mock();
+    let state = controller(repo.clone(), "pop-a", &[("fastnetmon", 60, false)]);
+    let mut rig = Rig::new(state.clone());
+    rig.beat("fastnetmon", None);
+    rig.step().await;
+    // Publish degraded snapshot while active, then lose fence before stepping:
+    // the evaluator refuses to write with FenceLost and writes nothing.
+    set_snapshot(&state, &rig.turn, speaker_degraded(&state));
+    state.fence.set(false);
+    pass(70 * SEC).await;
+    let res = rig.evaluator.step(&state, &rig.turn, &rig.stop).await;
+    assert!(
+        matches!(res, Ok(false) | Err(PrefixdError::FenceLost)),
+        "{res:?}"
+    );
+    assert!(
+        repo.open_operations_incidents("pop-a")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(rig.alerts().await.len(), 0);
+
+    let admin = repo.mint_token_for_test("admin", crate::domain::TokenScope::Admin, None);
+    let app = crate::api::create_test_router(state);
+    let response = app
+        .oneshot(
+            Request::get("/v1/health/detail")
+                .header(header::AUTHORIZATION, format!("Bearer {admin}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["operations"]["status"], "not_evaluated");
+    assert_eq!(health["operations"]["incidents"], serde_json::json!([]));
 }

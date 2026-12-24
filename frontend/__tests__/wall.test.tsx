@@ -244,6 +244,25 @@ describe("what it shows", () => {
     expect(line).not.toHaveClass("line-clamp-1")
   })
 
+  it("shows both open controller and detector incidents on the wall", async () => {
+    controller.route("GET", "/v1/health/detail", () => json({
+      status: "healthy", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials",
+      operations: {
+        status: "degraded",
+        incidents: [
+          { incident_id: "c1", pop: "iad1", kind: "controller", causes: ["withdrawal_pending"], opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:01:00Z", resolved_at: null },
+          { incident_id: "d1", pop: "iad1", kind: "detector", causes: ["detector_silent"], opened_at: "2026-12-21T01:00:00Z", updated_at: "2026-12-21T01:05:00Z", resolved_at: null },
+        ],
+      },
+    }))
+    open(WALL.href)
+    await waitFor(() => {
+      const region = screen.getByRole("region", { name: "Warnings" })
+      expect(region).toHaveTextContent(/Controller incident open since .+: pending withdrawals\./)
+      expect(region).toHaveTextContent(/Detector incident open since/)
+    })
+  })
+
   it("says why an outgoing attack has no rule", async () => {
     live = []
     controller.route("GET", "/v1/events", () => list("events", [{ ...report("203.0.113.1"), outcome: "outgoing_only" }]))

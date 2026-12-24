@@ -161,8 +161,9 @@ pub struct OperationsHealth {
     #[schema(value_type = Option<OperationsReason>)]
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
-    /// The open incident, when one exists and the read succeeded.
-    incident: Option<crate::domain::OperationsIncident>,
+    /// Open operations incidents for this POP, ordered `controller` then
+    /// `detector` (at most one per class); empty unless `status` is `degraded`.
+    incidents: Vec<crate::domain::OperationsIncident>,
 }
 
 impl OperationsHealth {
@@ -170,14 +171,14 @@ impl OperationsHealth {
         Self {
             status: "not_evaluated",
             reason: None,
-            incident: None,
+            incidents: Vec::new(),
         }
     }
     fn unknown(reason: &'static str) -> Self {
         Self {
             status: "unknown",
             reason: Some(reason),
-            incident: None,
+            incidents: Vec::new(),
         }
     }
 }
@@ -209,23 +210,23 @@ async fn observe_operations(
             return (OperationsHealth::unknown("read_failed"), Some(epoch));
         }
     };
-    let health = match repo.open_operations_incident(&state.settings.pop).await {
-        Ok(Some(incident)) => OperationsHealth {
+    let health = match repo.open_operations_incidents(&state.settings.pop).await {
+        Ok(incidents) if !incidents.is_empty() => OperationsHealth {
             status: "degraded",
             reason: None,
-            incident: Some(incident),
+            incidents,
         },
         // `ok` needs a recent clean evaluator step in this epoch, not just no
         // row. Three missed 5-second ticks mean the evaluator may be wedged.
-        Ok(None) if is_recent(snapshot.incidents_evaluated_at) => OperationsHealth {
+        Ok(_) if is_recent(snapshot.incidents_evaluated_at) => OperationsHealth {
             status: "ok",
             reason: None,
-            incident: None,
+            incidents: Vec::new(),
         },
-        Ok(None) if is_recent(snapshot.detectors_waiting_at) => {
+        Ok(_) if is_recent(snapshot.detectors_waiting_at) => {
             OperationsHealth::unknown("detector_waiting")
         }
-        Ok(None) => OperationsHealth::unknown("not_confirmed"),
+        Ok(_) => OperationsHealth::unknown("not_confirmed"),
         Err(error) => {
             tracing::warn!(%error, "operations incident health check failed");
             OperationsHealth::unknown("read_failed")

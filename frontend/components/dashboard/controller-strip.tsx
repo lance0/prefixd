@@ -227,37 +227,42 @@ function playbookTtlWarnings(health: HealthResponse): Warning[] {
   }))
 }
 
-function operationsWarning(health: HealthResponse, formatTime: (value: string) => string): Warning | null {
+function operationsWarnings(health: HealthResponse, formatTime: (value: string) => string): Warning[] {
   const operations = health.operations
 
   if (operations?.status === "unknown") {
-    if (operations.reason !== "not_confirmed" && operations.reason !== "detector_waiting") return { id: "operations", serious: true, lead: "Operations incident state is unavailable." }
+    if (operations.reason !== "not_confirmed" && operations.reason !== "detector_waiting") return [{ id: "operations", serious: true, lead: "Operations incident state is unavailable." }]
     const oldest = health.withdrawal_backlog?.oldest_age_seconds ?? 0
 
     // otherwise the connection panel says it; it is normal for a few minutes after a start,
     // and until a detector with a long interval checks in for the first time.
-    if (oldest < OLD_WITHDRAWAL_SECONDS) return null
+    if (oldest < OLD_WITHDRAWAL_SECONDS) return []
 
-    return {
+    return [{
       id: "operations",
       serious: true,
       lead: "Operations state is not confirmed: evidence is missing or still being confirmed.",
       rest: <Ticking>Oldest pending withdrawal: {Math.floor(oldest)} s.</Ticking>,
+    }]
+  }
+
+  if (operations?.status !== "degraded" || !operations.incidents?.length) return []
+
+  return operations.incidents.map((incident) => {
+    const { incident_id: id, kind, opened_at: opened, causes } = incident
+    const heading = kind === "detector" ? "Detector incident" : kind === "controller" ? "Controller incident" : "Operations incident"
+    const isDetector = kind === "detector" || causes.some((cause) => cause.startsWith("detector_"))
+
+    return {
+      id: `operations-${kind || id}`,
+      serious: true,
+      lead: <>{heading} open since {formatTime(opened)} <Ticking>({formatRelative(opened, controllerNow())})</Ticking>:</>,
+      rest: <>
+        {operationsCauseText(causes)}.
+        {isDetector ? <> <Link href="/correlation" className="underline underline-offset-4">See detectors</Link></> : null}
+      </>,
     }
-  }
-
-  if (operations?.status !== "degraded" || !operations.incident) return null
-  const { opened_at: opened, causes } = operations.incident
-
-  return {
-    id: "operations",
-    serious: true,
-    lead: <>Operations incident open since {formatTime(opened)} <Ticking>({formatRelative(opened, controllerNow())})</Ticking>:</>,
-    rest: <>
-      {operationsCauseText(causes)}.
-      {causes.some((cause) => cause.startsWith("detector_")) ? <> <Link href="/correlation" className="underline underline-offset-4">See detectors</Link></> : null}
-    </>,
-  }
+  })
 }
 
 /**
@@ -286,7 +291,7 @@ function warningsOf(health: HealthResponse, evidence: RuleStateContext["speakerE
     speaker,
     router,
     ...degradedWarnings(health, evidence, { lease: lease !== null, router: router !== null, speaker: speaker !== null }),
-    operationsWarning(health, formatTime),
+    ...operationsWarnings(health, formatTime),
     ...protectionWarnings(health),
     ...playbookTtlWarnings(health),
     automationWarning(health, formatMoment),

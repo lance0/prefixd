@@ -233,6 +233,9 @@ pub struct Alert {
     /// Lifecycle alerts use the mitigation ID instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incident_id: Option<String>,
+    /// Operations incident class (`controller` or `detector`); absent on non-operations alerts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incident_kind: Option<crate::domain::OperationsIncidentKind>,
     /// Operational cause codes, such as `withdrawal_pending`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub causes: Vec<String>,
@@ -398,6 +401,7 @@ impl Alert {
             pop: None,
             dry_run: false,
             incident_id: None,
+            incident_kind: None,
             causes: Vec::new(),
             causes_text: Vec::new(),
             opened_at: None,
@@ -418,6 +422,12 @@ impl Alert {
             .iter()
             .map(|cause| crate::domain::operations_cause_text(cause).to_string())
             .collect();
+        let no_news = crate::domain::DetectorNews::default();
+        let detectors = if incident.kind == crate::domain::OperationsIncidentKind::Detector {
+            detectors
+        } else {
+            &no_news
+        };
         let (event_type, severity, title, message) = match incident.resolved_at {
             None => (
                 AlertEventType::OperationsDegraded,
@@ -448,6 +458,7 @@ impl Alert {
             message,
             pop: Some(incident.pop.clone()),
             incident_id: Some(incident.incident_id.to_string()),
+            incident_kind: Some(incident.kind),
             causes: incident.causes.clone(),
             causes_text,
             opened_at: Some(incident.opened_at),
@@ -2208,6 +2219,9 @@ fn provider_details(alert: &Alert, mut put: impl FnMut(&'static str, serde_json:
         return;
     };
     put("incident_id", incident_id.as_str().into());
+    if let Some(kind) = alert.incident_kind {
+        put("incident_kind", kind.as_str().into());
+    }
     if !alert.causes_text.is_empty() {
         put("causes", alert.causes_text.join(", ").into());
     }
@@ -5539,6 +5553,7 @@ mod tests {
         crate::domain::OperationsIncident {
             incident_id: uuid::Uuid::new_v4(),
             pop: "pop-a".into(),
+            kind: crate::domain::OperationsIncidentKind::Controller,
             causes: vec![
                 crate::domain::CAUSE_SPEAKER_OBSERVATION.into(),
                 crate::domain::CAUSE_WITHDRAWAL_PENDING.into(),
@@ -5617,6 +5632,7 @@ mod tests {
         assert_eq!(body["event_type"], "operations.degraded");
         assert_eq!(body["severity"], "warning");
         assert_eq!(body["incident_id"], incident.incident_id.to_string());
+        assert_eq!(body["incident_kind"], "controller");
         assert_eq!(body["pop"], "pop-a");
         assert_eq!(
             body["causes"],
@@ -5663,6 +5679,7 @@ mod tests {
         let lifecycle = serde_json::to_value(Alert::test_alert()).unwrap();
         for key in [
             "incident_id",
+            "incident_kind",
             "causes",
             "causes_text",
             "opened_at",
@@ -5680,6 +5697,7 @@ mod tests {
         let alert = |silent: &[(&str, u64)], stale: &[(&str, u64)]| {
             let own = |rows: &[(&str, u64)]| rows.iter().map(|r| (r.0.to_string(), r.1)).collect();
             let mut incident = operations_incident(false);
+            incident.kind = crate::domain::OperationsIncidentKind::Detector;
             incident.causes = vec![
                 CAUSE_DETECTOR_SILENT.into(),
                 CAUSE_DETECTOR_TRAFFIC_STALE.into(),
@@ -5731,7 +5749,15 @@ mod tests {
         };
         let open = Alert::operations_incident(&operations_incident(false), &news);
         assert!(!open.message.contains("fastnetmon"), "{}", open.message);
-        let recovered = Alert::operations_incident(&operations_incident(true), &news);
+        let controller_recovered = Alert::operations_incident(&operations_incident(true), &news);
+        assert_eq!(
+            controller_recovered.message,
+            "Operations recovered at pop-a"
+        );
+        let mut detector_resolved = operations_incident(true);
+        detector_resolved.kind = crate::domain::OperationsIncidentKind::Detector;
+        detector_resolved.causes = vec![CAUSE_DETECTOR_SILENT.into()];
+        let recovered = Alert::operations_incident(&detector_resolved, &news);
         assert_eq!(
             recovered.message,
             "Operations recovered at pop-a. A detector check was removed, so recovery of \
@@ -5759,6 +5785,7 @@ mod tests {
         let details = &trigger["payload"]["custom_details"];
         assert_eq!(details["event_type"], "operations.degraded");
         assert_eq!(details["incident_id"], id.as_str());
+        assert_eq!(details["incident_kind"], "controller");
         assert_eq!(details["pop"], "pop-a");
         assert_eq!(
             details["causes"],
@@ -5776,6 +5803,7 @@ mod tests {
         assert_eq!(create[0].payload["alias"], id.as_str());
         assert_eq!(create[0].payload["priority"], "P3");
         assert_eq!(create[0].payload["details"]["incident_id"], id.as_str());
+        assert_eq!(create[0].payload["details"]["incident_kind"], "controller");
         let close = opsgenie::build_requests(&recovered, "us");
         assert_eq!(close.len(), 1);
         assert_eq!(close[0].action, opsgenie::Action::Close);
@@ -5801,6 +5829,90 @@ mod tests {
             let resolve = recv_hit(&mut hits).await;
             assert!(resolve.resolve, "{provider:?}");
             assert_eq!(resolve.incident, id, "{provider:?}");
+            server.abort();
+            let _ = server.await;
+        }
+    }
+
+    /// Controller and detector incidents trigger and resolve independent
+    /// PagerDuty `dedup_key`s and Opsgenie aliases with their own `incident_kind`.
+    #[tokio::test(start_paused = true)]
+    async fn controller_and_detector_incidents_page_separate_provider_keys() {
+        let opened_at = jiff::Timestamp::now();
+        let ctrl = crate::domain::OperationsIncident {
+            incident_id: uuid::Uuid::new_v4(),
+            pop: "pop-a".into(),
+            kind: crate::domain::OperationsIncidentKind::Controller,
+            causes: vec![crate::domain::CAUSE_WITHDRAWAL_PENDING.into()],
+            opened_at,
+            updated_at: opened_at,
+            resolved_at: None,
+        };
+        let det = crate::domain::OperationsIncident {
+            incident_id: uuid::Uuid::new_v4(),
+            pop: "pop-a".into(),
+            kind: crate::domain::OperationsIncidentKind::Detector,
+            causes: vec![crate::domain::CAUSE_DETECTOR_SILENT.into()],
+            opened_at,
+            updated_at: opened_at,
+            resolved_at: None,
+        };
+        let ctrl_id = ctrl.incident_id.to_string();
+        let det_id = det.incident_id.to_string();
+        assert_ne!(ctrl_id, det_id);
+        let ctrl_open = Alert::operations_incident(&ctrl, &NO_NEWS);
+        let det_open = Alert::operations_incident(&det, &NO_NEWS);
+        let det_closed = Alert::operations_incident(
+            &crate::domain::OperationsIncident {
+                resolved_at: Some(jiff::Timestamp::now()),
+                ..det.clone()
+            },
+            &NO_NEWS,
+        );
+        let ctrl_closed = Alert::operations_incident(
+            &crate::domain::OperationsIncident {
+                resolved_at: Some(jiff::Timestamp::now()),
+                ..ctrl.clone()
+            },
+            &NO_NEWS,
+        );
+
+        assert_eq!(
+            pagerduty::build_payload(&det_open, "key")["payload"]["custom_details"]["incident_kind"],
+            "detector"
+        );
+        assert_eq!(
+            opsgenie::build_requests(&det_open, "us")[0].payload["details"]["incident_kind"],
+            "detector"
+        );
+
+        for provider in [MockProvider::PagerDuty, MockProvider::Opsgenie] {
+            let (base, mut hits, _release, server) =
+                mock_server(provider, MockMode::AlwaysSucceed).await;
+            let mut service = provider_service(provider, &base);
+            let inner = Arc::get_mut(&mut service).expect("service has one reference");
+            inner.config.destinations[0] = opted_in(inner.config.destinations[0].clone());
+
+            service.notify(det_open.clone());
+            let first = recv_hit(&mut hits).await;
+            assert!(!first.resolve && first.incident == det_id, "{provider:?}");
+
+            service.notify(ctrl_open.clone());
+            let second = recv_hit(&mut hits).await;
+            assert!(
+                !second.resolve && second.incident == ctrl_id,
+                "{provider:?}"
+            );
+
+            wait_orders_empty(&service).await;
+            service.notify(det_closed.clone());
+            let third = recv_hit(&mut hits).await;
+            assert!(third.resolve && third.incident == det_id, "{provider:?}");
+
+            service.notify(ctrl_closed.clone());
+            let fourth = recv_hit(&mut hits).await;
+            assert!(fourth.resolve && fourth.incident == ctrl_id, "{provider:?}");
+
             server.abort();
             let _ = server.await;
         }

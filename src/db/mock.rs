@@ -248,6 +248,13 @@ pub struct MockRepository {
     /// Every operations-incident write fails before COMMIT.
     #[cfg(test)]
     pub fail_operations_writes: std::sync::atomic::AtomicBool,
+    /// Writes for this incident class fail before COMMIT; the sibling class still commits.
+    #[cfg(test)]
+    pub fail_operations_write_kind: Mutex<Option<crate::domain::OperationsIncidentKind>>,
+    /// The next degraded upsert commits, then reports an error, as a lost COMMIT
+    /// acknowledgement does.
+    #[cfg(test)]
+    pub lose_operations_upsert_ack: std::sync::atomic::AtomicBool,
     /// The next resolve commits, then reports an error, as a lost COMMIT
     /// acknowledgement does.
     #[cfg(test)]
@@ -978,6 +985,10 @@ impl MockRepository {
             during_health_count: Default::default(),
             #[cfg(test)]
             fail_operations_writes: Default::default(),
+            #[cfg(test)]
+            fail_operations_write_kind: Default::default(),
+            #[cfg(test)]
+            lose_operations_upsert_ack: Default::default(),
             #[cfg(test)]
             lose_operations_resolve_ack: Default::default(),
             #[cfg(test)]
@@ -3056,6 +3067,7 @@ impl RepositoryTrait for MockRepository {
     async fn record_operations_degraded(
         &self,
         pop: &str,
+        kind: crate::domain::OperationsIncidentKind,
         causes: &[String],
         expected: Option<(Uuid, &[String])>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
@@ -3065,6 +3077,7 @@ impl RepositoryTrait for MockRepository {
         if self
             .fail_operations_writes
             .load(std::sync::atomic::Ordering::SeqCst)
+            || *self.fail_operations_write_kind.lock().unwrap() == Some(kind)
         {
             return Err(crate::error::PrefixdError::StorageUnavailable);
         }
@@ -3075,14 +3088,15 @@ impl RepositoryTrait for MockRepository {
             fence.ensure_epoch(epoch)?;
         }
         let raw: Vec<&str> = causes.iter().map(String::as_str).collect();
-        let causes = crate::domain::normalize_operations_causes(&raw).ok_or_else(|| {
-            crate::error::PrefixdError::Config("invalid operations incident cause".into())
-        })?;
+        let causes =
+            crate::domain::normalize_operations_causes_for_kind(kind, &raw).ok_or_else(|| {
+                crate::error::PrefixdError::Config("invalid operations incident cause".into())
+            })?;
         let mut incidents = self.operations_incidents.lock().unwrap();
         let now = Timestamp::now();
         if let Some(row) = incidents
             .iter_mut()
-            .find(|row| row.pop == pop && row.is_open())
+            .find(|row| row.pop == pop && row.kind == kind && row.is_open())
         {
             if !crate::domain::operations_episode_matches(row, expected) {
                 return Ok(crate::domain::OperationsIncidentTransition {
@@ -3097,8 +3111,18 @@ impl RepositoryTrait for MockRepository {
                 row.causes = causes;
                 row.updated_at = now;
             }
+            let incident = row.clone();
+            drop(incidents);
+            #[cfg(test)]
+            if updated
+                && self
+                    .lose_operations_upsert_ack
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(crate::error::PrefixdError::StorageUnavailable);
+            }
             return Ok(crate::domain::OperationsIncidentTransition {
-                incident: row.clone(),
+                incident,
                 opened: false,
                 updated,
                 stale: false,
@@ -3107,7 +3131,7 @@ impl RepositoryTrait for MockRepository {
         if let Some((closed, _)) = expected {
             let row = incidents
                 .iter()
-                .find(|row| row.pop == pop && row.incident_id == closed)
+                .find(|row| row.pop == pop && row.kind == kind && row.incident_id == closed)
                 .cloned()
                 .ok_or_else(|| {
                     crate::error::PrefixdError::conflict(
@@ -3125,12 +3149,21 @@ impl RepositoryTrait for MockRepository {
         let row = crate::domain::OperationsIncident {
             incident_id: Uuid::new_v4(),
             pop: pop.into(),
+            kind,
             causes,
             opened_at: now,
             updated_at: now,
             resolved_at: None,
         };
         incidents.push(row.clone());
+        drop(incidents);
+        #[cfg(test)]
+        if self
+            .lose_operations_upsert_ack
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::error::PrefixdError::StorageUnavailable);
+        }
         Ok(crate::domain::OperationsIncidentTransition {
             incident: row,
             opened: true,
@@ -3142,6 +3175,7 @@ impl RepositoryTrait for MockRepository {
     async fn resolve_operations_incident(
         &self,
         pop: &str,
+        kind: crate::domain::OperationsIncidentKind,
         incident_id: Uuid,
         causes: &[String],
         fence: Option<crate::fence::HeldEpoch<'_>>,
@@ -3151,6 +3185,7 @@ impl RepositoryTrait for MockRepository {
         if self
             .fail_operations_writes
             .load(std::sync::atomic::Ordering::SeqCst)
+            || *self.fail_operations_write_kind.lock().unwrap() == Some(kind)
         {
             return Err(crate::error::PrefixdError::StorageUnavailable);
         }
@@ -3163,6 +3198,7 @@ impl RepositoryTrait for MockRepository {
         let mut incidents = self.operations_incidents.lock().unwrap();
         let Some(row) = incidents.iter_mut().find(|row| {
             row.pop == pop
+                && row.kind == kind
                 && row.is_open()
                 && crate::domain::operations_episode_matches(row, Some((incident_id, causes)))
         }) else {
@@ -3181,10 +3217,10 @@ impl RepositoryTrait for MockRepository {
         Ok(Some(row.clone()))
     }
 
-    async fn open_operations_incident(
+    async fn open_operations_incidents(
         &self,
         pop: &str,
-    ) -> Result<Option<crate::domain::OperationsIncident>> {
+    ) -> Result<Vec<crate::domain::OperationsIncident>> {
         #[cfg(test)]
         if self
             .fail_operations_reads
@@ -3201,13 +3237,21 @@ impl RepositoryTrait for MockRepository {
         }
         #[cfg(test)]
         pause_once(&self.during_operations_read).await;
-        Ok(self
+        let mut open: Vec<_> = self
             .operations_incidents
             .lock()
             .unwrap()
             .iter()
-            .find(|row| row.pop == pop && row.is_open())
-            .cloned())
+            .filter(|row| row.pop == pop && row.is_open())
+            .cloned()
+            .collect();
+        open.sort_by(|left, right| {
+            left.kind
+                .cmp(&right.kind)
+                .then_with(|| left.opened_at.cmp(&right.opened_at))
+                .then_with(|| left.incident_id.cmp(&right.incident_id))
+        });
+        Ok(open)
     }
 
     async fn delete_resolved_operations_incidents(

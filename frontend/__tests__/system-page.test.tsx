@@ -18,7 +18,7 @@ beforeEach(() => {
   signIn(controller, "credentials", operatorResponse("viewer"))
   served = {
     status: "healthy", mode: "enforced", version: "0.29.0", pop: "iad1", uptime_seconds: 60, bgp_sessions: { router: "established" }, active_mitigations: 0, database: "connected",
-    gobgp: { status: "connected" }, auth_mode: "credentials", automation: { state: "active" }, operations: { status: "ok", incident: null }, speaker: speaker({}),
+    gobgp: { status: "connected" }, auth_mode: "credentials", automation: { state: "active" }, operations: { status: "ok", incidents: [] }, speaker: speaker({}),
   }
   controller.route("GET", "/v1/health/detail", () => json(served))
   controller.route("GET", "/v1/pops", () => json([{ pop: "ams1", active_mitigations: 1, total_mitigations: 4 }, { pop: "iad1", active_mitigations: 3, total_mitigations: 9 }]))
@@ -58,12 +58,23 @@ describe("whether it is healthy", () => {
     expect(await renderSystem()).toHaveTextContent("The controller says that it is degradedIt gives no reason.")
   })
 
-  it("names an open incident with its causes and its ID", async () => {
-    served.operations = { status: "degraded", incident: { incident_id: "inc-7", pop: "iad1", resolved_at: null, opened_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z", causes: ["database_unavailable"] } }
+  it("names open controller and detector incidents with their class, causes and IDs", async () => {
+    served.operations = {
+      status: "degraded",
+      incidents: [
+        { incident_id: "inc-7", pop: "iad1", kind: "controller", resolved_at: null, opened_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z", causes: ["withdrawal_pending"] },
+        { incident_id: "inc-8", pop: "iad1", kind: "detector", resolved_at: null, opened_at: "2026-12-20T07:00:00Z", updated_at: "2026-12-20T07:30:00Z", causes: ["detector_silent"] },
+      ],
+    }
     await renderSystem()
-    const incident = screen.getByLabelText("Open incident")
-    expect(incident).toHaveTextContent("inc-7")
-    expect(incident.querySelector("time")).toHaveAttribute("dateTime", "2026-12-20T08:00:00Z")
+    const controller = screen.getByLabelText("Open controller incident")
+    expect(controller).toHaveTextContent("Controller")
+    expect(controller).toHaveTextContent("inc-7")
+    expect(controller.querySelector("time")).toHaveAttribute("dateTime", "2026-12-20T08:00:00Z")
+    const detector = screen.getByLabelText("Open detector incident")
+    expect(detector).toHaveTextContent("Detector")
+    expect(detector).toHaveTextContent("inc-8")
+    expect(detector.querySelector("time")).toHaveAttribute("dateTime", "2026-12-20T07:00:00Z")
   })
 })
 
