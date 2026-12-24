@@ -411,7 +411,7 @@ mod tests {
         let repo = Arc::new(MockRepository::new());
         let state = state(repo.clone(), Arc::new(MockAnnouncer::new()), |_| {});
         let mut m = rule("203.0.113.10/32");
-        m.unban_hold_until = Some(m.expires_at);
+        m.unban_hold_requested_until = Some(m.expires_at);
         let deferred = crate::domain::DeferredUnban {
             operation_id: Uuid::new_v4(),
             event_id: Uuid::new_v4(),
@@ -442,7 +442,10 @@ mod tests {
         let stored = repo.get_mitigation(m.mitigation_id).await.unwrap().unwrap();
         assert_eq!(stored, outcome.mitigation);
         assert!(stored.deferred_by.is_none());
-        assert_eq!(stored.unban_hold_until, m.unban_hold_until);
+        assert_eq!(
+            stored.unban_hold_requested_until,
+            m.unban_hold_requested_until
+        );
         let audits = audits(&repo).await;
         assert_eq!(audits.len(), 2);
         let cleared = audits

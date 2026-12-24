@@ -7671,7 +7671,7 @@ mod tests {
             let original = start + jiff::SignedDuration::from_secs(600);
             let hold = start + jiff::SignedDuration::from_secs(300);
             row.expires_at = original;
-            row.unban_hold_until = Some(hold);
+            row.unban_hold_requested_until = Some(hold);
             // The active controller added the rule; the standby adopted its lease.
             let rule = crate::domain::mitigation_rule(&row).unwrap();
             lease.take_readd();

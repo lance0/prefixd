@@ -1115,7 +1115,7 @@ pub(super) async fn reports_that_listed_a_rule(db: Db) {
 }
 
 impl Db {
-    async fn fresh(&self) -> Self {
+    pub(super) async fn fresh(&self) -> Self {
         match self {
             Self::Mock(_) => Self::mock(),
             Self::Postgres(pool) => {

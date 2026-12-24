@@ -364,7 +364,7 @@ async fn a_hostgroup_unban_inside_the_hold_defers_its_prefix_rule() {
     let row = f.repo.get_mitigation(id).await.unwrap().unwrap();
     assert!(row.is_active());
     assert!(row.deferred_by.is_some());
-    assert_eq!(Some(row.expires_at), row.unban_hold_until);
+    assert_eq!(Some(row.expires_at), row.effective_unban_hold_until());
     assert!(f.speaker.deleted.lock().unwrap().is_empty());
 }
 

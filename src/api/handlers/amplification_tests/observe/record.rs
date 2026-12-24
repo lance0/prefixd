@@ -726,7 +726,7 @@ playbooks:
         Some(stored.action_type),
         stored.action_params.rate_bps,
         Some(stored.expires_at),
-        stored.unban_hold_until,
+        stored.effective_unban_hold_until(),
     );
     assert!(expected.1.is_some() && expected.3.is_some());
     assert_eq!(effective, expected);

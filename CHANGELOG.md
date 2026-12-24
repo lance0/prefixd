@@ -63,6 +63,14 @@ the controller upgrade.
   token revocations: a restore can revive withdrawn rules and lose pauses and
   consumed event IDs.
 
+- **[Stop all controllers for migration
+  040](docs/how-to/upgrading.md#unban-hold-and-migration-040).** The migration
+  is one-way and older binaries refuse schema 40. Back up at schema 39 and
+  upgrade every controller that shares the database together. SQL reports that
+  read `mitigations.unban_hold_until` need the new column name. In the API,
+  `unban_hold_until` can now rise together with `expires_at`. A rule from before
+  the upgrade keeps its shorter hold until its next ban.
+
 #### Compose, systemd and speakers
 
 - **[Stage Compose files
@@ -589,6 +597,12 @@ the controller upgrade.
 
 ### Fixed
 
+- **A renewed rule keeps its full unban hold.** A hold longer than the step's
+  `ttl_seconds` was cut to the first expiry and stayed cut after a renewal, so an
+  unban could withdraw the rule at once. The hold now runs from the latest ban up
+  to the rule's current expiry. It still adds no time to a rule. `ttl_seconds` no
+  longer has to cover the hold for attacks that are
+  [renewed](docs/reference/configuration.md#timers).
 - **Restarting the controller no longer resets the lease countdown.** Health
   uses the time left on the generation rustbgpd reports. Restart loops no
   longer reset the renewal limit based on the latest stored expiry of leased

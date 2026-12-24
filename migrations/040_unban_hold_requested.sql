@@ -1,0 +1,15 @@
+-- Migration 040: keep the whole unban hold of a renewed rule (ADR 036).
+--
+-- Until now `unban_hold_until` was min(ban time + hold, expires_at) at the ban,
+-- so a rule that automatic renewal extended lost the rest of its hold. The
+-- column now stores ban time + hold, and the controller caps it with the expiry
+-- the rule has when an unban arrives.
+--
+-- The new name says that the value can be later than `expires_at`. An older
+-- binary would read it as the deadline itself; it refuses this schema.
+--
+-- Every value stays as it is: the hold behind a deadline that was already cut
+-- is not stored anywhere, so only the next ban sets a full one. This changes the
+-- catalog only, under a brief ACCESS EXCLUSIVE lock: it scans and rewrites
+-- nothing.
+ALTER TABLE mitigations RENAME COLUMN unban_hold_until TO unban_hold_requested_until;

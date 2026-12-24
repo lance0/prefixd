@@ -529,8 +529,9 @@ pub struct MitigationResponse {
     /// `null` when the row predates origin tracking; never infer enforcement from it.
     #[schema(value_type = Option<crate::config::OperationMode>, example = "dry-run")]
     pub origin_mode: Option<String>,
-    /// Deadline before which a detector unban is deferred (ADR 036). `null`
-    /// when the detector unban hold is off for this ban.
+    /// Deadline before which a detector unban is deferred (ADR 036): the hold
+    /// from the latest ban, or `expires_at` when that is earlier. It can rise
+    /// with `expires_at`. `null` when the hold is off for that ban.
     pub unban_hold_until: Option<String>,
     /// The unban deferred while the hold is open; `null` on a terminal row.
     pub deferred_by: Option<DeferredUnbanResponse>,
@@ -631,7 +632,7 @@ impl From<&Mitigation> for MitigationResponse {
             acknowledged_at: m.acknowledged_at.map(crate::time::rfc3339),
             acknowledged_by: m.acknowledged_by.clone(),
             origin_mode: m.origin_mode.map(|mode| mode.as_str().to_owned()),
-            unban_hold_until: m.unban_hold_until.map(crate::time::rfc3339),
+            unban_hold_until: m.effective_unban_hold_until().map(crate::time::rfc3339),
             deferred_by: m
                 .is_active()
                 .then_some(m.deferred_by.as_ref())
@@ -2134,10 +2135,8 @@ impl AdmissionAge {
         }
         let proposed = now + jiff::SignedDuration::from_secs(ttl.into());
         let deadline = self.deadline(state, rule.action_type, proposed)?;
-        // A longer deadline from another holder stands. The hold may never
-        // outlast the rule, even if admission used some of the first TTL.
+        // A longer deadline from another holder stands.
         rule.expires_at = previous.map_or(deadline, |old| old.max(deadline));
-        rule.unban_hold_until = rule.unban_hold_until.map(|hold| hold.min(rule.expires_at));
         Ok(())
     }
 }
@@ -11493,7 +11492,9 @@ mod unban_hold_tests {
         let deferred = unban(&f, "u1").await;
         assert_eq!(deferred.status, "unban_deferred");
         let row = only_row(&f).await;
-        let hold = row.unban_hold_until.expect("hold recorded at ban");
+        let hold = row
+            .unban_hold_requested_until
+            .expect("hold recorded at ban");
         let deferred_by = row.deferred_by.clone().expect("deferral recorded");
         let crate::ws::WsMessage::MitigationUpdated { mitigation } = updates.try_recv().unwrap()
         else {
@@ -11567,7 +11568,7 @@ mod unban_hold_tests {
         f.clock.advance(jiff::SignedDuration::from_secs(10));
         assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
         let row = only_row(&f).await;
-        let hold = row.unban_hold_until.unwrap();
+        let hold = row.unban_hold_requested_until.unwrap();
         assert_eq!(metrics(), (0.0, 0.0), "a deferral withdraws nothing");
         let operation_id = row.deferred_by.clone().unwrap().operation_id;
 
@@ -11719,11 +11720,11 @@ mod unban_hold_tests {
         let f = fixture(300, 60);
         assert_eq!(ban(&f, "b1").await.status, "accepted");
         let row = only_row(&f).await;
-        assert_eq!(row.unban_hold_until, Some(row.expires_at));
         assert_eq!(
-            row.unban_hold_until.unwrap(),
+            row.expires_at,
             f.start + jiff::SignedDuration::from_secs(60)
         );
+        assert_eq!(row.effective_unban_hold_until(), Some(row.expires_at));
         assert_eq!(unban(&f, "u1").await.status, "unban_deferred");
         assert_eq!(only_row(&f).await.expires_at, row.expires_at);
     }
@@ -11813,7 +11814,7 @@ mod unban_hold_tests {
         f.repo.fail_active_reads.store(true, SeqCst);
         pause.release.notify_one();
         let _next_writer = f.state.mitigation_lock.lock().await;
-        assert_eq!(lease.health().renew_until, row.unban_hold_until);
+        assert_eq!(lease.health().renew_until, row.unban_hold_requested_until);
         assert!(matches!(
             updates.try_recv(),
             Ok(crate::ws::WsMessage::MitigationUpdated { .. })
@@ -11830,7 +11831,7 @@ mod unban_hold_tests {
             .await;
         for longer in [false, true] {
             let (f, lease, row, other) = leased_fixture(longer).await;
-            let hold = row.unban_hold_until.unwrap();
+            let hold = row.unban_hold_requested_until.unwrap();
             f.repo.lose_unban_ack.store(true, SeqCst);
             let refused = spawn_unban(&f, "u1").await.unwrap();
             assert!(matches!(
@@ -11870,7 +11871,7 @@ mod unban_hold_tests {
                 flag.store(true, SeqCst);
                 assert!(spawn_unban(&f, "u1").await.unwrap().is_err());
                 assert_eq!(stored(&f, row.mitigation_id).await, row);
-                let hold = row.unban_hold_until.unwrap();
+                let hold = row.unban_hold_requested_until.unwrap();
                 let bound = match (sent, longer) {
                     (false, _) => row.expires_at,
                     (true, true) => other.expires_at,
@@ -11936,7 +11937,7 @@ mod unban_hold_tests {
         ));
         assert_eq!(started.elapsed(), UNBAN_STORAGE_TIMEOUT);
         assert!(f.state.mitigation_lock.try_lock().is_ok());
-        assert_eq!(lease.health().renew_until, row.unban_hold_until);
+        assert_eq!(lease.health().renew_until, row.unban_hold_requested_until);
     }
 
     /// Another AppState on the same database, as a controller that held the
@@ -12515,7 +12516,7 @@ mod unban_hold_tests {
         immediate.mitigation_id = Uuid::new_v4();
         immediate.match_criteria.dst_ports = vec![123];
         immediate.scope_hash = immediate.match_criteria.compute_scope_hash();
-        immediate.unban_hold_until = None;
+        immediate.unban_hold_requested_until = None;
         f.repo.insert_mitigation(&immediate).await.unwrap();
         f.speaker.fail_flowspec_deletes.store(true, SeqCst);
         for _ in 0..2 {

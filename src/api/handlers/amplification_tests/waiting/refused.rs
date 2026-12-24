@@ -120,7 +120,7 @@ async fn a_refused_larger_rule_keeps_the_working_one() {
                 let mut row = earned.clone();
                 row.updated_at = now;
                 row.expires_at = now + SignedDuration::from_secs(120);
-                row.unban_hold_until = Some(now + SignedDuration::from_secs(30));
+                row.unban_hold_requested_until = Some(now + SignedDuration::from_secs(30));
                 assert_eq!(rows(&f).await, [row.clone()], "{case}");
                 let renewed = renewed.unwrap_or_else(|| panic!("{case}: not renewed"));
                 assert_eq!(
@@ -783,7 +783,7 @@ async fn every_ingest_route_names_the_renewed_rule() {
                 let mut row = before[0].clone();
                 row.updated_at = now;
                 row.expires_at = now + SignedDuration::from_secs(120);
-                row.unban_hold_until = Some(now + SignedDuration::from_secs(30));
+                row.unban_hold_requested_until = Some(now + SignedDuration::from_secs(30));
                 // The whole row, so also its last event.
                 assert_eq!(rows(&f).await, [row.clone()], "{path}");
                 let renewed = &details["renewed"];
@@ -917,7 +917,7 @@ async fn an_observing_playbook_changes_no_renewal_after_a_refusal() {
             renewed["rate_bps"].clone(),
             rows[0].mitigation_id == earned.mitigation_id,
             left(rows[0].expires_at),
-            rows[0].unban_hold_until.map(left),
+            rows[0].unban_hold_requested_until.map(left),
             rows[0].policy_record().unwrap().selection.clone(),
             f.speaker.mutation_calls(),
         );

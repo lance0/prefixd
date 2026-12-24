@@ -710,6 +710,45 @@ tables, before DDL execution or the separate wait for the migration advisory
 lock. See
 [Check the running schema version](#check-the-running-schema-version).
 
+## Unban hold and migration 040
+
+This section matters for behavior only if `timers.unban_hold_seconds` or a
+playbook's `unban_hold_seconds` is set. The migration applies to every install.
+
+Through 0.31.0, a hold longer than the step's `ttl_seconds` was cut to the rule's
+expiry when the ban arrived, and stayed cut when renewal kept the rule alive. An
+unban after that point withdrew the rule at once. Now the full hold of the latest
+ban is stored, and each unban compares it with the rule's current expiry. The
+hold still adds no time to a rule. A `ttl_seconds` raised only to cover the hold
+can go back to its earlier value for a playbook whose attacks are renewed;
+without renewal the rule still ends at its TTL.
+
+Migration 040 renames the column `mitigations.unban_hold_until` to
+`unban_hold_requested_until`. It reads and rewrites no rows. It takes a brief
+`ACCESS EXCLUSIVE` lock on `mitigations` under the usual
+[lock wait limit](#postgresql-migrations-029-to-039).
+
+- **Stop all controllers together.** The migration is one-way and moves the
+  database to schema 40; older binaries refuse it. Stop the active controller and
+  every standby that shares the database, take and verify a backup at schema 39,
+  and upgrade them all. Do not run mixed versions.
+- **Count the stop against live rules.** Leased rules end when their lease does.
+  Unleased rules, including every GoBGP rule, can outlive their expiry until a
+  controller runs again. See [Controller restart](#controller-restart).
+- **Rules from before the upgrade keep the hold they have.** One that was already
+  cut stays cut until the next ban of that rule. Deferred unbans, pending
+  withdrawals and stored decisions do not change.
+- **Check API clients.** `unban_hold_until` keeps its name and is never later than
+  `expires_at`. It can now rise together with `expires_at`, so do not store it as
+  a fixed deadline. SQL reports that read the old column must use
+  `LEAST(unban_hold_requested_until, expires_at)`.
+- **Go back only by restore.** There is no down migration. Stop every writer,
+  compare the restored rules and withdrawals with the live rules on the speaker,
+  and follow the
+  [database downgrade procedure](#database-schema-version-and-downgrade). If the
+  two cannot be reconciled, stay on the new version and fix the problem there.
+  Never edit `schema_migrations` to start an older binary.
+
 ## PostgreSQL 16 to 18
 
 **Before.** Use the same release, project, POP, mode, speaker and password

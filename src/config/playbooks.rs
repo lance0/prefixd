@@ -846,7 +846,7 @@ impl Playbooks {
     }
 
     /// An inherited global hold above a playbook's first-step TTL is not
-    /// refused: the hold simply lasts until expiry. Name each such playbook.
+    /// refused: the hold never outlasts the current expiry. Name each such playbook.
     pub fn unban_hold_warnings(&self, settings: &crate::config::Settings) -> Vec<String> {
         let global = settings.timers.unban_hold_seconds;
         self.playbooks
@@ -860,7 +860,7 @@ impl Playbooks {
             })
             .map(|playbook| {
                 format!(
-                    "playbook {:?} inherits unban_hold_seconds {} above its first step ttl_seconds {}; the hold lasts until the mitigation expires",
+                    "playbook {:?} inherits unban_hold_seconds {} above its first step ttl_seconds {}; the hold ends with the mitigation, and only a ban, automatic renewal or an extension moves its expiry",
                     playbook.name,
                     global,
                     playbook.steps[0].ttl_seconds

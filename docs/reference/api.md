@@ -2138,8 +2138,11 @@ omit it, which means no TCP flags component.
 `null` for rows created before origin tracking that startup has not tagged;
 treat `null` as unknown, never as enforced. The field is always present.
 
-`unban_hold_until` is the detector-unban hold deadline recorded on the row, or
-`null` when no hold applies. While an active mitigation has a deferred unban,
+`unban_hold_until` is the time until which a detector unban is deferred: the
+hold of the latest ban, or `expires_at` if that is earlier. It is `null` when no
+hold applies. When renewal or an extension raises `expires_at`, this value can
+rise with it, up to the full hold. `expires_at` remains the time at which the
+rule is due to end. While an active mitigation has a deferred unban,
 `deferred_by` is an object with `operation_id`, `event_id`, `source` and
 `deferred_at`; it is `null` otherwise, including on terminal rows. A deferral
 lowers `expires_at` to `unban_hold_until`.

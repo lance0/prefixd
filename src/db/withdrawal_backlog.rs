@@ -161,7 +161,7 @@ mod tests {
         sqlx::query(
             r#"INSERT INTO mitigations (mitigation_id, scope_hash, pop, victim_ip,
             vector, match_json, action_type, status, created_at, updated_at, expires_at,
-            triggering_event_id, last_event_id, unban_hold_until, deferred_unban_operation_id,
+            triggering_event_id, last_event_id, unban_hold_requested_until, deferred_unban_operation_id,
             deferred_unban_event_id, deferred_unban_source, deferred_unban_actor_type,
             deferred_unban_actor, deferred_unban_reason, deferred_unban_at)
             VALUES ($1, 'held', 'a', '203.0.113.2', 'udp_flood', '{}', 'discard', 'active',
