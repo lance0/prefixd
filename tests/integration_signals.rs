@@ -454,3 +454,292 @@ async fn fastnetmon_validation_error_is_coded() {
         "{json}"
     );
 }
+
+fn ban_event(id: Option<&str>, n: u8, source: &str) -> Value {
+    let mut body = json!({
+        "timestamp": "2026-12-21T00:00:00Z", "source": source,
+        "victim_ip": format!("203.0.113.{n}"), "vector": "udp_flood",
+        "confidence": 0.9, "top_dst_ports": [53],
+    });
+    if let Some(id) = id {
+        body["event_id"] = json!(id);
+    }
+    body
+}
+
+fn mapped_event(id: &str, n: u8) -> Value {
+    json!({
+        "id": id, "ip": format!("203.0.113.{n}"), "vector": "udp_flood",
+        "score": 0.9, "bps": 1_000_000_000, "pps": 100_000,
+    })
+}
+
+fn notify_event(id: &str, n: u8) -> Value {
+    json!({
+        "action": "ban", "ip": format!("203.0.113.{n}"), "attack_details": {
+            "attack_uuid": id, "incoming_udp_pps": 5000, "incoming_tcp_pps": 0,
+            "incoming_syn_tcp_pps": 0, "incoming_icmp_pps": 0,
+        },
+    })
+}
+
+#[tokio::test]
+async fn empty_event_id_is_no_id_on_every_route_in_memory() {
+    use prefixd::db::ListParams;
+
+    let mut adapter = webhook_adapter("empty");
+    adapter.root_path = Some("$.events[*]".into());
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, repo) = router_for(vec![adapter], speaker, None).await;
+    let mut n = 10u8;
+    let mut victims = Vec::new();
+    for id in ["", "   "] {
+        // /v1/events
+        let first = n + 1;
+        let second = n + 2;
+        n += 2;
+        let mut answers = Vec::new();
+        for k in [first, second] {
+            let (status, answer) =
+                post_json(&app, "/v1/events", &ban_event(Some(id), k, "sample")).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "events {id:?} {k}: {answer}");
+            assert!(
+                answer["mitigation_id"].is_string(),
+                "events {id:?} {k}: {answer}"
+            );
+            answers.push((k, answer));
+        }
+        for (k, answer) in answers {
+            assert!(
+                answer["external_event_id"].is_null(),
+                "events {id:?} {k}: {answer}"
+            );
+            victims.push(k);
+        }
+
+        // Batch
+        let first = n + 1;
+        let second = n + 2;
+        n += 2;
+        let batch = json!({"events": [
+            ban_event(Some(id), first, "sample"), ban_event(Some(id), second, "sample")
+        ]});
+        let (status, answer) = post_json(&app, "/v1/events/batch", &batch).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "batch {id:?}: {answer}");
+        assert_eq!(answer["accepted"], 2, "batch {id:?}: {answer}");
+        for result in answer["results"].as_array().unwrap() {
+            assert!(
+                result["mitigation_id"].is_string(),
+                "batch {id:?}: {answer}"
+            );
+        }
+        victims.extend([first, second]);
+
+        // Webhook adapter with an empty or blank source ID
+        let first = n + 1;
+        let second = n + 2;
+        n += 2;
+        let webhook = json!({"events": [mapped_event(id, first), mapped_event(id, second)]});
+        let (status, answer) = post_json(&app, "/v1/signals/webhook/empty", &webhook).await;
+        assert_eq!(status, StatusCode::OK, "webhook {id:?}: {answer}");
+        assert_eq!(answer["processed"], 2, "webhook {id:?}: {answer}");
+        for result in answer["results"].as_array().unwrap() {
+            assert!(
+                result["mitigation_id"].is_string(),
+                "webhook {id:?}: {answer}"
+            );
+        }
+        victims.extend([first, second]);
+
+        // FastNetMon adapter
+        let first = n + 1;
+        let second = n + 2;
+        n += 2;
+        let mut answers = Vec::new();
+        for k in [first, second] {
+            let (status, answer) =
+                post_json(&app, "/v1/signals/fastnetmon", &notify_event(id, k)).await;
+            assert_eq!(
+                status,
+                StatusCode::ACCEPTED,
+                "fastnetmon {id:?} {k}: {answer}"
+            );
+            assert!(
+                answer["mitigation_id"].is_string(),
+                "fastnetmon {id:?} {k}: {answer}"
+            );
+            answers.push((k, answer));
+        }
+        for (k, answer) in answers {
+            assert!(
+                answer["external_event_id"].is_null(),
+                "fastnetmon {id:?} {k}: {answer}"
+            );
+            victims.push(k);
+        }
+    }
+
+    let events = repo
+        .list_events(&ListParams {
+            limit: 200,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for victim in &victims {
+        let ip = format!("203.0.113.{victim}");
+        let rows: Vec<_> = events
+            .iter()
+            .filter(|event| event.victim_ip == ip)
+            .collect();
+        assert_eq!(rows.len(), 1, "{ip}: {rows:?}");
+        assert_eq!(rows[0].external_event_id, None, "{ip}: {rows:?}");
+        assert!(
+            !repo
+                .list_mitigations_by_ip(&ip, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn prefixed_webhook_source_id_keeps_empty_and_blank_ids_missing_in_memory() {
+    use prefixd::db::ListParams;
+
+    let mut adapter = webhook_adapter("prefixed");
+    adapter.source_id_prefix = Some("radware-".into());
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, repo) = router_for(vec![adapter], speaker, None).await;
+    for (id, n) in [("", 80u8), ("   ", 81u8)] {
+        let (status, answer) =
+            post_json(&app, "/v1/signals/webhook/prefixed", &mapped_event(id, n)).await;
+        assert_eq!(status, StatusCode::OK, "{id:?}: {answer}");
+        assert_eq!(answer["processed"], 1, "{id:?}: {answer}");
+        assert!(
+            answer["results"][0]["mitigation_id"].is_string(),
+            "{id:?}: {answer}"
+        );
+    }
+    let events = repo
+        .list_events(&ListParams {
+            limit: 200,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for n in [80u8, 81u8] {
+        let ip = format!("203.0.113.{n}");
+        let rows: Vec<_> = events
+            .iter()
+            .filter(|event| event.victim_ip == ip)
+            .collect();
+        assert_eq!(rows.len(), 1, "{ip}: {rows:?}");
+        assert_eq!(rows[0].external_event_id, None, "{ip}: {rows:?}");
+        assert!(
+            !repo
+                .list_mitigations_by_ip(&ip, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{ip}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_event_id_stored_row_does_not_block_in_memory() {
+    use prefixd::domain::{AttackEvent, AttackEventInput};
+
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, repo) = router_for(Vec::new(), speaker, None).await;
+    let seeded = AttackEvent::from_input(
+        serde_json::from_value::<AttackEventInput>(ban_event(Some(""), 90, "sample")).unwrap(),
+    );
+    assert_eq!(seeded.external_event_id.as_deref(), Some(""));
+    repo.insert_event(&seeded).await.unwrap();
+    let (status, answer) = post_json(&app, "/v1/events", &ban_event(Some(""), 91, "sample")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    assert!(answer["mitigation_id"].is_string(), "{answer}");
+    assert!(answer["external_event_id"].is_null(), "{answer}");
+}
+
+#[tokio::test]
+async fn empty_event_id_on_tracked_source_opens_no_attack_in_memory() {
+    use prefixd::correlation::SourceConfig;
+    use prefixd::db::ListParams;
+    use prefixd::domain::AttackScope;
+
+    let mut settings = adapter_settings(Vec::new());
+    settings.correlation.sources.insert(
+        "sample".into(),
+        SourceConfig {
+            reports_end: Some(true),
+            ..Default::default()
+        },
+    );
+    let tracked = Arc::new(MockRepository::new());
+    let tracked_state = AppState::new(
+        settings,
+        common::test_inventory(),
+        common::test_playbooks(),
+        tracked.clone(),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let tracked_app = create_test_router(tracked_state);
+    for (k, id) in [(100, Some("")), (101, Some("   ")), (102, None)] {
+        let (status, answer) =
+            post_json(&tracked_app, "/v1/events", &ban_event(id, k, "sample")).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{id:?} {answer}");
+        assert!(answer["mitigation_id"].is_string(), "{id:?} {answer}");
+    }
+    let stored = tracked
+        .list_events(&ListParams {
+            limit: 200,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        stored.iter().all(|event| event.attack_mode.is_none()),
+        "{stored:?}"
+    );
+    let attacks = tracked
+        .attacks(
+            "test-pop",
+            AttackScope::OpenAfter(jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1)),
+            jiff::Timestamp::now(),
+        )
+        .await
+        .unwrap();
+    assert!(attacks.is_empty(), "{attacks:?}");
+}
+
+#[tokio::test]
+async fn empty_event_id_unban_acts_like_missing_id_in_memory() {
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, _) = router_for(Vec::new(), speaker, None).await;
+    for (n, unban_id) in [(50u8, Some("")), (51u8, None)] {
+        let (status, ban) = post_json(&app, "/v1/events", &ban_event(None, n, "sample")).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{ban}");
+        let mitigation = ban["mitigation_id"].clone();
+        assert!(mitigation.is_string(), "{ban}");
+
+        let mut unban = ban_event(unban_id, n, "sample");
+        unban["action"] = json!("unban");
+        let (status, answer) = post_json(&app, "/v1/events", &unban).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{unban_id:?}: {answer}");
+        assert_eq!(answer["status"], "withdrawn", "{unban_id:?}: {answer}");
+        assert_eq!(
+            answer["mitigation_id"], mitigation,
+            "{unban_id:?}: {answer}"
+        );
+        assert!(
+            answer["external_event_id"].is_null(),
+            "{unban_id:?}: {answer}"
+        );
+    }
+}

@@ -1179,6 +1179,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An empty detector event ID no longer makes later attacks look like
+  duplicates.** An event ID that is empty or only whitespace is stored as no ID
+  on every ingest route, so each delivery counts as new and gets its own rule.
+  The answer shows a null `external_event_id`, as for a missing ID. Other IDs
+  keep their exact text. A webhook ID prefix is added only to a non-empty ID.
 - **Plain words for a router without a session.** The export list of a diversion
   showed the code `not_established`; it now says "No session, so sent nothing". A
   report without a recorded detector shows "Unknown detector", not an empty link.

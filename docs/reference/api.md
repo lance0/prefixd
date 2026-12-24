@@ -439,7 +439,7 @@ Content-Type: application/json
 | `top_dst_ports` | array | no | Destination ports in detector priority order. The event keeps the list as sent. `0` reports fragments or unknown ports, never a rule port. See [destination ports and splitting](#destination-ports-and-splitting) for service filtering, limits and omissions |
 | `top_src_ports` | array | no | UDP source ports, ranked by descending share by the detector; at most 64, otherwise 400. Used by `udp_amplification` playbooks |
 | `action` | string | no | `"ban"` (default) or `"unban"` |
-| `event_id` | string | no | Use one ID per attack: if only the end was stored, reusing its ID for the same source, POP and destination within 24 hours suppresses the new ban. A ban's ID deduplicates retries per source. A repeated unban ID on the same POP reuses its original targets |
+| `event_id` | string | no | Use one ID per attack: if only the end was stored, reusing its ID for the same source, POP and destination within 24 hours suppresses the new ban. A ban's ID deduplicates retries per source. A repeated unban ID on the same POP reuses its original targets. An empty or whitespace-only ID counts as none, so every delivery is new; other IDs are stored as sent, without trimming |
 | `raw_details` | JSON | no | Detector payload for forensics; `_prefixd` is reserved |
 
 #### Outgoing reports
