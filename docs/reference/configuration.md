@@ -808,6 +808,8 @@ then keeps waiting. Once inside, renewal has 1.5 seconds to reread and commit
 up to 500 rules in batches of 100. A slow call holding the mutex can still
 delay renewal. A database row locked by another writer waits until a later
 check; other rules can renew.
+If the open-attack pass or renewal task stops unexpectedly, prefixd exits
+with an error so the service manager can restart it.
 
 `timers.quiet_period_after_withdraw_seconds` was removed in 0.30.0 and is
 refused at load.

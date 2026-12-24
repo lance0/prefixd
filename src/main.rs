@@ -391,20 +391,28 @@ async fn main() -> anyhow::Result<()> {
     };
     tokio::try_join!(
         server,
-        supervise_renewals(renewals, || state.is_shutting_down())
+        supervise_attack_tasks(attacks, renewals, || state.is_shutting_down())
     )?;
-    attacks.await?;
     tracing::info!("graceful shutdown complete");
 
     Ok(())
 }
 
-async fn supervise_renewals(
-    task: tokio::task::JoinHandle<()>,
-    shutting_down: impl FnOnce() -> bool,
+async fn supervise_attack_tasks(
+    attacks: tokio::task::JoinHandle<()>,
+    renewals: tokio::task::JoinHandle<()>,
+    shutting_down: impl Fn() -> bool,
 ) -> anyhow::Result<()> {
-    task.await?;
-    anyhow::ensure!(shutting_down(), "open attack renewal stopped unexpectedly");
+    let shutting_down = &shutting_down;
+    let watch = |task: tokio::task::JoinHandle<()>, name: &'static str| async move {
+        task.await?;
+        anyhow::ensure!(shutting_down(), "{name} stopped unexpectedly");
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(
+        watch(attacks, "open attack pass"),
+        watch(renewals, "open attack renewal")
+    )?;
     Ok(())
 }
 
@@ -495,21 +503,25 @@ async fn shutdown_signal() {
 }
 
 #[tokio::test]
-async fn renewal_failure_stops_a_running_server_but_shutdown_drains() {
-    for panic in [false, true] {
+async fn either_attack_task_failure_stops_a_running_server_but_shutdown_drains() {
+    for (pass, panic) in [(true, false), (false, false), (true, true), (false, true)] {
         let task = tokio::spawn(async move {
-            assert!(!panic, "injected renewal panic");
+            assert!(!panic, "injected task panic");
         });
+        let other = tokio::spawn(std::future::pending::<()>());
+        let abort = other.abort_handle();
+        let (attacks, renewals) = if pass { (task, other) } else { (other, task) };
         let server = std::future::pending::<anyhow::Result<()>>();
         let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            tokio::try_join!(server, supervise_renewals(task, || false))
+            tokio::try_join!(server, supervise_attack_tasks(attacks, renewals, || false))
         })
         .await
         .unwrap()
         .unwrap_err();
+        abort.abort();
         assert_eq!(result.is::<tokio::task::JoinError>(), panic);
     }
-    supervise_renewals(tokio::spawn(async {}), || true)
+    supervise_attack_tasks(tokio::spawn(async {}), tokio::spawn(async {}), || true)
         .await
         .unwrap();
 }

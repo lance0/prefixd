@@ -450,50 +450,52 @@ async fn a_stuck_selection_has_its_own_deadline_and_holds_no_lifecycle_lock() {
 
 #[tokio::test(start_paused = true)]
 async fn a_long_queue_wait_is_not_a_failed_attempt_and_uses_fresh_time() {
-    use crate::observability::metrics::{ATTACK_RENEWAL_FAILURES, METRICS_TEST_LOCK};
-    use crate::test_support::{CapturedLogs, capture};
-    let _metrics = METRICS_TEST_LOCK.lock().await;
-    let logs = CapturedLogs::default();
-    let _capture = capture(tracing_subscriber::fmt().with_writer(logs.clone()).finish());
-    let w = World::new(&Db::mock(), |_| {});
-    assert_eq!(w.event(ban("waiting")).await.0, StatusCode::ACCEPTED);
-    w.advance(5);
-    let (status, _) = w.event(ban_for("next", "203.0.113.11")).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
-    // The second rule becomes due only during the lock wait.
-    w.advance(55);
-    let failures = ATTACK_RENEWAL_FAILURES.get();
-    let guard = w.state.mitigation_lock.lock().await;
-    let run = run_attack_renewals(w.state.clone());
-    tokio::pin!(run);
-    assert!(futures_util::poll!(run.as_mut()).is_pending());
-    w.advance(5);
-    tokio::time::advance(Duration::from_secs(5)).await;
-    assert!(futures_util::poll!(run.as_mut()).is_pending());
-    drop(guard);
-    assert!(futures_util::poll!(run.as_mut()).is_pending());
-    assert_eq!(ATTACK_RENEWAL_FAILURES.get(), failures);
-    assert!(!logs.text().contains("open attack renewal failed"));
-    assert!(!logs.text().contains("waiting for lifecycle lock"));
-    let rules = w.rules().await;
-    assert_eq!(rules.len(), 2);
-    assert_eq!(
-        rules[0].expires_at,
-        w.clock.now() + SignedDuration::from_secs(120)
-    );
-    // Newly due IDs wait for the next selection.
-    assert_eq!(
-        rules[1].expires_at,
-        w.clock.now() + SignedDuration::from_secs(60)
-    );
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert!(futures_util::poll!(run.as_mut()).is_pending());
-    assert_eq!(
-        w.rules().await[1].expires_at,
-        w.clock.now() + SignedDuration::from_secs(120)
-    );
-    w.state.trigger_shutdown();
-    assert!(futures_util::poll!(run.as_mut()).is_ready());
+    for wait in [1, 5] {
+        use crate::observability::metrics::{ATTACK_RENEWAL_FAILURES, METRICS_TEST_LOCK};
+        use crate::test_support::{CapturedLogs, capture};
+        let _metrics = METRICS_TEST_LOCK.lock().await;
+        let logs = CapturedLogs::default();
+        let _capture = capture(tracing_subscriber::fmt().with_writer(logs.clone()).finish());
+        let w = World::new(&Db::mock(), |_| {});
+        assert_eq!(w.event(ban("waiting")).await.0, StatusCode::ACCEPTED);
+        w.advance(wait);
+        let (status, _) = w.event(ban_for("next", "203.0.113.11")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        // The second rule becomes due only during the lock wait.
+        w.advance(60 - wait);
+        let failures = ATTACK_RENEWAL_FAILURES.get();
+        let guard = w.state.mitigation_lock.lock().await;
+        let run = run_attack_renewals(w.state.clone());
+        tokio::pin!(run);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        w.advance(wait);
+        tokio::time::advance(Duration::from_secs(wait as u64)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        drop(guard);
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(ATTACK_RENEWAL_FAILURES.get(), failures);
+        assert!(!logs.text().contains("open attack renewal failed"));
+        assert!(!logs.text().contains("waiting for lifecycle lock"));
+        let rules = w.rules().await;
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0].expires_at,
+            w.clock.now() + SignedDuration::from_secs(120)
+        );
+        // Only a short wait leaves newly due IDs for the next selection.
+        assert_eq!(
+            rules[1].expires_at,
+            w.clock.now() + SignedDuration::from_secs(if wait <= 1 { 60 } else { 120 })
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(futures_util::poll!(run.as_mut()).is_pending());
+        assert_eq!(
+            w.rules().await[1].expires_at,
+            w.clock.now() + SignedDuration::from_secs(120)
+        );
+        w.state.trigger_shutdown();
+        assert!(futures_util::poll!(run.as_mut()).is_ready());
+    }
 }
 
 #[tokio::test(start_paused = true)]

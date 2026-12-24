@@ -203,6 +203,7 @@ async fn attempt(state: &AppState, turn: &Turn) -> Result<usize> {
         pause.release.notified().await;
     }
     // Poll the same lock future after warning: dropping it forfeits our place.
+    let queued = Instant::now();
     let lock = state.mitigation_lock.lock();
     tokio::pin!(lock);
     let mut warned = false;
@@ -222,9 +223,14 @@ async fn attempt(state: &AppState, turn: &Turn) -> Result<usize> {
     let _timer = LockTimer(std::time::Instant::now());
     let start = Instant::now();
     let deadline = start + Duration::from_millis(crate::domain::RENEWAL_ATTEMPT_MS as u64);
-    tokio::time::timeout_at(deadline, renew_locked(state, turn, start, deadline, &ids))
-        .await
-        .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded))
+    // After a missed check interval, include rules that became due in the queue.
+    let selected = (start - queued <= Duration::from_secs(1)).then_some(ids.as_slice());
+    tokio::time::timeout_at(
+        deadline,
+        renew_locked(state, turn, start, deadline, selected),
+    )
+    .await
+    .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded))
 }
 
 async fn renew_locked(
@@ -232,7 +238,7 @@ async fn renew_locked(
     turn: &Turn,
     start: Instant,
     deadline: Instant,
-    ids: &[Uuid],
+    selected: Option<&[Uuid]>,
 ) -> Result<usize> {
     turn.ensure_for(&state.fence)?;
     if let Some(binding) = state.verified_speaker_binding()?
@@ -241,7 +247,7 @@ async fn renew_locked(
     {
         return Err(crate::domain::binding_mismatch());
     }
-    let Some(inputs) = Inputs::read(state, deadline, Some(ids)).await? else {
+    let Some(inputs) = Inputs::read(state, deadline, selected).await? else {
         return Ok(0);
     };
     let rules = inputs.candidates(state).await?;

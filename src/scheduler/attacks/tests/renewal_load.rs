@@ -618,6 +618,29 @@ async fn postgres_mixed_shipped_workload_bars() {
     .await
     .unwrap();
     assert_eq!(ttl60, (200, 200), "TTL 60 rules lost");
+
+    // Repeat with all 1,000 due after a long wait. Advance only the queue
+    // clock; selection and the full locked reread run on real time.
+    set_mixed_life(&pool, &w, None, MixedLife::Renewable).await;
+    let guard = w.state.mitigation_lock.lock().await;
+    let pause = Arc::new(crate::db::MockPause::default());
+    let run = AFTER_SELECTION.scope(pause.clone(), measured_turn(&w));
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => panic!("renewal finished before queuing: {result:?}"),
+        _ = pause.entered.notified() => {}
+    }
+    pause.release.notify_one();
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    drop(guard);
+    let (count, _, _, held) = run.await;
+    let held = held.unwrap();
+    println!("1000 after long wait: LOCK_HELD={held:?} committed={count}");
+    assert!((1..=500).contains(&count));
+    assert!(held < Duration::from_millis(1500));
 }
 
 #[tokio::test]

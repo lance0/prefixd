@@ -358,15 +358,18 @@ Loss of the turn or shutdown cancels the wait.
 
 **Load.** Selection keeps up to 500 rules, earliest deadline first. Only
 their IDs cross the wait. Under the lock, renewal rereads their links, checks
-ownership against the whole POP and evaluates policy again. It has 1.5 seconds
+ownership against the whole POP and evaluates policy again. After more than
+one second in the queue it drops the ID filter so rules that became due while
+waiting compete for the same 500 places. It has 1.5 seconds
 including 500 ms reserved for database connection release. Each transaction
 takes up to 100 rules. Another starts only while less than 500 ms have passed
 since lock acquisition. `FOR UPDATE SKIP LOCKED` leaves busy rows for a later
 check. Each acknowledged batch updates the lease bound immediately.
 
 The supported load is 1,000 renewable rules per POP at 60 seconds or more,
-or 500 at 30 seconds. A slow lock holder or a backlog beyond what one turn
-can commit may still cost a short rule its renewal window.
+or 500 at 30 seconds. One uninterrupted call holding the lock longer than half
+a rule's TTL can still cost it its renewal window, as can a backlog beyond
+what one turn can commit.
 
 ### 6. Two attacks on one rule
 
