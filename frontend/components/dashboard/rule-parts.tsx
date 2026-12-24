@@ -9,6 +9,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { rateNow, type Attack } from "@/lib/attack-rates"
 import { formatBps, formatRelative } from "@/lib/format"
+import { STOPS_SOON_MS } from "@/lib/rule-ending"
 import { actionWords, type RuleActionFields, type RuleRow, type Tone } from "@/lib/rule-row"
 import { durationWords } from "@/lib/rule-words"
 import { cn } from "@/lib/utils"
@@ -66,6 +67,14 @@ export function RuleEnd({ row, ring = false }: { row: RuleRow; ring?: boolean })
   if (row.state.group === "ended") return <span className="text-muted-foreground tabular-nums">{formatTick(row.end)}</span>
 
   return <span className={cn("items-center gap-2 whitespace-nowrap", ring ? "flex" : "inline-flex")}>{ring ? <TimeRing row={row} /> : null}<TimeLeft state={row.state} expiresAt={row.mitigation.expires_at} /></span>
+}
+
+/** When the rule of an open attack stops by itself. */
+export function StopTime({ at }: { at: string }) {
+  const { formatTime } = useTimeFormat()
+  const isSoon = useEverySecond((now) => (Date.parse(at) - now < STOPS_SOON_MS ? 1 : 0)) === 1
+
+  return <time dateTime={at} className={cn("tabular-nums", isSoon && "font-medium text-warning")}>{formatTime(at)}</time>
 }
 
 /** "2m ago", moving by itself. */

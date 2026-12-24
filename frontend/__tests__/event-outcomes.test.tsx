@@ -160,7 +160,7 @@ describe("event outcomes", () => {
     controller.route("GET", "/v1/events", () => json({ events, count: 1, has_more: false, next_cursor: null }))
     renderEvents()
     const panel = await openReport(rows[0].event_id)
-    const links = panel.getAllByRole("link", { name: /^(Drop|Limit), ends/ })
+    const links = await panel.findAllByRole("link", { name: /^(Drop|Limit), ends/ })
 
     expect(links.map((link) => [link.getAttribute("href"), link.querySelector("time")?.dateTime])).toEqual([
       ["/mitigations/drop", rules[0].expires_at],

@@ -4,15 +4,16 @@ import { Activity, ArrowDownLeft, ArrowUpRight, CalendarClock, CalendarPlus, Cro
 import Link from "next/link"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
 import { Fact, Heading, Id, MoreLink, PanelFrame, Statement, UnloadedPanel, type PanelProps } from "@/components/dashboard/details"
-import { StatusIcon } from "@/components/dashboard/rule-parts"
+import { StatusIcon, StopTime } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
-import { useEvents, useObservedRules } from "@/hooks/use-api"
+import { useEvent, useEvents, useObservedRules } from "@/hooks/use-api"
 import { usePermissions } from "@/hooks/use-permissions"
-import { eventDirection, type Attack, type Event } from "@/lib/api"
+import { apiErrorStatus, eventDirection, type Attack, type Event } from "@/lib/api"
 import { isConfidence } from "@/lib/confidence"
 import { formatBps, formatPps } from "@/lib/format"
 import { observedWords, playbookHref } from "@/lib/playbook-words"
 import { attackOf, outcomeOf } from "@/lib/report"
+import { byStop, endingOf } from "@/lib/rule-ending"
 import { actionWords, protocolName, vectorName } from "@/lib/rule-row"
 
 function parsePorts(portsJson: string): number[] {
@@ -74,8 +75,40 @@ function PortGaps({ event }: { event: Event }) {
   )
 }
 
-function AttackFact({ attack, isOld }: { attack: Attack; isOld: boolean }) {
+/** The live rules of an attack, and when each one stops by itself. */
+function AttackRules({ attack: { state, rules = [], rules_live: live }, ends }: { attack: Attack; ends: "known" | "loading" | "failed" }) {
   const { formatTime } = useTimeFormat()
+
+  return (
+    <>
+      {rules.toSorted(byStop).map((rule) => {
+        const { at, isExtended, note } = endingOf(rule)
+
+        return (
+          <div key={rule.mitigation_id} className="mt-2">
+            <Link href={`/mitigations/${rule.mitigation_id}`} className="block w-fit rounded-sm underline underline-offset-4">
+              {actionWords({ action_type: rule.action_type, rate_bps: null })}
+              {ends === "known" ? <>, {isExtended ? "extended automatically until" : "ends"} {state === "open" ? <StopTime at={at} /> : <time dateTime={at} className="tabular-nums">{formatTime(at)}</time>}</> : null}
+            </Link>
+            {ends === "known" && note ? <span className="block text-pretty text-muted-foreground">{note}</span> : null}
+          </div>
+        )
+      })}
+      {ends === "failed" ? <span className="mt-2 block text-muted-foreground">When {rules.length === 1 ? "it ends" : "they end"} could not be read.</span> : null}
+      {live > rules.length ? <span className="mt-2 block text-muted-foreground">Showing {rules.length} of {live} live rules</span> : null}
+    </>
+  )
+}
+
+function AttackFact({ id, attack: listed, isOld: isListOld }: { id: string; attack: Attack; isOld: boolean }) {
+  const { formatTime } = useTimeFormat()
+  // Only this read has when the rules stop. The deadline in the list is only the next one.
+  const own = useEvent(listed.rules?.length ? id : null)
+  const isCurrent = own.data !== undefined && !own.isOld
+  const attack = (isCurrent && own.data?.attack) || listed
+  const isOld = isListOld && !isCurrent
+  // An older controller does not have this read.
+  const ends = isCurrent || (own.error && apiErrorStatus(own.error) === 404) ? "known" : own.error || own.isOld ? "failed" : "loading"
 
   // That it has ended does not change any more.
   if (isOld && attack.state !== "ended") return <Fact icon={Activity} label="Attack now">Not known<span className="block text-muted-foreground">It was open when this report was last read.</span></Fact>
@@ -89,12 +122,7 @@ function AttackFact({ attack, isOld }: { attack: Attack; isOld: boolean }) {
           : attack.rules?.length ? null : attack.rule_expires_at ? <>Its next rule ends <time dateTime={attack.rule_expires_at} className="tabular-nums">{formatTime(attack.rule_expires_at)}</time></>
             : "Add a rule by hand if it still needs one."}
       </span>
-      {!isOld && attack.rules?.map((rule) => (
-        <Link key={rule.mitigation_id} href={`/mitigations/${rule.mitigation_id}`} className="block w-fit rounded-sm tabular-nums underline underline-offset-4">
-          {actionWords({ action_type: rule.action_type, rate_bps: null })}, ends <time dateTime={rule.expires_at}>{formatTime(rule.expires_at)}</time>
-        </Link>
-      ))}
-      {!isOld && attack.rules && attack.rules_live > attack.rules.length ? <span className="block text-muted-foreground">Showing {attack.rules.length} of {attack.rules_live} live rules</span> : null}
+      {!isOld && attack.rules ? <AttackRules attack={attack} ends={ends} /> : null}
     </Fact>
   )
 }
@@ -163,7 +191,7 @@ export function EventDetailPanel({ event, isOld = false, Title, onClose }: Panel
             {ids.map((id) => <Link key={id} href={`/mitigations/${id}`} className="block rounded-sm font-mono text-xs leading-5 underline underline-offset-4">{id}</Link>)}
           </Fact>
         ))}
-        {event.attack ? <AttackFact attack={event.attack} isOld={isOld} /> : null}
+        {event.attack ? <AttackFact id={event.event_id} attack={event.attack} isOld={isOld} /> : null}
         <PortGaps event={event} />
         <Fact icon={Crosshair} label="Attack">{vectorName(event.vector)}</Fact>
         <Fact icon={Radar} label="Detector"><bdi>{event.source}</bdi></Fact>

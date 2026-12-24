@@ -870,6 +870,13 @@ export interface Event {
   attack?: Attack | null
 }
 
+export interface AttackRule extends Pick<Mitigation, "mitigation_id" | "action_type" | "expires_at"> {
+  /** When prefixd stops extending the rule. Only `getEvent` has it, and older controllers do not. */
+  automatic_stop_at?: string
+  /** Why nothing extends the rule. Absent when nothing is wrong. */
+  renewal_blocked_reason?: string
+}
+
 export interface Attack {
   state: "open" | "ended" | "unknown"
   /** Absent once ended. */
@@ -878,7 +885,7 @@ export interface Attack {
   rules_live: number
   rule_expires_at?: string
   /** First 20 live links by expiry, then ID. Absent on older controllers. */
-  rules?: Pick<Mitigation, "mitigation_id" | "action_type" | "expires_at">[]
+  rules?: AttackRule[]
   closes_at: string
   ended_at?: string
   ended_by?: string
@@ -2257,6 +2264,11 @@ export async function getEvents(params?: EventQuery): Promise<EventsResponse> {
   const query = searchParams.toString()
 
   return fetchApi<EventsResponse>(`/v1/events${query ? `?${query}` : ""}`)
+}
+
+/** One report, which also has when each rule of its attack stops by itself. */
+export function getEvent(id: string): Promise<Event> {
+  return fetchApi<Event>(`/v1/events/${encodeURIComponent(id)}`)
 }
 
 interface ExportPage<T> {
