@@ -2008,8 +2008,10 @@ and plaintext HTTP is loopback-only, so no change is needed.
 - Upgrade prefixd first and check it. 0.90.0 is tested with this release, not
   with 0.30.0.
 - Choose a quiet window. A speaker restart drops the BGP sessions and every
-  injected rule. The running controller adds them again on its next poll
-  (`timers.reconciliation_interval_seconds`, 30 by default).
+  injected rule. The running controller adds its own rules again: with injection
+  leases on, as shipped, within a few seconds after the speaker is back;
+  otherwise on its next poll (`timers.reconciliation_interval_seconds`, 30 by
+  default). Rules that another tool added do not come back.
 - Withdraw active [scrubber diversions](#scrubber-diversion-and-downgrade). A
   speaker restart ends them.
 - Read the
@@ -2049,7 +2051,17 @@ and plaintext HTTP is loopback-only, so no change is needed.
    dc run --rm --no-deps -T rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml
    ```
 
-   Expect `config OK`. Fix what it names before you go on.
+   Expect `config OK`. Fix what it names before you go on. If an override file
+   gives the speaker a fixed address, as `docker-compose.lab.yml` does, this
+   stops with `Address already in use`. Then check without a network, with
+   `IMAGE` as step 1 printed it:
+
+   ```bash
+   docker run --rm --network none \
+     -v "$PWD/configs/rustbgpd.toml:/etc/rustbgpd/config.toml:ro" \
+     IMAGE rustbgpd --check --strict /etc/rustbgpd/config.toml
+   ```
+
 3. Replace only the speaker and leave the controller running:
 
    ```bash
@@ -2059,7 +2071,8 @@ and plaintext HTTP is loopback-only, so no change is needed.
 
    Expect `Version: 0.90.0`.
 4. After one reconciliation interval, compare `ctl speaker list-routes` and the
-   rules on each router with what you had before.
+   rules on each router with what you had before. That list covers FlowSpec only;
+   check blackholes on the routers separately.
 
 **Bare metal:** run `rustbgpd --check` from 0.90.0 as the daemon's user, install
 the new version, restart `rustbgpd`, and after one reconciliation interval
@@ -2098,15 +2111,16 @@ live in the `rustbgpd-runtime` volume, mounted at `/run/rustbgpd`.
 
    On bare metal, delete both files from `runtime_state_dir`.
 5. **Compose:** with the speaker stopped, set `PREFIXD_RUSTBGPD_IMAGE` in
-   `.env` to the 0.88.0 image below, check it, and repeat steps 2 to 4 of
-   Compose above:
+   `.env` to the 0.88.0 image below and check it with this command. Then repeat
+   steps 2 to 4 of Compose above:
 
    ```bash
    dc config --images | grep rustbgpd:
    ```
 
-   Expect `rustbgpd:0.88.0` with its digest, then `Version: 0.88.0`; prefixd
-   still starts. **Bare metal:** run `rustbgpd --check` from 0.88.0 as the
+   Expect `rustbgpd:0.88.0` with its digest, then `Version: 0.88.0`. prefixd
+   keeps running, reports failed reconciliations while the speaker is stopped,
+   and reconnects by itself. **Bare metal:** run `rustbgpd --check` from 0.88.0 as the
    daemon's user, install 0.88.0, start `rustbgpd`, expect `Version: 0.88.0`
    from `rbgp health`, and compare `prefixdctl speaker list-routes` and the
    rules on each router.
@@ -2121,7 +2135,10 @@ refused. The 0.88.0 Graceful Restart defect above applies again.
 ghcr.io/lance0/rustbgpd:0.88.0@sha256:2b89d0e71678d4d951f3aeca89b5de1ade7b6eba7b631a6d257dcf8121376231
 ```
 
-**FRR and blackholes:** with `soft-reconfiguration inbound` on the session, FRR
+**FRR and blackholes:** with Graceful Restart on the session, FRR 10.7.1 kept a
+blackhole while the speaker was away and dropped FlowSpec rules at once. It
+removed the blackhole at End-of-RIB, until prefixd added it again. With
+`soft-reconfiguration inbound` on the session, FRR
 ignores the withdrawal of a stale unicast route after a restart and keeps the
 route until End-of-RIB. rustbgpd's tests saw this with FRR 10.7.1. 0.90.0 does
 not change it. Leave that setting off if a removed blackhole must leave the
@@ -2130,7 +2147,8 @@ router promptly across a speaker restart. FlowSpec rules are not affected.
 ### Check speaker support and blackhole playbooks
 
 Keep rustbgpd at 0.88.0 or later throughout the controller's lifetime, including
-on reconnect. Stop prefixd before changing speakers. The controller checks the
+on reconnect. Stop prefixd before pointing it at another speaker or changing to a
+version that this guide does not name. The controller checks the
 minimum at startup and no longer probes VPN support on each operation.
 
 If you monitor `speaker.vpn_families` or the `blackhole_lease` capability,
