@@ -280,6 +280,9 @@ confirmation string also cover the return leg, shown as `destination: any` with
 its source host, ports, flags, peers and community. Editing a field invalidates
 that preview. Withdrawal returns traffic to ordinary routing, potentially exposing
 the victim to attack again; there is no automatic discard, blackhole or fallback.
+With [`reports_end`](../reference/configuration.md#open-attacks) on, the alert
+[`attack.unprotected`](alerting.md#open-attacks-without-a-rule) names an attack
+that is still open when its diversion ends.
 
 Viewers and Operators can open **Scrubbers** read-only to see profiles,
 diversions and per-peer export evidence; re-arm, preview, creation and
