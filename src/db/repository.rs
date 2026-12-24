@@ -4552,19 +4552,23 @@ impl RepositoryTrait for Repository {
                     Self::update_mitigation_on(&mut tx, m).await?;
                     let event_id = waiting_event.unwrap_or(m.last_event_id);
                     Self::record_ban_mitigation_on(&mut tx, event_id, m.mitigation_id).await?;
-                    if waiting_event.is_some() {
-                        // Last, after every lock wait. now() is from before them.
-                        let ended: bool = sqlx::query_scalar(
-                            "SELECT $1::timestamptz <= clock_timestamp()
-                                 OR EXISTS (SELECT 1 FROM safelist WHERE $2::inet && prefix::inet)",
-                        )
-                        .bind(current.expires_at.to_sqlx())
-                        .bind(&current.match_criteria.dst_prefix)
-                        .fetch_one(&mut *tx)
-                        .await?;
-                        if ended || current.deferred_by.is_some() {
-                            return Err(PrefixdError::BanAdmissionChanged);
-                        }
+                    // Last, after every lock wait. now() is from before them.
+                    let target = &current.match_criteria.dst_prefix;
+                    let (due, safelisted): (bool, bool) = sqlx::query_as(
+                        "SELECT $1::timestamptz <= clock_timestamp(),
+                             EXISTS (SELECT 1 FROM safelist WHERE $2::inet && prefix::inet)",
+                    )
+                    .bind(current.expires_at.to_sqlx())
+                    .bind(target)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if waiting_event.is_some()
+                        && (due || safelisted || current.deferred_by.is_some())
+                    {
+                        return Err(PrefixdError::BanAdmissionChanged);
+                    }
+                    if safelisted {
+                        return Err(crate::domain::extension_safelisted(target));
                     }
                     // A detector ban that clears a deferral audits it in the same
                     // transaction (ADR 036 §3).

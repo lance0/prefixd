@@ -116,13 +116,7 @@ impl Db {
                 let mut list = repo.safelist.lock().unwrap();
                 list.retain(|entry| entry.prefix != prefix);
                 if on {
-                    list.push(crate::db::SafelistEntry {
-                        prefix: prefix.into(),
-                        added_at: now(),
-                        added_by: "test".into(),
-                        reason: None,
-                        expires_at: None,
-                    });
+                    list.push(entry(prefix));
                 }
             }
             Self::Postgres(pool) => {
@@ -134,6 +128,16 @@ impl Db {
                 sqlx::query(sql).bind(prefix).execute(pool).await.unwrap();
             }
         }
+    }
+}
+
+fn entry(prefix: &str) -> crate::db::SafelistEntry {
+    crate::db::SafelistEntry {
+        prefix: prefix.into(),
+        added_at: now(),
+        added_by: "test".into(),
+        reason: None,
+        expires_at: None,
     }
 }
 

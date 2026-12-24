@@ -47,7 +47,7 @@ async fn renew(w: &World) -> usize {
 }
 
 /// The one event detail and its attack, as the API returns it.
-async fn detail(w: &World, id: &str) -> Value {
+pub(super) async fn detail(w: &World, id: &str) -> Value {
     let event_id = w.attack(id).await.unwrap().event_id;
     let (status, body) = w
         .call("GET", &format!("/v1/events/{event_id}"), Value::Null)

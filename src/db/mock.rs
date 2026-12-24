@@ -3742,12 +3742,12 @@ impl RepositoryTrait for MockRepository {
         #[cfg(test)]
         self.attempted_write();
         self.hold_automation_for(&expected.pop, actor)?;
+        let target = &expected.match_criteria.dst_prefix;
+        let safelisted = self.is_safelisted(target).await?;
         let ended = waiting_event.is_some()
             && (expected.expires_at <= Timestamp::now()
                 || expected.deferred_by.is_some()
-                || self
-                    .is_safelisted(&expected.match_criteria.dst_prefix)
-                    .await?);
+                || safelisted);
         let mut mitigations = self.mitigations.lock().unwrap();
         let withdrawals = self.withdrawals.lock().unwrap();
         let existing = mitigations
@@ -3761,6 +3761,9 @@ impl RepositoryTrait for MockRepository {
             request.mitigation_id == existing.mitigation_id && request.completed_at.is_none()
         }) {
             return Err(PrefixdError::BanAdmissionChanged);
+        }
+        if safelisted {
+            return Err(crate::domain::extension_safelisted(target));
         }
         let mut events = self.events.lock().unwrap();
         let mut audit = self.audit.lock().unwrap();
