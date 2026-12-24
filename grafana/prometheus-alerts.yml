@@ -573,7 +573,8 @@ groups:
   - name: prefixd-blackhole-export
     rules:
       - alert: PrefixdBlackholeNotExported
-        expr: prefixd_blackhole_unexported > 0
+        # Bridge a missed 30s pass and the one-minute read-error hold.
+        expr: max_over_time(prefixd_blackhole_unexported[2m]) > 0
         # Rides out brief pending export while sessions settle. Since rustbgpd
         # v0.81.0, prefixd's blackholes bypass restart selection deferral
         # (reason selection_deferred), so that reason is not expected here.
@@ -583,9 +584,9 @@ groups:
         annotations:
           summary: "Active blackhole exported to no peer"
           description: >-
-            {{ $value }} active blackhole(s) on {{ $labels.instance }} are
-            committed to no Established peer, reason {{ $labels.reason }}, so
-            no router is sent them.{{ if eq $labels.reason "export_policy" }}
+            In the last 2 minutes, up to {{ $value }} active blackhole(s) on
+            {{ $labels.instance }} were committed to no Established peer,
+            reason {{ $labels.reason }}.{{ if eq $labels.reason "export_policy" }}
             Export policy denies them toward every Established peer; check
             the speaker's export policy.{{ end }}{{ if eq $labels.reason "selection_deferred" }}
             The speaker holds them from selection after a restart, which
@@ -593,13 +594,12 @@ groups:
             check the speaker version.{{ end }} Health
             detail lists each blackhole under speaker.blackhole_exports.
 
-      # Replace a lost export verdict in the same evaluation. Standby
-      # controllers can still expose errors from their last active pass.
+      # Ignore an isolated failure. Standbys can expose the last active pass.
       - alert: PrefixdBlackholeExportUnknown
         expr: |
           prefixd_blackhole_export_read_errors > 0
           and on (job, instance, fence_domain) (prefixd_controller_fence_active == 1)
-        for: 0m
+        for: 1m
         labels:
           severity: warning
         annotations:

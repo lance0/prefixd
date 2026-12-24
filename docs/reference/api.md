@@ -6967,8 +6967,8 @@ A retained warning cannot keep the blackhole alert firing. Read-error gauges
 continue to count attempted read failures;
 ownership loss alone does not invent a failed RPC. `committed` is Adj-RIB-Out state, not enforcement. The shipped
 [`PrefixdBlackholeNotExported`](../how-to/grafana.md#export-alerts) alert uses
-the reason gauge. `PrefixdBlackholeExportUnknown` uses the read-error gauge
-and fires immediately on the active controller.
+the two-minute maximum of the reason gauge. `PrefixdBlackholeExportUnknown`
+fires after one minute of read errors on the active controller.
 
 FlowSpec uses separate `prefixd_flowspec_export_peers{disposition}`,
 `prefixd_flowspec_unexported{reason}` and `prefixd_flowspec_export_read_errors`

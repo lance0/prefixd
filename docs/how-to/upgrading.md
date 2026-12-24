@@ -8,8 +8,11 @@ export failure. `observed_at` now dates successful reads only. Blackhole
 read failures degrade health with `blackhole_export_error` even after a
 committed read. Reload the [alert rules](grafana.md#export-alerts) and route
 `PrefixdBlackholeExportUnknown` alongside `PrefixdBlackholeNotExported`.
-The new warning fires immediately on the active controller. A failed read
-can clear the five-minute warning without proving recovery.
+The new warning fires after 1 minute of read errors on the active controller
+and clears as soon as Prometheus evaluates a clean sample. The five-minute
+warning now uses the peak count over the last 2 minutes. This bridges a
+failed pass but delays clearing until 2 minutes after the last positive
+sample. A cleared warning alone does not prove recovery.
 
 An isolated export read failure does not open an operations incident or
 interrupt a recovery hold. The evaluator uses peer-session reads and the
