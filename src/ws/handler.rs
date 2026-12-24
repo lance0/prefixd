@@ -17,6 +17,21 @@ use crate::config::AuthMode;
 
 /// WebSocket endpoint handler
 /// Requires authenticated session (cookie-based) unless auth_mode is none
+#[utoipa::path(
+    get,
+    path = "/v1/ws/feed",
+    tag = "websocket",
+    responses(
+        (
+            status = 101,
+            description = "Switching protocols. Each text frame is one JSON object shaped by `WsMessage`, whose `type` field selects the variant and its fields."
+        ),
+        (
+            status = 401,
+            description = "Not authenticated; a signed-in session is required unless authentication is disabled"
+        )
+    )
+)]
 pub async fn ws_handler(
     ws: WebSocketUpgrade,
     auth_session: AuthSession,
