@@ -296,10 +296,11 @@ The model cannot check these. They add to the bars of slice 2 in the ADR.
 - A renewal writes the deadline and `updated_at` together, without a speaker call or an
   audit entry. Tests cover a late COMMIT against a waiting expiry, and an unknown lease
   bound.
-- Renewal runs after expiry whatever its result and while expiry is paused; only a
-  lost turn or fence stops both. A failed renewal backs off 10 seconds from its end
-  across ticks and passes, and a rule skipped by `FOR UPDATE SKIP LOCKED` is tried on
-  the next tick.
+- Renewal runs independently of expiry. Selection takes no lifecycle lock.
+  A nonempty selection queues for the lock, then rereads the selected rules
+  before committing in batches. Each check, successful or not, is followed by
+  a one-second pause. A busy row skipped by `FOR UPDATE SKIP LOCKED` can be
+  selected again on the next check.
 
 ### Measured runs
 

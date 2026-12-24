@@ -3,52 +3,33 @@
 use super::*;
 use crate::domain::{RENEWAL_ATTEMPT_MS, RenewalBatch, RenewalPolicy};
 
-macro_rules! due_rules_sql {
-    () => {
-        concat!("SELECT m.mitigation_id FROM mitigations m
-                 WHERE m.pop = $1 AND m.origin_mode = $2 AND m.action_type IN ('police','discard')
-                   AND m.deferred_unban_operation_id IS NULL AND m.policy_decision IS NOT NULL
-                   AND m.withdrawn_at IS NULL AND m.expires_at <= t + $3 * interval '1 millisecond'
-                   AND ", live_rule_sql!("t"))
-    };
-}
-
 impl Repository {
-    pub(super) async fn probe_renewal(
-        &self,
-        settings: &crate::config::Settings,
-        window: jiff::SignedDuration,
-    ) -> Result<bool> {
-        let mut db = self.bounded_read_connection().await?;
-        Ok(sqlx::query_scalar(concat!(
-            "WITH timing AS MATERIALIZED (SELECT clock_timestamp() AS t)
-             SELECT EXISTS(",
-            due_rules_sql!(),
-            ") FROM timing"
-        ))
-        .bind(&settings.pop)
-        .bind(settings.mode.as_str())
-        .bind(window.as_millis() as f64)
-        .fetch_one(&mut *db)
-        .await?)
-    }
-
     pub(super) async fn read_renewal_bans(
         &self,
         settings: &crate::config::Settings,
-        window: jiff::SignedDuration,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
     ) -> Result<(Timestamp, Vec<AttackEvent>)> {
         let mut db = self.bounded_read_connection().await?;
-        // A separate statement keeps even the events table lock off idle ticks.
+        // A missing action/rate has no window. Keep odd TTL half seconds.
         let (now, ids): (jiff_sqlx::Timestamp, Vec<Uuid>) = sqlx::query_as(concat!(
             "WITH timing AS MATERIALIZED (SELECT clock_timestamp() AS t)
-             SELECT t, ARRAY(",
-            due_rules_sql!(),
-            ") FROM timing"
+             SELECT t, ARRAY(SELECT m.mitigation_id FROM mitigations m
+                 WHERE m.pop = $1 AND m.origin_mode = $2
+                   AND ($5::uuid[] IS NULL OR m.mitigation_id = ANY($5))
+                   AND m.deferred_unban_operation_id IS NULL AND m.policy_decision IS NOT NULL
+                   AND m.withdrawn_at IS NULL AND m.expires_at <= t + interval '0.5 second' *
+                     CASE m.action_type
+                       WHEN 'police' THEN ($3::jsonb ->> (m.action_params_json::jsonb ->> 'rate_bps'))::float8
+                       WHEN 'discard' THEN $4::float8
+                     END
+                   AND ", live_rule_sql!("t"), ") FROM timing"
         ))
         .bind(&settings.pop)
         .bind(settings.mode.as_str())
-        .bind(window.as_millis() as f64)
+        .bind(sqlx::types::Json(&windows.police))
+        .bind(windows.discard.map(f64::from))
+        .bind(selected)
         .fetch_one(&mut *db)
         .await?;
         let now = now.to_jiff();
@@ -72,13 +53,14 @@ impl Repository {
                     e.ban_admission_pop, e.attack_mode
              FROM events e WHERE e.ban_admission_pop = $1 AND e.attack_mode = $2
                AND e.action = 'ban' AND e.outcome IN ('mitigated','extended','dry_run')
-               AND e.outcome_mitigation_ids && $4 AND ",
+               AND e.outcome_mitigation_ids && $4 AND e.source = ANY($5) AND ",
             open_attack_sql!("$3")
         ))
         .bind(&settings.pop)
         .bind(settings.mode.as_str())
         .bind((now - crate::domain::AttackPolicy::max_age(settings)).to_sqlx())
         .bind(&ids)
+        .bind(&windows.sources)
         .fetch_all(&mut *db)
         .await?;
         Ok((now, events))
@@ -132,12 +114,6 @@ impl Repository {
         let rows = {
             let policy = RenewalPolicy::read(batch.state).await;
             batch.ensure()?;
-            // The step may have shortened during the row wait. Use the
-            // preliminary database sample only to skip work, never to grant.
-            let Some(window) = policy.window() else {
-                return Ok(Vec::new());
-            };
-            let cutoff = batch.sampled_at + window;
             let sources: Vec<_> = policy
                 .sources
                 .sources
@@ -149,13 +125,13 @@ impl Repository {
             let mut events = Vec::new();
             let mut steps = Vec::new();
             let mut prefixes = Vec::new();
-            for candidate in &batch.rules {
+            for candidate in batch.rules {
                 let m = candidate.rule;
                 let Ok(i) = locked.binary_search_by_key(&m.mitigation_id, |row| row.mitigation_id)
                 else {
                     continue;
                 };
-                if &locked[i] != m || m.expires_at > cutoff {
+                if &locked[i] != m {
                     continue;
                 }
                 for ban in &candidate.bans {

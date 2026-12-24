@@ -85,6 +85,86 @@ async fn three_thirty_second_deletes_do_not_starve_a_live_renewal() {
     assert!(live.is_active() && live.expires_at > w.clock.now());
 }
 
+/// Between two 30 s speaker deletes, renewal gets one lifecycle turn. The
+/// unlocked selection keeps up to 500 due rules, and the chunks commit under
+/// that one lock acquisition instead of yielding a turn per hundred rules.
+#[tokio::test(start_paused = true)]
+async fn one_turn_between_two_thirty_second_deletes_renews_three_hundred_rules() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let repo = Arc::new(MockRepository::new());
+    use super::renewal_load::{all_rules, controller_on, seed_mock};
+    let w = controller_on(&Db::Mock(repo.clone()), 120).await;
+    seed_mock(&repo, &w, 502, 120).await;
+    let start = w.clock.now();
+    let rules = all_rules(&w, 502).await;
+    assert_eq!(rules.len(), 502);
+    for mut old in rules.into_iter().take(2) {
+        old.expires_at = start;
+        repo.update_mitigation(&old).await.unwrap();
+    }
+    let first_deadline = start + SignedDuration::from_secs(60);
+
+    let reconciler = scheduler(&w);
+    let pass = reconciler.expire_mitigations();
+    tokio::pin!(pass);
+    let renewals = run_attack_renewals(w.state.clone());
+    tokio::pin!(renewals);
+
+    w.speaker.mute_flowspec_deletes.store(true, SeqCst);
+    assert!(futures_util::poll!(pass.as_mut()).is_pending());
+    assert_eq!(w.speaker.all_deletes(), 1);
+    // Renewal selects outside the lifecycle lock and waits behind the delete.
+    assert!(futures_util::poll!(renewals.as_mut()).is_pending());
+    assert!(
+        all_rules(&w, 502)
+            .await
+            .iter()
+            .all(|r| r.expires_at <= first_deadline)
+    );
+
+    w.clock.advance(SignedDuration::from_secs(30));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    // The delete times out and the pass queues for the lock behind renewal.
+    assert!(futures_util::poll!(pass.as_mut()).is_pending());
+    assert_eq!(w.speaker.all_deletes(), 1);
+    // One renewal turn covers more than one chunk and keeps the lock to the
+    // end, so the second delete cannot start between its chunks.
+    assert!(futures_util::poll!(renewals.as_mut()).is_pending());
+    let between = all_rules(&w, 502)
+        .await
+        .iter()
+        .filter(|r| r.expires_at > first_deadline)
+        .count();
+    println!("{between} renewed between two unanswered deletes");
+    assert!(
+        between >= 300,
+        "only {between} rules renewed in the turn between two deletes"
+    );
+    assert_eq!(w.speaker.all_deletes(), 1);
+    assert!(futures_util::poll!(pass.as_mut()).is_pending());
+    assert_eq!(w.speaker.all_deletes(), 2);
+
+    w.clock.advance(SignedDuration::from_secs(30));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    assert!(pass.await.is_err());
+    assert_eq!(w.speaker.all_deletes(), 2);
+    assert_eq!(
+        w.state.repo.pending_withdrawals(None).await.unwrap().len(),
+        2
+    );
+    assert_eq!(
+        all_rules(&w, 502)
+            .await
+            .iter()
+            .filter(|r| r.expires_at > w.clock.now())
+            .count(),
+        between
+    );
+
+    w.state.trigger_shutdown();
+    assert!(futures_util::poll!(renewals.as_mut()).is_ready());
+}
+
 /// A FlowSpec inventory read stalled for 90 s must not hold back renewal.
 #[tokio::test(start_paused = true)]
 async fn a_ninety_second_inventory_read_does_not_starve_a_live_renewal() {
@@ -167,8 +247,8 @@ async fn ban_withdrawal_and_repair_take_turns_before_the_next_stalled_attempt() 
     *repo.after_attack_read.lock().unwrap() = Some(first.clone());
     let renewals = run_attack_renewals(w.state.clone());
     tokio::pin!(renewals);
-    // Preflight is lock-free; the fresh bans read under the lifecycle lock
-    // reaches the seeded pause.
+    // Preliminary selection is lock-free; the fresh bans read under the
+    // lifecycle lock reaches the seeded pause.
     assert!(futures_util::poll!(renewals.as_mut()).is_pending());
     assert!(repo.after_attack_read.lock().unwrap().is_none());
 

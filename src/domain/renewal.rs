@@ -20,20 +20,67 @@ use crate::state::ConfigVersion;
 /// 500 ms for connection release, leaving up to one second for the work.
 pub(crate) const RENEWAL_ATTEMPT_MS: i32 = 1_500;
 
-const LIMIT: usize = 100;
+const LIMIT: usize = 500;
 
-/// Only the initial step runs. A multi-rule step shares one TTL and cannot
-/// contain a blackhole. Preserve half seconds for odd TTLs.
-pub(crate) fn renewal_window(books: &Playbooks) -> Option<SignedDuration> {
-    books
-        .playbooks
-        .iter()
-        .filter(|book| !book.is_observing())
-        .filter_map(|book| book.steps.first())
-        .filter(|step| step.action != Some(PlaybookAction::Blackhole))
-        .map(|step| step.ttl_seconds)
-        .max()
-        .map(|ttl| SignedDuration::from_millis(i64::from(ttl) * 500))
+/// Upper bounds for scheduling, never authority to renew. Keys are the
+/// stored rates, including the shares of a split destination-port rule.
+#[derive(Default)]
+pub struct RenewalWindows {
+    pub(crate) police: HashMap<u64, u32>,
+    pub(crate) discard: Option<u32>,
+    pub(crate) sources: Vec<String>,
+}
+
+impl RenewalWindows {
+    pub(crate) fn new(books: &Playbooks, max_ports: usize, sources: Vec<String>) -> Self {
+        let mut windows = Self {
+            sources,
+            ..Self::default()
+        };
+        for step in books
+            .playbooks
+            .iter()
+            .filter(|b| !b.is_observing())
+            .filter_map(|b| b.steps.first())
+        {
+            let mut include = |action, rate| match (action, rate) {
+                (PlaybookAction::Discard, None) => {
+                    windows.discard = windows.discard.max(Some(step.ttl_seconds));
+                }
+                (PlaybookAction::Police, Some(rate)) => {
+                    let ttl = windows.police.entry(rate).or_default();
+                    *ttl = (*ttl).max(step.ttl_seconds);
+                }
+                _ => {}
+            };
+            if let Some(action) = step.action {
+                include(action, step.rate_bps);
+                // With a zero port cap only an unsplit wildcard can pass.
+                if max_ports > 0
+                    && let Some(rate) = step.rate_bps
+                {
+                    for count in 2..=crate::policy::MAX_DETECTOR_DESTINATIONS.div_ceil(max_ports) {
+                        include(action, Some(crate::policy::police_share(rate, count)));
+                    }
+                }
+            }
+            for rule in &step.rules {
+                include(rule.action, rule.rate_bps);
+            }
+        }
+        windows
+    }
+
+    pub(crate) fn due(&self, m: &Mitigation, now: Timestamp) -> bool {
+        let ttl = match (m.action_type, m.action_params.rate_bps) {
+            (ActionType::Police, Some(rate)) => self.police.get(&rate).copied(),
+            (ActionType::Discard, None) => self.discard,
+            _ => None,
+        };
+        ttl.is_some_and(|ttl| {
+            m.expires_at - now <= SignedDuration::from_millis(i64::from(ttl) * 500)
+        })
+    }
 }
 
 /// The successful, immutable reports read before the row locks. A newly
@@ -48,8 +95,7 @@ pub struct RenewalBatch<'a> {
     pub(crate) state: &'a AppState,
     pub(crate) turn: &'a Turn,
     pub(crate) deadline: Instant,
-    pub(crate) sampled_at: Timestamp,
-    pub(crate) rules: Vec<RenewalRule<'a>>,
+    pub(crate) rules: &'a [RenewalRule<'a>],
 }
 
 impl RenewalBatch<'_> {
@@ -68,7 +114,7 @@ impl RenewalBatch<'_> {
 /// Keep the same snapshot through the decision statement, not through COMMIT.
 pub(crate) struct RenewalPolicy<'a> {
     settings: &'a Settings,
-    books: RwLockReadGuard<'a, ConfigVersion<Playbooks>>,
+    _books: RwLockReadGuard<'a, ConfigVersion<Playbooks>>,
     pub sources: RwLockReadGuard<'a, ConfigVersion<CorrelationConfig>>,
     inventory: RwLockReadGuard<'a, Inventory>,
     engine: PolicyEngine,
@@ -82,15 +128,11 @@ impl<'a> RenewalPolicy<'a> {
         let engine = PolicyEngine::for_detector(books.value.clone().enforced(), &state.settings);
         Self {
             settings: &state.settings,
-            books,
+            _books: books,
             sources,
             inventory,
             engine,
         }
-    }
-
-    pub fn window(&self) -> Option<SignedDuration> {
-        renewal_window(&self.books)
     }
 
     /// Rebuild the ban, not the triggering event of the rule. The current
@@ -177,12 +219,6 @@ pub(crate) fn renewal_candidates<'a>(
     pending: &[WithdrawalRequest],
     safelist: &[crate::db::SafelistEntry],
 ) -> Result<Vec<RenewalRule<'a>>> {
-    // A reload may have shortened the longest step during the preliminary
-    // read. A longer step can bring additional rows into the next tick.
-    let Some(window) = policy.window() else {
-        return Ok(Vec::new());
-    };
-    let cutoff = now + window;
     let mut links: HashMap<Uuid, Vec<&AttackEvent>> = HashMap::new();
     for ban in events {
         for &id in &ban.outcome.outcome_mitigation_ids {
@@ -216,7 +252,6 @@ pub(crate) fn renewal_candidates<'a>(
             .or_insert(Some(id));
         if canonical_scope
             && rule.expires_at > now
-            && rule.expires_at <= cutoff
             && links.contains_key(&id)
             && !blocked.contains(&id)
             && rule.is_active()

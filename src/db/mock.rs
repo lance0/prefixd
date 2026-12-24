@@ -1975,24 +1975,18 @@ impl RepositoryTrait for MockRepository {
         Ok(())
     }
 
-    async fn has_due_renewal(
-        &self,
-        settings: &crate::config::Settings,
-        now: Timestamp,
-        window: jiff::SignedDuration,
-    ) -> Result<bool> {
-        self.with_due_ids(settings, now, window, |ids| ids.next().is_some())
-    }
-
     async fn renewal_bans(
         &self,
         settings: &crate::config::Settings,
         now: Timestamp,
-        window: jiff::SignedDuration,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
     ) -> Result<(Timestamp, Vec<AttackEvent>)> {
-        let bans = self.read_renewal_bans(settings, now, window)?;
+        let bans = self.read_renewal_bans(settings, now, windows, selected)?;
         #[cfg(test)]
-        pause_once(&self.after_attack_read).await;
+        if selected.is_some() {
+            pause_once(&self.after_attack_read).await;
+        }
         Ok(bans)
     }
 

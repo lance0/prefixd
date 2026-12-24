@@ -801,9 +801,11 @@ pass and pauses expiry ticks until the next normal pass; a failed save leaves
 that row for the next pass. Standby does not check.
 
 The active controller checks open-attack renewal independently of expiry and
-reconciliation. It waits one second after each check, even on failure. If a
-rule may be due, renewal waits its turn for the lifecycle mutex, then has
-1.5 seconds to reread and commit. A slow call holding the mutex can still
+reconciliation. It waits one second after each check, even on failure.
+Selection has three seconds outside the lifecycle mutex. Only a nonempty
+selection queues for the mutex. It warns once after ten seconds in the queue,
+then keeps waiting. Once inside, renewal has 1.5 seconds to reread and commit
+up to 500 rules in batches of 100. A slow call holding the mutex can still
 delay renewal. A database row locked by another writer waits until a later
 check; other rules can renew.
 

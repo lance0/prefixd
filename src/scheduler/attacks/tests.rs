@@ -24,6 +24,7 @@ mod renewal_boundaries;
 mod renewal_lease;
 mod renewal_load;
 mod renewal_races;
+mod renewal_selection;
 mod renewal_stalls;
 mod renewal_ticks;
 mod rules;

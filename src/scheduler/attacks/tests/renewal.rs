@@ -453,6 +453,8 @@ macro_rules! stores {
     };
 }
 
+pub(super) use stores;
+
 mod both {
     stores!(
         one_rule_lasts_1900_seconds_with_exactly_31_moves,

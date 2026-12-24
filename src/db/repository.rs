@@ -3208,22 +3208,14 @@ impl RepositoryTrait for Repository {
         .await
     }
 
-    async fn has_due_renewal(
-        &self,
-        settings: &crate::config::Settings,
-        _now: Timestamp,
-        window: jiff::SignedDuration,
-    ) -> Result<bool> {
-        self.probe_renewal(settings, window).await
-    }
-
     async fn renewal_bans(
         &self,
         settings: &crate::config::Settings,
         _now: Timestamp,
-        window: jiff::SignedDuration,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
     ) -> Result<(Timestamp, Vec<AttackEvent>)> {
-        self.read_renewal_bans(settings, window).await
+        self.read_renewal_bans(settings, windows, selected).await
     }
 
     async fn renew_rules(

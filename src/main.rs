@@ -375,22 +375,36 @@ async fn main() -> anyhow::Result<()> {
 
     let router = create_router(state.clone(), auth_layer);
 
-    // Check if TLS is configured
-    if let Some(tls_config) = &config.settings.http.tls {
-        start_tls_server(
-            &listen,
-            router,
-            tls_config,
-            config.settings.http.auth.mode == AuthMode::Mtls,
-            state,
-        )
-        .await?;
-    } else {
-        start_plain_server(&listen, router, state).await?;
-    }
-    tokio::try_join!(attacks, renewals)?;
+    let server = async {
+        if let Some(tls_config) = &config.settings.http.tls {
+            start_tls_server(
+                &listen,
+                router,
+                tls_config,
+                config.settings.http.auth.mode == AuthMode::Mtls,
+                state.clone(),
+            )
+            .await
+        } else {
+            start_plain_server(&listen, router, state.clone()).await
+        }
+    };
+    tokio::try_join!(
+        server,
+        supervise_renewals(renewals, || state.is_shutting_down())
+    )?;
+    attacks.await?;
     tracing::info!("graceful shutdown complete");
 
+    Ok(())
+}
+
+async fn supervise_renewals(
+    task: tokio::task::JoinHandle<()>,
+    shutting_down: impl FnOnce() -> bool,
+) -> anyhow::Result<()> {
+    task.await?;
+    anyhow::ensure!(shutting_down(), "open attack renewal stopped unexpectedly");
     Ok(())
 }
 
@@ -478,4 +492,24 @@ async fn shutdown_signal() {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
+}
+
+#[tokio::test]
+async fn renewal_failure_stops_a_running_server_but_shutdown_drains() {
+    for panic in [false, true] {
+        let task = tokio::spawn(async move {
+            assert!(!panic, "injected renewal panic");
+        });
+        let server = std::future::pending::<anyhow::Result<()>>();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            tokio::try_join!(server, supervise_renewals(task, || false))
+        })
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(result.is::<tokio::task::JoinError>(), panic);
+    }
+    supervise_renewals(tokio::spawn(async {}), || true)
+        .await
+        .unwrap();
 }

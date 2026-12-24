@@ -89,7 +89,7 @@ fn select_destinations(mut ports: Vec<u16>) -> (Vec<u16>, Vec<u16>) {
 
 /// Divide before admission, never redistributing an unsuccessful share.
 /// Dividing by eight for the wire changes the exponent, not the significand.
-fn police_share(rate: u64, count: usize) -> u64 {
+pub(crate) fn police_share(rate: u64, count: usize) -> u64 {
     let share = rate / count as u64;
     let shift = (u64::BITS - share.leading_zeros()).saturating_sub(f32::MANTISSA_DIGITS);
     (share >> shift) << shift

@@ -4,15 +4,21 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::AppState;
-use crate::domain::{RenewalBatch, RenewalPolicy, renewal_candidates, renewal_window};
+use crate::domain::{
+    AttackEvent, Mitigation, RenewalBatch, RenewalPolicy, RenewalRule, RenewalWindows,
+    WithdrawalRequest, renewal_candidates,
+};
 use crate::error::{PrefixdError, Result};
 use crate::fence::Turn;
 use crate::observability::metrics;
 use crate::ws::WsMessage;
+use uuid::Uuid;
 
 #[cfg(test)]
 tokio::task_local! {
     pub(crate) static LOCK_HELD: std::cell::Cell<Option<Duration>>;
+    pub(crate) static SELECTION_TIME: std::cell::Cell<Option<Duration>>;
+    pub(crate) static AFTER_SELECTION: Arc<crate::db::MockPause>;
 }
 
 #[cfg(test)]
@@ -61,12 +67,7 @@ pub async fn run_attack_renewals(state: Arc<AppState>) {
 
 pub(crate) async fn renew_due(state: &AppState, turn: &Turn) -> Result<usize> {
     match attempt(state, turn).await {
-        Ok(n) => {
-            if n != 0 {
-                metrics::ATTACK_RULES_RENEWED.inc_by(n as f64);
-            }
-            Ok(n)
-        }
+        Ok(n) => Ok(n),
         Err(PrefixdError::AutomationPaused) => Ok(0),
         Err(error) => {
             metrics::ATTACK_RENEWAL_FAILURES.inc();
@@ -75,22 +76,102 @@ pub(crate) async fn renew_due(state: &AppState, turn: &Turn) -> Result<usize> {
     }
 }
 
-async fn probe(state: &AppState, deadline: Instant) -> Result<bool> {
-    {
-        let sources = state.correlation_config.read().await;
-        if !sources.sources.keys().any(|s| sources.reports_end(s)) {
-            return Ok(false);
+struct Inputs {
+    now: jiff::Timestamp,
+    bans: Vec<AttackEvent>,
+    active: Vec<Mitigation>,
+    pending: Vec<WithdrawalRequest>,
+    safelist: Vec<crate::db::SafelistEntry>,
+}
+
+impl Inputs {
+    async fn read(
+        state: &AppState,
+        deadline: Instant,
+        selected: Option<&[Uuid]>,
+    ) -> Result<Option<Self>> {
+        let settings = &state.settings;
+        let sources: Vec<_> = {
+            let config = state.correlation_config.read().await;
+            config
+                .sources
+                .keys()
+                .filter(|s| config.reports_end(s))
+                .cloned()
+                .collect()
+        };
+        if sources.is_empty() {
+            return Ok(None);
         }
+        let windows = RenewalWindows::new(
+            &*state.playbooks.read().await,
+            settings.guardrails.max_ports,
+            sources,
+        );
+        if windows.police.is_empty() && windows.discard.is_none() {
+            return Ok(None);
+        }
+        let repo = state.repo.clone().for_bounded_reads(deadline)?;
+        let (now, mut bans) = repo
+            .renewal_bans(settings, state.clock.now(), &windows, selected)
+            .await?;
+        if bans.is_empty() {
+            return Ok(None);
+        }
+        if let Some(ids) = selected {
+            // A selected ban can also link a sibling outside this turn.
+            for ban in &mut bans {
+                ban.outcome
+                    .outcome_mitigation_ids
+                    .retain(|id| ids.binary_search(id).is_ok());
+            }
+        }
+        let pop = Some(settings.pop.as_str());
+        // Ownership conflicts include non-candidates and pending deletes.
+        let (pending, active, safelist, control) = tokio::try_join!(
+            repo.pending_withdrawals(pop),
+            repo.active_mitigation_inventory(pop),
+            repo.list_safelist(),
+            repo.automation_control(&settings.pop)
+        )?;
+        if control.paused {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            now,
+            bans,
+            active,
+            pending,
+            safelist,
+        }))
     }
-    let Some(window) = renewal_window(&*state.playbooks.read().await) else {
-        return Ok(false);
+
+    async fn candidates(&self, state: &AppState) -> Result<Vec<RenewalRule<'_>>> {
+        let policy = RenewalPolicy::read(state).await;
+        renewal_candidates(
+            state,
+            &policy,
+            self.now,
+            &self.bans,
+            &self.active,
+            &self.pending,
+            &self.safelist,
+        )
+    }
+}
+
+async fn select_ids(state: &AppState, deadline: Instant) -> Result<Vec<Uuid>> {
+    let Some(inputs) = Inputs::read(state, deadline, None).await? else {
+        return Ok(Vec::new());
     };
-    state
-        .repo
-        .clone()
-        .for_bounded_reads(deadline)?
-        .has_due_renewal(&state.settings, state.clock.now(), window)
-        .await
+    let mut ids: Vec<_> = inputs
+        .candidates(state)
+        .await?
+        .into_iter()
+        .map(|r| r.rule.mitigation_id)
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
 }
 
 async fn attempt(state: &AppState, turn: &Turn) -> Result<usize> {
@@ -99,36 +180,60 @@ async fn attempt(state: &AppState, turn: &Turn) -> Result<usize> {
     if state.is_shutting_down() {
         return Ok(0);
     }
-    // Only the hint is timed here. Preserve our place in the fair queue
-    // even if a speaker mutation takes longer than the database budget.
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + Duration::from_secs(3);
     let lost = turn.lost();
     tokio::pin!(lost);
-    tokio::select! {
+    #[cfg(test)]
+    let started = std::time::Instant::now();
+    let ids = tokio::select! {
         biased;
         _ = shutdown.recv() => return Ok(0),
         _ = &mut lost => return Ok(0),
-        hint = tokio::time::timeout_at(deadline, probe(state, deadline)) => {
-            if !hint.map_err(|_| PrefixdError::DatabaseBudgetExceeded)?? {
-                return Ok(0);
+        ids = tokio::time::timeout_at(deadline, select_ids(state, deadline)) =>
+            ids.map_err(|_| PrefixdError::DatabaseBudgetExceeded)??,
+    };
+    #[cfg(test)]
+    let _ = SELECTION_TIME.try_with(|time| time.set(Some(started.elapsed())));
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    #[cfg(test)]
+    if let Ok(pause) = AFTER_SELECTION.try_with(Arc::clone) {
+        pause.entered.notify_one();
+        pause.release.notified().await;
+    }
+    // Poll the same lock future after warning: dropping it forfeits our place.
+    let lock = state.mitigation_lock.lock();
+    tokio::pin!(lock);
+    let mut warned = false;
+    let _guard = loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.recv() => return Ok(0),
+            _ = &mut lost => return Ok(0),
+            guard = &mut lock => break guard,
+            _ = tokio::time::sleep(Duration::from_secs(10)), if !warned => {
+                warned = true;
+                tracing::warn!("open attack renewal waiting for lifecycle lock for ten seconds");
             }
         }
-    }
-    let _guard = tokio::select! {
-        biased;
-        _ = shutdown.recv() => return Ok(0),
-        _ = &mut lost => return Ok(0),
-        guard = state.mitigation_lock.lock() => guard,
     };
     #[cfg(test)]
     let _timer = LockTimer(std::time::Instant::now());
-    let deadline = Instant::now() + Duration::from_millis(crate::domain::RENEWAL_ATTEMPT_MS as u64);
-    tokio::time::timeout_at(deadline, renew_locked(state, turn, deadline))
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(crate::domain::RENEWAL_ATTEMPT_MS as u64);
+    tokio::time::timeout_at(deadline, renew_locked(state, turn, start, deadline, &ids))
         .await
         .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded))
 }
 
-async fn renew_locked(state: &AppState, turn: &Turn, deadline: Instant) -> Result<usize> {
+async fn renew_locked(
+    state: &AppState,
+    turn: &Turn,
+    start: Instant,
+    deadline: Instant,
+    ids: &[Uuid],
+) -> Result<usize> {
     turn.ensure_for(&state.fence)?;
     if let Some(binding) = state.verified_speaker_binding()?
         && let Some(lease) = &state.lease
@@ -136,53 +241,50 @@ async fn renew_locked(state: &AppState, turn: &Turn, deadline: Instant) -> Resul
     {
         return Err(crate::domain::binding_mismatch());
     }
-    let settings = &state.settings;
-    let Some(window) = renewal_window(&*state.playbooks.read().await) else {
+    let Some(inputs) = Inputs::read(state, deadline, Some(ids)).await? else {
         return Ok(0);
     };
-    let repo = state.repo.clone().for_bounded_reads(deadline)?;
-    let (now, bans) = repo
-        .renewal_bans(settings, state.clock.now(), window)
-        .await?;
-    if bans.is_empty() {
-        return Ok(0);
+    let rules = inputs.candidates(state).await?;
+    let mut total = 0;
+    for (index, chunk) in rules.chunks(100).enumerate() {
+        if index != 0 && start.elapsed() >= Duration::from_millis(500) {
+            break;
+        }
+        let batch = RenewalBatch {
+            state,
+            turn,
+            deadline,
+            rules: chunk,
+        };
+        batch.ensure()?;
+        let committed = state.repo.renew_rules(&batch).await?;
+        publish(state, turn, &committed);
+        total += committed.len();
     }
-    let pop = Some(settings.pop.as_str());
-    let pending = repo.pending_withdrawals(pop).await?;
-    let active = repo.active_mitigation_inventory(pop).await?;
-    let safelist = repo.list_safelist().await?;
-    let rules = {
-        let policy = RenewalPolicy::read(state).await;
-        renewal_candidates(state, &policy, now, &bans, &active, &pending, &safelist)?
-    };
-    if rules.is_empty() {
-        return Ok(0);
+    if total < rules.len() {
+        tracing::debug!(
+            selected = rules.len(),
+            renewed = total,
+            "not all renewal candidates were extended"
+        );
     }
-    let batch = RenewalBatch {
-        state,
-        turn,
-        deadline,
-        sampled_at: now,
-        rules,
-    };
-    batch.ensure()?;
-    let committed = state.repo.renew_rules(&batch).await?;
+    Ok(total)
+}
+
+fn publish(state: &AppState, turn: &Turn, committed: &[Mitigation]) {
     // No await between acknowledgement and publication. A lost COMMIT reply
     // raises nothing; the next successful leased inventory read can do that.
+    if committed.is_empty() {
+        return;
+    }
+    metrics::ATTACK_RULES_RENEWED.inc_by(committed.len() as f64);
     if let Some(lease) = &state.lease {
-        for m in &committed {
+        for m in committed {
             lease.observe_leased_write(m);
         }
     }
-    if committed.len() < batch.rules.len() {
-        tracing::debug!(
-            selected = batch.rules.len(),
-            renewed = committed.len(),
-            "renewal candidates changed before the decision"
-        );
-    }
     if state.ws_broadcast.receiver_count() != 0 {
-        for m in &committed {
+        for m in committed {
             if turn.ensure().is_err() {
                 break;
             }
@@ -191,5 +293,4 @@ async fn renew_locked(state: &AppState, turn: &Turn, deadline: Instant) -> Resul
             });
         }
     }
-    Ok(committed.len())
 }

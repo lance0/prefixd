@@ -349,19 +349,24 @@ and a backlog of withdrawals cannot block this task for a whole pass. Expiry
 and renewal can run in either order. Neither a rule past its deadline nor one
 with a pending withdrawal can be renewed.
 
-An idle check looks for a due rule without taking the lifecycle lock or
-reading events. If it finds one, renewal queues for the lock behind the current
-holder and earlier waiters. Loss of the turn or shutdown cancels the wait.
-Once inside, it has a fresh 1.5 seconds to reread the rules and their holders,
-check policy and commit, including 500 ms reserved for database connection
-release. The lock wait is not a failure. A single slow speaker call holding
-the lock can still cost a short rule its renewal window.
+Selection has three seconds outside the lifecycle lock. It checks the longest
+enforced first-step TTL for each action and rate, including split police rates.
+If no rule is in its half-window, it reads no bans. If none can renew, it
+takes no lifecycle lock. Otherwise it queues behind the current holder and
+earlier waiters. After ten seconds it warns once without losing its place.
+Loss of the turn or shutdown cancels the wait.
 
-**Load.** A transaction selects up to 100 eligible rules, earliest deadline
-first. `FOR UPDATE SKIP LOCKED` leaves a busy row for the next check without
-holding up the others. The supported load is 1,000 renewable rules per POP at
-60 seconds or more, or 500 at 30 seconds. Those cohorts need ten and five
-successful checks respectively within their half-TTL windows.
+**Load.** Selection keeps up to 500 rules, earliest deadline first. Only
+their IDs cross the wait. Under the lock, renewal rereads their links, checks
+ownership against the whole POP and evaluates policy again. It has 1.5 seconds
+including 500 ms reserved for database connection release. Each transaction
+takes up to 100 rules. Another starts only while less than 500 ms have passed
+since lock acquisition. `FOR UPDATE SKIP LOCKED` leaves busy rows for a later
+check. Each acknowledged batch updates the lease bound immediately.
+
+The supported load is 1,000 renewable rules per POP at 60 seconds or more,
+or 500 at 30 seconds. A slow lock holder or a backlog beyond what one turn
+can commit may still cost a short rule its renewal window.
 
 ### 6. Two attacks on one rule
 

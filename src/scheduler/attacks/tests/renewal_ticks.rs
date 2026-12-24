@@ -404,11 +404,12 @@ playbooks:
 }
 
 #[tokio::test]
-async fn an_idle_probe_finishes_even_while_a_ban_holds_the_lock() {
-    // The longest step in this fixture is 300s. Its own new rules are
-    // outside the 150s coarse window, unlike the 120s flood rule.
-    let w = World::new(&Db::mock(), |_| {});
-    assert_eq!(w.event(pair("idle")).await.0, StatusCode::ACCEPTED);
+async fn an_idle_selection_finishes_even_while_a_ban_holds_the_lock() {
+    let repo = Arc::new(MockRepository::new());
+    let w = World::new(&Db::Mock(repo.clone()), |_| {});
+    assert_eq!(w.event(ban("idle")).await.0, StatusCode::ACCEPTED);
+    // The unrelated 300s step must not cause even a ban read.
+    repo.fail_attack_reads.store(true, SeqCst);
     let _guard = w.state.mitigation_lock.lock().await;
     let turn = w.turn();
     let idle = crate::scheduler::renewal::renew_due(&w.state, &turn);
@@ -420,7 +421,7 @@ async fn an_idle_probe_finishes_even_while_a_ban_holds_the_lock() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stuck_probe_has_its_own_deadline_and_holds_no_lifecycle_lock() {
+async fn a_stuck_selection_has_its_own_deadline_and_holds_no_lifecycle_lock() {
     use crate::observability::metrics::{ATTACK_RENEWAL_FAILURES, METRICS_TEST_LOCK};
     let _metrics = METRICS_TEST_LOCK.lock().await;
     let w = World::new(&Db::mock(), |_| {});
@@ -432,6 +433,9 @@ async fn a_stuck_probe_has_its_own_deadline_and_holds_no_lifecycle_lock() {
     tokio::pin!(run);
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     assert!(w.state.mitigation_lock.try_lock().is_ok());
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    assert_eq!(ATTACK_RENEWAL_FAILURES.get(), failures);
     tokio::time::advance(Duration::from_secs(1)).await;
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     assert_eq!(ATTACK_RENEWAL_FAILURES.get(), failures + 1.0);
@@ -470,16 +474,61 @@ async fn a_long_queue_wait_is_not_a_failed_attempt_and_uses_fresh_time() {
     assert!(futures_util::poll!(run.as_mut()).is_pending());
     assert_eq!(ATTACK_RENEWAL_FAILURES.get(), failures);
     assert!(!logs.text().contains("open attack renewal failed"));
+    assert!(!logs.text().contains("waiting for lifecycle lock"));
     let rules = w.rules().await;
     assert_eq!(rules.len(), 2);
-    for rule in rules {
-        assert_eq!(
-            rule.expires_at,
-            w.clock.now() + SignedDuration::from_secs(120)
-        );
-    }
+    assert_eq!(
+        rules[0].expires_at,
+        w.clock.now() + SignedDuration::from_secs(120)
+    );
+    // Newly due IDs wait for the next selection.
+    assert_eq!(
+        rules[1].expires_at,
+        w.clock.now() + SignedDuration::from_secs(60)
+    );
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(futures_util::poll!(run.as_mut()).is_pending());
+    assert_eq!(
+        w.rules().await[1].expires_at,
+        w.clock.now() + SignedDuration::from_secs(120)
+    );
     w.state.trigger_shutdown();
     assert!(futures_util::poll!(run.as_mut()).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_warns_once_at_ten_seconds_without_losing_its_place() {
+    use crate::test_support::{CapturedLogs, capture};
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let logs = CapturedLogs::default();
+    let _capture = capture(tracing_subscriber::fmt().with_writer(logs.clone()).finish());
+    let w = World::new(&Db::mock(), |_| {});
+    assert_eq!(w.event(ban("slow")).await.0, StatusCode::ACCEPTED);
+    w.advance(60);
+    let guard = w.state.mitigation_lock.lock().await;
+    let turn = w.turn();
+    let renewal = crate::scheduler::renewal::renew_due(&w.state, &turn);
+    let next = w.state.mitigation_lock.lock();
+    tokio::pin!(renewal, next);
+    assert!(futures_util::poll!(renewal.as_mut()).is_pending());
+    assert!(futures_util::poll!(next.as_mut()).is_pending());
+    for (seconds, count) in [(9, 0), (1, 1), (11, 1)] {
+        w.advance(seconds);
+        tokio::time::advance(Duration::from_secs(seconds as u64)).await;
+        assert!(futures_util::poll!(renewal.as_mut()).is_pending());
+        assert_eq!(
+            logs.text().matches("waiting for lifecycle lock").count(),
+            count
+        );
+    }
+    drop(guard);
+    assert!(matches!(
+        futures_util::poll!(renewal.as_mut()),
+        std::task::Poll::Ready(Ok(1))
+    ));
+    assert!(futures_util::poll!(next.as_mut()).is_ready());
 }
 
 #[tokio::test(start_paused = true)]
@@ -612,16 +661,25 @@ async fn the_pause_starts_after_timeout_not_before_the_check() {
 
 #[test]
 fn the_window_uses_only_enforced_initial_flowspec_steps() {
-    use crate::domain::renewal_window;
+    let windows = |books: &Playbooks| crate::domain::RenewalWindows::new(books, 5, Vec::new());
     let mut books = Playbooks::from_yaml(PLAYBOOKS).unwrap();
-    assert_eq!(renewal_window(&books), Some(SignedDuration::from_secs(150)));
+    let mixed = windows(&books);
+    assert_eq!(mixed.discard, Some(300));
+    assert_eq!(mixed.police[&20_000_000], 300);
+    assert_eq!(mixed.police[&5_000_000], 120);
+    assert_eq!(mixed.police[&2_500_000], 120);
+    let wildcard = crate::domain::RenewalWindows::new(&books, 0, Vec::new());
+    assert_eq!(wildcard.police[&5_000_000], 120);
+    assert!(!wildcard.police.contains_key(&2_500_000));
+    assert!(!mixed.police.contains_key(&10_000_000));
     let later = books.playbooks.pop().unwrap().steps.remove(0);
     books.playbooks[0].steps.push(later);
     books.playbooks[0].steps[0].ttl_seconds = 121;
-    assert_eq!(
-        renewal_window(&books),
-        Some(SignedDuration::from_millis(60_500))
-    );
+    let mut second = books.playbooks[0].clone();
+    second.steps[0].ttl_seconds = 60;
+    books.playbooks.push(second);
+    assert_eq!(windows(&books).police[&5_000_000], 121);
+    assert_eq!(windows(&books).discard, None);
     let off = Playbooks::from_yaml(
         "
 playbooks:
@@ -635,7 +693,8 @@ playbooks:
 ",
     )
     .unwrap();
-    assert_eq!(renewal_window(&off), None);
+    assert!(windows(&off).police.is_empty());
+    assert_eq!(windows(&off).discard, None);
 }
 
 #[tokio::test]
