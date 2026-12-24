@@ -10,11 +10,12 @@ import { useCorrelationConfig } from "@/hooks/use-api"
 import { useReloadBoundary } from "@/hooks/use-config-draft"
 import {
   formatRoutingScope, previewEvent, requestOutcomeUnknown, serverErrors,
-  type ConfigPlaybooksResponse, type EventPreview, type PreviewAttempt, type PreviewPolicy, type PreviewRule, type SampleBan,
+  type AttackVector, type ConfigPlaybooksResponse, type EventPreview, type PreviewAttempt, type PreviewPolicy,
+  type PreviewRule, type SampleBan,
 } from "@/lib/api"
 import { formatConfidence } from "@/lib/confidence"
 import { detectorSources } from "@/lib/detector-sources"
-import { VECTORS } from "@/lib/playbook-mode"
+import { isAttackVector, VECTORS } from "@/lib/playbook-mode"
 import { secondsWords, thenWords } from "@/lib/playbook-words"
 import { vectorName } from "@/lib/rule-row"
 import { PanelFrame, type PanelProps } from "./details"
@@ -36,7 +37,10 @@ interface Outcome {
   stale: boolean
 }
 
-const EMPTY = { source: "", victim_ip: "", vector: "udp_flood", bps: "", pps: "", confidence: "", top_dst_ports: "", top_src_ports: "" }
+const EMPTY = {
+  source: "", victim_ip: "", vector: "udp_flood" as AttackVector, bps: "", pps: "", confidence: "",
+  top_dst_ports: "", top_src_ports: "",
+}
 
 type SampleText = typeof EMPTY
 
@@ -209,7 +213,9 @@ export function PlaybookTestPanel({ test, ...props }: PanelProps & { test: Playb
             {detectorSources(correlation?.config).matchSources.map((source) => <option key={source} value={source} />)}
           </datalist>
           <Field id={`${id}-vector`} label="Attack">
-            <NativeSelect id={`${id}-vector`} className="w-full" value={text.vector} onChange={(event) => edit({ vector: event.target.value })}>
+            <NativeSelect id={`${id}-vector`} className="w-full" value={text.vector} onChange={(event) => {
+              if (isAttackVector(event.target.value)) edit({ vector: event.target.value })
+            }}>
               {VECTORS.map((vector) => <NativeSelectOption key={vector} value={vector}>{vectorName(vector)}</NativeSelectOption>)}
             </NativeSelect>
           </Field>
@@ -253,6 +259,8 @@ function Verdict({ report, errors, stale }: Outcome) {
 }
 
 function headline({ policy, inventory }: EventPreview): ReactNode {
+  if (policy.status === "outgoing_only") return "This sample is an outgoing attack, so no playbook was tried."
+
   const attempt = policy.attempts.at(-1)
   const winner = attempt?.selected ? attempt.entries[attempt.selected - 1] : undefined
   const refused = policy.rules.filter((rule) => rule.check === "refused").length

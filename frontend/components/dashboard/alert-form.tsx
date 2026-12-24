@@ -11,7 +11,7 @@ import { destLabel, envOf, type DestType, type SecretField } from "@/lib/alert-d
 import { NEVER_SENT, NEWS, newsLabel, newsWords, otherNews } from "@/lib/alert-news"
 import type { AlertingDestination } from "@/lib/api"
 
-export interface DraftDestination extends AlertingDestination {
+export type DraftDestination = AlertingDestination & {
   _id: string
   // Position in the saved configuration, which a test runs and its results name.
   // Absent for one that was added in this draft: the saved configuration has no

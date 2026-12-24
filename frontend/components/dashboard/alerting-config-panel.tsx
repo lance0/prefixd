@@ -30,16 +30,16 @@ function newId(): string {
 }
 
 function emptyDest(type: DestType): DraftDestination {
-  const base: DraftDestination = { type, _id: newId() }
+  const base = { _id: newId() }
 
   switch (type) {
-    case "slack": return { ...base, webhook_url: "", channel: "" }
-    case "discord": return { ...base, webhook_url: "" }
-    case "teams": return { ...base, webhook_url: "" }
-    case "telegram": return { ...base, bot_token: "", chat_id: "" }
-    case "pagerduty": return { ...base, routing_key: "", events_url: "https://events.pagerduty.com/v2/enqueue" }
-    case "opsgenie": return { ...base, api_key: "", region: "us" }
-    case "generic": return { ...base, url: "", secret: "" }
+    case "slack": return { ...base, type, webhook_url: "", channel: "" }
+    case "discord": return { ...base, type, webhook_url: "" }
+    case "teams": return { ...base, type, webhook_url: "" }
+    case "telegram": return { ...base, type, bot_token: "", chat_id: "" }
+    case "pagerduty": return { ...base, type, routing_key: "", events_url: "https://events.pagerduty.com/v2/enqueue" }
+    case "opsgenie": return { ...base, type, api_key: "", region: "us" }
+    case "generic": return { ...base, type, url: "", secret: "" }
   }
 }
 

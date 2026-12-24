@@ -2114,6 +2114,8 @@ A scoped VPN preview also checks family support locally without a speaker RPC (s
 [VPN FlowSpec admission](#vpn-flowspec-admission)).
 It neither consumes nor reserves a quota/rate slot. Ordinary HTTP request
 metrics and rate limiting still apply.
+`candidate.action.action_type` is `discard`, `police` or `mark`; blackhole is not
+a FlowSpec action.
 
 | HTTP | Outcome | Meaning |
 |------|---------|---------|
@@ -4550,6 +4552,8 @@ untracked rules. It excludes unicast routes and blackholes. The match, actions
 and rate in bits per second are preserved; `owner` is present for owned rules
 and omitted for unleased rules. Optional source-prefix, source-port, fragment
 and packet-length matches retain their existing JSON representation.
+Each action `action_type` is `discard`, `police` or `mark`; blackhole is not a
+FlowSpec action.
 
 | `observation_scope` | Meaning |
 | --- | --- |
@@ -6211,30 +6215,34 @@ WebSocket: ws://localhost/v1/ws/feed
 ```
 
 Requires a session cookie unless authentication is disabled (`none`). A client
-certificate alone does not authenticate the WebSocket upgrade.
+certificate alone does not authenticate the WebSocket upgrade. Without a session
+the upgrade answers `401`; if the session cannot be looked up it answers `503`,
+and the client can try again. Each text frame is one JSON object shaped by
+`WsMessage` in `/openapi.json`, with `type` selecting the variant.
 
 **Message Types:**
 
 ```json
 {"type": "mitigation_created", "mitigation": {...}}
 {"type": "mitigation_updated", "mitigation": {...}}
-{"type": "mitigation_expired", "mitigation_id": "mit_abc123"}
-{"type": "mitigation_withdrawn", "mitigation_id": "mit_abc123"}
+{"type": "mitigation_expired", "mitigation_id": "3f2b8a52-1d53-4f0e-8c3a-6f6a3f1f2b10"}
+{"type": "mitigation_withdrawn", "mitigation_id": "3f2b8a52-1d53-4f0e-8c3a-6f6a3f1f2b10"}
 {"type": "diversion_updated", "diversion": {...}}
 {"type": "scrubber_updated", "profile": "scrubber-a", "state": {...}}
-{"type": "operations_incident", "incident": {"incident_id": "...", "pop": "pop-a", "status": "open", "causes": ["withdrawal_pending"], "opened_at": "...", "updated_at": "...", "resolved_at": null}}
+{"type": "operations_incident", "incident": {"incident_id": "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21", "pop": "pop-a", "status": "open", "causes": ["withdrawal_pending"], "opened_at": "...", "updated_at": "...", "resolved_at": null}}
 {"type": "resync_required"}
 ```
 
 **ResyncRequired:** Sent when server detects client may have missed messages. Client should refresh data.
 
-`mitigation` uses the [mitigation response](#get-mitigation) shape, including
-the `blackhole` object for blackholes. Every new mitigation, from a detector
-or from `POST /v1/mitigations` (including a manual blackhole), broadcasts
-`mitigation_created`. `mitigation_created` carries the full top-level
-`correlation`; other mitigation messages carry its list form. Every mitigation
-message carries the list form of `policy_decision` when available. Fetch the
-detail for the admission snapshot.
+`mitigation_created` and `mitigation_updated` carry the [mitigation response](#get-mitigation)
+shape in `mitigation`, including the `blackhole` object for blackholes. Every
+new mitigation, from a detector or from `POST /v1/mitigations` (including a
+manual blackhole), broadcasts `mitigation_created`. `mitigation_created`
+carries the full top-level `correlation` when available; `mitigation_updated`
+carries its list form. Both carry the list form of `policy_decision` when
+available. `mitigation_expired` and `mitigation_withdrawn` carry only the UUID
+string `mitigation_id`. Fetch the detail for the admission snapshot.
 
 `diversion_updated` carries a [diversion](#manual-scrubber-diversion) after
 admission, withdrawal and each durable lifecycle transition, including
@@ -6242,8 +6250,10 @@ admission, withdrawal and each durable lifecycle transition, including
 sends nothing. `scrubber_updated` carries one profile's readiness and arm state,
 the same object as `GET /v1/scrubbers` `profiles`, after re-arm and each
 lifecycle pass. `operations_incident` carries the full incident snapshot after
-an incident opens, its active causes change, or it resolves; it is sent after
-the database commit. None replaces a refresh after `resync_required`.
+an incident opens, its active causes change, or it resolves; `status` is `open`
+or `resolved`, and `causes` lists codes from `withdrawal_pending`,
+`speaker_observation` and `reconciliation_failing`. It is sent after the
+database commit. None replaces a refresh after `resync_required`.
 
 Event ingestion is not a frame type: the feed carries mitigation and scrubber
 lifecycle changes, and event lists retain their periodic API refresh.

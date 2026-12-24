@@ -375,6 +375,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **WebSocket frames are in the API description.** `WsMessage` and its incident enums are components on `GET /v1/ws/feed`; the frames themselves are unchanged.
 - **[See which rules end first](docs/reference/api.md#open-attacks).**
   Report details link to the first 20 live rules of an attack and show each
   action and deadline. `GET /v1/events` returns them in `attack.rules`.
@@ -1194,9 +1195,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   report without a recorded detector shows "Unknown detector", not an empty link.
 - **API description accuracy.** Watch enums use their wire values, VPN create
   responses document the mitigation with `202`, the config read and
-  alerting-test responses have schemas, and a playbook rule action lists only
-  `police` and `discard`.
-  Every error answer has a schema.
+  alerting-test responses have schemas, a playbook rule action lists only
+  `police` and `discard`, and a FlowSpec action lists only `discard`, `police`
+  and `mark`. Every error answer has a schema.
+- **Dashboard API type check and enum schemas.** The browser smoke checks
+  dashboard API types and routes against `/openapi.json`. Generated clients get
+  enums for rule status and action, operation mode, role, health, preview and takeover states.
 - **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
   lock the rules in the same order.
 - **Dashboard live views keep updating during a burst of rule messages.**
