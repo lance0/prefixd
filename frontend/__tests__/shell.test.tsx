@@ -179,6 +179,24 @@ describe("what needs a person", () => {
     expect(visible).toBe(shown)
   })
 
+  it("says at least in the menu and in the title when some attacks cannot be read", async () => {
+    mitigations = [missing("203.0.113.1")]
+    controller.route("GET", "/v1/signal-groups", () => failure(500))
+    await open("/mitigations", "admin", <MainPage />)
+    const link = await menu().findByRole("link", { name: "Overview, at least 1 address needs you" })
+    expect(within(link).getByText("1+")).toBeVisible()
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/^At least 1 address needs you\.$/))
+  })
+
+  it("counts nothing yet, in the menu and in the title, while the attacks are loading", async () => {
+    mitigations = [missing("203.0.113.1")]
+    controller.route("GET", "/v1/signal-groups", () => new Promise<Response>(() => {}))
+    await open("/mitigations", "admin", <MainPage />)
+    await screen.findAllByText("203.0.113.1", {}, { timeout: 4_000 })
+    expect(menu().getByRole("link", { name: "Overview" })).toBeInTheDocument()
+    expect(screen.getByRole("heading", { level: 1 })).not.toHaveTextContent(/needs? you/)
+  })
+
   it("does not count on Overview itself, where the page says it", async () => {
     mitigations = [missing("203.0.113.1")]
     await open("/")
@@ -211,6 +229,37 @@ describe("what needs a person", () => {
       await wait(20_000)
       expect(menu().getByRole("link", { name: "Overview, 1 address needs you" })).toBeInTheDocument()
       expect(screen.getByRole("status", { name: "News" })).toBeEmptyDOMElement()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("announces a new address while some attacks cannot be read, and not what was only unread", async () => {
+    vi.useFakeTimers()
+
+    try {
+      const group = { group_id: "g", victim_ip: "198.51.100.40", vector: "udp_flood", created_at: at(-60), window_expires_at: at(900), derived_confidence: 0.8, source_count: 1, status: "open", corroboration_met: false, playbook_name: null }
+      controller.route("GET", "/v1/signal-groups", () => failure(500))
+      mitigations = [missing("203.0.113.1")]
+      signIn(controller, "credentials", operatorResponse("viewer"))
+      const app = renderApp(<TimeZoneProvider><WebSocketProvider><Shell>Page</Shell></WebSocketProvider></TimeZoneProvider>, { url: "/events" })
+      const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms) })
+      await wait(40_000)
+      const news = screen.getByRole("status", { name: "News" })
+      expect(menu().getByRole("link", { name: "Overview, at least 1 address needs you" })).toBeInTheDocument()
+      expect(news).toBeEmptyDOMElement()
+      mitigations = [missing("203.0.113.1"), missing("203.0.113.2")]
+      await act(async () => { await app.mutate()("live-rules") })
+      await wait(1)
+      await act(async () => { await app.mutate()("speaker-routes") })
+      await wait(1000)
+      expect(news).toHaveTextContent("New: 203.0.113.2 needs you.")
+      const before = news.firstChild
+      controller.route("GET", "/v1/signal-groups", () => json({ groups: [group], count: 1, next_cursor: null, has_more: false }))
+      await act(async () => { await app.mutate()(() => true) })
+      await wait(20_000)
+      expect(menu().getByRole("link", { name: "Overview, 3 addresses need you" })).toBeInTheDocument()
+      expect(news.firstChild).toBe(before)
     } finally {
       vi.useRealTimers()
     }

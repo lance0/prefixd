@@ -511,8 +511,11 @@ the controller upgrade.
   /v1/mitigations?sort=expires_at`](docs/reference/api.md#list-mitigations).
   Newest first stays the default.
 - **One number says how many addresses need you.** The menu, Overview, Live and
-  the full-screen display count addresses. The line below the title counts the
-  rules in trouble and the attacks without a rule.
+  the full-screen display count addresses, and say "at least" when not all could
+  be read. The line below the title counts the rules in trouble and, when one
+  needs you, the attacks without a rule.
+- **A new filter or order clears the picked rules.** "Withdraw selected" on the
+  Rules page only has what was picked in the list on screen.
 - **The dashboard calls mitigations rules, events reports, signal groups
   attacks and sources detectors.** History groups Reports, Changes and One
   address. Settings includes Alerts, Access and System. Old links still work.

@@ -5,7 +5,7 @@ import { useNowView } from "@/components/dashboard/now-provider"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigInventory, useMitigations } from "@/hooks/use-api"
 import { HOUR, useAttackRates, useTick, type AttackRatesView } from "@/hooks/use-attack-rates"
-import { knownInNeed, type NowView } from "@/hooks/use-now"
+import { addressesInNeed, type NowView } from "@/hooks/use-now"
 import type { HealthResponse, Mitigation } from "@/lib/api"
 import { assignSlots, attackKey, rateNow, type Attack, type Slot } from "@/lib/attack-rates"
 import { countAttacks, needWords, nowTitle, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type ReportPage } from "@/lib/attacks"
@@ -230,19 +230,20 @@ export function useOverview(): OverviewData {
   const reportsKnown = countsKnown && rates.status === "current"
   const isQuiet = status === "current" && reportsKnown && lines.length === 0 && reported.size === 0 && sending.size === 0
 
-  const inNeed = knownInNeed(view).length
+  const inNeed = addressesInNeed(view)
 
   const title = nowTitle(status === "stale"
     ? { state: "stale", at: formatClock(controllerNow() - (view.context.freshness.rowsAgeMs ?? 0)), rows: lines }
     : status === "current"
-      ? { state: "current", rows: lines, inNeed: { addresses: inNeed, isAll: view.attacks === "known" }, counts, reportsKnown }
+      ? { state: "current", rows: lines, inNeed: inNeed ? { addresses: inNeed.addresses.length, isAll: inNeed.isComplete } : null, counts, reportsKnown }
       : { state: status })
 
-  const titleNote = status === "current" && inNeed > 0
+  const titleNote = inNeed && inNeed.addresses.length > 0
     ? needWords({
       rules: needs.flatMap(({ rule }) => (rule ? [rule.state.id] : [])),
-      waiting: new Set(needs.flatMap(({ rule, address, vector }) => (rule ? [] : [attackKey({ victim_ip: address, vector })]))).size,
+      waiting: new Set([...waiting.flatMap(({ group, isConfirmed }) => (isConfirmed ? [attackKey(group)] : [])), ...refused.flatMap((last) => (last.outcome ? [attackKey(last)] : []))]).size,
       without: counts.without,
+      isAll: countsKnown,
     })
     : null
 

@@ -107,6 +107,19 @@ export function withoutMapping(network: Network): Network {
     : network
 }
 
+/** The one spelling of an address or a network, as `canonical_destination` in src/domain/destination.rs has it. Other text stays as it is. */
+export function canonicalAddress(value: string): string {
+  const parsed = parseDestination(value)
+  const network = parseNetwork(value)
+
+  if (!parsed?.networkAligned || !network) return value
+
+  if (parsed.prefixLength < parsed.maxLength) return parsed.prefix
+  const { ipv6, bits } = withoutMapping(network)
+
+  return ipv6 ? parsed.prefix.slice(0, parsed.prefix.lastIndexOf("/")) : [24, 16, 8, 0].map((shift) => Number(bits >> BigInt(shift)) & 255).join(".")
+}
+
 /** Neither a network nor a source-only rule has a single destination history. */
 export function mitigationTargetHref({ victim_ip }: { victim_ip: string }): string | null {
   return victim_ip === "any" || victim_ip.includes("/") ? null : `/ip-history?ip=${encodeURIComponent(victim_ip)}`

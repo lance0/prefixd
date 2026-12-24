@@ -62,7 +62,7 @@ describe("what is going on now", () => {
     groups = [group("198.51.100.40"), group("198.51.100.41"), group("203.0.113.1")]
     events = [report("198.51.100.40", "awaiting_corroboration"), report("198.51.100.41", "safelisted")]
     const { result } = show()
-    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["198.51.100.40", "203.0.113.2"]))
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["198.51.100.40", "203.0.113.2"], isComplete: true }))
     expect(controller.calls("GET", "/v1/mitigations")[0].query.get("status")).toBe("active,escalated,withdrawing")
     expect(result.current.rules.map(({ state }) => state.id)).toEqual(["held", "missing"])
     expect(result.current.waiting.map(({ attack }) => attack.problem)).toEqual(["Waiting for a second detector."])
@@ -70,14 +70,14 @@ describe("what is going on now", () => {
 
   it("reads the latest reports only when an attack may have no rule", async () => {
     const { result } = show()
-    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: true }))
     expect(controller.calls("GET", "/v1/events").filter(({ query }) => !query.has("outcome"))).toHaveLength(0)
   })
 
   it.each(["failed", "guardrail_rejected", "conflict", "paused"] as const)("counts an attack without a rule whose report was %s", async (outcome) => {
     events = [report("198.51.100.40", outcome)]
     const { result } = show()
-    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["198.51.100.40", "203.0.113.2"]))
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["198.51.100.40", "203.0.113.2"], isComplete: true }))
   })
 
   it("leaves out what is meant to have no rule, what is over, and what a later report settled", async () => {
@@ -157,7 +157,8 @@ describe("what is going on now", () => {
     const { result } = show()
     await waitFor(() => expect(result.current.attacks).toBe("unknown"))
     expect(result.current.refused.map(({ victim_ip, outcome }) => [victim_ip, outcome])).toEqual([["198.51.100.40", undefined]])
-    expect(addressesInNeed(result.current)).toBeNull()
+    // The rule in trouble is certain, the refused attack is not.
+    expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: false })
   })
 
   it("does not give an outcome before the later reports are read", async () => {
@@ -167,6 +168,23 @@ describe("what is going on now", () => {
     const { result } = show()
     await waitFor(() => expect(result.current.refused).toHaveLength(1))
     expect(result.current).toMatchObject({ attacks: "loading", refused: [{ victim_ip: "198.51.100.40", outcome: undefined }] })
+    expect(addressesInNeed(result.current)).toBeUndefined()
+  })
+
+  it("does not count an attack that waits while the reports that can have settled it cannot be read", async () => {
+    groups = [group("198.51.100.40")]
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") ? json({ events: [], count: 0, next_cursor: null, has_more: false }) : failure(500)))
+    const { result } = show()
+    await waitFor(() => expect(result.current).toMatchObject({ attacks: "unknown", waiting: [{ isConfirmed: false }] }))
+    expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: false })
+  })
+
+  it("counts an address once in every spelling, and each rule that matches only a source", async () => {
+    const sourceOnly = (id: string, src_prefix: string) => rule(id, "any", { dst_prefix: "0.0.0.0/0", src_prefix })
+    mitigations = [rule("v6", "2001:db8::10"), rule("mapped", "::ffff:203.0.113.10"), sourceOnly("one", "198.51.100.0/25"), sourceOnly("two", "198.51.100.128/25")]
+    events = [{ ...report("2001:0DB8::0010", "failed"), vector: "syn_flood" }, { ...report("203.0.113.10", "failed"), vector: "syn_flood" }]
+    const { result } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.10", "2001:db8::10", "198.51.100.0/25 → any", "198.51.100.128/25 → any"], isComplete: true }))
   })
 
   it("takes the newer of two answers about the same report", async () => {
@@ -223,10 +241,10 @@ describe("what is going on now", () => {
 
   it("does not count from old reports when they cannot be read again", async () => {
     const { result, handles } = show()
-    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: true }))
     controller.route("GET", "/v1/events", () => failure(500))
     await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
-    await waitFor(() => expect(addressesInNeed(result.current)).toBeNull())
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: false }))
   })
 
   it("says that health is old when it cannot be read again, and that an export problem is from then", async () => {

@@ -259,11 +259,13 @@ describe("the title of the Now page", () => {
   })
 
   it.each<[string, Parameters<typeof needWords>[0]]>([
-    ["11 rules are not exported to any peer. 1 attack has no rule.", { rules: Array.from({ length: 11 }, () => "not_exported" as const), waiting: 1, without: 1 }],
-    ["1 rule is missing from the speaker. 3 rules are not removed.", { rules: ["missing", "removal_overdue", "still_in_speaker", "not_removed"], waiting: 0, without: 2 }],
-    ["2 attacks have no rule.", { rules: [], waiting: 2, without: 2 }],
-    ["5 attacks have no rule, and 2 of them wait for you.", { rules: [], waiting: 2, without: 5 }],
-    ["3 attacks have no rule, and 1 of them waits for you.", { rules: [], waiting: 1, without: 3 }],
+    ["11 rules are not exported to any peer. 1 attack has no rule.", { rules: Array.from({ length: 11 }, () => "not_exported" as const), waiting: 1, without: 1, isAll: true }],
+    ["1 rule is missing from the speaker. 3 rules are not removed.", { rules: ["missing", "removal_overdue", "still_in_speaker", "not_removed"], waiting: 0, without: 2, isAll: true }],
+    ["2 attacks have no rule.", { rules: [], waiting: 2, without: 2, isAll: true }],
+    ["5 attacks have no rule, and 2 of them wait for you.", { rules: [], waiting: 2, without: 5, isAll: true }],
+    ["3 attacks have no rule, and 1 of them waits for you.", { rules: [], waiting: 1, without: 3, isAll: true }],
+    ["1 rule is missing from the speaker. At least 1 attack has no rule.", { rules: ["missing"], waiting: 1, without: 1, isAll: false }],
+    ["At least 5 attacks have no rule, and at least 2 of them wait for you.", { rules: [], waiting: 2, without: 5, isAll: false }],
   ])("says below the title: %s", (words, needs) => {
     expect(needWords(needs)).toBe(words)
   })

@@ -559,6 +559,21 @@ it("the Live view shows at most eight attacks as cards and names the rest", asyn
   expect(attacks).toHaveTextContent("And 32 smaller or later.")
 })
 
+it("the Live view gives a long address no more than the width of its place, and has it in full", async () => {
+  const long = "2001:db8:1234:5678:9abc:def0:1234:128"
+  live = [rule("long", long)]
+  events = [report(long)]
+  await open("live")
+  await screen.findByRole("region", { name: "Attacks" })
+
+  for (const part of ["Reported traffic", "Attacks", "Rules"]) {
+    const [label] = await within(screen.getByRole("region", { name: part })).findAllByTitle(long)
+    // A truncated text goes to the next line in a narrow place.
+    expect(label).toHaveClass("min-w-0", "truncate")
+    expect(label).toHaveTextContent(long)
+  }
+})
+
 describe.each(views)("an address that sends an attack, on the %s", (view) => {
   const title = () => screen.getByRole("heading", { level: 1 })
 

@@ -263,8 +263,8 @@ export type NowTitle =
   | {
       state: "current"
       rows: NowRow[]
-      /** How many addresses need a person, as in the menu, and whether that is all of them. */
-      inNeed: { addresses: number; isAll: boolean }
+      /** How many addresses need a person, as in the menu, and whether that is all of them. Null while that is not known. */
+      inNeed: { addresses: number; isAll: boolean } | null
       /** Of the same `rows`. */
       counts: AttackCounts
       /** True only when the groups are loaded and `reportsCover` the last 15 minutes. */
@@ -320,15 +320,16 @@ const RULE_TROUBLE: Partial<Record<RuleStateId, string>> = { not_exported: "not 
  * What the addresses in the title need a person for: "11 rules are not exported to any peer.
  * 1 attack has no rule." An address can have several of them. `rules` holds the state of each rule
  * in trouble, `waiting` counts the attacks that need a person, and `without` all that have no rule.
+ * Without `isAll` there can be more attacks than these.
  */
-export function needWords({ rules, waiting, without }: { rules: RuleStateId[]; waiting: number; without: number }): string {
+export function needWords({ rules, waiting, without, isAll }: { rules: RuleStateId[]; waiting: number; without: number; isAll: boolean }): string {
   const troubles = Map.groupBy(rules, (id) => RULE_TROUBLE[id] ?? "not removed")
   const attacks = Math.max(waiting, without)
 
   return [
     ...Array.from(troubles, ([trouble, { length }]) => `${length} rule${length === 1 ? " is" : "s are"} ${trouble}.`),
     // What the configuration leaves out on purpose needs nobody.
-    ...(waiting > 0 ? [`${attacks} attack${attacks === 1 ? " has" : "s have"} no rule${attacks > waiting ? `, and ${waiting} of them wait${waiting === 1 ? "s" : ""} for you` : ""}.`] : []),
+    ...(waiting > 0 ? [`${isAll ? "" : "At least "}${attacks} attack${attacks === 1 ? " has" : "s have"} no rule${attacks > waiting ? `, and ${isAll ? "" : "at least "}${waiting} of them wait${waiting === 1 ? "s" : ""} for you` : ""}.`] : []),
   ].join(" ")
 }
 
@@ -356,7 +357,7 @@ export function nowTitle(view: NowTitle): string {
   const { reportsKnown, counts, inNeed } = view
 
   // Only addresses are counted here, so that this is the number in the menu. `needWords` says the rest.
-  if (inNeed.addresses > 0) return `${inNeed.isAll ? "" : "At least "}${addressWords(inNeed.addresses)} need${inNeed.addresses === 1 ? "s" : ""} you.`
+  if (inNeed && inNeed.addresses > 0) return `${inNeed.isAll ? "" : "At least "}${addressWords(inNeed.addresses)} need${inNeed.addresses === 1 ? "s" : ""} you.`
 
   const attacksOn = (count: number, addresses: number, where: "on" | "from") => {
     const least = reportsKnown ? "" : "at least "

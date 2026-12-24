@@ -175,11 +175,18 @@ const label = (rule: Mitigation) => `Select the rule for ${rule.victim_ip === "a
 
 /**
  * The withdrawal of several rules of a list: the boxes for its rows, and what stands above it.
- * `rows` is undefined while the list does not belong to its filters.
+ * `rows` is undefined while the list does not belong to its filters. `of` names the filters and the
+ * order: what was picked in one list is not picked in the next, where it can be out of sight.
  */
-export function useBulkWithdraw(rows: Mitigation[] | undefined): { picking: Picking<Mitigation>; above: ReactNode } {
+export function useBulkWithdraw(rows: Mitigation[] | undefined, of: string): { picking: Picking<Mitigation>; above: ReactNode } {
   const { formatTime } = useTimeFormat()
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set())
+  const [pickedOf, setPickedOf] = useState(of)
+
+  if (pickedOf !== of) {
+    setPickedOf(of)
+    setSelectedIds(new Set())
+  }
   const [bulkWithdrawOpen, setBulkWithdrawOpen] = useState(false)
   const [bulkWithdrawError, setBulkWithdrawError] = useState<string | null>(null)
   const [bulkSummary, setBulkSummary] = useState("")

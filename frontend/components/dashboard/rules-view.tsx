@@ -136,8 +136,9 @@ function Rules() {
   const { attacks } = useAttackRates(HOUR)
   const { data: inventory, error: inventoryError } = useConfigInventory()
   const { data: popRows, error: popsError } = usePops()
-  const list = useList(sourceOf(values, isByEnd), refusal === null ? { ...values, isByEnd } : null)
-  const bulk = useBulkWithdraw(list.isOld ? undefined : list.rows)
+  const query = { ...values, isByEnd }
+  const list = useList(sourceOf(values, isByEnd), refusal === null ? query : null)
+  const bulk = useBulkWithdraw(list.isOld ? undefined : list.rows, JSON.stringify(query))
   const rowOf = (rule: Mitigation, isOld: boolean) => ruleRow(rule, steadyState(rule, forRecord(context, isOld)), names)
   const rows = useSteady((list.rows ?? NOTHING).map((rule) => rowOf(rule, list.isStale)))
 

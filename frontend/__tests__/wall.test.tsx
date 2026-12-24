@@ -215,6 +215,15 @@ describe("what it shows", () => {
     expect(screen.getByText("2 attacks have no rule.")).toBeInTheDocument()
   })
 
+  it("says at least when the attacks that wait could not be read", async () => {
+    live = []
+    events = [report("203.0.113.1", "guardrail_rejected")]
+    controller.route("GET", "/v1/signal-groups", () => failure(500))
+    open(WALL.href)
+    await waitFor(() => expect(title()).toHaveTextContent("At least 1 address needs you."))
+    expect(screen.getByText("At least 1 attack has no rule.")).toBeInTheDocument()
+  })
+
   it("goes on with an incoming attack when the detector ends an outgoing one", async () => {
     live = [rule("203.0.113.1")]
     const said = (direction: string) => ({ raw_details: { _prefixd: { direction } } })

@@ -15,7 +15,9 @@ import { attackKey } from "@/lib/attack-rates"
 import { mergeRefusals, RECENT_REPORT_MS, REFUSED_OR_OVER, refusedAttacks, reportsCover, waitingAttack, type WaitingAttack } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { resolveCorroborationRequirement } from "@/lib/corroboration"
+import { canonicalAddress } from "@/lib/destination"
 import { hadTimeToAnswer, isLate } from "@/lib/freshness"
+import { ruleAddress } from "@/lib/rule-row"
 import { rowsAreStale, ruleState, type RuleState, type RuleStateContext } from "@/lib/rule-state"
 
 const REFRESH_INTERVAL = 5_000
@@ -94,8 +96,11 @@ export interface NowView {
   rules: LiveRule[]
   /** Controller time when the rules were asked for, or null before the first answer. */
   rulesAskedAt: number | null
-  /** Attacks that have no rule because the controller waits for more detectors. */
-  waiting: { group: SignalGroup; attack: WaitingAttack }[]
+  /**
+   * Attacks that have no rule because the controller waits for more detectors. While the
+   * reports are not read they are not confirmed: one of those can have settled the attack.
+   */
+  waiting: { group: SignalGroup; attack: WaitingAttack; isConfirmed: boolean }[]
   /**
    * The latest report of each attack that has no rule because the controller refused or failed
    * to add one. Its outcome is left out when a later report can be missing here.
@@ -165,7 +170,7 @@ export function useNow(): NowView {
   const waiting = candidates.flatMap(({ group, requirement }) => {
     const attack = waitingAttack(group, { requirement, events: latestOf.get(attackKey(group)) ?? NO_EVENTS, liveRules: rows, now })
 
-    return attack ? [{ group, attack }] : []
+    return attack ? [{ group, attack, isConfirmed: read !== undefined }] : []
   })
 
   return {
@@ -181,20 +186,28 @@ export function useNow(): NowView {
   }
 }
 
-/** Addresses that are known to need a person. There can be more unless `attacks` is `known`. */
-export function knownInNeed({ rules, waiting, refused }: Pick<NowView, "rules" | "waiting" | "refused">): string[] {
-  return [...new Set([
-    ...waiting.map(({ group }) => group.victim_ip),
-    ...refused.map(({ victim_ip }) => victim_ip),
-    ...rules.flatMap(({ mitigation, state }) => (state.group === "needs_you" ? [mitigation.victim_ip] : [])),
-  ])]
+export interface InNeed {
+  /** Each address once, however it was written. A rule that matches only a source counts by what the lists show for it. */
+  addresses: string[]
+  /** False when there can be more. */
+  isComplete: boolean
 }
 
-/** Addresses that need a person; `undefined` while loading and `null` when that is not known. */
-export function addressesInNeed(view: Pick<NowView, "status" | "rules" | "waiting" | "refused" | "attacks">): string[] | null | undefined {
-  const { status, attacks } = view
+/**
+ * The addresses that need a person, for the menu, the title and the news, so that they all say the
+ * same. `undefined` while loading, and `null` when none is known but there can be some.
+ */
+export function addressesInNeed({ status, rules, waiting, refused, attacks }: Pick<NowView, "status" | "rules" | "waiting" | "refused" | "attacks">): InNeed | null | undefined {
+  if (status === "failed" || status === "stale") return null
 
-  if (status === "failed" || status === "stale" || attacks === "unknown") return null
+  if (status === "loading" || attacks === "loading") return undefined
+  const isComplete = attacks === "known"
 
-  return status === "loading" || attacks === "loading" ? undefined : knownInNeed(view)
+  const addresses = [...new Set([
+    ...waiting.flatMap(({ group, isConfirmed }) => (isConfirmed ? [group.victim_ip] : [])),
+    ...refused.flatMap(({ victim_ip, outcome }) => (outcome ? [victim_ip] : [])),
+    ...rules.flatMap(({ mitigation, state }) => (state.group === "needs_you" ? [ruleAddress(mitigation)] : [])),
+  ].map(canonicalAddress))]
+
+  return isComplete || addresses.length > 0 ? { addresses, isComplete } : null
 }
