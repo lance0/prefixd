@@ -273,7 +273,7 @@ export function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus,
             <div className="space-y-1.5">
               <Label htmlFor={`${id}-secret`}>Token</Label>
               <div className="flex gap-2">
-                <Input id={`${id}-secret`} readOnly value={created.token} className="font-mono text-[13px]" spellCheck={false} autoComplete="off" onFocus={(event) => event.currentTarget.select()} />
+                <Input id={`${id}-secret`} readOnly value={created.token} className="font-mono text-[0.8125rem]" spellCheck={false} autoComplete="off" onFocus={(event) => event.currentTarget.select()} />
                 <Button type="button" className="shrink-0" autoFocus onClick={async () => {
                   if (await copy(created.token, "Token")) {
                     setCopied(true)
@@ -289,7 +289,7 @@ export function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus,
               <h3 id={`${id}-snippets`} className="font-medium">Set up the client</h3>
               <div className="space-y-1.5">
                 <Label htmlFor={`${id}-api`}>Controller API URL</Label>
-                <Input id={`${id}-api`} type="url" value={apiBase} onChange={(event) => changeApiBase(event.target.value)} className="font-mono text-[13px]"
+                <Input id={`${id}-api`} type="url" value={apiBase} onChange={(event) => changeApiBase(event.target.value)} className="font-mono text-[0.8125rem]"
                   spellCheck={false} autoComplete="off" aria-describedby={`${id}-api-help`} />
                 <p id={`${id}-api-help`} className="text-xs text-muted-foreground">
                   Must reach the controller API (the nginx ingress, or the controller on port 8080), not the dashboard alone.
@@ -353,7 +353,7 @@ export function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus,
                 setName(event.target.value)
                 setCollision(false)
                 setError(null)
-              }} placeholder="fnm-pop1" className="font-mono text-[13px]" spellCheck={false} autoComplete="off"
+              }} placeholder="fnm-pop1" className="font-mono text-[0.8125rem]" spellCheck={false} autoComplete="off"
                 aria-invalid={submitted && Boolean(nameError)} aria-describedby={`${id}-name-help`} />
               <p id={`${id}-name-help`} className={submitted && nameError ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
                 {submitted && nameError ? nameError : "Unique forever: a revoked name is never reused."}
@@ -379,7 +379,7 @@ export function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus,
               {scope === "ingest" && (
                 <div className="space-y-1.5">
                   <Label htmlFor={`${id}-source`}>Source</Label>
-                  <Input id={`${id}-source`} list={`${id}-sources`} value={source} onChange={(event) => setSource(event.target.value)} placeholder="fastnetmon" className="font-mono text-[13px]" spellCheck={false} autoComplete="off"
+                  <Input id={`${id}-source`} list={`${id}-sources`} value={source} onChange={(event) => setSource(event.target.value)} placeholder="fastnetmon" className="font-mono text-[0.8125rem]" spellCheck={false} autoComplete="off"
                     aria-invalid={submitted && Boolean(sourceError)} aria-describedby={`${id}-source-help`} />
                   <datalist id={`${id}-sources`}>
                     {sources.map((candidate) => <option key={candidate} value={candidate} />)}
@@ -398,7 +398,7 @@ export function IssueTokenDialog({ original, tokens, now, onClose, restoreFocus,
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               {!original && <div className="space-y-1.5">
                 <Label htmlFor={`${id}-pop`}>POP (optional)</Label>
-                <Input id={`${id}-pop`} value={pop} onChange={(event) => setPop(event.target.value)} placeholder="any POP" className="font-mono text-[13px]" spellCheck={false} autoComplete="off"
+                <Input id={`${id}-pop`} value={pop} onChange={(event) => setPop(event.target.value)} placeholder="any POP" className="font-mono text-[0.8125rem]" spellCheck={false} autoComplete="off"
                   aria-invalid={submitted && Boolean(popError)} aria-describedby={`${id}-pop-help`} />
                 <p id={`${id}-pop-help`} className={submitted && popError ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
                   {submitted && popError ? popError : "Accepted only by controllers with this POP. Empty means every POP on this database."}

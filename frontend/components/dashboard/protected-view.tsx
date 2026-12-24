@@ -29,7 +29,7 @@ const FILTERS = ["q"] as const
 const NO_ENTRIES: SafelistEntry[] = []
 const COLUMNS = "@2xl:grid-cols-[minmax(0,1.2fr)_minmax(0,1.6fr)_minmax(0,1fr)_7rem]"
 const LINK = "rounded-sm py-0.5 underline underline-offset-4"
-const MONO = "font-mono text-[13px]"
+const MONO = "font-mono text-[0.8125rem]"
 
 const number = (value: number) => value.toLocaleString("en-US")
 const rulesWords = (count: number) => `${number(count)} live ${count === 1 ? "rule" : "rules"}`
@@ -231,11 +231,11 @@ function Entries({ entries, all, onRemove }: { entries: SafelistEntry[]; all: Sa
       </div>
       <ul aria-label="Protected addresses">
         {entries.map((entry) => (
-          <li key={entry.prefix} className={cn("grid min-h-14 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 border-t px-4 py-2.5 first:border-t-0", COLUMNS)}>
+          <li key={entry.prefix} className={cn("grid min-h-14 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 border-t px-4 py-2.5 @max-3xs:grid-cols-1 @max-3xs:px-2.5 first:border-t-0", COLUMNS)}>
             <span className={`${MONO} font-medium wrap-anywhere`}>{entry.prefix}</span>
             <span className="text-pretty wrap-anywhere @max-2xl:order-3">{entry.reason || <span className="text-muted-foreground">No reason given</span>}</span>
-            <span className="min-w-0 text-[13px] text-muted-foreground @max-2xl:order-4 @max-2xl:col-span-2"><Ago at={entry.added_at} /> <span className="wrap-anywhere">by {entry.added_by === "config" ? "the configuration" : entry.added_by}</span></span>
-            <span className="justify-self-end @max-2xl:order-2">{onRemove ? <RemoveButton entry={entry} entries={all} onRemove={onRemove} /> : null}</span>
+            <span className="min-w-0 text-[0.8125rem] text-muted-foreground @max-2xl:order-4 @max-2xl:col-span-full"><Ago at={entry.added_at} /> <span className="wrap-anywhere">by {entry.added_by === "config" ? "the configuration" : entry.added_by}</span></span>
+            <span className="justify-self-end @max-2xl:order-2 @max-3xs:order-5">{onRemove ? <RemoveButton entry={entry} entries={all} onRemove={onRemove} /> : null}</span>
           </li>
         ))}
       </ul>

@@ -52,7 +52,7 @@ function OwnTokens({ name, tokens: { rows, isLoading, isOld, now }, onSelect }: 
 
           return (
             <li key={row.token.token_id} className="flex items-center justify-between gap-3 py-1">
-              <button type="button" data-opens={row.token.token_id} onClick={() => onSelect(row.token.token_id)} className={`min-w-0 truncate font-mono text-[13px] ${LINK}`}>{row.token.name}</button>
+              <button type="button" data-opens={row.token.token_id} onClick={() => onSelect(row.token.token_id)} className={`min-w-0 truncate font-mono text-[0.8125rem] ${LINK}`}>{row.token.name}</button>
               <span className="flex shrink-0 items-center gap-2 text-muted-foreground"><StatusDot tone={tone} />{words}</span>
             </li>
           )
@@ -211,8 +211,8 @@ export function TokenPanel({ row, now, isOld, hasCreator, onRotate, onRevoke, ..
       <Statement icon={<StatusIcon tone={stateOf(row, now, isOld).tone} className="mt-0.5" />} lead={lead} rest={rest} />
       <dl>
         <Fact icon={KeyRound} label="Rights">{scopeWords}<span className="block text-pretty text-muted-foreground">{scopeRest}</span></Fact>
-        {source === null ? null : <Fact icon={Radar} label="Source"><span className="font-mono text-[13px]">{source}</span></Fact>}
-        <Fact icon={MapPin} label="Location">{pop === null ? "Any location with this database" : <span className="font-mono text-[13px]">{pop}</span>}</Fact>
+        {source === null ? null : <Fact icon={Radar} label="Source"><span className="font-mono text-[0.8125rem]">{source}</span></Fact>}
+        <Fact icon={MapPin} label="Location">{pop === null ? "Any location with this database" : <span className="font-mono text-[0.8125rem]">{pop}</span>}</Fact>
         <Fact icon={History} label="Last use">{used ? <><time dateTime={used} className="tabular-nums">{formatTime(used, now)}</time><span className="block text-muted-foreground">Approximate</span></> : <>None recorded<span className="block text-pretty text-muted-foreground">That does not mean it is unused</span></>}</Fact>
         <Fact icon={CalendarClock} label="Expires">{end ? <time dateTime={end} className="tabular-nums">{formatTime(end, now)}</time> : "Never"}</Fact>
         <Fact icon={CalendarPlus} label="Made"><time dateTime={created} className="tabular-nums">{formatTime(created, now)}</time><Quiet><span className="block">by <bdi className="wrap-anywhere">{by}</bdi>{hasCreator === false ? ", who has no account now" : ""}</span></Quiet></Fact>

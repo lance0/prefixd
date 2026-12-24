@@ -50,7 +50,7 @@ function ExportEvidence({ label, observation, now, isOld }: { label: string; obs
 
               return (
                 <li key={peer.peer_address} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-2">
-                  <span className="font-mono text-[13px] whitespace-nowrap">{peer.peer_address}</span>
+                  <span className="font-mono text-[0.8125rem] wrap-anywhere">{peer.peer_address}</span>
                   <span className="flex flex-wrap items-center gap-2">{peer.disposition !== "not_established" && peer.reason ? <span className="font-mono text-xs text-muted-foreground wrap-anywhere">{peer.reason}</span> : null}<StatusDot tone={isPast ? "muted" : disposition.tone} />{disposition.label}</span>
                 </li>
               )
@@ -120,7 +120,7 @@ export function DiversionRows({ rows, isOld, now, busy, onWithdraw }: DiversionR
                 })}</span>
               </summary>
               <div className="space-y-3 pt-2 pl-5">
-                <p className="font-mono text-[13px] wrap-anywhere">{describeRow(row)}</p>
+                <p className="font-mono text-[0.8125rem] wrap-anywhere">{describeRow(row)}</p>
                 {row.return_rule ? <p className="wrap-anywhere">Return leg: {describeNlri(row.return_rule.nlri)} → {describeTarget(row.return_rule)} · community {row.return_rule.export_community}</p> : null}
                 <ExportEvidence label={row.return_rule ? "Way in, to the scrubber" : "What was sent to the routers"} observation={row.export_observation} now={now} isOld={isOld} />
                 {row.return_rule ? <ExportEvidence label="Way back, the answers of the address" observation={row.return_export_observation} now={now} isOld={isOld} /> : null}

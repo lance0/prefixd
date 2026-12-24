@@ -26,7 +26,7 @@ import { cn } from "@/lib/utils"
 /** One row; on a phone the search is above the others. `onClear` is given while a filter is set. */
 export function Filters({ onClear, children }: { onClear: (() => void) | null; children: ReactNode }) {
   return (
-    <div role="search" aria-label="Filters" className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-start">
+    <div role="search" aria-label="Filters" className="grid grid-cols-2 gap-2 @max-3xs:grid-cols-1 sm:flex sm:flex-wrap sm:items-start">
       {children}
       {onClear ? <Button variant="ghost" onClick={onClear} className="justify-self-start text-muted-foreground"><X aria-hidden="true" />Clear filters</Button> : null}
     </div>
@@ -79,7 +79,7 @@ export function TextFilter({ label, placeholder, value, onChange, isWide = false
   }, [text])
 
   return (
-    <div className={cn("col-span-2 sm:w-40 sm:grow", isWide ? "sm:max-w-96" : "sm:max-w-72")}>
+    <div className={cn("col-span-full sm:w-40 sm:grow", isWide ? "sm:max-w-96" : "sm:max-w-72")}>
       <div className="relative">
         <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
         <Input
@@ -113,7 +113,7 @@ export function SelectFilter({ label, value, options, rest, isWide = false, onCh
   const all = options.some((option) => option.value === value) ? options : [...options, { value, label: value }]
 
   return (
-    <NativeSelect aria-label={label} value={value} onChange={(event) => onChange(event.target.value)} className={cn("w-full", isWide ? "max-sm:col-span-2 sm:w-64" : "sm:w-35 @5xl:w-42")}>
+    <NativeSelect aria-label={label} value={value} onChange={(event) => onChange(event.target.value)} className={cn("w-full", isWide ? "max-sm:col-span-full sm:w-64" : "sm:w-35 @5xl:w-42")}>
       {all.map((option) => <NativeSelectOption key={option.value} value={option.value}>{option.label}</NativeSelectOption>)}
       {rest ? <NativeSelectOption disabled>{rest}</NativeSelectOption> : null}
     </NativeSelect>
@@ -141,7 +141,7 @@ export function SinceFilter({ value, onChange }: { value: string; onChange: (val
 /** A filter that comes from a link or from the details, and can only be taken away. */
 export function FilterChip({ label, value, onRemove }: { label: string; value: string; onRemove: () => void }) {
   return (
-    <span className="col-span-2 inline-flex h-9 max-w-full items-center justify-self-start rounded-lg bg-secondary pl-3 max-md:h-10">
+    <span className="col-span-full inline-flex min-h-9 max-w-full items-center justify-self-start rounded-lg bg-secondary pl-3 max-md:min-h-10">
       <span className="shrink-0 text-muted-foreground">{label}&nbsp;</span>
       <span className="truncate" title={value}>{value}</span>
       <button type="button" onClick={onRemove} aria-label={`Remove the filter ${label} ${value}`} className="inline-flex size-9 shrink-0 items-center justify-center rounded-lg text-muted-foreground hover:text-foreground"><X aria-hidden="true" className="size-3.5" /></button>
@@ -211,11 +211,11 @@ export function ItemRow({ id, name, below, columns, isSelected, onSelect, childr
     <li className="border-t first:border-t-0">
       <div
         onClick={() => onSelect(id)}
-        className={cn("grid min-h-14 cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 px-4 py-2.5", columns, isSelected ? "bg-foreground/5" : "hover:bg-foreground/3")}
+        className={cn("grid min-h-14 cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 px-4 py-2.5 @max-3xs:grid-cols-1 @max-3xs:px-2.5", columns, isSelected ? "bg-foreground/5" : "hover:bg-foreground/3")}
       >
         <span className="min-w-0">
           <button type="button" data-item={id} aria-current={isSelected || undefined} className="block max-w-full rounded-sm py-0.5 text-left font-medium">{name}</button>
-          <span className="flex min-w-0 items-center gap-2 text-[13px] text-muted-foreground @max-2xl:mb-0.5">{below}</span>
+          <span className="flex min-w-0 items-center gap-2 text-[0.8125rem] text-muted-foreground @max-2xl:mb-0.5">{below}</span>
         </span>
         {children}
       </div>
@@ -264,14 +264,14 @@ function Row<T>({ row, id, columns, at, isSelected, onSelect, isPicked, onPick, 
 
   return (
     <tr onClick={() => onSelect(id)} className={cn("h-12 cursor-pointer border-t hover:bg-foreground/3 @max-2xl:h-16", (isSelected || isPicked) && "bg-foreground/5 hover:bg-foreground/5")}>
-      {onPick && nameOf ? <td className="w-10 pl-4" onClick={(event) => event.stopPropagation()}>{isPicked === null ? null : <Checkbox checked={isPicked} onCheckedChange={(next) => onPick([id], next)} aria-label={nameOf(row)} className="block" />}</td> : null}
+      {onPick && nameOf ? <td className="w-10 pl-4 @max-3xs:w-6.5 @max-3xs:pl-2.5" onClick={(event) => event.stopPropagation()}>{isPicked === null ? null : <Checkbox checked={isPicked} onCheckedChange={(next) => onPick([id], next)} aria-label={nameOf(row)} className="block" />}</td> : null}
       {columns.map(({ label, cell, className, isMain, says, after, below }) => (isMain ? (
-        <td key={label} className={cn("max-w-0 min-w-0 px-4 @max-2xl:py-2", className)}>
-          <span className="flex min-w-0 items-center gap-2.5">
+        <td key={label} className={cn("max-w-0 min-w-0 px-4 @max-2xl:py-2", onPick ? "@max-3xs:px-2" : "@max-3xs:px-2.5", className)}>
+          <span className="flex min-w-0 items-center gap-2.5 @max-3xs:flex-wrap @max-3xs:gap-y-0">
             <button type="button" data-item={id} aria-current={isSelected || undefined} className="max-w-full shrink-0 truncate rounded-sm py-0.5 text-left">{cell(row)}<span className="sr-only">, {says ? `${says(row)}, ` : null}{formatTime(at)}</span></button>
             {after?.(row)}
           </span>
-          <span className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground @2xl:hidden">{below?.(row)}<span className="ml-auto shrink-0"><DayTime at={at} /></span></span>
+          <span className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground @max-3xs:flex-wrap @2xl:hidden">{below?.(row)}<span className="ml-auto shrink-0"><DayTime at={at} /></span></span>
         </td>
       ) : <td key={label} className={cn("px-4 @max-2xl:hidden", className)}>{cell(row)}</td>))}
       <td className="w-28 px-4 text-right @max-2xl:hidden"><DayTime at={at} /></td>
@@ -397,7 +397,7 @@ export function List<T extends object>({ name, list, columns, idOf, timeOf, sele
         <table inert={isOld} className={cn("w-full transition-opacity", isOld && "opacity-60")}>
           <thead>
             <tr className="h-9 bg-muted/40 text-xs text-muted-foreground @max-2xl:sr-only">
-              {picking ? <th scope="col" className="w-10 pl-4"><span className="sr-only @2xl:hidden">Pick</span><Checkbox checked={pickable.every((id) => picking.picked.has(id))} indeterminate={pickable.some((id) => picking.picked.has(id)) && !pickable.every((id) => picking.picked.has(id))} onCheckedChange={(next) => picking.onPick(pickable, next)} aria-label={picking.allLabel} className="block @max-2xl:hidden" /></th> : null}
+              {picking ? <th scope="col" className="w-10 pl-4 @max-3xs:w-6.5"><span className="sr-only @2xl:hidden">Pick</span><Checkbox checked={pickable.every((id) => picking.picked.has(id))} indeterminate={pickable.some((id) => picking.picked.has(id)) && !pickable.every((id) => picking.picked.has(id))} onCheckedChange={(next) => picking.onPick(pickable, next)} aria-label={picking.allLabel} className="block @max-2xl:hidden" /></th> : null}
               {columns.map(({ label, className, isMain }) => <th key={label} scope="col" className={cn("px-4 text-left font-normal whitespace-nowrap", !isMain && "@max-2xl:hidden", className)}>{label}</th>)}
               <th scope="col" aria-sort="descending" className="w-28 px-4 text-right font-normal whitespace-nowrap @max-2xl:hidden">Time ({timeZone === "UTC" ? "UTC" : "local"})</th>
             </tr>

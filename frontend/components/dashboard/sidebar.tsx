@@ -111,7 +111,7 @@ function MainMenu({ collapsed, onShortcuts, onLeave }: MenuProps) {
                     <Icon aria-hidden="true" className="size-4 shrink-0" />
                     <span className={words}>{label}</span>
                     {count ? (
-                      <span className={cn("shrink-0 text-xs font-medium tabular-nums", count.urgent ? "rounded-full bg-destructive px-1.5 leading-5 text-destructive-foreground" : "text-muted-foreground", collapsed && (count.urgent ? "absolute -top-0.5 -right-0.5 px-1 text-[10px] leading-4" : "sr-only"))}>
+                      <span className={cn("shrink-0 text-xs font-medium tabular-nums", count.urgent ? "rounded-full bg-destructive px-1.5 leading-5 text-destructive-foreground" : "text-muted-foreground", collapsed && (count.urgent ? "absolute -top-0.5 -right-0.5 px-1 text-[0.625rem] leading-4" : "sr-only"))}>
                         <span aria-hidden="true">{count.shown}</span><span className="sr-only">, {count.said}</span>
                       </span>
                     ) : null}

@@ -104,7 +104,7 @@ function Trust({ row, config }: { row: DetectorRow; config: CorrelationConfig })
         <Fact icon={Users} label="On its own">{aloneWords(row, config)}</Fact>
         <Fact icon={Gauge} label="Confidence">
           {config.enabled ? <>Counts {weightWords(weight) === "Nothing" ? "for nothing" : weightWords(weight).toLowerCase()}{quiet(`Weight ${shownNumber(weight)}${settings ? "" : ", the default"}`)}</> : <>As reported{quiet("Weights do nothing while correlation is off")}</>}
-          {mapping.length > 0 ? quiet(<>In its own messages, {mapping.map(([action, confidence], index) => <span key={action}>{index > 0 ? ", " : ""}<span className="font-mono text-[13px]">{action}</span>&nbsp;is&nbsp;{formatConfidence(confidence)}</span>)}</>) : null}
+          {mapping.length > 0 ? quiet(<>In its own messages, {mapping.map(([action, confidence], index) => <span key={action}>{index > 0 ? ", " : ""}<span className="font-mono text-[0.8125rem]">{action}</span>&nbsp;is&nbsp;{formatConfidence(confidence)}</span>)}</>) : null}
         </Fact>
         {isConfirming(row) ? <Fact icon={ListFilter} label="Matches by">The same {(settings?.match_dimensions ?? []).map((dimension) => DIMENSIONS[dimension]).join(" or ")}</Fact> : (
           <Fact icon={ArrowUpRight} label="Outgoing">
@@ -152,10 +152,10 @@ function LastReports({ name }: { name: string }) {
       {isOld ? <div className="-my-4"><ErrorState title="Its reports could not be read" onRetry={() => { void mutate() }} /></div> : reports ? (
         <ul className="-mt-1">
           {reports.map((report) => (
-            <li key={report.event_id} className="flex items-baseline justify-between gap-3 py-1">
+            <li key={report.event_id} className="flex items-baseline justify-between gap-x-3 py-1 @max-3xs:flex-wrap">
               <div className="min-w-0">
                 <Link href={`/events?id=${encodeURIComponent(report.event_id)}`} className="rounded-sm underline-offset-4 hover:underline">
-                  <span className="font-mono text-[13px] wrap-anywhere">{report.victim_ip}</span> <span className="text-muted-foreground">{vectorName(report.vector)}, <ReportRate event={report} /></span>
+                  <span className="font-mono text-[0.8125rem] wrap-anywhere">{report.victim_ip}</span> <span className="text-muted-foreground">{vectorName(report.vector)}, <ReportRate event={report} /></span>
                 </Link>
                 <ReportState event={report} className="text-muted-foreground" />
               </div>
@@ -186,7 +186,7 @@ function Waiting({ name }: { name: string }) {
             <ul className="-mt-1">
               {data.signals.map((signal) => (
                 <li key={signal.signal_id} className="py-1">
-                  <p className="flex items-baseline justify-between gap-3"><span className="min-w-0 wrap-anywhere">{signal.vector ? vectorName(signal.vector) : "Any attack"} at {whereWords(signal)}</span><span className="shrink-0 text-muted-foreground"><Ago at={signal.ingested_at} /></span></p>
+                  <p className="flex items-baseline justify-between gap-x-3 @max-3xs:flex-wrap"><span className="min-w-0 wrap-anywhere">{signal.vector ? vectorName(signal.vector) : "Any attack"} at {whereWords(signal)}</span><span className="shrink-0 text-muted-foreground"><Ago at={signal.ingested_at} /></span></p>
                   <p className="text-muted-foreground">{signal.confidence === null ? "No confidence" : `${formatConfidence(signal.confidence)} confidence`}, waits until <time dateTime={signal.expires_at}>{formatTime(signal.expires_at)}</time></p>
                 </li>
               ))}
@@ -208,7 +208,7 @@ function AskedBy({ name }: { name: string }) {
   return (
     <section aria-label="Playbooks that ask for it">
       <Heading>Playbooks only for its reports</Heading>
-      <ul>{asking.map((playbook) => <li key={playbook.name} className="py-0.5"><Link href={playbookHref(playbook.name)} className={`font-mono text-[13px] wrap-anywhere ${LINK}`}>{playbook.name}</Link></li>)}</ul>
+      <ul>{asking.map((playbook) => <li key={playbook.name} className="py-0.5"><Link href={playbookHref(playbook.name)} className={`font-mono text-[0.8125rem] wrap-anywhere ${LINK}`}>{playbook.name}</Link></li>)}</ul>
     </section>
   )
 }

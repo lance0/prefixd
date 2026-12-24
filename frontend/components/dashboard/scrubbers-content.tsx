@@ -155,11 +155,11 @@ export function ScrubbersContent() {
                       <p className="text-pretty">{words.sentence}{state?.observed_at ? <span className="text-muted-foreground"> Its monitor answered <Ago at={state.observed_at} />.</span> : null}</p>
                       {state?.latch_reason ? <p className="text-muted-foreground wrap-anywhere">Reason: {state.latch_reason}</p> : null}
                       <p className="mt-1 text-muted-foreground">
-                        Sends to {targetsOf(config).map((target, index) => <span key={target}>{index > 0 ? " and " : ""}<span className="font-mono text-[13px] whitespace-nowrap">{target}</span></span>)}
+                        Sends to {targetsOf(config).map((target, index) => <span key={target}>{index > 0 ? " and " : ""}<span className="font-mono inline-block text-[0.8125rem] wrap-anywhere">{target}</span></span>)}
                         {config.redirect_route_target || (config.ipv4_target && config.ipv6_target) ? null : `, ${config.ipv4_target ? "IPv4" : "IPv6"} only`}
-                        {config.scope && config.scope !== "global" ? <>, in the routing table {config.scope}</> : null}, version <span className="font-mono text-[13px]">{config.revision}</span>
+                        {config.scope && config.scope !== "global" ? <>, in the routing table {config.scope}</> : null}, version <span className="font-mono text-[0.8125rem]">{config.revision}</span>
                       </p>
-                      <p className="text-pretty text-muted-foreground">{config.return_leg ? <>For TCP the answers go through it too: <span className="font-mono text-[13px]">{describeReturnLeg(config.return_leg)}</span></> : "Only the traffic to the address goes through it"}</p>
+                      <p className="text-pretty text-muted-foreground">{config.return_leg ? <>For TCP the answers go through it too: <span className="font-mono text-[0.8125rem]">{describeReturnLeg(config.return_leg)}</span></> : "Only the traffic to the address goes through it"}</p>
                     </div>
                     {canMutate ? <Button variant="outline" size="sm" aria-label={`Re-arm ${config.id}`} disabled={busy || !scrubbers.enabled || !state?.ready || state.armed} onClick={() => { void action(async () => { await armScrubber(config.id, config.revision); setMessage(`${config.id} is armed again. Nothing is diverted by that.`) }) }}>Re-arm</Button> : null}
                   </li>

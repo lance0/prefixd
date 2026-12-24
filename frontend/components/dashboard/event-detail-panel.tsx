@@ -49,10 +49,10 @@ function Rates({ event }: { event: Event }) {
       <Heading aside={direction ? `Reported as ${direction.direction}` : null}>Reported rate</Heading>
       <dl>
         {lines.map(({ label, icon: Icon, bps, pps }) => (
-          <div key={label} className="grid grid-cols-[7.5rem_1fr_1fr] gap-3 py-1.5">
-            <dt className="flex h-5 items-center gap-2 text-muted-foreground"><Icon aria-hidden="true" className="size-3.5 shrink-0" />{label}</dt>
-            <dd><Rate value={bps} unit="bps" text={formatBps(bps)} /></dd>
-            <dd><Rate value={pps} unit="pps" text={formatPps(pps)} /></dd>
+          <div key={label} className="flex flex-wrap gap-x-3 py-1.5">
+            <dt className="flex h-5 w-30 items-center gap-2 text-muted-foreground"><Icon aria-hidden="true" className="size-3.5 shrink-0" />{label}</dt>
+            <dd className="grow basis-24"><Rate value={bps} unit="bps" text={formatBps(bps)} /></dd>
+            <dd className="grow basis-24"><Rate value={pps} unit="pps" text={formatPps(pps)} /></dd>
           </div>
         ))}
       </dl>
@@ -115,7 +115,7 @@ function Observed({ id }: { id: string }) {
         {data.map((rule) => (
           <li key={`${rule.observation_id} ${rule.sequence}`} className="flex gap-2">
             <Eye aria-hidden="true" className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
-            <p className="min-w-0 text-pretty wrap-anywhere">{observedWords(rule)}<span className="block text-muted-foreground"><Link href={playbookHref(rule.playbook)} className="rounded-sm font-mono text-[13px] underline underline-offset-4">{rule.playbook}</Link>{rule.reason ? `. ${rule.reason}` : ""}</span></p>
+            <p className="min-w-0 text-pretty wrap-anywhere">{observedWords(rule)}<span className="block text-muted-foreground"><Link href={playbookHref(rule.playbook)} className="rounded-sm font-mono text-[0.8125rem] underline underline-offset-4">{rule.playbook}</Link>{rule.reason ? `. ${rule.reason}` : ""}</span></p>
           </li>
         ))}
       </ul>
@@ -203,7 +203,7 @@ export function OtherAddressPanel({ id, name, address, ...props }: PanelProps & 
 
   return (
     <PanelFrame {...props} title="Another address" isAddress={false} note={<span className="font-mono text-xs">{id}</span>}>
-      <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={`This link is to a ${name} that is not about this address.`} rest={address === "any" ? "The rule is for any address." : <>The {name} is about <span className="font-mono text-[13px] wrap-anywhere">{address}</span>.</>} />
+      <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={`This link is to a ${name} that is not about this address.`} rest={address === "any" ? "The rule is for any address." : <>The {name} is about <span className="font-mono text-[0.8125rem] wrap-anywhere">{address}</span>.</>} />
       <MoreLink icon={name === "rule" ? Zap : Radar} href={href}>Open the {name}{history ? " there" : ""}</MoreLink>
     </PanelFrame>
   )
