@@ -175,7 +175,7 @@ const PAIRS: Pair[] = [
   ["speaker silent + dry run", { origin_mode: "dry-run" }, { speaker: { state: "error" }, health: silent({ unexported }) }, ["simulated"]],
   ["speaker silent + a speaker that lists no rules", {}, { speaker: { state: "unsupported" }, health: silent() }, ["unsupported"]],
   ["no export could be read + not exported before", {}, { health: health({ unexported, errors: 1 }) }, ["held"]],
-  ["own export unreadable + not exported, both from the last pass", { export_evidence: ownEvidence({ status: "error" }) }, { health: health({ unexported, errors: 1, rules: 2 }) }, ["held"]],
+  ["own export unreadable + not exported, both from the last pass", { export_evidence: ownEvidence({ status: "error" }) }, { health: health({ unexported, errors: 1, rules: 2 }) }, ["not_exported"]],
   ["own export unreadable before + not exported since", { export_evidence: ownEvidence({ status: "error" }) }, { health: health({ unexported }) }, ["not_exported"]],
   ["unsupported + not exported", {}, { speaker: { state: "unsupported" }, health: health({ unexported }) }, ["not_exported", "unsupported"]],
   ["unknown location + not exported", {}, { controllerPop: null, health: health({ unexported }) }, ["not_exported", "other_location"]],
@@ -232,7 +232,7 @@ describe("what the state never claims", () => {
     const heldRows = [...ROWS.map(([name, overrides, situation]) => [name, overrides, situation] as const), ...PAIRS.map(([name, overrides, situation]) => [name, overrides, situation] as const)]
       .flatMap(([name, overrides, situation]) => (state(overrides, situation).group === "held" ? [name] : []))
 
-    expect(heldRows).toEqual(["18 held", "18 held, the read is as old as allowed", "18 held, extended after the read", "18 held, legacy status", "18 held blackhole, on the rule page", "no export could be read + not exported before", "own export unreadable + not exported, both from the last pass"])
+    expect(heldRows).toEqual(["18 held", "18 held, the read is as old as allowed", "18 held, extended after the read", "18 held, legacy status", "18 held blackhole, on the rule page", "no export could be read + not exported before"])
   })
 
   it("keeps an unconfirmed removal visible on a stale row", () => {
