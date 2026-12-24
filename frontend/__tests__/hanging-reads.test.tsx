@@ -70,11 +70,11 @@ describe("a read that does not answer", () => {
 
   it("does not leave a count of the open attacks", clocked(async () => {
     renderLive(<GroupsTab />, "/correlation?tab=groups")
-    expect(await screen.findByText(/1 is open now/)).toBeInTheDocument()
+    expect(await screen.findByText(/1 waits for more reports/)).toBeInTheDocument()
     hang("/v1/signal-groups")
     await wait(25)
-    expect(screen.getByText(/How many are open now is not known/)).toBeInTheDocument()
-    expect(screen.getByText("The open attacks could not be read again.")).toBeInTheDocument()
+    expect(screen.getByText(/How many wait for more reports is not known/)).toBeInTheDocument()
+    expect(screen.getByText("The attacks could not be read again.")).toBeInTheDocument()
   }))
 
   it("does not leave a diversion as active", clocked(async () => {
@@ -315,8 +315,8 @@ describe("a page that comes back into view", () => {
     fireEvent.click(screen.getByRole("button", { name: "Other page" }))
     expect(itemButton("group")).toBeInTheDocument()
     await wait(2)
-    expect(screen.queryByText("The open attacks could not be read again.")).not.toBeInTheDocument()
+    expect(screen.queryByText("The attacks could not be read again.")).not.toBeInTheDocument()
     await wait(3)
-    expect(screen.getByText("The open attacks could not be read again.")).toBeInTheDocument()
+    expect(screen.getByText("The attacks could not be read again.")).toBeInTheDocument()
   }))
 })

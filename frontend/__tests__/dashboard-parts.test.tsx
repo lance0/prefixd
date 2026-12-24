@@ -177,6 +177,13 @@ describe("proof", () => {
     expect(values({ ...rule, export_evidence: exported }, { ...context(), health: healthWith({ historical: false }) })["Exported to peers"]).toBe("1 of 2, edge1")
   })
 
+  it("calls the exports earlier while the speaker does not answer", () => {
+    const silent: HealthResponse = { ...healthWith({ historical: false }), gobgp: { status: "error" } }
+    const base = context()
+    const given = { ...base, speakerEvidence: { ...base.speakerEvidence, speaker: { state: "error" as const }, lastReadAt: at(-40) }, health: silent }
+    expect(values({ ...rule, export_evidence: exported }, given)).toMatchObject({ "Held by the speaker": "Could not be read", "Exported to peers": "Read earlier; unknown now" })
+  })
+
   it("names the time of the export read", () => {
     render(<Proof mitigation={{ ...rule, export_evidence: exported }} context={context()} />)
     expect(screen.getByRole("row", { name: /^Exported to peers/ })).toHaveTextContent("16:59:51 UTC")

@@ -96,6 +96,8 @@ describe("reported addresses", () => {
     expect(reported(late)).toEqual([])
     expect([...sendingAttacks([late], now)]).toEqual([])
     expect(noRuleWords({ last: late }, false)).toBe("The attack had already ended")
+    // It can be on again by now.
+    expect(noRuleWords({ last: { ...late, outcome: "paused" } }, false)).toBe("Automation was paused")
   })
 
   it("lists the addresses that send an attack apart", () => {

@@ -1445,8 +1445,9 @@ export async function getPeerSessions(): Promise<PeerSessionsResponse> {
   return { status, observed_at, peers: rows }
 }
 
+/** Never shares an in-flight read, for the same reason as `getSpeakerRoutes`. */
 export async function getHealthDetail(): Promise<HealthResponse> {
-  const data = await fetchApi<Omit<HealthResponse, "bgp_session_up" | "build"> & { build?: JsonValue }>("/v1/health/detail")
+  const data = await fetchApi<Omit<HealthResponse, "bgp_session_up" | "build"> & { build?: JsonValue }>("/v1/health/detail", { cache: "no-store" })
   const sessions = Object.values(data.bgp_sessions ?? {})
   const router = data.router_sessions
 

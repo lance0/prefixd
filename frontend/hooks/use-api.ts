@@ -23,11 +23,18 @@ export function useHealth() {
   )
 }
 
-// Client receipt time belongs to the SWR snapshot, never the public API schema.
-export type HealthDetailSnapshot = api.HealthResponse & { receivedAt: number }
+let order = 0
+
+/** Tells what came first. The clock cannot: browsers round it, so a request and what was before it can have the same time. */
+export const nextOrder = () => ++order
+
+// Client receipt time belongs to the SWR snapshot, never the public API schema. So does `order`, from when the request was sent.
+export type HealthDetailSnapshot = api.HealthResponse & { receivedAt: number; order: number }
 
 export async function fetchHealthDetailSnapshot(): Promise<HealthDetailSnapshot> {
-  return { ...await api.getHealthDetail(), receivedAt: performance.now() }
+  const sent = nextOrder()
+
+  return { ...await api.getHealthDetail(), receivedAt: performance.now(), order: sent }
 }
 
 export function healthReceiptAge(receivedAt: number | undefined, now: number): number | null {
@@ -108,16 +115,17 @@ export function useStats() {
   )
 }
 
-/** `requestedAt` is the client's monotonic clock when this physical request started. */
-export type SpeakerRoutesSnapshot = api.SpeakerRoutesResponse & { requestedAt: number }
+/** `order` is from when this physical request was sent. */
+export type SpeakerRoutesSnapshot = api.SpeakerRoutesResponse & { order: number }
 
 export async function fetchSpeakerRoutesSnapshot(): Promise<SpeakerRoutesSnapshot> {
+  const sent = nextOrder()
   const requestedAt = performance.now()
 
   const routes = await api.getSpeakerRoutes()
   recordControllerTime(routes.read_at, requestedAt)
 
-  return { ...routes, requestedAt }
+  return { ...routes, order: sent }
 }
 
 /** The evidence for rules passes a slower interval; the inventory view keeps the default. */
