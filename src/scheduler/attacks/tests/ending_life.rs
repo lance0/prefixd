@@ -101,10 +101,208 @@ fn check_warning(alert: &Alert, stop: Timestamp, closes_at: Timestamp, action: &
         closes_at <= stop
     );
     assert_eq!(
-        alert.message.contains("stays open without a rule"),
+        alert.message.contains("stays open without this rule"),
         closes_at > stop
     );
 }
+/// Exercise the operation advertised in the warning, including the cases
+/// where admission must wait until the original owner has gone.
+#[tokio::test]
+async fn the_operator_can_follow_each_warning_through_the_api() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    for case in [
+        "final",
+        "age",
+        "lifetime",
+        "reduced lifetime",
+        "simulation",
+        "blackhole",
+        "withdrawal_waiting",
+        "paused",
+        "safelisted",
+        "ownership_conflict",
+        "policy_changed",
+        "no_renewing_attack",
+    ] {
+        let db = Db::mock();
+        let books = if case == "blackhole" {
+            hole(120)
+        } else {
+            flood(120)
+        };
+        let configure = |s: &mut Settings| {
+            alerting(s);
+            match case {
+                "blackhole" => blackhole(s),
+                "simulation" => {
+                    s.mode = OperationMode::DryRun;
+                    s.timers.open_attack_max_age_seconds.police = 120;
+                }
+                "withdrawal_waiting" => s.timers.unban_hold_seconds = 100,
+                "lifetime" => s.guardrails.max_lifetime_seconds = Some(120),
+                "final" => s.timers.open_attack_max_age_seconds.police = 120,
+                _ => (),
+            }
+        };
+        let w = World::with_playbooks(&db, &books, configure);
+        if case == "no_renewing_attack" {
+            db.fail_answers(true).await;
+            w.event(ban("live")).await;
+        } else {
+            admit(&w, ban("live")).await;
+        }
+        let mut rule = w.rules().await.pop().unwrap();
+        let id = rule.mitigation_id;
+        let path = format!("/v1/mitigations/{id}");
+        match case {
+            "withdrawal_waiting" => {
+                // A rule inherited from before shared holders vetoed deferral.
+                rule.deferred_by = Some(crate::domain::DeferredUnban {
+                    operation_id: Uuid::new_v4(),
+                    event_id: Uuid::new_v4(),
+                    source: FNM.into(),
+                    actor_type: "detector".into(),
+                    actor: FNM.into(),
+                    reason: "unban".into(),
+                    deferred_at: w.clock.now(),
+                });
+                let Db::Mock(repo) = &db else { unreachable!() };
+                repo.update_mitigation(&rule).await.unwrap();
+            }
+            "paused" => assert_eq!(
+                w.call(
+                    "POST",
+                    "/v1/automation/pause",
+                    json!({"reason":"maintenance"})
+                )
+                .await
+                .0,
+                StatusCode::OK
+            ),
+            "ownership_conflict" => {
+                rule.scope_hash = "legacy".into();
+                let Db::Mock(repo) = &db else { unreachable!() };
+                repo.update_mitigation(&rule).await.unwrap();
+            }
+            _ => (),
+        }
+        let w = match case {
+            "age" | "reduced lifetime" | "safelisted" => World::at(&db, w.clock.clone(), |s| {
+                alerting(s);
+                match case {
+                    "age" => s.timers.open_attack_max_age_seconds.police = 90,
+                    "reduced lifetime" => s.guardrails.max_lifetime_seconds = Some(90),
+                    "safelisted" => s.safelist.prefixes.push(format!("{VICTIM}/32")),
+                    _ => (),
+                }
+            }),
+            _ => w,
+        };
+        if case == "policy_changed" {
+            w.state.playbooks.write().await.value =
+                Playbooks::from_yaml(&flood(120).replace("5000000", "6000000")).unwrap();
+        }
+        w.advance(60);
+        // An unanswered ban is visible in detail only after the pass has
+        // observed it outside the admission lock.
+        w.pass(&mut AttackWindow::default()).await;
+        let response = detail(&w, "live").await;
+        let reason = &response["attack"]["rules"][0]["renewal_blocked_reason"];
+        match case {
+            "final" | "simulation" | "lifetime" => assert!(reason.is_null(), "{case}: {response}"),
+            "age" | "reduced lifetime" => assert_eq!(reason, "limit_reached"),
+            _ => assert_eq!(reason, case),
+        }
+        let all = w.attack_alerts().await;
+        let alerts = endings(&all);
+        assert_eq!(alerts.len(), 1, "{case}: {alerts:?}");
+        let message = &alerts[0].message;
+        assert!(message.contains(&id.to_string()), "{case}: {message}");
+        let (status, current) = w.call("GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{case}: {current}");
+        assert_eq!(current["status"], "active", "{case}");
+        let extend = async || {
+            w.call(
+                "POST",
+                &format!("{path}/extend"),
+                json!({"reason":"attack continues", "ttl_seconds":600}),
+            )
+            .await
+        };
+        match case {
+            "final" | "age" | "withdrawal_waiting" | "no_renewing_attack" => {
+                assert!(
+                    message.contains(&format!("extend rule {id}")),
+                    "{case}: {message}"
+                );
+                let (status, result) = extend().await;
+                assert_eq!(status, StatusCode::OK, "{case}: {result}");
+                assert_eq!(result["extended"], true);
+                assert_eq!(result["mitigation"]["mitigation_id"], json!(id));
+                assert!(w.rules().await[0].deferred_by.is_none());
+            }
+            "paused" => {
+                assert!(message.contains("Resume automation"));
+                assert_eq!(
+                    w.call(
+                        "POST",
+                        "/v1/automation/resume",
+                        json!({"reason":"reviewed"})
+                    )
+                    .await
+                    .0,
+                    StatusCode::OK
+                );
+                assert_eq!(renew(&w).await, 1);
+            }
+            "safelisted" | "ownership_conflict" | "policy_changed" => {
+                assert!(message.contains(&format!("Review rule {id}")));
+                assert_eq!(current["mitigation_id"], json!(id));
+                if case == "safelisted" {
+                    assert_eq!(extend().await.0, StatusCode::UNPROCESSABLE_ENTITY);
+                }
+            }
+            "simulation" => {
+                assert!(message.contains("simulation and cannot be extended"));
+                assert_eq!(extend().await.0, StatusCode::CONFLICT);
+                assert_eq!(w.speaker.inner.mutation_calls(), 0);
+            }
+            "lifetime" | "reduced lifetime" | "blackhole" => {
+                let bh = case == "blackhole";
+                assert!(message.contains("is withdrawn"), "{case}: {message}");
+                assert!(!message.contains("extend rule"));
+                assert_eq!(
+                    extend().await.0,
+                    if bh {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::UNPROCESSABLE_ENTITY
+                    }
+                );
+                let request = if bh {
+                    json!({"action":"blackhole", "victim_ip":VICTIM, "confirm_victim_ip":VICTIM, "ttl_seconds":60, "reason":"attack continues"})
+                } else {
+                    json!({"action":"police", "victim_ip":VICTIM, "protocol":"udp", "rate_bps":5000000, "ttl_seconds":60, "reason":"attack continues"})
+                };
+                assert_eq!(
+                    w.call("POST", "/v1/mitigations", request.clone()).await.0,
+                    StatusCode::CONFLICT,
+                    "{case}"
+                );
+                w.advance(60);
+                w.sweep().await;
+                let (status, saved) = w.call("POST", "/v1/mitigations", request).await;
+                assert!(status.is_success(), "{case}: {status} {saved}");
+                assert!(saved["mitigation_id"].is_string(), "{saved}");
+                assert_ne!(saved["mitigation_id"], json!(id));
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_lost_unban_warns_once_at_five_forty_five_and_ends_by_max_age() {
     let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
@@ -251,6 +449,156 @@ async fn three_hundred_renewals_with_the_same_stop_warn_once() {
     w.pass(&mut window).await;
     seen.extend(w.attack_alerts().await);
     assert_eq!(endings(&seen).len(), 1, "no repeat after 300 moves");
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_holders_do_not_spend_the_six_hour_warning() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let db = Db::mock();
+    let w = World::with_playbooks(&db, &flood(1800), alerting);
+    let mut window = AttackWindow::default();
+    let start = w.clock.now();
+    admit(&w, ban("known")).await;
+    for tick in 1..=23 {
+        w.advance(900);
+        tokio::time::advance(Duration::from_secs(900)).await;
+        if matches!(tick, 4 | 5) {
+            let name = if tick == 4 { "unknown-b" } else { "unknown-c" };
+            db.fail_answers(true).await;
+            w.event(ban(name)).await;
+            db.fail_answers(false).await;
+            assert_eq!(
+                w.attack(name).await.unwrap().coverage(),
+                AttackCoverage::Unknown
+            );
+            assert_eq!(w.rules().await.len(), 1);
+            assert_eq!(
+                w.rules().await[0].expires_at,
+                w.clock.now() + SignedDuration::from_secs(1800)
+            );
+        } else {
+            renew(&w).await;
+        }
+        w.pass(&mut window).await;
+        let alerts = w.attack_alerts().await;
+        match tick {
+            4 | 5 => {
+                assert_eq!(alerts.len(), 1);
+                assert_eq!(alerts[0].event_type, AlertEventType::AttackUnprotected);
+                assert!(alerts[0].message.contains("check its live rules"));
+            }
+            23 => {
+                assert_eq!(alerts.len(), 1);
+                assert_eq!(alerts[0].event_type, AlertEventType::AttackEnding);
+                assert!(
+                    alerts[0]
+                        .message
+                        .contains(&utc(start + SignedDuration::from_hours(6)))
+                );
+            }
+            _ => assert!(alerts.is_empty(), "tick {tick}: {alerts:?}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partial_refusal_joins_an_already_warned_rule() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let w = World::new(&Db::mock(), |s| {
+        alerting(s);
+        s.quotas.max_active_per_customer = 1;
+        s.guardrails.max_lifetime_seconds = Some(300);
+    });
+    w.event(pair("first")).await;
+    w.advance(150);
+    let mut window = AttackWindow::default();
+    w.pass(&mut window).await;
+    let first = w.attack_alerts().await;
+    assert_eq!(endings(&first).len(), 1);
+    w.state.playbooks.write().await.value =
+        Playbooks::from_yaml(&PLAYBOOKS.replace("300", "150")).unwrap();
+    w.event(pair("second")).await;
+    let joined = w.attack("second").await.unwrap();
+    assert_eq!((joined.rules_live, joined.rules_refused), (1, 1));
+    assert_eq!(
+        first.last().unwrap().mitigation_id,
+        Some(joined.rules[0].mitigation_id.to_string())
+    );
+    tokio::time::advance(Duration::from_secs(301)).await;
+    w.pass(&mut window).await;
+    let alerts = w.attack_alerts().await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert_eq!(alerts[0].event_type, AlertEventType::AttackUnprotected);
+    assert!(alerts[0].message.starts_with("1 open attack at"));
+    assert!(alerts[0].message.contains("some rules were refused"));
+}
+
+#[tokio::test]
+async fn a_twenty_minute_last_step_warns_fifteen_minutes_before_stop() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let w = World::with_playbooks(&Db::mock(), &flood(1200), |s| {
+        alerting(s);
+        s.timers.open_attack_max_age_seconds.police = 3600;
+    });
+    let stop = w.clock.now() + SignedDuration::from_hours(1);
+    admit(&w, ban("twenty")).await;
+    for _ in 0..4 {
+        w.advance(600);
+        assert_eq!(renew(&w).await, 1);
+    }
+    assert_eq!(w.rules().await[0].expires_at, stop);
+    let mut window = AttackWindow::default();
+    w.advance(299);
+    w.pass(&mut window).await;
+    assert!(w.attack_alerts().await.is_empty());
+    w.advance(1);
+    w.pass(&mut window).await;
+    let alerts = w.attack_alerts().await;
+    assert_eq!(alerts.len(), 1);
+    check_warning(&alerts[0], stop, stop, "police");
+}
+
+#[tokio::test]
+async fn the_short_last_renewal_preserves_the_advertised_lifetime() {
+    let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
+        .lock()
+        .await;
+    let w = World::with_playbooks(&Db::mock(), &flood(60), |s| {
+        alerting(s);
+        s.timers.min_ttl_seconds = 60;
+        s.guardrails.max_lifetime_seconds = Some(190);
+    });
+    let start = w.clock.now();
+    let stop = start + SignedDuration::from_secs(190);
+    let mut window = AttackWindow::default();
+    admit(&w, ban("capped")).await;
+    assert_eq!(stop_at(&w, "capped").await, json!(stop));
+    for deadline in [90, 120, 150, 180, 190] {
+        w.advance(30);
+        assert_eq!(renew(&w).await, 1);
+        assert_eq!(
+            w.rules().await[0].expires_at,
+            start + SignedDuration::from_secs(deadline)
+        );
+        assert_eq!(stop_at(&w, "capped").await, json!(stop));
+        w.pass(&mut window).await;
+        let alerts = w.attack_alerts().await;
+        if deadline == 180 {
+            assert_eq!(alerts.len(), 1);
+            assert!(alerts[0].message.contains(&utc(stop)));
+        } else {
+            assert!(alerts.is_empty(), "{deadline}: {alerts:?}");
+        }
+    }
+    w.advance(40);
+    w.sweep().await;
+    assert!(!w.rules().await[0].is_active());
 }
 
 #[tokio::test]

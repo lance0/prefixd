@@ -199,7 +199,7 @@ impl Repository {
                      updated_at = greatest(w.t, m.updated_at + interval '1 microsecond')
                  FROM winner w WHERE m.mitigation_id = w.id
                    AND w.expires_at - w.t <= interval '0.5 second' * w.ttl
-                   AND w.deadline > w.expires_at AND w.deadline - w.t >= make_interval(secs => $12)
+                   AND w.deadline > w.expires_at AND w.ttl >= $12
                  RETURNING m.*"
             ))
             .bind(&settings.pop).bind(&ids).bind(settings.mode.as_str()).bind(&sources)

@@ -764,13 +764,21 @@ seconds. An attack closes at the longer of the two, counted from the time the
 controller received the ban. Each action's own age limits its rule's automatic
 stop and the deadline at [ban admission](api.md#interrupted-ban-retries),
 counted from the receipt time of the attack that holds it. Renewal never passes
-that stop. `attack.ending` is due 15 minutes before it, or immediately for
-an unknown attack with a live rule. Each pass queues up to eight endings,
-earliest first. With the default ages a police rule warns at 5:45 hours and
-ends with its attack at 6:00; a discard rule warns at 45 minutes, ends at 1
-hour, and its attack stays open to 6 hours. Lowering the age does not shorten a
-rule already installed, but it moves the automatic stop that renewal is held
-to, so a restart with a lower age can warn again at the new stop.
+that stop. `attack.ending` is due when at most 15 minutes remain to that stop and
+at least half of the interval from the rule's start to that stop has passed; the
+start is `created_at` unless renewal is blocked, then `updated_at`. Each complete
+pass queues up to eight endings, earliest first. With the default ages a police
+rule warns at 5:45 hours and ends with its attack at 6:00; a discard rule warns
+at 45 minutes, ends at 1 hour, and its attack stays open to 6 hours. Lowering the
+age does not shorten a rule already installed, but it moves the automatic stop
+that renewal is held to, so a restart with a lower age can warn again at the new
+stop.
+
+`timers.min_ttl_seconds` and `timers.max_ttl_seconds` are inclusive bounds for
+new FlowSpec rules and operator extensions. Automatic renewal checks the minimum
+against the chosen playbook TTL, not against the time left to the automatic stop,
+so the final automatic grant can be shorter than `min_ttl_seconds` when the stop
+is closer. New rules and operator extensions still require the minimum.
 
 `unban_hold_seconds` keeps a detector ban installed for at least that long
 after the latest ban. An unban inside the hold does not withdraw the rule; the
@@ -778,7 +786,9 @@ controller lowers the mitigation's expiry to the hold deadline and the existing
 TTL expiry withdraws it with the detector's identity. The value is at or below
 the FlowSpec TTL cap, `timers.max_ttl_seconds`. The hold is off by default.
 Enable it only after a lab test shows that FlowSpec hides the attack from
-the detector's sampling.
+the detector's sampling. A true operator extension of the rule raises its
+expiry, clears the deferred unban and keeps the rule installed; an unchanged
+extension leaves the deferral in place.
 
 With a standby controller and leased rules, a database outage can delay a
 deferred withdrawal. If the database goes down after an unban is deferred and
@@ -1088,15 +1098,22 @@ until the end arrives, shows which open attacks have no rule, warns with
 [`attack.ending`](../how-to/alerting.md#rules-close-to-automatic-stop) before a
 live rule's automatic stop, and sends
 [`attack.unprotected`](../how-to/alerting.md#open-attacks-without-a-rule) when
-it has none.
+it has no live rule, when some rules were refused and at least one is live, or
+when the attack is `unknown` whether or not it has a live rule. The two alerts
+are independent.
 
 At half the current playbook TTL remaining, prefixd can extend a live detector
 FlowSpec rule if an open attack still qualifies for that same rule. Renewal
 stops at the attack's age for the rule's action or the rule lifetime limit,
 whichever comes first. It never recreates an expired rule or extends a
-blackhole or manual mitigation. Every attack that holds the rule counts, not
-only those shown in the event detail's first 20 rules. The rule's automatic
-stop is the latest stop of those attacks, capped by
+blackhole or manual mitigation. When a live enforced FlowSpec rule approaches
+its automatic stop, an operator can extend it by ID
+(`POST /v1/mitigations/{id}/extend`); the attack age does not cap an operator
+extension. A rule at `guardrails.max_lifetime_seconds`, a blackhole or a
+dry-run simulation cannot be extended; after the rule stops, a new rule can be
+created, and a simulation needs enforced mode for protection. Every attack that
+holds the rule counts, not only those shown in the event detail's first 20
+rules. The rule's automatic stop is the latest stop of those attacks, capped by
 `guardrails.max_lifetime_seconds`. When no source has `reports_end: true`, a
 rule uses its own deadline: `GET /v1/events/{id}` reports `automatic_stop_at`
 equal to `expires_at` and `no_renewing_attack` for an otherwise eligible rule. See the [event detail
@@ -1155,9 +1172,11 @@ sources:
 - `GET /v1/events/{id}` shows each live rule's `automatic_stop_at` in UTC and
   `renewal_blocked_reason` when renewal is blocked. List pages omit both fields.
   A failed read is an error, never a blank or guessed reason.
-- An `unknown` attack with a live rule warns with `attack.ending` on the next
-  complete pass. It does not also send `attack.unprotected`; that follows only
-  if its last rule ends while the attack stays open.
+- An `unknown` attack is reported by `attack.unprotected` whether or not it has
+  a live rule. A partly refused attack with at least one live rule is reported
+  too. `attack.unprotected` is independent of `attack.ending` and alert
+  subscriptions: each is reported once per attack for that state, and a
+  destination subscribed to both can receive both messages for one attack.
 
 `prefixd --check` prints the setting and the ages for each source, and
 `GET /v1/health/detail` returns them as `open_attacks`.

@@ -85,6 +85,36 @@ pub(super) async fn detail_explains_every_renewal_block(db: Db) {
     blocked(&w, "first", "ownership_conflict").await;
 }
 
+pub(super) async fn alternate_ipv6_owner_blocks_detail_and_warning(db: Db) {
+    let w = World::new(&db, alerting);
+    *w.state.inventory.write().await = Inventory::new(vec![crate::config::Customer {
+        customer_id: "v6".into(),
+        name: "IPv6".into(),
+        prefixes: vec!["2001:db8::/48".into()],
+        services: vec![],
+    }]);
+    assert_eq!(
+        w.event(ban_for("v6", "2001:db8::1")).await.0,
+        StatusCode::ACCEPTED
+    );
+    let mut other = w.rules().await.pop().unwrap();
+    let first = other.mitigation_id;
+    assert_eq!(other.match_criteria.dst_prefix, "2001:db8::1/128");
+    let original = other.scope_hash;
+    other.mitigation_id = Uuid::new_v4();
+    other.match_criteria.dst_prefix = "2001:0DB8:0:0:0:0:0:1/128".into();
+    other.scope_hash = other.match_criteria.scope_hash_for(other.action_type);
+    assert_ne!(original, other.scope_hash);
+    w.state.repo.insert_mitigation(&other).await.unwrap();
+    w.advance(60);
+    blocked(&w, "v6", "ownership_conflict").await;
+    w.pass(&mut AttackWindow::default()).await;
+    let alerts = w.attack_alerts().await;
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].mitigation_id, Some(first.to_string()));
+    assert!(alerts[0].message.contains("ownership is in conflict"));
+}
+
 pub(super) async fn detail_reads_all_holders_without_a_lifecycle_lock(db: Db) {
     let w = World::new(&db, |s| s.mode = OperationMode::DryRun);
     w.event(ban("first")).await;
@@ -124,18 +154,19 @@ pub(super) async fn detail_reads_all_holders_without_a_lifecycle_lock(db: Db) {
 pub(super) async fn detail_and_ending_follow_the_remaining_attack_type(db: Db) {
     let w = World::new(&db, |s| {
         alerting(s);
-        s.guardrails.max_lifetime_seconds = Some(600);
+        s.guardrails.max_lifetime_seconds = Some(180);
     });
     renewal::transfer_tcp_rule(&w).await;
     let stored = w.rules().await.pop().unwrap();
     assert_eq!(stored.vector.as_str(), "syn_flood");
-    let stop = stored.created_at + SignedDuration::from_secs(600);
+    let stop = stored.created_at + SignedDuration::from_secs(180);
     let detail = rule(&w, "ack_flood").await;
     assert_eq!(detail["mitigation_id"], json!(stored.mitigation_id));
     assert_eq!(detail["automatic_stop_at"], json!(stop));
     assert!(stop > stored.expires_at);
     assert!(detail.get("renewal_blocked_reason").is_none(), "{detail}");
 
+    w.advance(90);
     w.pass(&mut AttackWindow::default()).await;
     let alerts = w.attack_alerts().await;
     assert_eq!(alerts.len(), 1);
@@ -156,27 +187,24 @@ pub(super) async fn detail_and_ending_follow_the_remaining_attack_type(db: Db) {
     );
 }
 
-pub(super) async fn partial_refusal_never_duplicates_an_ending(db: Db) {
+pub(super) async fn partial_refusal_and_ending_are_independent(db: Db) {
     let w = World::new(&db, |s| {
         alerting(s);
         s.quotas.max_active_per_customer = 1;
-        s.guardrails.max_lifetime_seconds = Some(600);
+        s.guardrails.max_lifetime_seconds = Some(300);
     });
     w.event(pair("partial")).await;
     let attack = w.attack("partial").await.unwrap();
     assert_eq!((attack.rules_live, attack.rules_refused), (1, 1));
     let mut window = AttackWindow::default();
+    w.advance(150);
     w.pass(&mut window).await;
     let warnings = w.attack_alerts().await;
-    assert_eq!(warnings.len(), 1);
-    assert_eq!(warnings[0].event_type, AlertEventType::AttackEnding);
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert_eq!(warnings[0].event_type, AlertEventType::AttackUnprotected);
+    assert_eq!(warnings[1].event_type, AlertEventType::AttackEnding);
     w.pass(&mut window).await;
     assert!(w.attack_alerts().await.is_empty());
-    w.advance(301);
-    w.pass(&mut window).await;
-    let loss = w.attack_alerts().await;
-    assert_eq!(loss.len(), 1);
-    assert_eq!(loss[0].event_type, AlertEventType::AttackUnprotected);
 }
 
 #[tokio::test]
@@ -215,7 +243,7 @@ async fn unprotected_only_filters_skip_outlook_and_keep_partial_and_unknown_aler
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_partial_attack_stays_told_while_an_ending_suppresses_it() {
+async fn a_partial_attack_stays_told_across_a_pause_and_ending() {
     let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
         .lock()
         .await;
@@ -256,7 +284,7 @@ async fn a_partial_attack_stays_told_while_an_ending_suppresses_it() {
 }
 
 #[tokio::test]
-async fn only_unknown_rules_need_an_outlook_before_the_last_fifteen_minutes() {
+async fn even_unknown_rules_skip_the_outlook_before_the_last_fifteen_minutes() {
     let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
         .lock()
         .await;
@@ -275,19 +303,17 @@ async fn only_unknown_rules_need_an_outlook_before_the_last_fifteen_minutes() {
             .is_server_error()
     );
     db.fail_bans(false).await;
-    let Db::Mock(repo) = &db else { unreachable!() };
-    repo.fail_active_reads.store(true, SeqCst);
-    let mut window = AttackWindow::default();
-    w.pass(&mut window).await;
-    assert_eq!(w.alerts().await.len(), 1);
-    repo.fail_active_reads.store(false, SeqCst);
     db.fail_answers(true).await;
     w.event(ban_for("unknown", "203.0.113.12")).await;
-    w.pass(&mut window).await;
+    assert_eq!(w.attack("unknown").await.unwrap().rules_live, 1);
+    let Db::Mock(repo) = &db else { unreachable!() };
+    repo.fail_active_reads.store(true, SeqCst);
+    w.pass(&mut AttackWindow::default()).await;
     let alerts = w.attack_alerts().await;
     assert_eq!(alerts.len(), 1);
-    assert_eq!(alerts[0].event_type, AlertEventType::AttackEnding);
-    assert_eq!(alerts[0].victim_ip.as_deref(), Some("203.0.113.12"));
+    assert_eq!(alerts[0].event_type, AlertEventType::AttackUnprotected);
+    assert!(alerts[0].message.contains("203.0.113.11"));
+    assert!(alerts[0].message.contains("203.0.113.12"));
 }
 
 #[tokio::test]
@@ -379,13 +405,16 @@ async fn a_failed_outlook_or_lost_turn_sends_nothing_and_forgets_nothing() {
     let repo = Arc::new(MockRepository::new());
     let w = World::new(&Db::Mock(repo.clone()), |s| {
         alerting(s);
-        s.guardrails.max_lifetime_seconds = Some(600);
+        s.guardrails.max_lifetime_seconds = Some(120);
     });
     let mut window = AttackWindow::default();
     w.event(ban("first")).await;
+    w.advance(1);
+    w.event(ban_for("second", "203.0.113.11")).await;
+    w.advance(59);
     w.pass(&mut window).await;
     assert_eq!(w.attack_alerts().await.len(), 1);
-    w.event(ban_for("second", "203.0.113.11")).await;
+    w.advance(1);
     let second = w.attack("second").await.unwrap().event_id;
     repo.fail_active_reads.store(true, SeqCst);
     assert!(

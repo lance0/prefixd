@@ -802,9 +802,12 @@ FastNetMon reports an attack once and stays silent until its unban, so without
 renewal a rule ends at its TTL while the attack may go on. With
 [`reports_end: true`](../../reference/configuration.md#open-attacks) for
 `fastnetmon`, prefixd shows the attack as open until the unban, renews a
-qualifying live FlowSpec rule at half TTL up to its automatic stop, schedules
-`attack.ending` 15 minutes before that stop, and sends `attack.unprotected`
-when it has no rule. FastNetMon does not need to repeat a ban to keep a rule
+qualifying live FlowSpec rule at half TTL up to its automatic stop, warns with
+`attack.ending` when at most 15 minutes remain to that stop and at least half
+of the interval from the rule's start has passed, and sends
+`attack.unprotected` when the attack has no live rule, when some rules were
+refused and at least one is live, or when the answer is `unknown` whether or
+not a rule is live. FastNetMon does not need to repeat a ban to keep a rule
 alive. New installs have the setting; existing installs add it to the source in
 `correlation.yaml`:
 
@@ -826,15 +829,22 @@ deadline. An attack without an end closes at the longer of the two
 `timers.open_attack_max_age_seconds` values: six hours from receipt by default
 for both police and discard.
 
-`attack.ending` is the warning that automatic protection is about to stop. With
-the default ages it comes at 5:45 hours for a police rule and at 45 minutes for a
-discard rule. It names the address, vector, action and exact stop in UTC. A
-police rule and its attack both end at 6 hours by default, so the warning says
-no further alert will come; a discard rule ends at 1 hour while the attack stays
-open to 6 hours, so the warning says the attack stays open without a rule and
-`attack.unprotected` follows at 1 hour. A detector that still sees the attack
-after that close must report it under a fresh event ID, or a person creates the
-rule by hand for longer protection.
+`attack.ending` is the warning that automatic protection is about to stop. It is
+due when at most 15 minutes remain to the automatic stop and at least half of
+the interval from the rule's start to that stop has passed; the start is
+`created_at` unless renewal is blocked, when it is `updated_at`. With the
+default ages it comes at 5:45 hours for a police rule and at 45 minutes for a
+discard rule. It names the address, vector, action, exact stop in UTC and, when
+extension is the remedy, the rule's mitigation ID. A police rule and its attack
+both end at 6 hours by default, so at the age limit the warning says no further
+alert will come and to extend the live enforced FlowSpec rule by ID for longer
+protection; the attack age does not cap an operator extension. A discard rule
+ends at 1 hour while the attack stays open to 6 hours, so the warning says the
+attack stays open without this rule and `attack.unprotected` follows at 1 hour.
+A rule at `guardrails.max_lifetime_seconds` cannot be extended (the request is
+refused with `422`); after it stops, a person can create a new rule. A detector
+that still sees the attack after it closes must report it under a fresh event
+ID, or a person can create a new rule after the rule stops.
 
 The script can deliver a report up to ten minutes late. prefixd counts the age
 from the time it receives the ban, and an unban ends every attack that is stored
@@ -1017,12 +1027,13 @@ FastNetMon's shipped `ban_time` is 1900 seconds, and
 prefixd still expires the blackhole at its TTL in that case, so attack traffic
 can reach the victim until FastNetMon unbans and bans it again. That gap is
 accepted rather than allowing uncapped blackholes. Blackholes are never renewed
-from an open attack. If the attack is still open, `attack.ending` warns first,
-at the later of 15 minutes before the blackhole's expiry and halfway between
-its last write and expiry. When FastNetMon still holds the ban, that warning
-says the attack stays open without a rule after the automatic stop and gives
-the attack's closing time. Check the detector still sees the attack and create
-the rule by hand for longer protection; if the attack outlives its maximum age,
+or extended. If the attack is still open, `attack.ending` warns when at most 15
+minutes remain to the blackhole's expiry and at least half of the interval from
+its start (`updated_at` for a blackhole, since renewal is blocked) has passed.
+When FastNetMon still holds the ban, that warning says the attack stays open
+without this rule after the automatic stop and gives the attack's closing time.
+After the blackhole stops, reassess and create a new rule if protection is
+still needed; a detector that still sees the attack after its maximum age must
 report it again under a fresh event ID.
 
 ## Vector Detection

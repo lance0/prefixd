@@ -450,25 +450,38 @@ prefixd sends these events:
 | `mitigation.expired` | A mitigation's TTL expires and the controller withdraws it. Expiry needs the running controller. |
 | `event.outgoing_only` | A detector reported a ban as outgoing only, so the controller stored it without a rule. Sent when a new report is stored; a duplicate sends nothing. A lost database reply can lose the alert. |
 | `event.not_owned` | A stored ban matched no customer. No rule was created. The warning names the address, network, detector and reported rates. |
-| `attack.unprotected` | An open attack has no live rule, or has some rules refused and at least one still live. Also an `unknown` attack without a live rule. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). Never sent on the same pass as `attack.ending` for the same attack in the same state. |
-| `attack.ending` | A live rule of an open attack is 15 minutes or less from its automatic stop, or an `unknown` attack has a live rule. One message per POP, rule and automatic stop, never grouped. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
+| `attack.unprotected` | An open attack has no live rule, has some rules refused and at least one still live, or is `unknown` whether or not it has a live rule. Sent once per attack for its current live-rule state, independently of `attack.ending` and alert subscriptions. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
+| `attack.ending` | A live rule of an open attack is due when at most 15 minutes remain to its automatic stop and at least half of the interval from its start has passed. One message per POP, rule and automatic stop, never grouped. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
 
 ### Rules close to automatic stop
 
 `attack.ending` warns that automatic protection for an open attack's live rule
 is about to stop. The warning gives the address, vector, action, automatic
-stop in whole UTC seconds, what blocks renewal and what to do. A normal
-last step has no blocked reason. The incident key keeps the exact stop,
-including fractions of a second. This is controller intent, not router
-enforcement.
+stop in whole UTC seconds, any reason renewal is blocked and the action that
+works for the rule, naming the rule's mitigation ID when extension is the
+remedy. A normal last step has no blocked reason. The incident key keeps the
+exact stop, including fractions of a second. This is controller intent, not
+router enforcement.
 
-- For a rule that renewal can extend, the warning is due 15 minutes before
-  `attack.rules[].automatic_stop_at`, or on the next complete pass when less
-  time remains. For a blackhole or any other rule that nothing extends, it is
-  due at the later of 15 minutes before `expires_at` and halfway between
-  `updated_at` and `expires_at`. Moving `updated_at` without moving expiry can
-  delay that warning, never bring it forward. An `unknown` attack with a live
-  rule is due on the next complete pass whatever the time.
+- The warning is due when at most 15 minutes remain to the automatic stop and
+  at least half of the interval from the rule's start to that stop has passed.
+  The start is `created_at` unless renewal is blocked, when it is `updated_at`.
+  Count from `created_at` even after a renewal moved the deadline. A 120-second
+  blackhole warns after 60 seconds if the attack is still open. It is due on the
+  next complete pass once the time has come. Renewal can move `expires_at`
+  without moving the automatic stop; the warning follows the stop.
+- When the rule can still be extended, the warning says to extend the live
+  enforced FlowSpec rule by ID with `POST /v1/mitigations/{id}/extend`,
+  `prefixdctl mitigations extend <id>` or **Extend lifetime** on the rule page.
+  The attack age does not cap an operator extension, so the normal last step
+  without a lifetime cap, `no_renewing_attack` and the attack age limit all
+  point to extension. A true extension also clears a deferred unban hold; a
+  pending withdrawal refuses extension. For a rule at
+  `guardrails.max_lifetime_seconds`, a blackhole or a dry-run simulation,
+  extension is refused or provides no protection: the warning says what can be
+  done after the rule stops instead. At the lifetime cap a person can create a
+  new rule after it stops; a blackhole is not renewed and a new rule can be
+  created after it stops; a simulation needs enforced mode for protection.
 - Each complete pass queues unprotected summaries first, then up to eight
   ending warnings, earliest stop first and then rule ID. If more are due,
   each warning says how many are waiting at this POP. Check **Rules** for live rules and
@@ -484,31 +497,28 @@ enforcement.
   send it again. The state is in memory, bounded to live rules and removed when
   the rule is gone. After a restart or takeover it may send once more under the
   same incident key. If no destination accepts `attack.ending`, no state grows.
-- Filters apply across the POP. If any destination subscribes to `attack.ending`,
-  a due ending replaces `attack.unprotected` for that attack across **all**
-  destinations, even for a partly refused ban or an unknown answer. A destination
-  subscribed only to `attack.unprotected` does not get a separate copy. If no
-  destination subscribes to endings, those attacks still get the unprotected
-  summary. Losing the last rule while the attack stays open is a new warning.
+- `attack.ending` and `attack.unprotected` are independent. A destination gets
+  each event it subscribes to; a due ending does not replace or suppress
+  `attack.unprotected`, so one attack can produce both messages when both are
+  true. If no destination subscribes to `attack.ending`, prefixd reads no rule
+  outlook and sends no ending; `attack.unprotected` is unaffected.
+- Both alerts are sent and remembered only on a complete pass. A pass that
+  cannot read every open attack, or any rule deadline it needs, sends no new
+  warning or summary and forgets no remembered state.
 - Observing playbook trials create no live rule and never warn. A dry-run rule
-  warns with the usual dry-run marker.
+  warns with the usual dry-run marker and uses the dry-run advice, not
+  extension.
 
-The ending sentence says which happens when the rule stops:
-
-```text
-Mitigation for 203.0.113.10 (udp_flood) at iad1: police, automatic stop 2026-01-18 16:30:00 UTC.
-The attack closes at 2026-01-18 16:30:00 UTC; after that time prefixd treats the attack as over and sends no further alert. If the detector still sees the attack after that time, it must report the attack under a fresh event ID or a person must create the rule by hand for longer protection.
-```
-
-When the attack outlives the rule instead:
-
-```text
-The attack stays open without a rule after 2026-01-18 11:30:00 UTC and closes at 2026-01-18 16:30:00 UTC. Check that the detector still sees the attack and create the rule by hand for longer protection.
-```
+The warning text states which happens when the rule stops. When the attack
+closes at the same automatic stop, it says no further alert will come and that
+a detector still seeing the attack after that time must report it under a fresh
+event ID; a person can create a new rule after the rule stops. When the attack
+outlives the rule, it says the attack stays open without this rule after the
+stop and gives the attack's closing time.
 
 A detector that still sees the attack after it closes must report it under a
 fresh event ID; the old ID stays a duplicate until event cleanup. Otherwise a
-person creates the rule by hand.
+person can create a new rule after the rule stops.
 
 ### Open attacks without a rule
 
@@ -516,17 +526,20 @@ person creates the rule by hand.
 attacks: address, vector, source, time of the first report and the reason. The
 first message is sent within about five seconds. More attacks of the same
 customer within five minutes wait for one summary. The same attack is not
-repeated, except once more when it loses its last live rule. The metric
-`prefixd_open_attacks` is the reminder. Delivery is at most once: a message that
-no destination could queue is tried again, but a failed send is not.
+repeated while its live-rule status is unchanged, except once more when it
+loses its last live rule. The metric `prefixd_open_attacks` is the reminder.
+Delivery is at most once: a message that no destination could queue is tried
+again, but a failed send is not.
 
 prefixd creates no rule for these attacks and extends none. Open **Reports**
 in the dashboard, filter on open attacks without a rule, and create a manual
 mitigation where one is still needed.
 
-- An `unknown` attack without a live rule is reported. With a live rule it
-  qualifies for [`attack.ending`](#rules-close-to-automatic-stop) immediately
-  when a destination subscribes. Otherwise it stays in this summary.
+- An `unknown` attack is reported whether or not it has a live rule. A partly
+  refused attack with at least one live rule is reported too. Both are reported
+  once per attack for that state, independently of `attack.ending` and of
+  whether any destination subscribes to it; a destination subscribed to both
+  can receive both messages for one attack.
 - There is no message when a person withdrew the rule, when no playbook matched,
   when corroboration is missing or for a safelisted address. `event.not_owned`
   covers addresses outside the inventory.
@@ -735,7 +748,7 @@ details.
 | `event.outgoing_only` | Outgoing-only Report | warning | `Outgoing-only report from fastnetmon for 203.0.113.10: <reason>. Some detectors, such as FastNetMon Community, report this host once and stay silent until its ban ends, so a later incoming attack may go unreported.` |
 | `event.not_owned` | Uncovered Address | warning | `No customer covers 203.0.113.10 in 203.0.113.0/24. Report from fastnetmon: 100000 pps, 1000000000 bps. Add the address to inventory or mute it at the detector if it is not yours. Further reports for this network from this source stay silent for one hour.` |
 | `attack.unprotected` | Attack Without a Rule | warning | `1 open attack at iad1 without a complete set of rules, for customer <id>.` Then one line per attack and what to do |
-| `attack.ending` | Mitigation Ending | warning | `Mitigation for 203.0.113.10 (udp_flood) at iad1: discard, automatic stop 2026-01-18 10:32:00 UTC.` Then the reason, if any, and what to do; see [examples](#rules-close-to-automatic-stop) |
+| `attack.ending` | Mitigation Ending | warning | `Mitigation for 203.0.113.10 (udp_flood) at iad1: discard, automatic stop 2026-01-18 10:32:00 UTC.` Then any blocked reason and the action that works for the rule; see [rules close to automatic stop](#rules-close-to-automatic-stop) |
 | `operations.degraded` | Operations Degraded | warning | `Operations degraded at iad1: pending withdrawals` |
 | `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1` |
 

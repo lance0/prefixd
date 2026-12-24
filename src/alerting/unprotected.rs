@@ -28,19 +28,6 @@ pub(crate) struct UnprotectedWindow {
 }
 
 impl UnprotectedWindow {
-    // A due ending can temporarily suppress a partial or unknown attack.
-    // Only closing the attack should forget the notification.
-    pub(crate) fn open_ids(&self, rows: &[AttackRow]) -> HashSet<Uuid> {
-        if self.told.is_empty() {
-            return HashSet::new();
-        }
-        rows.iter().map(|row| row.event_id).collect()
-    }
-
-    pub(crate) fn retain_open(&mut self, open: &HashSet<Uuid>) {
-        self.told.retain(|(id, _)| open.contains(id));
-    }
-
     /// Called only after a complete pass.
     pub(crate) fn notify(
         &mut self,
@@ -69,6 +56,10 @@ impl UnprotectedWindow {
         let at = Instant::now();
         self.sent.retain(|_, sent| at.duration_since(*sent) < QUIET);
 
+        if !self.told.is_empty() {
+            let current: HashSet<_> = customers.values().flatten().map(key).collect();
+            self.told.retain(|key| current.contains(key));
+        }
         for attacks in customers.values_mut() {
             attacks.retain(|attack| !self.told.contains(&key(attack)));
             attacks.sort_by_key(urgency);

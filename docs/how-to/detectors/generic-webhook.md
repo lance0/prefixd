@@ -319,8 +319,11 @@ If a matching end arrived before the ban, expect HTTP 200 with item status
 `attack_already_ended`. No rule was created. Use a fresh ID for each attack.
 
 With `reports_end: true`, prefixd shows each ban as open until its unban, sends
-`attack.unprotected` when an open attack has no rule, and renews a qualifying live
-FlowSpec rule at half TTL up to its automatic stop. Renewal needs no repeated
+`attack.unprotected` when an open attack has no live rule, when some rules were
+refused and at least one is live, or when the answer is `unknown` whether or not
+a rule is live, and renews a qualifying live FlowSpec rule at half TTL up to its
+automatic stop. `attack.unprotected` is sent once per attack for that state,
+independently of `attack.ending`. Renewal needs no repeated
 ban: one report with an ID keeps the rule alive while the attack stays open.
 A TTL of 600 seconds is recommended with `reports_end`; it is valid under the
 default maximum ages and leaves at least five minutes on a leased rule if the
@@ -330,15 +333,23 @@ values (six hours from receipt by default). Without `reports_end`, prefixd shows
 no open attack; when the detector stops reporting without an end, the last rule
 expires at its playbook TTL.
 
-`attack.ending` is due 15 minutes before the automatic stop, or immediately for
-an `unknown` attack with a live rule. With the default ages that is 5:45 hours
-for a police rule and 45 minutes for a discard rule. A police rule and its
-attack close together at 6 hours, so the warning says no further alert will
-come; a discard rule ends at 1 hour while the attack closes at 6 hours, so the
-warning says the attack stays open without a rule and `attack.unprotected`
-follows. If the detector still sees the attack after the closing time, report
-it under a fresh event ID; the old ID stays a duplicate until event cleanup.
-Otherwise a person must create the rule by hand.
+`attack.ending` is due when at most 15 minutes remain to the automatic stop and
+at least half of the interval from the rule's start to that stop has passed; the
+start is `created_at` unless renewal is blocked, when it is `updated_at`. With
+the default ages that is 5:45 hours for a police rule and 45 minutes for a
+discard rule. The warning names the rule's mitigation ID when extension is the
+remedy. A police rule and its attack close together at 6 hours, so at the age
+limit the warning says no further alert will come and to extend the live
+enforced FlowSpec rule by ID for longer protection; the attack age does not cap
+an operator extension. A discard rule ends at 1 hour while the attack closes at
+6 hours, so the warning says the attack stays open without this rule and
+`attack.unprotected` follows. A rule at `guardrails.max_lifetime_seconds`, a
+blackhole or a dry-run simulation cannot be extended (and a simulation provides
+no protection); the warning says what can be done after the rule stops. If the
+detector still sees the
+attack after the closing time, report it under a fresh event ID; the old ID
+stays a duplicate until event cleanup. Otherwise a person can create a new rule
+after the rule stops.
 
 ## Delivery and retries
 

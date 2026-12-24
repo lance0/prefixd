@@ -412,20 +412,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With `reports_end: true` for a source, an attack stays open until its detector
   ends it. The Reports page and `GET /v1/events` show open attacks and whether
   their rules are live, `prefixd_open_attacks` counts them, and the new
-  `attack.unprotected` alert names those without a rule. New installs have the
-  setting for `fastnetmon` and `alertmanager`; upgrades leave it off. The
-  controller renews qualifying FlowSpec rules at half TTL and counts confirmed
-  renewals and failed passes separately.
+  `attack.unprotected` alert names attacks without a live rule, partly refused
+  attacks and `unknown` attacks, independently of `attack.ending`. New installs
+  have the setting for `fastnetmon` and `alertmanager`; upgrades leave it off.
+  The controller renews qualifying FlowSpec rules at half TTL and counts
+  confirmed renewals and failed passes separately. A final automatic renewal can
+  be shorter than `timers.min_ttl_seconds` when the automatic stop is closer; the
+  minimum applies to the playbook TTL, new rules and operator extensions.
 - **[See when an open attack's protection will stop](docs/reference/api.md#get-event).**
   `GET /v1/events/{id}` and `prefixdctl events show` show each live rule's
   `automatic_stop_at` in UTC and `renewal_blocked_reason` when renewal is
-  blocked. The new `attack.ending` warning gives the stop in UTC, the reason
-  and what to do. Each pass queues unprotected summaries first, then up to
-  eight endings, earliest first. If no destination subscribes to endings,
-  partly refused and unknown attacks still get `attack.unprotected`.
-  A detector that still sees an attack after its maximum age must report
-  it under a fresh ID, or a person creates the rule by hand. Add `attack.ending`
-  to explicit alert `events` lists.
+  blocked. The new `attack.ending` warning gives the stop in UTC, any reason
+  renewal is blocked, and the action that works for the rule. It is due when at
+  most 15 minutes remain to the automatic stop and at least half of the interval
+  from the rule's start has passed. When the rule can still be extended, the
+  text names its mitigation ID and says to extend the live enforced FlowSpec
+  rule by ID; the attack age does not cap an operator extension. A rule at
+  `guardrails.max_lifetime_seconds`, a blackhole and a dry-run simulation cannot
+  be extended, so their text says what can be done after the rule stops. Each
+  pass queues unprotected summaries first, then up to eight endings, earliest
+  first. `attack.unprotected` is independent: it reports an attack with no live
+  rule, a partly refused attack and an `unknown` attack once for that state,
+  whether or not an ending warning applies or any destination subscribes to
+  endings. A detector
+  that still sees an attack after it closes must report it under a fresh ID, or
+  a person creates a new rule after the rule stops. Add `attack.unprotected` and
+  `attack.ending` to explicit alert `events` lists.
 - **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
   `prefixdctl inventory import netbox` previews tagged customers, prefixes,
   services and assets. `--output` publishes the file. Timers can reload

@@ -313,7 +313,8 @@ MayStored(r) ==    \* what the database can check
     /\ On("half") => s.now + (RenewStep(r) \div 2) >= s.rule[r].dl
     /\ On("later") => NewDeadline(r) > s.rule[r].dl
     /\ NewDeadline(r) # s.rule[r].dl
-    /\ On("minimum") => NewDeadline(r) >= s.now + MinTTL
+    \* The minimum applies to the chosen playbook step, not the clipped deadline.
+    /\ On("minimum") => RenewStep(r) >= MinTTL
 May(r) == MayStored(r) /\ (On("policy") => s.policy)
 RenewRead ==
     /\ Free /\ s.renews
@@ -421,8 +422,8 @@ RightHolder == [][Witness => Renews(LAMBDA r : s'.choice = Expected(r))]_s
 RightDeadline == [][Renews(LAMBDA r : NewDl(r) = Least({s.now + ExpectedStep(r)}
     \cup {Max({0} \cup {s.att[a].recv + Age : a \in Holding(r)})}
     \cup (IF Life > 0 THEN {s.rule[r].made + Life} ELSE {})))]_s
-\* Each write moves the deadline by half a TTL, or to the stop, and is worth having.
-Paced == [][Renews(LAMBDA r : /\ NewDl(r) >= s.now + MinTTL
+\* The step must meet the minimum even when a stop clips the last renewal.
+Paced == [][Renews(LAMBDA r : /\ ExpectedStep(r) >= MinTTL
                               /\ \/ NewDl(r) - s.rule[r].dl >= ExpectedStep(r) - (ExpectedStep(r) \div 2)
                                  \/ \E a \in Holding(r) : NewDl(r) = s.att[a].recv + Age
                                  \/ Life > 0 /\ NewDl(r) = s.rule[r].made + Life)]_s

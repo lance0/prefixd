@@ -3226,21 +3226,12 @@ impl RepositoryTrait for Repository {
     ) -> Result<(Vec<AttackEvent>, Vec<Mitigation>)> {
         let mut db = self.bounded_read_connection().await?;
         let bans = Self::linked_bans(&mut db, settings, now, ids, None).await?;
-        // A canonical owner or wire-key collision must have the same
-        // destination. Include stored scope collisions even for legacy rows.
-        let rows = sqlx::query_as::<_, MitigationRow>(
-            "WITH wanted AS MATERIALIZED (
-                SELECT scope_hash, match_json::jsonb->>'dst_prefix' AS dst
-                FROM mitigations WHERE pop = $1 AND mitigation_id = ANY($2)
-             )
-             SELECT m.* FROM mitigations m WHERE pop = $1 AND status IN ('active','escalated')
-               AND (m.scope_hash IN (SELECT scope_hash FROM wanted)
-                    OR m.match_json::jsonb->>'dst_prefix' IN (SELECT dst FROM wanted))",
-        )
-        .bind(&settings.pop)
-        .bind(ids)
-        .fetch_all(&mut *db)
-        .await?;
+        // Older owners can spell the same IPv6 network differently and
+        // have different scope hashes. Use the renewal pass's POP inventory.
+        let rows = sqlx::query_as::<_, MitigationRow>(ACTIVE_MITIGATIONS)
+            .bind(&settings.pop)
+            .fetch_all(&mut *db)
+            .await?;
         Ok((
             bans,
             rows.into_iter()

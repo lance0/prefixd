@@ -227,14 +227,9 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut AttackWindow) -> Vec<A
         ending::Warnings::default()
     };
     let mut customers: HashMap<_, Vec<_>> = HashMap::new();
-    let open = window.unprotected.open_ids(&rows);
     if unprotected {
         let inventory = state.inventory.read().await;
-        for row in rows
-            .into_iter()
-            .filter(AttackRow::needs_attention)
-            .filter(|row| !warnings.covered.contains(&row.event_id))
-        {
+        for row in rows.into_iter().filter(AttackRow::needs_attention) {
             let customer = crate::domain::parse_flowspec_destination(&row.victim_ip)
                 .ok()
                 .and_then(|destination| {
@@ -246,7 +241,6 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut AttackWindow) -> Vec<A
         }
     }
     if turn.ensure().is_ok() {
-        window.unprotected.retain_open(&open);
         window.unprotected.notify(
             &alerting,
             &state.settings.pop,

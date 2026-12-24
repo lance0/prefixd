@@ -1335,8 +1335,7 @@ async fn the_stored_answer_decides_the_state(db: Db) {
     assert_eq!(w.attack("old").await, None);
 }
 
-/// Bar 5: the pass that sees it first alerts, long before the rule ends. Within
-/// the five quiet minutes, it still comes before the rule ends.
+/// A missing answer counts immediately, even while the rule is live.
 async fn an_unknown_attack_alerts_before_its_rule_ends(db: Db) {
     let w = World::new(&db, alerting);
     let mut window = AttackWindow::default();
@@ -1346,31 +1345,17 @@ async fn an_unknown_attack_alerts_before_its_rule_ends(db: Db) {
     w.pass(&mut window).await;
     let alerts = w.attack_alerts().await;
     assert_eq!(alerts.len(), 1);
-    assert_eq!(alerts[0].event_type, AlertEventType::AttackEnding);
-    let until = w.attack("x1").await.unwrap().live_until.unwrap();
-    assert!(
-        alerts[0]
-            .message
-            .contains(&until.strftime("%Y-%m-%d %H:%M:%S UTC").to_string())
-    );
+    assert_eq!(alerts[0].event_type, AlertEventType::AttackUnprotected);
+    assert!(alerts[0].message.contains("check its live rules"));
+    w.advance(59);
+    w.pass(&mut window).await;
+    assert!(w.attack_alerts().await.is_empty());
     w.advance(1);
-    db.fail_answers(true).await;
-    w.event(ban_for("x2", "203.0.113.11")).await;
-    db.fail_answers(false).await;
     w.pass(&mut window).await;
     let more = w.attack_alerts().await;
     assert_eq!(more.len(), 1);
     assert_eq!(more[0].event_type, AlertEventType::AttackEnding);
-    assert_ne!(alerts[0].mitigation_id, more[0].mitigation_id);
-    w.pass(&mut window).await;
-    assert!(w.attack_alerts().await.is_empty());
-    w.advance(120);
-    w.pass(&mut window).await;
-    let summary = w.attack_alerts().await;
-    assert_eq!(summary.len(), 1);
-    assert_eq!(summary[0].event_type, AlertEventType::AttackUnprotected);
-    assert!(summary[0].message.contains("2 open attacks"));
-    assert_eq!(w.listed("?attack=unknown").await.len(), 2);
+    assert_eq!(w.listed("?attack=unknown").await.len(), 1);
 }
 
 /// Bar 6, and the review before a resume.
@@ -1876,10 +1861,11 @@ on_both!(
     the_stored_answer_decides_the_state,
     an_unknown_attack_alerts_before_its_rule_ends,
     detail_explains_every_renewal_block,
+    alternate_ipv6_owner_blocks_detail_and_warning,
     changing_rules_do_not_silence_other_attacks,
     detail_reads_all_holders_without_a_lifecycle_lock,
     detail_and_ending_follow_the_remaining_attack_type,
-    partial_refusal_never_duplicates_an_ending,
+    partial_refusal_and_ending_are_independent,
     an_expired_or_withdrawing_rule_is_not_live,
     another_pop_neither_ends_counts_nor_alerts,
     a_source_turned_on_ends_its_earlier_attacks_first,

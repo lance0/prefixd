@@ -1486,7 +1486,9 @@ any repeats; `"[]"` means no ports were reported.
 [`reports_end: true`](configuration.md#open-attacks). It is computed when the
 list is read. It shows what prefixd wants installed, not what a router enforces.
 A qualifying live FlowSpec rule is renewed at half TTL up to its stop; other
-rules end at their deadline.
+rules end at their deadline. A final automatic grant can be shorter than
+`timers.min_ttl_seconds` when the stop is closer; the minimum applies to the
+chosen playbook TTL, new rules and operator extensions.
 
 | Field | Meaning |
 |-------|---------|
@@ -1635,22 +1637,36 @@ that the scheduler uses:
 
 | Reason | What blocks renewal |
 |--------|---------------------|
-| `blackhole` | Blackhole rules are not renewed. Create the rule by hand if protection is still needed. |
-| `withdrawal_waiting` | An unban is waiting for the hold deadline. A rule with a pending delete no longer counts as live. |
-| `paused` | Automation is paused. Resume before the deadline if protection is still needed. |
-| `safelisted` | A safelist entry covers the victim; remove it if protection is needed. |
-| `ownership_conflict` | Another rule owns the match, or ownership is ambiguous. Resolve the conflict so one rule owns it. |
-| `policy_changed` | Current policy no longer selects this rule. Restore the playbook or create the rule by hand. |
-| `no_renewing_attack` | No open attack can renew this rule. |
-| `limit_reached` | The rule reached its maximum-age or lifetime limit; create the rule by hand for longer protection. |
+| `blackhole` | Blackhole rules are not renewed and cannot be extended. Create a new rule after the rule stops if protection is still needed. |
+| `withdrawal_waiting` | An unban is waiting for its hold deadline, or a withdrawal is pending. A rule with a pending delete no longer counts as live. A true operator extension clears a deferred unban and keeps the rule installed; a pending withdrawal refuses extension. |
+| `paused` | Automation is paused. Resume automation before the deadline, or extend the live rule by ID, if protection is still needed. |
+| `safelisted` | A safelist entry covers the victim; remove it if protection is needed. Extension is refused while it applies. |
+| `ownership_conflict` | Another rule owns the match, or ownership is ambiguous. Resolve the conflict so one rule owns it; extension is refused meanwhile. |
+| `policy_changed` | Current policy no longer selects this rule. Restore the playbook or extend the live rule by ID for longer protection. |
+| `no_renewing_attack` | No open attack can renew this rule. Check the detector, or extend the live rule by ID for longer protection. |
+| `limit_reached` | The rule reached its maximum age or `guardrails.max_lifetime_seconds`. At the age limit, extend the live enforced FlowSpec rule by ID; the attack age does not cap an operator extension. At the lifetime cap, an extension that would move the deadline is refused with `422`; create a new rule after the rule stops. |
 
 When no source has [`reports_end`](configuration.md#open-attacks) on,
 `automatic_stop_at` equals `expires_at`: otherwise eligible rules show
 `no_renewing_attack`. A failed read returns an error; it never
-becomes a blank field or a guessed reason. Dry-run rules give the same answer;
-the event's outcome already marks the mode. These fields and times are
-controller intent, not proof of router enforcement. `prefixdctl events show`
-prints them; see the [CLI reference](cli.md#show-an-event).
+becomes a blank field or a guessed reason. A safelisted or no longer owned
+network rule is withdrawn by the next full reconciliation pass, although the
+detail still shows `expires_at`.
+
+The remedy is chosen from the rule as well as from the reason. The normal last
+step and `no_renewing_attack` can extend a live enforced FlowSpec rule by ID;
+the attack age does not cap an operator extension. A rule at
+`guardrails.max_lifetime_seconds` cannot be extended even when
+`renewal_blocked_reason` is absent on its final step: an extension that would
+move the deadline returns `422 lifetime_cap_exceeded`, and a new rule can be
+created after the rule stops. A blackhole cannot be extended either; create a
+new rule after it stops. A dry-run simulation cannot be extended and provides
+no protection; use enforced mode if protection is needed. A true extension
+clears a deferred unban hold; a pending withdrawal refuses extension. Dry-run
+rules give the same answer as enforced rules; the event's outcome already marks
+the mode. These fields and times are controller intent, not proof of router
+enforcement. `prefixdctl events show` prints them; see the
+[CLI reference](cli.md#show-an-event).
 
 ---
 
@@ -2677,7 +2693,11 @@ bounds, including when `guardrails.require_ttl` is false. It means remaining
 lifetime from the database update time, **not** seconds added to the old expiry.
 The update is monotonic: an already sufficient expiry returns `extended: false`
 without changing `updated_at` or writing an extension audit entry. A reason is
-still required for that check.
+still required for that check. An operator extension is not capped by the attack
+age. A true extension clears a deferred unban hold from
+`timers.unban_hold_seconds` and writes an `unban_deferral_cleared` audit entry;
+an unchanged horizon leaves the deferral in place. A pending withdrawal refuses
+the request.
 
 **Response (200):**
 

@@ -240,12 +240,7 @@ fn grant(
     }
     let half = SignedDuration::from_millis(i64::from(ttl) * 500);
     let earliest = now.max(rule.expires_at.checked_sub(half).ok()?);
-    let minimum = seconds(settings.timers.min_ttl_seconds);
-    if rule.expires_at <= now
-        || stop < rule.expires_at
-        || stop - earliest < minimum
-        || seconds(ttl) < minimum
-    {
+    if rule.expires_at <= now || stop < rule.expires_at || ttl < settings.timers.min_ttl_seconds {
         return Some(RenewalDecision::fixed(
             rule,
             Some(RenewalBlockedReason::LimitReached),

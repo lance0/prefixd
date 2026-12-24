@@ -95,8 +95,10 @@ END
 fi
 
 touch "$work/covered"
-# The run with TTL=4 has a finer clock: renewal starts with 2 of 4 left. The run
-# without `old holder` shows that other guards already imply this one.
+# The run with TTL=4 has a finer clock: renewal starts with 2 of 4 left. With
+# MinTTL=3, a final renewal clipped to the stop leaves less than the minimum;
+# TTL=2 with MinTTL=3 must not renew. The run without `old holder`
+# shows that other guards already imply this one.
 holds << 'END'
 none||Budget=0
 none||Rules={1}
@@ -109,6 +111,8 @@ none||Shapes=OneShape Rules={1} SplitExpiry=TRUE
 none||Shapes=OneShape Rules={1} Upgrade=TRUE
 old holder||Budget=0 Rules={1}
 none||Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8
+none||Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8 MinTTL=3
+none||Budget=0 Shapes=OneShape Rules={1} TTL=2 MinTTL=3
 none||Budget=0 Shapes=OneShape Rules={1} TTL=2 SecondTTL=4 Age=7 Horizon=8 Witness=TRUE
 none||Budget=0 Shapes=OneShape Rules={1} TTL=4 SecondTTL=2 Age=7 Horizon=8 Witness=TRUE
 none||Budget=0 Shapes=OneShape Rules={1} Witness=TRUE
@@ -144,7 +148,7 @@ kind|NotManual|Budget=0 Rules={1} Kind="manual"
 kind|NotManual|Budget=0 Rules={1} Kind="blackhole"
 later|NeverShorter|Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8
 half|Paced|Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8
-minimum|Paced|Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8 MinTTL=3
+minimum|Paced|Budget=0 Shapes=OneShape Rules={1} TTL=2 MinTTL=3
 unknown lease|LeaseRaisesStored|Rules={1} Lease=TRUE
 rule lock|LandsAsDecided|Rules={1}
 version|FreshExpiry|Shapes=OneShape Rules={1} SplitExpiry=TRUE

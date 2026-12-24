@@ -62,7 +62,7 @@ async fn fixture(db: &Db) -> World {
             s.blackhole.enabled = true;
             s.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
             s.blackhole.detector_sources = vec![FNM.into()];
-            s.guardrails.max_lifetime_seconds = Some(600);
+            s.guardrails.max_lifetime_seconds = Some(181);
         },
     );
     assert_eq!(w.event(ban("changing")).await.0, StatusCode::ACCEPTED);
@@ -98,7 +98,7 @@ pub(super) async fn changing_rules_do_not_silence_other_attacks(mut db: Db) {
             assert!(rule.expires_at > rule.created_at + SignedDuration::from_secs(120));
             assert!(
                 alerts[2].message.contains(
-                    &(rule.created_at + SignedDuration::from_secs(600))
+                    &(rule.created_at + SignedDuration::from_secs(181))
                         .strftime("%Y-%m-%d %H:%M:%S UTC")
                         .to_string()
                 )

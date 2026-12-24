@@ -19,6 +19,7 @@ export const NEWS: { group: string; news: News[] }[] = [
       { event: "event.not_owned", label: "Attack on an unlisted address", help: "It is not in the inventory, so there is no rule" },
       { event: "event.outgoing_only", label: "Outgoing attack", help: "The detector reported it as outgoing only, so there is no rule" },
       { event: "attack.unprotected", label: "Attack without a rule", help: "An open attack has no rule, or one was refused" },
+      { event: "attack.ending", label: "Rule of an open attack ends soon", help: "Nothing extends it, so the attack can go on without a rule" },
     ],
   },
 ]

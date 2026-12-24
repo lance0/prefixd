@@ -32,12 +32,10 @@ the saved decision even after a settings change. Retry only a pending
 delete from that decision.
 
 **Warnings.** Show each rule's deadline, automatic stop and reason renewal
-is blocked, without a renewal history. Send `attack.ending` 15 minutes
-before the automatic stop. If nothing extends the rule, use the later of
-15 minutes before expiry and halfway from `updated_at` to expiry (§7).
-For an unknown attack with a live rule, send it on the next pass. Never
-also send `attack.unprotected` for that attack in the same state. If the
-last rule expires while the attack remains open, report the loss then.
+is blocked, without a renewal history. Warn once per rule and stop when at
+most 15 minutes remain and at least half the interval has passed (§7).
+Report partial refusals and unknown answers separately, once per attack,
+even when the rule is shared or its ending was already reported.
 
 **Takeover.** The old controller can use its previous playbook until it
 notices the lost database session, normally within about four seconds
@@ -283,8 +281,10 @@ source. It works with correlation off.
 
 The one-second check renews a rule when at most half of its TTL step is left. The
 new deadline is now plus the current playbook TTL, or the rule's stop if that is
-earlier. It is written only if it is later than the present one and leaves at least
-the minimum TTL. Otherwise the rule keeps its deadline.
+earlier. Check the minimum TTL on the playbook step, not on the time left to
+the stop. A final renewal of a live rule may therefore leave less than the
+minimum. It must still move the deadline forward. This exception does not
+apply to a new rule or an operator extension.
 
 **Order.** Controller turn, lifecycle lock, `automation_controls` and the POP's
 speaker binding for share, rules by ID for update. After the last wait, one
@@ -429,23 +429,26 @@ an error can be followed by a success.
 
 | Alert | Sent |
 | --- | --- |
-| `attack.ending`, warning (slice 2) | Due 15 minutes before the automatic stop, or at once if less time remains. If nothing extends the rule, use the timing below. An `unknown` attack with a live rule is due immediately. One message per rule and stop, never grouped. Text gives UTC to whole seconds, any reason renewal is blocked and what to do. The incident key uses the exact stop |
-| `attack.unprotected`, warning | When an attack becomes `none`, or opens with a rule refused by quota, rate, another owner or the speaker, or is `unknown` without a live rule. Not for a person's withdrawal, a missing playbook or a missing corroboration; `event.not_owned` covers inventory. Never sent together with `attack.ending` for the same attack in the same state, also for a partly refused ban; when the last rule then ends while the attack is open, `attack.unprotected` follows |
+| `attack.ending`, warning (slice 2) | One message per rule and stop, never grouped. Text gives UTC to whole seconds, any reason renewal is blocked and what to do. The incident key uses the exact stop |
+| `attack.unprotected`, warning | When an attack becomes `none`, has a partial refusal, or is `unknown` with or without a live rule. Not for a person's withdrawal, a missing playbook or a missing corroboration; `event.not_owned` covers inventory. Independent of `attack.ending` |
 
 Each pass queues unprotected summaries first, then at most eight unsent
 endings ordered by stop and rule ID. Each message names the remaining count
-when more are due. A due ending suppresses the summary for that attack only
-if at least one destination subscribes to endings. This choice applies to
-all destinations. Suppression does not forget a previous summary. With no
-ending subscriber, skip the outlook read. With one, use its current action
-and deadline, skipping only rules that disappeared. A failed read still
-suppresses the entire pass. Detail retries inconsistent reads once before `503`.
+when more are due. With no ending subscriber, skip the outlook read. With
+one, use its current action and deadline, skipping rules that disappeared.
+A failed read skips the pass. Detail retries inconsistent reads once before `503`.
 
-For a blackhole or any other rule that nothing extends, warn on the first
-pass at or after both `expires_at - 900 seconds` and the midpoint between
-`updated_at` and `expires_at`. A 120-second blackhole warns after 60 seconds
-if the attack is still open. A write that advances `updated_at` without
-moving expiry can delay the warning but cannot bring it forward.
+Warn when at most 900 seconds remain to the automatic stop and at least half
+the interval to it has passed. Count from `created_at` even after the last
+renewal. Only if renewal is blocked, count from `updated_at` instead. A
+120-second blackhole warns after 60 seconds if the attack is still open.
+
+If protection must continue, extend the live enforced FlowSpec rule by ID,
+subject to current ownership, safelists, TTL bounds and total lifetime. The
+attack age does not cap an operator extension. A second rule with the same
+match would conflict. At the lifetime cap or for a blackhole, reassess after
+withdrawal before admitting another rule. A simulation cannot be extended
+and provides no protection.
 
 `attack.unprotected` is one message per customer with a count and up to ten attacks.
 The first is sent at once. More within five minutes wait for one summary, so a burst

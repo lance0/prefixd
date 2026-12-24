@@ -116,7 +116,7 @@ pub(super) async fn live_rules_cap_details_not_count(db: Db) {
     let w = World::with_playbooks(&db, &books, |s| {
         alerting(s);
         s.quotas.max_active_per_customer = 30;
-        s.guardrails.max_lifetime_seconds = Some(600);
+        s.guardrails.max_lifetime_seconds = Some(300);
     });
     w.event(pair("many")).await;
     let mut rules = w.rules().await;
@@ -130,6 +130,7 @@ pub(super) async fn live_rules_cap_details_not_count(db: Db) {
         json!(rules[..20].iter().map(detail).collect::<Vec<_>>())
     );
     let mut window = AttackWindow::default();
+    w.advance(150);
     for (batch, remaining) in rules.chunks(8).zip([13, 5, 0]) {
         w.pass(&mut window).await;
         let alerts = w.attack_alerts().await;
