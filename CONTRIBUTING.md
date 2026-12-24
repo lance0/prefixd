@@ -126,6 +126,8 @@ are written to `target/qualification/browser-smoke`; the runner refuses to
 overwrite an existing directory. Pass `--output-dir /tmp/new-browser-receipt` to
 `python3 scripts/test-browser.py` for another run. Credentials and configuration
 stay in the temporary fixture directory and are excluded from CI artifacts.
+Before the browser starts, the runner fetches `/openapi.json` from that owned
+controller and runs `bun frontend/scripts/check-api-types.mjs <openapi.json>`.
 
 ### Scheduled smoke checks
 

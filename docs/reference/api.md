@@ -2115,6 +2115,8 @@ A scoped VPN preview also checks family support locally without a speaker RPC (s
 [VPN FlowSpec admission](#vpn-flowspec-admission)).
 It neither consumes nor reserves a quota/rate slot. Ordinary HTTP request
 metrics and rate limiting still apply.
+`candidate.action.action_type` is `discard`, `police` or `mark`; blackhole is not
+a FlowSpec action.
 
 | HTTP | Outcome | Meaning |
 |------|---------|---------|
@@ -4551,6 +4553,8 @@ untracked rules. It excludes unicast routes and blackholes. The match, actions
 and rate in bits per second are preserved; `owner` is present for owned rules
 and omitted for unleased rules. Optional source-prefix, source-port, fragment
 and packet-length matches retain their existing JSON representation.
+Each action `action_type` is `discard`, `police` or `mark`; blackhole is not a
+FlowSpec action.
 
 | `observation_scope` | Meaning |
 | --- | --- |

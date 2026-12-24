@@ -11,6 +11,35 @@ use crate::error::ApiErrorCode;
 
 use super::ErrorResponse;
 
+/// Router session summary states. `unknown` means no peer observer; `error` means a failed read.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterSessionsStatus {
+    Observed,
+    NoPeers,
+    Unknown,
+    Error,
+}
+
+/// Per-peer observation states. `unsupported` means no peer observer.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerSessionsStatus {
+    Observed,
+    NoPeers,
+    Unsupported,
+    Error,
+}
+
+/// Speaker daemon health observation states.
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonHealthStatus {
+    Observed,
+    Error,
+    Unsupported,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct PublicHealthResponse {
     /// Health status (healthy, degraded)
@@ -37,6 +66,7 @@ pub struct HealthResponse {
     /// Health status (healthy, degraded, standby)
     status: String,
     /// Configured controller operation mode (dry-run or enforced).
+    #[schema(value_type = crate::config::OperationMode)]
     mode: &'static str,
     /// Controller (prefixd) version
     version: String,
@@ -99,15 +129,33 @@ pub struct OpenAttackSettings {
     max_age_seconds: crate::config::OpenAttackMaxAge,
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationsStatus {
+    Ok,
+    Degraded,
+    Unknown,
+    NotEvaluated,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationsReason {
+    ReadFailed,
+    NotConfirmed,
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct OperationsHealth {
     /// `ok` (within 15 s, an evaluator step read every supported input, none
     /// confirmed degradation, and no incident is open), `degraded`, `unknown`
     /// or `not_evaluated`.
+    #[schema(value_type = OperationsStatus)]
     status: &'static str,
     /// Why the state is `unknown`: `read_failed` (the incident read failed or
     /// timed out) or `not_confirmed` (no clean evaluator step within 15 s,
     /// including a step with an unread input or a pending confirmation hold).
+    #[schema(value_type = Option<OperationsReason>)]
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
     /// The open incident, when one exists and the read succeeded.
@@ -194,6 +242,7 @@ pub struct HealthReason {
 #[derive(Serialize, ToSchema)]
 pub struct RouterSessionsHealth {
     /// `observed`, `no_peers`, `unknown` or `error`.
+    #[schema(value_type = RouterSessionsStatus)]
     status: &'static str,
     /// All configured peers reported by the speaker; absent for `unknown`/`error`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -239,6 +288,7 @@ pub struct PeerSessionEntry {
 #[derive(Serialize, ToSchema)]
 pub struct PeerSessionsResponse {
     /// `observed`, `no_peers`, `unsupported` or `error`.
+    #[schema(value_type = PeerSessionsStatus)]
     status: &'static str,
     /// Controller time when the peer read started.
     observed_at: jiff::Timestamp,
@@ -387,6 +437,7 @@ fn observe_vpn_families(state: &AppState) -> Vec<VpnFamilyCapability> {
 #[derive(Serialize, ToSchema)]
 pub struct DaemonHealthObservation {
     /// observed, error, or unsupported; independent of peer session state.
+    #[schema(value_type = DaemonHealthStatus)]
     status: String,
     version: Option<String>,
     uptime_seconds: Option<u64>,
