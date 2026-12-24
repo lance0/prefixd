@@ -212,6 +212,17 @@ describe("testing a sample attack", () => {
     await waitFor(() => expect(status()).toHaveTextContent(message))
   })
 
+  it("says when the sample is an outgoing attack", async () => {
+    controller.route("POST", PREVIEW, () => {
+      const answer = report("draft")
+
+      return json({ ...answer, policy: { ...answer.policy, status: "outgoing_only", rules: [], attempts: [] } })
+    })
+    await open()
+    press()
+    await waitFor(() => expect(status()).toHaveTextContent("This sample is an outgoing attack, so no playbook was tried."))
+  })
+
   it("asks for a retry when the controller does not answer", async () => {
     controller.route("POST", PREVIEW, () => { throw new TypeError("network down") })
     await open()

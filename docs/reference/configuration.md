@@ -761,13 +761,24 @@ timers:
 `open_attack_max_age_seconds` limits how long an [open attack](#open-attacks)
 stays open without an end from its detector. Each value is from 3600 to 86400
 seconds. An attack closes at the longer of the two, counted from the time the
-controller received the ban. Each action's own age limits the deadline at
-[ban admission](api.md#interrupted-ban-retries). Lowering the age does not
-shorten a rule already installed.
+controller received the ban. Each action's own age limits its rule's automatic
+stop and the deadline at [ban admission](api.md#interrupted-ban-retries),
+counted from the receipt time of the attack that holds it. Renewal never passes
+that stop. `attack.ending` is due when at most 15 minutes remain to that stop and
+at least half of the interval from the rule's start to that stop has passed; the
+start is `created_at` unless renewal is blocked, then `updated_at`. Each complete
+pass queues up to eight endings, earliest first. With the default ages a police
+rule warns at 5:45 hours and ends with its attack at 6:00; a discard rule warns
+at 45 minutes, ends at 1 hour, and its attack stays open to 6 hours. Lowering the
+age does not shorten a rule already installed, but it moves the automatic stop
+that renewal is held to, so a restart with a lower age can warn again at the new
+stop.
 
-Expiry is checked once per reconciliation pass, so a rule can stay up to one
-`reconciliation_interval_seconds` after its TTL ends, plus the time the withdrawal
-takes: about 30 seconds with the defaults.
+`timers.min_ttl_seconds` and `timers.max_ttl_seconds` are inclusive bounds for
+new FlowSpec rules and operator extensions. Automatic renewal checks the minimum
+against the chosen playbook TTL, not against the time left to the automatic stop,
+so the final automatic grant can be shorter than `min_ttl_seconds` when the stop
+is closer. New rules and operator extensions still require the minimum.
 
 `unban_hold_seconds` keeps a detector ban installed for at least that long
 after the latest ban. An unban inside the hold does not withdraw the rule; the
@@ -775,7 +786,9 @@ controller lowers the mitigation's expiry to the hold deadline and the existing
 TTL expiry withdraws it with the detector's identity. The value is at or below
 the FlowSpec TTL cap, `timers.max_ttl_seconds`. The hold is off by default.
 Enable it only after a lab test shows that FlowSpec hides the attack from
-the detector's sampling.
+the detector's sampling. A true operator extension of the rule raises its
+expiry, clears the deferred unban and keeps the rule installed; an unchanged
+extension leaves the deferral in place.
 
 With a standby controller and leased rules, a database outage can delay a
 deferred withdrawal. If the database goes down after an unban is deferred and
@@ -795,8 +808,6 @@ While the active controller runs, a one-second check withdraws rules for this
 POP from the speaker whose expiry is at or before now. A long FlowSpec or
 blackhole repair pass also runs that check between repair candidates, outside
 the lifecycle mutex, so slow repairs do not hold expiry until the pass ends.
-The one-second gate between repair candidates is measured from the end of the
-previous check, so a slow check does not make the next candidate due at once.
 Orphan cleanup does not run the check, so its deletes can delay expiry by their
 own mutation budget. Normally a rule is withdrawn from the speaker within about
 two seconds of its expiry. The lifecycle mutex, database lock and statement
@@ -806,14 +817,16 @@ repair candidate. A failed read or delete stops further expiry checks for that
 pass and pauses expiry ticks until the next normal pass; a failed save leaves
 that row for the next pass. Standby does not check.
 
-After expiry in the same check, and on its own one-second tick, the controller
-renews open-attack rules that are due at half TTL. Renewal also runs between
-repairs with the same one-second gate measured from the end of the last check.
-A failed expiry or a paused expiry leaves renewal running; only a lost turn or
-fence stops both. After a failed renewal, no new attempt starts for 10 seconds
-from the end of that attempt, across ticks and repair passes. With normal tick
-scheduling, a 30-second rule can retry once inside its 15-second window. A rule
-locked by another transaction is skipped (next tick tries it again).
+The active controller checks open-attack renewal independently of expiry and
+reconciliation. It waits one second after each check, even on failure.
+Selection has three seconds outside the lifecycle mutex. Only a nonempty
+selection queues for the mutex. It warns once after ten seconds in the queue,
+then keeps waiting. Once inside, renewal has 1.5 seconds to reread and commit
+up to 500 rules in batches of 100. A slow call holding the mutex can still
+delay renewal. A database row locked by another writer waits until a later
+check; other rules can renew.
+If the open-attack pass or renewal task stops unexpectedly, prefixd exits
+with an error so the service manager can restart it.
 
 `timers.quiet_period_after_withdraw_seconds` was removed in 0.30.0 and is
 refused at load.
@@ -1063,11 +1076,17 @@ grant still authorizes reports. Use distinct source names and grants for
 independent monitors. A second sender with the same name can mask silence.
 
 Leave traffic monitoring off on quiet feeds. Changing the interval preserves
-receipts. Turning traffic monitoring off drops only traffic evidence. Remove
-both settings and reload to retire a watch. Restoring it starts a new wait.
-A restart, takeover or failed token-store lookup clears local evidence.
+receipts, but a longer one does not end an open fault: that needs a new
+heartbeat or new progress. Turning traffic monitoring off drops only traffic
+evidence. Remove both settings and reload to retire a watch. Restoring it
+starts a new wait. A restart, takeover or failed token-store lookup clears
+local evidence. A heartbeat's lookup fails if it takes longer than one second.
 After a failure, prefixd checks the token store every five seconds and starts
-the wait when a read succeeds. Automation pause leaves watches running.
+the wait when a read succeeds within one second. While the store stays slower
+than that, heartbeats get `503`, every watch shows `unknown` with the reason
+`credential_store_unavailable`, `operations` in health detail stays
+`not_confirmed`, and no silent detector is reported. Automation pause leaves
+watches running.
 
 On **Detectors**, edit the source and set **Longest gap (seconds)**.
 Select **Expects traffic counters** only if the detector measures traffic
@@ -1075,19 +1094,42 @@ and the counters should keep advancing. Clear the gap to stop both checks.
 **Last report** tracks attack reports, not liveness. **Last heartbeat**
 shows check-ins even for detectors that have never reported an attack.
 A failed or old health read cannot confirm a check-in. See also
-[status and doctor](cli.md#detector-watches-in-status). No alerts are sent.
+[status and doctor](cli.md#detector-watches-in-status).
+
+A source that misses its gap, or whose expected counters stop, opens an
+[operational incident](../how-to/alerting.md#when-a-detector-goes-silent) on
+the active enforced controller. Destinations with `operations: true` receive
+it. No rule changes. Keep the watches the same on all controllers of a POP: a
+source that is missing after a takeover counts as removed, not as silent.
 
 #### Open attacks
 
 Many detectors report an attack once and stay silent until it is over.
 With `reports_end: true` for a source, prefixd keeps each of its attacks open
-until the end arrives, shows which open attacks have no rule and sends
-[`attack.unprotected`](../how-to/alerting.md#open-attacks-without-a-rule).
+until the end arrives, shows which open attacks have no rule, warns with
+[`attack.ending`](../how-to/alerting.md#rules-close-to-automatic-stop) before a
+live rule's automatic stop, and sends
+[`attack.unprotected`](../how-to/alerting.md#open-attacks-without-a-rule) when
+it has no live rule, when some rules were refused and at least one is live, or
+when the attack is `unknown` whether or not it has a live rule. The two alerts
+are independent.
 
 At half the current playbook TTL remaining, prefixd can extend a live detector
 FlowSpec rule if an open attack still qualifies for that same rule. Renewal
-stops at the attack age or rule lifetime limit, whichever comes first. It
-never recreates an expired rule or extends a blackhole or manual mitigation.
+stops at the attack's age for the rule's action or the rule lifetime limit,
+whichever comes first. It never recreates an expired rule or extends a
+blackhole or manual mitigation. When a live enforced FlowSpec rule approaches
+its automatic stop, an operator can extend it by ID
+(`POST /v1/mitigations/{id}/extend`); the attack age does not cap an operator
+extension. A rule at `guardrails.max_lifetime_seconds`, a blackhole or a
+dry-run simulation cannot be extended; after the rule stops, a new rule can be
+created, and a simulation needs enforced mode for protection. Every attack that
+holds the rule counts, not only those shown in the event detail's first 20
+rules. The rule's automatic stop is the latest stop of those attacks, capped by
+`guardrails.max_lifetime_seconds`. When no source has `reports_end: true`, a
+rule uses its own deadline: `GET /v1/events/{id}` reports `automatic_stop_at`
+equal to `expires_at` and `no_renewing_attack` for an otherwise eligible rule. See the [event detail
+fields](api.md#get-event).
 
 ```yaml
 sources:
@@ -1134,7 +1176,19 @@ sources:
 - Load, reload, `prefixd --check` and `PUT /v1/config/correlation` refuse
   `reports_end: true` for a corroborating source, for `fastnetmon-hostgroup`,
   and for a webhook adapter without `fields.source_id` and `fields.action`.
+- Adding or renaming an inventory service does not by itself stop renewal.
+  The customer must stay the same, and the current playbook must still
+  select the same match (including ports), action and rate. The attack type
+  may differ from the one that created the rule.
 - A rule with an old-format scope hash is not renewed.
+- `GET /v1/events/{id}` shows each live rule's `automatic_stop_at` in UTC and
+  `renewal_blocked_reason` when renewal is blocked. List pages omit both fields.
+  A failed read is an error, never a blank or guessed reason.
+- An `unknown` attack is reported by `attack.unprotected` whether or not it has
+  a live rule. A partly refused attack with at least one live rule is reported
+  too. `attack.unprotected` is independent of `attack.ending` and alert
+  subscriptions: each is reported once per attack for that state, and a
+  destination subscribed to both can receive both messages for one attack.
 
 `prefixd --check` prints the setting and the ages for each source, and
 `GET /v1/health/detail` returns them as `open_attacks`.

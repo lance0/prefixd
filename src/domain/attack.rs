@@ -276,7 +276,7 @@ pub enum AttackState {
 
 /// The attack a ban event opened, computed when it is read.
 #[derive(Debug, Clone, Serialize, ToSchema)]
-pub struct AttackView {
+pub struct AttackView<R = AttackRule> {
     pub state: AttackState,
     /// Absent once the attack ended.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -290,7 +290,7 @@ pub struct AttackView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_expires_at: Option<Timestamp>,
     /// First 20 live rules by deadline, then mitigation ID. `rules_live` counts all.
-    pub rules: Vec<AttackRule>,
+    pub rules: Vec<R>,
     /// When the attack closes if no end arrives.
     pub closes_at: Timestamp,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -324,14 +324,17 @@ impl AttackView {
         } else {
             return None;
         };
+        let closes_at = policy.closes_at(&row);
+        let mut rules = row.rules;
+        rules.truncate(20);
         Some(Self {
             state,
             coverage: ended_at.is_none().then_some(coverage),
             rules_refused: row.rules_refused,
             rules_live: row.rules_live,
             rule_expires_at: row.live_until,
-            closes_at: policy.closes_at(&row),
-            rules: row.rules,
+            closes_at,
+            rules,
             ended_at,
             ended_by,
         })

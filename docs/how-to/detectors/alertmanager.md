@@ -73,7 +73,9 @@ of 90 s covers three 30 s repeat slots; the allowed range is 60 to 86400 seconds
 The existing `alertmanager` source and its settings remain unchanged.
 
 The watch records receipts and reports `waiting`, `current` or `silent` in status,
-doctor and detector views. It sends no operations incident alert in this release.
+doctor and detector views. On an enforced controller `silent` opens an
+[operational incident](../alerting.md#when-a-detector-goes-silent); alert
+destinations with `operations: true` receive it.
 See [detector heartbeats](../../reference/configuration.md#detector-heartbeats)
 for source configuration and [status and
 doctor](../../reference/cli.md#detector-watches-in-status) for the display.
@@ -198,7 +200,9 @@ verification](https://github.com/prometheus/alertmanager/blob/v0.35.1/docs/confi
 Check `prefixdctl status` for `alertmanager-watchdog: current` and watch
 the heartbeat age reset across two repeats. In a test environment, resolve
 Watchdog and keep ordinary alerts firing: the watch should turn `silent`
-after the maximum gap. Restore Watchdog and check for `current` again.
+after the maximum gap. Restore Watchdog and check for `current` again. On an
+enforced controller the incident clears after 60 seconds of health, or two
+reconciliation intervals if that is longer.
 
 The gap starts at the last heartbeat, not when Prometheus stops. Alertmanager
 keeps a firing alert until it expires, by default

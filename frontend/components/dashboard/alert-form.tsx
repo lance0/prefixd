@@ -11,7 +11,7 @@ import { destLabel, envOf, type DestType, type SecretField } from "@/lib/alert-d
 import { NEVER_SENT, NEWS, newsLabel, newsWords, otherNews } from "@/lib/alert-news"
 import type { AlertingDestination } from "@/lib/api"
 
-export interface DraftDestination extends AlertingDestination {
+export type DraftDestination = AlertingDestination & {
   _id: string
   // Position in the saved configuration, which a test runs and its results name.
   // Absent for one that was added in this draft: the saved configuration has no
@@ -96,7 +96,7 @@ function DestinationField({ spec: { field, label, example, help, isOptional }, d
   const kept = isSecret(field) ? dest._saved?.[field] ?? "" : ""
   const isKept = kept !== "" && value === kept
 
-  if (env) return <div className="grid content-start gap-1.5"><p className="font-medium">{label}</p><p className="wrap-anywhere text-muted-foreground">The controller reads it from its variable <span className="font-mono text-[13px]">{env}</span>. Change that in the file.</p></div>
+  if (env) return <div className="grid content-start gap-1.5"><p className="font-medium">{label}</p><p className="wrap-anywhere text-muted-foreground">The controller reads it from its variable <span className="font-mono text-[0.8125rem]">{env}</span>. Change that in the file.</p></div>
 
   if (field === "region") {
     return (
@@ -117,7 +117,7 @@ function DestinationField({ spec: { field, label, example, help, isOptional }, d
       <div className="flex items-center gap-2">
         <Input
           id={id}
-          className="font-mono text-[13px]"
+          className="font-mono text-[0.8125rem]"
           autoComplete="off"
           spellCheck={false}
           placeholder={isKept ? undefined : example}
@@ -166,7 +166,7 @@ export function DestinationForm({ dest, index, itemId, saving, common, errorOf, 
         <div className="grid gap-x-4 gap-y-3.5 @xl:grid-cols-2">
           {(FIELDS[dest.type] ?? []).map((spec) => <DestinationField key={spec.field} spec={spec} dest={dest} error={errorOf(spec.field)} onChange={(value) => onChange({ ...dest, [spec.field]: value })} />)}
         </div>
-        {dest.headers && Object.keys(dest.headers).length > 0 ? <p className="text-muted-foreground">It also sends the header {Object.keys(dest.headers).map((name, place) => <span key={name}>{place > 0 ? ", " : ""}<span className="font-mono text-[13px]">{name}</span></span>)}. Change that in the file.</p> : null}
+        {dest.headers && Object.keys(dest.headers).length > 0 ? <p className="text-muted-foreground">It also sends the header {Object.keys(dest.headers).map((name, place) => <span key={name}>{place > 0 ? ", " : ""}<span className="font-mono text-[0.8125rem]">{name}</span></span>)}. Change that in the file.</p> : null}
         <fieldset aria-describedby={`${id}-news`} className="border-t pt-3">
           <legend className="float-left font-medium">Its own choice of news</legend>
           <p id={`${id}-news`} className="clear-both mb-3 text-pretty text-muted-foreground">{own.length === 0 ? `Nothing is chosen, so it gets what all destinations get: ${newsWords(common).replace(/^./, (letter) => letter.toLowerCase())}.` : "It gets only these, whatever is chosen for all."}</p>

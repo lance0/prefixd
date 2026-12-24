@@ -561,8 +561,18 @@ pub trait RepositoryTrait: Send + Sync {
         &self,
         settings: &crate::config::Settings,
         now: Timestamp,
-        window: jiff::SignedDuration,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
     ) -> Result<(Timestamp, Vec<AttackEvent>)>;
+
+    /// All successful holders and competing active owners of the listed
+    /// rules. No page limit.
+    async fn renewal_inputs(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        ids: &[Uuid],
+    ) -> Result<(Vec<AttackEvent>, Vec<Mitigation>)>;
 
     /// Recheck the locked rules and all their holders in one decision.
     /// Only acknowledged writes may be returned.

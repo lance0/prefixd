@@ -1,6 +1,12 @@
-import type { ConfigPlaybook, JsonValue } from "./api"
+import type { AttackVector, ConfigPlaybook, JsonValue } from "./api"
 
-export const VECTORS = ["udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown"] as const
+export const VECTORS = [
+  "udp_flood", "udp_amplification", "syn_flood", "ack_flood", "icmp_flood", "unknown",
+] as const satisfies readonly AttackVector[]
+
+export function isAttackVector(value: string): value is AttackVector {
+  return (VECTORS as readonly string[]).includes(value)
+}
 
 export const PLAYBOOK_ACTIONS = ["police", "discard", "blackhole"] as const
 

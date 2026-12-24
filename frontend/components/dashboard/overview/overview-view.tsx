@@ -21,10 +21,10 @@ import { Setup } from "./setup"
 function Stat({ label, value, note, aside }: { label: string; value: ReactNode; note: ReactNode; aside?: ReactNode }) {
   return (
     <Card className="gap-0 p-4">
-      <dt className="flex h-5 items-center gap-1 text-muted-foreground">{label}{aside}</dt>
+      <dt className="flex min-h-5 items-center gap-1 text-muted-foreground [&_button]:-my-1">{label}{aside}</dt>
       <dd className="mt-1.5">
-        <span className="block h-8 text-2xl leading-8 font-semibold tracking-tight">{value}</span>
-        <span className="mt-1 block h-4 truncate text-xs leading-4 text-muted-foreground">{note}</span>
+        <span className="block min-h-8 text-2xl leading-8 font-semibold tracking-tight">{value}</span>
+        <span className="mt-1 block min-h-4 truncate text-xs leading-4 text-muted-foreground">{note}</span>
       </dd>
     </Card>
   )
@@ -48,7 +48,7 @@ function Stats({ data }: { data: OverviewData }) {
     : covered === on ? "All have a rule" : [`${covered} with a rule`, without > 0 && `${without} without`, late > 0 && `${late} not known yet`].filter(Boolean).join(", ")
 
   return (
-    <dl className="grid grid-cols-2 gap-3 md:gap-4 @2xl:grid-cols-4">
+    <dl className="grid grid-cols-2 gap-3 md:gap-4 @max-3xs:grid-cols-1 @2xl:grid-cols-4">
       <Stat label="Reported traffic" value={hasReports && total !== null ? <BigRate bps={total} /> : unknown(rates.status === "loading")} note={!hasReports ? null : isOld ? "Out of date" : silent > 0 ? `${silent} ${silent === 1 ? "attack has" : "attacks have"} no rate` : highest ? `Highest ${highest}` : attacks.length > 0 ? "No rate this hour" : "Nothing this hour"} />
       <Stat label="Attacks" value={hasReports ? openCount : unknown(rates.status === "loading")} note={!hasReports || !hasRules ? null : isOld || status === "stale" ? "Out of date" : !countsKnown ? "There may be more" : covering} />
       <Stat label="Active rules" aside={<RouterNote />} value={hasRules ? rules.length : unknown(status === "loading")} note={!hasRules ? null : status === "stale" ? "Out of date" : troubled > 0 ? `${troubled} not confirmed or in trouble` : endedWords(ended.length, endedIs)} />
@@ -69,8 +69,8 @@ const Traffic = memo(function Traffic({ slotOf }: Pick<OverviewData, "slotOf">) 
     <Card className="gap-2">
       <CardHeader>
         <CardTitle className="text-sm"><h2>Reported traffic by attack</h2></CardTitle>
-        <CardDescription className="text-pretty">Highest rate that detectors reported in 2 minutes. {coverage}</CardDescription>
-        <CardAction>
+        <CardDescription className="col-start-1 text-pretty">Highest rate that detectors reported in 2 minutes. {coverage}</CardDescription>
+        <CardAction className="@max-3xs/card-header:col-start-1 @max-3xs/card-header:row-start-3 @max-3xs/card-header:justify-self-start">
           <div role="group" aria-label="Time shown" className="flex rounded-lg bg-muted p-[3px]">
             {RANGES.map(([value, label]) => (
               <button key={value} type="button" aria-pressed={minutes === value} onClick={() => setMinutes(value)} className="h-6 rounded-md px-2.5 text-xs text-muted-foreground hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-xs max-md:h-8 dark:aria-pressed:bg-foreground/12">{label}</button>
@@ -107,16 +107,16 @@ const COMPARE: Record<SortKey, (a: Line, b: Line) => number> = {
 
 /** Which columns a narrow table leaves out. The panel has all of it. */
 const CELL: Record<SortKey, string> = {
-  status: "w-36 @max-2xl:hidden", address: "", rule: "@max-xl:hidden", attack: "@max-4xl:hidden", rate: "text-right", end: "w-28 pl-6 @max-xl:w-24 @max-xl:pl-3",
+  status: "w-36 @max-2xl:hidden", address: "", rule: "@max-xl:hidden", attack: "@max-4xl:hidden", rate: "text-right @max-3xs:hidden", end: "w-28 pl-6 @max-xl:w-24 @max-xl:pl-3 @max-3xs:w-auto",
 }
 
 const RuleLine = memo(function RuleLine({ row, attack, reportsAreKnown, color, isSelected, onSelect }: Line & { reportsAreKnown: boolean; color: string; isSelected: boolean; onSelect: (id: string) => void }) {
   const { mitigation } = row
 
   return (
-    <tr onClick={() => onSelect(row.id)} className={cn("h-12 cursor-pointer border-t hover:bg-foreground/3 @max-2xl:h-15", isSelected && "bg-foreground/5 hover:bg-foreground/5")}>
+    <tr onClick={() => onSelect(row.id)} className={cn("h-12 cursor-pointer border-t hover:bg-foreground/3 @max-2xl:h-15 @max-3xs:h-auto @max-3xs:py-2", isSelected && "bg-foreground/5 hover:bg-foreground/5")}>
       <td className={cn("pl-4", CELL.status)}><span className="flex items-center gap-2 whitespace-nowrap"><StatusDot tone={row.tone} /><StatusWord row={row} /></span></td>
-      <td className="max-w-0 min-w-0 pr-3 pl-4 @2xl:pl-2">
+      <td className="max-w-0 min-w-0 pr-3 pl-4 @max-3xs:block @max-3xs:max-w-none @2xl:pl-2">
         <span className="flex items-center gap-2">
           <StatusDot tone={row.tone} className="@2xl:hidden" />
           <button type="button" data-item={row.id} aria-current={isSelected || undefined} className="rounded-sm py-0.5"><Address>{row.address}</Address></button>
@@ -132,7 +132,7 @@ const RuleLine = memo(function RuleLine({ row, attack, reportsAreKnown, color, i
           <span className="min-w-18"><RuleRate row={row} attack={attack} reportsAreKnown={reportsAreKnown} /></span>
         </span>
       </td>
-      <td className={cn("pr-4", CELL.end)}><RuleEnd row={row} ring /></td>
+      <td className={cn("pr-4", CELL.end, "@max-3xs:block @max-3xs:pl-8")}><RuleEnd row={row} ring /></td>
     </tr>
   )
 })
@@ -166,9 +166,9 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
 
   return (
     <Card className="@container gap-0 py-0" role="region" aria-label="Rules">
-      <div className="flex min-h-14 flex-wrap items-center justify-between gap-x-2 px-4 max-[23rem]:py-2">
+      <div className="flex min-h-14 flex-wrap items-center justify-between gap-x-2 px-4 @max-[21rem]:py-2">
         <Tabs value={tab} onValueChange={(value) => { setTab(value === "ended" ? "ended" : "active"); setSort(null) }}>
-          <TabsList aria-label="Rules shown">
+          <TabsList aria-label="Rules shown" className="@max-3xs:h-auto @max-3xs:flex-wrap @max-3xs:justify-start">
             <TabsTrigger value="active" className="px-2.5">Active <span className="text-muted-foreground tabular-nums in-data-active:text-foreground/80">{status === "current" || status === "stale" ? rules.length : null}</span></TabsTrigger>
             <TabsTrigger value="ended" className="px-2.5">Ended this hour <span className="text-muted-foreground tabular-nums in-data-active:text-foreground/80">{endedIs === "known" ? ended.length : endedIs === "newest" ? `${ended.length}+` : null}</span></TabsTrigger>
           </TabsList>
@@ -184,11 +184,11 @@ function RulesTable({ data, selection }: { data: OverviewData; selection: Select
           <p className="mt-1 text-muted-foreground">{isFailed ? "The page keeps trying." : isEnded ? note ?? "Older rules are in the full list." : status === "stale" ? "There can be new ones. The page keeps trying." : "Playbooks add a rule when a detector reports an attack."}</p>
         </div>
       ) : (
-        <table className="w-full">
+        <table className="w-full @max-3xs:block @max-3xs:[&_:is(thead,tbody,tr)]:block">
           <thead>
             <tr className="h-9 border-t bg-muted/40 text-xs text-muted-foreground">
               {columns.map(([key, label]) => (
-                <th key={key} scope="col" aria-sort={sort?.key === key ? (sort.isDown ? "descending" : "ascending") : undefined} className={cn("text-left font-normal", CELL[key], key === "status" && "pl-4", key === "address" && "w-1/3 pl-4 @2xl:pl-2", key === "end" && "pr-4")}>
+                <th key={key} scope="col" aria-sort={sort?.key === key ? (sort.isDown ? "descending" : "ascending") : undefined} className={cn("text-left font-normal", CELL[key], key === "status" && "pl-4", key === "address" && "w-1/3 pl-4 @max-3xs:w-auto @2xl:pl-2", key === "end" && "pr-4")}>
                   <button type="button" onClick={() => toggle(key)} className={cn("inline-flex h-9 items-center gap-1 rounded-sm whitespace-nowrap hover:text-foreground", sort?.key === key && "text-foreground")}>
                     {label}{sort?.key === key ? (sort.isDown ? <ArrowDown aria-hidden="true" className="size-3" /> : <ArrowUp aria-hidden="true" className="size-3" />) : null}
                   </button>

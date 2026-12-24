@@ -28,12 +28,21 @@ impl VpnMitigationRequest {
     }
 }
 
+/// Source-only rules support discard and police; mark needs a destination and blackhole is a separate route.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceOnlyAction {
+    Discard,
+    Police,
+}
+
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceOnlyVpnRequest {
     pub scope: String,
     pub src_prefix: String,
     pub protocol: String,
+    #[schema(value_type = SourceOnlyAction)]
     pub action: String,
     pub rate_bps: Option<u64>,
     pub ttl_seconds: u32,

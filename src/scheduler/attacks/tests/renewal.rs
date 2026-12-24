@@ -6,6 +6,7 @@ use crate::domain::{
 };
 use crate::observability::metrics::{ATTACK_RULES_RENEWED, METRICS_TEST_LOCK};
 use crate::scheduler::renewal::renew_due;
+use crate::test_support::{CapturedLogs, capture};
 
 fn past(seconds: i64) -> Arc<ManualClock> {
     Arc::new(ManualClock::new(now() - SignedDuration::from_secs(seconds)))
@@ -187,6 +188,88 @@ async fn shared_rule_keeps_its_writer_and_hold_until_the_last_end(db: Db) {
     assert!(check(&w, 0).await[0].is_active());
 }
 
+fn tcp(vector: &str, action: &str) -> Value {
+    let mut body = report(vector, action);
+    body["vector"] = json!(vector);
+    body
+}
+
+/// Leave only the ACK attack holding the rule created by the SYN attack.
+pub(super) async fn transfer_tcp_rule(w: &World) {
+    w.state.playbooks.write().await.value = Playbooks::from_yaml(
+        "
+playbooks:
+  - name: syn
+    match: {vector: syn_flood}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+  - name: ack
+    match: {vector: ack_flood}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+",
+    )
+    .unwrap();
+    send(w, tcp("syn_flood", "ban")).await;
+    assert_eq!(send(w, tcp("ack_flood", "ban")).await["status"], "extended");
+    assert_eq!(
+        send(w, tcp("syn_flood", "unban")).await["status"],
+        "rule_kept"
+    );
+}
+
+/// The rule keeps the vector of the ban that created it. Any ban that earns the
+/// same match, action and rate holds it.
+async fn an_attack_with_another_vector_renews_and_ends_a_shared_rule(db: Db) {
+    let w = World::at(&db, past(70), |_| {});
+    transfer_tcp_rule(&w).await;
+    w.advance(70);
+    let renewed = &check(&w, 1).await[0];
+    assert_eq!(renewed.vector.as_str(), "syn_flood");
+    assert_eq!(
+        renewed.expires_at - renewed.updated_at,
+        SignedDuration::from_secs(120)
+    );
+    assert_eq!(
+        send(&w, tcp("ack_flood", "unban")).await["status"],
+        "withdrawn"
+    );
+    assert!(!only(&w).await.is_active());
+}
+
+async fn only_admission_logs_dropped_source_ports(db: Db) {
+    let logs = CapturedLogs::default();
+    let _capture = capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let w = World::at(&db, past(70), |_| {});
+    w.state.playbooks.write().await.value = Playbooks::from_yaml(
+        "
+playbooks:
+  - name: reflectors
+    match: {vector: udp_amplification}
+    steps:
+      - ttl_seconds: 120
+        rules: [{match: {src_ports: from_event}, action: discard}]
+",
+    )
+    .unwrap();
+    let mut body = ban("ports");
+    body["vector"] = json!("udp_amplification");
+    body["top_src_ports"] = json!([53, 9999]);
+    send(&w, body).await;
+    let lines = || {
+        logs.text()
+            .matches("reflector-port library dropped")
+            .count()
+    };
+    assert_eq!(lines(), 1, "{}", logs.text());
+    w.advance(70);
+    check(&w, 1).await;
+    assert_eq!(lines(), 1, "{}", logs.text());
+}
+
 async fn the_current_enforced_step_and_inventory_must_still_select_this_rule(db: Db) {
     let w = World::at(&db, past(70), |_| {});
     send(&w, ban("policy")).await;
@@ -212,9 +295,7 @@ async fn the_current_enforced_step_and_inventory_must_still_select_this_rule(db:
     let original = w.state.inventory.read().await.customers.clone();
     let mut changed = original.clone();
     changed[0].customer_id = "different".into();
-    let mut service = original.clone();
-    service[0].services[0].service_id = "other".into();
-    for customers in [vec![], changed, service] {
+    for customers in [vec![], changed] {
         *w.state.inventory.write().await = Inventory::new(customers);
         check(&w, 0).await;
     }
@@ -235,6 +316,53 @@ async fn the_current_enforced_step_and_inventory_must_still_select_this_rule(db:
         new.expires_at - new.updated_at,
         SignedDuration::from_secs(300)
     );
+}
+
+async fn a_service_label_alone_does_not_end_protection(db: Db) {
+    let w = World::at(&db, past(70), |_| {});
+    send(&w, ban("service")).await;
+    w.advance(70);
+    let mut customers = w.state.inventory.read().await.customers.clone();
+    let service = &mut customers[0].services[0];
+    assert_eq!(
+        only(&w).await.service_id.as_deref(),
+        Some(service.service_id.as_str())
+    );
+    service.service_id = "renamed".into();
+    *w.state.inventory.write().await = Inventory::new(customers);
+    // A service selector still matters; the label is not part of the route.
+    w.state.playbooks.write().await.value = Playbooks::from_yaml(&PLAYBOOKS.replace(
+        "vector: udp_flood",
+        "vector: udp_flood, service_id: svc_dns",
+    ))
+    .unwrap();
+    check(&w, 0).await;
+    w.state.playbooks.write().await.value = Playbooks::from_yaml(PLAYBOOKS).unwrap();
+    check(&w, 1).await;
+}
+
+pub(super) async fn store_unban(w: &World, id: &str) {
+    let input = serde_json::from_value(report(id, "unban")).unwrap();
+    let mut event = crate::domain::AttackEvent::from_input(input);
+    event.ingested_at = w.clock.now();
+    w.state
+        .repo
+        .insert_legacy_unban_for_test(&event, &w.state.settings.pop, &[])
+        .await
+        .unwrap();
+}
+
+async fn a_stored_matching_unban_without_an_end_vetoes_renewal(db: Db) {
+    let w = World::at(&db, past(70), |_| {});
+    send(&w, ban("paired")).await;
+    send(&w, ban_for("other", "203.0.113.11")).await;
+    w.advance(70);
+    let before = w.rules().await;
+    store_unban(&w, "paired").await;
+    let after = check(&w, 1).await;
+    for (old, new) in before.iter().zip(after) {
+        assert_eq!(old.expires_at == new.expires_at, old.victim_ip == VICTIM);
+    }
 }
 
 async fn changed_match_skips_only_that_sibling(db: Db) {
@@ -277,14 +405,31 @@ async fn an_earlier_stop_caps_the_grant_and_cannot_repeat(db: Db) {
     check(&w, 0).await;
 }
 
-async fn no_short_final_grant_or_revival(db: Db) {
-    let w = World::at(&db, past(100), |s| {
-        s.guardrails.max_lifetime_seconds = Some(125)
+async fn short_final_grant_reaches_the_stop_without_revival(db: Db) {
+    let w = World::at(&db, past(35), |s| {
+        alerting(s);
+        s.timers.min_ttl_seconds = 60;
+        s.guardrails.max_lifetime_seconds = Some(70);
     });
+    w.state.playbooks.write().await.value =
+        Playbooks::from_yaml(&PLAYBOOKS.replace("120", "60")).unwrap();
+    let stop = w.clock.now() + SignedDuration::from_secs(70);
     send(&w, ban("short")).await;
-    w.advance(100);
+    w.advance(35);
+    let mut window = AttackWindow::default();
+    w.pass(&mut window).await;
+    let alerts = w.attack_alerts().await;
+    assert_eq!(alerts.len(), 1);
+    assert!(
+        alerts[0]
+            .message
+            .contains(&stop.strftime("%Y-%m-%d %H:%M:%S UTC").to_string())
+    );
+    assert_eq!(check(&w, 1).await[0].expires_at, stop);
     check(&w, 0).await;
-    advance(&db, &w, 20).await;
+    w.pass(&mut window).await;
+    assert!(w.attack_alerts().await.is_empty());
+    advance(&db, &w, 36).await;
     let uncapped = World::at(&db, w.clock.clone(), |_| {});
     check(&uncapped, 0).await;
 }
@@ -408,16 +553,22 @@ macro_rules! stores {
     };
 }
 
+pub(super) use stores;
+
 mod both {
     stores!(
         one_rule_lasts_1900_seconds_with_exactly_31_moves,
         latest_stop_wins_before_lifetime_then_the_shortest_step,
         shared_rule_keeps_its_writer_and_hold_until_the_last_end,
+        an_attack_with_another_vector_renews_and_ends_a_shared_rule,
+        only_admission_logs_dropped_source_ports,
         the_current_enforced_step_and_inventory_must_still_select_this_rule,
+        a_service_label_alone_does_not_end_protection,
+        a_stored_matching_unban_without_an_end_vetoes_renewal,
         changed_match_skips_only_that_sibling,
         dry_run_does_not_cross_modes,
         an_earlier_stop_caps_the_grant_and_cannot_repeat,
-        no_short_final_grant_or_revival,
+        short_final_grant_reaches_the_stop_without_revival,
         unknown_refused_and_partial_answers_are_distinct,
         pending_safelisted_and_deferred_rules_do_not_move,
         manual_and_blackhole_rules_are_not_renewed,

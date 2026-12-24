@@ -135,5 +135,5 @@ export function RouterNote() {
 }
 
 export function Address({ children, className }: { children: ReactNode; className?: string }) {
-  return <span className={cn("font-mono text-[13px] font-medium", className)}>{children}</span>
+  return <span className={cn("font-mono text-[0.8125rem] font-medium", className)}>{children}</span>
 }

@@ -1,17 +1,21 @@
 //! Observation only. Neither reconciliation nor a scrape waits for the backlog read.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 
+use crate::domain::detector::{Evidence, WatchEvidence};
 use crate::domain::{
-    CAUSE_RECONCILIATION_FAILING, CAUSE_SPEAKER_OBSERVATION, CAUSE_WITHDRAWAL_PENDING,
-    OperationsIncident, OperationsIncidentTransition,
+    CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE, CAUSE_RECONCILIATION_FAILING,
+    CAUSE_SPEAKER_OBSERVATION, CAUSE_WITHDRAWAL_PENDING, DetectorNews, OperationsIncident,
+    OperationsIncidentTransition, WatchLiveness, WatchTraffic,
 };
 use crate::error::PrefixdError;
 use crate::{bgp::PeerStatus, fence::Turn, state::AppState};
+
+const DETECTOR_CAUSES: [&str; 2] = [CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE];
 
 #[derive(Clone, Copy)]
 pub(crate) struct Stream {
@@ -109,6 +113,9 @@ pub(crate) struct Snapshot {
     /// it evaluated, succeeded, and no degradation was inside its
     /// confirmation hold. `None` after any other step.
     pub incidents_evaluated_at: Option<Instant>,
+    /// When it last finished a step that would have been clean, had no
+    /// detector watch still waited. `None` after any other step.
+    pub detectors_waiting_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -312,13 +319,59 @@ pub(crate) enum ConditionSignal {
 }
 
 impl IncidentSignals {
-    /// Every supported input was read and none confirms a degradation.
-    fn clean(&self) -> bool {
+    /// Every supported input was read and none confirms a degradation. A
+    /// detector watch can still wait.
+    fn is_quiet(&self) -> bool {
         self.complete
-            && [self.withdrawal, self.speaker, self.reconciliation]
-                .iter()
-                .all(|signal| *signal != ConditionSignal::Degraded)
+            && [
+                self.withdrawal,
+                self.speaker,
+                self.reconciliation,
+                self.detector_silent.signal,
+                self.detector_traffic.signal,
+            ]
+            .iter()
+            .all(|signal| *signal != ConditionSignal::Degraded)
     }
+}
+
+/// A detector cause as one step sees it.
+#[derive(Clone, Copy)]
+pub(crate) struct DetectorSignal {
+    pub signal: ConditionSignal,
+    /// The last break of a healthy run, also one between two steps.
+    pub broken_at: Option<Instant>,
+}
+
+impl DetectorSignal {
+    const UNKNOWN: Self = Self {
+        signal: ConditionSignal::Unknown,
+        broken_at: None,
+    };
+}
+
+/// A watch's state for one detector cause and when its healthy run began at
+/// the earliest. `None` if the watch does not check for that cause.
+fn watch_signal(watch: &WatchEvidence, cause: &str) -> Option<(ConditionSignal, Instant)> {
+    if cause == CAUSE_DETECTOR_SILENT {
+        let signal = match watch.detail.liveness {
+            // A longer interval makes an old beat current again. That is no
+            // recovery: the source has not checked in since it was overdue.
+            WatchLiveness::Current if !watch.is_live_confirmed => ConditionSignal::Unknown,
+            WatchLiveness::Current => ConditionSignal::Healthy,
+            WatchLiveness::Silent => ConditionSignal::Degraded,
+            WatchLiveness::Waiting | WatchLiveness::Unknown => ConditionSignal::Unknown,
+        };
+        return Some((signal, watch.live_since));
+    }
+    let signal = match watch.detail.traffic {
+        WatchTraffic::NotMonitored => return None,
+        WatchTraffic::Current if !watch.is_traffic_confirmed => ConditionSignal::Unknown,
+        WatchTraffic::Current => ConditionSignal::Healthy,
+        WatchTraffic::Stale => ConditionSignal::Degraded,
+        WatchTraffic::Waiting | WatchTraffic::Unobserved => ConditionSignal::Unknown,
+    };
+    Some((signal, watch.traffic_since))
 }
 
 pub(crate) struct IncidentSignals {
@@ -326,9 +379,13 @@ pub(crate) struct IncidentSignals {
     /// Every supported input was read. A failed, stale or unconfirmed read
     /// makes evidence incomplete; an unsupported speaker capability does not.
     pub complete: bool,
+    /// A readable detector watch has no evidence yet.
+    pub detector_waiting: bool,
     pub withdrawal: ConditionSignal,
     pub speaker: ConditionSignal,
     pub reconciliation: ConditionSignal,
+    pub detector_silent: DetectorSignal,
+    pub detector_traffic: DetectorSignal,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -336,6 +393,18 @@ pub(crate) enum IncidentAction {
     None,
     Upsert(Vec<String>),
     Resolve(Uuid),
+}
+
+/// The watches of one detector cause.
+#[derive(Default)]
+struct Checks {
+    /// The sources that failed. `None` when they are not known: the cause came
+    /// from the durable row, or all receipts were discarded since. Every watch
+    /// must then show fresh evidence.
+    failed: Option<BTreeSet<String>>,
+    /// The watches of the last step, or all since `failed` became unknown. One
+    /// that disappears then may have been the failed one.
+    seen: BTreeSet<String>,
 }
 
 /// In-memory confirmation timers for one active fence epoch. The durable row
@@ -355,6 +424,15 @@ pub(crate) struct IncidentEvaluator {
     last_reread: Option<Instant>,
     /// Committed transitions waiting for the alerting lock, in commit order.
     alerts: Option<AlertQueue>,
+    checks: BTreeMap<&'static str, Checks>,
+    /// Checks removed while their cause waited for them, for the recovery text.
+    /// One that is restored and healthy leaves again.
+    retired: BTreeSet<(&'static str, String)>,
+    /// A detector cause of this incident came from the durable row.
+    is_source_unknown: bool,
+    watches_reset_at: Option<Instant>,
+    /// Whether only waiting detector watches kept the last step from being clean.
+    is_only_waiting: bool,
     #[cfg(test)]
     queued: usize,
 }
@@ -364,8 +442,27 @@ impl IncidentEvaluator {
     /// recovery evidence, so clearing one needs a fresh hold in this epoch.
     /// Without a row, nothing is recorded: active causes are written again.
     pub(crate) fn adopt(&mut self, open: Option<OperationsIncident>) {
+        if self.incident_id != open.as_ref().map(|open| open.incident_id) {
+            // What is known about the detectors belongs to the old incident.
+            // Nothing failed yet in the next one, which is not `None`, unknown.
+            self.retired.clear();
+            self.is_source_unknown = false;
+            for cause in DETECTOR_CAUSES {
+                let checks = self.checks.entry(cause).or_default();
+                checks.failed = Some(BTreeSet::new());
+                checks.seen.clear();
+            }
+        }
         match open {
             Some(open) => {
+                let ours = self.incident_id == Some(open.incident_id);
+                for cause in DETECTOR_CAUSES {
+                    let is_in = |causes: &[String]| causes.iter().any(|known| known == cause);
+                    if is_in(&open.causes) && !(ours && is_in(&self.recorded_causes)) {
+                        self.checks.entry(cause).or_default().failed = None;
+                        self.is_source_unknown = true;
+                    }
+                }
                 // Causes already active keep the recovery timers this
                 // controller observed in this epoch, also after a stale upsert.
                 for cause in &open.causes {
@@ -394,6 +491,90 @@ impl IncidentEvaluator {
                 *healthy_since = None;
             }
         }
+    }
+
+    /// Judge both detector causes on one read of the watches. Any overdue
+    /// watch confirms a cause. Only fresh evidence from the affected sources,
+    /// or the removal of their checks, can clear it.
+    fn judge_detectors(&mut self, evidence: Option<&Evidence>, signals: &mut IncidentSignals) {
+        if self.active.is_empty() {
+            self.retired.clear();
+            self.is_source_unknown = false;
+        }
+        let Some(evidence) = evidence else {
+            signals.complete = false;
+            return;
+        };
+        signals.complete &= !evidence.blind;
+        let is_reset = evidence.reset_at != self.watches_reset_at;
+        self.watches_reset_at = evidence.reset_at;
+        [signals.detector_silent, signals.detector_traffic] = DETECTOR_CAUSES.map(|cause| {
+            let is_active = self.active.contains_key(cause);
+            let checks = self.checks.entry(cause).or_default();
+            if !is_active {
+                checks.failed = Some(BTreeSet::new());
+            } else if is_reset {
+                checks.failed = None;
+            }
+            let watches: BTreeMap<_, _> = evidence
+                .watches
+                .iter()
+                .filter_map(|watch| Some((&watch.detail.source, watch_signal(watch, cause)?)))
+                .collect();
+            for (source, (signal, _)) in &watches {
+                match signal {
+                    ConditionSignal::Degraded => {
+                        if let Some(failed) = &mut checks.failed {
+                            failed.insert((*source).clone());
+                        }
+                    }
+                    ConditionSignal::Healthy => {
+                        self.retired.remove(&(cause, (*source).clone()));
+                    }
+                    ConditionSignal::Unknown => signals.detector_waiting = true,
+                }
+            }
+            if is_active {
+                let awaited = checks.failed.as_ref().unwrap_or(&checks.seen);
+                self.retired.extend(
+                    awaited
+                        .iter()
+                        .filter(|source| !watches.contains_key(source))
+                        .map(|source| (cause, source.clone())),
+                );
+            }
+            if checks.failed.is_some() {
+                checks.seen.clear();
+            }
+            checks
+                .seen
+                .extend(watches.keys().map(|source| (*source).clone()));
+            let needed: Vec<_> = watches
+                .iter()
+                .filter(|(source, _)| {
+                    let failed = checks.failed.as_ref();
+                    failed.is_none_or(|failed| failed.contains(**source))
+                })
+                .map(|(_, judged)| *judged)
+                .collect();
+            let mut all = watches.values().map(|(signal, _)| signal);
+            let mut awaited = needed.iter().map(|(signal, _)| signal);
+            let signal = if all.any(|signal| *signal == ConditionSignal::Degraded) {
+                ConditionSignal::Degraded
+            } else if evidence.blind || awaited.any(|signal| *signal == ConditionSignal::Unknown) {
+                ConditionSignal::Unknown
+            } else {
+                ConditionSignal::Healthy
+            };
+            DetectorSignal {
+                signal,
+                broken_at: needed
+                    .iter()
+                    .map(|(_, since)| *since)
+                    .chain(evidence.reset_at)
+                    .max(),
+            }
+        });
     }
 
     /// Whether a degradation is still inside its confirmation hold.
@@ -426,6 +607,22 @@ impl IncidentEvaluator {
         if signals.reconciliation == ConditionSignal::Degraded {
             confirmed.push(CAUSE_RECONCILIATION_FAILING.to_string());
         }
+        for cause in DETECTOR_CAUSES {
+            // The watch's own interval was the confirmation hold.
+            if signal_for(signals, cause) == ConditionSignal::Degraded {
+                confirmed.push(cause.to_string());
+            }
+        }
+        // A cause that the durable row does not have needs a degradation right
+        // now. Without one it recovered, or the write that cleared it landed
+        // and only its answer was lost. An unknown cause neither opens nor
+        // clears an incident, so it is dropped here and must be confirmed again
+        // before it can open one. That can delay a reopen by one confirmation
+        // hold, for example when inputs were unreadable during a database outage.
+        self.active.retain(|cause, _| {
+            self.recorded_causes.contains(cause)
+                || signal_for(signals, cause) == ConditionSignal::Degraded
+        });
         let keys: Vec<String> = self.active.keys().cloned().collect();
         let mut recovered = Vec::new();
         for cause in keys {
@@ -434,7 +631,11 @@ impl IncidentEvaluator {
                 continue;
             };
             if signal == ConditionSignal::Healthy {
-                let since = *healthy_since.get_or_insert(now);
+                let mut since = healthy_since.unwrap_or(now);
+                if let Some(broken_at) = broken_at(signals, &cause) {
+                    since = since.max(broken_at);
+                }
+                *healthy_since = Some(since);
                 if now.duration_since(since) >= recovery_hold {
                     recovered.push(cause);
                 }
@@ -455,15 +656,6 @@ impl IncidentEvaluator {
             .cloned()
             .collect();
         let Some(incident_id) = self.incident_id else {
-            // No durable row. Only a cause degraded right now opens one. A
-            // healthy cause recovered, or our own resolve landed. An unknown
-            // cause neither opens nor clears an incident, so it is dropped
-            // here and must be confirmed again before it can open one. That
-            // can delay a reopen by one confirmation hold, for example when
-            // inputs were unreadable during a database outage.
-            self.active
-                .retain(|cause, _| signal_for(signals, cause) == ConditionSignal::Degraded);
-            let causes: Vec<String> = self.active.keys().cloned().collect();
             return if causes.is_empty() {
                 IncidentAction::None
             } else {
@@ -534,32 +726,40 @@ impl IncidentEvaluator {
         turn: &Turn,
         stop: &watch::Receiver<bool>,
     ) -> crate::error::Result<bool> {
+        self.is_only_waiting = false;
         if state.is_dry_run() || state.is_shutting_down() {
             return Ok(false);
         }
         let (_, epoch) = turn.held();
         let snapshot = state.observations.current(Some(epoch));
-        let signals = signals_for(state, &snapshot);
+        let mut signals = signals_for(state, &snapshot);
         if !signals.first_pass {
             return Ok(false);
         }
         let now = Instant::now();
         // Memory can go stale: a previous owner's late COMMIT can open, rewrite
         // or resolve the row, and so can an ambiguous COMMIT of our own.
+        let mut reread = Ok(());
         if self
             .last_reread
             .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
         {
-            match Self::read_open(state, stop).await {
-                Ok(open) => self.adopt(open),
-                Err(error) => {
-                    // Write nothing, but this step's evidence still counts:
-                    // an unhealthy signal restarts its recovery hold.
-                    self.observe(&signals, now);
-                    return Err(error);
-                }
-            }
-            self.last_reread = Some(now);
+            reread = Self::read_open(state, stop).await.map(|open| {
+                self.adopt(open);
+                self.last_reread = Some(now);
+            });
+        }
+        // Read the watches after the wait above and before any write, so a
+        // reset or a removed watch cannot act through an older read.
+        let evidence = state.detector_watches.evidence(&state.fence, epoch);
+        // The wait must not count as health.
+        let now = Instant::now();
+        self.judge_detectors(evidence.as_ref(), &mut signals);
+        if let Err(error) = reread {
+            // Write nothing, but this step's evidence still counts: an
+            // unhealthy signal restarts its recovery hold.
+            self.observe(&signals, now);
+            return Err(error);
         }
         let recovery_hold = Duration::from_secs(
             (2 * u64::from(state.settings.timers.reconciliation_interval_seconds)).max(60),
@@ -597,7 +797,8 @@ impl IncidentEvaluator {
                         }
                         if transition.opened || transition.updated {
                             broadcast_incident(state, &transition.incident, "open");
-                            self.alert(state, &transition.incident);
+                            let news = self.detector_news(evidence.as_ref());
+                            self.alert(state, &transition.incident, &news);
                         }
                         self.note_upsert(transition, causes);
                     })
@@ -615,7 +816,8 @@ impl IncidentEvaluator {
                 .map(|resolved| match resolved {
                     Some(incident) => {
                         broadcast_incident(state, &incident, "resolved");
-                        self.alert(state, &incident);
+                        let news = self.detector_news(evidence.as_ref());
+                        self.alert(state, &incident, &news);
                         self.note_resolved();
                     }
                     // The row is gone or changed: read it again before acting.
@@ -646,7 +848,8 @@ impl IncidentEvaluator {
                 tracing::warn!(%error, "operations incident retention cleanup failed");
             }
         }
-        Ok(signals.clean())
+        self.is_only_waiting = signals.is_quiet() && signals.detector_waiting;
+        Ok(signals.is_quiet() && !signals.detector_waiting)
     }
 
     /// An evaluator for one fence tenure that queues its alerts on `alerts`,
@@ -658,12 +861,34 @@ impl IncidentEvaluator {
         }
     }
 
+    /// The overdue sources of the step that made a transition, never a later
+    /// read of the watches.
+    fn detector_news(&self, evidence: Option<&Evidence>) -> DetectorNews {
+        let overdue = |cause| {
+            evidence
+                .into_iter()
+                .flat_map(|evidence| &evidence.watches)
+                .filter(|watch| {
+                    watch_signal(watch, cause)
+                        .is_some_and(|(signal, _)| signal == ConditionSignal::Degraded)
+                })
+                .map(|watch| (watch.detail.source.clone(), watch.detail.interval_seconds))
+                .collect()
+        };
+        DetectorNews {
+            silent: overdue(CAUSE_DETECTOR_SILENT),
+            stale: overdue(CAUSE_DETECTOR_TRAFFIC_STALE),
+            is_check_removed: !self.retired.is_empty(),
+            is_source_unknown: self.is_source_unknown,
+        }
+    }
+
     /// Queue a committed transition for the alert destinations that opted in.
     /// The step never waits: the send does not block. An evaluator built
     /// without a queue starts its own on first use.
-    fn alert(&mut self, state: &AppState, incident: &OperationsIncident) {
+    fn alert(&mut self, state: &AppState, incident: &OperationsIncident, news: &DetectorNews) {
         let sender = self.alerts.get_or_insert_with(|| alert_queue(state));
-        let _ = sender.send(crate::alerting::Alert::operations_incident(incident));
+        let _ = sender.send(crate::alerting::Alert::operations_incident(incident, news));
         #[cfg(test)]
         {
             self.queued += 1;
@@ -674,8 +899,10 @@ impl IncidentEvaluator {
     /// clean step with no degradation inside its confirmation hold.
     fn publish_step(&self, state: &AppState, turn: &Turn, result: &crate::error::Result<bool>) {
         let clean = matches!(result, Ok(true)) && !self.holding();
+        let waiting = self.is_only_waiting;
         publish(state, turn, |snapshot, _| {
             snapshot.incidents_evaluated_at = clean.then(Instant::now);
+            snapshot.detectors_waiting_at = waiting.then(Instant::now);
         });
     }
 }
@@ -751,17 +978,33 @@ fn signals_for(state: &AppState, snapshot: &Snapshot) -> IncidentSignals {
     IncidentSignals {
         first_pass,
         complete: withdrawal_read && speaker_read && reconciliation != ConditionSignal::Unknown,
+        detector_waiting: false,
         withdrawal,
         speaker,
         reconciliation,
+        // `judge_detectors` fills these in from the watches.
+        detector_silent: DetectorSignal::UNKNOWN,
+        detector_traffic: DetectorSignal::UNKNOWN,
     }
 }
 
+/// A cause this version does not know never reads healthy.
 fn signal_for(signals: &IncidentSignals, cause: &str) -> ConditionSignal {
     match cause {
         CAUSE_WITHDRAWAL_PENDING => signals.withdrawal,
         CAUSE_SPEAKER_OBSERVATION => signals.speaker,
-        _ => signals.reconciliation,
+        CAUSE_RECONCILIATION_FAILING => signals.reconciliation,
+        CAUSE_DETECTOR_SILENT => signals.detector_silent.signal,
+        CAUSE_DETECTOR_TRAFFIC_STALE => signals.detector_traffic.signal,
+        _ => ConditionSignal::Unknown,
+    }
+}
+
+fn broken_at(signals: &IncidentSignals, cause: &str) -> Option<Instant> {
+    match cause {
+        CAUSE_DETECTOR_SILENT => signals.detector_silent.broken_at,
+        CAUSE_DETECTOR_TRAFFIC_STALE => signals.detector_traffic.broken_at,
+        _ => None,
     }
 }
 
@@ -952,6 +1195,9 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
 }
 
 #[cfg(test)]
+mod detector_incident_tests;
+
+#[cfg(test)]
 mod incident_evaluator_tests {
     use super::*;
     use crate::db::RepositoryTrait;
@@ -1010,6 +1256,12 @@ mod incident_evaluator_tests {
         assert!(!should_warn(&pool, &mut last));
     }
 
+    /// No detector is watched.
+    const NO_WATCH: DetectorSignal = DetectorSignal {
+        signal: ConditionSignal::Healthy,
+        broken_at: None,
+    };
+
     fn signals(
         withdrawal: ConditionSignal,
         speaker: ConditionSignal,
@@ -1018,9 +1270,12 @@ mod incident_evaluator_tests {
         IncidentSignals {
             first_pass: true,
             complete: true,
+            detector_waiting: false,
             withdrawal,
             speaker,
             reconciliation,
+            detector_silent: NO_WATCH,
+            detector_traffic: NO_WATCH,
         }
     }
 
@@ -1265,7 +1520,7 @@ mod incident_evaluator_tests {
     }
 
     /// Every input fresh and successful: every signal is healthy.
-    fn healthy_snapshot(state: &AppState) -> Snapshot {
+    pub(super) fn healthy_snapshot(state: &AppState) -> Snapshot {
         Snapshot {
             speaker: Some(SpeakerSample::Observed(stream(0))),
             reconciliation: Some(stream(0)),
@@ -1279,7 +1534,7 @@ mod incident_evaluator_tests {
         }
     }
 
-    fn set_snapshot(state: &AppState, turn: &Turn, value: Snapshot) {
+    pub(super) fn set_snapshot(state: &AppState, turn: &Turn, value: Snapshot) {
         publish(state, turn, |snapshot, _| {
             *snapshot = Snapshot {
                 epoch: snapshot.epoch,
@@ -1525,7 +1780,7 @@ mod incident_evaluator_tests {
         );
     }
 
-    fn speaker_degraded(state: &AppState) -> Snapshot {
+    pub(super) fn speaker_degraded(state: &AppState) -> Snapshot {
         Snapshot {
             speaker: Some(SpeakerSample::Observed(Stream {
                 failure_start: Instant::now() - Duration::from_secs(120),
@@ -2004,7 +2259,7 @@ mod incident_evaluator_tests {
     }
 
     /// A receiver that accepts each connection, reports it and never answers.
-    async fn held_sink() -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    pub(super) async fn held_sink() -> (String, tokio::sync::mpsc::UnboundedReceiver<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -2018,7 +2273,7 @@ mod incident_evaluator_tests {
         (format!("http://{address}"), rx)
     }
 
-    fn webhook(url: String, operations: bool) -> crate::alerting::DestinationConfig {
+    pub(super) fn webhook(url: String, operations: bool) -> crate::alerting::DestinationConfig {
         serde_json::from_value(serde_json::json!({
             "type": "generic",
             "url": url,
@@ -2027,7 +2282,7 @@ mod incident_evaluator_tests {
         .unwrap()
     }
 
-    fn alerting(
+    pub(super) fn alerting(
         destinations: Vec<crate::alerting::DestinationConfig>,
     ) -> crate::alerting::AlertingConfig {
         crate::alerting::AlertingConfig {
@@ -2057,7 +2312,7 @@ mod incident_evaluator_tests {
     }
 
     /// The `count` alerts `notify` received after the first `from`.
-    async fn notified_since(
+    pub(super) async fn notified_since(
         service: &crate::alerting::AlertingService,
         from: usize,
         count: usize,

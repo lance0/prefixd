@@ -10,12 +10,16 @@
  *
  * On every page and width: sideways overflow, exactly one page title, targets
  * under 24 px, and menus and dialogs that do not fit or stay open.
+ *
+ * With --accessibility: axe, tab order, and on a phone with text at 200%
+ * sideways scrolling and text that does not grow.
  */
 import assert from "node:assert/strict"
 import { readdirSync } from "node:fs"
 import { resolve } from "node:path"
 import { chromium, type APIRequestContext, type BrowserContext, type Page } from "playwright"
-import type { MitigationsResponse, SignalGroupsResponse } from "../lib/api"
+import type { EventsResponse, MitigationsResponse, SignalGroupsResponse } from "../lib/api"
+import { ALL_PAGES, LIVE } from "../lib/navigation"
 
 const WIDTHS = [320, 390, 768, 1024, 1180, 1440, 1920]
 const timeout = 15_000
@@ -366,6 +370,48 @@ async function checkTabOrder(page: Page, width: number) {
   report("/mitigations (tab order)", width, defects)
 }
 
+/** Text at 200% on a phone. The page stands in for the browser setting, so rem in media queries keeps its size. */
+async function checkLargeText(signedIn: BrowserContext, ruleId: string): Promise<number> {
+  const response = await signedIn.request.get(`${api}/events?limit=1`)
+  assert(response.ok(), `reading a report failed with ${response.status()}`)
+  // SAFETY: this is the list of reports. Without one its details are not measured.
+  const [newest] = (await response.json() as EventsResponse).events
+  // The pages of one rule and one group are left out until their facts fit. The details beside the list show the same parts.
+  const paths = [...ALL_PAGES.map(({ href }) => href), LIVE.href, `/mitigations?id=${ruleId}`, ...(newest ? [`/events?id=${newest.event_id}`] : [])]
+  const page = await signedIn.newPage()
+  await page.setViewportSize({ width: 390, height: 844 })
+
+  for (const path of paths) {
+    await open(page, path, true)
+
+    if (path.includes("?id=")) await page.getByRole("dialog").waitFor({ timeout })
+    // Every size would go through a transition of its own, one element after the other.
+    await page.addStyleTag({ content: "* { transition: none !important }" })
+    report(path, 390, await page.evaluate(() => {
+      const root = document.documentElement
+      const sizeOf = (element: Element) => getComputedStyle(element).fontSize
+      const nameOf = (element: Element) => `"${(element.textContent.trim() || element.getAttribute("aria-label") || element.tagName).slice(0, 30)}"`
+      const texts = [...document.querySelectorAll("body *")].filter((element) => element.checkVisibility({ visibilityProperty: true })
+        && (element.matches("input, select, textarea") || [...element.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim())))
+      const before = new Map(texts.map((element) => [element, sizeOf(element)]))
+      root.style.fontSize = "200%"
+      const small = texts.filter((element) => sizeOf(element) === before.get(element))
+      const wide = [root, ...document.querySelectorAll("body *")].filter((element) => element.scrollWidth > element.clientWidth + 1
+        && (element === root || /auto|scroll/.test(getComputedStyle(element).overflowX)) && element.checkVisibility())
+
+      return [
+        ...texts.length === 0 ? ["no text was measured"] : [],
+        ...wide.map((element) => `scrolls sideways: ${element.scrollWidth - element.clientWidth} px in ${element.getAttribute("aria-label") ?? element.tagName}`),
+        ...small.map((element) => `text stays ${sizeOf(element)}: ${nameOf(element)}`),
+      ]
+    }), " with text at 200%")
+  }
+
+  await page.close()
+
+  return paths.length
+}
+
 async function runAccessibility() {
   const signedIn = await browser.newContext({ reducedMotion: "reduce" })
   await signIn(signedIn)
@@ -409,9 +455,10 @@ async function runAccessibility() {
   for (const width of A11Y_WIDTHS) await checkTabOrder(tabPage, width)
 
   await tabContext.close()
+  const large = await checkLargeText(signedIn, ruleId)
   await signedIn.close()
   await anonymous.close()
-  console.log(`accessibility: ${A11Y_PAGES.length} pages in light and dark at ${A11Y_WIDTHS.length} widths, tab order at ${A11Y_WIDTHS.length} widths, ${failures} failures`)
+  console.log(`accessibility: ${A11Y_PAGES.length} pages in light and dark at ${A11Y_WIDTHS.length} widths, tab order at ${A11Y_WIDTHS.length} widths, ${large} pages with text at 200%, ${failures} failures`)
 }
 
 try {

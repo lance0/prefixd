@@ -29,7 +29,7 @@ import { cn } from "@/lib/utils"
 
 const TITLE = { title: "System", note: "Whether this controller works, what it may do, and what it is connected to." }
 const LINK = "rounded-sm py-0.5 underline underline-offset-4"
-const MONO = "font-mono text-[13px]"
+const MONO = "font-mono text-[0.8125rem]"
 
 const number = (value: number) => value.toLocaleString("en-US")
 
@@ -299,7 +299,7 @@ function Locations({ own }: { own: string | undefined }) {
             : (
               <ul>
                 {pops.data.map(({ pop, active_mitigations: active }) => (
-                  <li key={pop} className="flex min-h-12 items-center justify-between gap-4 border-t px-4 py-2 first:border-t-0">
+                  <li key={pop} className="flex min-h-12 flex-wrap items-center justify-between gap-x-4 border-t px-4 py-2 first:border-t-0">
                     <span className="flex min-w-0 items-center gap-2"><Waypoints aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" /><span className={cn(MONO, "truncate")}>{pop}</span>{pop === own ? <span className="text-muted-foreground">this controller</span> : null}</span>
                     <span className="shrink-0 text-muted-foreground tabular-nums">{number(active)} active {active === 1 ? "rule" : "rules"}</span>
                   </li>
@@ -319,8 +319,8 @@ function OnDemand({ title, note, what, children }: { title: string; note: string
 
   return (
     <Card role="region" aria-label={title} className="gap-0 py-0">
-      <div className="flex min-h-13 items-center gap-x-3 px-4 py-2">
-        <div className="min-w-0 flex-1 sm:flex sm:flex-wrap sm:gap-x-3">
+      <div className="flex min-h-13 flex-wrap items-center gap-x-3 px-4 py-2">
+        <div className="min-w-0 flex-1 basis-28 sm:flex sm:flex-wrap sm:gap-x-3">
           <h2 className="font-medium">{title}</h2>
           <p className="text-pretty text-muted-foreground">{note}</p>
         </div>

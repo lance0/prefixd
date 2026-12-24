@@ -313,7 +313,8 @@ MayStored(r) ==    \* what the database can check
     /\ On("half") => s.now + (RenewStep(r) \div 2) >= s.rule[r].dl
     /\ On("later") => NewDeadline(r) > s.rule[r].dl
     /\ NewDeadline(r) # s.rule[r].dl
-    /\ On("minimum") => NewDeadline(r) >= s.now + MinTTL
+    \* The minimum applies to the chosen playbook step, not the clipped deadline.
+    /\ On("minimum") => RenewStep(r) >= MinTTL
 May(r) == MayStored(r) /\ (On("policy") => s.policy)
 RenewRead ==
     /\ Free /\ s.renews
@@ -421,8 +422,8 @@ RightHolder == [][Witness => Renews(LAMBDA r : s'.choice = Expected(r))]_s
 RightDeadline == [][Renews(LAMBDA r : NewDl(r) = Least({s.now + ExpectedStep(r)}
     \cup {Max({0} \cup {s.att[a].recv + Age : a \in Holding(r)})}
     \cup (IF Life > 0 THEN {s.rule[r].made + Life} ELSE {})))]_s
-\* Each write moves the deadline by half a TTL, or to the stop, and is worth having.
-Paced == [][Renews(LAMBDA r : /\ NewDl(r) >= s.now + MinTTL
+\* The step must meet the minimum even when a stop clips the last renewal.
+Paced == [][Renews(LAMBDA r : /\ ExpectedStep(r) >= MinTTL
                               /\ \/ NewDl(r) - s.rule[r].dl >= ExpectedStep(r) - (ExpectedStep(r) \div 2)
                                  \/ \E a \in Holding(r) : NewDl(r) = s.att[a].recv + Age
                                  \/ Life > 0 /\ NewDl(r) = s.rule[r].made + Life)]_s
@@ -475,6 +476,7 @@ SeeOwnerLast == ~(Order(2, 2) /\ s.unb[2].kept = {} /\ s.unb[1].out = {1})
 SeeOwnerFirst == ~(Order(1, 2) /\ s.unb[1].kept = {1} /\ Live(1) /\ s.rule[1].dl > s.now)
 SeeMixed == \A u \in Two : Cardinality(s.unb[u].kept) # 1 \/ s.unb[u].held \cup s.unb[u].out = {}
 SeeAllThree == \A u \in Two : s.unb[u].kept = {} \/ s.unb[u].held = {} \/ s.unb[u].out = {}
+SeeShortFinal == [][Renews(LAMBDA r : NewDl(r) >= s.now + MinTTL)]_s
 SeeLater == s.grown < 1
 SeeAgain == s.grown < 2
 \* The end of ban 2 arrives first. It ends attack 1, and ban 2 has an end when it is

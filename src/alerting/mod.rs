@@ -1,4 +1,5 @@
 mod discord;
+mod ending;
 mod generic;
 mod not_owned;
 mod opsgenie;
@@ -10,6 +11,7 @@ mod telegram;
 mod timestamp_tests;
 mod unprotected;
 
+pub(crate) use ending::{EndingWarning, EndingWindow};
 pub(crate) use unprotected::UnprotectedWindow;
 
 use crate::domain::{AttackEvent, Mitigation, WithdrawalRequest};
@@ -94,6 +96,9 @@ pub enum AlertEventType {
     /// Open attacks of one customer without a rule, or with one refused.
     #[serde(rename = "attack.unprotected")]
     AttackUnprotected,
+    /// A live rule of an open attack close to its automatic stop.
+    #[serde(rename = "attack.ending")]
+    AttackEnding,
     // Never emitted: prefixd sends no configuration-reload or guardrail alert.
     // Kept so stored destination filters and notification mutes that list them
     // still parse; the editor and preferences no longer offer them.
@@ -126,6 +131,7 @@ impl AlertEventType {
         Self::OutgoingOnly,
         Self::NotOwned,
         Self::AttackUnprotected,
+        Self::AttackEnding,
         Self::ConfigReloaded,
         Self::GuardrailRejected,
     ];
@@ -138,6 +144,7 @@ impl AlertEventType {
         "event.outgoing_only",
         "event.not_owned",
         "attack.unprotected",
+        "attack.ending",
         "config.reloaded",
         "guardrail.rejected",
     ];
@@ -152,6 +159,7 @@ impl std::fmt::Display for AlertEventType {
             Self::OutgoingOnly => write!(f, "event.outgoing_only"),
             Self::NotOwned => write!(f, "event.not_owned"),
             Self::AttackUnprotected => write!(f, "attack.unprotected"),
+            Self::AttackEnding => write!(f, "attack.ending"),
             Self::ConfigReloaded => write!(f, "config.reloaded"),
             Self::GuardrailRejected => write!(f, "guardrail.rejected"),
             Self::Test => write!(f, "test"),
@@ -401,7 +409,10 @@ impl Alert {
 
     /// `operations.degraded` for an open incident (warning), or
     /// `operations.recovered` for a resolved one (info).
-    pub fn operations_incident(incident: &crate::domain::OperationsIncident) -> Self {
+    pub fn operations_incident(
+        incident: &crate::domain::OperationsIncident,
+        detectors: &crate::domain::DetectorNews,
+    ) -> Self {
         let causes_text: Vec<String> = incident
             .causes
             .iter()
@@ -413,16 +424,21 @@ impl Alert {
                 AlertSeverity::Warning,
                 "Operations Degraded",
                 format!(
-                    "Operations degraded at {}: {}",
+                    "Operations degraded at {}: {}{}",
                     incident.pop,
-                    causes_text.join(", ")
+                    causes_text.join(", "),
+                    detectors.degraded_text(&incident.causes)
                 ),
             ),
             Some(_) => (
                 AlertEventType::OperationsRecovered,
                 AlertSeverity::Info,
                 "Operations Recovered",
-                format!("Operations recovered at {}", incident.pop),
+                format!(
+                    "Operations recovered at {}{}",
+                    incident.pop,
+                    detectors.recovered_text()
+                ),
             ),
         };
         Self {
@@ -1990,7 +2006,7 @@ impl AlertingService {
         self.config.events.is_empty() || self.config.events.contains(event_type)
     }
 
-    fn has_any_recipient(&self, event_type: &AlertEventType) -> bool {
+    pub(crate) fn has_any_recipient(&self, event_type: &AlertEventType) -> bool {
         self.config
             .destinations
             .iter()
@@ -4925,8 +4941,8 @@ mod tests {
                     lifecycle_alert(AlertEventType::MitigationWithdrawn, "mit-reload"),
                 ),
                 (
-                    Alert::operations_incident(&incident),
-                    Alert::operations_incident(&recovery),
+                    Alert::operations_incident(&incident, &NO_NEWS),
+                    Alert::operations_incident(&recovery, &NO_NEWS),
                 ),
             ] {
                 let (base, mut hits, release, server) =
@@ -5511,6 +5527,13 @@ mod tests {
         }
     }
 
+    const NO_NEWS: crate::domain::DetectorNews = crate::domain::DetectorNews {
+        silent: Vec::new(),
+        stale: Vec::new(),
+        is_check_removed: false,
+        is_source_unknown: false,
+    };
+
     fn operations_incident(resolved: bool) -> crate::domain::OperationsIncident {
         let opened_at = jiff::Timestamp::now();
         crate::domain::OperationsIncident {
@@ -5583,7 +5606,7 @@ mod tests {
         });
         let incident = operations_incident(false);
         let results = service
-            .dispatch(&Alert::operations_incident(&incident))
+            .dispatch(&Alert::operations_incident(&incident, &NO_NEWS))
             .await;
         assert_eq!(results.len(), 1, "{results:?}");
         assert_eq!(results[0].0, 1);
@@ -5614,12 +5637,12 @@ mod tests {
 
     #[test]
     fn operations_alerts_map_severity_and_text() {
-        let degraded = Alert::operations_incident(&operations_incident(false));
+        let degraded = Alert::operations_incident(&operations_incident(false), &NO_NEWS);
         assert_eq!(degraded.event_type, AlertEventType::OperationsDegraded);
         assert_eq!(degraded.severity.label(), "warning");
         assert!(!degraded.resolves());
         let incident = operations_incident(true);
-        let recovered = Alert::operations_incident(&incident);
+        let recovered = Alert::operations_incident(&incident, &NO_NEWS);
         assert_eq!(recovered.event_type, AlertEventType::OperationsRecovered);
         assert_eq!(recovered.severity.label(), "info");
         assert_eq!(recovered.message, "Operations recovered at pop-a");
@@ -5649,6 +5672,73 @@ mod tests {
         }
     }
 
+    /// The text names three sources in all, their limits and what to check. The
+    /// structured causes stay the same for any sources.
+    #[test]
+    fn detector_alerts_name_three_sources_and_count_the_rest() {
+        use crate::domain::{CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE, DetectorNews};
+        let alert = |silent: &[(&str, u64)], stale: &[(&str, u64)]| {
+            let own = |rows: &[(&str, u64)]| rows.iter().map(|r| (r.0.to_string(), r.1)).collect();
+            let mut incident = operations_incident(false);
+            incident.causes = vec![
+                CAUSE_DETECTOR_SILENT.into(),
+                CAUSE_DETECTOR_TRAFFIC_STALE.into(),
+            ];
+            let news = DetectorNews {
+                silent: own(silent),
+                stale: own(stale),
+                is_check_removed: false,
+                is_source_unknown: false,
+            };
+            let alert = Alert::operations_incident(&incident, &news);
+            assert_eq!(alert.causes, incident.causes);
+            assert_eq!(
+                alert.causes_text,
+                [
+                    "detector heartbeat missing",
+                    "detector traffic counters not advancing"
+                ]
+            );
+            let lead = "Operations degraded at pop-a: detector heartbeat missing, detector \
+                        traffic counters not advancing";
+            alert.message.strip_prefix(lead).unwrap().to_string()
+        };
+        assert_eq!(alert(&[], &[]), "");
+        assert_eq!(
+            alert(&[("fastnetmon", 90)], &[("sflow", 60)]),
+            ". fastnetmon missed its 90 s heartbeat; check process, path and token. \
+             Heartbeat received from sflow; no counter progress for 60 s; check the flow \
+             export to the detector"
+        );
+        assert_eq!(
+            alert(&[("a", 60), ("b", 90)], &[("c", 120), ("d", 60), ("e", 60)]),
+            ". a (60 s), b (90 s) missed their heartbeats; check process, path and token. \
+             c (120 s), 2 more sent heartbeats without counter progress; check the flow \
+             export to the detector"
+        );
+        assert_eq!(
+            alert(&[("a", 60), ("b", 60), ("c", 60), ("d", 60)], &[("e", 60)]),
+            ". a (60 s), b (60 s), c (60 s), 1 more missed their heartbeats; check process, \
+             path and token. 1 more sent heartbeats without counter progress; check the flow \
+             export to the detector"
+        );
+        // Sources of a cause that is not in the incident stay out of its text.
+        let news = DetectorNews {
+            silent: vec![("fastnetmon".into(), 90)],
+            stale: vec![],
+            is_check_removed: true,
+            is_source_unknown: false,
+        };
+        let open = Alert::operations_incident(&operations_incident(false), &news);
+        assert!(!open.message.contains("fastnetmon"), "{}", open.message);
+        let recovered = Alert::operations_incident(&operations_incident(true), &news);
+        assert_eq!(
+            recovered.message,
+            "Operations recovered at pop-a. A detector check was removed, so recovery of \
+             that detector is not confirmed"
+        );
+    }
+
     /// The incident ID pairs degraded with recovered: the PagerDuty
     /// `dedup_key` and the Opsgenie alias, on the trigger and the resolve.
     #[tokio::test(start_paused = true)]
@@ -5659,8 +5749,8 @@ mod tests {
             ..degraded_incident.clone()
         };
         let id = degraded_incident.incident_id.to_string();
-        let degraded = Alert::operations_incident(&degraded_incident);
-        let recovered = Alert::operations_incident(&recovered_incident);
+        let degraded = Alert::operations_incident(&degraded_incident, &NO_NEWS);
+        let recovered = Alert::operations_incident(&recovered_incident, &NO_NEWS);
 
         let trigger = pagerduty::build_payload(&degraded, "key");
         assert_eq!(trigger["event_action"], "trigger");
@@ -5729,7 +5819,10 @@ mod tests {
             ],
             events: vec![],
         });
-        service.notify(Alert::operations_incident(&operations_incident(false)));
+        service.notify(Alert::operations_incident(
+            &operations_incident(false),
+            &NO_NEWS,
+        ));
         tokio::time::timeout(Duration::from_secs(2), slow_accepted.recv())
             .await
             .expect("slow destination was not attempted")
@@ -5784,7 +5877,10 @@ mod tests {
                 .finish(),
         );
         let results = service
-            .dispatch(&Alert::operations_incident(&operations_incident(false)))
+            .dispatch(&Alert::operations_incident(
+                &operations_incident(false),
+                &NO_NEWS,
+            ))
             .await;
         drop(guard);
         assert_eq!(results.len(), 2);

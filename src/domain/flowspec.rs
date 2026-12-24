@@ -294,11 +294,21 @@ impl From<&MatchCriteria> for FlowSpecNlri {
     }
 }
 
+/// The actions a FlowSpec rule may take. Blackhole is a separate RTBH route.
+#[derive(Debug, utoipa::ToSchema)]
+#[schema(rename_all = "lowercase")]
+pub enum FlowSpecActionType {
+    Police,
+    Discard,
+    Mark,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct FlowSpecAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(minimum = 0, maximum = 63)]
     pub dscp: Option<u8>,
+    #[schema(value_type = FlowSpecActionType)]
     pub action_type: ActionType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_bps: Option<u64>,

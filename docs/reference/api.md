@@ -193,7 +193,7 @@ tokens, `mtls` and `none` are refused. `POST /v1/auth/login`,
 | `/v1/mitigations`, `/v1/vpn/mitigations` | POST | Operator; `action: "blackhole"` needs Admin |
 | `/v1/mitigations/preview`, `/v1/mitigations/{id}/extend`, `/v1/mitigations/{id}/withdraw`, `/v1/mitigations/withdraw`, `/v1/mitigations/acknowledge`, `/v1/vpn/mitigations/preview`, `/v1/vpn/source-rules/preview`, `/v1/events/preview` | POST | Operator |
 | `/v1/audit` | GET | Operator |
-| `/v1/events`, `/v1/events/rates`, `/v1/mitigations`, `/v1/mitigations/{id}`, `/v1/automation`, `/v1/automation/review`, `/v1/safelist`, `/v1/config/settings`, `/v1/config/inventory`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/correlation`, `/v1/playbooks/observations`, `/v1/playbooks/observations/rules`, `/v1/stats`, `/v1/stats/timeseries`, `/v1/ip/{ip}/history`, `/v1/pops`, `/v1/reports/incident`, `/v1/signal-groups`, `/v1/signal-groups/{id}`, `/v1/signals/corroborator/activity`, `/v1/speaker/routes`, `/v1/scrubbers`, `/v1/diversions`, `/v1/diversions/{id}`, `/v1/health/detail`, `/v1/health/peers`, `/v1/doctor` | GET | Viewer |
+| `/v1/events`, `/v1/events/{id}`, `/v1/events/rates`, `/v1/mitigations`, `/v1/mitigations/{id}`, `/v1/automation`, `/v1/automation/review`, `/v1/safelist`, `/v1/config/settings`, `/v1/config/inventory`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/correlation`, `/v1/playbooks/observations`, `/v1/playbooks/observations/rules`, `/v1/stats`, `/v1/stats/timeseries`, `/v1/ip/{ip}/history`, `/v1/pops`, `/v1/reports/incident`, `/v1/signal-groups`, `/v1/signal-groups/{id}`, `/v1/signals/corroborator/activity`, `/v1/speaker/routes`, `/v1/scrubbers`, `/v1/diversions`, `/v1/diversions/{id}`, `/v1/health/detail`, `/v1/health/peers`, `/v1/doctor` | GET | Viewer |
 | `/v1/detectors/heartbeat` | POST | Ingest token bound to a watched source only, in credentials mode |
 | `/v1/events`, `/v1/events/batch`, `/v1/signals/fastnetmon`, `/v1/signals/alertmanager`, `/v1/signals/corroborator` | POST | Ingest token bound to the route's source, or Admin; Operator and Viewer get `403` |
 | `/v1/signals/webhook/{name}` | POST | HMAC adapter signature, or for `auth.type: bearer` an ingest token bound to the adapter name or Admin |
@@ -248,14 +248,15 @@ old beats. Stagger senders and bound each attempt to two seconds.
 | `413` | More than 1024 bytes including whitespace, also for streamed bodies |
 | `415` | Missing or wrong media type |
 | `429` | [Rate limit](#rate-limiting) reached |
-| `503` | Standby, lost ownership, watch reset or token store unavailable |
+| `503` | Standby, lost ownership, watch reset, or token store unavailable or slower than one second |
 
 The controller checks the global rate and common request limits first, then
 ownership, mode, credential and watch before reading the body. A well-formed
 token costs one indexed lookup. The usual best-effort `last_used_at` update
 can run even on a refused request. No receipt needs a database write.
 Heartbeats never create events, signal groups or rules. Attack reports
-never refresh a watch.
+never refresh a watch. A missing heartbeat opens an
+[operational incident](../how-to/alerting.md#when-a-detector-goes-silent).
 
 ## Events
 
@@ -1486,7 +1487,9 @@ any repeats; `"[]"` means no ports were reported.
 [`reports_end: true`](configuration.md#open-attacks). It is computed when the
 list is read. It shows what prefixd wants installed, not what a router enforces.
 A qualifying live FlowSpec rule is renewed at half TTL up to its stop; other
-rules end at their deadline.
+rules end at their deadline. A final automatic grant can be shorter than
+`timers.min_ttl_seconds` when the stop is closer; the minimum applies to the
+chosen playbook TTL, new rules and operator extensions.
 
 | Field | Meaning |
 |-------|---------|
@@ -1495,7 +1498,7 @@ rules end at their deadline.
 | `rules_refused` | Rules refused when the ban was answered |
 | `rules_live` | Rules that are active, before their deadline and without a pending withdrawal |
 | `rule_expires_at` | The earliest deadline of the live rules; absent without one |
-| `rules` | Up to 20 live rules linked to this ban, earliest `expires_at` first, then `mitigation_id`. `action_type` is the stored action. `rules_live` counts all of them, including any beyond 20. Dry-run rules count; observing trials do not |
+| `rules` | Up to 20 live rules linked to this ban, earliest `expires_at` first, then `mitigation_id`. `action_type` is the stored action. `rules_live` counts all of them, including any beyond 20. Dry-run rules count; observing trials do not. Only [`GET /v1/events/{id}`](#get-event) adds `automatic_stop_at` and `renewal_blocked_reason` to each rule; `GET /v1/events` omits both |
 | `closes_at` | When the attack closes if no end arrives |
 | `ended_at`, `ended_by` | Once ended: the time, and `unban`, `withdrawal`, `safelist`, `setting`, `max_age` or `mode` |
 
@@ -1568,6 +1571,103 @@ event outside its opt-in, bounds or ownership, a policy with no allowed ports,
 a blackhole source outside its allowlist, or every rule owned by a dry-run
 simulation, leave no event row, so the detector can retry the same event ID.
 They appear only in the audit log; see [event refusal audit](#event-refusal-audit).
+
+---
+
+### Get Event
+
+```http
+GET /v1/events/{id}
+Authorization: Bearer <token>
+```
+
+Returns one stored event and its local [attack](#open-attacks) as a single JSON
+object with the same fields as an item of `GET /v1/events`'s `events` array.
+`id` is the controller-assigned event UUID, not the detector's external ID.
+Viewers can read it. A malformed UUID returns `400`, an unknown UUID `404`.
+If a live rule changes between the attack and deadline reads, prefixd reads
+both again once and returns `503` if they still disagree. The list response is
+unchanged; only this detail adds `automatic_stop_at` and optional
+`renewal_blocked_reason` to each entry of `attack.rules[]`.
+
+```json
+{
+  "event_id": "550e8400-e29b-41d4-a716-446655440000",
+  "external_event_id": "fm-evt-1234",
+  "source": "fastnetmon",
+  "event_timestamp": "2026-01-18T10:29:58Z",
+  "ingested_at": "2026-01-18T10:30:00Z",
+  "victim_ip": "203.0.113.10",
+  "vector": "udp_flood",
+  "protocol": 17,
+  "bps": 1200000000,
+  "pps": 800000,
+  "top_dst_ports_json": "[53,123]",
+  "confidence": 0.95,
+  "action": "ban",
+  "outcome": "mitigated",
+  "outcome_reason": null,
+  "port_coverage": {"omitted": [], "refused": [], "unknown": []},
+  "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"],
+  "attack": {
+    "state": "open",
+    "coverage": "all",
+    "rules_refused": 0,
+    "rules_live": 1,
+    "rule_expires_at": "2026-01-18T10:32:00Z",
+    "rules": [
+      {
+        "mitigation_id": "660e8400-e29b-41d4-a716-446655440001",
+        "action_type": "police",
+        "expires_at": "2026-01-18T10:32:00Z",
+        "automatic_stop_at": "2026-01-18T16:30:00Z"
+      }
+    ],
+    "closes_at": "2026-01-18T16:30:00Z"
+  }
+}
+```
+
+These rule fields are read-only and computed with the same renewal decision
+that the scheduler uses:
+
+| Field | Meaning |
+|-------|---------|
+| `automatic_stop_at` | UTC time. The winning attack's capped stop if renewal can still extend the rule; otherwise `expires_at`. Every attack holding the rule counts, even those outside the current page. |
+| `renewal_blocked_reason` | Absent when nothing blocks renewal, including while waiting for half the TTL, when a busy row is skipped for one check, and on the normal last step. Otherwise one fixed value below. |
+
+| Reason | What blocks renewal |
+|--------|---------------------|
+| `blackhole` | Blackhole rules are not renewed and cannot be extended. Create a new rule after the rule stops if protection is still needed. |
+| `withdrawal_waiting` | An unban is waiting for its hold deadline, or a withdrawal is pending. A rule with a pending delete no longer counts as live. A true operator extension clears a deferred unban and keeps the rule installed; a pending withdrawal refuses extension. |
+| `paused` | Extend the live rule by ID if needed. Resuming automation helps only if another renewal is possible, not after the final grant. |
+| `safelisted` | A safelist entry covers the victim; remove it if protection is needed. Extension is refused while it applies. |
+| `ownership_conflict` | Another rule owns the match, or ownership is ambiguous. Resolve the conflict so one rule owns it; extension is refused meanwhile. |
+| `policy_changed` | Current policy no longer selects this rule. Restore the playbook or extend the live rule by ID for longer protection. |
+| `no_renewing_attack` | No open attack can renew this rule. Check the detector, or extend the live rule by ID for longer protection. |
+| `limit_reached` | The rule reached its maximum age or `guardrails.max_lifetime_seconds`. At the age limit, extend the live enforced FlowSpec rule by ID; the attack age does not cap an operator extension. At the lifetime cap, an extension that would move the deadline is refused with `422`; create a new rule after the rule stops. |
+
+When no source has [`reports_end`](configuration.md#open-attacks) on,
+`automatic_stop_at` equals `expires_at`: otherwise eligible rules show
+`no_renewing_attack`. A failed read returns an error; it never
+becomes a blank field or a guessed reason. A safelisted or no longer owned
+network rule is withdrawn by the next full reconciliation pass, although the
+detail still shows `expires_at`.
+
+The remedy is chosen from the rule as well as from the reason. The normal last
+step and `no_renewing_attack` can extend a live enforced FlowSpec rule by ID;
+the attack age does not cap an operator extension. A rule at
+`guardrails.max_lifetime_seconds` cannot be extended even when
+`renewal_blocked_reason` is absent on its final step: an extension that would
+move the deadline returns `422 lifetime_cap_exceeded`, and a new rule can be
+created after the rule stops. A blackhole cannot be extended either; create a
+new rule after it stops. A dry-run simulation cannot be extended and provides
+no protection; use enforced mode if protection is needed. A true extension
+clears a deferred unban hold; a pending withdrawal refuses extension. Dry-run
+rules give the same answer as enforced rules; the event's outcome already marks
+the mode. These fields and times are controller intent, not proof of router
+enforcement. `prefixdctl events show` prints them; see the
+[CLI reference](cli.md#show-an-event).
 
 ---
 
@@ -2115,6 +2215,8 @@ A scoped VPN preview also checks family support locally without a speaker RPC (s
 [VPN FlowSpec admission](#vpn-flowspec-admission)).
 It neither consumes nor reserves a quota/rate slot. Ordinary HTTP request
 metrics and rate limiting still apply.
+`candidate.action.action_type` is `discard`, `police` or `mark`; blackhole is not
+a FlowSpec action.
 
 | HTTP | Outcome | Meaning |
 |------|---------|---------|
@@ -2592,7 +2694,11 @@ bounds, including when `guardrails.require_ttl` is false. It means remaining
 lifetime from the database update time, **not** seconds added to the old expiry.
 The update is monotonic: an already sufficient expiry returns `extended: false`
 without changing `updated_at` or writing an extension audit entry. A reason is
-still required for that check.
+still required for that check. An operator extension is not capped by the attack
+age. A true extension clears a deferred unban hold from
+`timers.unban_hold_seconds` and writes an `unban_deferral_cleared` audit entry;
+an unchanged horizon leaves the deferral in place. A pending withdrawal refuses
+the request.
 
 **Response (200):**
 
@@ -2623,7 +2729,9 @@ rules are refused. A pending withdrawal, changed revision, ambiguous ledger
 owner, changed speaker binding or lost controller fence also refuses the request.
 
 Current inventory must positively attribute the whole destination to the saved
-customer; a saved service must still agree. Unknown or unattributed legacy host
+customer; a saved service must still agree. If the saved service ID was renamed
+or removed, operator extension returns `409` even when automatic renewal can
+continue. Unknown or unattributed legacy host
 rows cannot be extended. Current safelists, prefix bounds, ports, match opt-ins
 and speaker match support are checked afresh because extension creates longer
 exposure. Tightening an opt-in can therefore refuse extension of a saved rule,
@@ -4551,6 +4659,8 @@ untracked rules. It excludes unicast routes and blackholes. The match, actions
 and rate in bits per second are preserved; `owner` is present for owned rules
 and omitted for unleased rules. Optional source-prefix, source-port, fragment
 and packet-length matches retain their existing JSON representation.
+Each action `action_type` is `discard`, `police` or `mark`; blackhole is not a
+FlowSpec action.
 
 | `observation_scope` | Meaning |
 | --- | --- |
@@ -5102,7 +5212,8 @@ observation. `traffic_age_seconds` adds elapsed time to the last numeric
 age and stays null without evidence. At the interval limit a gap is overdue.
 `reset_reason` is null during observation, `standby` or
 `credential_store_unavailable` while elapsed time and ages are unavailable.
-These observations do not affect `status`, readiness or incidents.
+These observations do not affect `status` or readiness. `silent` and `stale`
+open an operational incident on an enforced controller.
 
 `open_attacks` has `sources`, which maps each source to its effective
 [`reports_end`](configuration.md#open-attacks), and `max_age_seconds` with
@@ -5129,14 +5240,21 @@ this POP.
   - `not_confirmed`: no clean evaluator step within 15 seconds. The step has
     not run yet in this tenure, failed or stalled; an input it needs was not
     read (a failed or stale withdrawal sample, a speaker observation failure,
-    or a stale or failing reconciliation stream); or a pending-withdrawal
+    a stale or failing reconciliation stream, or the token store that
+    heartbeats need); or a pending-withdrawal
     degradation is inside its 30-second confirmation hold. Evidence the
     evaluator cannot read neither opens nor clears an incident.
+  - `detector_waiting`: the last step, within 15 seconds, was clean except for a
+    detector watch without evidence yet, for example one that waits for its
+    first heartbeat. That is normal for up to the watch's interval after a
+    start, a takeover or a new watch.
 - `not_evaluated`: a standby, dry-run mode, or before the first reconciliation
   pass of the current tenure.
 
-`causes` contains `withdrawal_pending`, `speaker_observation` and/or
-`reconciliation_failing`. An incident is kept across restarts and failover. It
+`causes` contains `withdrawal_pending`, `speaker_observation`,
+`reconciliation_failing`, `detector_silent` and/or `detector_traffic_stale`.
+It never names a source; read `detector_watches` for that. An incident is kept
+across restarts and failover. It
 resolves only after positive evidence for every cause over the recovery hold.
 
 `withdrawal_backlog` reports this controller's POP, read through the same backlog
@@ -6212,30 +6330,34 @@ WebSocket: ws://localhost/v1/ws/feed
 ```
 
 Requires a session cookie unless authentication is disabled (`none`). A client
-certificate alone does not authenticate the WebSocket upgrade.
+certificate alone does not authenticate the WebSocket upgrade. Without a session
+the upgrade answers `401`; if the session cannot be looked up it answers `503`,
+and the client can try again. Each text frame is one JSON object shaped by
+`WsMessage` in `/openapi.json`, with `type` selecting the variant.
 
 **Message Types:**
 
 ```json
 {"type": "mitigation_created", "mitigation": {...}}
 {"type": "mitigation_updated", "mitigation": {...}}
-{"type": "mitigation_expired", "mitigation_id": "mit_abc123"}
-{"type": "mitigation_withdrawn", "mitigation_id": "mit_abc123"}
+{"type": "mitigation_expired", "mitigation_id": "3f2b8a52-1d53-4f0e-8c3a-6f6a3f1f2b10"}
+{"type": "mitigation_withdrawn", "mitigation_id": "3f2b8a52-1d53-4f0e-8c3a-6f6a3f1f2b10"}
 {"type": "diversion_updated", "diversion": {...}}
 {"type": "scrubber_updated", "profile": "scrubber-a", "state": {...}}
-{"type": "operations_incident", "incident": {"incident_id": "...", "pop": "pop-a", "status": "open", "causes": ["withdrawal_pending"], "opened_at": "...", "updated_at": "...", "resolved_at": null}}
+{"type": "operations_incident", "incident": {"incident_id": "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21", "pop": "pop-a", "status": "open", "causes": ["withdrawal_pending"], "opened_at": "...", "updated_at": "...", "resolved_at": null}}
 {"type": "resync_required"}
 ```
 
 **ResyncRequired:** Sent when server detects client may have missed messages. Client should refresh data.
 
-`mitigation` uses the [mitigation response](#get-mitigation) shape, including
-the `blackhole` object for blackholes. Every new mitigation, from a detector
-or from `POST /v1/mitigations` (including a manual blackhole), broadcasts
-`mitigation_created`. `mitigation_created` carries the full top-level
-`correlation`; other mitigation messages carry its list form. Every mitigation
-message carries the list form of `policy_decision` when available. Fetch the
-detail for the admission snapshot.
+`mitigation_created` and `mitigation_updated` carry the [mitigation response](#get-mitigation)
+shape in `mitigation`, including the `blackhole` object for blackholes. Every
+new mitigation, from a detector or from `POST /v1/mitigations` (including a
+manual blackhole), broadcasts `mitigation_created`. `mitigation_created`
+carries the full top-level `correlation` when available; `mitigation_updated`
+carries its list form. Both carry the list form of `policy_decision` when
+available. `mitigation_expired` and `mitigation_withdrawn` carry only the UUID
+string `mitigation_id`. Fetch the detail for the admission snapshot.
 
 `diversion_updated` carries a [diversion](#manual-scrubber-diversion) after
 admission, withdrawal and each durable lifecycle transition, including
@@ -6243,8 +6365,11 @@ admission, withdrawal and each durable lifecycle transition, including
 sends nothing. `scrubber_updated` carries one profile's readiness and arm state,
 the same object as `GET /v1/scrubbers` `profiles`, after re-arm and each
 lifecycle pass. `operations_incident` carries the full incident snapshot after
-an incident opens, its active causes change, or it resolves; it is sent after
-the database commit. None replaces a refresh after `resync_required`.
+an incident opens, its active causes change, or it resolves; `status` is `open`
+or `resolved`, and `causes` lists codes from `withdrawal_pending`,
+`speaker_observation`, `reconciliation_failing`, `detector_silent` and
+`detector_traffic_stale`. It is sent after the database commit. None replaces a
+refresh after `resync_required`.
 
 Event ingestion is not a frame type: the feed carries mitigation and scrubber
 lifecycle changes, and event lists retain their periodic API refresh.

@@ -10,11 +10,12 @@ import { useCorrelationConfig } from "@/hooks/use-api"
 import { useReloadBoundary } from "@/hooks/use-config-draft"
 import {
   formatRoutingScope, previewEvent, requestOutcomeUnknown, serverErrors,
-  type ConfigPlaybooksResponse, type EventPreview, type PreviewAttempt, type PreviewPolicy, type PreviewRule, type SampleBan,
+  type AttackVector, type ConfigPlaybooksResponse, type EventPreview, type PreviewAttempt, type PreviewPolicy,
+  type PreviewRule, type SampleBan,
 } from "@/lib/api"
 import { formatConfidence } from "@/lib/confidence"
 import { detectorSources } from "@/lib/detector-sources"
-import { VECTORS } from "@/lib/playbook-mode"
+import { isAttackVector, VECTORS } from "@/lib/playbook-mode"
 import { secondsWords, thenWords } from "@/lib/playbook-words"
 import { vectorName } from "@/lib/rule-row"
 import { PanelFrame, type PanelProps } from "./details"
@@ -36,7 +37,10 @@ interface Outcome {
   stale: boolean
 }
 
-const EMPTY = { source: "", victim_ip: "", vector: "udp_flood", bps: "", pps: "", confidence: "", top_dst_ports: "", top_src_ports: "" }
+const EMPTY = {
+  source: "", victim_ip: "", vector: "udp_flood" as AttackVector, bps: "", pps: "", confidence: "",
+  top_dst_ports: "", top_src_ports: "",
+}
 
 type SampleText = typeof EMPTY
 
@@ -209,7 +213,9 @@ export function PlaybookTestPanel({ test, ...props }: PanelProps & { test: Playb
             {detectorSources(correlation?.config).matchSources.map((source) => <option key={source} value={source} />)}
           </datalist>
           <Field id={`${id}-vector`} label="Attack">
-            <NativeSelect id={`${id}-vector`} className="w-full" value={text.vector} onChange={(event) => edit({ vector: event.target.value })}>
+            <NativeSelect id={`${id}-vector`} className="w-full" value={text.vector} onChange={(event) => {
+              if (isAttackVector(event.target.value)) edit({ vector: event.target.value })
+            }}>
               {VECTORS.map((vector) => <NativeSelectOption key={vector} value={vector}>{vectorName(vector)}</NativeSelectOption>)}
             </NativeSelect>
           </Field>
@@ -240,7 +246,7 @@ function Verdict({ report, errors, stale }: Outcome) {
     <>
       {stale ? <p className="text-pretty text-warning"><strong className="font-medium">Out of date.</strong> {report || errors.length ? "Something changed since this test. Test again." : "Something changed while this test ran, so its answer was dropped. Test again."}</p> : null}
       {errors.map((error, index) => (
-        <p key={`${error}-${index}`} className={`text-destructive wrap-anywhere ${index ? "font-mono text-[13px]" : "font-medium"}`}>{error}</p>
+        <p key={`${error}-${index}`} className={`text-destructive wrap-anywhere ${index ? "font-mono text-[0.8125rem]" : "font-medium"}`}>{error}</p>
       ))}
       {report ? (
         <div className={stale ? "text-muted-foreground" : undefined}>
@@ -253,6 +259,8 @@ function Verdict({ report, errors, stale }: Outcome) {
 }
 
 function headline({ policy, inventory }: EventPreview): ReactNode {
+  if (policy.status === "outgoing_only") return "This sample is an outgoing attack, so no playbook was tried."
+
   const attempt = policy.attempts.at(-1)
   const winner = attempt?.selected ? attempt.entries[attempt.selected - 1] : undefined
   const refused = policy.rules.filter((rule) => rule.check === "refused").length
@@ -344,7 +352,7 @@ function ObservedSection({ observed }: { observed: NonNullable<EventPreview["pol
       <div className="divide-y">
         {observed.map((entry) => (
           <div key={entry.playbook} className="space-y-1 py-2.5 first:pt-0">
-            <h4 className="font-mono text-[13px] wrap-anywhere">{entry.playbook}</h4>
+            <h4 className="font-mono text-[0.8125rem] wrap-anywhere">{entry.playbook}</h4>
             {entry.status === "too_large" ? <p className="text-pretty text-warning">Too large to list: its rules would take this answer over the 256-rule preview limit, so they are left out.</p> : null}
             {entry.status === "refused" ? <p className="text-warning">Refused: {words(entry.code ?? "no reason given")}.</p> : null}
             {entry.status === "selected" && entry.rules.length === 0 ? <p className="text-muted-foreground">Would make no rules.</p> : null}
@@ -375,7 +383,7 @@ function Rules({ label, rules }: { label: string; rules: PreviewRule[] }) {
         return (
           <li key={index} className="rounded-lg border px-3 py-2.5">
             <p className="font-medium">{thenWords({ steps: [{ action: rule.action_type, rate_bps: rule.rate_bps, ttl_seconds: rule.ttl_seconds }] })}</p>
-            <p className="font-mono text-[13px] wrap-anywhere">{match.dst_prefix} {describeMatch({ ...match, action_type: rule.action_type })}</p>
+            <p className="font-mono text-[0.8125rem] wrap-anywhere">{match.dst_prefix} {describeMatch({ ...match, action_type: rule.action_type })}</p>
             {rule.rate_bps === null ? null : <p className="text-muted-foreground tabular-nums">{rule.rate_bps.toLocaleString("en-US")} bps</p>}
             {rule.unban_hold_seconds > 0 ? <p className="text-muted-foreground">If the attack ends, it stays for {secondsWords(rule.unban_hold_seconds)} after the last report, but not past its own time</p> : null}
             {scope ? <p className="text-muted-foreground wrap-anywhere">{formatRoutingScope(scope)}</p> : null}
@@ -420,7 +428,7 @@ function Attempt({ attempt, abandoned }: { attempt: PreviewAttempt; abandoned: b
 
           return (
             <li key={index} className="py-1.5 wrap-anywhere">
-              <span className="block font-mono text-[13px]">{index + 1}. {entry.playbook}</span>
+              <span className="block font-mono text-[0.8125rem]">{index + 1}. {entry.playbook}</span>
               <span className={entry.result === "selected" && !abandoned ? "font-medium" : "text-muted-foreground"}>
                 {entry.result === "selected" ? abandoned ? "Matches, but makes no rule" : "Wins"
                   : entry.result === "shadowed" ? `Would match, but #${entry.shadowed_by} comes first`

@@ -293,7 +293,7 @@ pub async fn reload_config(
 
 #[derive(Serialize, ToSchema)]
 pub struct ConfigSettingsResponse {
-    #[schema(value_type = Object)]
+    #[schema(value_type = std::collections::HashMap<String, serde_json::Value>)]
     settings: serde_json::Value,
     loaded_at: String,
 }

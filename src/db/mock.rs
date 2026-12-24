@@ -1979,12 +1979,34 @@ impl RepositoryTrait for MockRepository {
         &self,
         settings: &crate::config::Settings,
         now: Timestamp,
-        window: jiff::SignedDuration,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
     ) -> Result<(Timestamp, Vec<AttackEvent>)> {
-        let bans = self.read_renewal_bans(settings, now, window)?;
+        let bans = self.read_renewal_bans(settings, now, windows, selected)?;
         #[cfg(test)]
-        pause_once(&self.after_attack_read).await;
+        if selected.is_some() {
+            pause_once(&self.after_attack_read).await;
+        }
         Ok(bans)
+    }
+
+    async fn renewal_inputs(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        ids: &[Uuid],
+    ) -> Result<(Vec<AttackEvent>, Vec<Mitigation>)> {
+        if self
+            .fail_attack_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::StorageUnavailable);
+        }
+        let active = self
+            .active_mitigation_inventory(Some(&settings.pop))
+            .await?;
+        let ids = ids.iter().copied().collect();
+        Ok((self.linked_bans(settings, now, &ids, None), active))
     }
 
     async fn renew_rules(
@@ -2046,7 +2068,6 @@ impl RepositoryTrait for MockRepository {
                         .collect();
                     rules.sort_unstable_by_key(|r| (r.expires_at, r.mitigation_id));
                     let rules_live = rules.len() as i64;
-                    rules.truncate(20);
                     crate::domain::AttackRow {
                         event_id: event.event_id,
                         source: event.source.clone(),

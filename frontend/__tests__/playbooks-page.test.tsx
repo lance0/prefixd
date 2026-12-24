@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import ConfigPage from "@/app/(dashboard)/config/page"
+import type { ConfigPlaybook } from "@/lib/api"
 import { failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 import { itemButton, itemIds, windowWidth } from "./support/list-page"
 import { editPlaybook, findPlaybooks, openPlaybook } from "./support/playbook-editor"
@@ -14,7 +15,7 @@ const { setupConfig } = playbookObserveTools(controller)
 const button = (name: string) => screen.getByRole("button", { name })
 const details = () => screen.getByRole("complementary", { name: "Details" })
 
-const big = {
+const big: ConfigPlaybook = {
   ...playbook("big"), match: { vector: "udp_flood", min_bps: 5e9, source: "fastnetmon" }, unban_hold_seconds: 60, correlation: { min_sources: 2 },
   steps: [{ action: "discard" as const, ttl_seconds: 600 }, { action: "police" as const, rate_bps: 1e6, ttl_seconds: 60 }],
 }

@@ -70,6 +70,7 @@ use crate::error::ApiErrorCode;
         super::handlers::bulk_withdraw_mitigations,
         super::handlers::bulk_acknowledge_mitigations,
         super::handlers::list_events,
+        super::handlers::get_event,
         super::handlers::attack_rates,
         super::handlers::observed_totals,
         super::handlers::list_observed_rules,
@@ -121,6 +122,7 @@ use crate::error::ApiErrorCode;
         super::handlers::list_safelist,
         super::handlers::add_safelist,
         super::handlers::remove_safelist,
+        crate::ws::ws_handler,
     ),
     components(
         schemas(
@@ -185,6 +187,25 @@ use crate::error::ApiErrorCode;
             crate::domain::FlowSpecRule,
             crate::domain::FlowSpecNlri,
             crate::domain::FlowSpecAction,
+            crate::domain::FlowSpecActionType,
+            crate::domain::MitigationStatus,
+            crate::domain::OperatorRole,
+            crate::config::OperationMode,
+            super::handlers::RouterSessionsStatus,
+            super::handlers::PeerSessionsStatus,
+            super::handlers::DaemonHealthStatus,
+            super::handlers::OperationsStatus,
+            super::handlers::OperationsReason,
+            super::handlers::FlowSpecSpeakerState,
+            super::handlers::FlowSpecDestinationKind,
+            super::handlers::SourceOnlyAction,
+            super::handlers::event_preview::InventoryStatus,
+            super::handlers::event_preview::PolicyKind,
+            super::handlers::event_preview::PolicyPreviewStatus,
+            super::handlers::event_preview::DisallowedProtocol,
+            super::handlers::event_preview::PreviewCheck,
+            super::handlers::event_preview::ObservedPreviewStatus,
+            crate::policy::MatchResult,
             super::handlers::DaemonHealthObservation,
             crate::domain::LeaseHealth,
             crate::domain::BlackholeExportEvidence,
@@ -271,6 +292,9 @@ use crate::error::ApiErrorCode;
             BatchEventResult,
             EventsListResponse,
             super::handlers::ListedEvent,
+            super::handlers::DetailedEvent,
+            super::handlers::DetailedRule,
+            crate::domain::RenewalBlockedReason,
             AuditListResponse,
             crate::db::TimeseriesBucket,
             NotificationPreferences,
@@ -304,6 +328,10 @@ use crate::error::ApiErrorCode;
             crate::correlation::PrimaryDimensions,
             crate::correlation::MatchDimension,
             crate::correlation::SourceMode,
+            crate::ws::WsMessage,
+            crate::ws::OperationsIncidentEvent,
+            crate::ws::OperationsIncidentStatus,
+            crate::ws::OperationsIncidentCause,
         )
     ),
     tags(
@@ -325,6 +353,7 @@ use crate::error::ApiErrorCode;
         (name = "reports", description = "Incident reports"),
         (name = "signal-groups", description = "Signal group correlation management"),
         (name = "signals", description = "Signal adapter webhook endpoints"),
+        (name = "websocket", description = "Real-time WebSocket feed"),
     )
 )]
 pub struct ApiDoc;
@@ -366,7 +395,8 @@ impl utoipa::Modify for StandbyResponses {
 /// Every operation that accepts an API token can refuse it before the handler
 /// runs: 503 when the token store cannot be read, and 403 when the token is
 /// bound to another POP. That covers every `/v1` operation except the public
-/// liveness and readiness probes and the session-only `/v1/auth/*` routes.
+/// liveness and readiness probes and the session-only `/v1/ws/feed` and
+/// `/v1/auth/*` routes.
 struct TokenResponses;
 
 impl utoipa::Modify for TokenResponses {
@@ -375,7 +405,7 @@ impl utoipa::Modify for TokenResponses {
         const OTHER_POP: &str = "API token bound to another POP";
         for (path, item) in openapi.paths.paths.iter_mut() {
             if !path.starts_with("/v1/")
-                || matches!(path.as_str(), "/v1/health" | "/v1/ready")
+                || matches!(path.as_str(), "/v1/health" | "/v1/ready" | "/v1/ws/feed")
                 || path.starts_with("/v1/auth/")
             {
                 continue;
@@ -484,10 +514,6 @@ mod tests {
         "get", "post", "put", "delete", "patch", "head", "options", "trace",
     ];
 
-    /// Routes with no OpenAPI operation. The WebSocket feed is an `any` upgrade
-    /// that OpenAPI cannot describe; the API reference documents it instead.
-    const NOT_IN_OPENAPI: &[&str] = &["/v1/ws/feed"];
-
     /// Text between a call's opening parenthesis (already consumed) and its
     /// matching close.
     fn call_args(rest: &str) -> &str {
@@ -531,15 +557,10 @@ mod tests {
 
         let call = regex::Regex::new(r"\b([a-z_][a-z0-9_]*)\(").unwrap();
         let mut operations = BTreeSet::new();
-        let mut skipped = Vec::new();
         for (start, _) in source.match_indices(".route(") {
             let args = call_args(&source[start + ".route(".len()..]);
             let path = args.split('"').nth(1).expect("route path literal");
             if !path.starts_with("/v1/") {
-                continue;
-            }
-            if NOT_IN_OPENAPI.contains(&path) {
-                skipped.push(path);
                 continue;
             }
             // axum's `{*prefix}` wildcard is the OpenAPI `{prefix}` parameter.
@@ -558,10 +579,6 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            skipped, NOT_IN_OPENAPI,
-            "stale NOT_IN_OPENAPI entry, or route listed twice"
-        );
         operations
     }
 
@@ -694,6 +711,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn event_detail_types_the_optional_renewal_reason() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let detail = &schemas["DetailedRule"];
+        assert!(
+            detail
+                .to_string()
+                .contains("#/components/schemas/RenewalBlockedReason")
+        );
+        assert!(detail.to_string().contains("automatic_stop_at"));
+        assert!(
+            !schemas["AttackRule"]
+                .to_string()
+                .contains("automatic_stop_at")
+        );
+        assert_eq!(
+            schemas["RenewalBlockedReason"]["enum"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
+        );
+    }
+
     /// A type used only in a parameter is not collected by itself.
     #[test]
     fn every_schema_reference_resolves() {
@@ -785,7 +827,7 @@ mod tests {
         let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
         let mut checked = 0;
         for (path, item) in doc["paths"].as_object().unwrap() {
-            let public = matches!(path.as_str(), "/v1/health" | "/v1/ready")
+            let public = matches!(path.as_str(), "/v1/health" | "/v1/ready" | "/v1/ws/feed")
                 || path.starts_with("/v1/auth/")
                 || !path.starts_with("/v1/");
             for (method, operation) in item.as_object().unwrap() {
@@ -846,7 +888,15 @@ mod tests {
         assert_eq!(field["type"], "array", "{field}");
         assert!(field.to_string().contains("inventory"), "{field}");
         let protocol = &schemas["PolicyPreview"]["properties"]["disallowed_protocol"];
-        assert_eq!(protocol["type"], serde_json::json!(["string", "null"]));
+        assert!(
+            protocol.to_string().contains("DisallowedProtocol")
+                && protocol.to_string().contains("null"),
+            "{protocol}"
+        );
+        assert_eq!(
+            schemas["DisallowedProtocol"]["enum"],
+            serde_json::json!(["udp", "tcp"])
+        );
         assert!(schemas["Attempt"]["properties"]["disallowed"].is_null());
     }
 
@@ -1100,6 +1150,26 @@ mod tests {
         }
         assert!(schemas["CreateMitigationRequest"]["properties"]["confirm_victim_ip"].is_object());
         assert!(doc["paths"]["/v1/mitigations"]["post"]["responses"]["403"].is_object());
+    }
+
+    #[test]
+    fn flowspec_actions_exclude_blackhole() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        assert_eq!(
+            schemas["FlowSpecAction"]["properties"]["action_type"]["$ref"],
+            "#/components/schemas/FlowSpecActionType"
+        );
+        assert_eq!(
+            schemas["FlowSpecActionType"]["enum"],
+            serde_json::json!(["police", "discard", "mark"])
+        );
+        assert!(
+            schemas["ActionType"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("blackhole"))
+        );
     }
 
     #[test]
@@ -1361,7 +1431,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((checked, exceptional), (377, 44));
+        assert_eq!((checked, exceptional), (382, 44));
 
         let mut dual = vec![
             ("get", "/v1/automation", "503"),
@@ -1379,6 +1449,235 @@ mod tests {
                 description.contains("ErrorResponse"),
                 "{method} {path} {status}: {description}"
             );
+        }
+    }
+
+    #[test]
+    fn documented_closed_sets_match_wire_values() {
+        macro_rules! enum_values {
+            ($ty:ty, [$($variant:ident),+ $(,)?]) => {{
+                fn exhaustive(value: &$ty) {
+                    match value {
+                        $(<$ty>::$variant => {}),+
+                    }
+                }
+                let values = [$(<$ty>::$variant),+];
+                let mut expected = Vec::new();
+                for value in values {
+                    exhaustive(&value);
+                    expected.push(
+                        serde_json::to_value(value)
+                            .unwrap()
+                            .as_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+                expected
+            }};
+        }
+        fn enum_values(doc: &serde_json::Value, schema: &str, field: &str) -> Vec<String> {
+            let mut value = &doc["components"]["schemas"][schema]["properties"][field];
+            for branch in ["oneOf", "anyOf"] {
+                if let Some(items) = value[branch].as_array() {
+                    value = items
+                        .iter()
+                        .find(|item| item.get("enum").is_some() || item.get("$ref").is_some())
+                        .unwrap_or_else(|| panic!("{schema}.{field}: {value}"));
+                }
+            }
+            if let Some(reference) = value["$ref"].as_str() {
+                value = &doc["components"]["schemas"][reference.rsplit('/').next().unwrap()];
+            }
+            value["enum"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{schema}.{field}: missing enum: {value}"))
+                .iter()
+                .map(|item| item.as_str().unwrap().to_owned())
+                .collect()
+        }
+
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let cases = [
+            (
+                "MitigationResponse",
+                "status",
+                enum_values!(
+                    crate::domain::MitigationStatus,
+                    [Pending, Active, Escalated, Expired, Withdrawn, Rejected]
+                ),
+            ),
+            (
+                "MitigationResponse",
+                "action_type",
+                enum_values!(
+                    crate::domain::ActionType,
+                    [Police, Discard, Mark, Blackhole]
+                ),
+            ),
+            (
+                "MitigationResponse",
+                "origin_mode",
+                enum_values!(crate::config::OperationMode, [DryRun, Enforced]),
+            ),
+            (
+                "CreateMitigationRequest",
+                "action",
+                enum_values!(
+                    crate::domain::ActionType,
+                    [Police, Discard, Mark, Blackhole]
+                ),
+            ),
+            (
+                "HealthResponse",
+                "mode",
+                enum_values!(crate::config::OperationMode, [DryRun, Enforced]),
+            ),
+            (
+                "FlowSpecAdmissionPreview",
+                "mode",
+                enum_values!(crate::config::OperationMode, [DryRun, Enforced]),
+            ),
+            (
+                "FlowSpecAdmissionPreview",
+                "speaker_state",
+                enum_values!(crate::api::handlers::FlowSpecSpeakerState, [Unobserved]),
+            ),
+            (
+                "FlowSpecAdmissionCandidate",
+                "destination",
+                enum_values!(crate::api::handlers::FlowSpecDestinationKind, [Any]),
+            ),
+            (
+                "FlowSpecAdmissionPreview",
+                "outcome",
+                enum_values!(
+                    crate::api::handlers::FlowSpecAdmissionOutcome,
+                    [Admissible, Refused, Unavailable]
+                ),
+            ),
+            (
+                "LoginResponse",
+                "role",
+                enum_values!(crate::domain::OperatorRole, [Viewer, Operator, Admin]),
+            ),
+            (
+                "OperatorInfo",
+                "role",
+                enum_values!(crate::domain::OperatorRole, [Viewer, Operator, Admin]),
+            ),
+            (
+                "Takeover",
+                "action",
+                enum_values!(crate::config::PlaybookAction, [Police, Discard, Blackhole]),
+            ),
+            (
+                "RouterSessionsHealth",
+                "status",
+                enum_values!(
+                    crate::api::handlers::RouterSessionsStatus,
+                    [Observed, NoPeers, Unknown, Error]
+                ),
+            ),
+            (
+                "PeerSessionsResponse",
+                "status",
+                enum_values!(
+                    crate::api::handlers::PeerSessionsStatus,
+                    [Observed, NoPeers, Unsupported, Error]
+                ),
+            ),
+            (
+                "DaemonHealthObservation",
+                "status",
+                enum_values!(
+                    crate::api::handlers::DaemonHealthStatus,
+                    [Observed, Error, Unsupported]
+                ),
+            ),
+            (
+                "OperationsHealth",
+                "status",
+                enum_values!(
+                    crate::api::handlers::OperationsStatus,
+                    [Ok, Degraded, Unknown, NotEvaluated]
+                ),
+            ),
+            (
+                "OperationsHealth",
+                "reason",
+                enum_values!(
+                    crate::api::handlers::OperationsReason,
+                    [ReadFailed, NotConfirmed, DetectorWaiting]
+                ),
+            ),
+            (
+                "SourceOnlyVpnRequest",
+                "action",
+                enum_values!(crate::api::handlers::SourceOnlyAction, [Discard, Police]),
+            ),
+            (
+                "InventoryMatch",
+                "status",
+                enum_values!(
+                    crate::api::handlers::event_preview::InventoryStatus,
+                    [Owned, PrefixConflict, Unowned]
+                ),
+            ),
+            (
+                "PolicyPreview",
+                "kind",
+                enum_values!(
+                    crate::api::handlers::event_preview::PolicyKind,
+                    [Loaded, Draft]
+                ),
+            ),
+            (
+                "PolicyPreview",
+                "status",
+                enum_values!(
+                    crate::api::handlers::event_preview::PolicyPreviewStatus,
+                    [NotReached, OutgoingOnly, NoMatch, Refused, Selected]
+                ),
+            ),
+            (
+                "PolicyPreview",
+                "disallowed_protocol",
+                enum_values!(
+                    crate::api::handlers::event_preview::DisallowedProtocol,
+                    [Udp, Tcp]
+                ),
+            ),
+            (
+                "ObservedPreview",
+                "status",
+                enum_values!(
+                    crate::api::handlers::event_preview::ObservedPreviewStatus,
+                    [Selected, Refused, TooLarge]
+                ),
+            ),
+            (
+                "PreviewRule",
+                "check",
+                enum_values!(
+                    crate::api::handlers::event_preview::PreviewCheck,
+                    [Passed, Refused, NotRun]
+                ),
+            ),
+            (
+                "MatchEntry",
+                "result",
+                enum_values!(
+                    crate::policy::MatchResult,
+                    [Observing, Failed, Selected, Shadowed, NotReached]
+                ),
+            ),
+        ];
+        for (schema, field, mut expected) in cases {
+            let mut actual = enum_values(&doc, schema, field);
+            expected.sort();
+            actual.sort();
+            assert_eq!(actual, expected, "{schema}.{field}");
         }
     }
 

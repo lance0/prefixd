@@ -14,7 +14,7 @@ use sqlx::postgres::PgPoolOptions;
 
 const OWNER: &str = "prefixd.iad1.0123456789abcdef";
 
-fn leased(db: &Db, start: Timestamp) -> World {
+pub(super) fn leased(db: &Db, start: Timestamp) -> World {
     let mut w = World::at(db, Arc::new(ManualClock::new(start)), |settings| {
         settings.bgp.rustbgpd = Some(crate::config::RustBgpdConfig {
             leased_flowspec: true,
@@ -60,7 +60,25 @@ async fn an_older_inventory_cannot_erase_the_latest_of_three_committed_extension
     restarted.state.fence.set(false);
     assert!(restarted.state.fence.begin_turn().is_err());
     restarted.advance(60);
+    let before = restarted.rules().await;
+    let renewals = crate::scheduler::run_attack_renewals(restarted.state.clone());
+    tokio::pin!(renewals);
+    assert!(futures_util::poll!(renewals.as_mut()).is_pending());
+    assert_eq!(restarted.rules().await, before);
     restarted.state.fence.set(true);
+    assert!(futures_util::poll!(renewals.as_mut()).is_pending());
+    // No complete reconciliation read yet. Only the shorter step is due.
+    let after = restarted.rules().await;
+    assert_eq!(
+        after
+            .iter()
+            .zip(&before)
+            .filter(|(new, old)| new.expires_at > old.expires_at)
+            .count(),
+        1
+    );
+    assert_eq!(keeper.health().renew_until, latest);
+    assert_eq!(restarted.speaker.leased_flowspec_adds.load(SeqCst), 0);
     scheduler(&restarted).reconcile().await.unwrap();
     assert_eq!(restarted.speaker.leased_flowspec_adds.load(SeqCst), 3);
     assert!(

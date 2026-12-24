@@ -26,7 +26,7 @@ function AnswerFacts({ playbook }: { playbook: ConfigPlaybook }) {
   const { byId } = useNames()
   const { data: inventory } = useConfigInventory()
   const { customer_id: customer, service_id: service, min_bps: bps, min_pps: pps } = match
-  const id = (value: string, name: string | undefined) => <>{name ?? <span className="font-mono text-[13px]">{value}</span>}{name && name !== value ? <Exact><span className="font-mono">{value}</span></Exact> : null}</>
+  const id = (value: string, name: string | undefined) => <>{name ?? <span className="font-mono text-[0.8125rem]">{value}</span>}{name && name !== value ? <Exact><span className="font-mono">{value}</span></Exact> : null}</>
 
   return (
     <section aria-label="When it answers">

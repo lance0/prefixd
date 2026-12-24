@@ -834,10 +834,14 @@ async fn gobgp_keeps_a_renewed_rule_until_the_controller_sweeps_it() {
         false,
         state.fence.clone(),
     )
-    .with_app_state(state);
+    .with_app_state(state.clone());
     let id = before.mitigation_id;
     clock.advance(jiff::SignedDuration::from_secs(60));
-    reconciler.reconcile().await.unwrap();
+    {
+        let renewal = prefixd::scheduler::run_attack_renewals(state);
+        tokio::pin!(renewal);
+        assert!(futures_util::poll!(renewal.as_mut()).is_pending());
+    }
     let renewed = repo.get_mitigation(id).await.unwrap().unwrap();
     assert_eq!(
         renewed.expires_at,

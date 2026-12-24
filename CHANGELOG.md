@@ -32,13 +32,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With `reports_end` on for any source, which new installs set, an unban leaves a
   rule that another open attack still needs. Treat `rule_kept` as done, in answers
   and as an event outcome.
+- **[Accept two new incident causes](docs/how-to/upgrading.md#detector-incidents-and-migration-038).**
+  Health detail, the WebSocket feed and webhooks can now report
+  `detector_silent` and `detector_traffic_stale`, only for sources with
+  `heartbeat_interval_seconds`. `operations.reason` in health detail can be
+  `detector_waiting`. Migration 038 is one-way: upgrade all
+  controllers that share the database together.
 - **[Migration 035 is one-way](docs/how-to/upgrading.md#open-attacks-and-migration-035).**
   It adds nullable columns and an index to `events` and the table `attack_ends`,
   and blocks `events` while the index is built. Upgrade all controllers that
   share the database together. A job with the
   [retention SQL](docs/how-to/troubleshooting.md#database-growth)
-  needs its new last statement. Add `attack.unprotected` to explicit alert filters, and
-  remove it from filters and mutes before downgrading.
+  needs its new last statement. Add `attack.unprotected` and `attack.ending` to
+  explicit alert filters, and remove both from filters and mutes before
+  downgrading.
 - **[Move FlowSpec TTL bounds to timers](docs/how-to/upgrading.md#flowspec-ttl-bounds).**
   Move any `guardrails.min_ttl_seconds` or `guardrails.max_ttl_seconds`
   override to `timers` before upgrading. Startup, reload and `--check`
@@ -104,7 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
   the next plain `docker compose up -d` replaces the speaker. The minimum stays
   0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **Migrations 029–037 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–038 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
@@ -378,6 +385,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **WebSocket frames are in the API description.** `WsMessage` and its incident enums are components on `GET /v1/ws/feed`; the frames themselves are unchanged.
 - **[See which rules end first](docs/reference/api.md#open-attacks).**
   Report details link to the first 20 live rules of an attack and show each
   action and deadline. `GET /v1/events` returns them in `attack.rules`.
@@ -390,12 +398,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token. Set the longest gap on Detectors and see the last heartbeat beside
   the last attack report. Health detail, `prefixdctl status` and `doctor`
   show receipt and traffic ages. Doctor fails on silent detectors or stale
-  traffic. Prometheus counts watches by state. Missing beats do not trigger
-  alerts or change rules.
+  traffic. Prometheus counts watches by state. Missing beats do not change
+  rules.
   The [FastNetMon Community timer](docs/how-to/detectors/fastnetmon.md#community-heartbeats)
   checks the collector and optionally tracks NetFlow or sFlow progress.
   [Alertmanager Watchdog](docs/how-to/detectors/alertmanager.md) checks the
   notification path without sending attack reports.
+- **[Get an alert when a detector goes silent](docs/how-to/alerting.md#when-a-detector-goes-silent).**
+  A watched source that misses its longest gap, or whose traffic counters stop,
+  opens the operational incident of its POP. `operations.degraded` names up to
+  three sources, their limits and what to check, and the dashboard links to
+  Detectors. After a restart or takeover the incident stays open until every
+  watched source has checked in again. Destinations need `operations: true`.
 - **See what changed while the live connection was lost.** After a reconnect
   the dashboard shows one message with how many rules were added or ended
   during the gap, linked to Rules. It follows the rule notification
@@ -414,10 +428,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   With `reports_end: true` for a source, an attack stays open until its detector
   ends it. The Reports page and `GET /v1/events` show open attacks and whether
   their rules are live, `prefixd_open_attacks` counts them, and the new
-  `attack.unprotected` alert names those without a rule. New installs have the
-  setting for `fastnetmon` and `alertmanager`; upgrades leave it off. The
-  controller renews qualifying FlowSpec rules at half TTL and counts confirmed
-  renewals and failed passes separately.
+  `attack.unprotected` alert names attacks without a live rule, partly refused
+  attacks and `unknown` attacks, independently of `attack.ending`. New installs
+  have the setting for `fastnetmon` and `alertmanager`; upgrades leave it off.
+  The controller renews qualifying FlowSpec rules at half TTL and counts
+  confirmed renewals and failed passes separately. A final automatic renewal can
+  be shorter than `timers.min_ttl_seconds` when the automatic stop is closer; the
+  minimum applies to the playbook TTL, new rules and operator extensions.
+- **[See when an open attack's protection will stop](docs/reference/api.md#get-event).**
+  `GET /v1/events/{id}` and `prefixdctl events show` show each live rule's
+  `automatic_stop_at` in UTC and `renewal_blocked_reason` when renewal is
+  blocked. The new `attack.ending` warning gives the stop in UTC, any reason
+  renewal is blocked, and the action that works for the rule. It is due when at
+  most 15 minutes remain to the automatic stop and at least half of the interval
+  from the rule's start has passed. When the rule can still be extended, the
+  text names its mitigation ID and says to extend the live enforced FlowSpec
+  rule by ID; the attack age does not cap an operator extension. A rule at
+  `guardrails.max_lifetime_seconds`, a blackhole and a dry-run simulation cannot
+  be extended, so their text says what can be done after the rule stops. Each
+  pass queues unprotected summaries first, then up to eight endings, earliest
+  first. `attack.unprotected` is independent: it reports an attack with no live
+  rule, a partly refused attack and an `unknown` attack once for that state,
+  whether or not an ending warning applies or any destination subscribes to
+  endings. A detector
+  that still sees an attack after it closes must report it under a fresh ID, or
+  a person creates a new rule after the rule stops. Add `attack.unprotected` and
+  `attack.ending` to explicit alert `events` lists.
 - **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
   `prefixdctl inventory import netbox` previews tagged customers, prefixes,
   services and assets. `--output` publishes the file. Timers can reload
@@ -1187,6 +1223,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Large text fits on a phone.** With text at 200% on a 390-pixel screen, no
+  page of the main menu scrolls sideways any more. The header, the History
+  tabs, filters, cards and "What is proven" wrap instead of being cut off.
+  Addresses and the other text with a fixed size now follow the text size of
+  the browser too.
 - **An empty detector event ID no longer makes later attacks look like
   duplicates.** An event ID that is empty or only whitespace is stored as no ID
   on every ingest route, so each delivery counts as new and gets its own rule.
@@ -1197,9 +1238,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   report without a recorded detector shows "Unknown detector", not an empty link.
 - **API description accuracy.** Watch enums use their wire values, VPN create
   responses document the mitigation with `202`, the config read and
-  alerting-test responses have schemas, and a playbook rule action lists only
-  `police` and `discard`.
-  Every error answer has a schema.
+  alerting-test responses have schemas, a playbook rule action lists only
+  `police` and `discard`, and a FlowSpec action lists only `discard`, `police`
+  and `mark`. Every error answer has a schema.
+- **Dashboard API type check and enum schemas.** The browser smoke checks
+  dashboard API types and routes against `/openapi.json`. Generated clients get
+  enums for rule status and action, operation mode, role, health, preview and takeover states.
 - **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
   lock the rules in the same order.
 - **Dashboard live views keep updating during a burst of rule messages.**

@@ -7,6 +7,7 @@ use axum::extract::{FromRequest, Request, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
+use tracing::Instrument;
 use utoipa::ToSchema;
 
 use super::{AppError, ErrorResponse};
@@ -14,7 +15,7 @@ use crate::AppState;
 use crate::api::auth::{AuthPrincipal, Principal};
 use crate::api::ratelimit::{RateLimitClass, rate_limited};
 use crate::config::{AuthMode, present};
-use crate::domain::detector::Refusal;
+use crate::domain::detector::{LOOKUP_LIMIT, Refusal};
 use crate::error::PrefixdError;
 use crate::fence::Turn;
 use crate::observability::metrics::HTTP_RATE_LIMITED;
@@ -78,16 +79,31 @@ pub(crate) async fn heartbeat(
         Ok(ticket) => ticket,
         Err(error) => return error.into_response(),
     };
-    let source = match AuthPrincipal::resolve(&state, request.headers(), None).await {
+    // A task, because the server drops this handler when the client
+    // disconnects. A store that is too slow must still count as an outage, or
+    // the lost beats would make their sources look silent.
+    let lookup = {
+        let (state, headers) = (state.clone(), request.headers().clone());
+        async move {
+            let resolve = AuthPrincipal::resolve(&state, &headers, None);
+            let found = tokio::time::timeout(LOOKUP_LIMIT, resolve)
+                .await
+                .unwrap_or(Err(PrefixdError::CredentialStoreUnavailable));
+            if matches!(found, Err(PrefixdError::CredentialStoreUnavailable)) {
+                state.detector_watches.outage(&state.fence, ticket);
+            }
+            found
+        }
+    };
+    let lookup = tokio::spawn(lookup.instrument(tracing::Span::current()));
+    let source = match lookup
+        .await
+        .unwrap_or(Err(PrefixdError::CredentialStoreUnavailable))
+    {
         Ok(AuthPrincipal(Some(Principal::Ingest { source, .. }))) => source,
         Ok(AuthPrincipal(None)) => return StatusCode::UNAUTHORIZED.into_response(),
         Ok(_) => return StatusCode::FORBIDDEN.into_response(),
-        Err(error) => {
-            if matches!(error, PrefixdError::CredentialStoreUnavailable) {
-                watches.outage(fence, ticket);
-            }
-            return AppError(error).into_response();
-        }
+        Err(error) => return AppError(error).into_response(),
     };
     if let Err(error) = watches.check(fence, ticket, &source) {
         return error.into_response();

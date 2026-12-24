@@ -1,8 +1,9 @@
 # Alerting
 
 prefixd can post a notification when a mitigation is created, withdrawn or
-expires. It sends them to Slack, Discord, Microsoft Teams, Telegram, PagerDuty,
-Opsgenie or a generic HTTPS webhook. Alerts are one-way: nobody can acknowledge,
+expires, or when an open attack is unprotected or nears its automatic stop. It
+sends them to Slack, Discord, Microsoft Teams, Telegram, PagerDuty, Opsgenie or
+a generic HTTPS webhook. Alerts are one-way: nobody can acknowledge,
 extend or withdraw a mitigation from a chat message. Delivery is best effort;
 see [current limits](#current-limits).
 
@@ -295,7 +296,8 @@ the same key, so include all three events or incidents stay open.
 `event.not_owned` groups warnings by network and detector. The deduplication
 key stays the same across restarts. Close the incident by hand.
 `attack.unprotected` groups warnings by POP and customer in the same way and
-has no resolve.
+has no resolve. `attack.ending` uses one deduplication key per POP, mitigation
+ID and automatic stop; it has no resolve, so close the incident by hand.
 `event.outgoing_only` triggers an incident whose deduplication key is the
 stored event ID and has no resolve; close it by hand. `events_url` defaults to
 `https://events.pagerduty.com/v2/enqueue`. An account
@@ -330,7 +332,8 @@ all. To alert only on new mitigations, send only `mitigation.created` there.
 
 `event.not_owned` uses the same network and detector key as PagerDuty for
 its alias. Close the alert by hand. `attack.unprotected` uses one alias per POP
-and customer, also closed by hand.
+and customer, also closed by hand. `attack.ending` uses one alias per POP,
+mitigation ID and automatic stop, and is never closed by prefixd.
 `event.outgoing_only` creates an alert whose alias is the stored event ID and
 is never closed by prefixd; close it by hand.
 
@@ -447,7 +450,76 @@ prefixd sends these events:
 | `mitigation.expired` | A mitigation's TTL expires and the controller withdraws it. Expiry needs the running controller. |
 | `event.outgoing_only` | A detector reported a ban as outgoing only, so the controller stored it without a rule. Sent when a new report is stored; a duplicate sends nothing. A lost database reply can lose the alert. |
 | `event.not_owned` | A stored ban matched no customer. No rule was created. The warning names the address, network, detector and reported rates. |
-| `attack.unprotected` | An open attack has no rule, lost some of its rules to a refusal, or has no stored answer. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
+| `attack.unprotected` | An open attack has no live rule, has some rules refused and at least one still live, or is `unknown` whether or not it has a live rule. Sent once per attack for its current live-rule state, independently of `attack.ending` and alert subscriptions. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
+| `attack.ending` | A live rule of an open attack is due when at most 15 minutes remain to its automatic stop and at least half of the interval from its start has passed. One message per rule at this POP while the stop stays the same, never grouped. Only for sources with [`reports_end: true`](../reference/configuration.md#open-attacks). |
+
+### Rules close to automatic stop
+
+`attack.ending` warns that automatic protection for an open attack's live rule
+is about to stop. The warning gives the address, vector, action, automatic
+stop in whole UTC seconds, any reason renewal is blocked and the action that
+works for the rule, naming the rule's mitigation ID when extension is the
+remedy. A normal last step has no blocked reason. The incident key keeps the
+exact stop, including fractions of a second. This is controller intent, not
+router enforcement.
+
+- The warning is due when at most 15 minutes remain to the automatic stop and
+  at least half of the interval from the rule's start to that stop has passed.
+  The start is `created_at` unless renewal is blocked, when it is `updated_at`.
+  Count from `created_at` even after a renewal moved the deadline. A 120-second
+  blackhole warns after 60 seconds if the attack is still open. It is due on the
+  next complete pass once the time has come. Renewal can move `expires_at`
+  without moving the automatic stop; the warning follows the stop.
+- When the rule can still be extended, the warning says to extend the live
+  enforced FlowSpec rule by ID with `POST /v1/mitigations/{id}/extend`,
+  `prefixdctl mitigations extend <id>` or **Extend lifetime** on the rule page.
+  The attack age does not cap an operator extension, so the normal last step
+  without a lifetime cap, `no_renewing_attack` and the attack age limit all
+  point to extension. A true extension also clears a deferred unban hold; a
+  pending withdrawal refuses extension. For a rule at
+  `guardrails.max_lifetime_seconds`, a blackhole or a dry-run simulation,
+  extension is refused or provides no protection: the warning says what can be
+  done after the rule stops instead. At the lifetime cap a person can create a
+  new rule after it stops; a blackhole is not renewed and a new rule can be
+  created after it stops; a simulation needs enforced mode for protection.
+- Each complete pass queues unprotected summaries first, then up to eight
+  ending warnings, earliest stop first and then rule ID. If more are due,
+  each warning says how many are waiting at this POP. Check **Rules** for live rules and
+  open the attack details in **Reports** for individual deadlines. A backlog
+  can delay a warning past the usual 15-minute mark.
+- prefixd remembers only the last stop it warned about for each live rule at
+  this POP. An unchanged stop does not warn again. If a pause triggers a
+  warning for an earlier stop and resuming restores the original stop, that
+  stop warns again when due, under its original incident key.
+- The rule is marked as warned only after a destination took the message into
+  its queue. A message that no destination could queue, such as a full queue,
+  is tried again on the next pass; a delivery failure after queueing does not
+  send it again. The state is in memory, bounded to live rules and removed when
+  the rule is gone. After a restart or takeover it may send once more under the
+  same incident key. If no destination accepts `attack.ending`, no state grows.
+- `attack.ending` and `attack.unprotected` are independent. A destination gets
+  each event it subscribes to; a due ending does not replace or suppress
+  `attack.unprotected`, so one attack can produce both messages when both are
+  true. If no destination subscribes to `attack.ending`, prefixd reads no rule
+  outlook and sends no ending; `attack.unprotected` is unaffected.
+- A failed attack read skips both alerts and preserves their history. A
+  failed deadline read skips only `attack.ending`. It neither forgets earlier
+  endings nor marks new ones as sent. `attack.unprotected` still reports
+  attacks from the complete attack read.
+- Observing playbook trials create no live rule and never warn. A dry-run rule
+  warns with the usual dry-run marker and uses the dry-run advice, not
+  extension.
+
+The warning text states which happens when the rule stops. When the attack
+closes at the same automatic stop, it says no further alert will come and that
+a detector still seeing the attack after that time must report it under a fresh
+event ID; a person can create a new rule after the rule stops. When the attack
+outlives the rule, it says the attack stays open without this rule after the
+stop and gives the attack's closing time.
+
+A detector that still sees the attack after it closes must report it under a
+fresh event ID; the old ID stays a duplicate until event cleanup. Otherwise a
+person can create a new rule after the rule stops.
 
 ### Open attacks without a rule
 
@@ -455,24 +527,27 @@ prefixd sends these events:
 attacks: address, vector, source, time of the first report and the reason. The
 first message is sent within about five seconds. More attacks of the same
 customer within five minutes wait for one summary. The same attack is not
-repeated, except once more when it loses its last live rule. The metric
-`prefixd_open_attacks` is the reminder. Delivery is at most once: a message that
-no destination could queue is tried again, but a failed send is not.
+repeated while its live-rule status is unchanged, except once more when it
+loses its last live rule. The metric `prefixd_open_attacks` is the reminder.
+Delivery is at most once: a message that no destination could queue is tried
+again, but a failed send is not.
 
 prefixd creates no rule for these attacks and extends none. Open **Reports**
 in the dashboard, filter on open attacks without a rule, and create a manual
 mitigation where one is still needed.
 
-- An attack without a stored answer is reported while its rule is still live,
-  because a resend cannot extend that rule. The message has the time at which
-  the rule ends, and does not wait for the summary if that is close.
+- An `unknown` attack is reported whether or not it has a live rule. A partly
+  refused attack with at least one live rule is reported too. Both are reported
+  once per attack for that state, independently of `attack.ending` and of
+  whether any destination subscribes to it; a destination subscribed to both
+  can receive both messages for one attack.
 - There is no message when a person withdrew the rule, when no playbook matched,
   when corroboration is missing or for a safelisted address. `event.not_owned`
   covers addresses outside the inventory.
 - One pass sends at most eight messages. Other customers wait for the next pass,
   five seconds later.
 - After a restart or a takeover, each customer with such an attack is reported
-  once more under the same incident key. A failed read sends nothing.
+  once more under the same incident key. A failed attack read sends nothing.
 
 ### Uncovered addresses
 
@@ -502,8 +577,10 @@ not filter values either; a file or editor save that lists them is refused
 with guidance to set [`operations: true`](#send-operational-incidents)
 instead.
 
-Add `event.outgoing_only`, `event.not_owned` and `attack.unprotected` separately
-to explicit `events` lists to receive those warnings.
+Add `event.outgoing_only`, `event.not_owned`, `attack.unprotected` and
+`attack.ending` separately to explicit `events` lists to receive those
+warnings. A destination with an explicit list that omits `attack.ending` does
+not receive it.
 
 A destination with a nonempty `events` list receives only those events. A
 destination whose list is absent or empty, including `events: []`, uses the
@@ -529,8 +606,10 @@ There is no switch to pause a destination; remove it to stop its alerts.
 ## Send operational incidents
 
 The active enforced controller records an operational incident for its POP when
-withdrawals stay pending, the speaker's session state can't be read, or
-reconciliation passes keep failing. The dashboard banner and health detail
+withdrawals stay pending, the speaker's session state can't be read,
+reconciliation passes keep failing, or a
+[watched detector](../reference/configuration.md#detector-heartbeats) goes
+silent. The dashboard banner and health detail
 always show it. A destination also receives it once it sets
 `operations: true`:
 
@@ -559,6 +638,8 @@ receives none, even with no filter at all.
 | `withdrawal_pending` | pending withdrawals |
 | `speaker_observation` | speaker session state unreadable |
 | `reconciliation_failing` | reconciliation passes failing |
+| `detector_silent` | detector heartbeat missing |
+| `detector_traffic_stale` | detector traffic counters not advancing |
 
 The message reads `Operations degraded at pop-a: pending withdrawals, speaker
 session state unreadable`, or `Operations recovered at pop-a`. Every alert for
@@ -604,11 +685,58 @@ Opsgenie alert by hand. A row closed by hand with the
 sends no `operations.recovered`, so close the provider incident too.
 PagerDuty and Opsgenie also leave every `event.outgoing_only` incident open for
 a person to close; prefixd sends no resolve for it. The same holds for
-`attack.unprotected`.
+`attack.unprotected` and `attack.ending`.
 
 Dashboard notification mutes and quiet hours for `operations.degraded` and
 `operations.recovered` apply to dashboard toasts only; they don't change what
 alert destinations receive.
+
+### When a detector goes silent
+
+A source with a [heartbeat interval](../reference/configuration.md#detector-heartbeats)
+opens an incident when it misses that interval, at the next check. Checks run
+every five seconds after the first reconciliation pass. One silent source is
+enough, even if others still check in. With `heartbeat_traffic: true`, counters
+that stop advancing for the interval open the same incident with their own
+cause. The incident and its alerts change no rule.
+
+The alert names up to three sources with their limits and counts the rest:
+
+```text
+Operations degraded at pop-a: detector heartbeat missing. fastnetmon missed its
+90 s heartbeat; check process, path and token
+```
+
+```text
+Operations degraded at pop-a: detector traffic counters not advancing. Heartbeat
+received from fastnetmon; no counter progress for 90 s; check the flow export
+to the detector
+```
+
+`causes` and `causes_text` never contain a source name. If more sources join a
+cause that is already open, no new alert is sent: see **Detectors** or
+`prefixdctl status` for the current list.
+
+A cause clears once every affected source has been healthy without a break for
+60 seconds or two reconciliation intervals, whichever is longer. A beat that
+comes too late starts that time again, and a longer interval alone clears
+nothing: the source must check in again. After a restart, a takeover or a failed
+token-store lookup, prefixd no longer knows which source failed: the incident
+stays open until **every** watched source has checked in again, or every source
+with `heartbeat_traffic` has reported progress.
+
+An automation pause does not stop these alerts. For maintenance on a detector,
+remove its heartbeat settings on all controllers and reload. The incident then
+clears after the same time, and `operations.recovered` adds that a detector
+check was removed and the recovery of that detector is not confirmed. If the
+incident was open across a restart or takeover, it adds instead that the failed
+detector is not known, or both if a check was removed since.
+
+A location has one incident at a time, and PagerDuty and Opsgenie keep one page
+for it. While a silent detector holds that page open, a later fault such as
+`withdrawal_pending` or `reconciliation_failing` only joins it and does not page
+again. Send operational alerts also to a chat or webhook destination, which gets
+a message for each new cause, or remove the check of a detector that stays off.
 
 ## Send a test alert
 
@@ -672,6 +800,7 @@ details.
 | `event.outgoing_only` | Outgoing-only Report | warning | `Outgoing-only report from fastnetmon for 203.0.113.10: <reason>. Some detectors, such as FastNetMon Community, report this host once and stay silent until its ban ends, so a later incoming attack may go unreported.` |
 | `event.not_owned` | Uncovered Address | warning | `No customer covers 203.0.113.10 in 203.0.113.0/24. Report from fastnetmon: 100000 pps, 1000000000 bps. Add the address to inventory or mute it at the detector if it is not yours. Further reports for this network from this source stay silent for one hour.` |
 | `attack.unprotected` | Attack Without a Rule | warning | `1 open attack at iad1 without a complete set of rules, for customer <id>.` Then one line per attack and what to do |
+| `attack.ending` | Mitigation Ending | warning | `Mitigation for 203.0.113.10 (udp_flood) at iad1: discard, automatic stop 2026-01-18 10:32:00 UTC.` Then any blocked reason and the action that works for the rule; see [rules close to automatic stop](#rules-close-to-automatic-stop) |
 | `operations.degraded` | Operations Degraded | warning | `Operations degraded at iad1: pending withdrawals` |
 | `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1` |
 

@@ -93,8 +93,9 @@ mod health;
 pub(crate) mod heartbeat;
 pub use health::{
     __path_health, __path_health_detail, __path_health_peers, __path_ready, ComponentHealth,
-    DaemonHealthObservation, HealthResponse, OperationsHealth, PeerSessionEntry,
-    PeerSessionsResponse, PublicHealthResponse, ReadinessResponse, ReadinessStatus, SchemaHealth,
+    DaemonHealthObservation, DaemonHealthStatus, HealthResponse, OperationsHealth,
+    OperationsReason, OperationsStatus, PeerSessionEntry, PeerSessionsResponse, PeerSessionsStatus,
+    PublicHealthResponse, ReadinessResponse, ReadinessStatus, RouterSessionsStatus, SchemaHealth,
     SpeakerHealth, WithdrawalBacklogHealth, health, health_detail, health_peers, ready,
 };
 
@@ -102,7 +103,8 @@ mod manual_flowspec;
 mod vpn_flowspec;
 pub use manual_flowspec::{
     __path_preview_manual_flowspec, FlowSpecAdmissionCandidate, FlowSpecAdmissionCheck,
-    FlowSpecAdmissionOutcome, FlowSpecAdmissionPreview, preview_manual_flowspec,
+    FlowSpecAdmissionOutcome, FlowSpecAdmissionPreview, FlowSpecDestinationKind,
+    FlowSpecSpeakerState, preview_manual_flowspec,
 };
 pub use vpn_flowspec::*;
 
@@ -460,6 +462,7 @@ pub struct MitigationResponse {
     /// Current status: active, expired or withdrawn for rows this version
     /// creates. Stored legacy rows may still return pending, escalated or
     /// rejected; live intent is active and escalated.
+    #[schema(value_type = crate::domain::MitigationStatus)]
     pub status: String,
     /// Customer ID from inventory
     pub customer_id: Option<String>,
@@ -472,6 +475,7 @@ pub struct MitigationResponse {
     /// Attack vector type
     pub vector: String,
     /// Action type (discard, police, mark for VPN destination rules, blackhole)
+    #[schema(value_type = ActionType)]
     pub action_type: String,
     /// Rate limit in bps (for police action)
     pub rate_bps: Option<u64>,
@@ -523,7 +527,7 @@ pub struct MitigationResponse {
     pub acknowledged_by: Option<String>,
     /// Operation mode that admitted this mitigation: `dry-run` or `enforced`.
     /// `null` when the row predates origin tracking; never infer enforcement from it.
-    #[schema(example = "dry-run")]
+    #[schema(value_type = Option<crate::config::OperationMode>, example = "dry-run")]
     pub origin_mode: Option<String>,
     /// Deadline before which a detector unban is deferred (ADR 036). `null`
     /// when the detector unban hold is off for this ban.
@@ -670,7 +674,24 @@ pub struct ListedEvent {
     /// Null for an event that opened no attack at this controller's POP, and
     /// for a ban that is still being answered.
     #[schema(required = true)]
-    attack: Option<AttackView>,
+    attack: Option<AttackView<crate::domain::AttackRule>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DetailedEvent {
+    #[serde(flatten)]
+    event: AttackEvent,
+    #[schema(required = true)]
+    attack: Option<AttackView<DetailedRule>>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct DetailedRule {
+    #[serde(flatten)]
+    rule: crate::domain::AttackRule,
+    automatic_stop_at: jiff::Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renewal_blocked_reason: Option<crate::domain::RenewalBlockedReason>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -1028,6 +1049,7 @@ pub struct CreateMitigationRequest {
     tcp_flags: Option<TcpFlagsMatch>,
     /// discard, police, mark (VPN destination only), or blackhole. A blackhole drops all traffic to the victim
     /// and requires the Admin role, a nonempty reason and `confirm_victim_ip`.
+    #[schema(value_type = ActionType)]
     action: String,
     /// Blackhole only: must exactly equal `victim_ip`, or the request returns 400.
     #[serde(default)]
@@ -4716,6 +4738,73 @@ pub async fn list_events(
         has_more,
     })
     .into_response())
+}
+
+/// Get one event by its controller-assigned UUID.
+#[utoipa::path(
+    get, path = "/v1/events/{id}", tag = "events",
+    params(("id" = Uuid, Path, description = "Event UUID, not the detector's external ID")),
+    responses(
+        (status = 200, description = "Event and local attack", body = DetailedEvent),
+        (status = 404, description = "Event not found", body = ErrorResponse)
+    )
+)]
+pub async fn get_event(
+    State(state): State<Arc<AppState>>,
+    principal: AuthPrincipal,
+    Path(id): Path<Uuid>,
+) -> Result<Json<DetailedEvent>, AppError> {
+    require_auth(&principal).map_err(|status| AppError(auth_status_error(status)))?;
+    let event = state
+        .repo
+        .list_events_filtered(&crate::db::EventListParams {
+            ids: Some(vec![id]),
+            pagination: ListParams {
+                limit: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await?
+        .pop()
+        .ok_or_else(|| AppError(PrefixdError::NotFound("event not found".into())))?;
+    for _ in 0..2 {
+        let Some(view) = attack_views(&state, Some(&[id])).await?.remove(&id) else {
+            return Ok(Json(DetailedEvent {
+                event,
+                attack: None,
+            }));
+        };
+        let ids: Vec<_> = view.rules.iter().map(|r| r.mitigation_id).collect();
+        let outlook = crate::scheduler::rule_outlook(&state, ids).await?;
+        let rules = view
+            .rules
+            .into_iter()
+            .map(|rule| {
+                let decision = crate::scheduler::for_rule(&outlook, &rule)?.decision;
+                Some(DetailedRule {
+                    rule,
+                    automatic_stop_at: decision.stop,
+                    renewal_blocked_reason: decision.blocked,
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        // Only a changed link retries. Storage errors propagate directly.
+        let Some(rules) = rules else { continue };
+        let attack = Some(AttackView {
+            state: view.state,
+            coverage: view.coverage,
+            rules_refused: view.rules_refused,
+            rules_live: view.rules_live,
+            rule_expires_at: view.rule_expires_at,
+            rules,
+            closes_at: view.closes_at,
+            ended_at: view.ended_at,
+            ended_by: view.ended_by,
+        });
+        return Ok(Json(DetailedEvent { event, attack }));
+    }
+    Err(AppError(PrefixdError::StorageUnavailable))
 }
 
 /// The attacks that `events` opened, or with `None` every open one.

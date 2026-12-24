@@ -633,10 +633,11 @@ macro_rules! automation_control_sql {
 // Lock order in PostgreSQL (ADR 039 section 1). Every transaction that takes
 // more than one of these takes them in this order:
 //   1. `automation_controls`, in POP order: FOR SHARE by detector admission,
-//      detector extension, a paused event and a group that becomes corroborated;
+//      detector extension, attack renewal, a paused event and a group that becomes corroborated;
 //      FOR UPDATE by pause and resume, which take nothing after it but their
 //      audit row.
-//   2. the quota advisory lock: new admissions only.
+//   2. the quota advisory lock for new admissions, or the POP's
+//      speaker_pop_bindings row FOR SHARE for attack renewal.
 //   3. `mitigations`, then `events` or `signal_groups`.
 // Withdrawal, expiry, reconciliation and manual writes never take the first
 // one, so a pause cannot delay them. A lock here never spans a speaker call:
@@ -3211,9 +3212,32 @@ impl RepositoryTrait for Repository {
         &self,
         settings: &crate::config::Settings,
         _now: Timestamp,
-        window: jiff::SignedDuration,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
     ) -> Result<(Timestamp, Vec<AttackEvent>)> {
-        self.read_renewal_bans(settings, window).await
+        self.read_renewal_bans(settings, windows, selected).await
+    }
+
+    async fn renewal_inputs(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        ids: &[Uuid],
+    ) -> Result<(Vec<AttackEvent>, Vec<Mitigation>)> {
+        let mut db = self.bounded_read_connection().await?;
+        let bans = Self::linked_bans(&mut db, settings, now, ids, None).await?;
+        // Older owners can spell the same IPv6 network differently and
+        // have different scope hashes. Use the renewal pass's POP inventory.
+        let rows = sqlx::query_as::<_, MitigationRow>(ACTIVE_MITIGATIONS)
+            .bind(&settings.pop)
+            .fetch_all(&mut *db)
+            .await?;
+        Ok((
+            bans,
+            rows.into_iter()
+                .map(Mitigation::from_row)
+                .collect::<Result<_>>()?,
+        ))
     }
 
     async fn renew_rules(
@@ -3242,8 +3266,8 @@ impl RepositoryTrait for Repository {
                     $join,
                     " CROSS JOIN LATERAL (
                          SELECT count(*) AS rules_live, min(m.expires_at) AS live_until,
-                                (array_agg(ROW(m.mitigation_id, m.action_type, m.expires_at)
-                                           ORDER BY m.expires_at, m.mitigation_id))[1:20] AS rules
+                                array_agg(ROW(m.mitigation_id, m.action_type, m.expires_at)
+                                          ORDER BY m.expires_at, m.mitigation_id) AS rules
                          FROM mitigations m
                          WHERE m.mitigation_id = ANY(e.outcome_mitigation_ids)
                            AND ",

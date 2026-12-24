@@ -97,6 +97,9 @@ export function incidentText({ operations }: HealthResponse): string {
     case "not_evaluated":
       return "Not evaluated"
     case "unknown":
+      // A detector has up to its whole interval for the first heartbeat. That is no problem.
+      if (operations.reason === "detector_waiting") return "Waiting for a detector"
+
       return operations.reason === "not_confirmed" ? "Not confirmed yet" : "Unknown"
     default:
       return "Unknown"
@@ -123,7 +126,7 @@ export function LivePanel() {
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger className={cn("flex h-9 items-center gap-2 rounded-lg px-2.5 text-muted-foreground hover:bg-accent hover:text-foreground max-md:h-10", old && "font-medium text-destructive hover:text-destructive")}>
-        <span aria-hidden="true" className={cn("size-2 rounded-full", old ? "bg-destructive" : freshness.state === "live" ? "bg-success" : "border-[1.5px] border-current")} /><span className={cn(old ? "max-[26rem]:sr-only" : "max-sm:sr-only")}>{word}</span>
+        <span aria-hidden="true" className={cn("size-2 rounded-full", old ? "bg-destructive" : freshness.state === "live" ? "bg-success" : "border-[1.5px] border-current")} /><span className={cn(old ? "@max-[26rem]/bar:sr-only" : "max-sm:sr-only")}>{word}</span>
       </PopoverTrigger>
       <span role="status" className="sr-only">{old || freshness.state === "polling" ? `${word}. ${feedText(connectionState)}` : word}</span>
       <PopoverContent aria-label="Connection to the controller">

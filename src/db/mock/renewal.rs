@@ -31,7 +31,8 @@ impl MockRepository {
         &self,
         settings: &crate::config::Settings,
         now: Timestamp,
-        window: jiff::SignedDuration,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
     ) -> Result<(Timestamp, Vec<AttackEvent>)> {
         #[cfg(test)]
         if self
@@ -40,28 +41,24 @@ impl MockRepository {
         {
             return Err(PrefixdError::StorageUnavailable);
         }
-        let ids: HashSet<_> = {
-            let rules = self.mitigations.lock().unwrap();
-            let pending = self.withdrawals.lock().unwrap();
-            let cutoff = now + window;
-            rules
-                .iter()
-                .filter(|m| {
-                    m.pop == settings.pop
-                        && m.origin_mode == Some(settings.mode)
-                        && m.expires_at <= cutoff
-                        && m.withdrawn_at.is_none()
-                        && m.deferred_by.is_none()
-                        && m.policy_decision.is_some()
-                        && matches!(
-                            m.action_type,
-                            crate::domain::ActionType::Police | crate::domain::ActionType::Discard
-                        )
-                        && is_live(m, &pending, now)
-                })
-                .map(|m| m.mitigation_id)
-                .collect()
-        };
+        let rules = self.mitigations.lock().unwrap();
+        let pending = self.withdrawals.lock().unwrap();
+        let ids: HashSet<_> = rules
+            .iter()
+            .filter(|m| {
+                m.pop == settings.pop
+                    && m.origin_mode == Some(settings.mode)
+                    && selected.is_none_or(|ids| ids.binary_search(&m.mitigation_id).is_ok())
+                    && windows.due(m, now)
+                    && m.withdrawn_at.is_none()
+                    && m.deferred_by.is_none()
+                    && m.policy_decision.is_some()
+                    && is_live(m, &pending, now)
+            })
+            .map(|m| m.mitigation_id)
+            .collect();
+        drop(pending);
+        drop(rules);
         if ids.is_empty() {
             return Ok((now, Vec::new()));
         }
@@ -71,10 +68,24 @@ impl MockRepository {
         {
             return Err(PrefixdError::StorageUnavailable);
         }
+        Ok((
+            now,
+            self.linked_bans(settings, now, &ids, Some(&windows.sources)),
+        ))
+    }
+
+    pub(super) fn linked_bans(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        ids: &HashSet<Uuid>,
+        sources: Option<&[String]>,
+    ) -> Vec<AttackEvent> {
         let events = self.events.lock().unwrap();
         let attacks = self.attacks.lock().unwrap();
         let unbans = self.unban_replays.lock().unwrap();
-        let bans = Self::successful_bans(settings, now, &events, &attacks, &unbans)
+        Self::successful_bans(settings, now, &events, &attacks, &unbans)
+            .filter(|e| sources.is_none_or(|enabled| enabled.contains(&e.source)))
             .filter(|e| {
                 e.outcome
                     .outcome_mitigation_ids
@@ -82,8 +93,7 @@ impl MockRepository {
                     .any(|id| ids.contains(id))
             })
             .cloned()
-            .collect();
-        Ok((now, bans))
+            .collect()
     }
 
     pub(super) async fn write_renewals(&self, batch: &RenewalBatch<'_>) -> Result<Vec<Mitigation>> {
@@ -109,10 +119,6 @@ impl MockRepository {
         let safelist = self.safelist.lock().unwrap();
         batch.ensure()?;
         let now = state.clock.now();
-        let Some(window) = policy.window() else {
-            return Ok(Vec::new());
-        };
-        let cutoff = now + window;
         let mut links: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
         for ban in Self::successful_bans(settings, now, &events, &attacks, &unbans) {
             if policy.sources.reports_end(&ban.source) {
@@ -132,11 +138,7 @@ impl MockRepository {
                 continue;
             };
             let m = candidate.rule;
-            if current != m
-                || m.expires_at > cutoff
-                || !is_live(m, &pending, now)
-                || m.deferred_by.is_some()
-            {
+            if current != m || !is_live(m, &pending, now) || m.deferred_by.is_some() {
                 continue;
             }
             let mut protected = false;

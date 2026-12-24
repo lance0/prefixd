@@ -117,6 +117,7 @@ pub struct LoginRequest {
 pub struct LoginResponse {
     pub operator_id: Uuid,
     pub username: String,
+    #[schema(value_type = crate::domain::OperatorRole)]
     pub role: String,
     /// A directory user's own display name, when the issuer sent one
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,6 +316,7 @@ pub struct OperatorListResponse {
 pub struct OperatorInfo {
     pub operator_id: Uuid,
     pub username: String,
+    #[schema(value_type = crate::domain::OperatorRole)]
     pub role: String,
     pub created_at: String,
     pub created_by: Option<String>,

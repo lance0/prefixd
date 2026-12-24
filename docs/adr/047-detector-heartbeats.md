@@ -1,6 +1,6 @@
 # ADR 047: Know when a detector goes silent
 
-**2026-12-23. Receiver, authenticated health detail, [Community sender](../how-to/detectors/fastnetmon.md#community-heartbeats) and [Watchdog recipe](../how-to/detectors/alertmanager.md) implemented. Incidents proposed.**
+**2026-12-23. Receiver, authenticated health detail, [Community sender](../how-to/detectors/fastnetmon.md#community-heartbeats), [Watchdog recipe](../how-to/detectors/alertmanager.md) and [incidents](../how-to/alerting.md#when-a-detector-goes-silent) implemented.**
 
 A quiet link, a stopped detector, a revoked token and a blocked callback can
 all leave the same empty event list. A running collector can stop receiving
@@ -100,17 +100,20 @@ liveness-only beat clears an existing traffic fault.
 Start the clock on becoming active or enabling a watch, even if no beat
 ever arrives. Show fresh evidence at once, but allow a full interval before
 opening either fault. At the limit a gap is overdue. Changing the interval
-keeps the evidence and applies the new limit. For maintenance remove the
-interval, and `heartbeat_traffic` with it, or the whole source, and reload.
+keeps the evidence and applies the new limit. If the change comes while a beat
+or progress is overdue, only a newer one ends that fault: a longer interval
+alone is no recovery. For maintenance remove the interval, and `heartbeat_traffic` with it, or the whole source, and reload.
 Restoring the watch starts over. Turning off traffic monitoring retires only
 the traffic check.
 
 Standby returns `503`. Fence loss discards samples; reject late results from
 the old [tenure](042-controller-fence.md) or a retired watch. While token
-checks are unavailable, return `503`, reset all watches to waiting and try
-one bounded token lookup per five-second check. Restart the interval when
-the store answers, even if no detector returns. Rejection of a revoked token
-is an answer, not an outage. Wall-clock jumps do not age receipts.
+checks are unavailable, return `503`, reset all watches to waiting and try one
+bounded token lookup per five-second check. A beat's lookup that takes longer
+than one second is unavailable too, even if the sender has disconnected, and
+the probe has the same limit. Restart the interval when the store answers, even
+if no detector returns. Rejection of a revoked token is an answer, not an
+outage. Wall-clock jumps do not age receipts.
 
 A restart can delay detection by a full interval plus one check. More frequent
 restarts can hide silence. Show uptime, waiting since reset and last beat
@@ -144,13 +147,24 @@ evidence or explicit retirement from all watches for silence and all traffic
 watches for stale traffic. Otherwise check only affected sources. Clear each
 cause after continuous health for 60 seconds or two reconciliation intervals,
 whichever is longer. A late beat or a blind period breaks the hold even
-between checks.
+between checks. A gap between two checks of a source that did not fail in this
+incident does not restart it.
 
 Keep [post-commit alerts](../how-to/alerting.md#send-operational-incidents):
 `operations.degraded` on open or cause change, `operations.recovered` on final
 clearance. One incident per POP. Name up to three affected sources and count
 the rest: “pop-a: fastnetmon missed its 90 s heartbeat; check process, path and
 token” or “Heartbeat received; no counter progress for 90 s.”
+
+Incident clarification: a removed check retires its source, and the cause
+clears after the hold. That proves nothing about the detector, so
+`operations.recovered` then says that its recovery is not confirmed. The alert
+takes sources and limits from the check that made the change; other members or
+ages of the same cause send nothing. An adopted cause names no source, and its
+recovery says that the failed detector is not known. While the source is
+unknown, any check removed during the fault counts as retired. Health reports
+`detector_waiting` if waiting watches are all that is missing, and
+`not_confirmed` while token checks are unavailable.
 
 ## Alternatives
 

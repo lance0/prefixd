@@ -199,7 +199,7 @@ export function DiversionCard({ profiles, isOld, busy, action, onCreated, onClos
       </form>
       {preview ? (
         <section aria-label="Preview" className="space-y-3 border-t pt-4">
-          <p>{preview.candidate.dry_run ? "Simulation only" : "This will be diverted"}: <span className="font-mono text-[13px] wrap-anywhere">{describeRow(preview.candidate)}</span></p>
+          <p>{preview.candidate.dry_run ? "Simulation only" : "This will be diverted"}: <span className="font-mono text-[0.8125rem] wrap-anywhere">{describeRow(preview.candidate)}</span></p>
           {requestScope !== "global" ? <p>In the routing table {requestScope}, as confirmed by the controller.</p> : null}
           <RulePreview rule={preview.candidate.rule} scopeName={preview.candidate.profile.scope} />
           {preview.candidate.return_rule ? (

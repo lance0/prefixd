@@ -7,35 +7,56 @@ impl Repository {
     pub(super) async fn read_renewal_bans(
         &self,
         settings: &crate::config::Settings,
-        window: jiff::SignedDuration,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
     ) -> Result<(Timestamp, Vec<AttackEvent>)> {
         let mut db = self.bounded_read_connection().await?;
-        // A separate statement keeps even the events table lock off idle ticks.
+        // A missing action/rate has no window. Keep odd TTL half seconds.
         let (now, ids): (jiff_sqlx::Timestamp, Vec<Uuid>) = sqlx::query_as(concat!(
             "WITH timing AS MATERIALIZED (SELECT clock_timestamp() AS t)
              SELECT t, ARRAY(SELECT m.mitigation_id FROM mitigations m
-                 WHERE m.pop = $1 AND m.origin_mode = $2 AND m.action_type IN ('police','discard')
+                 WHERE m.pop = $1 AND m.origin_mode = $2
+                   AND ($5::uuid[] IS NULL OR m.mitigation_id = ANY($5))
                    AND m.deferred_unban_operation_id IS NULL AND m.policy_decision IS NOT NULL
-                   AND m.withdrawn_at IS NULL AND m.expires_at <= t + $3 * interval '1 millisecond'
-                   AND ",
-            live_rule_sql!("t"),
-            ") FROM timing"
+                   AND m.withdrawn_at IS NULL AND m.expires_at <= t + interval '0.5 second' *
+                     CASE m.action_type
+                       WHEN 'police' THEN ($3::jsonb ->> (m.action_params_json::jsonb ->> 'rate_bps'))::float8
+                       WHEN 'discard' THEN $4::float8
+                     END
+                   AND ", live_rule_sql!("t"), ") FROM timing"
         ))
         .bind(&settings.pop)
         .bind(settings.mode.as_str())
-        .bind(window.as_millis() as f64)
+        .bind(sqlx::types::Json(&windows.police))
+        .bind(windows.discard.map(f64::from))
+        .bind(selected)
         .fetch_one(&mut *db)
         .await?;
         let now = now.to_jiff();
         if ids.is_empty() {
             return Ok((now, Vec::new()));
         }
+        Ok((
+            now,
+            Self::linked_bans(&mut db, settings, now, &ids, Some(&windows.sources)).await?,
+        ))
+    }
+
+    pub(super) async fn linked_bans(
+        db: &mut ReadConnection,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        ids: &[Uuid],
+        sources: Option<&[String]>,
+    ) -> Result<Vec<AttackEvent>> {
         // PostgreSQL prices the correlated unban probe for every attack,
         // even though only links to due rules reach it. Compiling that plan
         // can consume most of a tick's statement budget. Never alter the pool
         // session: this setting ends with the bounded read transaction.
         if matches!(db, ReadConnection::ReadOnly(..)) {
-            sqlx::query("SET LOCAL jit = off").execute(&mut *db).await?;
+            sqlx::query("SET LOCAL jit = off")
+                .execute(&mut **db)
+                .await?;
         }
         let events = sqlx::query_as::<_, AttackEvent>(concat!(
             "SELECT e.event_id, e.external_event_id, e.source, ",
@@ -47,16 +68,18 @@ impl Repository {
                     e.ban_admission_pop, e.attack_mode
              FROM events e WHERE e.ban_admission_pop = $1 AND e.attack_mode = $2
                AND e.action = 'ban' AND e.outcome IN ('mitigated','extended','dry_run')
-               AND e.outcome_mitigation_ids && $4 AND ",
+               AND e.outcome_mitigation_ids && $4
+               AND ($5::text[] IS NULL OR e.source = ANY($5)) AND ",
             open_attack_sql!("$3")
         ))
         .bind(&settings.pop)
         .bind(settings.mode.as_str())
         .bind((now - crate::domain::AttackPolicy::max_age(settings)).to_sqlx())
-        .bind(&ids)
-        .fetch_all(&mut *db)
+        .bind(ids)
+        .bind(sources)
+        .fetch_all(&mut **db)
         .await?;
-        Ok((now, events))
+        Ok(events)
     }
 
     pub(super) async fn write_renewals(&self, batch: &RenewalBatch<'_>) -> Result<Vec<Mitigation>> {
@@ -100,19 +123,9 @@ impl Repository {
         .into_iter()
         .map(Mitigation::from_row)
         .collect::<Result<Vec<_>>>()?;
-        // Limit server work again after the row waits. The outer deadline
-        // covers the config locks, client decoding and an uncertain COMMIT.
-        db.limit_transaction(&mut tx, RENEWAL_ATTEMPT_MS, RENEWAL_ATTEMPT_MS)
-            .await?;
         let rows = {
             let policy = RenewalPolicy::read(batch.state).await;
             batch.ensure()?;
-            // The step may have shortened during the row wait. Use the
-            // preliminary database sample only to skip work, never to grant.
-            let Some(window) = policy.window() else {
-                return Ok(Vec::new());
-            };
-            let cutoff = batch.sampled_at + window;
             let sources: Vec<_> = policy
                 .sources
                 .sources
@@ -124,13 +137,13 @@ impl Repository {
             let mut events = Vec::new();
             let mut steps = Vec::new();
             let mut prefixes = Vec::new();
-            for candidate in &batch.rules {
+            for candidate in batch.rules {
                 let m = candidate.rule;
                 let Ok(i) = locked.binary_search_by_key(&m.mitigation_id, |row| row.mitigation_id)
                 else {
                     continue;
                 };
-                if &locked[i] != m || m.expires_at > cutoff {
+                if &locked[i] != m {
                     continue;
                 }
                 for ban in &candidate.bans {
@@ -146,6 +159,10 @@ impl Repository {
             }
             let ages = settings.timers.open_attack_max_age_seconds;
             batch.ensure()?;
+            // Limit the decision to the time left after the row and config waits.
+            // The outer deadline covers client decoding and an uncertain COMMIT.
+            db.limit_transaction(&mut tx, RENEWAL_ATTEMPT_MS, RENEWAL_ATTEMPT_MS)
+                .await?;
             sqlx::query_as::<_, MitigationRow>(concat!(
                 "/* renewal decision */ WITH timing AS MATERIALIZED (SELECT clock_timestamp() AS t),
                  checked AS (SELECT * FROM unnest($5::uuid[], $6::uuid[], $7::float8[], $8::text[])
@@ -182,7 +199,7 @@ impl Repository {
                      updated_at = greatest(w.t, m.updated_at + interval '1 microsecond')
                  FROM winner w WHERE m.mitigation_id = w.id
                    AND w.expires_at - w.t <= interval '0.5 second' * w.ttl
-                   AND w.deadline > w.expires_at AND w.deadline - w.t >= make_interval(secs => $12)
+                   AND w.deadline > w.expires_at AND w.ttl >= $12
                  RETURNING m.*"
             ))
             .bind(&settings.pop).bind(&ids).bind(settings.mode.as_str()).bind(&sources)

@@ -793,8 +793,9 @@ Reconciliation retries unfinished work from durable intent on a later pass.
 
 While active, a one-second expiry tick withdraws this POP's due rules without a
 full pass. During a long FlowSpec or blackhole repair pass, the same check also
-runs between repair candidates, at most once per second and outside the
-lifecycle mutex, so a slow speaker does not hold expiry until the pass ends.
+runs between repair candidates. Open-attack renewal runs in a separate task
+that waits one second after each check. It does not wait for a speaker
+inventory walk, but it shares the lifecycle mutex with individual mutations.
 Orphan cleanup does not run the check, so its deletes can delay expiry by their
 own mutation budget. Standby does no expiry work and these checks do not change
 withdrawal retry or attribution. A failed read or delete stops further checks
