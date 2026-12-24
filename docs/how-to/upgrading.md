@@ -1947,10 +1947,16 @@ the shipped example does. After a planned restart, rustbgpd 0.88.0 can leave a
 removed FlowSpec rule or blackhole at a router until the wait after the restart
 ends: up to `gr_restart_time` (120 seconds by default), or until the
 `gr_eor_grace_time` window ends. This happens if the router was slow to read or
-reconnecting when prefixd withdrew the rule or its lease expired. 0.90.0 sends
-the withdrawal as soon as the router can take it, and fixes more cases where a
-removed injected rule or blackhole stayed at a router, including withdrawals
-during shutdown. With Graceful Restart off everywhere, move when it suits you.
+reconnecting when prefixd withdrew the rule or its lease expired. 0.90.0
+withdraws deleted or expired injected FlowSpec rules and blackholes during a
+planned restart hold, including when the router was slow to read or had
+reconnected, and tries to send outstanding FlowSpec withdrawals at shutdown. It
+sets no deadline for removal. A removed blackhole can still stay at a router
+until End-of-RIB if its prefix has another route that is not advertised to that
+router, and a shutdown can still miss a withdrawal: it tries for up to five
+seconds to queue withdrawals. Check the router's stale routes after a withdrawal
+and after a restart. With Graceful Restart off everywhere, move when it suits
+you.
 
 **Planned restarts, including the one for this upgrade:** 0.90.0 waits up to
 30 seconds after daemon start for configured Graceful Restart neighbors that do
@@ -1961,13 +1967,13 @@ helpers can keep routes that were withdrawn during the restart, and traffic for
 them can be lost. Before you restart, set `admin_down = true` or
 `graceful_restart = false` on neighbors you know are away, or delete them.
 
-**Kernel blackhole routes:** only if your config sets
+**Kernel blackhole routes:** if your config sets or ever set
 `install_blackhole_discard = true` (not in the shipped files; default false),
 blackhole routes that an older version left in the kernel and no longer tracked
-stay after the upgrade. List them, compare them with `rbgp rib blackholes`, and
-delete the ones that are not wanted. Another routing daemon, such as FRR, can
-also install routes with `proto bgp`: check first that a route is not one of
-its own.
+stay after the upgrade. Turning it off does not remove them. List them, compare
+them with `rbgp rib blackholes`, and delete the ones that are not wanted.
+Another routing daemon, such as FRR, can also install routes with `proto bgp`:
+check first that a route is not one of its own.
 
 ```sh
 ip -4 route show table main type blackhole proto bgp
@@ -1976,13 +1982,27 @@ ip -4 route del blackhole PREFIX proto bgp
 ip -6 route del blackhole PREFIX dev lo proto bgp metric 1024
 ```
 
-**Remote gRPC over TCP:** 0.90.0 closes a TCP connection after about 50 seconds
-of silence from the client. prefixd sends HTTP/2 keepalive pings on HTTPS even
-when idle (see [proxy ping limits](../reference/speaker-backends.md#remote-mtls)),
+**Remote gRPC over TCP:** 0.90.0 sends an HTTP/2 PING after 30 seconds without
+request data from a client. Without a PING answer within 20 seconds, it ends the
+connection's calls. An idle client that answers stays connected; a suspended or
+cut-off client must reconnect. A TCP connection must start HTTP/2 within 10
+seconds of accept, or of TLS handshake completion, which matters for port
+checks and tunnels opened in advance. This applies to loopback TCP as well; the
+shipped Unix socket is unaffected. prefixd sends HTTP/2 keepalive pings on
+HTTPS even when idle (see [proxy ping limits](../reference/speaker-backends.md#remote-mtls)),
 and plaintext HTTP is loopback-only, so no change is needed.
 
 **Before you start**
 
+- **With `[policy] rpol_files` set:** before anything else, settle a pending
+  confirmed change. Check for one with
+  `dc exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock config status`.
+  On bare metal, run `rbgp config status`, `rbgp config confirm ID` and
+  `rbgp config abort ID` directly. With Compose, run the same `dc exec` command
+  with `config confirm ID` or `config abort ID`. Confirm to keep it. Otherwise
+  restart the current version once with the policy and dataset files unchanged;
+  that restores the earlier config. On versions before 0.90.0, an abort can fail
+  and leave the trial config running.
 - Upgrade prefixd first and check it. 0.90.0 is tested with this release, not
   with 0.30.0.
 - Choose a quiet window. A speaker restart drops the BGP sessions and every
@@ -1991,9 +2011,16 @@ and plaintext HTTP is loopback-only, so no change is needed.
 - Withdraw active [scrubber diversions](#scrubber-diversion-and-downgrade). A
   speaker restart ends them.
 - Read the
+  [0.90.0 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.90.0)
+  and the
   [0.89.0 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.89.0)
-  if your speaker does more than the shipped configuration. Three can affect a
-  prefixd speaker:
+  if your speaker does more than the shipped configuration. 0.90.0 refuses a
+  SIGHUP that combines a TCP-AO rotation or a listener MD5 or GTSM edit with an
+  import policy change and a change of an inbound prefix limit,
+  `max_prefix_action`, `discard_path_attributes`,
+  `accept_origin_validation_state` or `next_hop_ownership`; reload the
+  authentication edit separately. Three 0.89.0 changes can affect a prefixd
+  speaker:
   - `metric = 0` in `[[fib_tables]]` is refused.
   - On IPv4 sessions with Extended Next Hop, blackholes now carry the speaker's
     IPv4 address as next hop, not `local_ipv6_nexthop`. Check any router policy
@@ -2012,7 +2039,7 @@ and plaintext HTTP is loopback-only, so no change is needed.
    ```
 
    Expect `rustbgpd:0.90.0` with its digest.
-2. Pull the image and check your configuration while the old speaker runs:
+2. Pull the image and check your configuration:
 
    ```bash
    dc pull rustbgpd &&
@@ -2035,12 +2062,14 @@ and plaintext HTTP is loopback-only, so no change is needed.
 the new version, restart `rustbgpd` and do step 4. The check now also fails on
 an unsafe gRPC socket directory.
 
-**Going back:** go back from 0.90.0 to 0.88.0 in this order, then set
-`PREFIXD_RUSTBGPD_IMAGE` in `.env` to the 0.88.0 image below:
+**Going back:** go back from 0.90.0 to 0.88.0 in this order. With the shipped
+Compose, the config is mounted read-only and runtime files live in the
+`rustbgpd-runtime` volume. Steps 1, 2 and 4, and the locator check in step 3,
+apply only to a writable or custom configuration.
 
-1. If `rbgp config status` shows a pending transaction, confirm or abort it
-   (`rbgp config confirm ID` or `rbgp config abort ID`). The config cannot
-   change while one is pending.
+1. If `config status` shows a pending transaction, confirm or abort it with
+   `config confirm ID` or `config abort ID`, run as described under **Before you
+   start** above. The config cannot change while one is pending.
 2. Remove `retain_pre_policy` from every neighbor and peer group. 0.88.0 does
    not start with a config file that contains it. If you remove it with a
    confirmed transaction, confirm that one too: an abort puts the key back. A
@@ -2054,8 +2083,15 @@ an unsafe gRPC socket directory.
    from `runtime_state_dir` if they are there. Otherwise 0.88.0 can refuse
    every confirmed apply. Files that end in `.cleanup` can stay.
 5. Remove `max_prefixes_linkstate` and `max_prefixes_linkstate_vpn` if you
-   added them; 0.88.0 refuses both. Repeat steps 2 to 4 of Compose above with
-   the 0.88.0 image; expect `Version: 0.88.0`. prefixd still starts.
+   added them; 0.88.0 refuses both. With the speaker stopped, set
+   `PREFIXD_RUSTBGPD_IMAGE` in `.env` to the 0.88.0 image below and check:
+
+   ```bash
+   dc config --images | grep rustbgpd:
+   ```
+
+   Expect `rustbgpd:0.88.0` with its digest. Repeat steps 2 to 4 of Compose
+   above; expect `Version: 0.88.0`. prefixd still starts.
 
 Known limits after you go back to 0.88.0: with `[policy] rpol_files` set, an
 abort or timeout of most confirmed transactions fails, and only a restart

@@ -390,11 +390,17 @@ Restart disabled on its placeholder neighbor; enable it on real peers that
 support it. With Graceful Restart on, use v0.90.0: on v0.88.0, a FlowSpec rule
 or host blackhole removed around that hold
 [can stay at a router until it ends](../how-to/upgrading.md#move-rustbgpd-to-0900).
-Where the speaker also serves large tables, a route injected into a family
-whose route selection is still held after a planned restart makes joining
-clients with several families and 10,000 or more routes get their first table
-in one step, and with 400,000 routes 20 clients held the daemon about 10
-seconds. On v0.80.x, before the minimum rose, the hold also applied to
+Where the speaker also serves large tables, clients with both IPv4 and IPv6
+unicast from 10,000 routes can get their first table in one step during a
+planned restart while one family still waits and already has a route, such as
+an injected blackhole. In v0.90.0 this is the only trigger; with Add-Path send,
+and in v0.89.1, it also happens without that route. With 400,000 IPv4 routes,
+20 clients held the daemon about 10 seconds and 100 clients about 31 seconds,
+and `rbgp health` fails after 30 seconds. The count rises under
+`bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`.
+It ends by itself, so do not restart the daemon for it. After a planned
+restart, inject such routes only when `bgp_selection_deferral_active` is 0 for
+their family. On v0.80.x, before the minimum rose, the hold also applied to
 injected routes.
 
 The v0.81.0 guarded speaker boundary supports direct target-IP actions through
