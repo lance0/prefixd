@@ -6,6 +6,7 @@ use crate::domain::{
 };
 use crate::observability::metrics::{ATTACK_RULES_RENEWED, METRICS_TEST_LOCK};
 use crate::scheduler::renewal::renew_due;
+use crate::test_support::{CapturedLogs, capture};
 
 fn past(seconds: i64) -> Arc<ManualClock> {
     Arc::new(ManualClock::new(now() - SignedDuration::from_secs(seconds)))
@@ -185,6 +186,85 @@ async fn shared_rule_keeps_its_writer_and_hold_until_the_last_end(db: Db) {
     );
     advance(&db, &w, 60).await;
     assert!(check(&w, 0).await[0].is_active());
+}
+
+/// The rule keeps the vector of the ban that created it. Any ban that earns the
+/// same match, action and rate holds it.
+async fn an_attack_with_another_vector_renews_and_ends_a_shared_rule(db: Db) {
+    let w = World::at(&db, past(70), |_| {});
+    w.state.playbooks.write().await.value = Playbooks::from_yaml(
+        "
+playbooks:
+  - name: syn
+    match: {vector: syn_flood}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+  - name: ack
+    match: {vector: ack_flood}
+    steps: [{action: police, rate_bps: 5000000, ttl_seconds: 120}]
+",
+    )
+    .unwrap();
+    let tcp = |vector: &str, action| {
+        let mut body = report(vector, action);
+        body["vector"] = json!(vector);
+        body
+    };
+    send(&w, tcp("syn_flood", "ban")).await;
+    assert_eq!(
+        send(&w, tcp("ack_flood", "ban")).await["status"],
+        "extended"
+    );
+    assert_eq!(
+        send(&w, tcp("syn_flood", "unban")).await["status"],
+        "rule_kept"
+    );
+    w.advance(70);
+    let renewed = &check(&w, 1).await[0];
+    assert_eq!(renewed.vector.as_str(), "syn_flood");
+    assert_eq!(
+        renewed.expires_at - renewed.updated_at,
+        SignedDuration::from_secs(120)
+    );
+    assert_eq!(
+        send(&w, tcp("ack_flood", "unban")).await["status"],
+        "withdrawn"
+    );
+    assert!(!only(&w).await.is_active());
+}
+
+async fn only_admission_logs_dropped_source_ports(db: Db) {
+    let logs = CapturedLogs::default();
+    let _capture = capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let w = World::at(&db, past(70), |_| {});
+    w.state.playbooks.write().await.value = Playbooks::from_yaml(
+        "
+playbooks:
+  - name: reflectors
+    match: {vector: udp_amplification}
+    steps:
+      - ttl_seconds: 120
+        rules: [{match: {src_ports: from_event}, action: discard}]
+",
+    )
+    .unwrap();
+    let mut body = ban("ports");
+    body["vector"] = json!("udp_amplification");
+    body["top_src_ports"] = json!([53, 9999]);
+    send(&w, body).await;
+    let lines = || {
+        logs.text()
+            .matches("reflector-port library dropped")
+            .count()
+    };
+    assert_eq!(lines(), 1, "{}", logs.text());
+    w.advance(70);
+    check(&w, 1).await;
+    assert_eq!(lines(), 1, "{}", logs.text());
 }
 
 async fn the_current_enforced_step_and_inventory_must_still_select_this_rule(db: Db) {
@@ -460,6 +540,8 @@ mod both {
         one_rule_lasts_1900_seconds_with_exactly_31_moves,
         latest_stop_wins_before_lifetime_then_the_shortest_step,
         shared_rule_keeps_its_writer_and_hold_until_the_last_end,
+        an_attack_with_another_vector_renews_and_ends_a_shared_rule,
+        only_admission_logs_dropped_source_ports,
         the_current_enforced_step_and_inventory_must_still_select_this_rule,
         a_service_label_alone_does_not_end_protection,
         a_stored_matching_unban_without_an_end_vetoes_renewal,

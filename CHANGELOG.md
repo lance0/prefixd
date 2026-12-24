@@ -379,6 +379,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **WebSocket frames are in the API description.** `WsMessage` and its incident enums are components on `GET /v1/ws/feed`; the frames themselves are unchanged.
 - **[See which rules end first](docs/reference/api.md#open-attacks).**
   Report details link to the first 20 live rules of an attack and show each
   action and deadline. `GET /v1/events` returns them in `attack.rules`.

@@ -293,6 +293,7 @@ checks everything again: turn held, automation not paused, deadline not passed, 
 pending withdrawal, no deferral, a holder still open, setting on, not safelisted. The
 lifecycle lock also covers inventory and policy: the rule must have the same customer,
 and the enforced playbook must select the same match, action and rate for a holder.
+The holder's attack type may differ from the rule's.
 Adding or renaming a service alone does not stop renewal. A service selector
 still has to match, and ports in the rule still have to agree. The signal
 gate is not asked again.

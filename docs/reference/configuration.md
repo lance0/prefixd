@@ -1149,7 +1149,8 @@ sources:
   and for a webhook adapter without `fields.source_id` and `fields.action`.
 - Adding or renaming an inventory service does not by itself stop renewal.
   The customer must stay the same, and the current playbook must still
-  select the same match (including ports), action and rate.
+  select the same match (including ports), action and rate. The attack type
+  may differ from the one that created the rule.
 - A rule with an old-format scope hash is not renewed.
 - `GET /v1/events/{id}` shows each live rule's `automatic_stop_at` in UTC and
   `renewal_blocked_reason` when renewal is blocked. List pages omit both fields.

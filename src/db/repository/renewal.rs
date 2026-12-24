@@ -123,10 +123,6 @@ impl Repository {
         .into_iter()
         .map(Mitigation::from_row)
         .collect::<Result<Vec<_>>>()?;
-        // Limit server work again after the row waits. The outer deadline
-        // covers the config locks, client decoding and an uncertain COMMIT.
-        db.limit_transaction(&mut tx, RENEWAL_ATTEMPT_MS, RENEWAL_ATTEMPT_MS)
-            .await?;
         let rows = {
             let policy = RenewalPolicy::read(batch.state).await;
             batch.ensure()?;
@@ -163,6 +159,10 @@ impl Repository {
             }
             let ages = settings.timers.open_attack_max_age_seconds;
             batch.ensure()?;
+            // Limit the decision to the time left after the row and config waits.
+            // The outer deadline covers client decoding and an uncertain COMMIT.
+            db.limit_transaction(&mut tx, RENEWAL_ATTEMPT_MS, RENEWAL_ATTEMPT_MS)
+                .await?;
             sqlx::query_as::<_, MitigationRow>(concat!(
                 "/* renewal decision */ WITH timing AS MATERIALIZED (SELECT clock_timestamp() AS t),
                  checked AS (SELECT * FROM unnest($5::uuid[], $6::uuid[], $7::float8[], $8::text[])

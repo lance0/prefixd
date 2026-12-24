@@ -125,7 +125,8 @@ impl<'a> RenewalPolicy<'a> {
         let books = state.playbooks.read().await;
         let sources = state.correlation_config.read().await;
         let inventory = state.inventory.read().await;
-        let engine = PolicyEngine::for_detector(books.value.clone().enforced(), &state.settings);
+        let engine = PolicyEngine::for_detector(books.value.clone().enforced(), &state.settings)
+            .without_dropped_port_log();
         Self {
             settings: &state.settings,
             _books: books,
@@ -136,7 +137,8 @@ impl<'a> RenewalPolicy<'a> {
     }
 
     /// Rebuild the ban, not the triggering event of the rule. The current
-    /// enforced playbook may now choose another match or a different rate.
+    /// enforced playbook may now choose another match or a different rate. The
+    /// vector may differ: admission extends a rule for any ban with its match.
     pub fn step(&self, m: &Mitigation, ban: &AttackEvent) -> Option<u32> {
         if !self.sources.reports_end(&ban.source)
             || !super::same_victim(&m.victim_ip, &ban.victim_ip)
@@ -154,9 +156,6 @@ impl<'a> RenewalPolicy<'a> {
             return None;
         }
         let mut decision = self.engine.evaluate(ban, context.as_ref()).ok()?;
-        if decision.vector != m.vector {
-            return None;
-        }
         apply_default_scope(self.settings, ban, Some(&mut decision)).ok()?;
         let checks = check_candidates(self.settings, ban, &decision);
         decision
