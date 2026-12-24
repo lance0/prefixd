@@ -37,8 +37,8 @@ struct Watch {
     /// them, so a gap between two evaluator steps still breaks a recovery.
     live_since: Instant,
     traffic_since: Instant,
-    /// When new settings met overdue counters. A longer interval can make the
-    /// old progress look current, so only later progress ends that fault.
+    /// When a longer interval met overdue counters. It can make the old
+    /// progress look current, so only later progress ends that fault.
     progress_after: Option<Instant>,
 }
 
@@ -147,10 +147,11 @@ impl Registry {
             if let Some(watch) = self.sources.get_mut(name) {
                 let generation = self.generation;
                 watch.change(now, |watch| {
-                    if matches!(
+                    let is_overdue = matches!(
                         watch.detail("", now, None).traffic,
                         WatchTraffic::Stale | WatchTraffic::Unobserved
-                    ) {
+                    );
+                    if interval > watch.interval && is_overdue {
                         watch.progress_after = Some(now);
                     }
                     watch.interval = interval;

@@ -100,9 +100,9 @@ liveness-only beat clears an existing traffic fault.
 Start the clock on becoming active or enabling a watch, even if no beat
 ever arrives. Show fresh evidence at once, but allow a full interval before
 opening either fault. At the limit a gap is overdue. Changing the interval
-keeps the evidence and applies the new limit. After a fault only a beat, or
-progress, newer than the change ends it: a longer interval alone is no
-recovery. For maintenance remove the interval, and `heartbeat_traffic` with it, or the whole source, and reload.
+keeps the evidence and applies the new limit. If the change comes while a beat
+or progress is overdue, only a newer one ends that fault: a longer interval
+alone is no recovery. For maintenance remove the interval, and `heartbeat_traffic` with it, or the whole source, and reload.
 Restoring the watch starts over. Turning off traffic monitoring retires only
 the traffic check.
 

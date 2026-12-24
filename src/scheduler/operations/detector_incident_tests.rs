@@ -778,6 +778,28 @@ async fn a_longer_interval_is_no_recovery() {
     assert!(rig.open().await.is_none());
 }
 
+/// Every reload applies the settings again. Progress from before one that
+/// changed no interval is as good as any other.
+#[tokio::test(start_paused = true)]
+async fn an_unrelated_reload_does_not_delay_a_traffic_recovery() {
+    let sources = [("fastnetmon", 90, true)];
+    let mut rig = Rig::new(controller(mock(), "pop-a", &sources));
+    rig.beat("fastnetmon", Some(Some(0)));
+    rig.run(18, &[("fastnetmon", None)]).await;
+    assert_eq!(rig.causes().await, [CAUSE_DETECTOR_TRAFFIC_STALE]);
+    rig.run(3, &[("fastnetmon", None)]).await;
+    rig.configure(&sources);
+    // Reported 5 seconds after the reload, made 5 seconds before it.
+    rig.run(1, &[("fastnetmon", Some(Some(10)))]).await;
+    rig.run(11, &[("fastnetmon", None)]).await;
+    assert!(rig.open().await.is_some(), "resolved before the hold");
+    rig.run(1, &[("fastnetmon", None)]).await;
+    assert!(
+        rig.open().await.is_none(),
+        "the reload delayed the recovery"
+    );
+}
+
 /// While the failed source is not known, a check removed during the fault may
 /// have been the failed one.
 #[tokio::test(start_paused = true)]
