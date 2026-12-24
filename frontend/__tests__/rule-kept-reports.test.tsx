@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { Suspense } from "react"
-import { describe, expect, it } from "vitest"
+import { describe, expect, it, onTestFinished } from "vitest"
 import MitigationDetailPage from "@/app/(dashboard)/mitigations/[id]/page"
 import type { Event, Mitigation } from "@/lib/api"
 import { formatBps } from "@/lib/format"
@@ -86,6 +86,10 @@ describe("reports that kept a rule", () => {
     expect(rows[0].querySelector(`time[datetime="${first[0].ingested_at}"]`)).toBeInTheDocument()
     expect(within(rows[0]).getByRole("link", { name: "fastnetmon" })).toHaveAttribute("href", "/events?id=event-1")
 
+    // The address history beside the panel lists the same report first.
+    const beside = document.body.insertBefore(document.createElement("button"), document.body.firstChild)
+    beside.dataset.item = "event-21"
+    onTestFinished(() => beside.remove())
     fireEvent.click(within(section).getByRole("button", { name: "Load more" }))
     await waitFor(() => expect(keptReads()).toHaveLength(2))
     const more = keptReads()[1]

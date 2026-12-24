@@ -1,10 +1,10 @@
 "use client"
 
-import { useState, type ReactNode } from "react"
+import { useRef, useState, type ReactNode } from "react"
 import Link from "next/link"
 import { ChevronDown, CornerDownRight, Crosshair, FileClock, Fingerprint, Gauge, Hash, ListTree, Radar, Route, ScrollText, Tags, UserRound, UsersRound } from "lucide-react"
 import { ConfidenceBar } from "@/components/dashboard/confidence-bar"
-import { CopyButton, elementOf, Fact, Heading, Id, MoreLink, Statement } from "@/components/dashboard/details"
+import { CopyButton, Fact, Heading, Id, MoreLink, Statement } from "@/components/dashboard/details"
 import { ExportEvidence } from "@/components/dashboard/export-evidence"
 import { describeMatch, formatFlowSpecRule } from "@/components/dashboard/flowspec-preview"
 import { useNowView } from "@/components/dashboard/now-provider"
@@ -180,11 +180,13 @@ function KeptReports({ mitigationId }: { mitigationId: string }) {
     { mitigation_id: mitigationId },
   )
   const { rows, error, isStale, readAt, retry, more, loadMore, hasMore, showLatest } = list
+  // The page beside this panel can list the same report.
+  const shown = useRef<HTMLUListElement>(null)
   const loadAndGoOn = async (button: HTMLElement) => {
     const first = await loadMore()
     const { activeElement: focused } = document
 
-    if (first && (focused === button || focused === document.body)) requestAnimationFrame(() => elementOf(first)?.focus({ preventScroll: true }))
+    if (first && (focused === button || focused === document.body)) requestAnimationFrame(() => shown.current?.querySelector<HTMLElement>(`[data-opens="${CSS.escape(first)}"]`)?.focus({ preventScroll: true }))
   }
 
   return (
@@ -196,7 +198,7 @@ function KeptReports({ mitigationId }: { mitigationId: string }) {
           {showLatest ? <Button variant="outline" size="sm" onClick={showLatest} className="mt-3">Show latest reports</Button> : null}
           {rows.length === 0 ? <p className="mt-3 text-muted-foreground">No ban that lists this rule is stored.</p> : (
             <>
-              <ul className="mt-3">
+              <ul ref={shown} className="mt-3">
                 {rows.map((event) => (
                   <li key={event.event_id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-baseline gap-x-3 border-t py-2 first:border-t-0 @max-3xs:grid-cols-1 @max-3xs:gap-y-1">
                     <time dateTime={event.ingested_at} className="text-muted-foreground tabular-nums @max-3xs:col-span-full">{formatTime(event.ingested_at)}</time>
