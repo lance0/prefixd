@@ -20,13 +20,13 @@ export function SectionNav() {
 
   return (
     <nav aria-label={section.label} className={cn("border-b px-4 lg:px-6", many && "max-lg:border-0")}>
-      <div className={cn("mx-auto flex h-11 max-w-7xl gap-5 whitespace-nowrap", many && "max-lg:hidden")}>
+      <div className={cn("mx-auto flex min-h-11 max-w-7xl flex-wrap gap-x-5 whitespace-nowrap", many && "max-lg:hidden")}>
         {pages.map(({ href, label }) => (
           <Link
             key={href}
             href={href}
             aria-current={href === current ? "page" : undefined}
-            className="-mb-px flex items-center border-b-2 border-transparent text-muted-foreground hover:text-foreground aria-[current=page]:border-foreground aria-[current=page]:font-medium aria-[current=page]:text-foreground"
+            className="-mb-px flex min-h-11 items-center border-b-2 border-transparent text-muted-foreground hover:text-foreground aria-[current=page]:border-foreground aria-[current=page]:font-medium aria-[current=page]:text-foreground"
           >
             {label}
           </Link>

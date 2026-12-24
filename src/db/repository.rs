@@ -174,6 +174,8 @@ macro_rules! open_attack_sql {
     };
 }
 
+mod renewal;
+
 pub(super) fn check_active_quota(quota_type: &str, current: u32, max: u32) -> Result<()> {
     check_room(quota_type, current, 1, max)
 }
@@ -631,10 +633,11 @@ macro_rules! automation_control_sql {
 // Lock order in PostgreSQL (ADR 039 section 1). Every transaction that takes
 // more than one of these takes them in this order:
 //   1. `automation_controls`, in POP order: FOR SHARE by detector admission,
-//      detector extension, a paused event and a group that becomes corroborated;
+//      detector extension, attack renewal, a paused event and a group that becomes corroborated;
 //      FOR UPDATE by pause and resume, which take nothing after it but their
 //      audit row.
-//   2. the quota advisory lock: new admissions only.
+//   2. the quota advisory lock for new admissions, or the POP's
+//      speaker_pop_bindings row FOR SHARE for attack renewal.
 //   3. `mitigations`, then `events` or `signal_groups`.
 // Withdrawal, expiry, reconciliation and manual writes never take the first
 // one, so a pause cannot delay them. A lock here never spans a speaker call:
@@ -3226,6 +3229,23 @@ impl RepositoryTrait for Repository {
             fence,
         )
         .await
+    }
+
+    async fn renewal_bans(
+        &self,
+        settings: &crate::config::Settings,
+        _now: Timestamp,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
+    ) -> Result<(Timestamp, Vec<AttackEvent>)> {
+        self.read_renewal_bans(settings, windows, selected).await
+    }
+
+    async fn renew_rules(
+        &self,
+        batch: &crate::domain::RenewalBatch<'_>,
+    ) -> Result<Vec<Mitigation>> {
+        self.write_renewals(batch).await
     }
 
     async fn attacks(

@@ -1,8 +1,8 @@
 //! The controller clock (ADR 036 §8).
 //!
 //! Hold decisions and TTL expiry compare against one injectable clock so tests
-//! drive time explicitly. Operator extension, and a renewal while the selected
-//! playbook waits, are the named exceptions: their database writes keep
+//! drive time explicitly. Operator extension, open-attack renewal and renewal
+//! while the selected playbook waits are exceptions: their database writes keep
 //! `clock_timestamp()` so a rule that expired while its row lock was awaited is
 //! not revived.
 

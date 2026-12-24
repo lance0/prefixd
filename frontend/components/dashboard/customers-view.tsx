@@ -155,7 +155,7 @@ function Loaded({ data, header, canReload, onRetry }: LoadedProps) {
             </div>
           ) : null}
           <p className="border-t px-4 py-3 text-pretty text-muted-foreground">
-            The list is the file <span className="font-mono text-[13px]">inventory.yaml</span>, loaded <time dateTime={data.loaded_at}>{formatMoment(data.loaded_at)}</time>. Change it there, then {canReload ? "press Reload" : "an admin reloads it here"}. Only the log of the controller names keys in it that it does not know.
+            The list is the file <span className="font-mono text-[0.8125rem]">inventory.yaml</span>, loaded <time dateTime={data.loaded_at}>{formatMoment(data.loaded_at)}</time>. Change it there, then {canReload ? "press Reload" : "an admin reloads it here"}. Only the log of the controller names keys in it that it does not know.
           </p>
         </Card>
       )}
@@ -167,7 +167,7 @@ function Loaded({ data, header, canReload, onRetry }: LoadedProps) {
 function OwnerAnswer({ isOld, text, asked, owner, onSelect }: { isOld: boolean; text: string; asked: Network; owner: Owner; onSelect: (id: string) => void }) {
   const safelist = useSafelist()
   const isHost = asked.length === widthOf(asked)
-  const address = <span className="font-mono text-[13px] wrap-anywhere">{text}</span>
+  const address = <span className="font-mono text-[0.8125rem] wrap-anywhere">{text}</span>
   const protection = safelist.data && !safelist.isOld ? protectionOf(safelist.data, asked) : null
   const open = ({ customer_id: id, name }: ConfigCustomer) => <button type="button" data-opens={id} onClick={() => onSelect(id)} className={LINK}>{name}</button>
 
@@ -180,7 +180,7 @@ function OwnerAnswer({ isOld, text, asked, owner, onSelect }: { isOld: boolean; 
           rest={(
             <>
               {owner.service ? <>Service {owner.service.name}{owner.asset?.role ? `, listed as ${owner.asset.role}` : ""}.</> : isHost ? "No service lists it." : "Services have single addresses, so a network has none."}
-              {owner.prefix ? <> It is in <span className="font-mono text-[13px] whitespace-nowrap">{owner.prefix}</span>.</> : " No prefix of the customer has it, only the service."}
+              {owner.prefix ? <> It is in <span className="font-mono text-[0.8125rem] inline-block wrap-anywhere">{owner.prefix}</span>.</> : " No prefix of the customer has it, only the service."}
               {owner.others.length > 0 ? <> {owner.others.map(({ name }) => name).join(", ")} {owner.others.length === 1 ? "has" : "have"} a prefix with it too, but {owner.service ? "the one with the service" : "the first one in the file"} counts.</> : null}
             </>
           )}
@@ -200,7 +200,7 @@ function OwnerAnswer({ isOld, text, asked, owner, onSelect }: { isOld: boolean; 
       )}
       {isOld ? <OldAnswer /> : null}
       {protection && protection.kind !== "none" ? (
-        <p className="pl-6.5 text-pretty">{protection.kind === "all" ? "It is a protected address" : "A part of it is protected"} (<Link href={`/admin?tab=safelist&q=${encodeURIComponent(text)}`} className={cn("font-mono text-[13px] whitespace-nowrap", LINK)}>{protection.entries[0].prefix}</Link>{protection.entries.length > 1 ? ` and ${number(protection.entries.length - 1)} more` : ""}), so {protection.kind === "all" ? "it gets no new rule at all" : "there is no new rule for all of it"}.</p>
+        <p className="pl-6.5 text-pretty">{protection.kind === "all" ? "It is a protected address" : "A part of it is protected"} (<Link href={`/admin?tab=safelist&q=${encodeURIComponent(text)}`} className={cn("font-mono text-[0.8125rem] inline-block wrap-anywhere", LINK)}>{protection.entries[0].prefix}</Link>{protection.entries.length > 1 ? ` and ${number(protection.entries.length - 1)} more` : ""}), so {protection.kind === "all" ? "it gets no new rule at all" : "there is no new rule for all of it"}.</p>
       ) : protection ? null : <p className="pl-6.5 text-muted-foreground">Whether it is a protected address is not known{safelist.isLoading ? " yet" : ""}.</p>}
       {isHost ? <AnswerLinks><Link href={addressHref(text.split("/")[0]) ?? ""} className={LINK}>History of this address</Link></AnswerLinks> : null}
     </>
@@ -210,7 +210,7 @@ function OwnerAnswer({ isOld, text, asked, owner, onSelect }: { isOld: boolean; 
 function prefixWords(prefixes: string[]) {
   if (prefixes.length === 0) return <span className="font-medium text-warning">No prefix</span>
 
-  return <><span className="font-mono text-[13px]">{prefixes[0]}</span>{prefixes.length > 1 ? <span className="text-muted-foreground"> and {number(prefixes.length - 1)} more</span> : null}</>
+  return <><span className="font-mono text-[0.8125rem]">{prefixes[0]}</span>{prefixes.length > 1 ? <span className="text-muted-foreground"> and {number(prefixes.length - 1)} more</span> : null}</>
 }
 
 interface CustomerRowsProps {
@@ -239,7 +239,7 @@ function CustomerRows({ rows, facts: { rules, reports, span, isLoading }, select
             // Nothing stops the file from having one ID twice.
             <ItemRow key={`${id} ${index}`} id={id} columns={COLUMNS} isSelected={selected === id} onSelect={onSelect} name={<Name>{name}</Name>} below={<Name>{id}</Name>}>
               <span className={cn("flex items-center gap-2 tabular-nums @2xl:order-2", !own && "text-muted-foreground")}>{own ? <StatusDot tone={own[0].tone} /> : null}<span className="sr-only">Active rules: </span>{count === "None" ? <><span className="@2xl:hidden">No rules</span><span className="@max-2xl:hidden">None</span></> : count}</span>
-              <span className="truncate @max-2xl:col-span-2 @max-2xl:text-[13px] @2xl:order-1"><span className="sr-only">Prefixes: </span>{prefixWords(prefixes)}</span>
+              <span className="truncate @max-2xl:col-span-full @max-2xl:text-[0.8125rem] @2xl:order-1"><span className="sr-only">Prefixes: </span>{prefixWords(prefixes)}</span>
               <span className={cn("truncate @max-2xl:hidden @2xl:order-3", !last && "text-muted-foreground")}><span className="sr-only">Last report: </span>{last ? <Ago at={last.ingested_at} /> : none}</span>
             </ItemRow>
           )

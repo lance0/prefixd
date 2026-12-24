@@ -35,7 +35,7 @@ const noSchema = {
   "dashboard-only model": [
     "JsonValue", "WithdrawalTargetState", "WithdrawalRead", "WithdrawalResult", "EventDirection",
     "ReloadConfigOptions", "ReloadStatus", "AddSafelistOptions", "BulkWithdrawEvent", "EventQuery",
-    "AuditQuery", "UpdatePlaybooksOptions", "Operator",
+    "AuditQuery", "UpdatePlaybooksOptions", "Operator", "ConnectionState",
   ],
   "parsed from untyped settings": ["VpnScopePolicies", "VpnScopePolicy"],
   "nested in a mapped type or schema": ["AuditDetails"],
@@ -172,9 +172,10 @@ function buildGenerated(requestMode) {
   }
   return { source, anySites: [...anySites] };
 }
+const sourceFiles = ["lib/api.ts", "lib/auth.ts", "hooks/use-websocket-types.ts"];
 function exportedTypes() {
-  return ["api.ts", "auth.ts"].flatMap((file) => {
-    const source = readFileSync(join(FRONTEND, "lib", file), "utf8");
+  return sourceFiles.flatMap((file) => {
+    const source = readFileSync(join(FRONTEND, file), "utf8");
     return [...source.matchAll(/^export\s+(?:interface|type)\s+([A-Za-z_$][\w$]*)/gm)]
       .map((match) => ({ file, name: match[1] }));
   });
@@ -238,9 +239,9 @@ const dashboardType = (type) => {
   const fields = ignoredFields.get(type.name);
   return fields ? `Omit<${type.name}, ${fields.map((field) => JSON.stringify(field)).join(" | ")}>` : type.name;
 };
-const imports = ["api.ts", "auth.ts"].flatMap((file) => {
+const imports = sourceFiles.flatMap((file) => {
   const names = compared.flatMap((type) => type.file === file ? [type.name] : []);
-  return names.length ? [`import type { ${names.join(", ")} } from "../lib/${file.replace(/\.ts$/, "")}";`] : [];
+  return names.length ? [`import type { ${names.join(", ")} } from "../${file.replace(/\.ts$/, "")}";`] : [];
 });
 const checkLines = [
   'import type * as Api from "./api-types";', 'import type * as RequestApi from "./api-request-types";', ...imports,

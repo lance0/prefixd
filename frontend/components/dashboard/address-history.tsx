@@ -184,8 +184,8 @@ function AddressForm({ address, onLookUp }: { address: string; onLookUp: (addres
 
   return (
     // The key puts the address back after Back.
-    <form key={address} onSubmit={submit} className="col-span-2 flex gap-2 sm:w-88">
-      <div className="relative min-w-0 flex-1">
+    <form key={address} onSubmit={submit} className="col-span-full flex gap-2 @max-3xs:flex-wrap sm:w-88">
+      <div className="relative min-w-0 flex-1 @max-3xs:basis-full">
         <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
         <Input name="ip" aria-label="IP address" placeholder="203.0.113.10" defaultValue={address} maxLength={64} spellCheck={false} autoComplete="off" autoCapitalize="none" className="pl-9 font-mono" />
       </div>

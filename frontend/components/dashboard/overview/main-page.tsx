@@ -69,7 +69,7 @@ function Loading({ view }: { view: View }) {
   return (
     <div aria-hidden="true" className="grid gap-4">
       {view === "live" ? <Skeleton className="h-83" /> : null}
-      <div className="grid grid-cols-2 gap-3 md:gap-4 @2xl:grid-cols-4"><Skeleton className={card} /><Skeleton className={card} /><Skeleton className={card} /><Skeleton className={card} /></div>
+      <div className="grid grid-cols-2 gap-3 md:gap-4 @max-3xs:grid-cols-1 @2xl:grid-cols-4"><Skeleton className={card} /><Skeleton className={card} /><Skeleton className={card} /><Skeleton className={card} /></div>
       {view === "live" ? null : <Skeleton className="h-88" />}
       <Skeleton className="h-74" />
     </div>

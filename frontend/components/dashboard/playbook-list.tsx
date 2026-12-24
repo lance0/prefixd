@@ -156,7 +156,7 @@ function PlaybookRows({ playbooks, keys, ids, selected, onSelect, editing, below
               <span className="flex min-w-0 items-center gap-2.5 text-muted-foreground @max-2xl:hidden">
                 <ArrowRight aria-hidden="true" className="size-3.5 shrink-0" /><span className={cn("truncate", !isObserving && "text-foreground")}>{then}</span>
               </span>
-              <Name className="font-mono text-[13px] text-muted-foreground @max-4xl:hidden">{name}</Name>
+              <Name className="font-mono text-[0.8125rem] text-muted-foreground @max-4xl:hidden">{name}</Name>
               <Mode isObserving={isObserving} className="@max-2xl:hidden" />
             </div>
             {below?.(index)}

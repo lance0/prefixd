@@ -71,13 +71,13 @@ function Decision({ mitigation, level }: PartProps) {
       <p className="wrap-anywhere">{decisionReason(mitigation)}</p>
       {selection ? (
         <dl>
-          <Fact icon={ListTree} label="Step">{selection.step_index + 1}{selection.rule_index === null ? null : `, rule ${selection.rule_index + 1}`}<span className="block text-muted-foreground">Of the playbook <span className="font-mono text-[13px]">{selection.playbook}</span></span></Fact>
+          <Fact icon={ListTree} label="Step">{selection.step_index + 1}{selection.rule_index === null ? null : `, rule ${selection.rule_index + 1}`}<span className="block text-muted-foreground">Of the playbook <span className="font-mono text-[0.8125rem]">{selection.playbook}</span></span></Fact>
           {selection.fallback_reason ? <Fact icon={CornerDownRight} label="Fallback">{FALLBACK[selection.fallback_reason]}</Fact> : null}
           {evidence ? (
             <>
               <Fact icon={UsersRound} label="Needed">
                 {evidence.min_sources === 1 ? "One detector" : `${evidence.min_sources} detectors`} and {formatConfidence(evidence.confidence_threshold)} confidence
-                <span className="block text-muted-foreground">{evidence.gate_playbook === null ? "As set for all detectors" : <>Set for <span className="font-mono text-[13px]">{evidence.gate_playbook}</span></>}</span>
+                <span className="block text-muted-foreground">{evidence.gate_playbook === null ? "As set for all detectors" : <>Set for <span className="font-mono text-[0.8125rem]">{evidence.gate_playbook}</span></>}</span>
               </Fact>
               <Fact icon={Radar} label="Detectors">{evidence.contributing_sources.join(", ")}{others > 0 ? <span className="whitespace-nowrap text-muted-foreground"> and {others} more</span> : null}</Fact>
               <Fact icon={Gauge} label="Confidence"><ConfidenceBar value={evidence.derived_confidence} /></Fact>
@@ -104,9 +104,9 @@ function BlackholeRoute({ mitigation, level }: PartProps) {
         rest="This is the route that prefixd saved. Whether a router drops the traffic depends on its blackhole policy, and nobody checks that here."
       />
       <dl className="mt-2">
-        <Fact icon={Crosshair} label="Prefix"><span className="font-mono text-[13px]">{mitigation.dst_prefix}</span></Fact>
-        <Fact icon={Route} label="Next hop"><span className="font-mono text-[13px]">{route?.next_hop ?? "Not known"}</span></Fact>
-        <Fact icon={Tags} label="Communities"><span className="font-mono text-[13px]">{route ? [...route.communities, ...route.large_communities].join(" ") || "None" : "Not known"}</span></Fact>
+        <Fact icon={Crosshair} label="Prefix"><span className="font-mono text-[0.8125rem]">{mitigation.dst_prefix}</span></Fact>
+        <Fact icon={Route} label="Next hop"><span className="font-mono text-[0.8125rem]">{route?.next_hop ?? "Not known"}</span></Fact>
+        <Fact icon={Tags} label="Communities"><span className="font-mono text-[0.8125rem]">{route ? [...route.communities, ...route.large_communities].join(" ") || "None" : "Not known"}</span></Fact>
       </dl>
     </section>
   )
@@ -119,7 +119,7 @@ function FlowSpecText({ mitigation, level }: PartProps) {
   return (
     <section aria-label="The rule in full">
       <Heading level={level}>The rule in full</Heading>
-      <p className="mb-2 text-pretty wrap-anywhere">{describeMatch(mitigation)} to <span className="font-mono text-[13px]">{mitigation.victim_ip}</span></p>
+      <p className="mb-2 text-pretty wrap-anywhere">{describeMatch(mitigation)} to <span className="font-mono text-[0.8125rem]">{mitigation.victim_ip}</span></p>
       <p className="flex items-start gap-1 rounded-lg bg-muted/50 p-3">
         <code className="min-w-0 flex-1 font-mono text-xs leading-5 wrap-anywhere">{text}</code>
         <CopyButton text={text} label="Copy the rule" />

@@ -8,8 +8,8 @@ writes its states under `TMPDIR`. `JOBS` sets how many controls run at once (4),
 and `SHOW_TRACES=1` prints the trace of each expected failure.
 
 [The model](OpenAttacks.tla) checks the design of
-[ADR 045](../../docs/adr/045-open-attacks.md), sections 3 to 6, before renewal is
-built. It does not prove the code. [The runner](check.sh) varies the
+[ADR 045](../../docs/adr/045-open-attacks.md), sections 3 to 6, including
+renewal. It does not prove the code. [The runner](check.sh) varies the
 [base settings](OpenAttacks.cfg). The design must satisfy every property. Then
 each guard is removed once, and the named property must fail. The runner also
 fails if an action is never reached, if a guard has no control, or if a control
@@ -75,6 +75,9 @@ The runner requires a trace for each, so this list cannot go stale unnoticed.
   after the end. Every later renewal sees the end (`NotAfterEnd`). An unban that
   selects the rule waits for its lock. The end is therefore one that does not touch the
   rule: here the unban of a source that holds the rule of another, or a safelist entry.
+  A reload, a playbook save, an inventory change, turning the setting off or a local
+  safelist entry can also land after that COMMIT, so the rule keeps at most one old
+  TTL; a pause waits for the renewal.
 - **`UnbanFindsAll`.** The COMMIT that creates the rule of a ban is still in flight when
   the unban of that ban decides. The rule appears afterward and ends at its deadline.
   Its attack has ended, so it is never renewed.
@@ -197,7 +200,7 @@ Some guards protect less than their names suggest:
 | `UnbanRead`, `UnbanAgain`, `UnbanCommit` | [`begin_unban_plan`](../../src/db/repository.rs) with the order of section 6: read, lock the ID and the rules, read again, then start over or decide |
 | `Replay` | `read_unban_replay` with the three sets of the ADR |
 | `PersonWithdraws`, `SafelistRead`, `SafelistAdd`, `SafelistRemove`, `Pause`, `Resume` | Requests of a person. A withdrawal decides once which attacks it ends. A safelist entry starts with what its statement can see and commits later. The entry and a pause do not wait for this controller's lifecycle lock |
-| `SettingOff`, `SettingOn`, `PolicyChange` | A saved setting, without the lifecycle lock, and a change of inventory or playbook, with it. A source that is off has no open attack, so only turning it on adds ends |
+| `SettingOff`, `SettingOn`, `PolicyChange` | A saved setting and a change of inventory or playbook. `PolicyChange` requires the lifecycle lock to be free. A dashboard save does not take that lock. In the controller, renewal rereads policy after the waits and holds its read guards through the decision. A source that is off has no open attack, so only turning it on adds ends |
 | `RenewRead`, `RenewCommit` | Renewal in section 5: select a rule, wait for its locks, check everything again, write. Its COMMIT is known, or lands late or never |
 | `Restart`, `StaleRenewal` | The process stops at any step and starts with the same or edited files. A waiting renewal can survive in a process that lost its [turn](../../docs/adr/042-controller-fence.md) |
 | `Upgraded` | The release with renewal replaces the one without it |
@@ -293,6 +296,11 @@ The model cannot check these. They add to the bars of slice 2 in the ADR.
 - A renewal writes the deadline and `updated_at` together, without a speaker call or an
   audit entry. Tests cover a late COMMIT against a waiting expiry, and an unknown lease
   bound.
+- Renewal runs independently of expiry. Selection takes no lifecycle lock.
+  A nonempty selection queues for the lock, then rereads the selected rules
+  before committing in batches. Each check, successful or not, is followed by
+  a one-second pause. A busy row skipped by `FOR UPDATE SKIP LOCKED` can be
+  selected again on the next check.
 
 ### Measured runs
 

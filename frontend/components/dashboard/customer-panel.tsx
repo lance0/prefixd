@@ -15,7 +15,7 @@ import { actionWords, vectorName } from "@/lib/rule-row"
 
 const number = (value: number) => value.toLocaleString("en-US")
 
-const TARGET = "min-w-0 rounded-sm font-mono text-[13px] underline-offset-4 wrap-anywhere hover:underline"
+const TARGET = "min-w-0 rounded-sm font-mono text-[0.8125rem] underline-offset-4 wrap-anywhere hover:underline"
 
 function Rules({ id, facts: { rules, isLoading } }: { id: string; facts: CustomerFacts }) {
   const { data, isOld } = useDiversions()
@@ -28,10 +28,10 @@ function Rules({ id, facts: { rules, isLoading } }: { id: string; facts: Custome
       {!rules ? <p className="text-muted-foreground">{isLoading ? "Reading the rules…" : "Not known now, because the rules could not be read."}</p> : own.length === 0 ? <p className="text-muted-foreground">None right now.</p> : (
         <Several all={own} what="rules">
           {(row) => (
-            <li key={row.id} className="grid grid-cols-[1fr_auto] items-baseline gap-x-3 py-1">
+            <li key={row.id} className="grid grid-cols-[1fr_auto] items-baseline gap-x-3 py-1 @max-3xs:grid-cols-1">
               <span className="flex min-w-0 items-baseline gap-2"><StatusDot tone={row.tone} className="self-center" /><Link href={`/mitigations/${row.id}`} className={TARGET}>{row.address}</Link></span>
-              <RuleEnd row={row} />
-              <span className="col-span-2 pl-4 text-muted-foreground"><StatusWord row={row} /> · {actionWords(row.mitigation)} · {vectorName(row.mitigation.vector)}</span>
+              <span className="@max-3xs:pl-4"><RuleEnd row={row} /></span>
+              <span className="col-span-full pl-4 text-muted-foreground"><StatusWord row={row} /> · {actionWords(row.mitigation)} · {vectorName(row.mitigation.vector)}</span>
             </li>
           )}
         </Several>
@@ -57,14 +57,14 @@ function Reports({ id, facts: { reports, isCut, span, isLoading } }: { id: strin
               const [report] = all
 
               return (
-                <li key={report.event_id} className="grid grid-cols-[1fr_auto] items-baseline gap-x-3 py-1">
+                <li key={report.event_id} className="grid grid-cols-[1fr_auto] items-baseline gap-x-3 py-1 @max-3xs:grid-cols-1">
                   <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
                     <Link href={`/events?id=${encodeURIComponent(report.event_id)}`} className={TARGET}>{report.victim_ip}</Link>
                     {all.length > 1 ? <Link href={addressHref(report.victim_ip) ?? ""} title="History of this address" className="rounded-sm text-muted-foreground underline-offset-4 hover:underline">{number(all.length)} reports</Link> : null}
                   </span>
-                  <span className="text-right text-muted-foreground"><Ago at={report.ingested_at} /></span>
+                  <span className="text-right text-muted-foreground @max-3xs:text-left"><Ago at={report.ingested_at} /></span>
                   <span className="min-w-0 text-muted-foreground"><ReportState event={report} className="inline-flex" /></span>
-                  <span className="text-right text-muted-foreground"><ReportRate event={report} /></span>
+                  <span className="text-right text-muted-foreground @max-3xs:text-left"><ReportRate event={report} /></span>
                 </li>
               )
             }}
@@ -90,11 +90,11 @@ function Services({ services }: { services: ConfigService[] }) {
       <Several all={services} first={8} what="services">
         {(service, index) => (
           <li key={`${service.service_id} ${index}`} className="border-t py-2.5 first:border-t-0 first:pt-1">
-            <p className="flex items-baseline justify-between gap-3"><span className="min-w-0 wrap-anywhere">{service.name}</span><span className="shrink-0 font-mono text-xs text-muted-foreground">{service.service_id}</span></p>
+            <p className="flex items-baseline justify-between gap-x-3 @max-3xs:flex-wrap"><span className="min-w-0 wrap-anywhere">{service.name}</span><span className="shrink-0 font-mono text-xs text-muted-foreground">{service.service_id}</span></p>
             <p className="text-pretty text-muted-foreground">{portWords(service)}</p>
             {service.assets.length === 0 ? <p className="text-muted-foreground">No address</p> : (
               <div className="mt-1.5"><Several all={service.assets} what="addresses">
-                {({ ip, role }, place) => <li key={`${ip} ${place}`} className="flex items-baseline justify-between gap-3 py-0.5"><Link href={addressHref(ip) ?? ""} title="History of this address" className={TARGET}>{ip}</Link><span className="shrink-0 text-muted-foreground">{role}</span></li>}
+                {({ ip, role }, place) => <li key={`${ip} ${place}`} className="flex items-baseline justify-between gap-x-3 py-0.5 @max-3xs:flex-wrap"><Link href={addressHref(ip) ?? ""} title="History of this address" className={TARGET}>{ip}</Link><span className="shrink-0 text-muted-foreground">{role}</span></li>}
               </Several></div>
             )}
           </li>
@@ -139,7 +139,7 @@ export function CustomerPanel({ customer: { customer_id: id, name, prefixes, ser
       {prefixes.length > 0 ? (
         <section aria-label="Prefixes">
           <Heading aside={prefixes.length > 1 ? number(prefixes.length) : null}>Prefixes</Heading>
-          <Several all={prefixes} first={8} what="prefixes">{(prefix, index) => <li key={`${prefix} ${index}`} className="py-0.5 font-mono text-[13px] wrap-anywhere">{prefix}</li>}</Several>
+          <Several all={prefixes} first={8} what="prefixes">{(prefix, index) => <li key={`${prefix} ${index}`} className="py-0.5 font-mono text-[0.8125rem] wrap-anywhere">{prefix}</li>}</Several>
         </section>
       ) : null}
       <Services services={services} />

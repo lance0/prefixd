@@ -33,7 +33,7 @@ export function ViewSwitch() {
   return (
     <nav aria-label="View" className="flex rounded-lg bg-muted p-[3px]">
       {VIEWS.map(({ view, page, href }) => (
-        <Link key={view} href={href} replace scroll={false} aria-current={view === current ? "page" : undefined} className="flex h-7 items-center rounded-md px-3 max-[23rem]:px-2 font-medium text-muted-foreground hover:text-foreground aria-[current]:bg-background aria-[current]:text-foreground aria-[current]:shadow-xs max-md:h-9 dark:aria-[current]:bg-foreground/12">
+        <Link key={view} href={href} replace scroll={false} aria-current={view === current ? "page" : undefined} className="flex h-7 items-center rounded-md px-3 @max-[23rem]/bar:px-2 font-medium text-muted-foreground hover:text-foreground aria-[current]:bg-background aria-[current]:text-foreground aria-[current]:shadow-xs max-md:h-9 dark:aria-[current]:bg-foreground/12">
           {page.label}
         </Link>
       ))}

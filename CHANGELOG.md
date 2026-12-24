@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
+- **Review sources with [`reports_end: true`](docs/reference/configuration.md#open-attacks).**
+  An open attack can now keep a live detector FlowSpec rule past its initial TTL.
+  Enable this only for sources that reliably send an end.
 - **[Check playbook TTLs for sources that report ends](docs/how-to/upgrading.md#check-playbook-ttls-for-open-attacks).**
   Startup now refuses a reachable first `police` or `discard` step longer
   than the maximum attack age for that action, even with correlation off.
@@ -381,6 +384,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   record has a folded **Reports that kept this rule** list with time, source
   and reported rate, read only when opened. Unbans, duplicates and refused
   bans never match.
+- **WebSocket frames are in the API description.** `WsMessage` and its incident enums are components on `GET /v1/ws/feed`; the frames themselves are unchanged.
 - **[See which rules end first](docs/reference/api.md#open-attacks).**
   Report details link to the first 20 live rules of an attack and show each
   action and deadline. `GET /v1/events` returns them in `attack.rules`.
@@ -414,8 +418,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ends it. The Reports page and `GET /v1/events` show open attacks and whether
   their rules are live, `prefixd_open_attacks` counts them, and the new
   `attack.unprotected` alert names those without a rule. New installs have the
-  setting for `fastnetmon` and `alertmanager`; upgrades leave it off. This
-  version only shows and alerts. It does not keep a rule alive past its TTL.
+  setting for `fastnetmon` and `alertmanager`; upgrades leave it off. The
+  controller renews qualifying FlowSpec rules at half TTL and counts confirmed
+  renewals and failed passes separately.
 - **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
   `prefixdctl inventory import netbox` previews tagged customers, prefixes,
   services and assets. `--output` publishes the file. Timers can reload
@@ -1185,6 +1190,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Large text fits on a phone.** With text at 200% on a 390-pixel screen, no
+  page of the main menu scrolls sideways any more. The header, the History
+  tabs, filters, cards and "What is proven" wrap instead of being cut off.
+  Addresses and the other text with a fixed size now follow the text size of
+  the browser too.
 - **An empty detector event ID no longer makes later attacks look like
   duplicates.** An event ID that is empty or only whitespace is stored as no ID
   on every ingest route, so each delivery counts as new and gets its own rule.

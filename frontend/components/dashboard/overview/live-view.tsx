@@ -67,13 +67,13 @@ const AttackCard = memo(function AttackCard({ attack, rule, rulesAreKnown, isRul
 
   return (
     <li className={cn("relative flex animate-[appear_200ms_ease-out] flex-col rounded-xl bg-card ring-1 ring-foreground/10 hover:ring-foreground/25 motion-reduce:animate-none", isSelected && "ring-2 ring-foreground/40")}>
-      <div className="flex items-center gap-2 px-3.5 pt-3">
+      <div className="flex items-center gap-2 px-3.5 pt-3 @max-3xs:flex-wrap">
         <span aria-hidden="true" className="size-2 shrink-0 rounded-[3px]" style={{ background: color }} />
         {/* The whole card opens the details. */}
         <button type="button" data-item={id} aria-current={isSelected || undefined} onClick={() => onSelect(id)} className="outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-ring"><Address>{attack.address}</Address></button>
-        <span className="ml-auto truncate text-xs text-muted-foreground">{vectorName(attack.vector)}</span>
+        <span className="ml-auto truncate text-xs text-muted-foreground @max-3xs:ml-4">{vectorName(attack.vector)}</span>
       </div>
-      <div className="flex h-12 items-center justify-between gap-4 px-3.5">
+      <div className="flex min-h-12 items-center justify-between gap-x-4 px-3.5 @max-3xs:flex-wrap">
         <p className="shrink-0 text-xl font-semibold tracking-tight">
           {bps > 0
             ? <BigRate bps={bps} unitClassName="text-sm" />
@@ -81,7 +81,7 @@ const AttackCard = memo(function AttackCard({ attack, rule, rulesAreKnown, isRul
         </p>
         {attack.peak === null ? <span className="text-xs text-muted-foreground">{place}</span> : <Spark attack={attack} color={color} className="h-7 w-full max-w-48 min-w-12" />}
       </div>
-      <div className="flex h-9 items-center gap-2 border-t px-3.5 text-[13px]">
+      <div className="flex min-h-9 items-center gap-2 border-t px-3.5 text-[0.8125rem] @max-3xs:py-2">
         {rule ? (
           <>
             {rule.tone === "ok" ? <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0 text-success" /> : <StatusIcon tone={rule.tone} className="size-3.5" />}
@@ -182,13 +182,13 @@ const LaneLine = memo(function LaneLine({ lane: { shown, rows }, start, end, isS
   const isLive = shown.state.group !== "ended"
 
   return (
-    <li onClick={() => onSelect(shown.id)} className={cn("grid cursor-pointer grid-cols-[1fr_auto] items-center gap-x-6 gap-y-2 border-t px-2 py-2.5 hover:bg-foreground/3 @2xl:h-13 @2xl:py-0", GRID, isSelected && "bg-foreground/5")}>
+    <li onClick={() => onSelect(shown.id)} className={cn("grid cursor-pointer grid-cols-[1fr_auto] items-center gap-x-6 gap-y-2 border-t px-2 py-2.5 hover:bg-foreground/3 @max-3xs:grid-cols-1 @2xl:h-13 @2xl:py-0", GRID, isSelected && "bg-foreground/5")}>
       <div className="min-w-0">
         <span className="flex items-center gap-2"><StatusDot tone={shown.tone} /><button type="button" data-item={shown.id} aria-current={isSelected || undefined} className="rounded-sm"><Address className={isLive ? "" : "font-normal text-muted-foreground"}>{shown.address}</Address></button></span>
         <span className="block truncate pl-4 text-xs text-muted-foreground">{actionWords(shown.mitigation)} {matchWords(shown.mitigation)}</span>
       </div>
-      <LaneBars rows={rows} start={start} end={end} className="@max-2xl:order-last @max-2xl:col-span-2 @max-2xl:h-4" />
-      <div className="text-right whitespace-nowrap">
+      <LaneBars rows={rows} start={start} end={end} className="@max-2xl:order-last @max-2xl:col-span-full @max-2xl:h-4" />
+      <div className="text-right whitespace-nowrap @max-3xs:pl-4 @max-3xs:text-left">
         {!isLive ? <span className="text-muted-foreground">Ended <Ago at={shown.end} /></span> : shown.tone === "ok" ? <RuleEnd row={shown} /> : <StatusWord row={shown} />}
       </div>
     </li>
