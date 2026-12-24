@@ -6215,9 +6215,10 @@ WebSocket: ws://localhost/v1/ws/feed
 ```
 
 Requires a session cookie unless authentication is disabled (`none`). A client
-certificate alone does not authenticate the WebSocket upgrade. Each text frame
-is one JSON object shaped by `WsMessage` in `/openapi.json`, with `type`
-selecting the variant.
+certificate alone does not authenticate the WebSocket upgrade. Without a session
+the upgrade answers `401`; if the session cannot be looked up it answers `503`,
+and the client can try again. Each text frame is one JSON object shaped by
+`WsMessage` in `/openapi.json`, with `type` selecting the variant.
 
 **Message Types:**
 

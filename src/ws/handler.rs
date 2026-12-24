@@ -29,7 +29,8 @@ use crate::config::AuthMode;
         (
             status = 401,
             description = "Not authenticated; a signed-in session is required unless authentication is disabled"
-        )
+        ),
+        (status = 503, description = "Session lookup unavailable")
     )
 )]
 pub async fn ws_handler(

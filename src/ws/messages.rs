@@ -296,7 +296,7 @@ mod tests {
             .map(String::as_str)
             .collect();
         responses.sort_unstable();
-        assert_eq!(responses, ["101", "401"]);
+        assert_eq!(responses, ["101", "401", "503"]);
         assert!(
             feed["responses"]["101"]["description"]
                 .as_str()

@@ -1402,7 +1402,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((checked, exceptional), (378, 44));
+        assert_eq!((checked, exceptional), (379, 44));
 
         let mut dual = vec![
             ("get", "/v1/automation", "503"),
