@@ -142,7 +142,8 @@ export function seenInSpeaker(mitigation: Mitigation, context: RuleStateContext)
   const isUnsupported = mitigation.export_evidence?.status === "unsupported"
 
   // A blackhole is in no list of the speaker, only in the export read, which is from before then.
-  return mitigation.action_type === "blackhole" && mitigation.pop === controllerPop && !isUnsupported && speakerIsSilent(context) ? "unknown" : seen
+  // Which location answers is not known after a failed health read, and that makes the export read no newer.
+  return mitigation.action_type === "blackhole" && (!controllerPop || mitigation.pop === controllerPop) && !isUnsupported && speakerIsSilent(context) ? "unknown" : seen
 }
 
 type NotChecked = { id: "unsupported" | "other_location" | "blackhole"; why: string }
