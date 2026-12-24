@@ -33,9 +33,24 @@ pub(crate) struct DisallowedPorts {
     pub ports: Vec<u16>,
 }
 
+#[allow(
+    dead_code,
+    reason = "documentation-only schema enum for hand-built string fields"
+)]
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MatchResult {
+    Observing,
+    Failed,
+    Selected,
+    Shadowed,
+    NotReached,
+}
+
 #[derive(serde::Serialize, utoipa::ToSchema)]
 struct MatchEntry {
     playbook: String,
+    #[schema(value_type = MatchResult)]
     result: &'static str,
     failure: Option<&'static str>,
     /// One-based position in file order.

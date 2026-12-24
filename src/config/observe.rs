@@ -23,6 +23,7 @@ pub enum PlaybookMode {
 pub struct Takeover {
     pub playbook: String,
     /// `police`, `discard` or `blackhole`: the strongest action of its first step.
+    #[schema(value_type = PlaybookAction)]
     pub action: &'static str,
 }
 
