@@ -86,6 +86,20 @@ pub(crate) static RUSTBGPD_READ_ABORTS: Lazy<CounterVec> = Lazy::new(|| {
 });
 
 // Event metrics
+pub static ATTACK_RULES_RENEWED: Lazy<Counter> = Lazy::new(|| {
+    register_counter!(
+        "prefixd_attack_rules_renewed_total",
+        "Rule deadlines moved by acknowledged open attack renewals"
+    )
+    .unwrap()
+});
+pub static ATTACK_RENEWAL_FAILURES: Lazy<Counter> = Lazy::new(|| {
+    register_counter!(
+        "prefixd_attack_renewal_failures_total",
+        "Failed open attack renewal passes, including unknown commit outcomes"
+    )
+    .unwrap()
+});
 pub static ATTACK_ALREADY_ENDED: Lazy<Counter> = Lazy::new(|| {
     register_counter!(
         "prefixd_attack_already_ended_total",
@@ -1162,6 +1176,8 @@ pub fn init_metrics(pop: &str) {
     }
     Lazy::force(&BLACKHOLE_EXPORT_READ_ERRORS);
     Lazy::force(&FLOWSPEC_EXPORT_READ_ERRORS);
+    Lazy::force(&ATTACK_RULES_RENEWED);
+    Lazy::force(&ATTACK_RENEWAL_FAILURES);
     Lazy::force(&RECONCILIATION_RUNS);
     Lazy::force(&RECONCILIATION_REPAIRS);
     Lazy::force(&LEASE_READDS);

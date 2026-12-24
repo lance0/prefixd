@@ -22,6 +22,8 @@ use crate::domain::{
 use crate::error::{ConflictCause, PrefixdError, Result, UnauthorizedCause};
 use crate::observability::AuditEntry;
 
+mod renewal;
+
 #[derive(Default)]
 struct MockSpeakerBindings {
     targets: Vec<(Uuid, crate::domain::SpeakerTarget)>,
@@ -107,6 +109,8 @@ pub struct MockRepository {
     /// Runs as the next due-expiry read for the on-time tick starts.
     #[cfg(test)]
     pub on_expiry_read: MockHook,
+    #[cfg(test)]
+    pub before_expiry_read: Mutex<Option<std::sync::Arc<MockPause>>>,
     /// Runs as the next admission starts, before its checks.
     #[cfg(test)]
     pub before_admission: MockHook,
@@ -926,6 +930,8 @@ impl MockRepository {
             on_pending_read: Default::default(),
             #[cfg(test)]
             on_expiry_read: Default::default(),
+            #[cfg(test)]
+            before_expiry_read: Default::default(),
             #[cfg(test)]
             before_admission: Default::default(),
             #[cfg(test)]
@@ -1967,6 +1973,28 @@ impl RepositoryTrait for MockRepository {
             }
         }
         Ok(())
+    }
+
+    async fn renewal_bans(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
+    ) -> Result<(Timestamp, Vec<AttackEvent>)> {
+        let bans = self.read_renewal_bans(settings, now, windows, selected)?;
+        #[cfg(test)]
+        if selected.is_some() {
+            pause_once(&self.after_attack_read).await;
+        }
+        Ok(bans)
+    }
+
+    async fn renew_rules(
+        &self,
+        batch: &crate::domain::RenewalBatch<'_>,
+    ) -> Result<Vec<Mitigation>> {
+        self.write_renewals(batch).await
     }
 
     async fn attacks(
@@ -4082,6 +4110,8 @@ impl RepositoryTrait for MockRepository {
     ) -> Result<Vec<Mitigation>> {
         #[cfg(test)]
         run_once(&self.on_expiry_read);
+        #[cfg(test)]
+        pause_once(&self.before_expiry_read).await;
         #[cfg(test)]
         self.expiry_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

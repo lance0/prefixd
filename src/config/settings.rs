@@ -680,8 +680,7 @@ pub struct TimersConfig {
     pub open_attack_max_age_seconds: OpenAttackMaxAge,
 }
 
-/// Maximum ages by the action of the attack's rule. This version changes no
-/// rule, so an attack closes at the longer of the two.
+/// Renewal uses the installed action's age. The attack closes at the longer age.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(default)]
 pub struct OpenAttackMaxAge {

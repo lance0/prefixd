@@ -646,6 +646,8 @@ pub struct FaultyBlackholes {
     /// Every FlowSpec read fails.
     pub fail_flowspec_reads: std::sync::atomic::AtomicBool,
     pub fail_flowspec_deletes: std::sync::atomic::AtomicBool,
+    /// A silent speaker consumes the durable call's entire budget.
+    pub mute_flowspec_deletes: std::sync::atomic::AtomicBool,
     pub block_deletes: std::sync::atomic::AtomicBool,
     pub delete_entered: tokio::sync::Notify,
     pub release_delete: tokio::sync::Notify,
@@ -928,6 +930,17 @@ impl FlowSpecWriter for FaultyBlackholes {
             .lock()
             .unwrap()
             .push(rule.nlri.dst_prefix.clone());
+        if self
+            .mute_flowspec_deletes
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                std::future::pending(),
+            )
+            .await
+            .map_err(|_| PrefixdError::BgpWithdrawalFailed("delete timed out".into()));
+        }
         if self
             .fail_flowspec_deletes
             .load(std::sync::atomic::Ordering::SeqCst)

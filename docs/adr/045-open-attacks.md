@@ -3,8 +3,8 @@
 ## Status
 
 Accepted 2026-12-22. Slice 1 is built. Slice 2 includes the unban of §6 with
-`rule_kept`, the playbook TTL check and admission by age. Renewal and
-`attack.ending` are not built.
+`rule_kept`, the playbook TTL check and admission by age. Renewal is built;
+`attack.ending` is not built.
 
 ## Amendment 2026-12-23: renewing a shared rule
 
@@ -285,13 +285,17 @@ new deadline is now plus the current playbook TTL, or the rule's stop if that is
 earlier. It is written only if it is later than the present one and leaves at least
 the minimum TTL. Otherwise the rule keeps its deadline.
 
-**Order.** Controller turn, lifecycle lock, `automation_controls` row shared, rules
-by ID for update. After the last wait, one statement reads the database clock and
+**Order.** Controller turn, lifecycle lock, `automation_controls` and the POP's
+speaker binding for share, rules by ID for update. After the last wait, one
+statement reads the database clock and
 checks everything again: turn held, automation not paused, deadline not passed, no
 pending withdrawal, no deferral, a holder still open, setting on, not safelisted. The
 lifecycle lock also covers inventory and policy: the rule must have the same customer,
 and the enforced playbook must select the same match, action and rate for a holder.
-The signal gate is not asked again.
+The holder's attack type may differ from the rule's.
+Adding or renaming a service alone does not stop renewal. A service selector
+still has to match, and ports in the rule still have to agree. The signal
+gate is not asked again.
 
 **A late COMMIT.** These promises hold for the moment of that statement. An end that
 was committed before it always wins, and every later renewal sees the end. The COMMIT
@@ -300,13 +304,18 @@ that the statement would not have allowed at its own time. The rule stays locked
 then. The events do not, so an end does not wait for a renewal, and the COMMIT can land
 after it. A renewal also writes `updated_at`. An expiry that waited for the row then
 finds it changed and leaves the rule until its new deadline.
+After takeover with both processes still running, a withdrawal on the old
+controller can return `409` if renewal changed the row; retry on the active controller.
 
 **What remains:**
 
 - A renewal whose COMMIT was sent before an end was committed can land after it. The
   deadline is at most one TTL step after the last check, so the rule ends at most one
   step after the end. An unban that selects the rule waits for its lock and is not
-  affected.
+  affected. A reload, a playbook save, an inventory change, turning the setting off
+  or a local safelist entry can also land after that check. The rule then keeps at
+  most one old TTL. A pause takes the controls row exclusively and waits for the
+  renewal to commit.
 - A ban whose COMMIT of a new rule is still in flight when its unban decides creates
   that rule afterward. The attack has ended, so the rule is never renewed. An
   extension in flight is missed the same way if today's selection does not reach its
@@ -321,7 +330,8 @@ finds it changed and leaves the rule until its new deadline.
   the rule of the other as live. The attack then stays shown as open without a rule.
 
 **Never renewed:** a blackhole, a rule a person created, a rule with `deferred_by`,
-and a rule past its deadline. Renewal is its own write. The extension of today
+a rule past its deadline, and a rule with an old-format scope hash. Renewal is its
+own write. The extension of today
 clears a deferral and must not be reused.
 
 **No route change.** A renewal sends no add and no delete, and writes no new row and
@@ -334,11 +344,33 @@ next successful read.
 | Leased (rustbgpd) | One lease covers all rules of the controller. In a database outage its renewal stops one margin after the latest deadline of the owner that the controller has observed. The margin is the larger of the lease and the reconciliation interval plus a third of the lease ([ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls)). The speaker removes the rules within one more lease plus its RIB queue lag. A longer rule can therefore keep a shorter one installed. The observed deadline can be one from before a deferral, for example at a standby that could not read the lower one ([ADR 036](036-unban-hold.md#5-bounds)). It is never later than a deadline that the rule once had, so never past its stop at that time |
 | Unleased (all GoBGP rules) | Nothing. If prefixd stops, the rule stays until prefixd returns and removes it, also past the maximum age |
 
-**Load.** Each check first finishes withdrawals and expiries, then renews up to 100
-rules in one transaction, earliest deadline first, after leaving out rules that
-cannot be renewed. It also runs between repairs, as expiry does. The supported load
-is 1,000 renewable rules per POP with TTLs of 60 seconds or more, or 500 at 30. That
-leaves about 20 and 10 seconds of slack for a slow pass. Slice 2 must prove it.
+**Scheduling.** A separate task checks renewal while the controller holds the
+fence. It waits one second after each check, successful or not. Speaker reads
+and a backlog of withdrawals cannot block this task for a whole pass. Expiry
+and renewal can run in either order. Neither a rule past its deadline nor one
+with a pending withdrawal can be renewed.
+
+Selection has three seconds outside the lifecycle lock. It checks the longest
+enforced first-step TTL for each action and rate, including split police rates.
+If no rule is in its half-window, it reads no bans. If none can renew, it
+takes no lifecycle lock. Otherwise it queues behind the current holder and
+earlier waiters. After ten seconds it warns once without losing its place.
+Loss of the turn or shutdown cancels the wait.
+
+**Load.** Selection keeps up to 500 rules, earliest deadline first. Only
+their IDs cross the wait. Under the lock, renewal rereads their links, checks
+ownership against the whole POP and evaluates policy again. After more than
+one second in the queue it drops the ID filter so rules that became due while
+waiting compete for the same 500 places. It has 1.5 seconds
+including 500 ms reserved for database connection release. Each transaction
+takes up to 100 rules. Another starts only while less than 500 ms have passed
+since lock acquisition. `FOR UPDATE SKIP LOCKED` leaves busy rows for a later
+check. Each acknowledged batch updates the lease bound immediately.
+
+The supported load is 1,000 renewable rules per POP at 60 seconds or more,
+or 500 at 30 seconds. One uninterrupted call holding the lock longer than half
+a rule's TTL can still cost it its renewal window, as can a backlog beyond
+what one turn can commit.
 
 ### 6. Two attacks on one rule
 

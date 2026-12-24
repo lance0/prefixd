@@ -104,7 +104,7 @@ fn select_destinations(mut ports: Vec<u16>) -> (Vec<u16>, Vec<u16>) {
 
 /// Divide before admission, never redistributing an unsuccessful share.
 /// Dividing by eight for the wire changes the exponent, not the significand.
-fn police_share(rate: u64, count: usize) -> u64 {
+pub(crate) fn police_share(rate: u64, count: usize) -> u64 {
     let share = rate / count as u64;
     let shift = (u64::BITS - share.leading_zeros()).saturating_sub(f32::MANTISSA_DIGITS);
     (share >> shift) << shift
@@ -123,6 +123,7 @@ pub struct PolicyEngine {
     unban_hold_seconds: u32,
     reflector_ports: Vec<u16>,
     max_ports: usize,
+    log_dropped_ports: bool,
 }
 
 impl PolicyEngine {
@@ -134,6 +135,7 @@ impl PolicyEngine {
             unban_hold_seconds: 0,
             reflector_ports: AmplificationConfig::default().library_ports(),
             max_ports: crate::config::default_max_ports(),
+            log_dropped_ports: true,
         }
     }
 
@@ -148,6 +150,13 @@ impl PolicyEngine {
     /// Set the global detector-unban hold; a playbook override wins (ADR 036).
     pub fn with_unban_hold(mut self, seconds: u32) -> Self {
         self.unban_hold_seconds = seconds;
+        self
+    }
+
+    /// Renewal evaluates stored bans again on every check. Admission has already
+    /// logged their dropped ports.
+    pub(crate) fn without_dropped_port_log(mut self) -> Self {
+        self.log_dropped_ports = false;
         self
     }
 
@@ -627,7 +636,7 @@ impl PolicyEngine {
             .into_iter()
             .filter(|port| *port != 0)
             .partition(|port| self.reflector_ports.contains(port));
-        if !preview && !dropped.is_empty() {
+        if self.log_dropped_ports && !preview && !dropped.is_empty() {
             tracing::info!(event_id = %event.event_id, dropped = ?canonical_ports(&dropped),
                 "source ports outside the reflector-port library dropped");
         }

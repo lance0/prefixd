@@ -554,6 +554,22 @@ pub trait RepositoryTrait: Send + Sync {
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
 
+    /// Check the half-step window before reading any events. PostgreSQL
+    /// samples its own clock; the in-memory store uses the lifecycle clock.
+    /// Reports here are for policy evaluation, not event history.
+    async fn renewal_bans(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        windows: &crate::domain::RenewalWindows,
+        selected: Option<&[Uuid]>,
+    ) -> Result<(Timestamp, Vec<AttackEvent>)>;
+
+    /// Recheck the locked rules and all their holders in one decision.
+    /// Only acknowledged writes may be returned.
+    async fn renew_rules(&self, batch: &crate::domain::RenewalBatch<'_>)
+    -> Result<Vec<Mitigation>>;
+
     /// The attacks of `pop` in `scope` (ADR 045), with every stored end applied.
     /// Rules are judged live at `now`.
     async fn attacks(
