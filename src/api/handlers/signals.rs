@@ -399,7 +399,7 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     request_body = AlertmanagerWebhookPayload,
     responses(
         (status = 200, description = "Alerts processed. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
-        (status = 503, description = "At least one alert needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one", body = AlertmanagerWebhookResponse),
+        (status = 503, description = "At least one alert needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Before the handler runs, the answer is an `ErrorResponse`.", body = AlertmanagerWebhookResponse),
         (status = 400, description = "Malformed payload"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `alertmanager`"),
@@ -1345,7 +1345,7 @@ fn mapping_failure(error: &crate::correlation::MapError) -> (ApiErrorCode, Strin
     request_body(content = serde_json::Value, description = "Arbitrary JSON payload mapped via the adapter's JSONPath fields"),
     responses(
         (status = 200, description = "Events processed. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = WebhookResponse),
-        (status = 503, description = "At least one event needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Stable source IDs preserve retry identity", body = WebhookResponse),
+        (status = 503, description = "At least one event needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Stable source IDs preserve retry identity. Before the handler runs, the answer is an `ErrorResponse`.", body = WebhookResponse),
         (status = 400, description = "Malformed payload or no mappable events"),
         (status = 401, description = "HMAC/bearer verification failed"),
         (status = 403, description = "A bearer credential is not bound to the adapter name"),
@@ -1463,8 +1463,12 @@ async fn ingest_webhook_inner(
             .detector_prefix_sources
             .contains(&adapter.name);
     let signed = matches!(adapter.auth, crate::correlation::WebhookAuth::Hmac { .. });
-    let unidentified =
-        |input: &AttackEventInput| input.event_id.as_deref().is_none_or(str::is_empty);
+    let unidentified = |input: &AttackEventInput| {
+        input
+            .event_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+    };
     if allowlisted
         && let Some(index) = mapped.iter().position(|event| {
             event

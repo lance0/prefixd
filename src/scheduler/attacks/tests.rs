@@ -19,8 +19,10 @@ use tower::ServiceExt as _;
 use uuid::Uuid;
 
 mod age;
+mod rules;
 mod unban;
 use age::*;
+use rules::*;
 use unban::*;
 
 const VICTIM: &str = "203.0.113.10";
@@ -186,16 +188,28 @@ impl World {
     }
 
     async fn call(&self, method: &str, path: &str, body: Value) -> (StatusCode, Value) {
+        Self::request(
+            crate::api::create_test_router(self.state.clone()),
+            method,
+            path,
+            body,
+        )
+        .await
+    }
+
+    async fn request(
+        router: axum::Router,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
         let request = Request::builder()
             .method(method)
             .uri(path)
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap();
-        let response = crate::api::create_test_router(self.state.clone())
-            .oneshot(request)
-            .await
-            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
         let status = response.status();
         let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
             .await
@@ -981,7 +995,22 @@ async fn only_a_detector_end_stops_recovery(db: Db) {
             if i == 1 {
                 end["event_id"] = Value::Null;
             }
+            w.advance(1);
             assert_eq!(w.event(end).await.0, StatusCode::ACCEPTED);
+            // A delayed pass wins the displayed end, but cannot erase the
+            // detector end that prevents another admission.
+            w.state
+                .repo
+                .end_attacks(
+                    &[(attack.event_id, AttackEnd::Setting, attack.ingested_at)],
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                w.ended_by(&format!("failed-{i}")).await.as_deref(),
+                Some("setting")
+            );
         } else {
             w.state
                 .repo
@@ -1005,6 +1034,47 @@ async fn only_a_detector_end_stops_recovery(db: Db) {
             assert_eq!(answer["status"], "accepted", "{answer}");
             assert_eq!(w.rules().await.len(), 1);
         }
+    }
+}
+
+/// A delayed pass can store an end after the unban, or the reverse.
+/// The first instant wins, then the cause name, not insertion order.
+async fn the_earliest_attack_end_wins(db: Db) {
+    let w = World::new(&db, |_| {});
+    for (id, delta, cause, expected) in [
+        ("before", -1, AttackEnd::Setting, "setting"),
+        ("after", 1, AttackEnd::Setting, "unban"),
+        ("tie-first", 0, AttackEnd::Setting, "setting"),
+        ("tie-last", 0, AttackEnd::Withdrawal, "unban"),
+    ] {
+        w.advance(10);
+        assert_eq!(w.event(ban(id)).await.0, StatusCode::ACCEPTED);
+        let attack = w.attack(id).await.unwrap();
+        w.advance(2);
+        let receipt = w.clock.now();
+        let at = receipt + SignedDuration::from_secs(delta);
+        let end = [(attack.event_id, cause, at)];
+        if delta >= 0 {
+            w.state.repo.end_attacks(&end, None).await.unwrap();
+        }
+        assert_eq!(w.event(report(id, "unban")).await.0, StatusCode::ACCEPTED);
+        if delta < 0 {
+            w.state.repo.end_attacks(&end, None).await.unwrap();
+        }
+        let row = w.attack(id).await.unwrap();
+        assert_eq!(row.ended_by.as_deref(), Some(expected), "{id}");
+        assert_eq!(row.ended_at, Some(at.min(receipt)), "{id}");
+        let events = w
+            .state
+            .repo
+            .list_events_filtered(&everything())
+            .await
+            .unwrap();
+        let unban = events
+            .iter()
+            .find(|e| e.action == "unban" && e.external_event_id.as_deref() == Some(id))
+            .unwrap();
+        assert_eq!(unban.ingested_at, receipt, "{id}");
     }
 }
 
@@ -1775,6 +1845,7 @@ on_both!(
     every_route_opens_an_attack_once_and_none_without_an_id,
     each_end_survives_its_undo,
     only_a_detector_end_stops_recovery,
+    the_earliest_attack_end_wins,
     an_unban_pairs_only_with_its_own_ban,
     each_end_covers_a_ban_without_an_answer,
     the_stored_answer_decides_the_state,
@@ -1784,6 +1855,13 @@ on_both!(
     a_source_turned_on_ends_its_earlier_attacks_first,
     a_reload_that_stores_ends_delays_no_ban,
     a_page_shows_what_its_filter_saw,
+    live_rules_show_distinct_deadlines,
+    live_rules_follow_shared_links_across_pages,
+    live_rules_exclude_expired_before_sweep,
+    live_rules_exclude_pending_before_delete,
+    live_rules_include_unknown_answers,
+    live_rules_include_dry_run,
+    live_rules_cap_details_not_count,
     a_pass_counts_and_alerts_although_no_end_can_be_stored,
     an_unban_with_every_source_off_is_as_it_was,
     an_unban_ends_a_rule_only_with_its_last_attack,

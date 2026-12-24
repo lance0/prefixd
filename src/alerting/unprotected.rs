@@ -204,6 +204,7 @@ mod tests {
             rules_linked: 0,
             rules_live: 0,
             live_until: None,
+            rules: Vec::new(),
         }
     }
 

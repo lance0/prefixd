@@ -375,6 +375,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[See which rules end first](docs/reference/api.md#open-attacks).**
+  Report details link to the first 20 live rules of an attack and show each
+  action and deadline. `GET /v1/events` returns them in `attack.rules`.
 - **[Check when a detector last called in](docs/reference/configuration.md#detector-heartbeats).**
   Opt in per source and send `POST /v1/detectors/heartbeat` with an ingest
   token. Set the longest gap on Detectors and see the last heartbeat beside
@@ -1176,6 +1179,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **An empty detector event ID no longer makes later attacks look like
+  duplicates.** An event ID that is empty or only whitespace is stored as no ID
+  on every ingest route, so each delivery counts as new and gets its own rule.
+  The answer shows a null `external_event_id`, as for a missing ID. Other IDs
+  keep their exact text. A webhook ID prefix is added only to a non-empty ID.
 - **Plain words for a router without a session.** The export list of a diversion
   showed the code `not_established`; it now says "No session, so sent nothing". A
   report without a recorded detector shows "Unknown detector", not an empty link.
@@ -1183,6 +1191,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   responses document the mitigation with `202`, the config read and
   alerting-test responses have schemas, and a playbook rule action lists only
   `police` and `discard`.
+  Every error answer has a schema.
 - **A bulk acknowledgment no longer deadlocks with a detector unban.** Both now
   lock the rules in the same order.
 - **Dashboard live views keep updating during a burst of rule messages.**

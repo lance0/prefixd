@@ -27,7 +27,7 @@ use crate::error::ApiErrorCode;
 
 #[derive(OpenApi)]
 #[openapi(
-    modifiers(&StandbyResponses, &TokenResponses),
+    modifiers(&StandbyResponses, &TokenResponses, &ErrorResponseBodies),
     info(
         title = "prefixd API",
         description = "BGP FlowSpec routing policy daemon for automated DDoS mitigation",
@@ -408,6 +408,66 @@ impl utoipa::Modify for TokenResponses {
                                     format!("{}; or {text}", response.description);
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every `/v1` error answer has a JSON body. Routes with their own schema keep
+/// it; an answer with none is documented as `ErrorResponse`, the shape the
+/// boundary gives every empty or non-JSON failure.
+struct ErrorResponseBodies;
+
+impl utoipa::Modify for ErrorResponseBodies {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        use utoipa::openapi::{Content, Ref, RefOr, Schema};
+
+        for (path, item) in openapi.paths.paths.iter_mut() {
+            if !path.starts_with("/v1/") {
+                continue;
+            }
+            for operation in [
+                &mut item.get,
+                &mut item.put,
+                &mut item.post,
+                &mut item.delete,
+                &mut item.options,
+                &mut item.head,
+                &mut item.patch,
+                &mut item.trace,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                for (status, response) in operation.responses.responses.iter_mut() {
+                    if !status
+                        .parse::<u16>()
+                        .is_ok_and(|code| (400..=599).contains(&code))
+                    {
+                        continue;
+                    }
+                    let RefOr::T(response) = response else {
+                        continue;
+                    };
+                    if response.content.values().any(|content| match content {
+                        RefOr::T(content) => {
+                            content.schema.is_some() || content.item_schema.is_some()
+                        }
+                        RefOr::Ref(_) => true,
+                    }) {
+                        continue;
+                    }
+                    let schema: RefOr<Schema> = Ref::from_schema_name("ErrorResponse").into();
+                    if let Some(entry) = response.content.get_mut("application/json") {
+                        if let RefOr::T(content) = entry {
+                            content.schema = Some(schema);
+                        }
+                    } else {
+                        response
+                            .content
+                            .insert("application/json".into(), Content::new(Some(schema)).into());
                     }
                 }
             }
@@ -1238,6 +1298,88 @@ mod tests {
             serde_json::json!(["police", "discard"]),
             "{action}"
         );
+    }
+
+    #[test]
+    fn every_error_response_has_a_body_schema() {
+        const ALL: &[&str] = &[];
+        const T503: &[&str] = &["503"];
+        const PREVIEW: &[&str] = &["400", "409", "422", "503"];
+        const WITHDRAW_ID: &str = "/v1/mitigations/{id}/withdraw";
+        const WITHDRAW: &str = "/v1/mitigations/withdraw";
+        const DIVERSION: &str = "/v1/diversions/{id}/withdraw";
+        const ALERTMANAGER: &str = "/v1/signals/alertmanager";
+        const WEBHOOK: &str = "/v1/signals/webhook/{name}";
+        const PREVIEW_ID: &str = "/v1/mitigations/preview";
+        const VPN_PREVIEW: &str = "/v1/vpn/mitigations/preview";
+        const SOURCE_PREVIEW: &str = "/v1/vpn/source-rules/preview";
+        // Empty statuses match every error answer on that route.
+        const EXCEPTIONS: &[(&str, &str, &[&str], &str)] = &[
+            ("get", "/v1/ready", T503, "ReadinessResponse"),
+            ("get", "/v1/automation", T503, "AutomationStatus"),
+            ("post", ALERTMANAGER, T503, "AlertmanagerWebhookResponse"),
+            ("post", WEBHOOK, T503, "WebhookResponse"),
+            ("post", WITHDRAW_ID, ALL, "WithdrawalError"),
+            ("post", WITHDRAW, ALL, "WithdrawalError"),
+            ("post", DIVERSION, ALL, "DiversionWithdrawalError"),
+            ("post", PREVIEW_ID, PREVIEW, "FlowSpecAdmissionPreview"),
+            ("post", VPN_PREVIEW, PREVIEW, "FlowSpecAdmissionPreview"),
+            ("post", SOURCE_PREVIEW, PREVIEW, "FlowSpecAdmissionPreview"),
+        ];
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let (mut checked, mut exceptional) = (0, 0);
+        for (path, item) in doc["paths"].as_object().unwrap() {
+            if !path.starts_with("/v1/") {
+                continue;
+            }
+            for (method, operation) in item.as_object().unwrap() {
+                if !METHODS.contains(&method.as_str()) {
+                    continue;
+                }
+                for (status, response) in operation["responses"].as_object().unwrap() {
+                    if !status.starts_with('4') && !status.starts_with('5') {
+                        continue;
+                    }
+                    let schema = EXCEPTIONS
+                        .iter()
+                        .find(|(m, p, s, _)| {
+                            *m == method
+                                && *p == path
+                                && (s.is_empty() || s.contains(&status.as_str()))
+                        })
+                        .map_or("ErrorResponse", |(_, _, _, schema)| *schema);
+                    let actual = response["content"]["application/json"]["schema"]["$ref"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{method} {path} {status} has no JSON schema"));
+                    assert_eq!(
+                        actual,
+                        format!("#/components/schemas/{schema}"),
+                        "{method} {path} {status}"
+                    );
+                    checked += 1;
+                    exceptional += usize::from(schema != "ErrorResponse");
+                }
+            }
+        }
+        assert_eq!((checked, exceptional), (377, 44));
+
+        let mut dual = vec![
+            ("get", "/v1/automation", "503"),
+            ("post", ALERTMANAGER, "503"),
+            ("post", WEBHOOK, "503"),
+        ];
+        for path in [PREVIEW_ID, VPN_PREVIEW, SOURCE_PREVIEW] {
+            dual.extend(["400", "422", "503"].map(|status| ("post", path, status)));
+        }
+        for (method, path, status) in dual {
+            let description = doc["paths"][path][method]["responses"][status]["description"]
+                .as_str()
+                .unwrap();
+            assert!(
+                description.contains("ErrorResponse"),
+                "{method} {path} {status}: {description}"
+            );
+        }
     }
 
     #[test]

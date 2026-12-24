@@ -237,7 +237,7 @@ pub(super) async fn observe(
         (status = 200, description = "Current state", body = AutomationStatus),
         (status = 401, description = "Not authenticated"),
         (status = 403, description = "Viewer role required"),
-        (status = 503, description = "The state could not be read; the body says `unknown` with code `automation_state_unavailable`", body = AutomationStatus)
+        (status = 503, description = "The state could not be read; the body says `unknown` with code `automation_state_unavailable`. Before the handler runs, the answer is an `ErrorResponse`.", body = AutomationStatus)
     )
 )]
 pub async fn get_automation(

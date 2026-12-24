@@ -556,6 +556,7 @@ fn map_one(
             Value::Number(n) => Some(n.to_string()),
             _ => None,
         })
+        .filter(|s| !s.trim().is_empty())
         .map(|s| match &adapter.source_id_prefix {
             Some(pfx) => format!("{pfx}{s}"),
             None => s,
@@ -1301,6 +1302,35 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(event.event_id.as_deref(), Some("radware-alert-7"));
+    }
+
+    #[test]
+    fn source_id_prefix_is_not_added_to_empty_or_blank_ids() {
+        let mut adapter = basic_adapter();
+        adapter.source_id_prefix = Some("radware-".into());
+        let compiled = CompiledAdapter::compile(&adapter).unwrap();
+        for id in ["", "   "] {
+            let body = json!({
+                "id": id,
+                "target": { "ip": "203.0.113.9" },
+            });
+            let event = map_payload(&adapter, &compiled, &body)
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.event_id, None, "{id:?}");
+        }
+        let body = json!({
+            "id": " alert-7 ",
+            "target": { "ip": "203.0.113.9" },
+        });
+        let event = map_payload(&adapter, &compiled, &body)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.event_id.as_deref(), Some("radware- alert-7 "));
     }
 
     #[test]
