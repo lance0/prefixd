@@ -84,7 +84,10 @@ async fn paused_reban_preserves_deferred_withdrawal(db: Db) {
     assert_eq!(only(&w).await, held);
     w.advance(81);
     w.sweep().await;
-    assert!(!only(&w).await.is_active());
+    assert_eq!(
+        only(&w).await.status,
+        crate::domain::MitigationStatus::Withdrawn
+    );
     assert_eq!(w.speaker.all_deletes(), 1);
 }
 
@@ -201,6 +204,99 @@ async fn replay_respects_operator_override_during_pause(db: Db) {
     assert_eq!(w.speaker.all_deletes(), 0);
 }
 
+/// Automation Pause stops grants to the rule, not the independent speaker
+/// lease loop. The keeper must still refresh the same lease on later ticks.
+#[tokio::test(start_paused = true)]
+async fn automation_pause_keeps_speaker_lease_ticks_running() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let w = super::super::renewal_lease::leased(&Db::mock(), now());
+    send(&w, ban("leased")).await;
+    let rule = only(&w).await;
+    control(&w, "pause").await;
+    let keeper = w.state.lease.as_ref().unwrap();
+    let renewals = crate::domain::run_lease_renewals(keeper.clone(), w.speaker.clone());
+    tokio::pin!(renewals);
+    assert!(futures_util::poll!(renewals.as_mut()).is_pending());
+    let initial = w.speaker.renewals.load(SeqCst);
+    for tick in 1..=3 {
+        tokio::time::advance(keeper.renew_interval()).await;
+        w.advance(20);
+        assert!(futures_util::poll!(renewals.as_mut()).is_pending());
+        assert_eq!(w.speaker.renewals.load(SeqCst), initial + tick);
+    }
+    assert_eq!(keeper.health().renew_until, Some(rule.expires_at));
+    assert_eq!(w.speaker.all_adds(), 1);
+    assert_eq!(w.speaker.all_deletes(), 0);
+    assert_eq!(only(&w).await, rule);
+}
+
+/// ADR 036 §3: bulk withdrawal supersedes the detector's operation. Compare
+/// the completion against the durable request while the delete is in flight.
+async fn bulk_withdrawal_supersedes_the_detector_hold(db: Db) {
+    let w = World::new(&db, |s| s.timers.unban_hold_seconds = 90);
+    send(&w, ban("bulk")).await;
+    let answer = send(&w, report("bulk", "unban")).await;
+    assert_eq!(answer["status"], "unban_deferred");
+    let held = only(&w).await;
+    let deferred = held.deferred_by.unwrap().operation_id;
+    let id = held.mitigation_id;
+    let body = json!({"mitigation_ids":[id], "reason":"false positive"});
+    w.speaker.block_deletes.store(true, SeqCst);
+    let bulk = w.call("POST", "/v1/mitigations/withdraw", body);
+    tokio::pin!(bulk);
+    tokio::select! {
+        _ = w.speaker.delete_entered.notified() => {}
+        early = &mut bulk => panic!("bulk returned before delete: {early:?}"),
+    }
+    let pending = w.state.repo.pending_withdrawals(None).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let request = &pending[0];
+    assert_eq!(request.mitigation_id, id);
+    assert_ne!(request.operation_id, deferred);
+    assert_eq!(request.actor_type, "operator");
+    assert_eq!(request.actor, "anonymous");
+    assert_eq!(request.reason, "anonymous: false positive");
+    w.speaker.release_delete.notify_one();
+    let (status, answer) = bulk.await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["withdrawn"], 1);
+    assert_eq!(answer["results"][0]["status"], "withdrawn");
+    assert_eq!(answer["results"][0]["mitigation_id"], json!(id));
+    let finished = only(&w).await;
+    assert_eq!(finished.status, crate::domain::MitigationStatus::Withdrawn);
+    assert_eq!(w.speaker.all_deletes(), 1);
+
+    w.clock.set(held.expires_at + SignedDuration::from_secs(1));
+    w.sweep().await;
+    assert_eq!(only(&w).await, finished);
+    assert_eq!(w.speaker.all_deletes(), 1);
+    assert!(
+        w.state
+            .repo
+            .pending_withdrawals(None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let audit = w
+        .state
+        .repo
+        .list_audit(&ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut completions = audit.iter().filter(|e| e.action == "withdraw");
+    let entry = completions.next().unwrap();
+    assert!(completions.next().is_none());
+    assert_eq!(entry.actor_type.as_str(), "operator");
+    assert_eq!(entry.actor_id.as_ref(), Some(&request.actor));
+    assert_eq!(entry.details["reason"], request.reason);
+    assert_eq!(entry.details["operation_id"], json!(request.operation_id));
+    assert_eq!(entry.details["superseded_deferral"], json!(deferred));
+}
+
 mod both {
     stores!(
         expiry_during_pause_survives_resume,
@@ -213,5 +309,6 @@ mod both {
         only_the_survivor_renews_after_partial_withdrawal,
         persisted_mode_end_survives_return_to_enforcement,
         replay_respects_operator_override_during_pause,
+        bulk_withdrawal_supersedes_the_detector_hold,
     );
 }

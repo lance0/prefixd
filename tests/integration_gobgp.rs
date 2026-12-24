@@ -761,8 +761,8 @@ async fn real_peers_receive_exact_actions_and_do_not_hide_nonselected_local_path
         .unwrap();
 }
 
-/// An unleased rule has no timer at GoBGP. Advance the controller clock
-/// past the renewed deadline without running the controller, then recover.
+/// GoBGP retains an unleased rule past its renewed deadline while the
+/// controller is gone. A fresh controller expires it on the first pass.
 #[cfg(feature = "test-utils")]
 #[tokio::test]
 #[ignore = "requires Docker on Linux; run scripts/test-gobgp.sh"]
@@ -792,19 +792,22 @@ async fn gobgp_keeps_a_renewed_rule_until_the_controller_sweeps_it() {
         .await
         .unwrap();
     let clock = Arc::new(prefixd::clock::ManualClock::new(jiff::Timestamp::now()));
-    let state = prefixd::AppState::new(
-        settings,
-        common::test_inventory(),
-        common::test_playbooks(),
-        repo.clone(),
-        speaker.clone(),
-        ".".into(),
-    )
-    .unwrap()
-    .with_speaker_binding(binding)
-    .unwrap()
-    .with_clock(clock.clone())
-    .unwrap();
+    let controller = || {
+        prefixd::AppState::new(
+            settings.clone(),
+            common::test_inventory(),
+            common::test_playbooks(),
+            repo.clone(),
+            speaker.clone(),
+            ".".into(),
+        )
+        .unwrap()
+        .with_speaker_binding(binding.clone())
+        .unwrap()
+        .with_clock(clock.clone())
+        .unwrap()
+    };
+    let state = controller();
     let body = serde_json::json!({
         "event_id": "renew", "source": "fastnetmon", "timestamp": "2026-12-22T00:00:00Z",
         "action": "ban", "victim_ip": "203.0.113.10", "vector": "udp_flood", "confidence": 0.9
@@ -827,14 +830,7 @@ async fn gobgp_keeps_a_renewed_rule_until_the_controller_sweeps_it() {
         .unwrap();
     let wanted = speaker.list_active().await.unwrap();
     assert_eq!(wanted.len(), 1);
-    let reconciler = prefixd::scheduler::ReconciliationLoop::new(
-        repo.clone(),
-        speaker.clone(),
-        30,
-        false,
-        state.fence.clone(),
-    )
-    .with_app_state(state.clone());
+    let stopped = Arc::downgrade(&state);
     let id = before.mitigation_id;
     clock.advance(jiff::SignedDuration::from_secs(60));
     {
@@ -847,9 +843,26 @@ async fn gobgp_keeps_a_renewed_rule_until_the_controller_sweeps_it() {
         renewed.expires_at,
         before.expires_at + jiff::SignedDuration::from_secs(60)
     );
+    assert!(stopped.upgrade().is_none());
     clock.set(renewed.expires_at + jiff::SignedDuration::from_secs(1));
     contract::exact_inventory(&speaker.list_active().await.unwrap(), &wanted).unwrap();
-    reconciler.reconcile().await.unwrap();
+    assert_eq!(
+        repo.get_mitigation(id).await.unwrap().unwrap().status,
+        MitigationStatus::Active
+    );
+
+    let restarted = controller();
+    prefixd::scheduler::ReconciliationLoop::new(
+        repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        restarted.fence.clone(),
+    )
+    .with_app_state(restarted)
+    .reconcile()
+    .await
+    .unwrap();
     contract::wait_inventory(speaker.as_ref(), &[])
         .await
         .unwrap();
