@@ -36,7 +36,7 @@ run() {
 
 interval=2 window=1 original=9 limit=120
 if [[ ${1:-} == deep ]]; then interval=4 window=4 original=13 limit=600; fi
-for scenario in healthy shared outage extension withdraw speaker restart late standby handoff; do
+for scenario in healthy shared outage extension withdraw speaker restart late standby handoff batch; do
     run "$scenario"
 done
 sed -n '/^Next ==/,/^$/p' Leases.tla | grep -oE '[A-Z][A-Za-z]+' | grep -vx Next | sort -u > actions
@@ -51,6 +51,9 @@ run restart startup LoopBound
 run restart overdue StartupStop
 run outage 'rpc budget' Gone
 run extension 'unknown write' Published
+run batch 'unknown write' Published
+run batch 'batch maximum' BatchBound
+run batch watermark BatchBound
 run outage 'failed read' Published
 run healthy watermark Continuous
 run shared 'owner maximum' Continuous
@@ -65,6 +68,10 @@ run late none LateLimit
 run standby none StandbyLimit
 run healthy none NoRenewal
 run healthy none NoOverlap
+run batch none NoBatchHandoff
+run batch none NoLostBatch
+run batch none NoOverlap
+run batch none NoFormer
 run handoff none NoTakeover
 run handoff none NoFormer
 run outage none NoShort

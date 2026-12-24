@@ -32,7 +32,8 @@ delete from that decision.
 
 **Warnings.** Show each rule's deadline, automatic stop and reason renewal
 is blocked, without a renewal history. Send `attack.ending` 15 minutes
-before the stop or blackhole expiry, or at once if less time remains.
+before the automatic stop. If nothing extends the rule, use the later of
+15 minutes before expiry and halfway from `updated_at` to expiry (§7).
 For an unknown attack with a live rule, send it on the next pass. Never
 also send `attack.unprotected` for that attack in the same state. If the
 last rule expires while the attack remains open, report the loss then.
@@ -390,8 +391,14 @@ an error can be followed by a success.
 
 | Alert | Sent |
 | --- | --- |
-| `attack.ending`, warning (slice 2) | 15 minutes before a rule reaches its stop, and 15 minutes before a blackhole ends while its attack is open; at once if less is left. Also at the next pass for an `unknown` attack with a live rule, because a resend cannot recover it. One message per rule and deadline, never grouped, with the exact time and what a person can do |
+| `attack.ending`, warning (slice 2) | For an open attack, 15 minutes before the rule's automatic stop, or at once if less time remains. If nothing extends the rule, use the timing below. An `unknown` attack with a live rule warns on the next successful pass regardless of time. One message per rule and warning deadline, never grouped, with the exact end time and what a person can do |
 | `attack.unprotected`, warning | When an attack becomes `none`, or opens with a rule refused by quota, rate, another owner or the speaker, or is `unknown` without a live rule. Not for a person's withdrawal, a missing playbook or a missing corroboration; `event.not_owned` covers inventory |
+
+For a blackhole or any other rule that nothing extends, warn on the first
+pass at or after both `expires_at - 900 seconds` and the midpoint between
+`updated_at` and `expires_at`. A 120-second blackhole warns after 60 seconds
+if the attack is still open. A write that advances `updated_at` without
+moving expiry can delay the warning but cannot bring it forward.
 
 `attack.unprotected` is one message per customer with a count and up to ten attacks.
 The first is sent at once. More within five minutes wait for one summary, so a burst
@@ -453,8 +460,20 @@ retry and a playbook TTL above it. The age only closes attacks for display. Bars
 - A dashboard save keeps the setting. Check and health show it for every source.
 - The one-way migration runs on a filled 034 database; its lock time is recorded.
 
-**2. Keep live rules alive.** Sections 5 and 6, the stop and `attack.ending`. Before it
-merges, the [TLA+ model](../../formal/open-attacks/README.md) must pass (`just
+**2. Keep live rules alive.** After shared unban decisions, admission limits
+and the list of live rules, land these changes in order:
+
+- **A. Models.** Check expiry against a saved version and a two-rule lease
+  update across takeover. No runtime change.
+- **B. Renewal.** Ship the policy decision, conditional write, scheduler
+  and lease notification together. Prove the rule and load requirements below.
+- **C. Operator view.** Show `automatic_stop_at` and `renewal_blocked_reason`,
+  add `attack.ending`, update the dashboard and document operation and upgrades.
+  Do not release 0.31 between B and C.
+
+Before B merges, the [lease model](../../formal/leases/README.md) must pass
+both `just check-leases` and `just check-leases-deep`, and the
+[attack model](../../formal/open-attacks/README.md) must pass (`just
 check-open-attacks`, and `just check-open-attacks-deep` for larger bounds), with two
 attacks, rules and sources, pause, restart, a safelist entry and an unknown commit.
 No rule may be renewed after its end, stop or deadline, and no unban may shorten or

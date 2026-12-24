@@ -89,6 +89,7 @@ none||Budget=0 Shapes=OneShape Rules={1,2,3}
 old holder||Rules={1}
 none||Upgrade=TRUE Shapes=OneShape
 none||Age=4 Horizon=5 Rules={1}
+none||Shapes=OneShape Rules={1} SplitExpiry=TRUE Age=5 Horizon=6
 END
     exit
 fi
@@ -104,6 +105,7 @@ none||Budget=0 Shapes=OneShape Kind="blackhole"
 none||Budget=0 Shapes=OneShape Life=3
 none||Budget=0 Rules={1} Age=5 Life=4 Horizon=6
 none||Shapes=OneShape Rules={1} Lease=TRUE
+none||Shapes=OneShape Rules={1} SplitExpiry=TRUE
 none||Shapes=OneShape Rules={1} Upgrade=TRUE
 old holder||Budget=0 Rules={1}
 none||Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8
@@ -145,6 +147,10 @@ half|Paced|Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8
 minimum|Paced|Budget=0 Shapes=OneShape Rules={1} TTL=4 Age=6 LastBan=2 Horizon=8 MinTTL=3
 unknown lease|LeaseRaisesStored|Rules={1} Lease=TRUE
 rule lock|LandsAsDecided|Rules={1}
+version|FreshExpiry|Shapes=OneShape Rules={1} SplitExpiry=TRUE
+stamp|FreshExpiry|Shapes=OneShape Rules={1} SplitExpiry=TRUE
+none|SeeExpirySkip|Shapes=OneShape Rules={1} SplitExpiry=TRUE
+none|SeeExpirySave|Shapes=OneShape Rules={1} SplitExpiry=TRUE
 step|RightDeadline|Budget=0 Rules={1} Age=5 Horizon=6
 latest stop|RightDeadline|Budget=0 Shapes=OneShape Rules={1} TTL=2 SecondTTL=4 Age=7 Horizon=8 Witness=TRUE
 shortest ttl|RightDeadline|Budget=0 Shapes=OneShape Rules={1} TTL=4 SecondTTL=2 Age=7 Horizon=8 Witness=TRUE

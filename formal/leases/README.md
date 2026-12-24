@@ -21,9 +21,25 @@ had in storage, including the deadline before a deferral or withdrawal. The
 model tracks that maximum at database visibility, independently of the
 keeper's notifications. A short rule can last as long as a longer sibling.
 `Published` checks each bound against deadlines evidenced by the initial
-rows, successful snapshots and acknowledged writes. In the only case that
-raises a deadline there is one reader. An empty runtime read uses the read
-time instead; the withdrawal case reaches empty only after the speaker delete.
+rows, successful snapshots and acknowledged writes across the keepers.
+An empty runtime read uses the read time instead. In the withdrawal case
+the inventory becomes empty only after the speaker delete.
+
+### Two deadlines across takeover
+
+In `batch`, both keepers start with deadlines 9 and 11. One transaction
+moves them to 14 and 16 (add four to each number in the deep run).
+`ExtensionLands` makes both visible together. `BatchBound` requires the
+writing keeper to cover the longer deadline after acknowledgement,
+including when an older snapshot publishes afterward. The check uses
+the maximum at database visibility, independent of the notification.
+
+`NoBatchHandoff` requires a takeover between visibility and acknowledgement.
+`NoLostBatch` requires the same ordering with a lost reply: the former
+writer still knows 11, the new controller reads 16 and renews the lease.
+`NoOverlap` requires a stale read across the write. `NoFormer` requires
+the former controller to renew after losing the fence. Only the intent
+write needs the fence.
 
 ### Why the hold deadline is too early
 
@@ -74,6 +90,7 @@ each action across passing runs.
 | Give an overdue startup row the runtime margin | `StartupStop` |
 | Ignore the RPC budget when testing the cutoff | `Gone` |
 | Raise on an unknown extension or refresh on a failed read | `Published` for each |
+| Publish the shorter row of an acknowledged batch or drop its watermark on an old read | `BatchBound` for each |
 | Forget a write across a stale read or ignore a longer sibling when lowering | `Continuous` for each |
 | Publish a locally invalidated snapshot | `Local` |
 | Keep the old maximum on a fresh standby read | `Fresh`, `Restored` |
@@ -93,7 +110,7 @@ than the original. New extensions, withdrawals, speaker restarts and fence loss
 start through tick 1 or 4; reads and outages through tick 3 or 6. Completion
 can come later. Restart loops can continue while the lease lives.
 
-2026-12-23, OpenJDK 21, TLC 1.7.4, four workers for passing runs, one for
+Before the batch case, 2026-12-23, OpenJDK 21, TLC 1.7.4, four workers for passing runs, one for
 expected failures. Distinct states per passing run; totals sum separate graphs.
 
 | Case | Normal | Deep |
@@ -111,8 +128,20 @@ expected failures. Distinct states per passing run; totals sum separate graphs.
 | Total | 992,729 | 1,559,100 |
 | Recipe wall time | 56 s | 40 s |
 
-The normal recipe includes 12 guard switches, both documented limits and the
+That normal recipe included 12 guard switches, both documented limits and the
 witnesses. Both recipes reached all 28 actions.
+
+With the batch case, 2026-12-23, OpenJDK 21.0.13.1 and the same TLC settings.
+The extension case now distinguishes a lost reply from an acknowledgement.
+The other nine existing cases kept their state counts. Both runs reached
+all 28 actions. The normal run caught all 13 guard switches.
+
+| Case | Normal | Deep |
+| --- | ---: | ---: |
+| Extension and lost reply | 14,910 | 20,610 |
+| Two-row batch and takeover | 95,566 (1 s) | 129,838 (1 s) |
+| Total | 1,089,723 | 1,690,822 |
+| Recipe wall time | 54 s | 35 s |
 
 `Continuous` assumes a running controller with a timely attempt each tick,
 a reachable speaker, and a write and its notification within the same tick.
@@ -120,8 +149,10 @@ It checks uninterrupted presence through live intent in the healthy and shared
 cases. No continuity claim covers a crash, unknown commit or speaker restart.
 
 These are bounded safety checks, not a proof of Rust, PostgreSQL or rustbgpd.
-Each case has at most one changing row and one transaction. The handoff case
-uses two independent keepers; the shared case uses two deadlines on one lease.
+Each case has one transaction at most. Only `batch` changes two rows.
+It explores the transaction, reads and handoff within tick zero, then
+runs both keepers to the cutoff without further reads. The `handoff` case
+allows a slower takeover; `extension` allows a slower write and lost reply.
 The model does not combine every fault, model SQL locks, delayed adds or deletes,
 lease-duration changes, empty startup inventories, clock skew, confirmation
 probes, or RPC acceptance beyond the assumed budget. It does not establish
