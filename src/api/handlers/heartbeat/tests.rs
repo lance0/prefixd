@@ -150,21 +150,52 @@ async fn heartbeat_only_real_lookup_outage_resets_all_and_probe_restarts_wait() 
     assert_eq!(f.rows()[1]["liveness"], "silent");
 }
 
+/// The sender disconnects before the answer. A store that misses the limit is
+/// still an outage, also if it would answer later. A healthy one is not.
+#[tokio::test(start_paused = true)]
+async fn heartbeat_slow_lookup_counts_after_a_disconnect() {
+    let millis = Duration::from_millis;
+    for (delay, reset) in [
+        (millis(999), None),
+        (millis(2500), Some("credential_store_unavailable")),
+    ] {
+        let f = Fixture::new(1);
+        assert_eq!(f.send(&f.tokens[0], "{}").await, StatusCode::NO_CONTENT);
+        *f.repo.lookup_delay.lock().unwrap() = delay;
+        {
+            let request = f.send(&f.tokens[0], "{}");
+            tokio::pin!(request);
+            assert!(futures_util::poll!(&mut request).is_pending());
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(f.repo.token_reads.load(Relaxed), 2);
+        tokio::time::sleep(LOOKUP_LIMIT - millis(1)).await;
+        tokio::task::yield_now().await;
+        assert!(f.rows()[0]["reset_reason"].is_null(), "{delay:?}");
+        tokio::time::sleep(millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(f.rows()[0]["reset_reason"].as_str(), reset, "{delay:?}");
+        let has_beat = !f.rows()[0]["last_heartbeat_age_seconds"].is_null();
+        assert_eq!(has_beat, reset.is_none());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn heartbeat_takeover_during_auth_discards_late_receipt() {
     let f = Fixture::new(1);
     let token = &f.tokens[0];
     assert_eq!(f.send(token, "{}").await, StatusCode::NO_CONTENT);
-    *f.repo.lookup_delay.lock().unwrap() = Duration::from_secs(2);
+    *f.repo.lookup_delay.lock().unwrap() = Duration::from_millis(900);
     let pending = f.send(token, "{}");
     tokio::pin!(pending);
     assert!(futures_util::poll!(&mut pending).is_pending());
+    tokio::task::yield_now().await;
     assert_eq!(f.repo.token_reads.load(Relaxed), 2);
     f.state.fence.set(false);
     assert_eq!(f.rows()[0]["reset_reason"], "standby");
     f.state.fence.set(true);
     assert_eq!(pending.await, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(f.rows()[0]["watch_elapsed_seconds"], 2);
+    assert_eq!(f.rows()[0]["watch_elapsed_seconds"], 0);
     assert_eq!(f.rows()[0]["liveness"], "waiting");
 }
 

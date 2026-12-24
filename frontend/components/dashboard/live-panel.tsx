@@ -97,6 +97,9 @@ export function incidentText({ operations }: HealthResponse): string {
     case "not_evaluated":
       return "Not evaluated"
     case "unknown":
+      // A detector has up to its whole interval for the first heartbeat. That is no problem.
+      if (operations.reason === "detector_waiting") return "Waiting for a detector"
+
       return operations.reason === "not_confirmed" ? "Not confirmed yet" : "Unknown"
     default:
       return "Unknown"

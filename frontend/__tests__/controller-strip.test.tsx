@@ -93,6 +93,19 @@ describe("controller strip", () => {
     expect(screen.getByRole("status")).toHaveTextContent(/^Operations incident open since 21 Dec( 2026)? 02:00:00 UTC \(.+ ago\): pending withdrawals, reconciliation failing\.$/)
   })
 
+  it("says in plain words which detector check failed and links to the detectors", async () => {
+    const incident = { incident_id: "incident-1", pop: "test", opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:01:00Z", resolved_at: null }
+    served!.operations = { status: "degraded", incident: { ...incident, causes: ["detector_silent", "detector_traffic_stale"] } }
+    const view = await show()
+    expect(screen.getByRole("status")).toHaveTextContent(/: a detector missed its heartbeat, a detector's traffic counters are not advancing\. See detectors$/)
+    expect(screen.getByRole("link", { name: "See detectors" })).toHaveAttribute("href", "/correlation")
+    served!.operations = { status: "degraded", incident: { ...incident, causes: ["speaker_observation"] } }
+    await act(() => view.mutate()("health-detail"))
+    await settle()
+    expect(screen.getByRole("status")).toHaveTextContent(/: speaker observation failing\.$/)
+    expect(screen.queryByRole("link", { name: "See detectors" })).not.toBeInTheDocument()
+  })
+
   it.each([
     [undefined, "Operations incident state is unavailable."],
     ["read_failed", "Operations incident state is unavailable."],
@@ -501,9 +514,9 @@ describe("controller strip", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Authentication disabled. Anyone who can reach this page has full access.")
   })
 
-  it("leaves an evaluation that is not confirmed yet to the Live panel", async () => {
+  it.each(["not_confirmed", "detector_waiting"] as const)("leaves an evaluation that is %s to the Live panel", async (reason) => {
     served!.withdrawal_backlog = { status: "observed", pending: 1, oldest_age_seconds: 119 }
-    served!.operations = { status: "unknown", reason: "not_confirmed", incident: null }
+    served!.operations = { status: "unknown", reason, incident: null }
     await show()
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
   })

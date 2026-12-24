@@ -170,18 +170,21 @@ describe("connection panel", () => {
     expect(screen.getAllByRole("status")[0]).toHaveTextContent(/^No answer\./)
   })
 
-  it("shows what the controller reports", async () => {
+  it.each([
+    ["not_confirmed", "Not confirmed yet"],
+    ["detector_waiting", "Waiting for a detector"],
+  ])("shows what the controller reports, with the incident check %s", async (reason, check) => {
     answer(() => json({
       ...HEALTH,
       speaker: { backend: "rustbgpd", capabilities: {}, daemon: { status: "observed", ready: true, observed_at: "2026-12-21T02:00:00Z" } },
       router_sessions: { status: "observed", configured: 3, disabled: 1, established: 1 },
       automation: { state: "paused" },
-      operations: { status: "unknown", reason: "not_confirmed", incident: null },
+      operations: { status: "unknown", reason, incident: null },
     }))
     await renderPage("connected")
     expect((await facts()).values).toMatchObject({
       Speaker: "rustbgpd, last read 02:00:00 UTC", Routers: "1 of 2 connected, 1 disabled", Database: "Connected",
-      Automation: "Paused", "Incident check": "Not confirmed yet",
+      Automation: "Paused", "Incident check": check,
     })
   })
 

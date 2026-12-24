@@ -1097,8 +1097,8 @@ export interface HealthResponse {
   /** Operations incident state; additive, absent from older controllers. */
   operations?: {
     status: "ok" | "degraded" | "unknown" | "not_evaluated"
-    /** Why `status` is `unknown`: the read failed, or no fresh clean evaluation yet. */
-    reason?: "read_failed" | "not_confirmed"
+    /** Why `status` is `unknown`: the read failed, no fresh clean evaluation yet, or only a detector has not checked in yet. */
+    reason?: "read_failed" | "not_confirmed" | "detector_waiting"
     incident: {
       incident_id: string
       pop: string

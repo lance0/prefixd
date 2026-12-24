@@ -1579,7 +1579,7 @@ mod tests {
                 "reason",
                 enum_values!(
                     crate::api::handlers::OperationsReason,
-                    [ReadFailed, NotConfirmed]
+                    [ReadFailed, NotConfirmed, DetectorWaiting]
                 ),
             ),
             (

@@ -1059,11 +1059,17 @@ grant still authorizes reports. Use distinct source names and grants for
 independent monitors. A second sender with the same name can mask silence.
 
 Leave traffic monitoring off on quiet feeds. Changing the interval preserves
-receipts. Turning traffic monitoring off drops only traffic evidence. Remove
-both settings and reload to retire a watch. Restoring it starts a new wait.
-A restart, takeover or failed token-store lookup clears local evidence.
+receipts, but a longer one does not end an open fault: that needs a new
+heartbeat or new progress. Turning traffic monitoring off drops only traffic
+evidence. Remove both settings and reload to retire a watch. Restoring it
+starts a new wait. A restart, takeover or failed token-store lookup clears
+local evidence. A heartbeat's lookup fails if it takes longer than one second.
 After a failure, prefixd checks the token store every five seconds and starts
-the wait when a read succeeds. Automation pause leaves watches running.
+the wait when a read succeeds within one second. While the store stays slower
+than that, heartbeats get `503`, every watch shows `unknown` with the reason
+`credential_store_unavailable`, `operations` in health detail stays
+`not_confirmed`, and no silent detector is reported. Automation pause leaves
+watches running.
 
 On **Detectors**, edit the source and set **Longest gap (seconds)**.
 Select **Expects traffic counters** only if the detector measures traffic
@@ -1071,7 +1077,13 @@ and the counters should keep advancing. Clear the gap to stop both checks.
 **Last report** tracks attack reports, not liveness. **Last heartbeat**
 shows check-ins even for detectors that have never reported an attack.
 A failed or old health read cannot confirm a check-in. See also
-[status and doctor](cli.md#detector-watches-in-status). No alerts are sent.
+[status and doctor](cli.md#detector-watches-in-status).
+
+A source that misses its gap, or whose expected counters stop, opens an
+[operational incident](../how-to/alerting.md#when-a-detector-goes-silent) on
+the active enforced controller. Destinations with `operations: true` receive
+it. No rule changes. Keep the watches the same on all controllers of a POP: a
+source that is missing after a takeover counts as removed, not as silent.
 
 #### Open attacks
 

@@ -143,6 +143,7 @@ pub enum OperationsStatus {
 pub enum OperationsReason {
     ReadFailed,
     NotConfirmed,
+    DetectorWaiting,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -153,8 +154,10 @@ pub struct OperationsHealth {
     #[schema(value_type = OperationsStatus)]
     status: &'static str,
     /// Why the state is `unknown`: `read_failed` (the incident read failed or
-    /// timed out) or `not_confirmed` (no clean evaluator step within 15 s,
-    /// including a step with an unread input or a pending confirmation hold).
+    /// timed out), `not_confirmed` (no clean evaluator step within 15 s,
+    /// including a step with an unread input or a pending confirmation hold)
+    /// or `detector_waiting` (only a detector watch without evidence yet keeps
+    /// the last step from being clean).
     #[schema(value_type = Option<OperationsReason>)]
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
@@ -196,6 +199,9 @@ async fn observe_operations(
     if snapshot.reconciliation.is_none() {
         return (OperationsHealth::not_evaluated(), Some(epoch));
     }
+    let is_recent = |at: Option<tokio::time::Instant>| {
+        at.is_some_and(|at| at.elapsed() <= std::time::Duration::from_secs(15))
+    };
     let repo = match state.repo.clone().for_bounded_reads(deadline) {
         Ok(repo) => repo,
         Err(error) => {
@@ -211,16 +217,13 @@ async fn observe_operations(
         },
         // `ok` needs a recent clean evaluator step in this epoch, not just no
         // row. Three missed 5-second ticks mean the evaluator may be wedged.
-        Ok(None)
-            if snapshot
-                .incidents_evaluated_at
-                .is_some_and(|at| at.elapsed() <= std::time::Duration::from_secs(15)) =>
-        {
-            OperationsHealth {
-                status: "ok",
-                reason: None,
-                incident: None,
-            }
+        Ok(None) if is_recent(snapshot.incidents_evaluated_at) => OperationsHealth {
+            status: "ok",
+            reason: None,
+            incident: None,
+        },
+        Ok(None) if is_recent(snapshot.detectors_waiting_at) => {
+            OperationsHealth::unknown("detector_waiting")
         }
         Ok(None) => OperationsHealth::unknown("not_confirmed"),
         Err(error) => {
