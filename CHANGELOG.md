@@ -324,7 +324,9 @@ the controller upgrade.
   `attack.rules` lists up to 20 live rules. `prefixd_open_attacks` counts
   attacks by coverage. `attack.unprotected` warns about attacks without a live
   rule, partial refusals and unknown coverage, independently of ending
-  warnings.
+  warnings. It stays silent while a confirmed [scrubber
+  diversion](docs/how-to/alerting.md#open-attacks-without-a-rule) covers the
+  attack, and warns when that diversion ends first.
 - **[See when a rule will stop](docs/reference/api.md#get-event).** Report and
   rule details explain when automatic protection ends and what action remains
   possible. `prefixdctl events show` and the event API expose
