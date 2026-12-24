@@ -33,6 +33,7 @@ mod renewal_selection;
 mod renewal_stalls;
 mod renewal_ticks;
 mod rules;
+mod safelist;
 mod unban;
 use age::*;
 use rules::*;

@@ -1664,6 +1664,47 @@ async fn a_failed_renewal_in_an_ended_turn_stops_before_readback_and_exports() {
     assert_eq!(told(&mut feed), 0);
 }
 
+/// Automation Pause leaves diversion expiry and its guarded drain running.
+#[tokio::test(start_paused = true)]
+async fn automation_pause_does_not_hold_a_due_diversion() {
+    let (state, repo, fake, clock, [due_id, live_id]) = two_active_rows_with_ttl([60, 300]).await;
+    let saved = async |id| repo.get_diversion(id).await.unwrap().unwrap();
+    let due_key = saved(due_id).await.rule.nlri.compute_hash();
+    let live_key = saved(live_id).await.rule.nlri.compute_hash();
+    repo.set_automation(POP, true, "admin", Some("incident review"), None)
+        .await
+        .unwrap();
+
+    // Keep renewing the sibling throughout the old add window. Jumping the
+    // whole window in one step would lose its speaker generation too.
+    let drain = u64::from(WINDOW_SECONDS).div_ceil(PASS_PERIOD_SECONDS);
+    clock.advance(jiff::SignedDuration::from_secs(61));
+    for tick in 0..=drain {
+        if tick > 0 {
+            tokio::time::advance(Duration::from_secs(PASS_PERIOD_SECONDS)).await;
+        }
+        ready(&state).await;
+        pass(&state).await.unwrap();
+        assert!(repo.automation_control(POP).await.unwrap().paused);
+        let due = saved(due_id).await;
+        let expected = if tick == drain {
+            DiversionStatus::Withdrawn
+        } else {
+            DiversionStatus::Withdrawing
+        };
+        assert_eq!(
+            due.status, expected,
+            "a paused POP still ends a due diversion"
+        );
+        assert_eq!(due.last_error, None);
+        assert_eq!(saved(live_id).await.status, DiversionStatus::Active);
+        assert!(fake.deleted.lock().unwrap().contains(&due_key));
+        let installed = fake.rows.lock().unwrap();
+        assert!(!installed.contains_key(&due_key));
+        assert!(installed.contains_key(&live_key));
+    }
+}
+
 #[cfg(feature = "test-utils")]
 #[path = "budget_tests.rs"]
 mod budget;
