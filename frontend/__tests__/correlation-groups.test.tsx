@@ -110,7 +110,7 @@ describe("GroupsTab", () => {
       await act(() => vi.advanceTimersByTimeAsync(0))
       fireEvent.click(screen.getByRole("button", { name: "Load more" }))
       await act(() => vi.advanceTimersByTimeAsync(0))
-      expect(itemButton("grp-149").closest("tr")).toHaveTextContent("Corroborated")
+      expect(itemButton("grp-149").closest("tr")).toHaveTextContent("No new rule yet")
       ended = true
       await act(() => vi.advanceTimersByTimeAsync(15_000))
       expect(itemIds()).toHaveLength(150)
