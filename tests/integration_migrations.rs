@@ -1746,15 +1746,15 @@ async fn automation_migration_upgrades_a_busy_028_and_a_replay_keeps_the_pause()
     );
 }
 
-/// A filled 037 database keeps every event row when the rule-report index is
+/// A filled 038 database keeps every event row when the rule-report index is
 /// added, and replaying the migration changes nothing.
 #[tokio::test]
-async fn migration_038_adds_the_rule_report_index_without_rewriting_events() {
+async fn migration_039_adds_the_rule_report_index_without_rewriting_events() {
     use prefixd::db::RepositoryTrait;
 
     let fixture = start_postgres().await;
     let pool = connect(&fixture).await;
-    initialize_at(&pool, 37).await;
+    initialize_at(&pool, 38).await;
     sqlx::raw_sql(
         "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
                              victim_ip, vector, action, outcome, outcome_mitigation_ids)
@@ -1776,11 +1776,11 @@ async fn migration_038_adds_the_rule_report_index_without_rewriting_events() {
     let before: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
 
     let migrated = prefixd::db::init_postgres_pool(&fixture.url).await.unwrap();
-    assert_eq!(recorded(&pool).await[37].1, "event_rule_reports");
-    let (_, _, sql) = MIGRATIONS[37];
-    sqlx::raw_sql(sql).execute(&pool).await.expect("replay 038");
+    assert_eq!(recorded(&pool).await[38].1, "event_rule_reports");
+    let (_, _, sql) = MIGRATIONS[38];
+    sqlx::raw_sql(sql).execute(&pool).await.expect("replay 039");
     let after: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
-    assert_eq!(after, before, "038 changed stored events");
+    assert_eq!(after, before, "039 changed stored events");
 
     let definition: String = sqlx::query_scalar(
         "SELECT indexdef FROM pg_indexes

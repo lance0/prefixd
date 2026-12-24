@@ -1,4 +1,4 @@
--- Migration 038: find the bans that list a rule.
+-- Migration 039: find the bans that list a rule.
 --
 -- `GET /v1/events?mitigation_id=` reads one rule's linked bans through this
 -- partial GIN index on `outcome_mitigation_ids`. Unbans also store IDs they

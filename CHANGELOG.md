@@ -110,14 +110,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after prefixd if a neighbor uses Graceful Restart.** Compose now pins it, and
   the next plain `docker compose up -d` replaces the speaker. The minimum stays
   0.88.0. A `PREFIXD_RUSTBGPD_IMAGE` line in `.env` keeps the old image.
-- **[Rule reports and migration 038](docs/how-to/upgrading.md#rule-reports-and-migration-038).**
-  Migration 038 adds a partial GIN index to `events` for bans that list a
+- **[Rule reports and migration 039](docs/how-to/upgrading.md#rule-reports-and-migration-039).**
+  Migration 039 adds a partial GIN index to `events` for bans that list a
   rule. It rewrites no row, but it reads the table once and blocks new reports
   while it builds. With one million bans on the test machine the build took
   about 3 to 11 seconds and the index used 45 to 69 MB. The migration is
   one-way, like the others in this release. Stop every controller that shares
   the database and upgrade them together.
-- **Migrations 029–038 are one-way.** Stop inputs and all controllers sharing
+- **Migrations 029–039 are one-way.** Stop inputs and all controllers sharing
   the database, including standbys, then take and verify the final backup.
   A running 0.30.0 controller ignores [automation pauses](docs/how-to/upgrading.md#schema-029-is-one-way).
   To go back, isolate detectors and restore that backup. A restore can revive
