@@ -375,6 +375,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **[See which rules end first](docs/reference/api.md#open-attacks).**
+  Report details link to the first 20 live rules of an attack and show each
+  action and deadline. `GET /v1/events` returns them in `attack.rules`.
 - **[Check when a detector last called in](docs/reference/configuration.md#detector-heartbeats).**
   Opt in per source and send `POST /v1/detectors/heartbeat` with an ingest
   token. Set the longest gap on Detectors and see the last heartbeat beside

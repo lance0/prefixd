@@ -1457,6 +1457,13 @@ also retains loaded rows for the app lifetime. Large-history memory and
         "rules_refused": 0,
         "rules_live": 1,
         "rule_expires_at": "2026-01-18T10:32:00Z",
+        "rules": [
+          {
+            "mitigation_id": "660e8400-e29b-41d4-a716-446655440001",
+            "action_type": "police",
+            "expires_at": "2026-01-18T10:32:00Z"
+          }
+        ],
         "closes_at": "2026-01-18T16:30:00Z"
       }
     }
@@ -1487,6 +1494,7 @@ This version only shows and alerts; it keeps no rule alive.
 | `rules_refused` | Rules refused when the ban was answered |
 | `rules_live` | Rules that are active, before their deadline and without a pending withdrawal |
 | `rule_expires_at` | The earliest deadline of the live rules; absent without one |
+| `rules` | Up to 20 live rules linked to this ban, earliest `expires_at` first, then `mitigation_id`. `action_type` is the stored action. `rules_live` counts all of them, including any beyond 20. Dry-run rules count; observing trials do not |
 | `closes_at` | When the attack closes if no end arrives |
 | `ended_at`, `ended_by` | Once ended: the time, and `unban`, `withdrawal`, `safelist`, `setting`, `max_age` or `mode` |
 
