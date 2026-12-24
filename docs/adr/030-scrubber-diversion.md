@@ -855,11 +855,13 @@ victim, it says nothing useful, and the end of the diversion then passes in sile
   rules, no protocol or the protocol of the attack, and nothing narrower. Ports or
   sources can miss traffic, and a report does not promise to list them all.
 
-In every other state, and when the diversions cannot be read, the alert goes out and
-names the state. An attack whose diversion was confirmed is new again once it is not.
+In every other state the alert goes out and names the state. When the diversions
+cannot be read, it goes out as if there were none. An attack whose diversion was confirmed is new again once it is not.
 The decision comes from the durable row and the current authorization on each pass, so
 a restart alerts rather than forgets. Coverage in the API, the metric and the pages
 does not change: such an attack still counts as one without a rule.
 
 `active` proves local confirmation, not that a router diverts or a scrubber cleans
-the traffic. The alert follows the same limit.
+the traffic. The alert follows the same limit. The check reads the rows without the
+lifecycle lock, and the lifecycle notices a rule lost at the speaker on its next pass,
+so the alert can be a few passes of five seconds late.

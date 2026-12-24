@@ -548,7 +548,7 @@ mitigation where one is still needed.
   protects the address: its announcement is confirmed locally, its profile is
   armed and ready, and it matches all traffic of the attack's protocol to the
   address in the scope of detector rules. When that ends, for whatever reason,
-  the next pass reports the attacks that are still open.
+  the attacks that are still open are reported, usually within ten seconds.
 - Any other diversion silences nothing. The message says that it is not
   confirmed yet, is no longer confirmed, is being withdrawn, or covers only part
   of the attack's traffic, for example because it names ports. An attack whose

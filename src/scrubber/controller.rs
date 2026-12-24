@@ -1242,14 +1242,16 @@ impl ScrubberController {
     /// The diversions among `rows` whose announcement was confirmed locally and
     /// that nothing has stopped since. The stored status alone does not say so: a
     /// latched profile, a failed pass or a restart ends the authorization before
-    /// any withdrawal is stored. This waits for a running lifecycle pass.
+    /// any withdrawal is stored. This waits for a running lifecycle pass, and
+    /// `rows` are from before it: a withdrawal in between shows one read later.
     pub(crate) async fn announced(
         &self,
         rows: &[Diversion],
         turn: &Turn,
-        now: Timestamp,
+        clock: &dyn crate::clock::Clock,
     ) -> std::collections::HashSet<Uuid> {
         let runtime = self.runtime.lock().await;
+        let now = clock.now();
         rows.iter()
             .filter(|row| {
                 row.status == DiversionStatus::Active

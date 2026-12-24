@@ -804,7 +804,7 @@ async fn announced_ends_with_the_authorization_not_with_the_stored_status() {
         let announced = async |state: &AppState| {
             let rows = repo.list_diversions(&state.settings.pop).await.unwrap();
             let turn = state.fence.begin_turn().unwrap();
-            let announced = state.scrubber.announced(&rows, &turn, state.clock.now());
+            let announced = state.scrubber.announced(&rows, &turn, state.clock.as_ref());
             let status = rows.first().map(|row| row.status);
             (announced.await.len(), status)
         };

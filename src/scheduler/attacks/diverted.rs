@@ -25,9 +25,8 @@ pub(super) async fn read(
         if diversions.is_empty() {
             return Ok(Default::default());
         }
-        // After the rows: what has stopped since then counts.
-        let now = state.clock.now();
-        let announced = state.scrubber.announced(&diversions, turn, now).await;
+        let clock = state.clock.as_ref();
+        let announced = state.scrubber.announced(&diversions, turn, clock).await;
         Ok((diversions, announced))
     };
     let (diversions, announced) = tokio::time::timeout_at(deadline, read)
