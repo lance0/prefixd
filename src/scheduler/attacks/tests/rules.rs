@@ -113,7 +113,11 @@ pub(super) async fn live_rules_cap_details_not_count(db: Db) {
         )
         .unwrap();
     }
-    let w = World::with_playbooks(&db, &books, |s| s.quotas.max_active_per_customer = 30);
+    let w = World::with_playbooks(&db, &books, |s| {
+        alerting(s);
+        s.quotas.max_active_per_customer = 30;
+        s.guardrails.max_lifetime_seconds = Some(600);
+    });
     w.event(pair("many")).await;
     let mut rules = w.rules().await;
     assert_eq!(rules.len(), 21);
@@ -124,5 +128,17 @@ pub(super) async fn live_rules_cap_details_not_count(db: Db) {
     assert_eq!(
         attack["rules"],
         json!(rules[..20].iter().map(detail).collect::<Vec<_>>())
+    );
+    w.pass(&mut AttackWindow::default()).await;
+    let warned: HashSet<_> = w
+        .attack_alerts()
+        .await
+        .into_iter()
+        .filter(|a| a.event_type == AlertEventType::AttackEnding)
+        .map(|a| a.mitigation_id.unwrap())
+        .collect();
+    assert_eq!(
+        warned,
+        rules.iter().map(|r| r.mitigation_id.to_string()).collect()
     );
 }

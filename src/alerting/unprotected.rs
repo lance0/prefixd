@@ -1,6 +1,6 @@
 use super::{Alert, AlertEventType, AlertSeverity, AlertingService};
 use crate::domain::{AttackCoverage, AttackRow};
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -11,8 +11,6 @@ use uuid::Uuid;
 
 /// After a message, the next one for the same customer waits this long.
 const QUIET: Duration = Duration::from_secs(300);
-/// Do not wait when a rule of an `unknown` attack ends this soon: three passes.
-const URGENT: SignedDuration = SignedDuration::from_secs(15);
 /// Each destination has a bounded queue. Customers above this wait for the next
 /// pass, so an attack on many of them does not fill it.
 const MESSAGES_PER_PASS: usize = 8;
@@ -30,23 +28,20 @@ pub(crate) struct UnprotectedWindow {
 }
 
 impl UnprotectedWindow {
-    /// `customers` has the open attacks that need attention now. Without `complete`
-    /// some can be missing, so what was told stays told.
+    /// Called only after a complete pass.
     pub(crate) fn notify(
         &mut self,
         alerting: &Arc<AlertingService>,
         pop: &str,
         dry_run: bool,
         customers: HashMap<Option<String>, Vec<AttackRow>>,
-        complete: bool,
-        now: Timestamp,
     ) {
         // An attack counts as told once a destination took the message into its
         // queue. Otherwise the next pass tries again.
         if !alerting.has_any_recipient(&AlertEventType::AttackUnprotected) {
             return;
         }
-        for (customer, attacks) in self.due(customers, complete, now) {
+        for (customer, attacks) in self.due(customers) {
             let alert = warning(pop, customer.as_deref(), &attacks).mark_dry_run(dry_run);
             if alerting.notify(alert) {
                 self.mark(customer, &attacks);
@@ -57,14 +52,10 @@ impl UnprotectedWindow {
     fn due(
         &mut self,
         mut customers: HashMap<Option<String>, Vec<AttackRow>>,
-        complete: bool,
-        now: Timestamp,
     ) -> Vec<(Option<String>, Vec<AttackRow>)> {
         let at = Instant::now();
-        if complete {
-            let open: HashSet<Uuid> = customers.values().flatten().map(|a| a.event_id).collect();
-            self.told.retain(|(id, _)| open.contains(id));
-        }
+        let open: HashSet<Uuid> = customers.values().flatten().map(|a| a.event_id).collect();
+        self.told.retain(|(id, _)| open.contains(id));
         self.sent.retain(|_, sent| at.duration_since(*sent) < QUIET);
 
         for attacks in customers.values_mut() {
@@ -73,12 +64,7 @@ impl UnprotectedWindow {
         }
         let mut due: Vec<_> = customers
             .into_iter()
-            .filter(|(customer, attacks)| {
-                attacks.first().is_some_and(|first| {
-                    !self.sent.contains_key(customer)
-                        || deadline(first).is_some_and(|until| until <= now + URGENT)
-                })
-            })
+            .filter(|(customer, attacks)| !self.sent.contains_key(customer) && !attacks.is_empty())
             .collect();
         due.sort_by_key(|(_, attacks)| urgency(&attacks[0]));
         due.truncate(MESSAGES_PER_PASS);
@@ -95,14 +81,8 @@ fn key(attack: &AttackRow) -> (Uuid, bool) {
     (attack.event_id, attack.rules_live > 0)
 }
 
-/// When an `unknown` attack loses a rule that a resend cannot bring back.
-fn deadline(attack: &AttackRow) -> Option<Timestamp> {
-    attack.live_until.filter(|_| !attack.answered())
-}
-
-fn urgency(attack: &AttackRow) -> (bool, Option<Timestamp>, Timestamp, Uuid) {
-    let until = deadline(attack);
-    (until.is_none(), until, attack.ingested_at, attack.event_id)
+fn urgency(attack: &AttackRow) -> (Timestamp, Uuid) {
+    (attack.ingested_at, attack.event_id)
 }
 
 fn warning(pop: &str, customer: Option<&str>, attacks: &[AttackRow]) -> Alert {
@@ -160,15 +140,11 @@ fn problem(attack: &AttackRow) -> String {
         .as_deref()
         .map(|reason| format!(" ({})", clip(reason)))
         .unwrap_or_default();
-    match (attack.coverage(), attack.live_until) {
-        (AttackCoverage::Unknown, Some(until)) => format!(
-            "no answer was stored for this ban. Its rule ends at {} and a resend cannot extend it",
-            utc(until)
-        ),
-        (AttackCoverage::Unknown, None) => {
+    match attack.coverage() {
+        AttackCoverage::Unknown => {
             format!("no answer was stored for this ban, and it has no rule{reason}")
         }
-        (AttackCoverage::Some, _) => format!("some rules were refused{reason}"),
+        AttackCoverage::Some => format!("some rules were refused{reason}"),
         _ if attack.rules_linked > 0 => "its rule ended".into(),
         _ => format!("no rule: {}{reason}", attack.outcome.as_str()),
     }
@@ -237,12 +213,8 @@ mod tests {
 
     impl UnprotectedWindow {
         /// The messages of one pass, all taken by a destination.
-        fn tell(
-            &mut self,
-            customers: HashMap<Option<String>, Vec<AttackRow>>,
-            now: Timestamp,
-        ) -> usize {
-            let due = self.due(customers, true, now);
+        fn tell(&mut self, customers: HashMap<Option<String>, Vec<AttackRow>>) -> usize {
+            let due = self.due(customers);
             for (customer, attacks) in &due {
                 self.mark(customer.clone(), attacks);
             }
@@ -258,8 +230,7 @@ mod tests {
                 .collect()
         };
         let mut window = UnprotectedWindow::default();
-        let now = Timestamp::now();
-        let told: Vec<_> = (0..4).map(|_| window.tell(customers(), now)).collect();
+        let told: Vec<_> = (0..4).map(|_| window.tell(customers())).collect();
         assert_eq!(told, [8, 8, 4, 0]);
     }
 
@@ -278,7 +249,7 @@ mod tests {
         let mut window = UnprotectedWindow::default();
         let mut pass = || {
             let customers = HashMap::from([(None, vec![attack(1, "x")])]);
-            window.notify(&alerting, "iad1", false, customers, true, Timestamp::now());
+            window.notify(&alerting, "iad1", false, customers);
             std::mem::take(&mut *alerting.lock_notified()).len()
         };
         let (first, second) = (fill(0), fill(1));
@@ -302,12 +273,11 @@ mod tests {
             )])
         };
         let mut window = UnprotectedWindow::default();
-        let now = Timestamp::now();
-        assert_eq!(window.tell(one(1), now), 1);
+        assert_eq!(window.tell(one(1)), 1);
         tokio::time::advance(QUIET).await;
-        assert_eq!(window.tell(one(1), now), 0);
-        assert_eq!(window.tell(one(0), now), 1);
+        assert_eq!(window.tell(one(1)), 0);
+        assert_eq!(window.tell(one(0)), 1);
         tokio::time::advance(QUIET).await;
-        assert_eq!(window.tell(one(0), now), 0);
+        assert_eq!(window.tell(one(0)), 0);
     }
 }

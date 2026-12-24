@@ -1,5 +1,5 @@
 //! The open-attack pass (ADR 045): every five seconds it counts the open
-//! attacks, sends `attack.unprotected` and stores the ends that no decision
+//! attacks, warns about ending or missing rules and stores the ends that no decision
 //! stored. It changes no rule and calls no speaker.
 
 use std::collections::{HashMap, HashSet};
@@ -9,6 +9,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use tokio::time::{Instant, MissedTickBehavior};
 
+mod ending;
 use super::operations::publish;
 use crate::alerting::UnprotectedWindow;
 use crate::correlation::CorrelationConfig;
@@ -17,6 +18,8 @@ use crate::domain::{
 };
 use crate::error::{PrefixdError, Result};
 use crate::{fence::Turn, state::AppState};
+use ending::AttackWindow;
+pub(crate) use ending::{for_rule, rule_outlook};
 
 const PERIOD: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -163,7 +166,7 @@ pub(crate) async fn end_attacks_of_sources(
 }
 
 /// Count and alert. Returns the ends to store.
-async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) -> Vec<AttackEnding> {
+async fn pass(state: &AppState, turn: &Turn, window: &mut AttackWindow) -> Vec<AttackEnding> {
     let Open {
         rows,
         ends,
@@ -197,10 +200,31 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) -> 
         }
     });
 
+    if unanswered_left_out || turn.ensure().is_err() {
+        return ends;
+    }
+    let alerting = state.alerting.read().await.value.clone();
+    use crate::alerting::AlertEventType;
+    if !alerting.has_any_recipient(&AlertEventType::AttackEnding)
+        && !alerting.has_any_recipient(&AlertEventType::AttackUnprotected)
+    {
+        return ends;
+    }
+    let warnings = match ending::warnings(state, &rows).await {
+        Ok(warnings) => warnings,
+        Err(error) => {
+            tracing::warn!(%error, "open attack rule deadlines unavailable; skipping alerts");
+            return ends;
+        }
+    };
     let mut customers: HashMap<_, Vec<_>> = HashMap::new();
     {
         let inventory = state.inventory.read().await;
-        for row in rows.into_iter().filter(AttackRow::needs_attention) {
+        for row in rows
+            .into_iter()
+            .filter(AttackRow::needs_attention)
+            .filter(|row| !warnings.covered.contains(&row.event_id))
+        {
             let customer = crate::domain::parse_flowspec_destination(&row.victim_ip)
                 .ok()
                 .and_then(|destination| {
@@ -211,15 +235,19 @@ async fn pass(state: &AppState, turn: &Turn, window: &mut UnprotectedWindow) -> 
             customers.entry(customer).or_default().push(row);
         }
     }
-    let alerting = state.alerting.read().await.value.clone();
     if turn.ensure().is_ok() {
-        window.notify(
+        window.ending.notify(
+            &alerting,
+            &state.settings.pop,
+            state.is_dry_run(),
+            warnings.due,
+            &warnings.live,
+        );
+        window.unprotected.notify(
             &alerting,
             &state.settings.pop,
             state.is_dry_run(),
             customers,
-            !unanswered_left_out,
-            state.clock.now(),
         );
     }
     ends
@@ -253,7 +281,7 @@ pub async fn run_open_attacks(state: Arc<AppState>) {
         let Ok(turn) = state.fence.begin_turn() else {
             continue;
         };
-        let mut window = UnprotectedWindow::default();
+        let mut window = AttackWindow::default();
         let mut ticks = tokio::time::interval(PERIOD);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let lost = turn.lost();

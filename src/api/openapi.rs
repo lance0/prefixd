@@ -70,6 +70,7 @@ use crate::error::ApiErrorCode;
         super::handlers::bulk_withdraw_mitigations,
         super::handlers::bulk_acknowledge_mitigations,
         super::handlers::list_events,
+        super::handlers::get_event,
         super::handlers::attack_rates,
         super::handlers::observed_totals,
         super::handlers::list_observed_rules,
@@ -290,6 +291,9 @@ use crate::error::ApiErrorCode;
             BatchEventResult,
             EventsListResponse,
             super::handlers::ListedEvent,
+            super::handlers::DetailedEvent,
+            super::handlers::DetailedRule,
+            crate::domain::RenewalBlockedReason,
             AuditListResponse,
             crate::db::TimeseriesBucket,
             NotificationPreferences,
@@ -710,6 +714,31 @@ mod tests {
         assert!(
             missing.is_empty() && unrouted.is_empty(),
             "routes missing from OpenAPI: {missing:?}\nOpenAPI operations with no route: {unrouted:?}"
+        );
+    }
+
+    #[test]
+    fn event_detail_types_the_optional_renewal_reason() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).unwrap();
+        let schemas = &doc["components"]["schemas"];
+        let detail = &schemas["DetailedRule"];
+        assert!(
+            detail
+                .to_string()
+                .contains("#/components/schemas/RenewalBlockedReason")
+        );
+        assert!(detail.to_string().contains("automatic_stop_at"));
+        assert!(
+            !schemas["AttackRule"]
+                .to_string()
+                .contains("automatic_stop_at")
+        );
+        assert_eq!(
+            schemas["RenewalBlockedReason"]["enum"]
+                .as_array()
+                .unwrap()
+                .len(),
+            8
         );
     }
 
@@ -1408,7 +1437,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((checked, exceptional), (377, 44));
+        assert_eq!((checked, exceptional), (380, 44));
 
         let mut dual = vec![
             ("get", "/v1/automation", "503"),

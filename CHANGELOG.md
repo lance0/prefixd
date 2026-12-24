@@ -37,8 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and blocks `events` while the index is built. Upgrade all controllers that
   share the database together. A job with the
   [retention SQL](docs/how-to/troubleshooting.md#database-growth)
-  needs its new last statement. Add `attack.unprotected` to explicit alert filters, and
-  remove it from filters and mutes before downgrading.
+  needs its new last statement. Add `attack.unprotected` and `attack.ending` to
+  explicit alert filters, and remove both from filters and mutes before
+  downgrading.
 - **[Move FlowSpec TTL bounds to timers](docs/how-to/upgrading.md#flowspec-ttl-bounds).**
   Move any `guardrails.min_ttl_seconds` or `guardrails.max_ttl_seconds`
   override to `timers` before upgrading. Startup, reload and `--check`
@@ -414,6 +415,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   setting for `fastnetmon` and `alertmanager`; upgrades leave it off. The
   controller renews qualifying FlowSpec rules at half TTL and counts confirmed
   renewals and failed passes separately.
+- **[See when an open attack's protection will stop](docs/reference/api.md#get-event).**
+  `GET /v1/events/{id}` and `prefixdctl events show` show each live rule's
+  `automatic_stop_at` in UTC and `renewal_blocked_reason` when renewal is
+  blocked. The new `attack.ending` warning names the exact automatic stop 15
+  minutes before it, or on the next complete pass for an unknown attack with a
+  live rule. It sends one message per POP, rule and end, never grouped, and
+  never together with `attack.unprotected` for the same attack in the same
+  state. A detector that still sees an attack after its maximum age must report
+  it under a fresh ID, or a person creates the rule by hand. Add `attack.ending`
+  to explicit alert `events` lists.
 - **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).**
   `prefixdctl inventory import netbox` previews tagged customers, prefixes,
   services and assets. `--output` publishes the file. Timers can reload

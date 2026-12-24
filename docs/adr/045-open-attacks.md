@@ -3,8 +3,9 @@
 ## Status
 
 Accepted 2026-12-22. Slice 1 is built. Slice 2 includes the unban of §6 with
-`rule_kept`, the playbook TTL check and admission by age. Renewal is built;
-`attack.ending` is not built.
+`rule_kept`, the playbook TTL check and admission by age. Slice 2 renewal,
+`attack.ending`, the event detail fields, `prefixdctl` and the operator
+documents are built; the dashboard update is not built, and 0.31 waits for it.
 
 ## Amendment 2026-12-23: renewing a shared rule
 
@@ -161,9 +162,9 @@ If it cannot be read, nothing is renewed, counted or alerted. A ban still being
 processed is not `unknown`: it has the lifecycle lock until its answer is written.
 The pass reads without that lock, then takes it only to read the bans without a final
 answer again. If that fails or takes too long, those attacks are not known yet: the
-pass logs a warning and leaves out the count of `unknown`, and they get no alert and
-no end. All others are counted and alerted as usual. The list uses what the last pass
-saw.
+pass logs a warning, omits the `unknown` count and records no end for those
+attacks. It still counts answered attacks, but sends no alerts and keeps the
+previous warning state until a complete read. The list uses what the last pass saw.
 
 **Coverage is computed.** A rule is live if it is active, its deadline has not
 passed and it has no pending withdrawal, whether or not the expiry check has run.
@@ -411,8 +412,13 @@ an error can be followed by a success.
 ### 7. What an operator sees
 
 - Events and the dashboard show open, ended (and by what) or `unknown`, coverage,
-  the reason, and the deadline and stop in UTC. `GET /v1/events` filters on attacks
-  that are `none` or `unknown`.
+  the reason, and the deadline and stop in UTC. `GET /v1/events/{id}` adds each
+  live rule's `automatic_stop_at` and `renewal_blocked_reason`, and
+  `prefixdctl events show` prints them. `GET /v1/events` filters on attacks that
+  are `none` or `unknown`. A dashboard update for these fields follows separately.
+  If renewal skips a busy row with `SKIP LOCKED`, `renewal_blocked_reason`
+  stays absent. The next check can retry the same rule; contention changes
+  neither its eligibility nor its automatic stop.
 - `prefixd_open_attacks{pop,coverage}` counts them, with `unknown` as its own
   value. A failed read removes the series; it never reports zero.
 - The pre-resume review of [ADR 039](039-pause-automated-mitigations.md) also
@@ -423,7 +429,7 @@ an error can be followed by a success.
 | Alert | Sent |
 | --- | --- |
 | `attack.ending`, warning (slice 2) | For an open attack, 15 minutes before the rule's automatic stop, or at once if less time remains. If nothing extends the rule, use the timing below. An `unknown` attack with a live rule warns on the next successful pass regardless of time. One message per rule and warning deadline, never grouped, with the exact end time and what a person can do |
-| `attack.unprotected`, warning | When an attack becomes `none`, or opens with a rule refused by quota, rate, another owner or the speaker, or is `unknown` without a live rule. Not for a person's withdrawal, a missing playbook or a missing corroboration; `event.not_owned` covers inventory |
+| `attack.unprotected`, warning | When an attack becomes `none`, or opens with a rule refused by quota, rate, another owner or the speaker, or is `unknown` without a live rule. Not for a person's withdrawal, a missing playbook or a missing corroboration; `event.not_owned` covers inventory. Never sent together with `attack.ending` for the same attack in the same state, also for a partly refused ban; when the last rule then ends while the attack is open, `attack.unprotected` follows |
 
 For a blackhole or any other rule that nothing extends, warn on the first
 pass at or after both `expires_at - 900 seconds` and the midpoint between
@@ -446,7 +452,7 @@ FastNetMon Community with `ban_time` 1900, police TTL 120 and lease 60:
 | Case | Result |
 | --- | --- |
 | Normal end | Rule until 120 seconds, renewed at 60 and then once a minute. The unban comes at about 1900 to 1960 if the attack is over, and the rule is withdrawn |
-| Lost unban | Warning at 5:45 hours, last deadline at 6:00, then `attack.unprotected`. The unban of a later ban for the same victim ends both attacks |
+| Lost unban | Warning at 5:45 hours, last deadline and attack close at 6:00, no second alert. The attack ends by `max_age`; a detector that still sees it must report it under a fresh ID or a person creates the rule by hand. The unban of a later ban for the same victim ends both attacks |
 | FastNetMon restarts | It keeps bans [in memory only][fnm-mem] and [exits without unbans][fnm-exit]. A running attack gets a new ID; a finished one is a lost unban |
 | Pause at 600 | Rule ends by 720, then the alert. FastNetMon stays silent. The review shows what to create by hand. After a shorter pause the live rule is renewed again |
 | prefixd is back before the deadline, 60 to 120 seconds away | A leased rule leaves the speaker after one lease and returns with prefixd |
@@ -500,7 +506,8 @@ and the list of live rules, land these changes in order:
   and lease notification together. Prove the rule and load requirements below.
 - **C. Operator view.** Show `automatic_stop_at` and `renewal_blocked_reason`,
   add `attack.ending`, update the dashboard and document operation and upgrades.
-  Do not release 0.31 between B and C.
+  The controller, CLI, event detail and documents are built. The dashboard
+  lands separately. Do not release 0.31 between B and C.
 
 Before B merges, the [lease model](../../formal/leases/README.md) must pass
 both `just check-leases` and `just check-leases-deep`, and the

@@ -1990,6 +1990,25 @@ impl RepositoryTrait for MockRepository {
         Ok(bans)
     }
 
+    async fn renewal_inputs(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        ids: Option<&[Uuid]>,
+    ) -> Result<(Vec<AttackEvent>, Vec<Mitigation>)> {
+        if self
+            .fail_attack_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::StorageUnavailable);
+        }
+        let active = self
+            .active_mitigation_inventory(Some(&settings.pop))
+            .await?;
+        let ids = ids.map(|ids| ids.iter().copied().collect());
+        Ok((self.linked_bans(settings, now, ids.as_ref(), None), active))
+    }
+
     async fn renew_rules(
         &self,
         batch: &crate::domain::RenewalBatch<'_>,
@@ -2049,7 +2068,6 @@ impl RepositoryTrait for MockRepository {
                         .collect();
                     rules.sort_unstable_by_key(|r| (r.expires_at, r.mitigation_id));
                     let rules_live = rules.len() as i64;
-                    rules.truncate(20);
                     crate::domain::AttackRow {
                         event_id: event.event_id,
                         source: event.source.clone(),

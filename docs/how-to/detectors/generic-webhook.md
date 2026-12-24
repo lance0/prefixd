@@ -320,10 +320,25 @@ If a matching end arrived before the ban, expect HTTP 200 with item status
 
 With `reports_end: true`, prefixd shows each ban as open until its unban, sends
 `attack.unprotected` when an open attack has no rule, and renews a qualifying live
-FlowSpec rule at half TTL up to its stop. Without an end, all attacks close at the
-longer of the two `timers.open_attack_max_age_seconds` values (six hours from receipt
-by default). Without `reports_end`, prefixd shows no open attack; when the detector
-stops reporting without an end, the last rule expires at its playbook TTL.
+FlowSpec rule at half TTL up to its automatic stop. Renewal needs no repeated
+ban: one report with an ID keeps the rule alive while the attack stays open.
+A TTL of 600 seconds is recommended with `reports_end`; it is valid under the
+default maximum ages and leaves at least five minutes on a leased rule if the
+controller stops. An unban still withdraws the rule at once. Without an end,
+all attacks close at the longer of the two `timers.open_attack_max_age_seconds`
+values (six hours from receipt by default). Without `reports_end`, prefixd shows
+no open attack; when the detector stops reporting without an end, the last rule
+expires at its playbook TTL.
+
+`attack.ending` warns 15 minutes before the automatic stop, or immediately for
+an `unknown` attack with a live rule. With the default ages that is 5:45 hours
+for a police rule and 45 minutes for a discard rule. A police rule and its
+attack close together at 6 hours, so the warning says no further alert will
+come; a discard rule ends at 1 hour while the attack closes at 6 hours, so the
+warning says the attack stays open without a rule and `attack.unprotected`
+follows. If the detector still sees the attack after the closing time, report
+it under a fresh event ID; the old ID stays a duplicate until event cleanup.
+Otherwise a person must create the rule by hand.
 
 ## Delivery and retries
 

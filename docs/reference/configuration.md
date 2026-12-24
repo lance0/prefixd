@@ -761,9 +761,16 @@ timers:
 `open_attack_max_age_seconds` limits how long an [open attack](#open-attacks)
 stays open without an end from its detector. Each value is from 3600 to 86400
 seconds. An attack closes at the longer of the two, counted from the time the
-controller received the ban. Each action's own age limits the deadline at
-[ban admission](api.md#interrupted-ban-retries). Lowering the age does not
-shorten a rule already installed.
+controller received the ban. Each action's own age limits its rule's automatic
+stop and the deadline at [ban admission](api.md#interrupted-ban-retries),
+counted from the receipt time of the attack that holds it. Renewal never passes
+that stop, and
+`attack.ending` warns 15 minutes before it, or immediately for an unknown attack
+with a live rule. With the default ages a police rule warns at 5:45 hours and
+ends with its attack at 6:00; a discard rule warns at 45 minutes, ends at 1
+hour, and its attack stays open to 6 hours. Lowering the age does not shorten a
+rule already installed, but it moves the automatic stop that renewal is held
+to, so a restart with a lower age can warn again at the new stop.
 
 `unban_hold_seconds` keeps a detector ban installed for at least that long
 after the latest ban. An unban inside the hold does not withdraw the rule; the
@@ -1077,13 +1084,23 @@ A failed or old health read cannot confirm a check-in. See also
 
 Many detectors report an attack once and stay silent until it is over.
 With `reports_end: true` for a source, prefixd keeps each of its attacks open
-until the end arrives, shows which open attacks have no rule and sends
-[`attack.unprotected`](../how-to/alerting.md#open-attacks-without-a-rule).
+until the end arrives, shows which open attacks have no rule, warns with
+[`attack.ending`](../how-to/alerting.md#rules-close-to-automatic-stop) before a
+live rule's automatic stop, and sends
+[`attack.unprotected`](../how-to/alerting.md#open-attacks-without-a-rule) when
+it has none.
 
 At half the current playbook TTL remaining, prefixd can extend a live detector
 FlowSpec rule if an open attack still qualifies for that same rule. Renewal
-stops at the attack age or rule lifetime limit, whichever comes first. It
-never recreates an expired rule or extends a blackhole or manual mitigation.
+stops at the attack's age for the rule's action or the rule lifetime limit,
+whichever comes first. It never recreates an expired rule or extends a
+blackhole or manual mitigation. Every attack that holds the rule counts, not
+only those shown in the event detail's first 20 rules. The rule's automatic
+stop is the latest stop of those attacks, capped by
+`guardrails.max_lifetime_seconds`. When no source has `reports_end: true`, a
+rule uses its own deadline: `GET /v1/events/{id}` reports `automatic_stop_at`
+equal to `expires_at` and `no_renewing_attack` for an otherwise eligible rule. See the [event detail
+fields](api.md#get-event).
 
 ```yaml
 sources:
@@ -1134,6 +1151,12 @@ sources:
   The customer must stay the same, and the current playbook must still
   select the same match (including ports), action and rate.
 - A rule with an old-format scope hash is not renewed.
+- `GET /v1/events/{id}` shows each live rule's `automatic_stop_at` in UTC and
+  `renewal_blocked_reason` when renewal is blocked. List pages omit both fields.
+  A failed read is an error, never a blank or guessed reason.
+- An `unknown` attack with a live rule warns with `attack.ending` on the next
+  complete pass. It does not also send `attack.unprotected`; that follows only
+  if its last rule ends while the attack stays open.
 
 `prefixd --check` prints the setting and the ages for each source, and
 `GET /v1/health/detail` returns them as `open_attacks`.

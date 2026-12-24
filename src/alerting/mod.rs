@@ -1,4 +1,5 @@
 mod discord;
+mod ending;
 mod generic;
 mod not_owned;
 mod opsgenie;
@@ -10,6 +11,7 @@ mod telegram;
 mod timestamp_tests;
 mod unprotected;
 
+pub(crate) use ending::{EndingWarning, EndingWindow};
 pub(crate) use unprotected::UnprotectedWindow;
 
 use crate::domain::{AttackEvent, Mitigation, WithdrawalRequest};
@@ -94,6 +96,9 @@ pub enum AlertEventType {
     /// Open attacks of one customer without a rule, or with one refused.
     #[serde(rename = "attack.unprotected")]
     AttackUnprotected,
+    /// A live rule of an open attack close to its automatic stop.
+    #[serde(rename = "attack.ending")]
+    AttackEnding,
     // Never emitted: prefixd sends no configuration-reload or guardrail alert.
     // Kept so stored destination filters and notification mutes that list them
     // still parse; the editor and preferences no longer offer them.
@@ -126,6 +131,7 @@ impl AlertEventType {
         Self::OutgoingOnly,
         Self::NotOwned,
         Self::AttackUnprotected,
+        Self::AttackEnding,
         Self::ConfigReloaded,
         Self::GuardrailRejected,
     ];
@@ -138,6 +144,7 @@ impl AlertEventType {
         "event.outgoing_only",
         "event.not_owned",
         "attack.unprotected",
+        "attack.ending",
         "config.reloaded",
         "guardrail.rejected",
     ];
@@ -152,6 +159,7 @@ impl std::fmt::Display for AlertEventType {
             Self::OutgoingOnly => write!(f, "event.outgoing_only"),
             Self::NotOwned => write!(f, "event.not_owned"),
             Self::AttackUnprotected => write!(f, "attack.unprotected"),
+            Self::AttackEnding => write!(f, "attack.ending"),
             Self::ConfigReloaded => write!(f, "config.reloaded"),
             Self::GuardrailRejected => write!(f, "guardrail.rejected"),
             Self::Test => write!(f, "test"),
@@ -1990,7 +1998,7 @@ impl AlertingService {
         self.config.events.is_empty() || self.config.events.contains(event_type)
     }
 
-    fn has_any_recipient(&self, event_type: &AlertEventType) -> bool {
+    pub(crate) fn has_any_recipient(&self, event_type: &AlertEventType) -> bool {
         self.config
             .destinations
             .iter()

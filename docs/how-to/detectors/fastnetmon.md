@@ -802,9 +802,11 @@ FastNetMon reports an attack once and stays silent until its unban, so without
 renewal a rule ends at its TTL while the attack may go on. With
 [`reports_end: true`](../../reference/configuration.md#open-attacks) for
 `fastnetmon`, prefixd shows the attack as open until the unban, renews a
-qualifying live FlowSpec rule at half TTL up to its stop, and sends
-`attack.unprotected` when it has no rule. New installs have the setting; existing
-installs add it to the source in `correlation.yaml`:
+qualifying live FlowSpec rule at half TTL up to its automatic stop, sends
+`attack.ending` 15 minutes before that stop, and sends `attack.unprotected`
+when it has no rule. FastNetMon does not need to repeat a ban to keep a rule
+alive. New installs have the setting; existing installs add it to the source in
+`correlation.yaml`:
 
 ```yaml
 sources:
@@ -818,10 +820,21 @@ sources:
 `reports_end` is per source, works with correlation off, and applies to both the
 script's `POST /v1/events` and the native endpoint's ban. `prefixd --check` prints
 the effective setting and maximum ages. A qualifying live detector FlowSpec rule
-is renewed at half TTL until the attack's maximum age or the rule lifetime cap;
-a rule that stops qualifying ends at its deadline. An attack without an end closes
-at the longer of the two `timers.open_attack_max_age_seconds` values: six hours
-from receipt by default for both police and discard.
+is renewed at half TTL until its automatic stop at the attack's maximum age for
+that action or the rule lifetime cap; a rule that stops qualifying ends at its
+deadline. An attack without an end closes at the longer of the two
+`timers.open_attack_max_age_seconds` values: six hours from receipt by default
+for both police and discard.
+
+`attack.ending` is the warning that automatic protection is about to stop. With
+the default ages it comes at 5:45 hours for a police rule and at 45 minutes for a
+discard rule. It names the address, vector, action and exact stop in UTC. A
+police rule and its attack both end at 6 hours by default, so the warning says
+no further alert will come; a discard rule ends at 1 hour while the attack stays
+open to 6 hours, so the warning says the attack stays open without a rule and
+`attack.unprotected` follows at 1 hour. A detector that still sees the attack
+after that close must report it under a fresh event ID, or a person creates the
+rule by hand for longer protection.
 
 The script can deliver a report up to ten minutes late. prefixd counts the age
 from the time it receives the ban, and an unban ends every attack that is stored
@@ -841,21 +854,27 @@ Each ban uses a unique `event_id`, which prevents permanent duplicate collisions
 
 ### Cover the Community ban window
 
-FastNetMon Community reports a ban once. The shipped `udp_flood` rule
-expires after 120 seconds, not when FastNetMon clears the ban. For a
-`ban_time` of 1900 seconds, budget another 200 seconds for the periodic
-unban check and delivery: set `ttl_seconds: 2100` on each FlowSpec step
-Community can select, including fallbacks. This margin is not a guarantee.
-FastNetMon can keep an IPv4 ban while the attack continues. With `reports_end`
-on, renewal keeps a qualifying rule until its stop; without renewal, after the
-TTL there is no rule unless another report or an operator creates one. If the
-unban is lost, legitimate traffic can instead be limited or dropped for the
-remaining TTL or, with renewal, up to the attack's maximum age.
+FastNetMon Community reports a ban once. With `reports_end: true`, the shipped
+`udp_flood` rule renews from that one report at half TTL, so FastNetMon never
+needs to repeat the ban. A TTL of 600 seconds is recommended: it is renewed
+every five minutes while the attack stays open, and a leased rule still has at
+least five minutes left if the controller stops. The shipped 120-second rule
+also renews, but leaves only about a minute in that case. An unban still
+withdraws the rule at once.
 
-Raise `timers.max_ttl_seconds` from 1800 to at least 2100 in `prefixd.yaml`.
-If set, `guardrails.max_lifetime_seconds` limits the total time from creation
-and must also allow 2100. Restart with the new settings before saving longer
-steps. Run `prefixd --check --config /etc/prefixd` on the complete files.
+Without `reports_end`, or for a source that cannot keep an attack open, the rule
+ends at its TTL. For `ban_time` 1900, budget another 200 seconds for the periodic
+unban check and delivery: set `ttl_seconds: 2100` on each FlowSpec step
+Community can select, including fallbacks. That margin is not a guarantee, and
+2100 seconds also works with `reports_end`. If the unban is lost, legitimate
+traffic can be limited or dropped for the remaining TTL or, with renewal, until
+the automatic stop at the attack's maximum age.
+
+For a 2100-second TTL, raise `timers.max_ttl_seconds` from 1800 to at least 2100
+in `prefixd.yaml`. If set, `guardrails.max_lifetime_seconds` limits the total
+time from creation and must also allow 2100. Restart with the new settings
+before saving longer steps. Run `prefixd --check --config /etc/prefixd` on the
+complete files.
 
 Longer rules occupy quota longer. Size `quotas.max_active_per_customer`
 (default 20) for simultaneous victims times the rules per ban, plus other
@@ -997,7 +1016,14 @@ FastNetMon's shipped `ban_time` is 1900 seconds, and
 `ban_time` while the attack continues, without calling the script again.
 prefixd still expires the blackhole at its TTL in that case, so attack traffic
 can reach the victim until FastNetMon unbans and bans it again. That gap is
-accepted rather than allowing uncapped blackholes.
+accepted rather than allowing uncapped blackholes. Blackholes are never renewed
+from an open attack. If the attack is still open, `attack.ending` warns first,
+at the later of 15 minutes before the blackhole's expiry and halfway between
+its last write and expiry. When FastNetMon still holds the ban, that warning
+says the attack stays open without a rule after the automatic stop and gives
+the attack's closing time. Check the detector still sees the attack and create
+the rule by hand for longer protection; if the attack outlives its maximum age,
+report it again under a fresh event ID.
 
 ## Vector Detection
 

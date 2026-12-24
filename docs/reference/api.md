@@ -193,7 +193,7 @@ tokens, `mtls` and `none` are refused. `POST /v1/auth/login`,
 | `/v1/mitigations`, `/v1/vpn/mitigations` | POST | Operator; `action: "blackhole"` needs Admin |
 | `/v1/mitigations/preview`, `/v1/mitigations/{id}/extend`, `/v1/mitigations/{id}/withdraw`, `/v1/mitigations/withdraw`, `/v1/mitigations/acknowledge`, `/v1/vpn/mitigations/preview`, `/v1/vpn/source-rules/preview`, `/v1/events/preview` | POST | Operator |
 | `/v1/audit` | GET | Operator |
-| `/v1/events`, `/v1/events/rates`, `/v1/mitigations`, `/v1/mitigations/{id}`, `/v1/automation`, `/v1/automation/review`, `/v1/safelist`, `/v1/config/settings`, `/v1/config/inventory`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/correlation`, `/v1/playbooks/observations`, `/v1/playbooks/observations/rules`, `/v1/stats`, `/v1/stats/timeseries`, `/v1/ip/{ip}/history`, `/v1/pops`, `/v1/reports/incident`, `/v1/signal-groups`, `/v1/signal-groups/{id}`, `/v1/signals/corroborator/activity`, `/v1/speaker/routes`, `/v1/scrubbers`, `/v1/diversions`, `/v1/diversions/{id}`, `/v1/health/detail`, `/v1/health/peers`, `/v1/doctor` | GET | Viewer |
+| `/v1/events`, `/v1/events/{id}`, `/v1/events/rates`, `/v1/mitigations`, `/v1/mitigations/{id}`, `/v1/automation`, `/v1/automation/review`, `/v1/safelist`, `/v1/config/settings`, `/v1/config/inventory`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/correlation`, `/v1/playbooks/observations`, `/v1/playbooks/observations/rules`, `/v1/stats`, `/v1/stats/timeseries`, `/v1/ip/{ip}/history`, `/v1/pops`, `/v1/reports/incident`, `/v1/signal-groups`, `/v1/signal-groups/{id}`, `/v1/signals/corroborator/activity`, `/v1/speaker/routes`, `/v1/scrubbers`, `/v1/diversions`, `/v1/diversions/{id}`, `/v1/health/detail`, `/v1/health/peers`, `/v1/doctor` | GET | Viewer |
 | `/v1/detectors/heartbeat` | POST | Ingest token bound to a watched source only, in credentials mode |
 | `/v1/events`, `/v1/events/batch`, `/v1/signals/fastnetmon`, `/v1/signals/alertmanager`, `/v1/signals/corroborator` | POST | Ingest token bound to the route's source, or Admin; Operator and Viewer get `403` |
 | `/v1/signals/webhook/{name}` | POST | HMAC adapter signature, or for `auth.type: bearer` an ingest token bound to the adapter name or Admin |
@@ -1495,7 +1495,7 @@ rules end at their deadline.
 | `rules_refused` | Rules refused when the ban was answered |
 | `rules_live` | Rules that are active, before their deadline and without a pending withdrawal |
 | `rule_expires_at` | The earliest deadline of the live rules; absent without one |
-| `rules` | Up to 20 live rules linked to this ban, earliest `expires_at` first, then `mitigation_id`. `action_type` is the stored action. `rules_live` counts all of them, including any beyond 20. Dry-run rules count; observing trials do not |
+| `rules` | Up to 20 live rules linked to this ban, earliest `expires_at` first, then `mitigation_id`. `action_type` is the stored action. `rules_live` counts all of them, including any beyond 20. Dry-run rules count; observing trials do not. Only [`GET /v1/events/{id}`](#get-event) adds `automatic_stop_at` and `renewal_blocked_reason` to each rule; `GET /v1/events` omits both |
 | `closes_at` | When the attack closes if no end arrives |
 | `ended_at`, `ended_by` | Once ended: the time, and `unban`, `withdrawal`, `safelist`, `setting`, `max_age` or `mode` |
 
@@ -1568,6 +1568,87 @@ event outside its opt-in, bounds or ownership, a policy with no allowed ports,
 a blackhole source outside its allowlist, or every rule owned by a dry-run
 simulation, leave no event row, so the detector can retry the same event ID.
 They appear only in the audit log; see [event refusal audit](#event-refusal-audit).
+
+---
+
+### Get Event
+
+```http
+GET /v1/events/{id}
+Authorization: Bearer <token>
+```
+
+Returns one stored event and its local [attack](#open-attacks) as a single JSON
+object with the same fields as an item of `GET /v1/events`'s `events` array.
+`id` is the controller-assigned event UUID, not the detector's external ID.
+Viewers can read it. An unknown UUID returns `404`. The list response is
+unchanged; only this detail adds `automatic_stop_at` and optional
+`renewal_blocked_reason` to each entry of `attack.rules[]`.
+
+```json
+{
+  "event_id": "550e8400-e29b-41d4-a716-446655440000",
+  "external_event_id": "fm-evt-1234",
+  "source": "fastnetmon",
+  "event_timestamp": "2026-01-18T10:29:58Z",
+  "ingested_at": "2026-01-18T10:30:00Z",
+  "victim_ip": "203.0.113.10",
+  "vector": "udp_flood",
+  "protocol": 17,
+  "bps": 1200000000,
+  "pps": 800000,
+  "top_dst_ports_json": "[53,123]",
+  "confidence": 0.95,
+  "action": "ban",
+  "outcome": "mitigated",
+  "outcome_reason": null,
+  "port_coverage": {"omitted": [], "refused": [], "unknown": []},
+  "outcome_mitigation_ids": ["660e8400-e29b-41d4-a716-446655440001"],
+  "attack": {
+    "state": "open",
+    "coverage": "all",
+    "rules_refused": 0,
+    "rules_live": 1,
+    "rule_expires_at": "2026-01-18T10:32:00Z",
+    "rules": [
+      {
+        "mitigation_id": "660e8400-e29b-41d4-a716-446655440001",
+        "action_type": "police",
+        "expires_at": "2026-01-18T10:32:00Z",
+        "automatic_stop_at": "2026-01-18T16:30:00Z"
+      }
+    ],
+    "closes_at": "2026-01-18T16:30:00Z"
+  }
+}
+```
+
+These rule fields are read-only and computed with the same renewal decision
+that the scheduler uses:
+
+| Field | Meaning |
+|-------|---------|
+| `automatic_stop_at` | UTC time. The winning attack's capped stop if renewal can still extend the rule; otherwise `expires_at`. Every attack holding the rule counts, even those outside the current page. |
+| `renewal_blocked_reason` | Absent when nothing blocks renewal, including while waiting for half the TTL, when a busy row is skipped for one check, and on the normal last step. Otherwise one fixed value below. |
+
+| Reason | What blocks renewal |
+|--------|---------------------|
+| `blackhole` | Blackhole rules are not renewed. Create the rule by hand if protection is still needed. |
+| `withdrawal_waiting` | An unban is waiting for the hold deadline. A rule with a pending delete no longer counts as live. |
+| `paused` | Automation is paused. Resume before the deadline if protection is still needed. |
+| `safelisted` | A safelist entry covers the victim; remove it if protection is needed. |
+| `ownership_conflict` | Another rule owns the match, or ownership is ambiguous. Resolve the conflict so one rule owns it. |
+| `policy_changed` | Current policy no longer selects this rule. Restore the playbook or create the rule by hand. |
+| `no_renewing_attack` | No open attack can renew this rule. |
+| `limit_reached` | The rule reached its maximum-age or lifetime limit; create the rule by hand for longer protection. |
+
+When no source has [`reports_end`](configuration.md#open-attacks) on,
+`automatic_stop_at` equals `expires_at`: otherwise eligible rules show
+`no_renewing_attack`. A failed read returns an error; it never
+becomes a blank field or a guessed reason. Dry-run rules give the same answer;
+the event's outcome already marks the mode. These fields and times are
+controller intent, not proof of router enforcement. `prefixdctl events show`
+prints them; see the [CLI reference](cli.md#show-an-event).
 
 ---
 

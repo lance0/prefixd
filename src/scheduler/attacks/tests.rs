@@ -19,6 +19,9 @@ use tower::ServiceExt as _;
 use uuid::Uuid;
 
 mod age;
+mod ending;
+mod ending_life;
+use ending::*;
 mod renewal;
 mod renewal_boundaries;
 mod renewal_lease;
@@ -259,7 +262,7 @@ impl World {
     }
 
     /// A pass and the write that follows it.
-    async fn pass(&self, window: &mut UnprotectedWindow) {
+    async fn pass(&self, window: &mut AttackWindow) {
         let ends = pass(&self.state, &self.turn(), window).await;
         if let Err(error) = store_ends(&self.state, &self.turn(), ends).await {
             println!("ends not stored: {error}");
@@ -268,7 +271,7 @@ impl World {
 
     /// Without any alert.
     async fn settle(&self) {
-        self.pass(&mut UnprotectedWindow::default()).await;
+        self.pass(&mut AttackWindow::default()).await;
     }
 
     async fn open(&self) -> Vec<AttackRow> {
@@ -358,9 +361,22 @@ impl World {
         lines
     }
 
-    async fn alerts(&self) -> Vec<Alert> {
+    async fn attack_alerts(&self) -> Vec<Alert> {
         let alerting = self.state.alerting.read().await;
         std::mem::take(&mut *alerting.lock_notified())
+            .into_iter()
+            .filter(|alert| {
+                matches!(
+                    alert.event_type,
+                    AlertEventType::AttackUnprotected | AlertEventType::AttackEnding
+                )
+            })
+            .collect()
+    }
+
+    async fn alerts(&self) -> Vec<Alert> {
+        self.attack_alerts()
+            .await
             .into_iter()
             .filter(|alert| alert.event_type == AlertEventType::AttackUnprotected)
             .collect()
@@ -458,7 +474,7 @@ async fn day(db: &Db, clock: Timestamp, on: bool) -> (Vec<String>, Vec<Value>) {
             settings.correlation = correlation(&[]);
         }
     });
-    let mut window = UnprotectedWindow::default();
+    let mut window = AttackWindow::default();
     let (mut short, mut log, mut seen) = (Vec::new(), Vec::new(), Vec::new());
     let post = "/v1/events";
     let mut outgoing = ban_for("outgoing", "203.0.113.30");
@@ -1227,7 +1243,7 @@ async fn each_end_covers_a_ban_without_an_answer(db: Db) {
 async fn the_stored_answer_decides_the_state(db: Db) {
     let quota = |settings: &mut Settings| settings.quotas.max_active_per_customer = 3;
     let w = World::new(&db, quota);
-    let mut window = UnprotectedWindow::default();
+    let mut window = AttackWindow::default();
     assert_eq!(
         w.metrics(),
         Vec::<String>::new(),
@@ -1270,7 +1286,7 @@ async fn the_stored_answer_decides_the_state(db: Db) {
     assert_eq!(w.metrics(), counts);
     // The same after a restart.
     let again = World::at(&db, w.clock.clone(), quota);
-    again.pass(&mut UnprotectedWindow::default()).await;
+    again.pass(&mut AttackWindow::default()).await;
     assert_eq!(again.listed("").await, states);
     assert_eq!(again.metrics(), counts);
     let filtered = again.listed("?attack=none,unknown").await;
@@ -1321,38 +1337,37 @@ async fn the_stored_answer_decides_the_state(db: Db) {
 /// the five quiet minutes, it still comes before the rule ends.
 async fn an_unknown_attack_alerts_before_its_rule_ends(db: Db) {
     let w = World::new(&db, alerting);
-    let mut window = UnprotectedWindow::default();
+    let mut window = AttackWindow::default();
     db.fail_answers(true).await;
     w.event(ban("x1")).await;
     db.fail_answers(false).await;
     w.pass(&mut window).await;
-    let alert = w.alerts().await.pop().unwrap();
+    let alerts = w.attack_alerts().await;
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].event_type, AlertEventType::AttackEnding);
     let until = w.attack("x1").await.unwrap().live_until.unwrap();
-    assert_eq!(until, w.clock.now() + SignedDuration::from_secs(120));
-    let text = until.strftime("%Y-%m-%d %H:%M:%S UTC").to_string();
-    assert!(alert.message.contains(&text), "{}", alert.message);
-    assert!(alert.message.contains("a resend cannot extend it"));
-
+    assert!(
+        alerts[0]
+            .message
+            .contains(&until.strftime("%Y-%m-%d %H:%M:%S%.f UTC").to_string())
+    );
     w.advance(1);
     db.fail_answers(true).await;
     w.event(ban_for("x2", "203.0.113.11")).await;
     db.fail_answers(false).await;
-    let until = w.attack("x2").await.unwrap().live_until.unwrap();
-    while w.clock.now() < until - SignedDuration::from_secs(20) {
-        w.pass(&mut window).await;
-        assert_eq!(w.alerts().await.len(), 0, "waits for the summary");
-        w.advance(5);
-    }
-    w.advance(5);
     w.pass(&mut window).await;
-    assert!(w.clock.now() < until);
-    let alerts = w.alerts().await;
-    assert_eq!(alerts.len(), 1);
-    assert!(alerts[0].message.starts_with("1 open attack at iad1"));
-
-    // With its rule gone it is told once more, after the quiet time.
-    w.advance(60);
+    let more = w.attack_alerts().await;
+    assert_eq!(more.len(), 1);
+    assert_eq!(more[0].event_type, AlertEventType::AttackEnding);
+    assert_ne!(alerts[0].mitigation_id, more[0].mitigation_id);
     w.pass(&mut window).await;
+    assert!(w.attack_alerts().await.is_empty());
+    w.advance(120);
+    w.pass(&mut window).await;
+    let summary = w.attack_alerts().await;
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].event_type, AlertEventType::AttackUnprotected);
+    assert!(summary[0].message.contains("2 open attacks"));
     assert_eq!(w.listed("?attack=unknown").await.len(), 2);
 }
 
@@ -1445,8 +1460,8 @@ async fn another_pop_neither_ends_counts_nor_alerts(db: Db) {
     db.fail_answers(false).await;
     let before = w.attack("same").await.unwrap();
     assert_eq!(other.event(ban("same")).await.0, StatusCode::CONFLICT);
-    other.pass(&mut UnprotectedWindow::default()).await;
-    assert_eq!(other.alerts().await.len(), 0);
+    other.pass(&mut AttackWindow::default()).await;
+    assert_eq!(other.attack_alerts().await.len(), 0);
     assert_eq!(
         other.listed("").await,
         [("same".to_string(), "null".to_string())]
@@ -1471,8 +1486,8 @@ async fn another_pop_neither_ends_counts_nor_alerts(db: Db) {
     .await
     .unwrap();
     assert_eq!(w.attack("same").await.unwrap(), before);
-    w.pass(&mut UnprotectedWindow::default()).await;
-    assert_eq!(w.alerts().await.len(), 1);
+    w.pass(&mut AttackWindow::default()).await;
+    assert_eq!(w.attack_alerts().await.len(), 1);
 
     // The safelist has no POP.
     let (status, answer) = other
@@ -1858,6 +1873,9 @@ on_both!(
     each_end_covers_a_ban_without_an_answer,
     the_stored_answer_decides_the_state,
     an_unknown_attack_alerts_before_its_rule_ends,
+    detail_explains_every_renewal_block,
+    detail_reads_all_holders_without_a_lifecycle_lock,
+    partial_refusal_never_duplicates_an_ending,
     an_expired_or_withdrawing_rule_is_not_live,
     another_pop_neither_ends_counts_nor_alerts,
     a_source_turned_on_ends_its_earlier_attacks_first,
@@ -2547,7 +2565,7 @@ async fn a_pass_counts_and_alerts_although_no_end_can_be_stored(db: Db) {
         Db::Mock(repo) => repo.fail_attack_ends.store(true, SeqCst),
         Db::Postgres(pool) => fail_ends(pool, true).await,
     }
-    w.pass(&mut UnprotectedWindow::default()).await;
+    w.pass(&mut AttackWindow::default()).await;
     match &db {
         Db::Mock(repo) => repo.fail_attack_ends.store(false, SeqCst),
         Db::Postgres(pool) => fail_ends(pool, false).await,
@@ -2575,7 +2593,7 @@ async fn sixty_refused_reports_give_two_messages_and_a_restart_one_more() {
         settings.quotas.max_active_per_customer = 0;
     };
     let w = World::new(&db, refuse_all);
-    let mut window = UnprotectedWindow::default();
+    let mut window = AttackWindow::default();
     let mut alerts = Vec::new();
     for index in 0..60 {
         w.event(ban_for(&format!("r{index}"), &format!("203.0.113.{index}")))
@@ -2609,7 +2627,7 @@ async fn sixty_refused_reports_give_two_messages_and_a_restart_one_more() {
     }
 
     let restarted = World::at(&db, w.clock.clone(), refuse_all);
-    let mut window = UnprotectedWindow::default();
+    let mut window = AttackWindow::default();
     for _ in 0..2 {
         restarted.pass(&mut window).await;
         alerts.append(&mut restarted.alerts().await);
@@ -2642,7 +2660,7 @@ async fn a_running_ban_is_not_unknown() {
         () = pause.entered.notified() => (),
         answer = &mut running => panic!("answered before the outcome write: {answer:?}"),
     }
-    let mut window = UnprotectedWindow::default();
+    let mut window = AttackWindow::default();
     let pass = w.pass(&mut window);
     tokio::pin!(pass);
     for _ in 0..1000 {
@@ -2683,7 +2701,7 @@ async fn a_source_turned_on_during_a_pass_is_read_again() {
     set(&["alertmanager"]).await;
     let pause = Arc::new(crate::db::MockPause::default());
     *repo.after_attack_read.lock().unwrap() = Some(pause.clone());
-    let mut window = UnprotectedWindow::default();
+    let mut window = AttackWindow::default();
     let change = async {
         pause.entered.notified().await;
         end_attacks_of_sources(&w.state, &w.turn(), &[FNM.into()].into(), Timestamp::now())
@@ -2719,8 +2737,8 @@ async fn a_pass_needs_no_lock_for_answered_bans() {
     assert_eq!(w.metrics(), ["all 1", "none 0", "some 0", "unknown 0"]);
 }
 
-/// A ban holds the lifecycle lock for longer than a pass waits. The pass counts and
-/// alerts what has an answer. The rest is not known yet: no count, alert or end.
+/// A lock timeout leaves answered counts visible but defers all alerts.
+/// Unanswered bans get neither a count nor an end until the next complete read.
 #[tokio::test(start_paused = true)]
 async fn a_held_lock_hides_only_the_attacks_without_an_answer() {
     let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
@@ -2739,14 +2757,12 @@ async fn a_held_lock_hides_only_the_attacks_without_an_answer() {
     db.fail_answers(false).await;
     w.event(ban_for("refused", "203.0.113.12")).await;
     w.state.correlation_config.write().await.value = correlation(&[FNM]);
-    let mut window = UnprotectedWindow::default();
+    let mut window = AttackWindow::default();
     let running = w.state.mitigation_lock.lock().await;
     w.pass(&mut window).await;
     drop(running);
     assert_eq!(w.metrics(), ["all 0", "none 1", "some 0"]);
-    let alerts = w.alerts().await;
-    assert_eq!(alerts.len(), 1);
-    assert!(alerts[0].message.starts_with("1 open attack at iad1"));
+    assert!(w.attack_alerts().await.is_empty());
     let ended = async || w.attack_from("alertmanager", "off").await.unwrap().ended_by;
     assert_eq!(ended().await, None);
     let listed = async || w.listed("").await;
@@ -2765,8 +2781,9 @@ async fn a_held_lock_hides_only_the_attacks_without_an_answer() {
             .contains(&("no answer".into(), "unknown/unknown".into()))
     );
 
+    assert_eq!(w.alerts().await.len(), 1);
     // What such a pass does not know was still told before it.
-    let mut window = UnprotectedWindow::default();
+    let mut window = AttackWindow::default();
     w.pass(&mut window).await;
     assert_eq!(w.alerts().await.len(), 1);
     let running = w.state.mitigation_lock.lock().await;
@@ -2806,7 +2823,7 @@ async fn postgres_a_stuck_commit_delays_no_pass() {
     w.state.correlation_config.write().await.value = correlation(&[FNM]);
     let passes = tokio::spawn(run_open_attacks(w.state.clone()));
     let stuck = wait_sync_rep(&pool, &app).await;
-    let first = w.alerts().await;
+    let first = w.attack_alerts().await;
     assert_eq!(first.len(), 1);
     // The next pass reads again: it clears a count that is put in its way.
     publish(&w.state, &w.turn(), |snapshot, _| snapshot.attacks = None);

@@ -3218,6 +3218,37 @@ impl RepositoryTrait for Repository {
         self.read_renewal_bans(settings, windows, selected).await
     }
 
+    async fn renewal_inputs(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        ids: Option<&[Uuid]>,
+    ) -> Result<(Vec<AttackEvent>, Vec<Mitigation>)> {
+        let mut db = self.bounded_read_connection().await?;
+        let bans = Self::linked_bans(&mut db, settings, now, ids, None).await?;
+        // A canonical owner or wire-key collision must have the same
+        // destination. Include stored scope collisions even for legacy rows.
+        let rows = sqlx::query_as::<_, MitigationRow>(
+            "WITH wanted AS MATERIALIZED (
+                SELECT scope_hash, match_json::jsonb->>'dst_prefix' AS dst
+                FROM mitigations WHERE pop = $1 AND mitigation_id = ANY($2)
+             )
+             SELECT m.* FROM mitigations m WHERE pop = $1 AND status IN ('active','escalated')
+               AND ($2::uuid[] IS NULL OR m.scope_hash IN (SELECT scope_hash FROM wanted)
+                    OR m.match_json::jsonb->>'dst_prefix' IN (SELECT dst FROM wanted))",
+        )
+        .bind(&settings.pop)
+        .bind(ids)
+        .fetch_all(&mut *db)
+        .await?;
+        Ok((
+            bans,
+            rows.into_iter()
+                .map(Mitigation::from_row)
+                .collect::<Result<_>>()?,
+        ))
+    }
+
     async fn renew_rules(
         &self,
         batch: &crate::domain::RenewalBatch<'_>,
@@ -3244,8 +3275,8 @@ impl RepositoryTrait for Repository {
                     $join,
                     " CROSS JOIN LATERAL (
                          SELECT count(*) AS rules_live, min(m.expires_at) AS live_until,
-                                (array_agg(ROW(m.mitigation_id, m.action_type, m.expires_at)
-                                           ORDER BY m.expires_at, m.mitigation_id))[1:20] AS rules
+                                array_agg(ROW(m.mitigation_id, m.action_type, m.expires_at)
+                                          ORDER BY m.expires_at, m.mitigation_id) AS rules
                          FROM mitigations m
                          WHERE m.mitigation_id = ANY(e.outcome_mitigation_ids)
                            AND ",
