@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 prefixd 0.31.0 can keep FlowSpec rules active while a detector reports an open
 attack and warn before protection ends. Operators can pause automatic
 mitigation at one POP or try a playbook without sending rules to the speaker.
-The dashboard shows which reports kept a rule active and what the speaker
-exported to peers. This upgrade requires a verified backup and a coordinated
+The dashboard is new: it opens on what is under attack, what prefixd did about
+it and when each rule ends. This upgrade requires a verified backup and a coordinated
 stop of all controllers sharing a database. Keep the speaker running during
 the controller upgrade.
 
@@ -475,6 +475,9 @@ the controller upgrade.
 
 ### Changed
 
+- **The dashboard has a new design.** Every page is rebuilt with one layout for
+  lists, details and forms, in light and dark. Details open beside the list,
+  and each page also works on a phone and with the keyboard alone.
 - **Overview and Live share the home page.** The dashboard remembers the last
   view. Open `/?view=live&wall=1` for a full-screen display with warnings for
   stale data or a lost connection. Detector rates replace the old charts and
