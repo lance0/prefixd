@@ -253,13 +253,15 @@ const checkLines = [
   `type AllKeysFit<Result> = Exclude<Result, true> extends never ? true : Exclude<Result, true>;`,
   `type KeysFit<Actual, Expected> = AllKeysFit<`,
   `  Actual extends unknown`,
-  `    ? true extends (Expected extends unknown ? OneKeyFit<Actual, Expected> : never) ? true`,
-  `      : Exclude<Expected extends unknown ? OneKeyFit<Actual, Expected> : never, true>`,
+  `    ? true extends (Expected extends unknown ? MemberFit<Actual, Expected> : never) ? true`,
+  `      : Exclude<Expected extends unknown ? MemberFit<Actual, Expected> : never, true>`,
   `    : never>;`,
   `type NestedKeysFit<Actual, Expected> = AllKeysFit<{`,
   `  [K in keyof Actual]-?: K extends ${JSON.stringify(exactKey)} ? true`,
   `    : K extends keyof Expected ? KeysFit<Actual[K], Expected[K]> : true`,
   `}[keyof Actual]>;`,
+  // Another member of the union cannot excuse a key.
+  `type MemberFit<Actual, Expected> = Actual extends Expected ? OneKeyFit<Actual, Expected> : false;`,
   `type OneKeyFit<Actual, Expected> = Actual extends readonly (infer A)[]`,
   `  ? Expected extends readonly (infer E)[] ? KeysFit<A, E> : false`,
   `  : Actual extends object`,
@@ -353,7 +355,12 @@ function routeCallInfo(source, match, start) {
     const prefix = source.slice(0, match.index);
     method = prefix.match(/const init[^=]*=\s*\{\s*method:\s*["'](\w+)["']/i)?.[1]?.toUpperCase();
   }
-  return { method: method ?? (match[1] === "previewAdmission" ? "POST" : "GET"), route };
+  if (match[1] === "previewAdmission") {
+    // The helper has the method, not its callers.
+    method = source.split("function previewAdmission(")[1]?.split("\n}")[0].match(/method:\s*["'](\w+)["']/)?.[1];
+    if (!method) errors.push(`${route}: no method found in previewAdmission`);
+  }
+  return { method: method ?? "GET", route };
 }
 function routeCalls(file) {
   const source = readFileSync(join(FRONTEND, "lib", file), "utf8");
