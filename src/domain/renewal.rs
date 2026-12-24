@@ -269,7 +269,6 @@ pub(crate) struct RenewalIndex<'a> {
 
 impl<'a> RenewalIndex<'a> {
     pub fn new(
-        state: &AppState,
         events: &'a [AttackEvent],
         active: &[Mitigation],
         pending: &[WithdrawalRequest],
@@ -305,15 +304,12 @@ impl<'a> RenewalIndex<'a> {
                 conflicts.extend([id, other]);
             }
         }
-        let protected = state
-            .settings
-            .safelist
-            .prefixes
+        // The stored list only: it holds every configured entry before a controller
+        // becomes active, and an entry deleted since then must not come back.
+        let protected = safelist
             .iter()
-            .map(String::as_str)
-            .chain(safelist.iter().map(|entry| entry.prefix.as_str()))
-            .map(|s| {
-                crate::config::safelist_network(s)
+            .map(|entry| {
+                crate::config::safelist_network(&entry.prefix)
                     .ok_or_else(|| PrefixdError::Config("invalid safelist prefix".into()))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -417,7 +413,7 @@ pub(crate) fn renewal_candidates<'a>(
     pending: &[WithdrawalRequest],
     safelist: &[crate::db::SafelistEntry],
 ) -> Result<Vec<RenewalRule<'a>>> {
-    let mut index = RenewalIndex::new(state, events, active, pending, safelist)?;
+    let mut index = RenewalIndex::new(events, active, pending, safelist)?;
     let mut ordered: Vec<_> = active
         .iter()
         .filter(|m| {

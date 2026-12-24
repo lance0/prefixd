@@ -19,6 +19,7 @@ use tower::ServiceExt as _;
 use uuid::Uuid;
 
 mod age;
+mod crossings;
 mod ending;
 mod ending_life;
 mod ending_races;
@@ -103,6 +104,34 @@ impl Db {
             }
             Self::Postgres(pool) => {
                 Self::sql(pool, "ALTER TABLE safelist_gone RENAME TO safelist").await;
+            }
+        }
+    }
+
+    /// Store or delete an entry without ending an attack, as when another POP
+    /// stores the ban at the same moment.
+    async fn exempt(&self, prefix: &str, on: bool) {
+        match self {
+            Self::Mock(repo) => {
+                let mut list = repo.safelist.lock().unwrap();
+                list.retain(|entry| entry.prefix != prefix);
+                if on {
+                    list.push(crate::db::SafelistEntry {
+                        prefix: prefix.into(),
+                        added_at: now(),
+                        added_by: "test".into(),
+                        reason: None,
+                        expires_at: None,
+                    });
+                }
+            }
+            Self::Postgres(pool) => {
+                let sql = if on {
+                    "INSERT INTO safelist (prefix, added_at, added_by) VALUES ($1, now(), 'test')"
+                } else {
+                    "DELETE FROM safelist WHERE prefix = $1"
+                };
+                sqlx::query(sql).bind(prefix).execute(pool).await.unwrap();
             }
         }
     }

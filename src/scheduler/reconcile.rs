@@ -3589,6 +3589,8 @@ mod tests {
         let mut state = action_state(repo, speaker);
         let settings = &mut Arc::get_mut(&mut state).unwrap().settings;
         settings.guardrails.allow_src_prefix_match = true;
+        // In the file, but no longer stored: the control rules must stay.
+        settings.safelist.prefixes = vec!["203.0.113.0/24".into(), "2001:db8:2::/64".into()];
         for (name, rd) in [("A", "64500:40"), ("B", "64500:41")] {
             settings.bgp.vpn_scopes.insert(name.into(), serde_json::from_value(serde_json::json!({
                 "family": family, "rd": rd, "route_targets": ["64500:777"], "allow_source_only": true,

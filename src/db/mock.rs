@@ -289,7 +289,7 @@ pub struct MockRepository {
     pub history_reads: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     pub fail_history: std::sync::atomic::AtomicBool,
-    safelist: Mutex<Vec<SafelistEntry>>,
+    pub(crate) safelist: Mutex<Vec<SafelistEntry>>,
     audit: Mutex<Vec<AuditEntry>>,
     operators: Mutex<Vec<Operator>>,
     api_tokens: Mutex<Vec<(ApiToken, [u8; 32])>>,

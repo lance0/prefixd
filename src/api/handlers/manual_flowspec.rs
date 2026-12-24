@@ -1889,7 +1889,6 @@ mod tests {
             "own",
             "infrastructure",
             "safelist",
-            "configured-safelist",
             "prefix",
             "ttl-zero",
             "ttl-long",
@@ -1927,9 +1926,6 @@ mod tests {
                 "marking" => body["action"] = json!("mark"),
                 "redirect" => body["action"] = json!("redirect"),
                 "confirmation" => body["confirm_destination_any"] = json!(false),
-                "configured-safelist" => {
-                    settings.safelist.prefixes = vec!["198.51.100.128/25".into()]
-                }
                 "safelist" => {}
                 _ => unreachable!(),
             }
@@ -1954,7 +1950,7 @@ mod tests {
                     assert_eq!(status, StatusCode::BAD_REQUEST, "{case}: {result}");
                     Some("InvalidSourceOnly")
                 }
-                "safelist" | "configured-safelist" => Some("Safelisted"),
+                "safelist" => Some("Safelisted"),
                 "source-optin" => Some("SrcPrefixNotAllowed"),
                 _ => None,
             };

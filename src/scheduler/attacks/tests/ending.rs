@@ -36,10 +36,10 @@ pub(super) async fn detail_explains_every_renewal_block(db: Db) {
             blocked(&w, "first", "paused").await;
         }
     }
-    let safe = World::at(&db, w.clock.clone(), |s| {
-        s.safelist.prefixes.push(format!("{VICTIM}/32"))
-    });
-    blocked(&safe, "first", "safelisted").await;
+    let entry = format!("{VICTIM}/32");
+    db.exempt(&entry, true).await;
+    blocked(&w, "first", "safelisted").await;
+    db.exempt(&entry, false).await;
     let shorter = World::at(&db, w.clock.clone(), |s| {
         s.guardrails.max_lifetime_seconds = Some(90)
     });

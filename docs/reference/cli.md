@@ -1536,6 +1536,9 @@ Requires an Admin token or session; an Operator or Viewer token gets `403`
 prefixdctl safelist remove 10.0.0.1/32
 ```
 
+An entry that is still under `safelist.prefixes` in `prefixd.yaml` comes back
+when the controller restarts. Remove it from every controller's file too.
+
 A lost safelist delete `COMMIT` reply answers `500 mutation_outcome_unknown`.
 The command exits 1, says the outcome is unknown, and tells you to check the
 entries and covered rules first with `prefixdctl safelist list` and

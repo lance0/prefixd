@@ -382,6 +382,28 @@ async fn takeover_respects_removals_since_standby_start_only() {
     assert!(!ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
 }
 
+/// A restart imports the whole file again, also what the API deleted.
+#[tokio::test]
+async fn a_restart_restores_a_deleted_entry_that_is_still_configured() {
+    let ctx = TestContext::new().await;
+    let list = [EXEMPT.to_string()];
+    let mut first = configured(&ctx, true, SLOW, SLOW, &list).await;
+    let epoch = first.fence.epoch().unwrap();
+    assert!(
+        ctx.repo
+            .remove_safelist_fenced(EXEMPT, "operator", (&first.fence, epoch))
+            .await
+            .unwrap()
+    );
+    assert!(!ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
+    first.task.take().unwrap().abort();
+    // It may start before PostgreSQL releases the lock.
+    let second = configured(&ctx, true, Duration::from_millis(200), SLOW, &list).await;
+    second.wait_until(true, Duration::from_secs(8)).await;
+    assert!(ctx.repo.is_safelisted("203.0.113.10").await.unwrap());
+    assert_eq!(second.ingest().await, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 #[tokio::test]
 async fn configured_safelist_precedes_promotion_even_after_failed_import() {
     let ctx = TestContext::new().await;

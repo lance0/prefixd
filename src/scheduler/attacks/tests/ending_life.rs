@@ -181,6 +181,7 @@ async fn the_operator_can_follow_each_warning_through_the_api() {
                 .0,
                 StatusCode::OK
             ),
+            "safelisted" => db.exempt(&format!("{VICTIM}/32"), true).await,
             "ownership_conflict" => {
                 rule.scope_hash = "legacy".into();
                 let Db::Mock(repo) = &db else { unreachable!() };
@@ -189,12 +190,11 @@ async fn the_operator_can_follow_each_warning_through_the_api() {
             _ => (),
         }
         let w = match case {
-            "age" | "reduced lifetime" | "safelisted" => World::at(&db, w.clock.clone(), |s| {
+            "age" | "reduced lifetime" => World::at(&db, w.clock.clone(), |s| {
                 alerting(s);
                 match case {
                     "age" => s.timers.open_attack_max_age_seconds.police = 90,
                     "reduced lifetime" => s.guardrails.max_lifetime_seconds = Some(90),
-                    "safelisted" => s.safelist.prefixes.push(format!("{VICTIM}/32")),
                     _ => (),
                 }
             }),

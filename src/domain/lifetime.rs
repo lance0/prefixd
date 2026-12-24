@@ -188,29 +188,7 @@ pub async fn extend_flowspec_lifetime(
             }
             drop(inventory);
         }
-        let configured_safelisted =
-            state
-                .settings
-                .safelist
-                .prefixes
-                .iter()
-                .try_fold(false, |overlap, configured| {
-                    let prefix = configured
-                        .parse::<ipnet::IpNet>()
-                        .or_else(|_| {
-                            configured
-                                .parse::<std::net::IpAddr>()
-                                .map(ipnet::IpNet::from)
-                        })
-                        .map_err(|_| {
-                            PrefixdError::Config("invalid configured safelist prefix".into())
-                        })?;
-                    Ok::<_, PrefixdError>(
-                        overlap || prefix.contains(&destination) || destination.contains(&prefix),
-                    )
-                })?;
-        let safelisted =
-            read_repo.is_safelisted(&destination.to_string()).await? || configured_safelisted;
+        let safelisted = read_repo.is_safelisted(&destination.to_string()).await?;
         let intent = MitigationIntent {
             event_id: expected.triggering_event_id,
             customer_id: expected.customer_id.clone(),
@@ -666,13 +644,17 @@ mod tests {
                 |s| match variant {
                     9 => s.mode = OperationMode::DryRun,
                     10 => s.guardrails.allow_src_prefix_match = false,
-                    11 => s.safelist.prefixes = vec!["203.0.113.0/24".into()],
                     12 => s.guardrails.require_ttl = false,
                     15 => s.guardrails.max_ports = 0,
                     _ => {}
                 },
             );
             repo.insert_mitigation(&m).await.unwrap();
+            if variant == 11 {
+                repo.insert_safelist("203.0.113.0/24", "bob", None)
+                    .await
+                    .unwrap();
+            }
             let before = serde_json::to_value(&m).unwrap();
             let ttl = if variant == 12 {
                 0
