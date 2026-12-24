@@ -174,6 +174,8 @@ macro_rules! open_attack_sql {
     };
 }
 
+mod renewal;
+
 pub(super) fn check_active_quota(quota_type: &str, current: u32, max: u32) -> Result<()> {
     check_room(quota_type, current, 1, max)
 }
@@ -3203,6 +3205,22 @@ impl RepositoryTrait for Repository {
             fence,
         )
         .await
+    }
+
+    async fn renewal_bans(
+        &self,
+        settings: &crate::config::Settings,
+        _now: Timestamp,
+        window: jiff::SignedDuration,
+    ) -> Result<(Timestamp, Vec<AttackEvent>)> {
+        self.read_renewal_bans(settings, window).await
+    }
+
+    async fn renew_rules(
+        &self,
+        batch: &crate::domain::RenewalBatch<'_>,
+    ) -> Result<Vec<Mitigation>> {
+        self.write_renewals(batch).await
     }
 
     async fn attacks(

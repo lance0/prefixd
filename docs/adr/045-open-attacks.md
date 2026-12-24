@@ -340,6 +340,12 @@ cannot be renewed. It also runs between repairs, as expiry does. The supported l
 is 1,000 renewable rules per POP with TTLs of 60 seconds or more, or 500 at 30. That
 leaves about 20 and 10 seconds of slack for a slow pass. Slice 2 must prove it.
 
+One attempt has 1.5 seconds from the first read through COMMIT, including
+500 ms reserved for releasing the database connection. A renewal can delay
+the next expiry check or a reconciliation pass by up to that attempt. If both
+are due, the pass runs first and handles pending withdrawals and expiry before
+trying renewal again. A failed renewal does not suspend expiry checks.
+
 ### 6. Two attacks on one rule
 
 An unban reads its rules, then takes the lock of its ID and the rules by ID. While it

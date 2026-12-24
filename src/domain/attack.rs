@@ -1,6 +1,5 @@
 //! Open attacks (ADR 045): a stored ban from a source that reports ends stays
-//! open until its end. This version records, shows and alerts. Nothing here
-//! creates, extends or withdraws a rule.
+//! open until its end. A listing alone is not permission to renew a rule.
 
 use std::collections::HashSet;
 

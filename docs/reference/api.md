@@ -6691,6 +6691,11 @@ Scrapes and health requests do not run the observations.
 | `prefixd_withdrawal_oldest_age_seconds` | Age at the last successful read, zero for an empty queue or a future oldest request. Absent until a successful read starts after the first completed reconciliation pass of this tenure. |
 | `prefixd_speaker_observation_supported` | `1` if the reconciler could attempt a peer-session read, `0` if unsupported. Not a success flag. |
 
+Two counters track [open attack renewal](configuration.md#open-attacks):
+`prefixd_attack_rules_renewed_total` counts rules whose new expiry the database
+confirmed. `prefixd_attack_renewal_failures_total` counts failed passes, including
+timeouts. Neither measures speaker lease renewal or router enforcement.
+
 An independent task samples withdrawals every 15 seconds. It uses an idle
 connection first. With spare capacity it can spend up to 500 ms opening a
 connection within the 3-second sample limit. On error, count and age retain

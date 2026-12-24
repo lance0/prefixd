@@ -60,6 +60,11 @@ refuses an affected rule. Observing steps warn without blocking a save.
 
 ### Check playbook TTLs for open attacks
 
+Review each source that has `reports_end: true`. A single ban can now keep a
+qualifying detector FlowSpec rule active through repeated TTLs, up to the
+[action age or rule lifetime](../reference/configuration.md#open-attacks).
+Turn the setting off for detectors that do not send reliable ends.
+
 Before starting the new binary, run `prefixd --check --config /etc/prefixd`.
 With `reports_end: true`, a source must not be able to select an enforced
 first step longer than `timers.open_attack_max_age_seconds` for its action.

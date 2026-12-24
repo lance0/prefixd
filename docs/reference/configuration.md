@@ -1069,15 +1069,15 @@ A failed or old health read cannot confirm a check-in. See also
 
 #### Open attacks
 
-A rule ends at its TTL even if the attack goes on. Many detectors report an
-attack once and stay silent until it is over, so nothing brings the rule back.
+Many detectors report an attack once and stay silent until it is over.
 With `reports_end: true` for a source, prefixd keeps each of its attacks open
 until the end arrives, shows which open attacks have no rule and sends
 [`attack.unprotected`](../how-to/alerting.md#open-attacks-without-a-rule).
 
-**An open attack does not automatically renew or recreate a rule.**
-Set a playbook TTL that covers the attack, or
-create a manual mitigation when the alert arrives.
+At half the current playbook TTL remaining, prefixd can extend a live detector
+FlowSpec rule if an open attack still qualifies for that same rule. Renewal
+stops at the attack age or rule lifetime limit, whichever comes first. It
+never recreates an expired rule or extends a blackhole or manual mitigation.
 
 ```yaml
 sources:

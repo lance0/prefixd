@@ -19,6 +19,11 @@ use tower::ServiceExt as _;
 use uuid::Uuid;
 
 mod age;
+mod renewal;
+mod renewal_lease;
+mod renewal_load;
+mod renewal_races;
+mod renewal_ticks;
 mod rules;
 mod unban;
 use age::*;

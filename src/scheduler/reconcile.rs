@@ -192,6 +192,8 @@ pub struct ReconciliationLoop {
     /// source's cache drains to empty between ticks (Prometheus would
     /// otherwise keep the last non-zero value forever).
     last_cache_sources: tokio::sync::Mutex<std::collections::HashSet<String>>,
+    /// One warning per transition across full passes, ticks and repairs.
+    renewal_failing: std::sync::atomic::AtomicBool,
     /// Rotate export reads so the fixed pass budget cannot always cut off the same rows.
     export_cursor: std::sync::atomic::AtomicUsize,
     late_adds: tokio::sync::Mutex<late_add::History>,
@@ -224,6 +226,7 @@ impl ReconciliationLoop {
             speaker_binding: None,
             lease: None,
             last_cache_sources: tokio::sync::Mutex::new(std::collections::HashSet::new()),
+            renewal_failing: std::sync::atomic::AtomicBool::new(false),
             export_cursor: std::sync::atomic::AtomicUsize::new(0),
             export_walk_costs: std::array::from_fn(|_| {
                 std::sync::Mutex::new(exports::WalkCost::default())
@@ -297,10 +300,7 @@ impl ReconciliationLoop {
         Ok(())
     }
 
-    /// Wire the shared `AppState` for paths that need live access to the
-    /// correlation config or playbooks (currently: ADR 022 confidence
-    /// decay refresh). Without this, decay refresh is a no-op and
-    /// `derived_confidence` is only updated on event ingest.
+    /// Wire live policy and lifecycle state for confidence decay and attack renewal.
     pub fn with_app_state(mut self, state: Arc<AppState>) -> Self {
         self.fence = state.fence.clone();
         self.state = Some(state);
@@ -578,8 +578,31 @@ impl ReconciliationLoop {
             .await;
         if result.is_err() {
             pass_expiry.paused = true;
+        } else {
+            self.renew_after_expiry(turn).await?;
         }
         result
+    }
+
+    /// Renewal failure never suspends expiry ticks or prevents repair. A
+    /// lost turn still ends the pass before any subsequent mutation.
+    async fn renew_after_expiry(&self, turn: &Turn) -> crate::error::Result<()> {
+        if let Some(state) = &self.state {
+            let failed = super::renewal::renew_due(state, turn).await.is_err();
+            turn.ensure()?;
+            if self
+                .renewal_failing
+                .swap(failed, std::sync::atomic::Ordering::Relaxed)
+                != failed
+            {
+                if failed {
+                    tracing::warn!("open attack renewal failed; retrying on the next check");
+                } else {
+                    tracing::warn!("open attack renewal recovered");
+                }
+            }
+        }
+        turn.ensure()
     }
 
     async fn reconcile_in(
@@ -864,6 +887,21 @@ impl ReconciliationLoop {
     }
 
     async fn expire_due_now_in(
+        &self,
+        turn: &Turn,
+        failed_attempts: &mut HashSet<(uuid::Uuid, jiff::Timestamp)>,
+        completed_blackholes: &mut HashSet<uuid::Uuid>,
+    ) -> anyhow::Result<ExpiryTick> {
+        let tick = self
+            .expire_due_rows(turn, failed_attempts, completed_blackholes)
+            .await?;
+        if !tick.pause_ticks {
+            self.renew_after_expiry(turn).await?;
+        }
+        Ok(tick)
+    }
+
+    async fn expire_due_rows(
         &self,
         turn: &Turn,
         failed_attempts: &mut HashSet<(uuid::Uuid, jiff::Timestamp)>,

@@ -22,6 +22,8 @@ use crate::domain::{
 use crate::error::{ConflictCause, PrefixdError, Result, UnauthorizedCause};
 use crate::observability::AuditEntry;
 
+mod renewal;
+
 #[derive(Default)]
 struct MockSpeakerBindings {
     targets: Vec<(Uuid, crate::domain::SpeakerTarget)>,
@@ -1967,6 +1969,25 @@ impl RepositoryTrait for MockRepository {
             }
         }
         Ok(())
+    }
+
+    async fn renewal_bans(
+        &self,
+        settings: &crate::config::Settings,
+        now: Timestamp,
+        window: jiff::SignedDuration,
+    ) -> Result<(Timestamp, Vec<AttackEvent>)> {
+        let bans = self.read_renewal_bans(settings, now, window)?;
+        #[cfg(test)]
+        pause_once(&self.after_attack_read).await;
+        Ok(bans)
+    }
+
+    async fn renew_rules(
+        &self,
+        batch: &crate::domain::RenewalBatch<'_>,
+    ) -> Result<Vec<Mitigation>> {
+        self.write_renewals(batch).await
     }
 
     async fn attacks(

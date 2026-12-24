@@ -761,6 +761,100 @@ async fn real_peers_receive_exact_actions_and_do_not_hide_nonselected_local_path
         .unwrap();
 }
 
+/// An unleased rule has no timer at GoBGP. Advance the controller clock
+/// past the renewed deadline without running the controller, then recover.
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+#[ignore = "requires Docker on Linux; run scripts/test-gobgp.sh"]
+async fn gobgp_keeps_a_renewed_rule_until_the_controller_sweeps_it() {
+    use axum::{body::Body, http::Request};
+    use prefixd::db::{MockRepository, RepositoryTrait};
+    use prefixd::domain::{MitigationStatus, SpeakerTarget};
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let fixture = fixture::Speaker::start().await;
+    let speaker = Arc::new(fixture.connect().await);
+    let repo = Arc::new(MockRepository::new());
+    let mut settings = common::test_settings();
+    settings.mode = prefixd::config::OperationMode::Enforced;
+    settings.bgp.mode = prefixd::config::BgpMode::Gobgp;
+    settings.bgp.gobgp_grpc = fixture.endpoint.clone();
+    settings.correlation = serde_json::from_value(serde_json::json!({
+        "enabled": false, "sources": {
+            "fastnetmon": {"type": "detector", "weight": 1.0, "reports_end": true}
+        }
+    }))
+    .unwrap();
+    let target = SpeakerTarget::from_config(&settings.bgp).unwrap();
+    let binding = repo
+        .register_speaker_target(&settings.pop, &target, false)
+        .await
+        .unwrap();
+    let clock = Arc::new(prefixd::clock::ManualClock::new(jiff::Timestamp::now()));
+    let state = prefixd::AppState::new(
+        settings,
+        common::test_inventory(),
+        common::test_playbooks(),
+        repo.clone(),
+        speaker.clone(),
+        ".".into(),
+    )
+    .unwrap()
+    .with_speaker_binding(binding)
+    .unwrap()
+    .with_clock(clock.clone())
+    .unwrap();
+    let body = serde_json::json!({
+        "event_id": "renew", "source": "fastnetmon", "timestamp": "2026-12-22T00:00:00Z",
+        "action": "ban", "victim_ip": "203.0.113.10", "vector": "udp_flood", "confidence": 0.9
+    });
+    let response = prefixd::api::create_test_router(state.clone())
+        .oneshot(
+            Request::post("/v1/events")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::ACCEPTED);
+    let before = repo
+        .active_mitigation_inventory(None)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let wanted = speaker.list_active().await.unwrap();
+    assert_eq!(wanted.len(), 1);
+    let reconciler = prefixd::scheduler::ReconciliationLoop::new(
+        repo.clone(),
+        speaker.clone(),
+        30,
+        false,
+        state.fence.clone(),
+    )
+    .with_app_state(state);
+    let id = before.mitigation_id;
+    clock.advance(jiff::SignedDuration::from_secs(60));
+    reconciler.reconcile().await.unwrap();
+    let renewed = repo.get_mitigation(id).await.unwrap().unwrap();
+    assert_eq!(
+        renewed.expires_at,
+        before.expires_at + jiff::SignedDuration::from_secs(60)
+    );
+    clock.set(renewed.expires_at + jiff::SignedDuration::from_secs(1));
+    contract::exact_inventory(&speaker.list_active().await.unwrap(), &wanted).unwrap();
+    reconciler.reconcile().await.unwrap();
+    contract::wait_inventory(speaker.as_ref(), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.get_mitigation(id).await.unwrap().unwrap().status,
+        MitigationStatus::Expired
+    );
+}
+
 #[cfg(feature = "test-utils")]
 #[path = "common/destination_lifecycle.rs"]
 mod destination_lifecycle;
