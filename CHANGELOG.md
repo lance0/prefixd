@@ -412,7 +412,9 @@ the controller upgrade.
 - **[Import inventory from NetBox 4.7](docs/how-to/netbox.md).** `prefixdctl
   inventory import netbox` previews tagged customers, prefixes, services and
   assets. Use `--output` to replace the file. Exit 13 holds changes for review
-  without writing.
+  without writing. Move customers when they have [no live
+  rule](docs/how-to/netbox.md#moving-from-a-hand-written-file). A new customer
+  ID withdraws network rules and stops the renewal of host rules.
 - **Find pending withdrawals.** Filter with `status=withdrawing`. List and
   detail responses include `withdrawal_pending`; Operators and Admins can see
   the requester and reason. Health detail gives the backlog and oldest age. A
@@ -639,6 +641,11 @@ the controller upgrade.
   ban waits for an earlier unban at the same address. An outgoing unban
   cancels only waiting outgoing bans. Large dumps no longer exceed the
   command-line limit or truncate source port counts.
+- **A deleted safelist entry no longer holds back live rules.** An entry
+  deleted through the API but still in `prefixd.yaml` accepted new bans, yet
+  refused extensions and source-only VPN rules and stopped automatic renewal.
+  Only the stored safelist counts now. A restart imports the file again, so
+  remove the entry there too.
 - **A standby no longer changes the active safelist at startup.** At first
   takeover it skips entries deleted since it started. Deletion now requires
   the active controller and an audit record. A lost commit reply prompts a
