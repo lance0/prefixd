@@ -62,11 +62,11 @@ live rule: `prefixdctl mitigations list --customer OLD_ID --status active,escala
 No prompt warns about live rules. After the reload:
 
 - Enforced rules for networks are withdrawn by the next full reconciliation
-  pass. A running attack stays without a rule until its detector sends a new
-  ban or a person creates a rule.
+  pass, if the speaker's rules can be read. A running attack stays without a
+  rule until its detector sends a new ban or a person creates a rule.
 - Rules for single addresses stay until their current deadline, but are not
-  renewed, and an operator extension is refused. A new ban still extends them if
-  its TTL ends later than that deadline.
+  renewed, and an operator extension is refused. A new ban still extends them
+  within the usual limits if its TTL ends later than that deadline.
 
 IP history shows current inventory alongside saved mitigations with the old ID.
 Per-customer FlowSpec quotas count the IDs separately.

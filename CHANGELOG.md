@@ -646,10 +646,11 @@ the controller upgrade.
 - **Only the stored safelist decides about live rules.** An entry deleted
   through the API but still in `prefixd.yaml` refused extensions and source-only
   VPN rules and stopped automatic renewal. The other way round, a new ban still
-  extended the live rule of a single address on the safelist. It is now refused
-  as `safelisted`, and the rule ends at its deadline. A restart, or the first
-  takeover by a standby that started after the deletion, imports the file again:
-  remove the entry from every file and restart such standbys.
+  extended the live rule of a single address on the safelist. A ban that would
+  otherwise add or extend a rule there is now refused as `safelisted`, and the
+  live rule ends at its deadline. A restart, or the first takeover by a standby
+  that started after the deletion, imports the file again: remove the entry from
+  every file and restart such standbys.
 - **A standby no longer changes the active safelist at startup.** At first
   takeover it skips entries deleted since it started. Deletion now requires
   the active controller and an audit record. A lost commit reply prompts a
