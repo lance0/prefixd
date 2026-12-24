@@ -162,10 +162,22 @@
   body {
     @apply bg-background text-sm text-foreground;
   }
+  /* Without columns of its own a grid grows with its widest word, and the page scrolls sideways. */
+  .grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
   /* Controls with a ring of their own turn this off. */
   :where(a, button, input, select, textarea, [tabindex]):focus-visible {
     outline: 2px solid var(--ring);
     outline-offset: 1px;
+  }
+}
+
+/* So narrow is a container only with large text on a phone. An address or a name goes to the next line there instead of losing its end. */
+@container (width < 16rem) {
+  .truncate:not(select) {
+    overflow-wrap: anywhere;
+    white-space: normal;
   }
 }
 

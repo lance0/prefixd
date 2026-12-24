@@ -52,7 +52,7 @@ function LastHeartbeat({ heartbeat }: { heartbeat: NonNullable<DetectorRow["hear
   const stale = heartbeat.watch?.traffic === "stale"
 
   return (
-    <span className="col-span-2 min-w-0 text-[13px] @2xl:col-span-1 @2xl:flex @2xl:flex-col @2xl:gap-0.5 @2xl:text-sm">
+    <span className="col-span-full min-w-0 text-[0.8125rem] @2xl:col-span-1 @2xl:flex @2xl:flex-col @2xl:gap-0.5 @2xl:text-sm">
       <span className="min-w-0 @2xl:flex @2xl:items-center @2xl:gap-2">
         <span className="hidden @2xl:flex"><StatusDot tone={tone} /></span>
         <span className="text-muted-foreground @2xl:sr-only">Last heartbeat: </span>
@@ -116,7 +116,7 @@ export function DetectorList({ config, detectors: { rows, isLoading, isCut, repo
                 >
                   <LastReport row={row} isLoading={isLoading} />
                   {row.heartbeat ? <LastHeartbeat heartbeat={row.heartbeat} /> : null}
-                  <span className="col-span-2 text-[13px] text-muted-foreground @2xl:hidden">{count === "Not known" ? "Reports in 24 h not known" : `${count === "None" ? "No reports" : count} in 24 h`}, {trust === "Only confirms" ? "only confirms others" : `counts ${trust.toLowerCase()}`}</span>
+                  <span className="col-span-full text-[0.8125rem] text-muted-foreground @2xl:hidden">{count === "Not known" ? "Reports in 24 h not known" : `${count === "None" ? "No reports" : count} in 24 h`}, {trust === "Only confirms" ? "only confirms others" : `counts ${trust.toLowerCase()}`}</span>
                   <span className="truncate tabular-nums @max-2xl:hidden"><span className="sr-only">In 24 hours: </span>{count}</span>
                   <span className="truncate @max-2xl:hidden"><span className="sr-only">Counts: </span>{trust}</span>
                   <span className="truncate text-muted-foreground @max-4xl:hidden"><span className="sr-only">Outgoing attacks: </span>{outgoingWords(row)}</span>

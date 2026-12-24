@@ -119,10 +119,11 @@ export function Shell({ children }: { children: ReactNode }) {
         <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:rounded-md focus:bg-popover focus:p-3 focus:shadow-lg">Skip to content</a>
         <Sidebar collapsed={collapsed} onToggle={toggle} onShortcuts={showShortcuts} />
         <div className="flex min-w-0 flex-1 flex-col">
-          <header ref={bar} className="sticky top-0 z-20 border-b bg-background">
-            <div className="flex h-14 items-center gap-2 px-4 lg:px-6">
+          <header ref={bar} className="@container/bar sticky top-0 z-20 border-b bg-background">
+            {/* Large text takes a second line. */}
+            <div className="flex min-h-14 flex-wrap items-center gap-2 px-4 py-1.5 @max-[23rem]/bar:gap-x-1 lg:px-6">
               <MenuButtons collapsed={collapsed} onToggle={toggle} onShortcuts={showShortcuts} />
-              {pathname === OVERVIEW.href ? <><ViewSwitch /><WallButton /></> : <span className="truncate font-medium">{section.label}</span>}
+              {pathname === OVERVIEW.href ? <><ViewSwitch /><WallButton /></> : <span className="min-w-0 flex-1 truncate font-medium @max-3xs/bar:sr-only">{section.label}</span>}
               <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2">
                 <LivePanel />
                 <Button ref={wideSearch} variant="outline" onClick={() => setSearchOpen(true)} aria-keyshortcuts={singleKeys ? "/ Meta+K Control+K" : "Meta+K Control+K"} className="w-44 justify-start px-2.5 font-normal text-muted-foreground max-lg:hidden">

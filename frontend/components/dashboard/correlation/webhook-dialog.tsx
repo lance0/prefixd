@@ -136,7 +136,7 @@ export function WebhookDialog({ saved, existing, ...editor }: WebhookDialogProps
           </More>
           <More title="Names of attacks" set={[map.trim() ? `${Object.keys(draft.vector_map ?? {}).length} translated` : "", form.default_vector ? `else ${form.default_vector}` : ""].filter(Boolean).join(", ")} hasError={errorOf("vectors") !== undefined}>
             <Field inDialog id={`${id}-map`} label={<>Translate <span className="font-mono text-xs font-normal text-muted-foreground">vector_map</span></>} help="One per line: its name=the name in prefixd" error={errorOf("vectors")}>
-              <Textarea id={`${id}-map`} aria-describedby={`${id}-map-help`} spellCheck={false} className="h-20 font-mono text-[13px]" value={map} placeholder={"UDP_FLOOD=udp_flood\nSYN_FLOOD=syn_flood"} onChange={(event) => setMap(event.target.value)} />
+              <Textarea id={`${id}-map`} aria-describedby={`${id}-map-help`} spellCheck={false} className="h-20 font-mono text-[0.8125rem]" value={map} placeholder={"UDP_FLOOD=udp_flood\nSYN_FLOOD=syn_flood"} onChange={(event) => setMap(event.target.value)} />
             </Field>
             <TextField label="If the kind is missing or has no translation" code="default_vector" mono value={form.default_vector ?? ""} help="For example unknown" onChange={(value) => set({ default_vector: value || null })} />
           </More>

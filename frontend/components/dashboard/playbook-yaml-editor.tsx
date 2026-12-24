@@ -235,7 +235,7 @@ export function PlaybookYamlEditor({ playbooks: initialPlaybooks, seed, onDraft,
           spellCheck={false}
           aria-label="Playbooks YAML"
           rows={Math.max(16, text.split("\n").length + 1)}
-          className="block w-full resize-none rounded-b-xl bg-transparent p-4 font-mono text-[13px] leading-5 outline-none focus-visible:inset-ring-2 focus-visible:inset-ring-ring max-md:text-base"
+          className="block w-full resize-none rounded-b-xl bg-transparent p-4 font-mono text-[0.8125rem] leading-5 outline-none focus-visible:inset-ring-2 focus-visible:inset-ring-ring max-md:text-base"
         />
       </Card>
       {hasChanges ? (

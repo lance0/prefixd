@@ -108,7 +108,7 @@ function GroupFacts({ group, requirement, config }: { group: SignalGroupDetailRe
         <span className="block text-muted-foreground">Needed: {needed(requirement.kind === "known" ? formatConfidence(requirement.confidenceThreshold) : "")}</span>
         {halfLife && halfLife > 0 ? <span className="block text-muted-foreground">Older reports count less: half after {halfLife} seconds.</span> : null}
       </Fact>
-      {group.playbook_name ? <Fact icon={ShieldCheck} label="Playbook"><Link href={playbookHref(group.playbook_name)} className="rounded-sm font-mono text-[13px] hover:underline">{group.playbook_name}</Link></Fact> : null}
+      {group.playbook_name ? <Fact icon={ShieldCheck} label="Playbook"><Link href={playbookHref(group.playbook_name)} className="rounded-sm font-mono text-[0.8125rem] hover:underline">{group.playbook_name}</Link></Fact> : null}
       <Fact icon={CalendarPlus} label="First report"><time dateTime={group.created_at} className="tabular-nums">{formatTime(group.created_at)}</time></Fact>
       <Fact icon={CalendarClock} label={group.status === "open" ? "Waits until" : "Waited until"}><time dateTime={group.window_expires_at} className="tabular-nums">{formatTime(group.window_expires_at)}</time></Fact>
       <Fact icon={Fingerprint} label="Attack ID"><Id name="the attack ID">{group.group_id}</Id></Fact>

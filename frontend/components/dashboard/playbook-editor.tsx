@@ -421,7 +421,7 @@ function SaveErrors({ errors }: { errors: string[] }) {
       <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
       <div className="min-w-0 space-y-1">
         <p className="font-medium">The controller refused the save:</p>
-        {errors.map((error, index) => <p key={`${error}-${index}`} className="font-mono text-[13px] wrap-anywhere">{error}</p>)}
+        {errors.map((error, index) => <p key={`${error}-${index}`} className="font-mono text-[0.8125rem] wrap-anywhere">{error}</p>)}
       </div>
     </div>
   )

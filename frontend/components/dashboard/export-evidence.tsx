@@ -73,7 +73,7 @@ export function ExportEvidence({ evidence, now, kind = "blackhole", level }: {
             return (
               <li key={peer.peer_address} className="py-2 first:pt-0">
                 <p className="flex flex-wrap items-center justify-between gap-x-4">
-                  <span className="font-mono text-[13px] wrap-anywhere">{peer.peer_address}</span>
+                  <span className="font-mono text-[0.8125rem] wrap-anywhere">{peer.peer_address}</span>
                   <span className="flex items-center gap-2"><StatusDot tone={isPast ? "muted" : state.tone} />{state.label}</span>
                 </p>
                 {peer.disposition !== "committed" && (peer.reason || peer.explain_code || peer.detail) ? (
@@ -89,7 +89,7 @@ export function ExportEvidence({ evidence, now, kind = "blackhole", level }: {
         : others.length > 0 ? (
           <p className="text-pretty">
             <span className="text-muted-foreground">{historical ? "At that read, configured" : isPast ? "At the last complete read, configured" : "Configured"} without a session, so sent nothing: </span>
-            {others.map(({ peer_address, state }, index) => <span key={peer_address}>{index > 0 ? ", " : ""}<span className="font-mono text-[13px]">{peer_address}</span> <span className="text-muted-foreground">({state ?? "session state not observed"})</span></span>)}
+            {others.map(({ peer_address, state }, index) => <span key={peer_address}>{index > 0 ? ", " : ""}<span className="font-mono text-[0.8125rem]">{peer_address}</span> <span className="text-muted-foreground">({state ?? "session state not observed"})</span></span>)}
           </p>
         ) : null}
       {peers.length > 0 ? <p className="text-xs text-pretty text-muted-foreground">Committed means that the speaker put the route in the Adj-RIB-Out of that peer, which can be a route reflector. BGP has no receipt, so what a router does is not known here.</p> : null}
