@@ -229,6 +229,31 @@ async fn silent_source_opens_one_incident_in_postgres() {
     silent_source_scenario(Arc::new(crate::db::Repository::new(pool))).await;
 }
 
+/// ADR 047: the recovery floor is not the whole hold for slower controllers.
+#[tokio::test(start_paused = true)]
+async fn detector_recovery_waits_two_long_reconciliation_intervals() {
+    let mut rig = Rig::new(controller_with(
+        mock(),
+        "pop-a",
+        &[("feed", 60, false)],
+        |s| {
+            s.timers.reconciliation_interval_seconds = 45;
+        },
+    ));
+    rig.beat("feed", None);
+    rig.run(12, &[]).await;
+    assert_eq!(rig.causes().await, [CAUSE_DETECTOR_SILENT]);
+    rig.beat("feed", None);
+    rig.step().await;
+    let beats = [("feed", None)];
+    rig.run(12, &beats).await;
+    assert_eq!(rig.causes().await, [CAUSE_DETECTOR_SILENT], "60 seconds");
+    rig.run(5, &beats).await;
+    assert_eq!(rig.causes().await, [CAUSE_DETECTOR_SILENT], "85 seconds");
+    rig.run(1, &beats).await;
+    assert!(rig.open().await.is_none(), "90 seconds");
+}
+
 /// The next controller adopts the row without an alert. It does not know which
 /// source failed, so waiting or a beat from another source clears nothing.
 async fn takeover_scenario(repo: Arc<dyn RepositoryTrait>) {
