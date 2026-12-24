@@ -414,7 +414,7 @@ the controller upgrade.
   assets. Use `--output` to replace the file. Exit 13 holds changes for review
   without writing. Move customers when they have [no live
   rule](docs/how-to/netbox.md#moving-from-a-hand-written-file). A new customer
-  ID withdraws network rules and stops the renewal of host rules.
+  ID withdraws enforced network rules and stops the renewal of host rules.
 - **Find pending withdrawals.** Filter with `status=withdrawing`. List and
   detail responses include `withdrawal_pending`; Operators and Admins can see
   the requester and reason. Health detail gives the backlog and oldest age. A
@@ -641,11 +641,13 @@ the controller upgrade.
   ban waits for an earlier unban at the same address. An outgoing unban
   cancels only waiting outgoing bans. Large dumps no longer exceed the
   command-line limit or truncate source port counts.
-- **A deleted safelist entry no longer holds back live rules.** An entry
-  deleted through the API but still in `prefixd.yaml` accepted new bans, yet
-  refused extensions and source-only VPN rules and stopped automatic renewal.
-  Only the stored safelist counts now. A restart imports the file again, so
-  remove the entry there too.
+- **Only the stored safelist decides about live rules.** An entry deleted
+  through the API but still in `prefixd.yaml` refused extensions and source-only
+  VPN rules and stopped automatic renewal. The other way round, a new ban still
+  extended the live rule of a single address on the safelist. It is now refused
+  as `safelisted`, and the rule ends at its deadline. A restart, or the first
+  takeover by a standby that started after the deletion, imports the file again:
+  remove the entry from every file and restart such standbys.
 - **A standby no longer changes the active safelist at startup.** At first
   takeover it skips entries deleted since it started. Deletion now requires
   the active controller and an audit record. A lost commit reply prompts a

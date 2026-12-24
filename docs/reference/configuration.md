@@ -804,9 +804,10 @@ the first step's `ttl_seconds` and, for a blackhole step,
 `blackhole.max_ttl_seconds`. An inherited global value above a step TTL is
 accepted and warned about; the hold then lasts until expiry.
 
-The hold never ends later than the deadline that the latest ban gave the rule,
-and automatic renewal does not lengthen it. Set the step's `ttl_seconds` to at
-least the hold.
+The hold never ends later than the rule's expiry right after the latest ban, so
+set the step's `ttl_seconds` to at least the hold.
+[Automatic renewal for an open attack](#open-attacks) leaves the hold as it is;
+a [renewal while a larger playbook waits](#match-criteria) refreshes it.
 
 While the active controller runs, a one-second check withdraws rules for this
 POP from the speaker whose expiry is at or before now. A long FlowSpec or
@@ -2882,13 +2883,14 @@ those changes before restarting, even after confirming a reload.
 Every rule keeps the `customer_id` it was created with. If a reload or restart
 gives the same prefixes to a customer with another ID:
 
-- The next full reconciliation pass withdraws the live rules for networks.
-  Their addresses have no rule until a detector reports a new attack or a
-  person creates one.
+- The next full reconciliation pass withdraws enforced rules for networks.
+  Their addresses have no rule until a detector sends a new ban, also for the
+  same attack, or a person creates one.
 - Rules for single addresses stay until their current `expires_at`. They are
-  not renewed, and an operator extension is refused with
-  `409 conflict_ownership_changed`. A new ban with the same match still extends
-  them.
+  not renewed, and an operator extension of a FlowSpec rule that could otherwise
+  be extended is refused with `409 conflict_ownership_changed`. A new ban with
+  the same match still extends them if its TTL ends later than the current
+  deadline.
 
 This happens without a prompt. Change IDs when the customer has no live rule.
 Changing only `name` affects no rule.

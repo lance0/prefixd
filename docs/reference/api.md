@@ -3965,7 +3965,9 @@ Adding an entry also withdraws every live blackhole and non-host FlowSpec rule
 on this POP whose destination overlaps the prefix in either direction, under
 the lifecycle mutex, with the system reason `safelisted after admission`
 (ADR 027, ADR 038). Host FlowSpec rules and source-only FlowSpec rules are not
-covered. Dry-run rules are retired locally without a speaker call. Withdraw a
+covered. A new ban for a covered host answers `422 safelisted`, whether or not
+the host has a live rule, and does not extend that rule: it ends at its current
+deadline. Dry-run rules are retired locally without a speaker call. Withdraw a
 host FlowSpec or source-only FlowSpec rule by hand with
 `POST /v1/mitigations/{id}/withdraw` or
 `prefixdctl mitigations withdraw <id> --reason <reason>`. Already pending
@@ -4063,8 +4065,10 @@ checks a fresh fence turn immediately before commit.
 
 The deletion applies at once to new rules, extensions, automatic renewal and
 repair, also when the prefix is still under `safelist.prefixes` in
-`prefixd.yaml`. A restart imports that list again and brings the entry back.
-Remove it from every controller's file before restarting.
+`prefixd.yaml`. A restart imports that list again and brings the entry back, and
+so does the first takeover by a standby that started after the deletion with the
+old list. Remove the entry from every controller's file and restart such
+standbys.
 
 **Response (400 Bad Request)** — the path prefix is over 1,024 bytes or contains
 a NUL; nothing is deleted or audited.

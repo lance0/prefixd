@@ -1537,7 +1537,9 @@ prefixdctl safelist remove 10.0.0.1/32
 ```
 
 An entry that is still under `safelist.prefixes` in `prefixd.yaml` comes back
-when the controller restarts. Remove it from every controller's file too.
+when the controller restarts, or when a standby that started after the deletion
+with the old list first takes over. Remove it from every controller's file and
+restart such standbys.
 
 A lost safelist delete `COMMIT` reply answers `500 mutation_outcome_unknown`.
 The command exits 1, says the outcome is unknown, and tells you to check the
