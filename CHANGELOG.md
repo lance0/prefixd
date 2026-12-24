@@ -304,6 +304,25 @@ the controller upgrade.
   include data, and distinguish `client_deadline` from `pool_timeout`.
   `database work timed out before commit` does not prove rollback.
 
+### Known limitations
+
+- **Renewal needs a running prefixd.** A rule whose TTL ends while prefixd is
+  stopped or cannot reach PostgreSQL can end, even if the attack continues.
+  Blackholes, rules with an old-format scope hash and manual rules are never
+  renewed.
+- **Router enforcement is not visible.** prefixd shows what the speaker holds
+  and exports, and optional router session health. A rule that a router refuses
+  or drops still shows as active.
+- **What was not tested.** Junos checks used one virtual router and at most
+  10.5 Mbit/s ([scope](docs/how-to/juniper.md#what-is-proven-and-what-is-not)).
+  No router hardware, Cisco IOS XR, Arista EOS, live Entra ID or AD FS sign-in,
+  or live scrubber was tested. Speaker, browser and interop suites run on amd64
+  only.
+- **Limits from 0.30.0.** The [0.30.0 known
+  limitations](https://github.com/lance0/prefixd/releases/tag/v0.30.0) on
+  standby renewal, unknown deferral commits, unleased rules, speaker calls
+  already sent, and alert ordering still apply.
+
 ### Security
 
 - **[Check Junos before opening a FlowSpec
