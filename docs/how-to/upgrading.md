@@ -1045,7 +1045,8 @@ actions and owners, not just counts. The local list covers FlowSpec only.
 Check blackholes and diversions separately if used.
 
 **Will the rules last?** Time a rehearsal on a comparable database. Allow
-for shutdown (30 seconds of drain plus up to 30 seconds for open connections),
+for shutdown (30 seconds of drain, plus up to 30 seconds for a request still in
+progress; open dashboards and idle connections do not extend it),
 backup, verification, migration lock waits, startup and successful renewal.
 Add a margin. Fit that total inside **both** the shortest rule lifetime and
 the remaining lease. `remaining_seconds` is an estimate, not a guarantee;
