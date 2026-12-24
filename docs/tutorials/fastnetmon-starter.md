@@ -138,10 +138,9 @@ you already run FastNetMon: it can post to this dry-run controller at
 ## Monitor the collector
 
 This optional exercise needs controller and dashboard images with detector
-heartbeats. The images Compose pins may predate them; the detector edit dialog
-then has no **Longest gap (seconds)** field. Build both images from a checkout
-that has detector heartbeats, point Compose at the local tags, and restart the
-controller and dashboard:
+heartbeats. If the detector edit dialog in step 1 has no **Longest gap
+(seconds)** field, the pinned images predate them. Build both from this
+checkout, point Compose at the local tags, and restart:
 
 ```bash
 printf 'PREFIXD_IMAGE=prefixd:heartbeat\nPREFIXD_DASHBOARD_IMAGE=prefixd-dashboard:heartbeat\n' >> .env
