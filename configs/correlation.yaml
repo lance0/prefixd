@@ -5,7 +5,8 @@ confidence_threshold: 0.5
 # reports_end: true says that the source reports the end of each attack.
 # prefixd then shows an attack as open until that end, and alerts when it has no
 # rule. Leave it out for a source that sends no unban. Alertmanager needs
-# send_resolved: true. This version does not keep a rule past its TTL.
+# send_resolved: true. A qualifying live detector FlowSpec rule is renewed until
+# that end, timers.open_attack_max_age_seconds or its lifetime limit.
 sources:
   fastnetmon:
     weight: 1.0

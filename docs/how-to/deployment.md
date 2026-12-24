@@ -569,7 +569,8 @@ sources:
 ```
 
 [`reports_end`](../reference/configuration.md#open-attacks) shows an attack as
-open until its detector ends it, and alerts when it has no rule.
+open until its detector ends it, renews a qualifying live FlowSpec rule up to
+its limits, and alerts when the attack has no rule.
 
 An event that leaves its group below the effective thresholds is still recorded, with status `awaiting_corroboration` and a `reason` naming the failed comparisons; a later event that meets them has its own outcome. See [ADR 018](../adr/018-multi-signal-correlation-engine.md) and [ADR 019](../adr/019-signal-adapter-architecture.md) for design rationale.
 
