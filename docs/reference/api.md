@@ -3532,7 +3532,7 @@ Accepts FastNetMon's native JSON notify payload. Extracts attack vector from tra
 | `hostgroup_networks` | array of strings | total-hostgroup ban | Exactly one CIDR prefix, the prefix event's destination; not read on unban |
 | `hostgroup_name`, `parent_hostgroup_name` | string | no | Kept in `raw_details` |
 | `attack_details` | object | no; total-hostgroup alerts need it | Traffic metrics and classification (see below) |
-| `packet_dump_detailed` | array | no | Sampled packets as FastNetMon serializes them. prefixd reads `protocol`, `source_port` and `packets` of each entry and ignores entries it cannot read |
+| `packet_dump_detailed` | array | no | Sampled packets as FastNetMon serializes them. prefixd reads `protocol`, `destination_ip`, `source_port` and `packets` of each entry and ignores entries it cannot read |
 
 **Attack Details Fields:**
 
@@ -3584,13 +3584,23 @@ The attack vector is automatically classified from the traffic breakdown in `att
 
 - **UDP dominant** → `udp_flood`, or `udp_amplification` when sampled packets
   show reflector source ports (below)
-- **SYN TCP dominant** (more than 60% of TCP PPS, compared exactly) → `syn_flood`
+- **SYN TCP dominant** (more than 60% of TCP PPS, compared exactly, and above
+  UDP and ICMP) → `syn_flood`
 - **ICMP dominant** → `icmp_flood`
 - **Other TCP** → `ack_flood`
 - **No details** → `unknown`
+- **Most incoming traffic is something else**, such as GRE or ESP, which
+  FastNetMon counts only in the total → `unknown`. The protocol above needs at
+  least half of `total_incoming_pps`. UDP is also `unknown` when more than half
+  of `total_incoming_traffic_bits` is outside TCP, UDP and ICMP. TCP is also
+  `unknown` when SYN has less than half of `total_incoming_pps` and TCP's shares
+  of the two totals add up to less than 100%. A missing or zero total is not
+  compared, and an outgoing attack keeps its vector. See the
+  [FastNetMon guide](../how-to/detectors/fastnetmon.md#when-the-vector-is-unknown).
 
 For a UDP-dominant attack, prefixd sums the UDP entries of
-`packet_dump_detailed` per `source_port`, weighted by `packets`. Each
+`packet_dump_detailed` per `source_port`, weighted by `packets`. For an incoming
+attack it counts only entries whose `destination_ip` is the victim. Each
 [reflector-port library](configuration.md#amplification) port whose share of
 sampled UDP packets is at least `amplification.min_src_port_share` (default
 0.2) is kept, ranked by share. If any port is kept, the event is

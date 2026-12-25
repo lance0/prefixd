@@ -517,6 +517,10 @@ documented in the API reference.
   - Change nothing when the dump has no UDP lines.
   - On unban, FastNetMon sends no details, and the script already withdraws
     every live mitigation for the victim.
+- **2026-12-24 amendment, both FastNetMon paths.** The sample holds both
+  directions, so an incoming attack counts only UDP packets whose destination
+  is the victim, for the ports and for the total. Otherwise a flooded DNS
+  server's answers read as reflection from its own port 53.
 - **Alertmanager.** An optional `top_src_ports` annotation holds
   comma-separated ports. `labels.vector: udp_amplification` selects the vector.
   An unparseable annotation is a per-alert error, never an empty list.

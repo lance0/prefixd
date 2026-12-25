@@ -264,6 +264,7 @@ async fn fastnetmon_host_forged_prefixd_key_is_discarded() {
     let auth = token(&f, "fastnetmon").await;
     let mut ban: Value = serde_json::from_str(HOST_BAN).unwrap();
     ban["attack_details"]["attack_detection_threshold_direction"] = json!("incoming");
+    ban["attack_details"]["incoming_udp_pps"] = json!(100_000);
     ban["attack_details"]["total_incoming_pps"] = json!(100_000);
     ban["attack_details"]["total_incoming_traffic_bits"] = json!(100_000_000);
     ban["attack_details"]["total_outgoing_pps"] = json!(300);
@@ -384,6 +385,7 @@ async fn fastnetmon_hostgroup_forged_prefixd_without_direction_is_absent() {
         .as_object_mut()
         .unwrap()
         .remove("attack_detection_threshold_direction");
+    ban["attack_details"]["incoming_udp_pps"] = json!(100_000);
     ban["attack_details"]["total_incoming_pps"] = json!(100_000);
     ban["attack_details"]["total_incoming_traffic_bits"] = json!(100_000_000);
     ban["attack_details"]["total_outgoing_pps"] = json!(300);
