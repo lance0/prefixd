@@ -358,13 +358,14 @@ const STRING_FIELDS: &[&str] = &["vector"];
 const ALLOWED_TRANSFORM_FIELDS: &[&str] = &["bps", "pps", "confidence", "vector"];
 
 impl CompiledAdapter {
-    pub(crate) fn confidence_value<'a>(&self, node: &'a Value) -> Option<&'a Value> {
-        self.confidence
-            .as_ref()?
-            .query(node)
-            .at_most_one()
-            .ok()
-            .flatten()
+    pub(crate) fn confidence_value<'a>(
+        &self,
+        node: &'a Value,
+    ) -> Result<Option<&'a Value>, MapError> {
+        match self.confidence.as_ref() {
+            Some(path) => one_value("confidence", path, node),
+            None => Ok(None),
+        }
     }
 
     pub fn compile(adapter: &WebhookAdapter) -> Result<Self, MapError> {
@@ -511,12 +512,7 @@ fn map_one(
     compiled: &CompiledAdapter,
     node: &Value,
 ) -> Result<AttackEventInput, MapError> {
-    let victim_ip_val = compiled
-        .victim_ip
-        .query(node)
-        .at_most_one()
-        .ok()
-        .flatten()
+    let victim_ip_val = one_value("victim_ip", &compiled.victim_ip, node)?
         .ok_or(MapError::MissingRequired("victim_ip"))?;
     let victim_ip = victim_ip_val
         .as_str()
@@ -530,27 +526,33 @@ fn map_one(
     }
 
     let vector = {
-        let raw = compiled
-            .vector
-            .as_ref()
-            .and_then(|p| p.query(node).at_most_one().ok().flatten())
-            .and_then(|v| v.as_str().map(|s| s.to_string()));
+        let raw = match compiled.vector.as_ref() {
+            Some(path) => {
+                one_value("vector", path, node)?.and_then(|v| v.as_str().map(str::to_string))
+            }
+            None => None,
+        };
         let transformed = apply_string_transform(raw, compiled.transforms.get("vector"));
         resolve_vector(adapter, transformed.as_deref())
     };
 
-    let confidence_raw = compiled.confidence_value(node).and_then(Value::as_f64);
-    let confidence_after_transform =
-        apply_numeric_transform(confidence_raw, node, compiled.transforms.get("confidence"));
+    let confidence_raw = compiled.confidence_value(node)?.and_then(Value::as_f64);
+    let confidence_after_transform = apply_numeric_transform(
+        "confidence",
+        confidence_raw,
+        node,
+        compiled.transforms.get("confidence"),
+    )?;
     let confidence = confidence_after_transform.map(|c| {
         let scaled = adapter.confidence_scale.map(|s| c / s as f64).unwrap_or(c);
         (scaled as f32).clamp(0.0, 1.0)
     });
 
-    let event_id = compiled
-        .source_id
-        .as_ref()
-        .and_then(|p| p.query(node).at_most_one().ok().flatten())
+    let source_id_val = match compiled.source_id.as_ref() {
+        Some(path) => one_value("source_id", path, node)?,
+        None => None,
+    };
+    let event_id = source_id_val
         .and_then(|v| match v {
             Value::String(s) => Some(s.clone()),
             Value::Number(n) => Some(n.to_string()),
@@ -562,11 +564,11 @@ fn map_one(
             None => s,
         });
 
-    let action = match compiled
-        .action
-        .as_ref()
-        .and_then(|p| p.query(node).at_most_one().ok().flatten())
-    {
+    let action_val = match compiled.action.as_ref() {
+        Some(path) => one_value("action", path, node)?,
+        None => None,
+    };
+    let action = match action_val {
         None | Some(Value::Null) => "ban".to_string(),
         Some(Value::String(s)) if s == "ban" || s == "unban" => s.clone(),
         Some(_) => {
@@ -579,18 +581,21 @@ fn map_one(
 
     // An unban must still reach the original rules even with a bad time, size or
     // port. Its time is only recorded, so a bad one becomes the receipt time.
-    let timestamp = || match compiled.timestamp.as_ref() {
-        Some(p) => match p.query(node).at_most_one().ok().flatten() {
-            Some(v) => {
-                let s = v.as_str().ok_or(MapError::WrongType {
-                    field: "timestamp",
-                    expected: "string",
-                })?;
-                crate::time::parse_report(s).map_err(|_| MapError::InvalidTimestamp(s.to_string()))
-            }
+    let timestamp = || -> Result<Timestamp, MapError> {
+        match compiled.timestamp.as_ref() {
+            Some(path) => match one_value("timestamp", path, node)? {
+                Some(v) => {
+                    let s = v.as_str().ok_or(MapError::WrongType {
+                        field: "timestamp",
+                        expected: "string",
+                    })?;
+                    crate::time::parse_report(s)
+                        .map_err(|_| MapError::InvalidTimestamp(s.to_string()))
+                }
+                None => Ok(Timestamp::now()),
+            },
             None => Ok(Timestamp::now()),
-        },
-        None => Ok(Timestamp::now()),
+        }
     };
     let timestamp = match timestamp() {
         Err(_) if action == "unban" => Timestamp::now(),
@@ -630,6 +635,21 @@ fn map_one(
     })
 }
 
+/// A field path selects at most one value. Several matches are not a missing
+/// field: dropping them would change the mapped action or widen a rule.
+fn one_value<'a>(
+    field: &'static str,
+    path: &JsonPath,
+    node: &'a Value,
+) -> Result<Option<&'a Value>, MapError> {
+    path.query(node)
+        .at_most_one()
+        .map_err(|_| MapError::WrongType {
+            field,
+            expected: "one value",
+        })
+}
+
 fn extract_ports(
     field: &'static str,
     path: Option<&JsonPath>,
@@ -666,18 +686,23 @@ fn extract_numeric(
 ) -> Result<Option<i64>, MapError> {
     // Computed transforms bypass the primary JSONPath entirely.
     let after = if let Some(CompiledTransform::Computed { paths, scale }) = transform {
-        compute_product(paths, *scale, node)
+        compute_product(field, paths, *scale, node)?
     } else {
-        let raw = path
-            .as_ref()
-            .and_then(|p| p.query(node).at_most_one().ok().flatten())
-            .and_then(Value::as_number);
+        let raw = match path.as_ref() {
+            Some(path) => one_value(field, path, node)?.and_then(Value::as_number),
+            None => None,
+        };
         if transform.is_none() {
             if let Some(integer) = raw.and_then(serde_json::Number::as_i64) {
                 return Ok(Some(integer));
             }
         }
-        apply_numeric_transform(raw.and_then(serde_json::Number::as_f64), node, transform)
+        apply_numeric_transform(
+            field,
+            raw.and_then(serde_json::Number::as_f64),
+            node,
+            transform,
+        )?
     };
 
     after
@@ -698,18 +723,19 @@ fn extract_numeric(
 }
 
 fn apply_numeric_transform(
+    field: &'static str,
     raw: Option<f64>,
     node: &Value,
     transform: Option<&CompiledTransform>,
-) -> Option<f64> {
+) -> Result<Option<f64>, MapError> {
     match transform {
-        None => raw,
-        Some(CompiledTransform::UnitConversion { multiplier }) => raw.map(|v| v * multiplier),
+        None => Ok(raw),
+        Some(CompiledTransform::UnitConversion { multiplier }) => Ok(raw.map(|v| v * multiplier)),
         Some(CompiledTransform::Computed { paths, scale }) => {
-            compute_product(paths, *scale, node).filter(|value| value.is_finite())
+            Ok(compute_product(field, paths, *scale, node)?.filter(|value| value.is_finite()))
         }
         // RegexExtract is rejected at compile time for numeric fields.
-        Some(CompiledTransform::RegexExtract { .. }) => raw,
+        Some(CompiledTransform::RegexExtract { .. }) => Ok(raw),
     }
 }
 
@@ -729,17 +755,26 @@ fn apply_string_transform(
     }
 }
 
-fn compute_product(paths: &[JsonPath], scale: f64, node: &Value) -> Option<f64> {
+fn compute_product(
+    field: &'static str,
+    paths: &[JsonPath],
+    scale: f64,
+    node: &Value,
+) -> Result<Option<f64>, MapError> {
     let mut product = scale;
     for p in paths {
-        let v = p.query(node).at_most_one().ok().flatten()?;
-        let n = match v {
-            Value::Number(n) => n.as_f64()?,
-            _ => return None,
+        let Some(v) = one_value(field, p, node)? else {
+            return Ok(None);
+        };
+        let Some(n) = (match v {
+            Value::Number(n) => n.as_f64(),
+            _ => None,
+        }) else {
+            return Ok(None);
         };
         product *= n;
     }
-    Some(product)
+    Ok(Some(product))
 }
 
 fn resolve_vector(adapter: &WebhookAdapter, raw: Option<&str>) -> AttackVector {
@@ -908,6 +943,394 @@ mod tests {
         assert_eq!(event.top_dst_ports, Some(vec![53, 123]));
         assert_eq!(event.action, "ban");
         assert_eq!(event.source, "test");
+    }
+
+    #[test]
+    fn several_action_matches_are_refused_instead_of_defaulting_to_ban() {
+        let mut adapter = basic_adapter();
+        adapter.fields.action = Some("$.actions[*]".into());
+        let compiled = CompiledAdapter::compile(&adapter).unwrap();
+        let body = json!({
+            "target": { "ip": "203.0.113.5" },
+            "actions": ["unban", "unban"],
+        });
+        let error = map_payload(&adapter, &compiled, &body)
+            .remove(0)
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                MapError::WrongType {
+                    field: "action",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn every_mapped_field_refuses_several_matches_and_keeps_missing_and_null() {
+        #[derive(Clone, Copy, Debug)]
+        enum Case {
+            Missing,
+            Null,
+            One,
+            Wrong,
+            Several,
+        }
+        #[derive(Clone, Copy)]
+        enum Expect {
+            Event(fn(&AttackEventInput) -> bool),
+            FreshTimestamp,
+            MissingRequired,
+            WrongType,
+            InvalidIp,
+            InvalidValue,
+            InvalidTimestamp,
+        }
+
+        fn adapter_for(field: &str) -> WebhookAdapter {
+            let mut adapter = basic_adapter();
+            let path = Some("$.values[*]".to_string());
+            match field {
+                "victim_ip" => adapter.fields.victim_ip = "$.values[*]".into(),
+                "vector" => adapter.fields.vector = path,
+                "timestamp" => adapter.fields.timestamp = path,
+                "bps" => adapter.fields.bps = path,
+                "pps" => adapter.fields.pps = path,
+                "confidence" => adapter.fields.confidence = path,
+                "source_id" => adapter.fields.source_id = path,
+                "top_dst_ports" => adapter.fields.top_dst_ports = path,
+                "top_src_ports" => adapter.fields.top_src_ports = path,
+                "action" => adapter.fields.action = path,
+                other => panic!("unmapped field {other}"),
+            }
+            adapter
+        }
+
+        fn good(field: &str) -> Value {
+            match field {
+                "victim_ip" => json!("203.0.113.6"),
+                "vector" => json!("syn_flood"),
+                "timestamp" => json!("2026-01-02T03:04:05Z"),
+                "bps" => json!(123),
+                "pps" => json!(456),
+                "confidence" => json!(0.75),
+                "source_id" => json!("id-1"),
+                "top_dst_ports" => json!([53, 123]),
+                "top_src_ports" => json!([123]),
+                "action" => json!("unban"),
+                other => panic!("unmapped field {other}"),
+            }
+        }
+
+        fn wrong(field: &str) -> Value {
+            match field {
+                "victim_ip" => json!("not-an-ip"),
+                "vector" => json!(42),
+                "timestamp" => json!("not-a-time"),
+                "bps" | "pps" | "confidence" => json!("high"),
+                "source_id" => json!(true),
+                "top_dst_ports" => json!("53"),
+                "top_src_ports" => json!(["123"]),
+                "action" => json!("resolved"),
+                other => panic!("unmapped field {other}"),
+            }
+        }
+
+        let base = |case: Case, field: &str| {
+            let mut body = json!({
+                "target": { "ip": "203.0.113.5" },
+                "alert_type": "udp_flood",
+                "time": "2026-01-01T00:00:00Z",
+                "metrics": { "bps": 100, "pps": 200 },
+                "score": 0.5,
+                "id": "base-id",
+                "ports": [53],
+                "src_ports": [123],
+                "action": "ban",
+            });
+            match case {
+                Case::Missing => {}
+                Case::Null => body["values"] = json!([null]),
+                Case::One => body["values"] = json!([good(field)]),
+                Case::Wrong => body["values"] = json!([wrong(field)]),
+                Case::Several => body["values"] = json!([good(field), good(field)]),
+            }
+            body
+        };
+
+        let is_ban = |event: &AttackEventInput| event.action == "ban";
+        let is_unban = |event: &AttackEventInput| event.action == "unban";
+        let no_dst_ports = |event: &AttackEventInput| event.top_dst_ports.is_none();
+        let no_src_ports = |event: &AttackEventInput| event.top_src_ports.is_none();
+        let table: Vec<(&str, Case, Expect)> = vec![
+            ("victim_ip", Case::Missing, Expect::MissingRequired),
+            ("victim_ip", Case::Null, Expect::WrongType),
+            (
+                "victim_ip",
+                Case::One,
+                Expect::Event(|e| e.victim_ip == "203.0.113.6"),
+            ),
+            ("victim_ip", Case::Wrong, Expect::InvalidIp),
+            ("victim_ip", Case::Several, Expect::WrongType),
+            (
+                "vector",
+                Case::Missing,
+                Expect::Event(|e| e.vector == AttackVector::Unknown),
+            ),
+            (
+                "vector",
+                Case::Null,
+                Expect::Event(|e| e.vector == AttackVector::Unknown),
+            ),
+            (
+                "vector",
+                Case::One,
+                Expect::Event(|e| e.vector == AttackVector::SynFlood),
+            ),
+            (
+                "vector",
+                Case::Wrong,
+                Expect::Event(|e| e.vector == AttackVector::Unknown),
+            ),
+            ("vector", Case::Several, Expect::WrongType),
+            ("timestamp", Case::Missing, Expect::FreshTimestamp),
+            ("timestamp", Case::Null, Expect::WrongType),
+            (
+                "timestamp",
+                Case::One,
+                Expect::Event(|e| {
+                    e.timestamp == crate::time::parse_report("2026-01-02T03:04:05Z").unwrap()
+                }),
+            ),
+            ("timestamp", Case::Wrong, Expect::InvalidTimestamp),
+            ("timestamp", Case::Several, Expect::WrongType),
+            ("bps", Case::Missing, Expect::Event(|e| e.bps.is_none())),
+            ("bps", Case::Null, Expect::Event(|e| e.bps.is_none())),
+            ("bps", Case::One, Expect::Event(|e| e.bps == Some(123))),
+            ("bps", Case::Wrong, Expect::Event(|e| e.bps.is_none())),
+            ("bps", Case::Several, Expect::WrongType),
+            ("pps", Case::Missing, Expect::Event(|e| e.pps.is_none())),
+            ("pps", Case::Null, Expect::Event(|e| e.pps.is_none())),
+            ("pps", Case::One, Expect::Event(|e| e.pps == Some(456))),
+            ("pps", Case::Wrong, Expect::Event(|e| e.pps.is_none())),
+            ("pps", Case::Several, Expect::WrongType),
+            (
+                "confidence",
+                Case::Missing,
+                Expect::Event(|e| e.confidence.is_none()),
+            ),
+            (
+                "confidence",
+                Case::Null,
+                Expect::Event(|e| e.confidence.is_none()),
+            ),
+            (
+                "confidence",
+                Case::One,
+                Expect::Event(|e| e.confidence == Some(0.75)),
+            ),
+            (
+                "confidence",
+                Case::Wrong,
+                Expect::Event(|e| e.confidence.is_none()),
+            ),
+            ("confidence", Case::Several, Expect::WrongType),
+            (
+                "source_id",
+                Case::Missing,
+                Expect::Event(|e| e.event_id.is_none()),
+            ),
+            (
+                "source_id",
+                Case::Null,
+                Expect::Event(|e| e.event_id.is_none()),
+            ),
+            (
+                "source_id",
+                Case::One,
+                Expect::Event(|e| e.event_id.as_deref() == Some("id-1")),
+            ),
+            (
+                "source_id",
+                Case::Wrong,
+                Expect::Event(|e| e.event_id.is_none()),
+            ),
+            ("source_id", Case::Several, Expect::WrongType),
+            ("top_dst_ports", Case::Missing, Expect::Event(no_dst_ports)),
+            ("top_dst_ports", Case::Null, Expect::Event(no_dst_ports)),
+            (
+                "top_dst_ports",
+                Case::One,
+                Expect::Event(|e| e.top_dst_ports.as_deref() == Some(&[53, 123])),
+            ),
+            ("top_dst_ports", Case::Wrong, Expect::WrongType),
+            ("top_dst_ports", Case::Several, Expect::WrongType),
+            ("top_src_ports", Case::Missing, Expect::Event(no_src_ports)),
+            ("top_src_ports", Case::Null, Expect::Event(no_src_ports)),
+            (
+                "top_src_ports",
+                Case::One,
+                Expect::Event(|e| e.top_src_ports.as_deref() == Some(&[123])),
+            ),
+            ("top_src_ports", Case::Wrong, Expect::WrongType),
+            ("top_src_ports", Case::Several, Expect::WrongType),
+            ("action", Case::Missing, Expect::Event(is_ban)),
+            ("action", Case::Null, Expect::Event(is_ban)),
+            ("action", Case::One, Expect::Event(is_unban)),
+            ("action", Case::Wrong, Expect::InvalidValue),
+            ("action", Case::Several, Expect::WrongType),
+        ];
+
+        let mut seen = std::collections::HashSet::new();
+        for (field, case, expected) in table {
+            assert!(
+                seen.insert((field, std::mem::discriminant(&case))),
+                "{field} {case:?}"
+            );
+            let adapter = adapter_for(field);
+            let compiled = CompiledAdapter::compile(&adapter).unwrap();
+            let body = base(case, field);
+            let before = jiff::Timestamp::now();
+            let result = map_payload(&adapter, &compiled, &body).remove(0);
+            let after = jiff::Timestamp::now();
+            match expected {
+                Expect::Event(check) => {
+                    let event = result.unwrap_or_else(|error| panic!("{field} {case:?}: {error}"));
+                    assert!(check(&event), "{field} {case:?}: {event:?}");
+                }
+                Expect::FreshTimestamp => {
+                    let event = result.unwrap_or_else(|error| panic!("{field} {case:?}: {error}"));
+                    assert!(
+                        event.timestamp >= before && event.timestamp <= after,
+                        "{field} {case:?}: {}",
+                        event.timestamp
+                    );
+                }
+                Expect::MissingRequired => assert!(
+                    matches!(result, Err(MapError::MissingRequired("victim_ip"))),
+                    "{field} {case:?}: {result:?}"
+                ),
+                Expect::WrongType => assert!(
+                    matches!(&result, Err(MapError::WrongType { field: got, .. }) if *got == field),
+                    "{field} {case:?}: {result:?}"
+                ),
+                Expect::InvalidIp => assert!(
+                    matches!(result, Err(MapError::InvalidIp(_))),
+                    "{field} {case:?}: {result:?}"
+                ),
+                Expect::InvalidValue => assert!(
+                    matches!(&result, Err(MapError::InvalidValue { field: got, .. }) if *got == field),
+                    "{field} {case:?}: {result:?}"
+                ),
+                Expect::InvalidTimestamp => assert!(
+                    matches!(result, Err(MapError::InvalidTimestamp(_))),
+                    "{field} {case:?}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn unban_drops_several_timestamp_size_or_port_matches() {
+        let fields = ["timestamp", "bps", "pps", "top_dst_ports", "top_src_ports"];
+        for field in fields {
+            let mut adapter = basic_adapter();
+            let path = Some("$.values[*]".to_string());
+            match field {
+                "timestamp" => adapter.fields.timestamp = path,
+                "bps" => adapter.fields.bps = path,
+                "pps" => adapter.fields.pps = path,
+                "top_dst_ports" => adapter.fields.top_dst_ports = path,
+                "top_src_ports" => adapter.fields.top_src_ports = path,
+                _ => unreachable!(),
+            }
+            let good = match field {
+                "timestamp" => json!("2026-01-02T03:04:05Z"),
+                "bps" => json!(123),
+                "pps" => json!(456),
+                "top_dst_ports" => json!([53]),
+                "top_src_ports" => json!([123]),
+                _ => unreachable!(),
+            };
+            let compiled = CompiledAdapter::compile(&adapter).unwrap();
+            let body = json!({
+                "target": { "ip": "203.0.113.5" },
+                "alert_type": "udp_flood",
+                "time": "2026-01-01T00:00:00Z",
+                "metrics": { "bps": 100, "pps": 200 },
+                "score": 0.5,
+                "id": "base-id",
+                "ports": [53],
+                "src_ports": [123],
+                "action": "unban",
+                "values": [good.clone(), good],
+            });
+            let before = jiff::Timestamp::now();
+            let event = map_payload(&adapter, &compiled, &body)
+                .remove(0)
+                .unwrap_or_else(|error| panic!("{field}: {error}"));
+            let after = jiff::Timestamp::now();
+            assert_eq!(event.action, "unban", "{field}");
+            match field {
+                "timestamp" => assert!(
+                    event.timestamp >= before && event.timestamp <= after,
+                    "{field}: {}",
+                    event.timestamp
+                ),
+                "bps" => assert_eq!(event.bps, None, "{field}"),
+                "pps" => assert_eq!(event.pps, None, "{field}"),
+                "top_dst_ports" | "top_src_ports" => {
+                    assert_eq!(event.top_dst_ports, None, "{field}");
+                    assert_eq!(event.top_src_ports, None, "{field}");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn several_matches_in_computed_transform_paths_are_refused() {
+        for field in ["bps", "pps", "confidence"] {
+            let mut adapter = basic_adapter();
+            adapter.transforms.insert(
+                field.into(),
+                WebhookTransform::Computed {
+                    paths: vec!["$.values[*]".into()],
+                    scale: 2.0,
+                },
+            );
+            let compiled = CompiledAdapter::compile(&adapter).unwrap();
+            let body = json!({
+                "target": { "ip": "203.0.113.5" },
+                "alert_type": "udp_flood",
+                "time": "2026-01-01T00:00:00Z",
+                "metrics": { "bps": 100, "pps": 200 },
+                "score": 0.5,
+                "id": "base-id",
+                "ports": [53],
+                "src_ports": [123],
+                "action": "ban",
+                "values": [10, 20],
+            });
+            assert!(
+                matches!(
+                    map_payload(&adapter, &compiled, &body).remove(0),
+                    Err(MapError::WrongType { field: got, .. }) if got == field
+                ),
+                "{field}"
+            );
+            if field != "confidence" {
+                let mut unban = body;
+                unban["action"] = json!("unban");
+                let event = map_payload(&adapter, &compiled, &unban)
+                    .remove(0)
+                    .unwrap_or_else(|error| panic!("{field}: {error}"));
+                assert_eq!(if field == "bps" { event.bps } else { event.pps }, None);
+            }
+        }
     }
 
     #[test]

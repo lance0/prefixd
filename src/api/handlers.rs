@@ -3336,7 +3336,7 @@ async fn admit_ban(
                 && event
                     .raw_details
                     .as_ref()
-                    .and_then(|node| mapping.confidence_value(node))
+                    .and_then(|node| mapping.confidence_value(node).ok().flatten())
                     .is_some_and(|value| !value.is_null())
             {
                 ConfidenceInput::Unusable

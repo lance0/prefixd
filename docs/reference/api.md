@@ -3646,11 +3646,21 @@ credential, so `Authorization` is ignored, and audit rows name
 `webhook:<adapter>`. `auth.secret_env` must name a `PREFIXD_WEBHOOK_` variable
 holding at least 32 bytes.
 
+Every `fields.*` JSONPath must select at most one value. Missing or `null` keeps
+the field's default; selecting several values rejects that event with a
+`validation_failed` mapping error naming the field. Each path of a `computed`
+transform follows the same rule. An unban still reaches its rules when
+`timestamp`, `bps`, `pps`, `top_dst_ports` or `top_src_ports` selects several
+values or a bad value: those fields are dropped. Several matches on `action`,
+`vector`, `victim_ip`, `source_id` or `confidence` refuse the event instead of
+guessing a rule selector.
+
 An adapter named in `blackhole.detector_sources` or
 `guardrails.detector_prefix_sources` refuses a payload with `400` before
 admission when any ban in it has no event ID, because `fields.source_id` is
-absent, null, the wrong type or ambiguous in the body: a signed body has no
-nonce, and only the event ID makes a replay a duplicate. An HMAC adapter
+absent, null or the wrong type: a signed body has no
+nonce, and only the event ID makes a replay a duplicate. Several matches on
+`fields.source_id` are a per-item mapping error. An HMAC adapter
 refuses an unban with no event ID as that item's `error`, counted in `failed`,
 and processes the rest of the payload, so every unban it runs has an ID a
 replay reuses its original targets by. An unban reports

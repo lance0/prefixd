@@ -240,6 +240,22 @@ broader later playbook. `[0, 53]` makes a rule for 53 only and sets
 `port_coverage.port_zero_reported`. A bad entry, wrong type or multiple matches rejects
 the event.
 
+### Each field path selects one value
+
+Every `fields.*` JSONPath must select at most one value. Missing or `null` keeps
+that field's default: `ban` for action, receive time for timestamp, absent
+rates, confidence, source ID and ports, and `unknown` or `default_vector` for
+vector. Selecting several values rejects that event with `field '<name>' has
+wrong type in payload (expected one value)`. Each path in a `computed` transform
+is also limited to one value. Use `[*]` only in `root_path`; select one value in
+every field path, for example `$.alert_type`, not `$.alert_types[*]`.
+
+An unban still reaches its rules when `timestamp`, `bps`, `pps`,
+`top_dst_ports` or `top_src_ports` selects several values or a bad value: those
+fields are dropped as with a bad value. Several matches on `action`, `vector`,
+`victim_ip`, `source_id` or `confidence` reject the event. An action path that
+selects two `"unban"` values is an error, never a defaulted ban.
+
 The adapter then calls the standard `handle_ban` path, which runs guardrails, correlation, and FlowSpec announcement exactly as if the event had come from the native API. If a ban's confidence is missing or null, or the mapped `score` is absent, it counts as 0.0; when that leaves the signal group below its effective thresholds, the item is processed with `status: "awaiting_corroboration"` and a `reason`, not `status: "error"`. A mapped `score` that is present but not a number, such as the string `"0.9"`, also counts as 0.0; its `reason` says `mapped webhook score was unusable` instead of `confidence not sent`.
 
 Map each port field to one array of JSON integers, such as `[53, 123]`,
@@ -431,6 +447,7 @@ The adapter uses RFC 9535 JSONPath (`serde_json_path`):
 | HTTP 200 with per-event `results[].status="error"` and `"invalid value for field 'action'"` | Payload contained an `action` field with something other than `"ban"` or `"unban"` |
 | Events appear but `vector: unknown` | Check the mapped value, exact prefixd name and `default_vector` |
 | HTTP 200 with per-event `results[].status="error"` and `"field 'top_dst_ports' has wrong type"` or `"field 'top_src_ports' has wrong type"` | Check for multiple JSONPath matches, nonintegers, negative numbers or entries above 65535; port 0 is accepted but never becomes a rule port. Correct the array and resend that event. |
+| HTTP 200 with per-event `results[].status="error"` and `"field '<field>' has wrong type in payload (expected one value)"` | The field's JSONPath selected several values. Use a path that selects one value; keep `[*]` in `root_path`. |
 | Confidence always 1.0 | `confidence_scale` missing or mis-set; detectors that emit 0–100 need `confidence_scale: 100` |
 
 For mixed results, follow [Delivery and retries](#delivery-and-retries).

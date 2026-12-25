@@ -63,7 +63,7 @@ whichever is longer.
 | You use | Do this | When |
 |---|---|---|
 | FastNetMon script | Remove `EVENT_POST_ATTEMPTS`; after controller upgrades, install the new script and check `min_bps`/`min_pps` playbooks. [FastNetMon restart retries](#fastnetmon-restart-retries), [FastNetMon outgoing reports](#fastnetmon-outgoing-reports) | Before, after |
-| webhook or Alertmanager senders | Check port arrays, source/size fields, event IDs, NULs and time formats; handle `paused`, `attack_already_ended`, `awaiting_corroboration` and retryable 503 responses; inspect `failed` on 200. [Check webhook port formats](#check-webhook-port-formats), [Late detector reports](#late-detector-reports), [Time text and input](#time-text-and-input) | Before, after |
+| webhook or Alertmanager senders | Check port arrays, field paths, source/size fields, event IDs, NULs and time formats; handle `paused`, `attack_already_ended`, `awaiting_corroboration` and retryable 503 responses; inspect `failed` on 200. [Check webhook port formats](#check-webhook-port-formats), [Check webhook field paths](#check-webhook-field-paths), [Late detector reports](#late-detector-reports), [Time text and input](#time-text-and-input) | Before, after |
 | own scripts that read exit codes, outcomes or times | Parse times instead of comparing their text; handle exit 4, 9 and 12, withdrawal `not_saved`/`unknown`/`pending`, `paused`, `attack_already_ended` and bulk `failed`/`pending`/`unknown` counts. [Time text and input](#time-text-and-input), [Withdrawal answers](#withdrawal-answers), [Review protection loss](#review-protection-loss) | Before, after |
 | API or configuration clients | Send configuration `revision` on every `PUT`; handle playbook `mode`, missing `policy_profile`, audit filters, account columns, typed errors and missing policy decisions. [Update configuration writers](#update-configuration-writers), [Update the API clients](#update-the-api-clients) | Before, after |
 | alert destinations with event filters | Add `event.not_owned`, `event.outgoing_only`, `attack.unprotected` and `attack.ending`; remove `mitigation.escalated` and review lists that become empty. [Uncovered address warnings](#uncovered-address-warnings), [Remove escalation filters](#remove-escalation-filters) | Before |
@@ -345,6 +345,25 @@ before upgrading. Each JSONPath must select one array of integers from 0 to
 65535, not text or several values. An invalid list now rejects that ban
 instead of losing the port restriction. Check `results[].error` even on HTTP
 200. See the [generic webhook example](detectors/generic-webhook.md).
+
+## Check webhook field paths
+
+Every `fields.*` JSONPath in a generic webhook adapter must now select at most
+one value. Missing or `null` keeps the field's existing default; selecting
+several values rejects that event with a `validation_failed` mapping error.
+Previously several matches were silently dropped, so a webhook that worked by
+accident now gets an error. Check every field path and every `computed`
+transform path against a real payload, and inspect `results[].error` even on
+HTTP 200. An `action` path selecting two `"unban"` values used to default to
+`ban`, which could create or extend a rule; it is now refused.
+
+An unban still reaches its rules when `timestamp`, `bps`, `pps`,
+`top_dst_ports` or `top_src_ports` selects several values or a bad value: those
+fields are dropped as before. Several matches on `action`, `vector`,
+`victim_ip`, `source_id` or `confidence` refuse the event. A signed allowlist
+ban whose `source_id` path selects several values is a per-item mapping error
+instead of the previous `400` refusal. See
+[each field path selects one value](detectors/generic-webhook.md#each-field-path-selects-one-value).
 
 ## Uncovered address warnings
 

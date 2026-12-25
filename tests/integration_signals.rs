@@ -361,6 +361,50 @@ async fn webhook_batch_reports_per_event_codes() {
     );
 }
 
+/// Several values on a field path are a per-item mapping error, never a
+/// defaulted action. An action path selecting two "unban" values must not
+/// become a ban that creates or extends a rule.
+#[tokio::test]
+async fn webhook_refuses_several_action_matches_without_creating_a_rule() {
+    let mut adapter = webhook_adapter("ambiguous");
+    adapter.fields.action = Some("$.actions[*]".into());
+    let speaker: Arc<dyn FlowSpecAnnouncer> = Arc::new(MockAnnouncer::new());
+    let (app, repo) = router_for(vec![adapter], speaker, None).await;
+    let body = json!({
+        "id": "ambiguous-action",
+        "ip": "203.0.113.10",
+        "vector": "udp_flood",
+        "bps": 100000,
+        "pps": 500,
+        "score": 0.9,
+        "actions": ["unban", "unban"]
+    });
+
+    let (status, answer) = post_json(&app, "/v1/signals/webhook/ambiguous", &body).await;
+
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["processed"], 0, "{answer}");
+    assert_eq!(answer["failed"], 1, "{answer}");
+    assert_eq!(answer["results"][0]["status"], "error", "{answer}");
+    assert_eq!(
+        answer["results"][0]["code"], "validation_failed",
+        "{answer}"
+    );
+    assert!(
+        answer["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("action"),
+        "{answer}"
+    );
+    assert!(
+        repo.list_mitigations_by_ip("203.0.113.10", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// A webhook admission refusal keeps its typed cause code in the 200 envelope.
 #[tokio::test]
 async fn webhook_admission_refusal_reports_typed_code() {
