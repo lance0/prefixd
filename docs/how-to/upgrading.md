@@ -51,6 +51,24 @@ The corroborator route now answers `400` for a `vector`, `customer_id`, `pop`,
 `service_id` or `interface` over 255 bytes. A very long one failed with `500`
 before.
 
+## Address lookups and migration 043
+
+On PostgreSQL 16, prefixd 0.31.0 and 0.31.1 can refuse detector unbans with
+`503` after a burst of attacks or while the `events` table has no statistics. See
+[Unbans answer 503 on PostgreSQL 16](troubleshooting.md#unbans-answer-503-on-postgresql-16)
+for the error text and a statement that fixes a running 0.31 database.
+
+Migration 043 replaces the function `prefixd_victim_inet` with one that gives the
+same results and also runs in parallel workers. It locks and rewrites no table, and
+the indexes on the function stay valid. It also applies after the workaround. The new
+function needs PostgreSQL 16, so prefixd now
+[refuses to start on an older server](#postgresql-16-minimum) before it applies any
+migration.
+
+It runs in the same one-way upgrade as migrations 040, 041, 042 and 044, so the
+database ends at schema 44. Follow the stop, backup and restore steps of
+[migration 041](#separate-detector-incidents-and-migration-041).
+
 ## Attacks sent by customers and migration 042
 
 After 0.31.1, prefixd records which customer each ban concerned and, for an attack
@@ -112,7 +130,8 @@ writes of this small table (30 days of resolved incidents) wait until the
 migration commits.
 
 Migrations 040 to 044 apply in the same controller start, so one upgrade carries
-them all, with [042 and 044](#attacks-sent-by-customers-and-migration-042):
+them all, with [042 and 044](#attacks-sent-by-customers-and-migration-042) and
+[043](#address-lookups-and-migration-043):
 
 - **Stop all controllers together.** The migrations are one-way and move the
   database to schema 44; older binaries refuse schema 44. Stop the active
@@ -421,12 +440,12 @@ These steps are for an upgrade from 0.30.0. From 0.31.0 follow
 | ICMP playbooks or scripts with ports | Remove `require_top_ports: true` from `icmp_flood` playbooks and `dst_ports` from manual ICMP rules. [ICMP rules and destination ports](#icmp-rules-and-destination-ports) | Before |
 | scripts that run `prefixdctl operators create` | Use 8 to 256 bytes. [Password length](#password-length-in-prefixdctl) | Before |
 | monitoring and alert rules | Update alert rules and log filters for health reasons, lease `estimate_lapsed`/`unknown`, `router_sessions`, timeout causes, read-abort counts and export alerts. [Update monitoring](#update-monitoring), [Update lease state monitors](#update-lease-state-monitors), [Export evidence after 0.31](#export-evidence-after-031) | After |
-| Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.90.0. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
+| Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.90.1. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
 | GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; move `ports` and `networks` overrides to `gobgp-net`, repeat `logging` there, skip lease checks and verify routes. [GoBGP network service](#gobgp-network-service), [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
 | several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039) | Before, during |
 | safelist entries from an earlier release | Find stored rows PostgreSQL cannot cast to `inet` and delete them by exact text before upgrading; check `safelist.prefixes` for IPv6 lengths with a leading zero. [Safelist IPv6 prefix lengths](#safelist-ipv6-prefix-lengths) | Before |
 | blackhole playbooks | Review blackhole leasing and detector sources, and run the new `prefixd --check` before you stop 0.30.0. It refuses an enforced blackhole step without its own lease or a listed source, as do startup, reload and save, even if 0.30.0 runs with that step now. The copy for going back needs `blackhole.detector_sources`. [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks), [Schema 029 is one-way](#schema-029-is-one-way) | Before |
-| PostgreSQL 14 or 15 | Move to 16 or 18 first. prefixd does not check the version and still starts. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
+| PostgreSQL 14 or 15 | Move to 16 or 18 first. Releases after 0.31.1 refuse to start on them. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
 | a connection pooler or a low `max_connections` | Allow four more connections per controller for searches and observations. [Update the API clients](#update-the-api-clients) | Before |
 | moving PostgreSQL from 16 to 18 | Rehearse it, then do it in a separate window with its own backup and comparison. [PostgreSQL 16 to 18](#postgresql-16-to-18) | Before or after |
 | open attacks | Set `reports_end: true` only for sources that send ends, set Alertmanager `send_resolved: true`, reload and rerun `prefixd --check`. [Open attacks and migration 035](#open-attacks-and-migration-035) | After |
@@ -1481,7 +1500,7 @@ sessions. Leave the [full restart](#full-profile-maintenance) for a quiet window
 
 These steps assume the shipped rustbgpd profile, one active controller,
 local HTTP, the bootstrap operator token and named volumes. Keep rustbgpd
-0.88.0 running and [move it to 0.90.0](#move-rustbgpd-to-0900) afterward. Keep
+0.88.0 running and [move it to 0.90.1](#move-rustbgpd-to-0901) afterward. Keep
 the same Compose project, POP, mode, speaker target, `.env`, mounts and overrides. Save the old image references and back up the
 configuration **including the named volume**. Never use `down -v` to upgrade.
 For [GoBGP or a legacy Compose stack](#other-compose-profiles), read the
@@ -1760,7 +1779,7 @@ for `standby` without `--wait`.
 If you have not applied the 0.31.0 Compose file in full, **the next plain
 `up` still recreates the speaker and database** when you
 adopt the new Compose logging settings, even after a successful staged
-upgrade. It also [moves the speaker to rustbgpd 0.90.0](#move-rustbgpd-to-0900);
+upgrade. It also [moves the speaker to rustbgpd 0.90.1](#move-rustbgpd-to-0901);
 read that section first. Schedule it when no attack is running. BGP sessions
 drop and the shipped peers lose the rules until sessions return and the speaker advertises
 them again. Reconnect backoff can outlast container readiness. Save logs
@@ -1865,8 +1884,10 @@ counts: a single failed walk can include several aborted attempts.
 
 ### PostgreSQL 16 minimum
 
-PostgreSQL 16 is the minimum supported version; 16 and 18 are tested. prefixd
-does not check the server version, so 14 or 15 still starts; to move off them,
+PostgreSQL 16 is the minimum supported version; 16 and 18 are tested. After 0.31.1,
+prefixd refuses to start on an older server, before it changes the database, so the
+old release still runs there. `prefixd --check` does not connect to the database and
+cannot tell; ask the server with `SHOW server_version`. To move off 14 or 15,
 stop the controller first, back up with `pg_dump`, restore into a fresh 16 or
 18 cluster, compare the restored data, then point the controller at it.
 
@@ -2482,16 +2503,18 @@ degraded until the next pass. Existing documented peer alert examples already
 use `for: 1m`; no new paging alert is added here. See
 [health detail](../reference/api.md#health-detail-authenticated).
 
-### Move rustbgpd to 0.90.0
+<a id="move-rustbgpd-to-0900"></a>
+
+### Move rustbgpd to 0.90.1
 
 For remote HTTPS connections, check the [proxy ping limits](../reference/speaker-backends.md#remote-mtls)
 before upgrading prefixd, even if the speaker version stays the same. Allow
 idle HTTP/2 pings at the interval for the configured lease. A proxy that
 closes connections for `too_many_pings` can interrupt lease renewal.
 
-Compose now ships rustbgpd 0.90.0. **The minimum stays 0.88.0**, and prefixd
-starts on both. No prefixd release shipped 0.89.1; the qualified releases are
-0.88.0 and 0.90.0.
+Compose now ships rustbgpd 0.90.1. **The minimum stays 0.88.0**, and prefixd
+still accepts 0.90.0. No prefixd release shipped 0.89.1; the qualified releases
+are 0.88.0 and 0.90.1.
 
 **Who needs it:** deployments with `graceful_restart` on for any neighbor.
 rustbgpd turns it on unless the neighbor sets `graceful_restart = false`, as
@@ -2499,36 +2522,70 @@ the shipped example does. After a planned restart, rustbgpd 0.88.0 can leave a
 removed FlowSpec rule or blackhole at a router until the wait after the restart
 ends: up to `gr_restart_time` (120 seconds by default), or until the
 `gr_eor_grace_time` window ends. This happens if the router was slow to read or
-reconnecting when prefixd withdrew the rule or its lease expired. 0.90.0
+reconnecting when prefixd withdrew the rule or its lease expired. 0.90.1
 withdraws deleted or expired injected FlowSpec rules and blackholes during a
 planned restart hold, including when the router was slow to read or had
 reconnected, and tries to send outstanding FlowSpec withdrawals at shutdown. It
 sets no deadline for removal. A removed blackhole can still stay at a router
 until End-of-RIB if its prefix has another route that is not advertised to that
 router, and a shutdown can still miss a withdrawal: it tries for up to five
-seconds to queue withdrawals. Check the router's stale routes after a withdrawal
-and after a restart. With Graceful Restart off everywhere, move when it suits
-you.
+seconds to queue withdrawals. 0.90.1 also fixes three
+cases after a planned restart: a client with both IPv4 and IPv6 and very large
+tables could keep a withdrawn route; the withdrawal of a blackhole that was
+deleted, or whose lease expired, could fail to reach a router until the wait
+ended if a policy reload ran first; and with `[flowspec] validation = "rfc9117"`
+a restart helper could drop FlowSpec rules before they were sent again.
+Check the router's stale routes after
+a withdrawal and after a restart. With Graceful Restart off everywhere, move when
+it suits you.
 
-**Planned restarts, including the one for this upgrade:** 0.90.0 waits up to
-30 seconds after daemon start for configured Graceful Restart neighbors that do
-not return before it sends End-of-RIB toward Graceful Restart helpers. Before,
-it went out within about a second. If a neighbor returns but sends no
-End-of-RIB, the wait lasts to the end of the restart-marker window. Meanwhile
-helpers can keep routes that were withdrawn during the restart, and traffic for
-them can be lost. Before you restart, set `admin_down = true` or
-`graceful_restart = false` on neighbors you know are away, or delete them.
-During this wait, do not reload an export policy that newly permits blackholes
-for a neighbor: a blackhole that reached it only through that reload can stay
-there after its withdrawal until the wait ends, or in rare cases until the
-session resets. Blackholes that prefixd adds or
-withdraws under an unchanged policy are not affected.
+**Planned restarts, including the one for this upgrade:** since 0.90.0,
+rustbgpd waits up to 30 seconds after daemon start for configured Graceful
+Restart neighbors that do not return before it sends End-of-RIB toward Graceful
+Restart helpers. Before, it went out within about a second. If a neighbor
+returns but sends no End-of-RIB, the wait lasts to the end of the restart-marker
+window. Meanwhile helpers can keep routes that were withdrawn during the
+restart, and traffic for them can be lost. Before you restart, set
+`admin_down = true` or `graceful_restart = false` on neighbors you know are
+away, or delete them.
 
-**Speakers with 10,000 or more unicast routes:** neighbors that take IPv4 and
-IPv6 unicast can get their first table in one long step after a planned restart
-if prefixd adds a blackhole early. `rbgp health` can fail meanwhile. It ends by
-itself; do not restart the daemon again. The [speaker
-reference](../reference/speaker-backends.md#rustbgpd-configuration) has the measured times.
+**The stop during this upgrade is done by the old version.** Plain Graceful
+Restart (RFC 4724) neighbors lose their routes at the stop, because `rbgp
+prepare-restart` comes with 0.90.1; notification Graceful Restart (RFC 8538)
+neighbors keep them, but on 0.90.0 with more than 64 neighbors a few routes can
+be withdrawn from them. Keep the stop shorter than `gr_restart_time`, also with
+long-lived graceful restart; a longer stop is a cold start. Move traffic that
+must not be interrupted first. On 0.90.0 and older, the stop can also leave a
+crash report with `A Tokio 1.x context was found, but it is being shutdown`;
+nothing is lost, and it can be deleted, but until then `rbgp doctor` reports a
+recent crash.
+
+**Later restarts on 0.90.1:** before a planned stop, run `rbgp
+prepare-restart` (with Compose, `dc exec -T rustbgpd rbgp --addr
+unix:///run/rustbgpd/grpc.sock prepare-restart`). It lists which neighbors keep
+their routes, for how long, and why the others do not, and says when the daemon
+must be back. It closes static neighbors with plain Graceful Restart without a
+NOTIFICATION so they keep the routes until it is back. It lasts five minutes
+unless run again, and `rbgp prepare-restart --cancel` ends it. It does not help
+on the way to 0.90.1, because the old version does the stop. A listed neighbor
+can still drop FlowSpec rules: FRR 10.7.1 did so at the stop in a test, with and
+without the command, and had them again once the session was back.
+
+**Graceful Restart rank:** since 0.90.1, ordinary Graceful Restart no longer
+lowers a route's best-path rank. A route from a neighbor that never returns can
+keep its rank until its advertised Restart Time ends, even when another
+neighbor has a working path; with Long-Lived Graceful Restart its routes can
+remain a last resort until the LLGR stale timer expires. Clients receive fewer
+UPDATEs during a restart. To move traffic sooner, use BFD with the neighbor or
+lower `gr_peer_restart_time_max` (default 4095 seconds); leave BFD off where it
+stops with the restarting process and routes must be kept.
+
+**Speakers with 10,000 or more unicast routes and Add-Path clients:** Add-Path
+clients that take IPv4 and IPv6 unicast can still get their first table in one
+long step after a planned restart while one family still waits. `rbgp health`
+can fail meanwhile. It ends by itself; do not restart the daemon again. The
+[speaker reference](../reference/speaker-backends.md#rustbgpd-configuration)
+has details.
 
 **Kernel blackhole routes:** if your config sets or ever set
 `install_blackhole_discard = true` (not in the shipped files; default false),
@@ -2545,15 +2602,16 @@ ip -4 route del blackhole PREFIX proto bgp
 ip -6 route del blackhole PREFIX dev lo proto bgp metric 1024
 ```
 
-**Remote gRPC over TCP:** 0.90.0 sends an HTTP/2 PING after 30 seconds without
-request data from a client. Without a PING answer within 20 seconds, it ends the
-connection's calls. An idle client that answers stays connected; a suspended or
-cut-off client must reconnect. A TCP connection must start HTTP/2 within 10
-seconds of accept, or of TLS handshake completion, which matters for port
-checks and tunnels opened in advance. This applies to loopback TCP as well; the
-shipped Unix socket is unaffected. prefixd sends HTTP/2 keepalive pings on
-HTTPS even when idle (see [proxy ping limits](../reference/speaker-backends.md#remote-mtls)),
-and plaintext HTTP is loopback-only, so no change is needed.
+**Remote gRPC over TCP:** since 0.90.0, rustbgpd sends an HTTP/2 PING after 30
+seconds without request data from a client. Without a PING answer within 20
+seconds, it ends the connection's calls. An idle client that answers stays
+connected; a suspended or cut-off client must reconnect. A TCP connection must
+start HTTP/2 within 10 seconds of accept, or of TLS handshake completion, which
+matters for port checks and tunnels opened in advance. This applies to loopback
+TCP as well; the shipped Unix socket is unaffected. prefixd sends HTTP/2
+keepalive pings on HTTPS even when idle (see [proxy ping
+limits](../reference/speaker-backends.md#remote-mtls)), and plaintext HTTP is
+loopback-only, so no change is needed.
 
 **Before you start**
 
@@ -2567,7 +2625,7 @@ and plaintext HTTP is loopback-only, so no change is needed.
   restart the current version once with the policy and dataset files unchanged;
   that restores the earlier config. On versions before 0.90.0, an abort can fail
   and leave the trial config running.
-- Upgrade prefixd first and check it. 0.90.0 is tested with this release, not
+- Upgrade prefixd first and check it. 0.90.1 is tested with this release, not
   with 0.30.0.
 - Choose a quiet window. A speaker restart drops the BGP sessions and every
   injected rule. The running controller adds its own rules again: with injection
@@ -2577,12 +2635,14 @@ and plaintext HTTP is loopback-only, so no change is needed.
 - Withdraw active [scrubber diversions](#scrubber-diversion-and-downgrade). A
   speaker restart ends them.
 - Read the
+  [0.90.1 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.90.1),
+  the
   [0.90.0 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.90.0)
   and the
   [0.89.0 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.89.0)
-  if your speaker does more than the shipped configuration. 0.90.0 refuses a
-  SIGHUP that combines a TCP-AO rotation or a listener MD5 or GTSM edit with an
-  import policy change and a change of an inbound prefix limit,
+  if your speaker does more than the shipped configuration. 0.90.0 and 0.90.1
+  refuse a SIGHUP that combines a TCP-AO rotation or a listener MD5 or GTSM
+  edit with an import policy change and a change of an inbound prefix limit,
   `max_prefix_action`, `discard_path_attributes`,
   `accept_origin_validation_state` or `next_hop_ownership`; reload the
   authentication edit separately. Three 0.89.0 changes can affect a prefixd
@@ -2605,7 +2665,7 @@ and plaintext HTTP is loopback-only, so no change is needed.
    dc config --images | grep rustbgpd:
    ```
 
-   Expect `rustbgpd:0.90.0` with its digest.
+   Expect `rustbgpd:0.90.1` with its digest.
 2. Pull the image and check your configuration:
 
    ```bash
@@ -2631,17 +2691,22 @@ and plaintext HTTP is loopback-only, so no change is needed.
    dc exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock health
    ```
 
-   Expect `Version: 0.90.0`.
+   Expect `Version: 0.90.1`.
 4. After one reconciliation interval, compare `ctl speaker list-routes` and the
    rules on each router with what you had before. That list covers FlowSpec only;
    check blackholes on the routers separately.
 
-**Bare metal:** run `rustbgpd --check` from 0.90.0 as the daemon's user, install
+**Bare metal:** run `rustbgpd --check` from 0.90.1 as the daemon's user, install
 the new version, restart `rustbgpd`, and after one reconciliation interval
 compare `prefixdctl speaker list-routes` and the rules on each router with what
 you had before. The check now also fails on an unsafe gRPC socket directory.
 
-**Going back:** go back from 0.90.0 to 0.88.0 in this order. Step 1, step 4 and
+**Going back to 0.90.0:** 0.90.0 is still accepted. Set
+`PREFIXD_RUSTBGPD_IMAGE` in `.env` to
+`ghcr.io/lance0/rustbgpd:0.90.0@sha256:59982e146b0df660442ba9402ab3276355321cba4e27d357d74ca8448c82f741`,
+repeat steps 2 to 4 of Compose above, and expect `Version: 0.90.0`. The 0.90.0 limits above apply again.
+
+**Going back to 0.88.0:** go back from 0.90.1 to 0.88.0 in this order. Step 1, step 4 and
 the locator check in step 3 concern confirmed config transactions. Skip them if
 none was ever applied, but still stop the speaker in step 3. The shipped Compose
 mounts the config read-only, so rustbgpd cannot save one there. Runtime files
@@ -2654,11 +2719,11 @@ live in the `rustbgpd-runtime` volume, mounted at `/run/rustbgpd`.
    `max_prefixes_linkstate` and `max_prefixes_linkstate_vpn` if you added them.
    0.88.0 refuses all three keys. If you remove them with a confirmed
    transaction, confirm that one too: an abort puts the keys back. A config
-   saved by 0.90.0 has `retain_pre_policy` only if you set it, but
+   saved by 0.90.1 has `retain_pre_policy` only if you set it, but
    `rbgp config effective` always prints it.
 3. Stop the daemon; with Compose, stop only that service with
    `dc stop rustbgpd`. If `<config file>.commit-confirm-locator.json` still
-   exists next to the config file, do not delete it. Start 0.90.0 again
+   exists next to the config file, do not delete it. Start 0.90.1 again
    (`dc start rustbgpd` with Compose) so that it finishes the undo, then repeat
    these steps. If it refuses to start because a policy or dataset file changed
    or is gone, put the earlier file back first.
@@ -2702,7 +2767,7 @@ blackhole while the speaker was away and dropped FlowSpec rules at once. It
 removed the blackhole at End-of-RIB, until prefixd added it again. With
 `soft-reconfiguration inbound` on the session, FRR
 ignores the withdrawal of a stale unicast route after a restart and keeps the
-route until End-of-RIB. rustbgpd's tests saw this with FRR 10.7.1. 0.90.0 does
+route until End-of-RIB. rustbgpd's tests saw this with FRR 10.7.1. 0.90.1 does
 not change it. Leave that setting off if a removed blackhole must leave the
 router promptly across a speaker restart. FlowSpec rules are not affected.
 
@@ -3955,10 +4020,12 @@ index. It still rewrites live victim text, drops the old event index and builds
 the smaller mitigation index during the window. An older controller is
 unaffected by the prepared function and index.
 
-Keep `PARALLEL RESTRICTED` on the function. Its exception handler uses a
-subtransaction that cannot run in a parallel worker. Requesting parallel
-maintenance workers does not make this expression-index build run in workers;
-do not change the function to `PARALLEL SAFE` to force it.
+Run these statements only before migration 023. The index build runs without
+parallel workers, whatever `max_parallel_maintenance_workers` says.
+[Migration 043](#address-lookups-and-migration-043) later replaces the function;
+creating it again as above on a newer database would undo that. Never mark this
+version `PARALLEL SAFE`: PostgreSQL 16 refuses its exception handler in a parallel
+query.
 
 ### Live rows the migration leaves
 
@@ -4256,8 +4323,8 @@ rustbgpd 0.87.0 is older than the minimum 0.88.0; upgrade the speaker first
 ```
 
 Upgrade rustbgpd before prefixd, following the ordered speaker steps in
-[v0.29.1 → 0.30.0](#v0291--0300). Compose ships 0.90.0; see
-[Move rustbgpd to 0.90.0](#move-rustbgpd-to-0900). A rustbgpd restart drops its
+[v0.29.1 → 0.30.0](#v0291--0300). Compose ships 0.90.1; see
+[Move rustbgpd to 0.90.1](#move-rustbgpd-to-0901). A rustbgpd restart drops its
 injected rules; the running controller re-adds desired rules on its next reconciliation poll.
 Don't roll rustbgpd back below 0.88.0 under a newer prefixd: the next start
 refuses. GoBGP is unaffected.

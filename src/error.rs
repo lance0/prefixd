@@ -822,6 +822,12 @@ pub enum PrefixdError {
     )]
     SchemaNewerThanBinary { found: i32, known: i32 },
 
+    /// Checked before any migration, so the database stays as it was.
+    #[error(
+        "the database server runs PostgreSQL {found}, but prefixd needs PostgreSQL {minimum} or later; nothing was changed; see \"PostgreSQL 16 minimum\" in the upgrade guide, docs/how-to/upgrading.md"
+    )]
+    PostgresTooOld { found: i32, minimum: i32 },
+
     #[error(
         "another prefixd instance is applying database migrations; start this one after it finishes"
     )]
@@ -1090,6 +1096,7 @@ impl PrefixdError {
             | Self::BgpSessionError { .. }
             | Self::Migration(_)
             | Self::SchemaNewerThanBinary { .. }
+            | Self::PostgresTooOld { .. }
             | Self::MigrationInProgress
             | Self::MigrationFailed { .. } => ApiErrorCode::InternalError,
         }

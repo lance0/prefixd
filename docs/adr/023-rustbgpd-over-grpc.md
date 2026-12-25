@@ -2,6 +2,10 @@
 
 ## Status
 
+**Amendment, 2026-12-25.** Compose ships rustbgpd 0.90.1; the minimum stays
+0.88.0 and 0.88.0 and 0.90.1 are qualified. See
+[the amendment](#amendment-ship-rustbgpd-0901-keep-the-0880-minimum).
+
 **Amendment, 2026-12-24.** Compose ships rustbgpd 0.90.0; the minimum stays
 0.88.0 and 0.88.0 and 0.90.0 are qualified. See
 [the amendment](#amendment-ship-rustbgpd-0900-keep-the-0880-minimum).
@@ -361,6 +365,36 @@ additive, and prefixd uses none of them.
 ### Consequences
 
 CI keeps two speaker lanes, for 0.88.0 and 0.90.0. A test checks that the
+fixture releases, the CI matrix and the release policy list the same versions,
+and that Compose and the CI labs pin the newest. A release that prefixd does
+need still raises the minimum.
+
+## Amendment: ship rustbgpd 0.90.1, keep the 0.88.0 minimum
+
+**Status:** Accepted 2026-12-25. It replaces the shipped release named in the
+0.90.0 amendment above; the rest of the decision stands, including the 0.88.0
+minimum and the vendored 0.88.0 proto.
+
+### Context
+
+rustbgpd 0.90.1 fixes remaining cases where a removed route or FlowSpec rule
+could stay after a planned Graceful Restart for clients with both IPv4 and
+IPv6 and very large tables, sends first tables in pages, and adds
+`rbgp prepare-restart` for planned restarts. prefixd needs no new RPC, field
+or behavior from it. 0.90.0 is replaced in Compose and CI but still accepted.
+
+### Decision
+
+Compose and the CI labs pin 0.90.1. The minimum stays 0.88.0, because a
+controller must not refuse a daemon that meets its contract. The qualified
+releases are 0.88.0 and 0.90.1, so both run the full fixture suite in CI. The
+vendored proto stays at 0.88.0, and prefixd has no version-dependent code. The
+fields, messages, enum value and RPCs that 0.90.0 and 0.90.1 add to
+`rustbgpd.proto` are additive, and prefixd uses none of them.
+
+### Consequences
+
+CI keeps two speaker lanes, for 0.88.0 and 0.90.1. A test checks that the
 fixture releases, the CI matrix and the release policy list the same versions,
 and that Compose and the CI labs pin the newest. A release that prefixd does
 need still raises the minimum.

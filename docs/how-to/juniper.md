@@ -23,8 +23,10 @@ and [FRR](router-test-frr.md) sheets use the same [blank result form](router-tes
 | Drop, rate limit, blackhole, unban, expiry and restarts, IPv4 and IPv6 | iBGP, several routers, other Junos releases |
 | At most 10.5 Mbit/s | Real attack rates |
 | Events sent with `curl` | A real detector on this exact path |
+| Marked upstream-blackhole router policy (control plane and router tables, Junos 25.4R1.12, speaker driven directly) | Forwarded packets, MX hardware, real providers; **prefixd cannot send marked routes yet** |
 
-The numbers are in the [test receipt](../reference/qualification/junos-end-to-end-2026-12-20.md).
+The numbers are in the [test receipt](../reference/qualification/junos-end-to-end-2026-12-20.md)
+and the [upstream-blackhole recipe receipt](../reference/qualification/upstream-blackhole-junos-2026-12-25.md).
 
 **prefixd cannot see whether the router kept a rule.** If the router drops or refuses
 one, prefixd still shows it as `active`. Always
@@ -496,7 +498,7 @@ whole loop.
 | --- | --- |
 | Session never `Established` | Wrong AS on one side; or speaker not in the router's subnet |
 | Speaker stays at `OpenSent`, router says `Active` | [The router is next to a Docker host](troubleshooting.md#ebgp-router-next-to-a-docker-host). Add `docker-compose.router.yml` to `COMPOSE_FILE`, then run `docker compose up -d --no-build` |
-| Session stays `Idle` after router changes | The speaker waits longer after each refused connection. rustbgpd 0.88.0 can wait up to 5 minutes. 0.90.0 waits at most 1 minute when the router rejects or shuts down the session, and does not add to the wait after a router reset or configuration change. `speaker neighbor 198.51.100.9 reset` ends it |
+| Session stays `Idle` after router changes | The speaker waits longer after each refused connection. rustbgpd 0.88.0 can wait up to 5 minutes. Since 0.90.0 it waits at most 1 minute when the router rejects or shuts down the session, and does not add to the wait after a router reset or configuration change. `speaker neighbor 198.51.100.9 reset` ends it |
 | `awaiting_corroboration` with `"mitigation_id":null` | The signal group is below its thresholds; read `reason`. With the shipped settings, the first event for this attack has no `confidence`, or one below 0.5 |
 | `accepted_no_mitigation` | The address is not in `inventory.yaml` |
 | `accepted_no_playbook` | No playbook handles this attack type. A name prefixd does not know gets a `422` that lists the valid ones |
@@ -574,6 +576,13 @@ pctl mitigations withdraw <id> --reason "test done"
 
 **If prefixd stops, a blackhole stays on the router**, unless you turn on
 [leased blackholes](../reference/configuration.md#leased-blackholes).
+
+For the router-side policy that translates internal provider markers into
+upstream blackhole communities, see the
+[guarded Junos upstream-blackhole recipe](../reference/vendors.md#juniper-junos--guarded-upstream-blackhole-recipe)
+and its [dated lab receipt](../reference/qualification/upstream-blackhole-junos-2026-12-25.md).
+**prefixd cannot send marked routes yet**; that recipe covers the router side
+only.
 
 ## Take it out again
 

@@ -153,6 +153,57 @@ See the [API reference](../reference/api.md#automation-pause).
 | `new mitigation rate exceeded` | `quotas.max_new_per_minute` mitigations already created at this POP in the last 60 seconds | Wait for the window to pass or raise the limit |
 | `too many ports` | A manual request exceeded `guardrails.max_ports` (default 5). An oversized static source-port list fails playbook load, reload or edit. | Shorten the list. Detector [destination ports split across rules](../reference/api.md#destination-ports-and-splitting). |
 
+### Unbans Answer 503 on PostgreSQL 16
+
+**Symptoms:** With prefixd 0.31.0 or 0.31.1 on PostgreSQL 16, detector unbans
+answer `503` with `detector unban storage unavailable; nothing was deleted,
+resend it`, and resending rarely helps. The controller logs:
+
+```text
+detector unban storage access failed, error: database error: error returned from
+database: cannot start subtransactions during a parallel operation
+```
+
+The rule stays active. The attack counts as open, so with `reports_end: true`
+the rule is also renewed until `timers.open_attack_max_age_seconds` or its
+lifetime limit.
+
+**Cause:** PostgreSQL plans the unban lookup with parallel workers, and
+PostgreSQL 16 then refuses an address function that the lookup calls. PostgreSQL
+17 and later accept it. The planner takes workers after a burst of attacks, in
+tests from 60,000 attacks received within six hours on a new database, and
+somewhere between 95,000 and 125,000 with two million older events. It also does
+when the `events` table has no statistics, for example after `pg_upgrade`: then an
+ordinary history of 500,000 events was enough.
+
+**Fix:** Upgrade to a release with migration 043. Until then, change the function
+once. This locks no table, needs no restart and applies to the next unban. The full
+rule list gets somewhat slower until the upgrade:
+
+```bash
+docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd \
+  -c 'ALTER FUNCTION prefixd_victim_inet(text) PARALLEL UNSAFE'
+```
+
+With about 200,000 attacks in six hours, some unbans can still answer `503`, now
+with `canceling statement due to statement timeout` in the log. PostgreSQL then
+spends most of the time compiling the query. Turn that off for the database and
+restart prefixd:
+
+```bash
+docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd \
+  -c 'ALTER DATABASE prefixd SET jit = off'
+docker compose --profile rustbgpd restart prefixd-rustbgpd
+```
+
+With GoBGP, restart `prefixd-gobgp` with `--profile gobgp` instead. After the
+upgrade, undo the setting with `ALTER DATABASE prefixd RESET jit` and restart once
+more. Migration 043 replaces the function in either case.
+
+Then find the rules whose unban failed. A detector that does not resend its unbans
+leaves them active, so [withdraw](../reference/api.md#withdraw-mitigation) those
+whose attack is over. If the table had no statistics, also run `ANALYZE`.
+
 ---
 
 ## BGP Issues

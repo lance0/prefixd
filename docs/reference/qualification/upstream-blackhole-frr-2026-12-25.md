@@ -9,6 +9,9 @@ kernel FIB evidence inside FRR containers: no packets were forwarded, and it
 says nothing about any commercial provider's acceptance, discard or stale-route
 retention.
 
+A repeat with rustbgpd 0.90.1 passed 22 of 22 steps at 2026-12-25T18:23:53Z
+in the same topology and driver; the run below is the 0.90.0 qualification.
+
 ## Setup
 
 | Item | Value |
