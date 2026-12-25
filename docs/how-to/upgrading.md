@@ -805,6 +805,21 @@ tables, before DDL execution or the separate wait for the migration advisory
 lock. See
 [Check the running schema version](#check-the-running-schema-version).
 
+## Rate limit burst minimum
+
+`http.rate_limit.burst` must now be at least `1`. Previously `burst: 0` passed
+startup and `prefixd --check`, leaving every rate-limited route returning `429`
+indefinitely while liveness and readiness probes stayed healthy. Any
+`prefixd.yaml` that sets `http.rate_limit.burst: 0` now fails startup and
+`prefixd --check` with an error naming `http.rate_limit.burst`; raise `burst`
+to at least `1` (default `500`) before upgrading.
+
+## Password length in `prefixdctl`
+
+`prefixdctl operators create` now refuses a password shorter than 8 or longer
+than 256 bytes, as the API does. A script that creates accounts with a shorter
+one exits with code 1. Existing accounts keep signing in.
+
 ## PostgreSQL 16 to 18
 
 **Before.** Use the same release, project, POP, mode, speaker and password
