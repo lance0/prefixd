@@ -3840,6 +3840,20 @@ impl RepositoryTrait for Repository {
             condition(&mut query, "target_id = ");
             query.push_bind(target_id);
         }
+        if !filters.targets.is_empty() {
+            condition(&mut query, "(target_type, target_id) IN (");
+            for (index, (target_type, target_id)) in filters.targets.iter().enumerate() {
+                if index > 0 {
+                    query.push(", ");
+                }
+                query.push("(");
+                query.push_bind(target_type);
+                query.push(", ");
+                query.push_bind(target_id);
+                query.push(")");
+            }
+            query.push(")");
+        }
         if let Some(action) = filters.action.as_deref() {
             condition(&mut query, "action = ");
             query.push_bind(action);
@@ -5486,6 +5500,22 @@ impl RepositoryTrait for Repository {
                 })
                 .collect()
         }).await
+    }
+
+    async fn has_more_mitigations_by_ip(&self, ip: &str, count: u32) -> Result<bool> {
+        self.read_phase("has_more_mitigations_by_ip", async |db| {
+            Ok(sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM mitigations
+                 WHERE victim_ip = $1 OR prefixd_victim_inet(victim_ip) = ANY($3::inet[])
+                 OFFSET $2)",
+            )
+            .bind(ip)
+            .bind(count as i64)
+            .bind(crate::domain::victim_lookup_keys(ip))
+            .fetch_one(&mut *db.bounded_read_connection().await?)
+            .await?)
+        })
+        .await
     }
 
     // Operator methods
