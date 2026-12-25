@@ -365,7 +365,14 @@ fn mounted(service: &Value, source: &str, target: &str) -> bool {
 fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static str> {
     let ctrl = format!("prefixd-{}", p.profile);
     let services = config["services"].as_object().ok_or(LAYOUT)?;
-    let expected = [
+    // Up to 0.31.1, GoBGP itself owned the network that it shares with the
+    // controller; later releases run a service for it.
+    let owner = if p.profile == "gobgp" && services.contains_key("gobgp-net") {
+        "gobgp-net"
+    } else {
+        p.profile
+    };
+    let mut expected = vec![
         ctrl.as_str(),
         p.profile,
         "init",
@@ -375,6 +382,9 @@ fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static 
         "prometheus",
         "grafana",
     ];
+    if owner != p.profile {
+        expected.push(owner);
+    }
     project_name(config)?;
     if services.len() != expected.len() || expected.iter().any(|s| !services.contains_key(*s)) {
         return Err(LAYOUT);
@@ -428,8 +438,20 @@ fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static 
         return Err(LAYOUT);
     }
     if p.profile == "gobgp" {
-        if controller["network_mode"] != "service:gobgp"
-            || speaker["networks"]["default"]["aliases"][0] != "prefixd"
+        if controller["network_mode"] != format!("service:{owner}")
+            || services[owner]["networks"]["default"]["aliases"][0] != "prefixd"
+            || (owner != p.profile && speaker["network_mode"] != controller["network_mode"])
+        {
+            return Err(LAYOUT);
+        }
+        // GoBGP's management API answers without a password in this network.
+        if owner != p.profile
+            && (services[owner]["user"] != "999:999"
+                || services[owner]["entrypoint"] != serde_json::json!(["sleep", "infinity"])
+                || services[owner]["command"] != serde_json::json!([])
+                || services[owner]["ports"]
+                    .as_array()
+                    .is_some_and(|ports| ports.iter().any(|port| port["target"] != 179)))
         {
             return Err(LAYOUT);
         }
@@ -543,7 +565,14 @@ fn observed(
     // Check every readable service before reporting: drift anywhere wins over
     // a shape this reader cannot interpret, so unknown cannot hide drift.
     let mut unknown = (unreadable > 0).then_some(UNKNOWN);
-    if unknown.is_none() && (!images.contains_key(p.profile) || !images.contains_key("postgres")) {
+    let network_owner = config["services"]
+        .get("gobgp-net")
+        .map_or(p.profile, |_| "gobgp-net");
+    if unknown.is_none()
+        && [p.profile, network_owner, "postgres"]
+            .iter()
+            .any(|service| !images.contains_key(*service))
+    {
         return Err(RUNNING);
     }
     for (service, observed) in &running {
@@ -1044,6 +1073,75 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gobgp_and_its_controller_must_share_the_running_gobgp_net() {
+        let p = Project {
+            profile: "gobgp",
+            inventory: false,
+        };
+        let mut config = test_config();
+        let services = &mut config["services"];
+        services["gobgp"] = services["rustbgpd"].take();
+        services["prefixd-gobgp"] = services["prefixd-rustbgpd"].take();
+        for service in ["gobgp", "prefixd-gobgp"] {
+            services[service]["network_mode"] = "service:gobgp-net".into();
+        }
+        services["gobgp-net"] = serde_json::json!({"image": "net", "user": "999:999"});
+        let owner = format!("container:{}", container_id(4));
+        let peers = |stray: Option<&str>| {
+            running_lines(&config, "gobgp", "999:999", |service, _, network| {
+                if config["services"][service]["network_mode"].is_string() {
+                    *network = if stray == Some(service) {
+                        format!("container:{}", container_id(1))
+                    } else {
+                        owner.clone()
+                    };
+                }
+            })
+        };
+        let net = |image: &str, user: &str, network: &str| {
+            serde_json::json!([
+                "gobgp-net",
+                image,
+                container_id(4),
+                digest(4),
+                true,
+                user,
+                network,
+                []
+            ])
+            .to_string()
+        };
+        let good = net("net", "999:999", "prefixd_default");
+        let lines = peers(None) + &good;
+        assert!(observed(&config, &p, lines.as_bytes(), 5).is_ok());
+        // `docker ps` leaves a stopped container out: that is drift, not unknown.
+        assert_eq!(
+            observed(&config, &p, peers(None).as_bytes(), 4),
+            Err(RUNNING)
+        );
+        for wrong in [
+            net("other", "999:999", "prefixd_default"),
+            net("net", "", "prefixd_default"),
+            net("net", "999:999", "host"),
+        ] {
+            let lines = peers(None) + &wrong;
+            assert_eq!(
+                observed(&config, &p, lines.as_bytes(), 5),
+                Err(RUNNING),
+                "{wrong}"
+            );
+        }
+        for stray in ["gobgp", "prefixd-gobgp"] {
+            let lines = peers(Some(stray)) + &good;
+            assert_eq!(
+                observed(&config, &p, lines.as_bytes(), 5),
+                Err(RUNNING),
+                "{stray}"
+            );
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires Docker Compose"]
     async fn rendered_secret_stays_private_on_both_profiles() {
@@ -1087,6 +1185,37 @@ mod tests {
             );
             validate(&config, &p, env!("CARGO_PKG_VERSION")).unwrap();
             let ctrl = format!("prefixd-{profile}");
+            if profile == "gobgp" {
+                let refused = |change: &dyn Fn(&mut Value)| {
+                    let mut config = config.clone();
+                    change(&mut config["services"]);
+                    assert_eq!(
+                        validate(&config, &p, env!("CARGO_PKG_VERSION")),
+                        Err(LAYOUT)
+                    );
+                };
+                refused(&|services| services["gobgp"]["network_mode"] = Value::Null);
+                refused(&|services| services[&ctrl]["network_mode"] = "service:gobgp".into());
+                refused(&|services| services["gobgp-net"]["networks"] = Value::Null);
+                refused(&|services| services["gobgp-net"]["user"] = Value::Null);
+                refused(&|services| services["gobgp-net"]["entrypoint"] = Value::Null);
+                refused(&|services| services["gobgp-net"]["command"] = serde_json::json!(["x"]));
+                refused(&|services| services["gobgp-net"]["ports"][0]["target"] = 50051.into());
+                // Another host port, or none, is the operator's choice.
+                let mut own = config.clone();
+                own["services"]["gobgp-net"]["ports"][0]["published"] = "1179".into();
+                validate(&own, &p, env!("CARGO_PKG_VERSION")).unwrap();
+                own["services"]["gobgp-net"]["ports"] = Value::Null;
+                validate(&own, &p, env!("CARGO_PKG_VERSION")).unwrap();
+                // The layout up to 0.31.1: GoBGP owns the network itself.
+                let mut old = config.clone();
+                let services = old["services"].as_object_mut().unwrap();
+                let owner = services.remove("gobgp-net").unwrap();
+                services["gobgp"]["networks"] = owner["networks"].clone();
+                services["gobgp"]["network_mode"] = Value::Null;
+                services[&ctrl]["network_mode"] = "service:gobgp".into();
+                validate(&old, &p, env!("CARGO_PKG_VERSION")).unwrap();
+            }
             config["services"][&ctrl]["entrypoint"] = serde_json::json!(["prefixd"]);
             validate(&config, &p, env!("CARGO_PKG_VERSION")).unwrap();
             for entrypoint in [

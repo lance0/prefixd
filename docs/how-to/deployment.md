@@ -34,10 +34,11 @@ container name so Compose rejects a conflicting model before startup.
 
 The application has the stable internal DNS name `prefixd` in either profile.
 rustbgpd management uses an owner-only Unix socket, with UID/GID 999 shared by
-the two processes. GoBGP management binds only `127.0.0.1:50051` in the shared
-GoBGP/controller namespace. Management RPC and PostgreSQL are not published.
-The pinned speaker image references are in `docker-compose.yml`; do not replace
-them with moving tags without qualification.
+the two processes. GoBGP management binds only `127.0.0.1:50051` in the network
+namespace that `gobgp-net` holds for GoBGP and the controller. Management RPC
+and PostgreSQL are not published. The pinned speaker image references are in
+`docker-compose.yml`; do not replace them with moving tags without
+qualification.
 
 A short-lived root initializer seeds only missing mutable YAML files into a
 named config volume and assigns the named volumes to UID 999. The selected main
@@ -72,7 +73,9 @@ profile isolation, duplicate-profile rejection, private management, missing-only
 config seeding across initializer recreation and the optional host-inventory mount.
 With `PREFIXD_TEST_ROUTER=1` it also peers the stack with a directly connected
 FRR router, with and without `docker-compose.router.yml`, inside a privileged
-Docker-in-Docker container.
+Docker-in-Docker container. With `PREFIXD_TEST_SPEAKER_RESTART=1` it restarts
+and crashes the speaker of each profile and checks that the controller stays
+connected and restores its rules.
 
 `python3 scripts/chaos-test.py` stops and restarts PostgreSQL, the selected
 speaker, the controller and nginx in the Compose project selected by the
@@ -611,16 +614,22 @@ below. Other versions require their own lifecycle, read-back and restart checks.
 `docker compose --profile gobgp up -d --pull always --no-build` selects the pinned GoBGP image
 in `docker-compose.yml`. Its binary reports 4.10.0; the third-party OCI image
 revision identifies its image-build repository, not an upstream source
-attestation. The controller shares its network namespace and uses only the
-loopback management listener. BGP port 179 is published; management port 50051
-is not. Do not restart or recreate `gobgp` alone: either replaces its network
-namespace and cuts off `prefixd-gobgp` until `prefixd-gobgp` is recreated too,
-and plain `up -d` does not notice edits to `configs/gobgp.conf`. Recreate both
-services together when restarting GoBGP or applying `configs/gobgp.conf` edits:
+attestation. GoBGP and the controller share the network of a third container,
+`gobgp-net`, and the controller uses only the loopback management listener. BGP
+port 179 is published; management port 50051 is not. GoBGP can restart, crash or
+be replaced by itself. The controller stays connected to PostgreSQL and the
+dashboard, and announces its active rules again within one reconciliation
+interval:
 
 ```bash
-docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp
+docker compose --profile gobgp restart gobgp
 ```
+
+`gobgp-net` only holds the network. Set ports, addresses and extra networks for
+GoBGP on that service. Restart it through Compose, which then restarts GoBGP and
+the controller too; a plain `docker restart prefixd-gobgp-net` leaves both
+without a network. Restart it only when needed: each time, about ten PostgreSQL
+sessions of the old controller stay open for up to two hours.
 
 The published port suits iBGP and IPv4 eBGP routers several hops away. For eBGP
 across hops, set multihop on both sides. In `configs/gobgp.conf`, inside that
@@ -640,7 +649,7 @@ needs multihop there.
 An eBGP router on the host's own subnet sends TTL 1 and cannot use the
 published port. For rustbgpd, use the
 [router overlay](../tutorials/quickstart.md#peer-with-a-router). That overlay
-does not cover GoBGP: the controller shares GoBGP's network, and on the host's
+does not cover GoBGP: the controller shares its network, and on the host's
 network it could not resolve `postgres` and its HTTP port 8080 would be open on
 the host. For an IPv4 session, set multihop on both sides as above. For IPv4
 and IPv6 without multihop, give GoBGP its own address on the router's subnet:
@@ -648,7 +657,7 @@ and IPv6 without multihop, give GoBGP its own address on the router's subnet:
 ```yaml
 # docker-compose.override.yml
 services:
-  gobgp:
+  gobgp-net:
     ports: !reset []
     networks:
       default:
@@ -1539,6 +1548,8 @@ services:
   postgres:
     logging: !reset null
   rustbgpd:
+    logging: !reset null
+  gobgp-net:
     logging: !reset null
   gobgp:
     logging: !reset null
