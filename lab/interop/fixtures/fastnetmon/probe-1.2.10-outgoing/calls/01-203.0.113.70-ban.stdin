@@ -1,0 +1,89 @@
+IP: 203.0.113.70
+Attack type: udp_flood
+Initial attack power: 3625 packets per second
+Peak attack power: 3625 packets per second
+Attack direction: outgoing
+Attack protocol: udp
+Total incoming traffic: 0 mbps
+Total outgoing traffic: 14 mbps
+Total incoming pps: 0 packets per second
+Total outgoing pps: 3625 packets per second
+Total incoming flows: 0 flows per second
+Total outgoing flows: 3 flows per second
+Incoming ip fragmented traffic: 0 mbps
+Outgoing ip fragmented traffic: 0 mbps
+Incoming ip fragmented pps: 0 packets per second
+Outgoing ip fragmented pps: 0 packets per second
+Incoming dropped traffic: 0 mbps
+Outgoing dropped traffic: 0 mbps
+Incoming dropped pps: 0 packets per second
+Outgoing dropped pps: 0 packets per second
+Incoming tcp traffic: 0 mbps
+Outgoing tcp traffic: 0 mbps
+Incoming tcp pps: 0 packets per second
+Outgoing tcp pps: 0 packets per second
+Incoming syn tcp traffic: 0 mbps
+Outgoing syn tcp traffic: 0 mbps
+Incoming syn tcp pps: 0 packets per second
+Outgoing syn tcp pps: 0 packets per second
+Incoming udp traffic: 0 mbps
+Outgoing udp traffic: 14 mbps
+Incoming udp pps: 0 packets per second
+Outgoing udp pps: 3625 packets per second
+Incoming icmp traffic: 0 mbps
+Outgoing icmp traffic: 0 mbps
+Incoming icmp pps: 0 packets per second
+Outgoing icmp pps: 0 packets per second
+
+
+
+Attack traffic dump
+
+2026-12-25 14:03:01.626075506 203.0.113.70:40000 > 198.51.100.1:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40001 > 198.51.100.2:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40002 > 198.51.100.3:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40003 > 198.51.100.4:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40004 > 198.51.100.5:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40005 > 198.51.100.6:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40006 > 198.51.100.7:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40007 > 198.51.100.8:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40008 > 198.51.100.9:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40009 > 198.51.100.10:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40010 > 198.51.100.11:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40011 > 198.51.100.12:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40012 > 198.51.100.13:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40013 > 198.51.100.14:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40014 > 198.51.100.15:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40015 > 198.51.100.16:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40016 > 198.51.100.17:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40017 > 198.51.100.18:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40018 > 198.51.100.19:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+2026-12-25 14:03:01.626075506 203.0.113.70:40019 > 198.51.100.20:80 protocol: udp frag: 0  packets: 1000 size: 512000 bytes ttl: 0 sample ratio: 1  
+
+
+Flow dump
+
+Outgoing
+
+UDP flows: 20
+203.0.113.70:40000 > 198.51.100.1:80 512000 bytes 1000 packets
+203.0.113.70:40001 > 198.51.100.2:80 512000 bytes 1000 packets
+203.0.113.70:40002 > 198.51.100.3:80 512000 bytes 1000 packets
+203.0.113.70:40003 > 198.51.100.4:80 512000 bytes 1000 packets
+203.0.113.70:40004 > 198.51.100.5:80 512000 bytes 1000 packets
+203.0.113.70:40005 > 198.51.100.6:80 512000 bytes 1000 packets
+203.0.113.70:40006 > 198.51.100.7:80 512000 bytes 1000 packets
+203.0.113.70:40007 > 198.51.100.8:80 512000 bytes 1000 packets
+203.0.113.70:40008 > 198.51.100.9:80 512000 bytes 1000 packets
+203.0.113.70:40009 > 198.51.100.10:80 512000 bytes 1000 packets
+203.0.113.70:40010 > 198.51.100.11:80 512000 bytes 1000 packets
+203.0.113.70:40011 > 198.51.100.12:80 512000 bytes 1000 packets
+203.0.113.70:40012 > 198.51.100.13:80 512000 bytes 1000 packets
+203.0.113.70:40013 > 198.51.100.14:80 512000 bytes 1000 packets
+203.0.113.70:40014 > 198.51.100.15:80 512000 bytes 1000 packets
+203.0.113.70:40015 > 198.51.100.16:80 512000 bytes 1000 packets
+203.0.113.70:40016 > 198.51.100.17:80 512000 bytes 1000 packets
+203.0.113.70:40017 > 198.51.100.18:80 512000 bytes 1000 packets
+203.0.113.70:40018 > 198.51.100.19:80 512000 bytes 1000 packets
+203.0.113.70:40019 > 198.51.100.20:80 512000 bytes 1000 packets
+

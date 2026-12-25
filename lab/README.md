@@ -210,7 +210,8 @@ The steps are:
 The receipt lands in `target/interop/fastnetmon-rustbgpd-<UTC stamp>/`. It
 holds the script log, FastNetMon's log and attack-details files, and prefixd's
 events. `interop/fastnetmon-probe.sh OUT_DIR` answers the FastNetMon lab checks
-in a single recording container. The
+in a single recording container; add `outgoing` to record a flood that a customer
+address sends. The
 [tested versions](../docs/how-to/detectors/fastnetmon.md#tested-versions) link the
 dated records of both.
 
