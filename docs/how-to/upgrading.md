@@ -131,7 +131,9 @@ recreated it.
 
    Do not skip the `stop`. Otherwise the controller loses its network before it
    can close its PostgreSQL sessions, and the new one can wait in standby until
-   PostgreSQL drops the old lock.
+   PostgreSQL drops the old lock. If the controller image is newer too, the start
+   also migrates the database: take the backup from
+   [migration 040](#unban-hold-and-migration-040) between the two commands.
 
    GoBGP is recreated once. BGP sessions drop, and routers lose the rules until
    the sessions return and the controller has announced its active rules again.
@@ -141,11 +143,17 @@ recreated it.
 If `networks` or a port mapping stays on `gobgp`, or if you start only the
 controller with `--no-deps`, `up -d` stops with an error. GoBGP and its rules stay
 up, but the controller is already stopped: correct the override and run `up -d`
-again, because no rule expires on time without it. After the change, `docker network connect` commands need
-`prefixd-gobgp-net`. Everything else keeps its name.
+again, because no rule expires on time without it. After the change, `docker
+network connect` commands need `prefixd-gobgp-net`. Everything else keeps its
+name.
 
-To go back, restore the old `docker-compose.yml`, override files and image
-settings, then run this, without `--no-deps`. BGP sessions drop once more:
+To go back to the old layout only, restore the old `docker-compose.yml` and
+override files, and set `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` in `.env`
+to the new images: the old file starts 0.31.1 without them, and that controller
+refuses a database at schema 40. To go back to the old release as well, also
+restore the database backup from schema 39 as described under
+[migration 040](#unban-hold-and-migration-040) before the controller starts.
+Then run this, without `--no-deps`. BGP sessions drop once more:
 
 ```bash
 docker compose --profile gobgp stop prefixd-gobgp &&
