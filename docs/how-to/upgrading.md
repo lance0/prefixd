@@ -88,8 +88,7 @@ A resolved alert that lacks `labels.victim_ip` or `labels.vector` reads the
 missing values from its stored firing, found by `fingerprint` and `startsAt`, so
 an attack opened by 0.31.0 from `labels.instance` ends when its resolved
 notification arrives. A resolve with missing labels and no
-stored firing fails validation without a retry. Grafana's webhook contact point,
-which sends the same fields with version `"1"`, is also accepted; see the
+stored firing fails validation without a retry; see the
 [API reference](../reference/api.md#alertmanager-webhook).
 
 ## Upgrade checklist
