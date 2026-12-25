@@ -233,18 +233,29 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         details.insert(key.into(), value);
     });
 
+    // The message is limited to 130 characters. Keep the full report in description.
+    let message = if matches!(
+        alert.event_type,
+        AlertEventType::OutgoingOnly | AlertEventType::NotOwned | AlertEventType::AttackEnding
+    ) {
+        format!(
+            "{}: {}",
+            alert.title,
+            alert.victim_ip.as_deref().unwrap_or_default()
+        )
+    } else if alert.event_type == AlertEventType::AttackUnprotected {
+        format!(
+            "{}: {}",
+            alert.title,
+            alert.customer_id.as_deref().unwrap_or("outside inventory")
+        )
+    } else {
+        format!("{}: {}", alert.title, alert.message)
+    };
+    let message = super::clip_to_limit(&message, 130);
+
     serde_json::json!({
-        // The message is limited to 130 characters. Keep the full report in description.
-        "message": if matches!(alert.event_type, AlertEventType::OutgoingOnly | AlertEventType::NotOwned | AlertEventType::AttackEnding) {
-            format!("{}: {}", alert.title, alert.victim_ip.as_deref().unwrap_or_default())
-        } else if alert.event_type == AlertEventType::AttackUnprotected {
-            // The inventory does not limit the length of an ID.
-            let mut message = format!("{}: {}", alert.title, alert.customer_id.as_deref().unwrap_or("outside inventory"));
-            message.truncate(message.floor_char_boundary(130));
-            message
-        } else {
-            format!("{}: {}", alert.title, alert.message)
-        },
+        "message": message,
         "alias": alias(alert),
         "description": alert.message,
         "source": alert.source,

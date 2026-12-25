@@ -831,7 +831,16 @@ details.
 Operational alerts carry the POP and incident ID instead of mitigation
 details; Slack, Discord, Teams and Telegram show the incident ID, and PagerDuty
 and Opsgenie add `incident_id`, `causes`, `opened_at` and `resolved_at` to their
-details. Customer and POP appear only when the mitigation has them.
+details.
+
+Platforms limit text length. Long alert text is cut on a UTF-8 character
+boundary to these documented limits: Opsgenie's message to 130 characters,
+PagerDuty's summary to 1,024 characters, a Slack section text to 3,000
+characters and each field to 2,000, a Discord embed to 4,096 characters and
+each field value to 1,024 with 6,000 across the embed, and a Telegram message
+to 4,096 characters. Opsgenie keeps the full message in its description.
+PagerDuty adds the full message as `custom_details.report` when the summary is
+shortened. Teams limits a message to 28 KB. Customer and POP appear only when the mitigation has them.
 Outgoing-only alerts name the source, the address and both rate pairs from the
 stored reason in the message and carry the address as `victim_ip`; they have no
 mitigation ID and key PagerDuty and Opsgenie by the event ID. For FastNetMon,
@@ -888,10 +897,15 @@ destination fails:
   `localhost`, a name under `.localhost`, or a literal private, loopback,
   link-local, multicast, broadcast, unspecified or documentation address.
   Public hostnames and public IP literals are accepted.
-- These are text checks only; prefixd does not resolve names or follow
-  redirects to check them. Restrict the controller's egress if a destination
-  name could resolve to an internal address; see
+- These are text checks only; prefixd does not resolve names to check them.
+  Restrict the controller's egress if a destination name could resolve to an
+  internal address; see
   [alert destination URLs](../reference/configuration.md#alert-destination-urls).
+- Alert deliveries follow no redirects. A 3xx response fails the delivery at
+  once and is not retried. The error says the destination answered with a
+  redirect and that the final URL must be configured. Neither the configured
+  URL nor the `Location` header appears in the error, test result or log,
+  because both can hold secrets. Set each destination to its final URL.
 - Each destination needs its secret, inline or through `*_env`, but not both.
   The generic `secret` is optional.
 - A `*_env` variable must be set and nonempty in the controller's environment.
@@ -967,13 +981,18 @@ The running alert configuration stays as it was.
 The HTTP `error` field has the form
 `<type> returned HTTP <status> (response body omitted)`.
 
+A redirect has the form
+`<type> answered with a redirect (HTTP <status>); configure the final URL for this destination`.
+
 Platform HTTP errors expose only the destination type and numeric status. Raw
 response bodies are neither read nor included in test results or delivery logs,
 so echoed credentials, control characters and large bodies cannot leak there.
+A redirect error names neither the configured URL nor the `Location` header.
 Opsgenie success/status JSON is bounded to 16 KiB and never echoed on failure.
 
 | Error | Likely cause |
 |-------|--------------|
+| `3xx` redirect error | The destination answered with a redirect; set its final URL instead of the redirecting URL |
 | `400` from Slack, Discord or Teams | The platform rejected the payload; check the provider configuration and logs |
 | `401` or `403` | Wrong or revoked key or webhook, a Teams workflow that requires sign-in, or a turned-off Opsgenie integration |
 | `404` | Deleted webhook, workflow or channel, or a mistyped URL |
@@ -1029,8 +1048,8 @@ busy chat channels, or point busy events at a generic webhook that aggregates.
 - **No durable delivery.** A post that fails with a connection error, a 5xx or
   a 429 is retried twice, after 2 and then 4 more seconds, each HTTP call with
   a 10-second timeout; an Opsgenie test also retries a confirmation timeout.
-  Any other 4xx, and a secret whose environment variable is unset or empty,
-  fails at once. Opsgenie bounds each action to 10 seconds, including the
+  Any other 4xx, a 3xx redirect, and a secret whose environment variable is
+  unset or empty, fails at once. Opsgenie bounds each action to 10 seconds, including the
   test's polling; a test has two actions. After that the delivery is dropped
   and logged. Each configured destination has its own in-flight limit of
   `max(1, 64 / configured destinations)` deliveries, keeping total in-flight

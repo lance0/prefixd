@@ -23,6 +23,7 @@ pub async fn send(
 }
 
 pub fn build_payload(alert: &Alert) -> serde_json::Value {
+    let clipped = |text: String, limit: usize| super::clip_to_limit(&text, limit).to_owned();
     let mut fields = Vec::new();
 
     if let Some((name, kind)) = alert.actor() {
@@ -52,32 +53,66 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         );
     }
     if let Some(ref ip) = alert.victim_ip {
-        fields.push(
-            serde_json::json!({"name": "Victim IP", "value": format!("`{}`", ip), "inline": true}),
-        );
+        fields.push(serde_json::json!({
+            "name": "Victim IP",
+            "value": clipped(format!("`{}`", ip), 1024),
+            "inline": true
+        }));
     }
     if let Some(ref vector) = alert.vector {
-        fields.push(serde_json::json!({"name": "Vector", "value": vector, "inline": true}));
+        fields.push(serde_json::json!({
+            "name": "Vector",
+            "value": clipped(vector.clone(), 1024),
+            "inline": true
+        }));
     }
     if let Some(ref action) = alert.action_type {
-        fields.push(serde_json::json!({"name": "Action", "value": action, "inline": true}));
+        fields.push(serde_json::json!({
+            "name": "Action",
+            "value": clipped(action.clone(), 1024),
+            "inline": true
+        }));
     }
     if let Some(ref customer) = alert.customer_id {
-        fields.push(serde_json::json!({"name": "Customer", "value": customer, "inline": true}));
+        fields.push(serde_json::json!({
+            "name": "Customer",
+            "value": clipped(customer.clone(), 1024),
+            "inline": true
+        }));
     }
     if let Some(ref pop) = alert.pop {
-        fields.push(serde_json::json!({"name": "POP", "value": pop, "inline": true}));
+        fields.push(serde_json::json!({
+            "name": "POP",
+            "value": clipped(pop.clone(), 1024),
+            "inline": true
+        }));
     }
     if let Some(ref incident) = alert.incident_id {
-        fields.push(serde_json::json!({"name": "Incident ID", "value": incident, "inline": false}));
+        fields.push(serde_json::json!({
+            "name": "Incident ID",
+            "value": clipped(incident.clone(), 1024),
+            "inline": false
+        }));
     }
 
+    let text_chars = |field: &serde_json::Value, key: &str| {
+        field[key].as_str().map_or(0, |text| text.chars().count())
+    };
+    let title = clipped(alert.title.clone(), 256);
+    let footer = "prefixd";
+    let mut used = title.chars().count() + footer.chars().count();
+    for field in &fields {
+        used += text_chars(field, "name") + text_chars(field, "value");
+    }
+    let description_limit = 4096.min(6000usize.saturating_sub(used));
+    let description = clipped(alert.message.clone(), description_limit);
+
     let embed = serde_json::json!({
-        "title": alert.title,
-        "description": alert.message,
+        "title": title,
+        "description": description,
         "color": alert.severity.color_hex(),
         "fields": fields,
-        "footer": {"text": "prefixd"},
+        "footer": {"text": footer},
         "timestamp": crate::time::rfc3339(alert.timestamp),
     });
 
