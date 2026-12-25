@@ -224,7 +224,7 @@ the controls add no API and no new state.
 - **One place.** The button is on the Automation line of **Settings → System** and
   exists for Admins only. Overview, Live and the wall have none: next to Withdraw
   during an attack, a pause is the opposite of what is usually wanted. The strip
-  above every page links an Admin there and tells everyone else that an Admin can
+  above every page links an Admin there, except on that page itself, and tells everyone else that an Admin can
   resume.
 - **Both directions ask first and need a reason.** The pause says what stops and
   what goes on. The resume shows the numbers of the review before it can be
