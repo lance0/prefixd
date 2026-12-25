@@ -79,6 +79,7 @@ Follow a procedure for a specific task.
 | [Grafana and monitoring](how-to/grafana.md) | Set up dashboards and investigate operational metrics. |
 | [Alerting](how-to/alerting.md) | Send mitigation alerts to chat, paging or a webhook, and test delivery. |
 | [Juniper](how-to/juniper.md) | Set up a Juniper router and prefixd, block one test address, and take it out again. |
+| [Is my rule working?](how-to/is-my-rule-working.md) | Check a live rule on Junos or IOS XR and in customer traffic, and read what each result means. |
 | Router test sheets: [Junos](how-to/router-test-junos.md), [IOS XR](how-to/router-test-ios-xr.md), [FRR](how-to/router-test-frr.md) | Test one discard, withdrawal and refusal. [Packet pair and blank result form](how-to/router-test.md). |
 | [FRR lab overlay](how-to/frr-lab.md) | Add one FRR peer to the Compose stack and watch a FlowSpec rule arrive and leave. |
 | [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the notify script and monitor Community with a [heartbeat timer](how-to/detectors/fastnetmon.md#community-heartbeats). |
@@ -119,7 +120,8 @@ Inspect the receipts behind a claim, with their dates and limits.
 | Page | Scope |
 |------|-------|
 | [Speaker profile qualification](reference/qualification/speaker-profiles-2026-10-18.md) | Dated shared-image rustbgpd/GoBGP runtime, security, persistence and local-rule evidence. |
-| [FastNetMon Community interop](reference/qualification/fastnetmon-community-2026-11-16.md) | Dated FastNetMon Community notify path through prefixd and rustbgpd to FRR, the Community lab checks, and what is unqualified for Advanced. |
+| [FastNetMon Community 1.2.10](reference/qualification/fastnetmon-community-2026-12-25.md) | Dated run of the notify path to FRR, the starter kit and the heartbeat counters, with the differences from 1.2.9; no router enforcement. |
+| [FastNetMon Community 1.2.9](reference/qualification/fastnetmon-community-2026-11-16.md) | Dated FastNetMon Community notify path through prefixd and rustbgpd to FRR, the Community lab checks, and what is unqualified for Advanced. |
 | [FastNetMon starter kit](reference/qualification/fastnetmon-starter-2026-12-22.md) | Dated dry-run of the starter tutorial from a clean machine, its timing and its failure controls; no router. |
 | [Attack walkthrough](reference/qualification/attack-to-review-2026-12-23.md) | Dated report-to-review run on the rustbgpd profile with an FRR lab peer: export evidence, extension, withdrawal, audit and speaker-down recovery; no router enforcement. |
 | [Cold start](reference/qualification/cold-start-2026-12-23.md) | Dated clean-machine quickstart on both speaker profiles: literal commands, timing to the first rule accepted at the speaker, the failures found and fixed, and what the run does not prove; no router. |

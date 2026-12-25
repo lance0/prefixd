@@ -124,8 +124,9 @@ are separate evidence.
 
 ## Check the rule on the speaker and router
 
-Plain `rbgp flowspec` lists global rules only. For the IPv4 example above,
-check the selected VPN rule on the shipped speaker:
+Plain `rbgp flowspec` lists global rules only. For a quick check of a live rule on
+the router and in customer traffic, see [Is my rule working?](is-my-rule-working.md).
+For the IPv4 example above, check the selected VPN rule on the shipped speaker:
 
 ```bash
 docker compose exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock \
