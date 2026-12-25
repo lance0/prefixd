@@ -1698,6 +1698,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn check_and_load_refuse_duplicate_inventory_owners() {
+        let directory = fixture();
+        std::fs::write(
+            directory.path().join("inventory.yaml"),
+            "customers:\n  - {customer_id: a, name: A, prefixes: [203.0.113.0/24]}\n  - {customer_id: b, name: B, prefixes: [203.0.113.1/24]}\n",
+        )
+        .unwrap();
+        let errors = AppConfig::check(directory.path()).errors.join("\n");
+        assert!(errors.contains("inventory.yaml"), "{errors}");
+        assert!(errors.contains("203.0.113.0/24"), "{errors}");
+        assert!(errors.contains('a') && errors.contains('b'), "{errors}");
+        let error = AppConfig::load(directory.path())
+            .expect_err("startup must refuse duplicate owners")
+            .to_string();
+        assert!(error.contains("203.0.113.0/24"), "{error}");
+    }
+
     /// Tagged-key inspection does not depend on the whole document converting
     /// to JSON: a complex key elsewhere does not hide a destination typo.
     #[test]

@@ -136,12 +136,29 @@ impl Inventory {
         let nul = |path: String| {
             crate::error::PrefixdError::Config(format!("{path} must not contain a NUL character"))
         };
+        let mut network_owner: HashMap<IpNet, &str> = HashMap::new();
+        let mut asset_owner: HashMap<IpAddr, &str> = HashMap::new();
         for (ci, customer) in self.customers.iter().enumerate() {
             if customer.customer_id.contains('\0') {
                 return Err(nul(format!("inventory customer[{ci}].customer_id")));
             }
             for prefix in &customer.prefixes {
-                parse_prefix(&customer.customer_id, prefix)?;
+                let network = parse_prefix(&customer.customer_id, prefix)?.trunc();
+                match network_owner.entry(network) {
+                    std::collections::hash_map::Entry::Occupied(entry)
+                        if *entry.get() != customer.customer_id =>
+                    {
+                        return Err(crate::error::PrefixdError::Config(format!(
+                            "inventory customer {}: prefix {network} is also listed by customer {}",
+                            customer.customer_id,
+                            entry.get()
+                        )));
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {}
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(customer.customer_id.as_str());
+                    }
+                }
             }
             for (si, service) in customer.services.iter().enumerate() {
                 if service.service_id.contains('\0') {
@@ -162,7 +179,22 @@ impl Inventory {
                             "inventory customer[{ci}] service[{si}] asset[{ai}].interface"
                         )));
                     }
-                    parse_asset(&customer.customer_id, &asset.ip)?;
+                    let address = parse_asset(&customer.customer_id, &asset.ip)?;
+                    match asset_owner.entry(address) {
+                        std::collections::hash_map::Entry::Occupied(entry)
+                            if *entry.get() != customer.customer_id =>
+                        {
+                            return Err(crate::error::PrefixdError::Config(format!(
+                                "inventory customer {}: asset {address} is also listed by customer {}",
+                                customer.customer_id,
+                                entry.get()
+                            )));
+                        }
+                        std::collections::hash_map::Entry::Occupied(_) => {}
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(customer.customer_id.as_str());
+                        }
+                    }
                 }
             }
         }
@@ -257,18 +289,19 @@ impl Inventory {
             return self.build_context(customer_id, service_id.as_deref(), interface.clone());
         }
 
-        // Fall back to prefix match
+        // Fall back to the longest containing prefix across all customers.
+        let mut best: Option<(u8, &str)> = None;
         for customer in &self.customers {
             for prefix_str in &customer.prefixes {
                 if let Ok(prefix) = Ipv4Net::from_str(prefix_str) {
-                    if prefix.contains(&ip) {
-                        return self.build_context(&customer.customer_id, None, None);
+                    if prefix.contains(&ip) && best.is_none_or(|(len, _)| prefix.prefix_len() > len)
+                    {
+                        best = Some((prefix.prefix_len(), &customer.customer_id));
                     }
                 }
             }
         }
-
-        None
+        best.and_then(|(_, customer_id)| self.build_context(customer_id, None, None))
     }
 
     fn lookup_ipv6(&self, ip: Ipv6Addr) -> Option<IpContext> {
@@ -277,18 +310,19 @@ impl Inventory {
             return self.build_context(customer_id, service_id.as_deref(), interface.clone());
         }
 
-        // Fall back to prefix match
+        // Fall back to the longest containing prefix across all customers.
+        let mut best: Option<(u8, &str)> = None;
         for customer in &self.customers {
             for prefix_str in &customer.prefixes {
                 if let Ok(prefix) = Ipv6Net::from_str(prefix_str) {
-                    if prefix.contains(&ip) {
-                        return self.build_context(&customer.customer_id, None, None);
+                    if prefix.contains(&ip) && best.is_none_or(|(len, _)| prefix.prefix_len() > len)
+                    {
+                        best = Some((prefix.prefix_len(), &customer.customer_id));
                     }
                 }
             }
         }
-
-        None
+        best.and_then(|(_, customer_id)| self.build_context(customer_id, None, None))
     }
 
     fn build_context(
@@ -713,6 +747,134 @@ customers:
             inventory.lookup_ip("203.0.113.10").unwrap().customer_id,
             "a"
         );
+    }
+
+    #[test]
+    fn overlapping_customers_are_ambiguous_for_prefix_lookup_in_both_orders() {
+        let broad = customer("broad", &["203.0.113.0/24"]);
+        let narrow = customer("narrow", &["203.0.113.128/25"]);
+        for customers in [
+            vec![broad.clone(), narrow.clone()],
+            vec![narrow.clone(), broad.clone()],
+        ] {
+            let inv = Inventory::new(customers);
+            for target in ["203.0.113.0/24", "203.0.113.128/25"] {
+                assert!(
+                    inv.lookup_prefix(&target.parse().unwrap())
+                        .unwrap()
+                        .is_none(),
+                    "{target}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn duplicate_network_spellings_with_host_bits_are_refused() {
+        let document = "\
+customers:
+  - customer_id: a
+    name: A
+    prefixes: [\"203.0.113.5/24\"]
+  - customer_id: b
+    name: B
+    prefixes: [\"203.0.113.0/24\"]
+";
+        let error = Inventory::from_yaml(document)
+            .expect_err("truncated spellings of one network must be refused")
+            .to_string();
+        assert!(error.contains("203.0.113.0/24"), "{error}");
+        assert!(error.contains('a') && error.contains('b'), "{error}");
+    }
+
+    #[test]
+    fn two_customers_with_the_same_asset_are_refused_in_either_order() {
+        for (first, second, first_ip, second_ip) in [
+            ("a", "b", "203.0.113.10", "203.0.113.10"),
+            ("b", "a", "203.0.113.10", "203.0.113.10"),
+            ("a", "b", "2001:db8::10", "2001:DB8:0:0:0:0:0:10"),
+        ] {
+            let document = format!(
+                "customers:\n  - customer_id: {first}\n    name: {first}\n    prefixes: []\n    services:\n      - service_id: s\n        name: S\n        assets: [{{ip: \"{first_ip}\"}}]\n  - customer_id: {second}\n    name: {second}\n    prefixes: []\n    services:\n      - service_id: s\n        name: S\n        assets: [{{ip: \"{second_ip}\"}}]\n"
+            );
+            let error = Inventory::from_yaml(&document)
+                .expect_err("two customers listing one asset must be refused")
+                .to_string();
+            let canonical = first_ip.parse::<IpAddr>().unwrap().to_string();
+            assert!(error.contains(&canonical), "{error}");
+            assert!(error.contains(first) && error.contains(second), "{error}");
+        }
+    }
+
+    #[test]
+    fn the_same_asset_twice_in_one_customer_is_accepted() {
+        let document = "\
+customers:
+  - customer_id: a
+    name: A
+    prefixes: []
+    services:
+      - service_id: first
+        name: First
+        assets: [{ip: 203.0.113.10}]
+      - service_id: second
+        name: Second
+        assets: [{ip: 203.0.113.10}]
+";
+        let (inventory, _) = Inventory::from_yaml(document).unwrap();
+        let context = inventory.lookup_ip("203.0.113.10").unwrap();
+        assert_eq!(context.customer_id, "a");
+        assert_eq!(context.service_id.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn shared_ownership_cases_match_the_frontend_table() {
+        #[derive(serde::Deserialize)]
+        struct Case {
+            name: String,
+            customers: Vec<Customer>,
+            query: String,
+            kind: String,
+            customer_id: Option<String>,
+            service_id: Option<String>,
+        }
+
+        let cases: Vec<Case> =
+            serde_json::from_str(include_str!("../../tests/fixtures/ownership_cases.json"))
+                .unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let inventory = Inventory::new(case.customers);
+            if case.query.contains('/') {
+                let got = inventory
+                    .lookup_prefix(&case.query.parse().unwrap())
+                    .unwrap();
+                match case.kind.as_str() {
+                    "one" => {
+                        let context =
+                            got.unwrap_or_else(|| panic!("{}: expected one owner", case.name));
+                        assert_eq!(Some(context.customer_id), case.customer_id, "{}", case.name);
+                        assert_eq!(context.service_id, case.service_id, "{}", case.name);
+                    }
+                    "parts" | "none" => {
+                        assert!(got.is_none(), "{}: expected no single owner", case.name)
+                    }
+                    other => panic!("{}: unknown kind {other}", case.name),
+                }
+            } else {
+                let got = inventory.lookup_ip(&case.query);
+                match case.kind.as_str() {
+                    "one" => {
+                        let context =
+                            got.unwrap_or_else(|| panic!("{}: expected an owner", case.name));
+                        assert_eq!(Some(context.customer_id), case.customer_id, "{}", case.name);
+                        assert_eq!(context.service_id, case.service_id, "{}", case.name);
+                    }
+                    "none" => assert!(got.is_none(), "{}: expected no owner", case.name),
+                    other => panic!("{}: unknown host kind {other}", case.name),
+                }
+            }
+        }
     }
 
     #[test]
