@@ -43,7 +43,7 @@ detector reports need a check first: follow the
 [0.31.0 → 0.31.1 upgrade guide](docs/how-to/upgrading.md#v0310--0311). From
 0.30.0 the upgrade is one-way and needs a short stop of every controller that
 shares a database: follow the
-[0.30.0 → 0.31.0 steps](docs/how-to/upgrading.md#v0300--0310) with 0.31.1.
+[0.30.0 → 0.31.1 upgrade guide](docs/how-to/upgrading.md#v0300--0311).
 rustbgpd v0.88.0 is the minimum; Compose pins v0.90.0.
 
 ## Choose your path

@@ -13,9 +13,9 @@ This release fixes detector rules that missed their attack, open attacks that th
 dashboard took for over, and alerts that were lost without an error. It has no
 database migration, and going back to 0.31.0 needs no restore. Check the settings
 and detector reports named below before upgrading: follow the [0.31.0 → 0.31.1
-upgrade guide](docs/how-to/upgrading.md#v0310--0311). From 0.30.0, follow the
-[0.30.0 → 0.31.0 steps](docs/how-to/upgrading.md#v0300--0310) as well: that
-upgrade is one-way and needs a verified backup.
+upgrade guide](docs/how-to/upgrading.md#v0310--0311). The direct [upgrade from
+0.30.0](docs/how-to/upgrading.md#v0300--0311) is one-way and needs a verified
+backup.
 
 ### Upgrade notes
 

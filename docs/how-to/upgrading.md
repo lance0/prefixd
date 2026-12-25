@@ -5113,10 +5113,8 @@ bundled Prometheus alert rules:
   0.90.0 remains the Compose pin; GoBGP and PostgreSQL stay as they are. Keep
   the POP, `mode` and speaker target as they are.
 
-**Still on 0.30.0?** Follow the [upgrade checklist](#upgrade-checklist) and
-[v0.30.0 → 0.31.0](#v0300--0310) instead. A direct upgrade from 0.30.0 to
-0.31.1 still applies migrations 029 to 039 once and requires the coordinated
-stop and verified backup.
+**Still on 0.30.0?** Follow [v0.30.0 → 0.31.1](#v0300--0311) instead. It applies
+migrations 029 to 039 once and requires the coordinated stop and verified backup.
 
 #### Before the 0.31.1 upgrade
 
@@ -5273,6 +5271,15 @@ For GoBGP, use `prefixd-gobgp` instead of `prefixd-rustbgpd`. Record the
 matching `prefixdctl`. On bare metal, reinstall the 0.31.0 binaries and
 restart `prefixd`.
 
+### v0.30.0 → 0.31.1
+
+Go directly to 0.31.1; there is no need to install 0.31.0 first. Follow
+[v0.30.0 → 0.31.0](#v0300--0310) with the 0.31.1 images and binaries. Also do
+what is listed [before](#before-the-0311-upgrade) and
+[after](#after-the-0311-upgrade) the 0.31.1 upgrade, with 0.30.0 as the running
+release. Migrations 029 to 039 are one-way: going back to 0.30.0 needs the final
+backup.
+
 ### v0.30.0 → 0.31.0
 
 Follow the [upgrade checklist](#upgrade-checklist) in order; it links to every
@@ -5282,11 +5289,6 @@ back needs the final backup. rustbgpd v0.88.0 remains the minimum. Compose now
 pins v0.90.0: [move the speaker](#move-rustbgpd-to-0900) afterward, as a
 separate step.
 See [changes in 0.31.0](#changes-in-0310) for the details by topic.
-
-You can go directly to 0.31.1 with the same steps and the 0.31.1 images. Then
-also do what is listed [before](#before-the-0311-upgrade) and
-[after](#after-the-0311-upgrade) the 0.31.1 upgrade, with 0.30.0 as the running
-release.
 
 ### v0.29.1 → 0.30.0
 
