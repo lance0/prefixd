@@ -2307,9 +2307,25 @@ async fn both_writes_fail_in_one_step_marks_both_unconfirmed() {
 
     pass(60 * SEC).await;
     repo.fail_operations_writes.store(true, SeqCst);
+    let logs = crate::test_support::CapturedLogs::default();
+    let guard = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
     let res = rig.try_step(speaker_degraded(&rig.state)).await;
+    drop(guard);
     assert!(res.is_err());
     assert!(rig.evaluator.write_error_logged);
+    let text = logs.text();
+    for kind in ["kind=controller", "kind=detector"] {
+        let lines = text
+            .lines()
+            .filter(|line| line.contains("operations incident write failed") && line.contains(kind))
+            .count();
+        assert_eq!(lines, 1, "{kind}: {text}");
+    }
     assert!(rig.evaluator.controller.last_reread.is_none());
     assert!(rig.evaluator.detector.last_reread.is_none());
     assert!(rig.open_all().await.is_empty());

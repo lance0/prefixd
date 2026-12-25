@@ -1662,6 +1662,7 @@ lines carry no `operation`, `phase` or
 - `detector unban storage access failed`
 - `API token lookup failed`
 - `operations incident evaluation failed`
+- `operations incident write failed` (also carries `kind`)
 
 `prefixdctl tokens verify` reports the same text. Update alerts that match the
 SQLx text. A filter on `database work timed out before commit` now also

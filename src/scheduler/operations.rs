@@ -833,19 +833,16 @@ impl IncidentEvaluator {
         let mut write_error: Option<PrefixdError> = None;
         let mut detector_evidence: Option<Evidence> = None;
         for kind in OperationsIncidentKind::ALL {
-            let step_now = if kind == OperationsIncidentKind::Detector {
+            if kind == OperationsIncidentKind::Detector {
                 // Read the watches right before the detector class acts (after
                 // any controller write finishes), so a reset or removed watch
                 // during a slow controller write cannot open a detector page
                 // from an older read.
                 detector_evidence = state.detector_watches.evidence(&state.fence, epoch);
                 self.judge_detectors(detector_evidence.as_ref(), &mut signals);
-                Instant::now()
-            } else {
-                // Re-anchor after `read_open` so the database wait does not
-                // count as health.
-                Instant::now()
-            };
+            }
+            // Taken after the database waits above, which must not count as health.
+            let step_now = Instant::now();
             let action = self.decide_kind(kind, &signals, step_now, recovery_hold);
             let written = match action {
                 IncidentAction::None => Ok(()),
