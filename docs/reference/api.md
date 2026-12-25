@@ -835,7 +835,11 @@ For UDP/TCP events without destination ports, a police playbook produces a
 protocol-only match. Service `allowed_ports` never supplies missing attack
 ports. A UDP/TCP detector discard without destination ports is refused with
 `422` and guardrail reason `DestinationPortsRequired`, including a detector
-request that would extend an existing protocol-only discard. Explicit
+request that would extend an existing protocol-only discard. An `unknown` ban
+without destination ports is refused the same way when it would extend an
+operator's discard of all traffic to the victim; that rule keeps its deadline.
+A playbook with a `discard` step for `unknown` still creates such a rule from a
+portless ban, and later bans extend the rule it created. Explicit
 multi-rule matches retain their own selectors. See
 [allowed ports](configuration.md#allowed-ports) for collateral effects and
 the explicit-port intersection.
@@ -7144,7 +7148,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `prefix_match_requires_ports` | 422 | Prefix rule lacks a required protocol/port match |
 | `prefix_blackhole_not_allowed` | 422 | Prefix event selected a blackhole action |
 | `no_allowed_ports` | 422 | No allowed ports for the service |
-| `destination_ports_required` | 422 | UDP/TCP discard requires destination ports |
+| `destination_ports_required` | 422 | A detector discard of a whole UDP or TCP protocol, or a ban that would extend an operator's discard of all traffic |
 | `blackhole_disabled` | 422 | Blackhole mitigation is disabled |
 | `invalid_blackhole` | 422 | Blackhole request is refused |
 | `blackhole_source_not_allowed` | 422 | Source is not blackhole-allowlisted |

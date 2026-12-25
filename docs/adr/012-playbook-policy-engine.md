@@ -128,3 +128,20 @@ including lists above the current `max_ports`, keep their original scopes,
 rates and withdrawal intent until withdrawn or expired. No migration is needed,
 and this amendment claims no new router or FRR live qualification; the
 existing per-component limits still govern the configured `max_ports`.
+
+## Amendment: discards of all traffic
+
+Amended 2026-12-25. This extends the amendment for events without destination
+ports.
+
+A `discard` that matches the victim and nothing else, not even a protocol, is
+wider than the UDP and TCP discards above. A detector ban does not prolong one
+that an operator made. A portless `unknown` ban for that host is refused with
+`destination_ports_required` before storage, whatever its playbook's action,
+and the operator's rule keeps its deadline. Renewal never moves such a rule. A
+rule without a readable policy decision counts as an operator's.
+
+A playbook with a `discard` step for `unknown` still creates that rule from a
+portless ban, and later bans and renewals extend the rule it created. The
+operator chose that response by writing the playbook, and refusing only the
+extension would drop the rule at its TTL while the attack goes on.

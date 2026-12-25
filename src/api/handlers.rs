@@ -4560,7 +4560,7 @@ async fn rule_owner(
 
 /// Whether a detector may extend this live rule.
 fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Result<()> {
-    crate::guardrails::check_detector_discard_scope(owner.action_type, &owner.match_criteria)?;
+    crate::guardrails::check_detector_extension_scope(owner)?;
     // Extending a simulation in enforced mode would leave the attack unmitigated.
     if owner.is_dry_run_origin() && !state.is_dry_run() {
         return Err(PrefixdError::conflict(
