@@ -23,8 +23,10 @@ and [FRR](router-test-frr.md) sheets use the same [blank result form](router-tes
 | Drop, rate limit, blackhole, unban, expiry and restarts, IPv4 and IPv6 | iBGP, several routers, other Junos releases |
 | At most 10.5 Mbit/s | Real attack rates |
 | Events sent with `curl` | A real detector on this exact path |
+| Marked upstream-blackhole router policy (control plane and router tables, Junos 25.4R1.12, speaker driven directly) | Forwarded packets, MX hardware, real providers; **prefixd cannot send marked routes yet** |
 
-The numbers are in the [test receipt](../reference/qualification/junos-end-to-end-2026-12-20.md).
+The numbers are in the [test receipt](../reference/qualification/junos-end-to-end-2026-12-20.md)
+and the [upstream-blackhole recipe receipt](../reference/qualification/upstream-blackhole-junos-2026-12-25.md).
 
 **prefixd cannot see whether the router kept a rule.** If the router drops or refuses
 one, prefixd still shows it as `active`. Always
@@ -574,6 +576,13 @@ pctl mitigations withdraw <id> --reason "test done"
 
 **If prefixd stops, a blackhole stays on the router**, unless you turn on
 [leased blackholes](../reference/configuration.md#leased-blackholes).
+
+For the router-side policy that translates internal provider markers into
+upstream blackhole communities, see the
+[guarded Junos upstream-blackhole recipe](../reference/vendors.md#juniper-junos--guarded-upstream-blackhole-recipe)
+and its [dated lab receipt](../reference/qualification/upstream-blackhole-junos-2026-12-25.md).
+**prefixd cannot send marked routes yet**; that recipe covers the router side
+only.
 
 ## Take it out again
 
