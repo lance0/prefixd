@@ -1243,6 +1243,9 @@ impl Settings {
         if self.quotas.max_active_prefix_per_customer == 0 {
             errors.push("quotas.max_active_prefix_per_customer must be nonzero".to_string());
         }
+        if self.timers.reconciliation_interval_seconds == 0 {
+            errors.push("timers.reconciliation_interval_seconds must be nonzero".to_string());
+        }
         let flowspec_ttl_cap = self.timers.max_ttl_seconds;
         if self.timers.unban_hold_seconds > flowspec_ttl_cap {
             errors.push(format!(
