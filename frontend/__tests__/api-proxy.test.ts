@@ -359,6 +359,8 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
         sockets.delete(socket)
         resolve()
       })
+      // Reads and drops the request: with unread bytes, a graceful disconnect might not end in "close".
+      socket.resume()
       closed.push(promise)
       accepted.push(socket)
       acceptWaiters.splice(0).forEach((wake) => wake())
