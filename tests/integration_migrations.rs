@@ -1737,6 +1737,7 @@ async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
                 "unban_hold_requested_until",
                 "deferred_unban_",
                 "policy_decision",
+                "upstreams",
             ][..],
         ),
         (
@@ -2024,7 +2025,7 @@ async fn migration_040_renames_the_hold_and_changes_no_row() {
     let stored = async |hold: &str| -> serde_json::Value {
         let sql = format!(
             "SELECT jsonb_build_array(
-                 (SELECT jsonb_agg(to_jsonb(m) - '{hold}' || jsonb_build_object('hold', m.{hold})
+                 (SELECT jsonb_agg(to_jsonb(m) - '{hold}' - 'upstreams' || jsonb_build_object('hold', m.{hold})
                       ORDER BY mitigation_id) FROM mitigations m),
                  (SELECT jsonb_agg(to_jsonb(w) ORDER BY operation_id) FROM withdrawal_requests w),
                  (SELECT jsonb_agg(to_jsonb(e) - '{{customer_id,sent_bps,sent_pps}}'::text[]
@@ -2390,5 +2391,97 @@ async fn migration_044_replaces_the_index_of_sent_attacks() {
             "autovacuum_vacuum_insert_scale_factor=0",
             "autovacuum_vacuum_insert_threshold=10000"
         ]
+    );
+}
+
+/// A filled database at the schema before 045. Live and pending rules stay as
+/// they are and local, and a second run changes nothing.
+#[tokio::test]
+async fn migration_045_leaves_live_and_pending_rules_local() {
+    use prefixd::db::RepositoryTrait;
+
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    let index = MIGRATIONS
+        .iter()
+        .position(|(version, _, _)| *version == 45)
+        .unwrap();
+    initialize_at(&pool, MIGRATIONS[index - 1].0).await;
+    sqlx::raw_sql(
+        r#"INSERT INTO mitigations (mitigation_id, scope_hash, pop, victim_ip, vector, match_json,
+               action_type, action_params_json, status, created_at, updated_at, expires_at,
+               triggering_event_id, last_event_id, reason, origin_mode)
+         SELECT ('00000000-0000-4000-8000-0000000000' || host)::uuid, 'scope-' || host, 'pop-a',
+               '203.0.113.' || host, 'unknown',
+               '{"dst_prefix":"203.0.113.' || host || '/32","protocol":null,"dst_ports":[]}',
+               action, CASE action WHEN 'blackhole' THEN
+                   '{"blackhole":{"prefix":"203.0.113.' || host || '/32","next_hop":"192.0.2.66",'
+                   '"communities":[4294902426],"large_communities":[[64500,1,1]],"owner":"o"}}'
+                   ELSE '{}' END,
+               'active', now(), now(), now() + interval '10 minutes', gen_random_uuid(),
+               gen_random_uuid(), 'test', 'enforced'
+         FROM (VALUES (10, 'blackhole'), (11, 'blackhole'), (12, 'discard')) AS rows(host, action);
+         INSERT INTO withdrawal_requests (operation_id, mitigation_id, pop, nlri_hash, rule_kind,
+               rule_json, mitigation_updated_at, terminal_status, actor_type, actor, reason,
+               requested_at)
+         SELECT gen_random_uuid(), mitigation_id, pop, 'hash', 'blackhole',
+               action_params_json::jsonb->>'blackhole', updated_at, 'withdrawn', 'operator',
+               'alice', 'review', now()
+         FROM mitigations WHERE victim_ip = '203.0.113.11';
+         INSERT INTO observed_rules (observation_id, pop, event_id, source, victim_ip, vector,
+               observed_at, playbook, playbook_hash, scope_hash, ttl_seconds, unban_hold_seconds,
+               result, effect, event_outcome, event_mitigation_ids)
+         SELECT gen_random_uuid(), 'pop-a', gen_random_uuid(), 'fastnetmon', '203.0.113.10',
+               'udp_flood', now(), 'p', 'h', '', 60, 0, 'would_apply', effect, 'mitigated', '{}'
+         FROM unnest(ARRAY['create', 'extend', NULL]) AS effect;"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed rules before 045");
+    let stored = "SELECT jsonb_build_array(
+        (SELECT jsonb_agg(to_jsonb(m) - 'upstreams' ORDER BY mitigation_id) FROM mitigations m),
+        (SELECT jsonb_agg(to_jsonb(w) ORDER BY operation_id) FROM withdrawal_requests w),
+        (SELECT jsonb_agg(to_jsonb(o) ORDER BY sequence) FROM observed_rules o))";
+    let before: serde_json::Value = sqlx::query_scalar(stored).fetch_one(&pool).await.unwrap();
+    let observe = "INSERT INTO observed_rules OVERRIDING USER VALUE
+        SELECT (jsonb_populate_record(o, jsonb_build_object('observation_id', gen_random_uuid(),
+            'effect', $1::text))).* FROM observed_rules o ORDER BY sequence LIMIT 1";
+    // Control: the earlier schema does not know the effect.
+    assert!(
+        sqlx::query(observe)
+            .bind("covered")
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+
+    let migrated = prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("migrate a database before 045");
+    let (_, name, sql) = MIGRATIONS[index];
+    assert_eq!(recorded(&pool).await[index].1, name);
+    sqlx::raw_sql(sql).execute(&pool).await.expect("replay 045");
+    let after: serde_json::Value = sqlx::query_scalar(stored).fetch_one(&pool).await.unwrap();
+    assert_eq!(after, before);
+
+    let repo = prefixd::db::Repository::new(migrated);
+    let live = repo.active_mitigations_for_pop("pop-a").await.unwrap();
+    assert_eq!(live.len(), 3);
+    assert!(live.iter().all(|rule| rule.upstreams.is_none()));
+    assert_eq!(repo.pending_withdrawals(None).await.unwrap().len(), 1);
+
+    sqlx::query(observe)
+        .bind("covered")
+        .execute(&pool)
+        .await
+        .expect("the new effect");
+    let refused = sqlx::query(observe)
+        .bind("other")
+        .execute(&pool)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused.as_database_error().unwrap().constraint(),
+        Some("observed_rules_effect_check")
     );
 }

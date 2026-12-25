@@ -1188,6 +1188,9 @@ impl Playbooks {
         for warning in self.inventory_warnings(inventory) {
             tracing::warn!(%warning, "playbook names an unknown customer or service");
         }
+        for warning in settings.blackhole.inventory_warnings(inventory) {
+            tracing::warn!(%warning, "transit provider prefix is outside the inventory");
+        }
         for warning in self.prefix_scope_warnings(&settings.guardrails) {
             tracing::warn!(%warning, "prefix playbook is unreachable");
         }

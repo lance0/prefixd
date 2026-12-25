@@ -33,6 +33,26 @@ Unban and operator withdrawal continue to work. See [Changing a customer
 ID](../reference/configuration.md#changing-a-customer-id) for the same lifecycle
 for single addresses.
 
+## Transit providers and migration 045
+
+Migration 045 prepares blackholes that go to selected transit providers. It adds
+the column `upstreams` to `mitigations` and allows one more value in
+`observed_rules.effect`. Existing rules, pending withdrawals and observed rules do
+not change, and every blackhole stays local: no request can use providers yet. See
+[transit providers](../reference/configuration.md#transit-providers).
+
+The migration rewrites no rows, but it reads `mitigations` and `observed_rules`
+once to check the new constraints. It holds an `ACCESS EXCLUSIVE` lock on each
+table until it commits, so every read and write of them waits. It takes the locks
+under the usual [lock wait limit](#postgresql-migrations-029-to-039).
+
+It is one-way and runs in the same upgrade as migrations 040 to 044, so the database
+ends at schema 45. An older binary refuses that schema. Stop all controllers that
+share the database, verify a backup and upgrade them together; follow the stop,
+backup and restore steps of
+[migration 041](#separate-detector-incidents-and-migration-041). To go back,
+restore the backup.
+
 ## Length limits for customer IDs and the POP
 
 Before upgrading, run the new controller's `prefixd --check`. It refuses a
@@ -68,8 +88,8 @@ function needs PostgreSQL 16, so prefixd now
 [refuses to start on an older server](#postgresql-16-minimum) before it applies any
 migration.
 
-It runs in the same one-way upgrade as migrations 040, 041, 042 and 044, so the
-database ends at schema 44. Follow the stop, backup and restore steps of
+It runs in the same one-way upgrade as migrations 040 to 045, so the
+database ends at schema 45. Follow the stop, backup and restore steps of
 [migration 041](#separate-detector-incidents-and-migration-041).
 
 ## Attacks sent by customers and migration 042
@@ -99,7 +119,7 @@ instead of after a fifth of the table. Without that, the list can answer `503` w
 the table is not in memory. This replaces your own `autovacuum_vacuum_insert_*` values
 on `events`; a very busy installation can raise the threshold again after the upgrade.
 
-Both apply in the same one-way upgrade as migrations 040 to 044; follow the stop,
+Both apply in the same one-way upgrade as migrations 040 to 045; follow the stop,
 backup and restore steps of
 [migration 041](#separate-detector-incidents-and-migration-041).
 
@@ -136,12 +156,13 @@ NULL`. It runs in one transaction under the usual
 writes of this small table (30 days of resolved incidents) wait until the
 migration commits.
 
-Migrations 040 to 044 apply in the same controller start, so one upgrade carries
-them all, with [042 and 044](#attacks-sent-by-customers-and-migration-042) and
-[043](#address-lookups-and-migration-043):
+Migrations 040 to 045 apply in the same controller start, so one upgrade carries
+them all, with [042 and 044](#attacks-sent-by-customers-and-migration-042),
+[043](#address-lookups-and-migration-043) and
+[045](#transit-providers-and-migration-045):
 
 - **Stop all controllers together.** The migrations are one-way and move the
-  database to schema 44; older binaries refuse schema 44. Stop the active
+  database to schema 45; older binaries refuse schema 45. Stop the active
   controller and every standby that shares the database, take and verify a
   backup at schema 39, and upgrade them all. Do not run mixed versions.
 - **Count the stop against live rules.** Leased rules end when their lease does.
@@ -191,7 +212,7 @@ Migration 040 renames the column `mitigations.unban_hold_until` to
 `ACCESS EXCLUSIVE` lock on `mitigations` under the usual
 [lock wait limit](#postgresql-migrations-029-to-039).
 
-Migration 040 applies in the same one-way upgrade as migrations 041 to 044;
+Migration 040 applies in the same one-way upgrade as migrations 041 to 045;
 follow the stop, backup and restore steps of
 [migration 041](#separate-detector-incidents-and-migration-041).
 
@@ -315,7 +336,7 @@ name.
 To go back to the old layout only, restore the old `docker-compose.yml` and
 override files, and set `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` in `.env`
 to the new images: the old file starts 0.31.1 without them, and that controller
-refuses a database at schema 44. To go back to the old release as well, also
+refuses a database at schema 45. To go back to the old release as well, also
 restore the database backup from schema 39 as described under
 [migration 041](#separate-detector-incidents-and-migration-041) before the
 controller starts.

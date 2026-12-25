@@ -1531,6 +1531,7 @@ blackhole:
 | `detector_sources` | `[]` | Sources matching `^[a-z0-9][a-z0-9_-]{0,63}$`, matched exactly against an event's bound `source`. An HMAC webhook adapter named here must map `fields.source_id` |
 | `leased` | `false` | Startup refuses `true` if the controller cannot list the owner's leases, and refuses `false` while leased blackholes are active or awaiting withdrawal |
 | `lease_seconds` | `60` | `5..=3600`, validated even while `leased` is false. Every leased add and renewal uses it |
+| `upstreams` | `[]` | See [transit providers](#transit-providers). No request can use them yet |
 
 prefixd validates every key at load, even when `enabled` is false, and
 unknown keys in `blackhole` fail configuration loading. Scope routes in the
@@ -1591,6 +1592,56 @@ admissions cannot exceed them. FlowSpec active quotas do not apply to
 blackholes, and blackholes do not consume FlowSpec slots. The shared
 `max_new_per_minute` still applies. A quota rejection names `blackhole_pop`
 or `blackhole_global`.
+
+#### Transit providers
+
+`upstreams` describes the transit providers that accept blackholes through your
+edge router
+([ADR 029](../adr/029-upstream-blackholing.md#amendment-2026-12-25-edge-router-first-and-selected-providers)).
+
+**This release only reads and checks the list. No API request, playbook or
+detector can send a blackhole to a provider yet, and every blackhole stays
+local.** Leave the list empty in production until a release adds the request.
+
+```yaml
+blackhole:
+  enabled: true
+  leased: true
+  next_hop_ipv4: 192.0.2.66
+  upstreams:
+    - name: transit-a
+      marker: "64500:900:1"
+      prefixes: ["203.0.113.0/24"]
+      edge_routers: ["198.51.100.9"]
+      tested_ipv4: 2026-12-20
+```
+
+| Key | Meaning | Refused |
+| --- | --- | --- |
+| `name` | The provider's name in requests and answers | Empty, longer than 64 bytes, with surrounding spaces or control characters, or used twice |
+| `marker` | Internal large community (`global:local1:local2`) that the edge router matches to pass the route to this provider | Used twice, or also in `large_communities` |
+| `prefixes` | Networks for which the provider agreed to accept blackholes | An empty list, a network twice, one with host bits set (`203.0.113.7/24`) or an IPv4-mapped one |
+| `edge_routers` | Speaker peers that carry the route to this provider, not the provider's own addresses | An empty list, an address twice or an IPv4-mapped one |
+| `tested_ipv4`, `tested_ipv6` | Date of the last practice test for each family. Leave it out if there was none | Not a date. Write `YYYY-MM-DD` |
+
+A nonempty list also needs `enabled: true`, `leased: true` and a speaker with the
+injection lease (rustbgpd). `large_communities` and all markers together can have
+at most 32 entries. Startup, reload and `prefixd --check` refuse all of this. Errors
+name the provider, never its marker.
+
+A provider prefix can be an aggregate whose parts belong to several customers. If it
+overlaps no inventory prefix and no asset address, startup, reload and
+`prefixd --check` warn with the provider and the prefix. They do not refuse it, so a
+provider prefix left behind by a removed customer never blocks a reload or the next
+start.
+
+Startup also reads the active blackholes of its POP and those awaiting
+withdrawal. It refuses, naming the rows, when one of them carries a configured
+marker without having been made for this provider, for example after a value moved
+from `large_communities` to `marker`. This check runs at startup only: it does not
+repeat when a standby takes over, and `--check` cannot do it, because it does not
+open the database. Never reuse the marker of a removed provider: a router may
+still have its policy.
 
 #### Blackhole steps
 
@@ -3111,7 +3162,8 @@ exits 0. It also prints one `open attacks:` line per source with the effective
 [setting and ages](#open-attacks). The playbook warnings startup logs are printed to stderr too: for
 unreachable `scope: prefix` playbooks, steps after the first that are not
 executed, `discard` or `blackhole` playbooks without any constraint or for
-`vector: unknown`, and customers or services missing from the inventory. They do
+`vector: unknown`, and customers or services missing from the inventory. So are
+[transit provider](#transit-providers) prefixes outside the inventory. They do
 not change the exit code. Errors use startup's redacted
 text, so a secret is never echoed. A
 command-line usage error, such as `--check` combined with
@@ -3126,6 +3178,8 @@ output:
 - blackhole, VPN scope and injection-lease support checks against the speaker;
 - scrubber readiness probes and outstanding diversions;
 - the database connection, registration, fencing and migrations;
+- `blackhole.upstreams` markers against active blackholes and blackholes
+  awaiting withdrawal;
 - binding the HTTP listen address.
 
 A passing check therefore does not promise that startup succeeds, only that it

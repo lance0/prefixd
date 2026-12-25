@@ -242,6 +242,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         "outgoing_report_index",
         include_str!("../../migrations/044_outgoing_report_index.sql"),
     ),
+    (
+        45,
+        "provider_blackholes",
+        include_str!("../../migrations/045_provider_blackholes.sql"),
+    ),
 ];
 
 /// The highest version this binary knows. A database recording a higher

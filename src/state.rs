@@ -1269,6 +1269,66 @@ mod tests {
         assert!(state.inventory.read().await.customers.is_empty());
     }
 
+    /// Removing the customer behind a provider prefix succeeds and warns, and
+    /// the controller can start again with the same files.
+    #[tokio::test]
+    async fn reload_warns_about_a_provider_prefix_outside_the_inventory() {
+        let (dir, mut state) = reload_state();
+        Arc::get_mut(&mut state).unwrap().settings.blackhole = crate::config::parse_yaml(
+            "{enabled: true, leased: true, next_hop_ipv4: 192.0.2.66, upstreams: [\
+               {name: transit-a, marker: '64500:900:1', edge_routers: [198.51.100.9],\
+                prefixes: [203.0.113.0/24]}]}",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_saphyr::to_string(&state.settings).unwrap(),
+        )
+        .unwrap();
+        let logs = crate::test_support::CapturedLogs::default();
+        let _guard = crate::test_support::capture(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(logs.clone())
+                .finish(),
+        );
+        let expected =
+            "provider transit-a: prefix 203.0.113.0/24 overlaps no inventory prefix or asset";
+        for (inventory, count) in [
+            (
+                "customers:\n  - {customer_id: a, name: A, prefixes: [203.0.113.0/28, 198.51.100.0/24]}\n",
+                0,
+            ),
+            (
+                "customers:\n  - {customer_id: a, name: A, prefixes: [198.51.100.0/24]}\n",
+                1,
+            ),
+        ] {
+            std::fs::write(dir.path().join("inventory.yaml"), inventory).unwrap();
+            state.reload_config().await.unwrap();
+            assert_eq!(logs.text().matches(expected).count(), count, "{inventory}");
+        }
+        assert!(!logs.text().contains("64500:900:1"));
+        crate::config::AppConfig::load(dir.path()).unwrap();
+
+        // A backend without the lease is refused here, not only at the next start.
+        let file = dir.path().join("prefixd.yaml");
+        let mut settings = state.settings.clone();
+        settings.bgp.mode = crate::config::BgpMode::Gobgp;
+        settings.bgp.gobgp_grpc = "127.0.0.1:50051".into();
+        std::fs::write(&file, serde_saphyr::to_string(&settings).unwrap()).unwrap();
+        let lease = "blackhole.upstreams requires the rustbgpd injection lease";
+        match state.reload_config().await.unwrap_err() {
+            crate::ReloadError::Invalid { file, detail } => {
+                assert_eq!(file, "prefixd.yaml");
+                assert!(detail.contains(lease), "{detail}");
+            }
+            other => panic!("expected invalid settings, got {other}"),
+        }
+        let error = crate::config::Settings::load(&file).unwrap_err();
+        assert!(error.to_string().contains(lease), "{error}");
+    }
+
     #[tokio::test]
     async fn stale_running_revision_is_refused_even_when_the_file_matches() {
         let (_dir, state) = reload_state();

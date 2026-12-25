@@ -3,8 +3,8 @@
 ## Status
 
 Accepted 2026-10-24, with the decisions recorded below. Proposed
-2026-10-20. Design only; upstream profiles and the API fields described below
-are not implemented. Extends [ADR 027](027-blackhole-mitigations.md).
+2026-10-20. Only the configuration list and storage of the 2026-12-25 amendment
+are implemented; no request can create an upstream blackhole yet. Extends [ADR 027](027-blackhole-mitigations.md).
 The existing unleased local blackhole opt-in remains as documented there.
 This design requires owner-scoped leased injection for every enforced
 upstream blackhole, including manual actions, before it can ship.
@@ -334,7 +334,8 @@ router, so the attack stops before it fills the link. prefixd makes one route wi
 internal large-community marker per provider; the edge router drops traffic locally and
 passes it only to marked providers. An upstream route lasts at most one hour and is offline
 for everyone through those providers. prefixd sees only that it reached the edge router.
-Design only; no upstream code is implemented.
+The configuration list and its storage exist; no request can create an upstream blackhole
+yet.
 
 For example, `203.0.113.20` for Transit A and B is one route to `198.51.100.9` with both markers.
 
@@ -406,14 +407,17 @@ recipe must show none after import. If import policy cannot, FRR is unsupported 
 | --- | --- |
 | `name` | Unique nonempty name; rows and responses select by name |
 | `marker` | Unique large community, not in `blackhole.large_communities`; internal |
-| `prefixes` | Nonempty unique agreed CIDRs; victim must lie in each selected provider's prefixes |
+| `prefixes` | Nonempty unique agreed CIDRs, aggregates included; victim must lie in each selected provider's prefixes and be owned in inventory at create |
 | `edge_routers` | Nonempty unique speaker-peer addresses, not provider addresses |
 | `tested_ipv4`, `tested_ipv6` | Optional dates; absent = never tested; families independent |
 
-Empty `upstreams` is off. Entries require `enabled`, `leased`, speaker lease capability and
-inventory at load and `--check`, no unleased fallback; `blackhole` stays restart-only.
+Empty `upstreams` is off. Entries require `enabled`, `leased` and speaker lease capability at
+load and `--check`, no unleased fallback; `blackhole` stays restart-only.
 Refuse invalid/duplicate name or marker, marker in `blackhole.large_communities`,
-missing/duplicate routers or prefixes, prefix outside inventory, or over 32 configured plus selected markers.
+missing/duplicate routers or prefixes, or over 32 `large_communities` plus configured markers.
+A prefix that overlaps no inventory prefix or asset only warns, at startup, reload and
+`--check`: inventory reloads without a restart, so a refusal would keep the next start down
+after a customer is removed. Create checks ownership.
 
 A new migration adds `mitigations.upstreams JSONB` with a blackhole-only CHECK and extends
 `observed_rules.effect` CHECK with `covered`; no table or index. NULL is local. The row
@@ -422,7 +426,7 @@ warnings:
 
 ```json
 {"providers":[{"name":"transit-a","marker":"64500:900:1"}],
- "earlier_large_communities":[["65000:1"]],
+ "earlier_large_communities":[["64500:1:1"]],
  "withdrawn_not_established":[{"provider":"transit-a","router":"198.51.100.9"}]}
 ```
 
@@ -432,8 +436,9 @@ Every mitigation read selects `upstreams`; an omitted column is an error, never 
 terminal leftover matches the row's prefix, next hop, owner and standard communities, and
 large communities equal final or earlier set; orphan cleanup and startup use it. Startup
 also reads live rows and pending withdrawals and refuses, naming rows, if a configured
-marker is on a row without that provider name. `--check` sees no database; never reuse a
-removed provider's marker, since a router may keep its policy.
+marker is on a row that does not record it for that provider name. The check does not repeat
+at takeover, where a refusal would leave the network unprotected. `--check` sees no database;
+never reuse a removed provider's marker, since a router may keep its policy.
 
 Config changes never rewrite rows. A provider gone from config or whose stored marker differs
 shows unknown with a warning; withdraw the whole rule to remove it. That migration is one-way:

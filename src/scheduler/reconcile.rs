@@ -8,8 +8,7 @@ use crate::bgp::{AddAuth, FlowSpecAnnouncer, RetryPolicy};
 use crate::correlation::CorrelationEngine;
 use crate::db::RepositoryTrait;
 use crate::domain::{
-    ActionType, FlowSpecRule, Mitigation, MitigationRoute, MitigationStatus, WithdrawalRequest,
-    ownership_key,
+    ActionType, FlowSpecRule, Mitigation, MitigationRoute, WithdrawalRequest, ownership_key,
 };
 use crate::fence::Turn;
 use crate::state::{AppState, ConfigVersion};
@@ -2267,16 +2266,7 @@ impl ReconciliationLoop {
             .list_mitigations_by_ip(&route.prefix().addr().to_string(), 100)
             .await?;
         let Some(row) = history.into_iter().find(|row| {
-            row.action_type == ActionType::Blackhole
-                && matches!(
-                    row.status,
-                    MitigationStatus::Withdrawn | MitigationStatus::Expired
-                )
-                && !row.is_dry_run_origin()
-                && pop.is_none_or(|pop| row.pop == pop)
-                // The frozen route includes the recorded owner.
-                && crate::domain::blackhole_rule(row)
-                    .is_ok_and(|rule| rule.route().is_ok_and(|frozen| frozen == *route))
+            pop.is_none_or(|pop| row.pop == pop) && crate::domain::is_terminal_leftover(row, route)
         }) else {
             return Ok(false);
         };
@@ -2304,11 +2294,10 @@ impl ReconciliationLoop {
             .iter()
             .map(|community| format!("{}:{}", community >> 16, community & 0xFFFF))
             .collect();
-        let large_communities: Vec<String> = route
-            .large_communities()
-            .iter()
-            .map(|[global, first, second]| format!("{global}:{first}:{second}"))
-            .collect();
+        let large_communities = crate::domain::public_large_communities(
+            route.large_communities(),
+            row.upstreams.as_ref(),
+        );
         let audit = crate::observability::AuditEntry::new(
             crate::observability::ActorType::System,
             Some("reconciler".into()),
@@ -2391,7 +2380,7 @@ mod tests {
         db::{MockRepository, postgres_server::EVENT_WAIT},
         domain::{
             ActionParams, ActionType, AttackVector, FlowSpecAction, MatchCriteria, Mitigation,
-            MitigationIntent, execute_withdrawal, request_withdrawal,
+            MitigationIntent, MitigationStatus, execute_withdrawal, request_withdrawal,
         },
         error::{PrefixdError, Result},
         test_support::{CapturedLogs, capture},
@@ -6545,6 +6534,68 @@ mod tests {
         reconciler.reconcile().await.unwrap();
         assert_eq!(speaker.deletes.load(SeqCst), 1);
         assert_eq!(speaker.key_reads.load(SeqCst), 1);
+    }
+
+    /// A late add can bring back the communities a route had before a change.
+    #[tokio::test]
+    async fn orphan_cleanup_deletes_a_route_with_earlier_large_communities() {
+        let _metrics_guard = RECONCILIATION_TEST_LOCK.lock().await;
+        const LOCAL: [u32; 3] = [64500, 1, 1];
+        const MARKER: [u32; 3] = [64500, 900, 1];
+        let repo = Arc::new(MockRepository::new());
+        let speaker = Arc::new(FaultyBlackholes::default());
+        let mut routes = Vec::new();
+        for (ip, earlier) in [
+            (
+                "192.0.2.1",
+                vec![vec![crate::domain::LargeCommunity(LOCAL)]],
+            ),
+            // Control: this row never had the route found on the speaker.
+            ("192.0.2.2", vec![]),
+        ] {
+            let mut row = blackhole_row(ip);
+            row.status = MitigationStatus::Withdrawn;
+            let rule = row.action_params.blackhole.as_mut().unwrap();
+            rule.large_communities = vec![LOCAL];
+            let leftover = rule.route().unwrap();
+            rule.large_communities.push(MARKER);
+            row.upstreams = Some(crate::domain::UpstreamIntent {
+                providers: vec![crate::domain::UpstreamProvider {
+                    name: "transit-a".into(),
+                    marker: crate::domain::LargeCommunity(MARKER),
+                }],
+                earlier_large_communities: earlier,
+                withdrawn_not_established: vec![],
+            });
+            repo.insert_mitigation(&row).await.unwrap();
+            speaker
+                .inner
+                .announce_blackhole(&leftover, crate::fence::fixture::auth())
+                .await
+                .unwrap();
+            routes.push((row, leftover));
+        }
+        let reconciler = blackhole_reconciler(repo.clone(), speaker.clone(), live_config(), false);
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.routes().await, [routes[1].1.clone()]);
+        assert_eq!(speaker.deletes.load(SeqCst), 1);
+
+        // The final route, marker included, is deleted too. The audit log is an
+        // API answer, so its entry leaves the marker out.
+        let (row, _) = &routes[1];
+        speaker
+            .inner
+            .announce_blackhole(&frozen(row), crate::fence::fixture::auth())
+            .await
+            .unwrap();
+        reconciler.reconcile().await.unwrap();
+        assert_eq!(speaker.routes().await, []);
+        let audits = audits_for(&repo, row).await;
+        assert_eq!(audits.len(), 1);
+        assert_eq!(
+            audits[0].details["large_communities"],
+            serde_json::json!(["64500:1:1"])
+        );
     }
 
     #[tokio::test]

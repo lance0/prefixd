@@ -56,7 +56,67 @@ pub async fn check_blackhole_startup(
             speaker.backend()
         )));
     }
-    Ok(())
+    check_upstream_markers(config, repo, &settings.pop).await
+}
+
+/// Refuse a configured provider marker on a route whose row does not record it
+/// for that provider (ADR 029): the edge router would send that blackhole to a
+/// provider nobody selected. Active rows are read before pending withdrawals,
+/// as in `read_ledger`. A simulation never had a route. An unreadable pending
+/// withdrawal is refused by `check_lease_startup`, because providers need the
+/// lease.
+async fn check_upstream_markers(
+    config: &BlackholeConfig,
+    repo: &dyn RepositoryTrait,
+    pop: &str,
+) -> Result<()> {
+    if config.upstreams.is_empty() {
+        return Ok(());
+    }
+    let active = repo.active_mitigations_for_pop(pop).await?;
+    let mut routes: Vec<_> = active
+        .iter()
+        .filter_map(|row| {
+            let rule = row.action_params.blackhole.clone()?;
+            Some((row.mitigation_id, rule, Some(row.clone())))
+        })
+        .collect();
+    for request in repo.pending_withdrawals(Some(pop)).await? {
+        if let Some(rule) = request.blackhole_rule() {
+            let row = repo.get_mitigation(request.mitigation_id).await?;
+            routes.push((request.mitigation_id, rule, row));
+        }
+    }
+    let mut conflicts = std::collections::BTreeSet::new();
+    for upstream in &config.upstreams {
+        let marker = crate::domain::LargeCommunity::try_from(upstream.marker.clone())
+            .map_err(|error| PrefixdError::Config(error.into()))?;
+        for (id, rule, row) in &routes {
+            let recorded =
+                row.as_ref()
+                    .and_then(|row| row.upstreams.as_ref())
+                    .is_some_and(|stored| {
+                        stored.providers.iter().any(|provider| {
+                            provider.name == upstream.name && provider.marker == marker
+                        })
+                    });
+            if rule.large_communities.contains(&marker.0)
+                && !recorded
+                && !row.as_ref().is_some_and(Mitigation::is_dry_run_origin)
+            {
+                conflicts.insert(format!("{id} (provider {})", upstream.name));
+            }
+        }
+    }
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    Err(PrefixdError::Config(format!(
+        "blackhole.upstreams: the marker of a provider is on active blackholes, or blackholes \
+         awaiting withdrawal, that do not record this provider: {}. Give the provider a marker that \
+         was never used, or start with the previous configuration until they are withdrawn",
+        conflicts.into_iter().collect::<Vec<_>>().join(", ")
+    )))
 }
 
 /// The POP's active blackhole and FlowSpec ledger intent, plus pending
@@ -165,9 +225,8 @@ fn readable(request: &crate::domain::WithdrawalRequest) -> Result<()> {
 /// together (rustbgpd ADR-0141 §7). A leased add past it is refused.
 pub const MAX_KEYS_PER_OWNER: u32 = 16_384;
 
-/// Whether `route` exactly matches the frozen route, owner included, of a
-/// terminal, enforced-origin blackhole row of `pop`: a route prefixd left
-/// behind, which reconciliation's orphan cleanup deletes. Same match as
+/// Whether a terminal blackhole row of `pop` left `route` behind, which
+/// reconciliation's orphan cleanup deletes. Same match as
 /// `ReconciliationLoop::withdraw_orphan`, over the newest 100 rows per victim.
 async fn is_terminal_leftover(
     repo: &dyn RepositoryTrait,
@@ -178,18 +237,7 @@ async fn is_terminal_leftover(
         .list_mitigations_by_ip(&route.prefix().addr().to_string(), 100)
         .await?
         .iter()
-        .any(|row| {
-            row.action_type == ActionType::Blackhole
-                && matches!(
-                    row.status,
-                    crate::domain::MitigationStatus::Withdrawn
-                        | crate::domain::MitigationStatus::Expired
-                )
-                && !row.is_dry_run_origin()
-                && row.pop == pop
-                && crate::domain::blackhole_rule(row)
-                    .is_ok_and(|rule| rule.route().is_ok_and(|frozen| frozen == *route))
-        }))
+        .any(|row| row.pop == pop && crate::domain::is_terminal_leftover(row, route)))
 }
 
 /// Lease refusals at startup (ADR 027, "Owner and lease"). Leased intent that
@@ -1780,6 +1828,212 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("rustbgpd injection lease"), "{error}");
+    }
+
+    /// A live blackhole whose route also carries `communities` and whose row
+    /// records `providers`.
+    fn marked_row(communities: &[[u32; 3]], providers: &[(&str, [u32; 3])]) -> Mitigation {
+        let mut intent = intent("203.0.113.10/32");
+        let mut rule =
+            BlackholeRule::from_config(&settings().blackhole, "203.0.113.10/32".parse().unwrap())
+                .unwrap();
+        rule.large_communities = communities.to_vec();
+        intent.action_params.blackhole = Some(rule);
+        let mut row = Mitigation::from_intent(intent, "203.0.113.10".into(), AttackVector::Unknown);
+        row.activate();
+        row.origin_mode = Some(OperationMode::Enforced);
+        row.upstreams = (!providers.is_empty()).then(|| crate::domain::UpstreamIntent {
+            providers: providers
+                .iter()
+                .map(|(name, marker)| crate::domain::UpstreamProvider {
+                    name: (*name).into(),
+                    marker: crate::domain::LargeCommunity(*marker),
+                })
+                .collect(),
+            earlier_large_communities: vec![],
+            withdrawn_not_established: vec![],
+        });
+        row
+    }
+
+    #[tokio::test]
+    async fn startup_refuses_a_provider_marker_on_a_row_without_that_provider() {
+        const A: [u32; 3] = [64500, 900, 1];
+        const B: [u32; 3] = [64500, 900, 2];
+        let mut config = settings();
+        config.blackhole.leased = true;
+        config.blackhole.upstreams = crate::config::parse_yaml(
+            "[{name: transit-a, marker: '64500:900:1', prefixes: [203.0.113.0/24], edge_routers: [198.51.100.9]},
+              {name: transit-b, marker: '64500:900:2', prefixes: [203.0.113.0/24], edge_routers: [198.51.100.9]}]",
+        )
+        .unwrap();
+        config.blackhole.validate().unwrap();
+        let speaker = crate::bgp::MockAnnouncer::new();
+        let mut simulated = marked_row(&[A], &[]);
+        simulated.origin_mode = Some(OperationMode::DryRun);
+        let mut elsewhere = marked_row(&[A], &[]);
+        elsewhere.pop = "pop-b".into();
+        for (case, row, conflict) in [
+            (
+                "local without a marker",
+                marked_row(&[[64500, 1, 1]], &[]),
+                None,
+            ),
+            (
+                "recorded",
+                marked_row(&[A, B], &[("transit-a", A), ("transit-b", B)]),
+                None,
+            ),
+            // The provider left the configuration or got another marker.
+            (
+                "other marker",
+                marked_row(&[[64500, 800, 1]], &[("transit-a", [64500, 800, 1])]),
+                None,
+            ),
+            ("simulation", simulated, None),
+            ("other POP", elsewhere, None),
+            ("local", marked_row(&[A], &[]), Some("transit-a")),
+            (
+                "other provider",
+                marked_row(&[A], &[("transit-c", A)]),
+                Some("transit-a"),
+            ),
+            (
+                "one of two",
+                marked_row(&[A, B], &[("transit-a", A)]),
+                Some("transit-b"),
+            ),
+            (
+                "swapped",
+                marked_row(&[A, B], &[("transit-a", B), ("transit-b", A)]),
+                Some("transit-a"),
+            ),
+        ] {
+            let repo = MockRepository::new();
+            repo.insert_safelist("192.0.2.0/24", "config", None)
+                .await
+                .unwrap();
+            repo.insert_mitigation(&row).await.unwrap();
+            let result = check_blackhole_startup(&config, &speaker, &repo).await;
+            let Some(provider) = conflict else {
+                result.unwrap_or_else(|error| panic!("{case}: {error}"));
+                continue;
+            };
+            let error = result.expect_err(case).to_string();
+            assert!(
+                error.contains(&format!("{} (provider {provider})", row.mitigation_id)),
+                "{case}: {error}"
+            );
+            assert!(!error.contains("64500"), "{case}: {error}");
+
+            // The pending withdrawal alone is enough: its row is no longer live.
+            crate::domain::request_withdrawal(
+                &repo,
+                &row,
+                false,
+                "operator",
+                "alice",
+                "over".into(),
+                true,
+                None,
+            )
+            .await
+            .unwrap();
+            let mut ended = row.clone();
+            ended.status = MitigationStatus::Withdrawn;
+            repo.update_mitigation(&ended).await.unwrap();
+            assert!(
+                repo.active_mitigations_for_pop("pop-a")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let error = check_blackhole_startup(&config, &speaker, &repo)
+                .await
+                .expect_err(case)
+                .to_string();
+            assert!(
+                error.contains(&row.mitigation_id.to_string()),
+                "{case}: {error}"
+            );
+
+            // Without configured providers nothing is checked.
+            let mut without = config.clone();
+            without.blackhole.upstreams.clear();
+            check_blackhole_startup(&without, &speaker, &repo)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// A late add can leave the route with the communities it had before a
+    /// change; startup knows it as our own, and nothing that differs elsewhere.
+    #[tokio::test]
+    async fn a_terminal_leftover_matches_final_and_earlier_large_communities() {
+        const FINAL: [[u32; 3]; 2] = [[64500, 1, 1], [64500, 900, 1]];
+        let mut row = marked_row(&FINAL, &[("transit-a", FINAL[1])]);
+        row.status = MitigationStatus::Withdrawn;
+        row.upstreams.as_mut().unwrap().earlier_large_communities =
+            vec![vec![crate::domain::LargeCommunity(FINAL[0])], vec![]];
+        let repo = MockRepository::new();
+        repo.insert_mitigation(&row).await.unwrap();
+        let rule = crate::domain::blackhole_rule(&row).unwrap();
+        let route = |edit: &dyn Fn(&mut BlackholeRule)| {
+            let mut rule = rule.clone();
+            edit(&mut rule);
+            rule.route().unwrap()
+        };
+        for (case, route, expected) in [
+            ("final", route(&|_| {}), true),
+            (
+                "earlier",
+                route(&|rule| rule.large_communities = vec![FINAL[0]]),
+                true,
+            ),
+            (
+                "earliest",
+                route(&|rule| rule.large_communities = vec![]),
+                true,
+            ),
+            (
+                "never",
+                route(&|rule| rule.large_communities = vec![FINAL[1]]),
+                false,
+            ),
+            (
+                "next hop",
+                route(&|rule| rule.next_hop = "192.0.2.67".parse().unwrap()),
+                false,
+            ),
+            (
+                "communities",
+                route(&|rule| rule.communities.push(1)),
+                false,
+            ),
+            ("owner", route(&|rule| rule.owner = OWNER.into()), false),
+            (
+                "earlier with another owner",
+                route(&|rule| {
+                    rule.large_communities = vec![FINAL[0]];
+                    rule.owner = OWNER.into();
+                }),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                is_terminal_leftover(&repo, "pop-a", &route).await.unwrap(),
+                expected,
+                "{case}"
+            );
+        }
+        // A live row owns its route; it left nothing behind.
+        row.status = MitigationStatus::Active;
+        repo.update_mitigation(&row).await.unwrap();
+        assert!(
+            !is_terminal_leftover(&repo, "pop-a", &route(&|_| {}))
+                .await
+                .unwrap()
+        );
     }
 
     fn blackhole_playbooks(ttl_seconds: u32) -> Playbooks {

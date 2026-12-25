@@ -627,6 +627,7 @@ pub const CHECK_SKIPPED: &[&str] = &[
     "blackhole, VPN scope and injection-lease support checks against the speaker",
     "scrubber readiness probes and outstanding-diversion checks",
     "database connection, registration, fencing and migrations",
+    "blackhole.upstreams markers against live blackholes and pending withdrawals",
     "binding the HTTP listen address",
 ];
 
@@ -822,6 +823,11 @@ impl AppConfig {
             config_dir,
         ));
         check.open_attacks = Self::open_attack_lines(settings);
+        if let Some(inventory) = &loaded.inventory {
+            check
+                .warnings
+                .extend(settings.blackhole.inventory_warnings(inventory));
+        }
         if let Some(inventory) = &loaded.inventory
             && let Some(networks) = settings
                 .safelist
@@ -1945,6 +1951,78 @@ mod tests {
         assert!(
             errors.contains("blackhole") && errors.contains("injection lease"),
             "{errors}"
+        );
+    }
+
+    /// Startup and `--check` refuse a backend without the lease, and only warn
+    /// about a provider prefix that overlaps nothing in the inventory.
+    #[test]
+    fn upstreams_need_a_backend_with_the_lease_and_warn_outside_the_inventory() {
+        let directory = fixture();
+        let mut settings: Settings = crate::config::parse_yaml(SHIPPED).unwrap();
+        settings.blackhole = crate::config::parse_yaml(
+            "{enabled: true, leased: true, next_hop_ipv4: 192.0.2.1, upstreams: [\
+               {name: transit-a, marker: '64500:900:1', edge_routers: [198.51.100.9],\
+                prefixes: [203.0.113.0/24, 203.0.113.128/25, 198.51.100.77/32]}]}",
+        )
+        .unwrap();
+        settings.bgp.gobgp_grpc = "127.0.0.1:50051".into();
+        std::fs::write(
+            directory.path().join("inventory.yaml"),
+            "customers:\n  - customer_id: a\n    name: A\n    prefixes: [203.0.113.0/24]\n    services:\n      - service_id: s\n        name: S\n        assets: [{ip: 198.51.100.77}]\n  - customer_id: b\n    name: B\n    prefixes: [203.0.113.128/25]\n",
+        )
+        .unwrap();
+        let errors = |settings: &Settings| {
+            std::fs::write(
+                directory.path().join("prefixd.yaml"),
+                serde_saphyr::to_string(settings).unwrap(),
+            )
+            .unwrap();
+            let checked = AppConfig::check(directory.path()).errors;
+            let started = match AppConfig::load(directory.path()) {
+                Ok(config) => config.preflight_errors(directory.path()).join("\n"),
+                Err(error) => error.to_string(),
+            };
+            assert_eq!(checked.join("\n"), started);
+            started
+        };
+        settings.bgp.mode = BgpMode::Mock;
+        assert_eq!(errors(&settings), "");
+
+        settings.bgp.mode = BgpMode::Gobgp;
+        let error = errors(&settings);
+        assert!(
+            error.contains("blackhole.upstreams requires the rustbgpd injection lease"),
+            "{error}"
+        );
+
+        settings.bgp.mode = BgpMode::Mock;
+        let warnings = |settings: &Settings| {
+            assert_eq!(errors(settings), "");
+            let mut warnings = AppConfig::check(directory.path()).warnings;
+            warnings.retain(|warning| warning.contains("upstreams"));
+            warnings
+        };
+        // An aggregate of two customers, a part of one, and an asset pass.
+        for (prefix, outside) in [
+            ("203.0.112.0/22", false),
+            ("203.0.113.64/26", false),
+            ("198.51.100.0/24", false),
+            ("198.51.100.77/32", false),
+            ("198.51.100.76/32", true),
+            ("192.0.2.0/24", true),
+            ("2001:db8::/48", true),
+        ] {
+            settings.blackhole.upstreams[0].prefixes = vec![prefix.parse().unwrap()];
+            let expected = format!(
+                "blackhole.upstreams: provider transit-a: prefix {prefix} overlaps no inventory prefix or asset"
+            );
+            assert_eq!(warnings(&settings), vec![expected; usize::from(outside)]);
+        }
+        assert!(
+            CHECK_SKIPPED
+                .iter()
+                .any(|line| line.contains("upstreams markers against live blackholes"))
         );
     }
 
