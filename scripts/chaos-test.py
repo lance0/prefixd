@@ -116,7 +116,6 @@ class Chaos:
         self.operator = os.environ.get("PREFIXD_TOKEN", "")
         self.ingest = os.environ.get("PREFIXD_INGEST_TOKEN", "")
         self.own, self.disturbed = {}, set()
-        self.namespace_broken = False
 
     def check(self, condition, message):
         if not condition:
@@ -224,8 +223,6 @@ class Chaos:
 
     def stop(self, service, timeout=120):
         self.disturb(service)
-        if service == self.speaker and self.profile == "gobgp":
-            self.namespace_broken = True
         self.compose("stop", service, timeout=timeout)
         self.wait(f"{service} stopped", lambda: not self.running(service), 15)
 
@@ -445,58 +442,31 @@ class Chaos:
         print(f"=== Speaker outage ({self.profile}) ===", flush=True)
         setup_id, setup_key = next(iter(self.own.items()))
         self.check(setup_key in self.routes(), f"setup rule {setup_key[0]} is at the speaker")
-        if self.profile == "rustbgpd":
-            self.stop(self.speaker)
-            self.check(
-                self.running(self.controller), "controller keeps running with rustbgpd stopped"
-            )
-            self.check(self.healthy(), "API answers with rustbgpd stopped")
-            try:
-                self.routes()
-            except ApiError as error:
-                self.check(
-                    error.status == 502,
-                    f"speaker route read fails instead of returning no rules ({error})",
-                )
-            else:
-                raise Fail("speaker route read succeeded while rustbgpd was stopped")
-            for address in ("203.0.113.11", "203.0.113.20"):
-                status, outcome, ids = self.event(address)
-                self.check(
-                    bool(ids) and all(self.own[mid][0].startswith(address + "/") for mid in ids),
-                    f"event for {address} accepted with rustbgpd stopped (HTTP {status}, status {outcome})",
-                )
-            count = self.active_count()
-            self.check(count >= len(self.own), f"stats read works with rustbgpd stopped ({count})")
-            self.start(self.speaker)
-            self.wait_routes(set(self.own.values()), "rustbgpd rules returned")
-            self.check(
-                self.status_of(setup_id) == "active",
-                "setup mitigation remains active after rustbgpd outage",
-            )
-            return
         self.stop(self.speaker)
-        self.wait(
-            "controller API unavailable after GoBGP stop (shared network namespace)",
-            lambda: not self.healthy(),
-            10,
-        )
-        self.check(True, "GoBGP stop removes the shared network space and the controller API route")
-        self.compose(
-            "up", "-d", "--no-build", "--force-recreate", self.speaker, self.controller, timeout=180
-        )
-        self.namespace_broken = False
-        self.disturb(self.speaker)
-        self.disturb(self.controller)
-        self.wait("controller ready after GoBGP pair recreation", self.ready, 90)
-        self.check(True, "recreated GoBGP and controller pair together")
-        self.wait_routes({setup_key}, "GoBGP setup rule returned after pair recreation")
-        status, outcome, ids = self.event("203.0.113.11")
-        self.check(True, f"event ingestion works after recovery (HTTP {status}, status {outcome})")
-        self.wait_routes({self.own[mid] for mid in ids}, "GoBGP event rule present")
+        self.check(self.running(self.controller), "controller keeps running without its speaker")
+        self.check(self.healthy(), "API answers without a speaker")
+        try:
+            self.routes()
+        except ApiError as error:
+            self.check(
+                error.status == 502,
+                f"speaker route read fails instead of returning no rules ({error})",
+            )
+        else:
+            raise Fail("speaker route read succeeded while the speaker was stopped")
+        for address in ("203.0.113.11", "203.0.113.20"):
+            status, outcome, ids = self.event(address)
+            self.check(
+                bool(ids) and all(self.own[mid][0].startswith(address + "/") for mid in ids),
+                f"event for {address} accepted without a speaker (HTTP {status}, status {outcome})",
+            )
+        count = self.active_count()
+        self.check(count >= len(self.own), f"stats read works without a speaker ({count})")
+        self.start(self.speaker)
+        self.wait_routes(set(self.own.values()), "rules returned to the speaker")
         self.check(
             self.status_of(setup_id) == "active",
-            "setup mitigation remains active after GoBGP outage",
+            "setup mitigation remains active after the speaker outage",
         )
 
     def test_prefixd(self):
@@ -594,20 +564,6 @@ class Chaos:
         errors = []
         if self.project is None:
             return errors
-        if self.namespace_broken:
-            try:
-                self.compose(
-                    "up",
-                    "-d",
-                    "--no-build",
-                    "--force-recreate",
-                    self.speaker,
-                    self.controller,
-                    timeout=180,
-                )
-                self.namespace_broken = False
-            except Exception as error:
-                errors.append(f"restore GoBGP/controller pair: {error}")
         for service in sorted(self.disturbed):
             try:
                 self.compose("start", service, timeout=180)

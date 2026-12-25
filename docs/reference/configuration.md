@@ -3131,8 +3131,8 @@ docker compose --profile rustbgpd up -d --no-build --force-recreate --no-deps pr
 
 For GoBGP, use `--profile gobgp` and `prefixd-gobgp` in both commands.
 That service mounts `configs/prefixd-gobgp.yaml` instead of `configs/prefixd.yaml`.
-It shares the `gobgp` container's network (`network_mode: service:gobgp`), so
-`gobgp` must be running for both commands, even though `--check` does not
+It shares the network of `gobgp-net` (`network_mode: service:gobgp-net`), so
+`gobgp-net` must be running for both commands, even though `--check` does not
 connect to it. Both commands use `--no-deps` to skip PostgreSQL, the speaker
 and the config-volume init step. `docker compose run` supplies the service
 environment, including `DATABASE_URL`.
