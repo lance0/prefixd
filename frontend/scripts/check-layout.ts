@@ -31,6 +31,9 @@ interface A11yPage {
   rule?: boolean
 }
 
+/** The browser smoke test sends its reports. */
+const OUTGOING_ENTRY = "/outgoing-attacks?id=203.0.113.30+cust_example"
+
 const A11Y_PAGES: A11yPage[] = [
   { path: "/login", heading: "Sign in" },
   { path: "/?view=overview", view: "Overview" },
@@ -40,6 +43,8 @@ const A11Y_PAGES: A11yPage[] = [
   { path: "/events", heading: "Reports" },
   { path: "/scrubbers", heading: "Scrubbers" },
   { path: "/audit-log", heading: "Changes" },
+  { path: "/outgoing-attacks", heading: "Outgoing attacks" },
+  { path: OUTGOING_ENTRY },
 ]
 const A11Y_WIDTHS = [1440, 390]
 const THEMES = ["light", "dark"] as const
@@ -380,7 +385,7 @@ async function checkLargeText(signedIn: BrowserContext, ruleId: string): Promise
   assert(groups.ok(), `reading an attack failed with ${groups.status()}`)
   // SAFETY: the isolated withdrawal fixture has rules but no detector reports or groups.
   const [group] = (await groups.json() as SignalGroupsResponse).groups
-  const paths = [...ALL_PAGES.map(({ href }) => href), LIVE.href, `/mitigations?id=${ruleId}`, `/mitigations/${ruleId}`]
+  const paths = [...ALL_PAGES.map(({ href }) => href), LIVE.href, `/mitigations?id=${ruleId}`, `/mitigations/${ruleId}`, OUTGOING_ENTRY]
 
   if (newest) paths.push(`/events?id=${newest.event_id}`)
   if (group) paths.push(`/correlation/groups/${group.group_id}`)

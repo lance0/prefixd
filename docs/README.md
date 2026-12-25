@@ -32,6 +32,7 @@ covers the daemon.
 | Connect a detector without a native adapter | [Generic webhooks](how-to/detectors/generic-webhook.md) · [Wanguard 9](how-to/detectors/wanguard.md) |
 | Connect Kentik with a Custom Webhook | [Kentik](how-to/detectors/kentik.md) |
 | Add supporting telemetry to correlation | [Corroborating signals](how-to/detectors/corroborating-signals.md) |
+| Find your own addresses that sent attacks, and tell the customer | [Outgoing attacks](how-to/outgoing-attacks.md) |
 | Post mitigations to Slack, Discord, Teams, Telegram, PagerDuty or Opsgenie | [Alerting](how-to/alerting.md) |
 | Deploy beyond the local stack | [Deployment](how-to/deployment.md) |
 | Optionally sign dashboard users in with Entra, Keycloak or another OIDC issuer, alongside local passwords | [Directory sign-in](how-to/oidc.md) |
@@ -79,6 +80,7 @@ Follow a procedure for a specific task.
 | [Troubleshooting](how-to/troubleshooting.md) | Diagnose API, mitigation and BGP problems. |
 | [Grafana and monitoring](how-to/grafana.md) | Set up dashboards and investigate operational metrics. |
 | [Alerting](how-to/alerting.md) | Send mitigation alerts to chat, paging or a webhook, and test delivery. |
+| [Outgoing attacks](how-to/outgoing-attacks.md) | See which of your own addresses sent attacks, what the list leaves out, and what to pass on to the customer. |
 | [Juniper](how-to/juniper.md) | Set up a Juniper router and prefixd, block one test address, and take it out again. |
 | [Is my rule working?](how-to/is-my-rule-working.md) | Check a live rule on Junos or IOS XR and in customer traffic, and read what each result means. |
 | Router test sheets: [Junos](how-to/router-test-junos.md), [IOS XR](how-to/router-test-ios-xr.md), [FRR](how-to/router-test-frr.md) | Test one discard, withdrawal and refusal. [Packet pair and blank result form](how-to/router-test.md). |

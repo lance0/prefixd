@@ -39,6 +39,7 @@ export const SECTIONS: Section[] = [
       { href: "/events", label: "Reports", key: "e", also: "events" },
       { href: "/audit-log", label: "Changes", key: "a", requires: "isOperator", also: "audit log" },
       { href: "/ip-history", label: "One address", key: "h", also: "ip history look up" },
+      { href: "/outgoing-attacks", label: "Outgoing attacks", also: "infected customers senders abuse" },
     ],
   },
   { label: "Playbooks", pages: [{ href: "/config", label: "Playbooks", key: "c", also: "configuration config" }] },

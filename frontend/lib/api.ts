@@ -3298,6 +3298,53 @@ export async function getIpHistory(ip: string, limit?: number): Promise<IpHistor
   return fetchApi<IpHistoryResponse>(`/v1/ip/${encodeURIComponent(ip)}/history${query ? `?${query}` : ""}`)
 }
 
+// Addresses that sent attacks
+
+/** Reports of one address and customer without a gap of more than an hour. */
+export interface SentAttack {
+  /** When the first and the last of its reports were stored. */
+  first_at: string
+  last_at: string
+  kinds: string[]
+  /** Each the highest of any single report. */
+  max_bps: number
+  max_pps: number
+  reports: number
+  sources: string[]
+  pops: string[]
+}
+
+export interface AttackSender {
+  /** One address, or a network in CIDR form. */
+  address: string
+  /** The customer at the time of the reports. Null when none was recorded. */
+  customer_id: string | null
+  /** Null when the inventory no longer has that ID. */
+  customer_name: string | null
+  attack_count: number
+  /** UTC dates on which an attack started. */
+  day_count: number
+  max_bps: number
+  max_pps: number
+  first_at: string
+  last_at: string
+  /** Newest first. */
+  attacks: SentAttack[]
+}
+
+export interface OutgoingReportResponse {
+  start: string
+  end: string
+  /** False when there were too many attacks: an entry can show too few, or be missing. */
+  complete: boolean
+  senders: AttackSender[]
+}
+
+/** Both ends, because the controller refuses more than 90 days up to its own clock. */
+export async function getOutgoingReport(period: { start: string; end: string }): Promise<OutgoingReportResponse> {
+  return fetchApi<OutgoingReportResponse>(`/v1/reports/outgoing?${new URLSearchParams(period).toString()}`)
+}
+
 // Notification preferences
 
 export interface NotificationPreferences {
