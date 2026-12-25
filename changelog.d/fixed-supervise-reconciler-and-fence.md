@@ -1,11 +1,14 @@
 ### Fixed
 
-- **Supervise the reconciliation loop, controller fence and scrubber
-  controller.** Previously only the open-attack tasks were supervised, so a
-  panic or unexpected exit in reconciliation, the controller fence or the
-  scrubber controller left the HTTP server accepting bans without expiring or
-  repairing rules. An unexpected exit or panic in any of these tasks now stops
-  the process with an error naming the task, without delaying normal shutdown.
+- **Supervise the reconciliation loop, controller fence, lease renewal and
+  scrubber controller.** Previously only the open-attack pass and open-attack
+  renewal tasks were supervised, so a panic or unexpected exit in the
+  reconciliation loop, controller fence, injection lease renewal (when active)
+  or scrubber controller (when enabled) left the HTTP server accepting bans
+  without expiring rules, renewing leases or repairing speaker state. An
+  unexpected exit or panic in any of those watched tasks now logs an error
+  naming the task and stops the process without delaying normal shutdown
+  (read-only observers and the incident evaluator remain unsupervised).
 - **Refuse `timers.reconciliation_interval_seconds: 0` before startup.** Setting
   `timers.reconciliation_interval_seconds` to `0` previously passed
   `prefixd --check` and startup and then panicked the reconciliation loop.

@@ -282,13 +282,13 @@ async fn main() -> anyhow::Result<()> {
         &owner,
     )
     .await?;
-    if let Some(keeper) = &lease {
+    let lease_task = lease.as_ref().and_then(|keeper| {
         prefixd::domain::start_lease_renewals_from_rows(
             keeper.clone(),
             announcer.clone(),
             &lease_rows,
-        );
-    }
+        )
+    });
     // The snapshot only seeds renewal; do not hold every active row for the
     // life of the process.
     drop(lease_rows);
@@ -370,7 +370,14 @@ async fn main() -> anyhow::Result<()> {
         reconciler.run(shutdown_rx).await;
     });
 
-    let tasks = supervised_tasks(attacks, renewals, reconciler_task, fence_task, scrubber);
+    let tasks = supervised_tasks(
+        attacks,
+        renewals,
+        reconciler_task,
+        fence_task,
+        lease_task,
+        scrubber,
+    );
 
     // Start HTTP server
     let listen = cli
@@ -404,6 +411,7 @@ fn supervised_tasks(
     renewals: tokio::task::JoinHandle<()>,
     reconciler: tokio::task::JoinHandle<()>,
     fence: tokio::task::JoinHandle<()>,
+    lease: Option<tokio::task::JoinHandle<()>>,
     scrubber: Option<tokio::task::JoinHandle<()>>,
 ) -> Vec<(tokio::task::JoinHandle<()>, &'static str)> {
     let mut tasks = vec![
@@ -412,6 +420,9 @@ fn supervised_tasks(
         (reconciler, "reconciliation loop"),
         (fence, "controller fence"),
     ];
+    if let Some(lease) = lease {
+        tasks.push((lease, "lease renewal"));
+    }
     if let Some(scrubber) = scrubber {
         tasks.push((scrubber, "scrubber controller"));
     }
@@ -437,11 +448,12 @@ async fn supervise_attack_tasks(
 
 /// Runs the HTTP server beside the supervised background tasks.
 ///
-/// An unexpected return or panic in any watched task cancels the server and
-/// returns an error naming that task. During normal shutdown, clean task exits
-/// do not cut the server's drain short, and tasks that stay alive until process
-/// exit (notably the fence task, which holds the PostgreSQL advisory lock
-/// through drain) are not awaited once the server exits.
+/// An unexpected return or panic in any watched task cancels the server, logs
+/// one structured error naming the task and returns the error. During normal
+/// shutdown, clean task exits do not cut the server's drain short, and tasks
+/// that stay alive until process exit (notably the fence task holding the
+/// PostgreSQL advisory lock and the lease renewal task keeping leased routes
+/// alive through drain) are not awaited once the server exits.
 async fn serve_with_supervision(
     server: impl std::future::Future<Output = anyhow::Result<()>>,
     tasks: Vec<(tokio::task::JoinHandle<()>, &'static str)>,
@@ -451,11 +463,16 @@ async fn serve_with_supervision(
         supervise_attack_tasks(tasks, shutting_down).await?;
         std::future::pending::<anyhow::Result<()>>().await
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         result = server => result,
         result = supervise => result,
+    };
+    if let Err(error) = result {
+        tracing::error!(error = %format!("{error:#}"), "controller stopped with error");
+        return Err(error);
     }
+    Ok(())
 }
 
 async fn start_plain_server(
@@ -550,13 +567,40 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
-    const ALL_TASK_NAMES: [&str; 5] = [
+    const ALL_TASK_NAMES: [&str; 6] = [
         "open attack pass",
         "open attack renewal",
         "reconciliation loop",
         "controller fence",
+        "lease renewal",
         "scrubber controller",
     ];
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl LogBuffer {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = Self;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
 
     fn spawn_pending() -> tokio::task::JoinHandle<()> {
         tokio::spawn(std::future::pending::<()>())
@@ -564,12 +608,13 @@ mod tests {
 
     #[tokio::test]
     async fn every_supervised_task_failure_or_early_return_stops_server_and_names_task() {
-        // Without scrubber enabled, four tasks are watched; with scrubber, five.
+        // Without lease renewal or scrubber, four tasks are watched; each optional task appends one.
         let four = supervised_tasks(
             spawn_pending(),
             spawn_pending(),
             spawn_pending(),
             spawn_pending(),
+            None,
             None,
         );
         assert_eq!(
@@ -579,10 +624,28 @@ mod tests {
         for (handle, _) in four {
             handle.abort();
         }
+        let five_with_lease = supervised_tasks(
+            spawn_pending(),
+            spawn_pending(),
+            spawn_pending(),
+            spawn_pending(),
+            Some(spawn_pending()),
+            None,
+        );
+        assert_eq!(
+            five_with_lease
+                .iter()
+                .map(|(_, name)| *name)
+                .collect::<Vec<_>>(),
+            &ALL_TASK_NAMES[..5]
+        );
+        for (handle, _) in five_with_lease {
+            handle.abort();
+        }
 
         for (slot, expected_name) in ALL_TASK_NAMES.iter().enumerate() {
             for panic in [false, true] {
-                let mut handles: Vec<_> = (0..5)
+                let mut handles: Vec<_> = (0..6)
                     .map(|index| {
                         if index == slot {
                             tokio::spawn(async move {
@@ -603,7 +666,14 @@ mod tests {
                     handles.remove(0),
                     handles.remove(0),
                     Some(handles.remove(0)),
+                    Some(handles.remove(0)),
                 );
+                let logs = LogBuffer::default();
+                let subscriber = tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(logs.clone())
+                    .finish();
+                let _guard = tracing::subscriber::set_default(subscriber);
                 let server = std::future::pending::<anyhow::Result<()>>();
                 let result = tokio::time::timeout(
                     Duration::from_secs(1),
@@ -612,6 +682,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|_| panic!("{expected_name} (panic={panic}) did not stop server"))
                 .unwrap_err();
+                drop(_guard);
                 for abort in aborts {
                     abort.abort();
                 }
@@ -624,6 +695,24 @@ mod tests {
                     panic,
                     "JoinError check mismatch for {expected_name} (panic={panic}): {result:#}"
                 );
+                let logged = logs.text();
+                assert!(
+                    logged.contains("ERROR")
+                        && logged.contains("controller stopped with error")
+                        && logged.contains(expected_name),
+                    "expected tracing::error! naming {expected_name}, got: {logged}"
+                );
+                if panic {
+                    assert!(
+                        logged.contains("injected task panic"),
+                        "expected full panic cause in tracing::error!, got: {logged}"
+                    );
+                } else {
+                    assert!(
+                        logged.contains("stopped unexpectedly"),
+                        "expected early-return cause in tracing::error!, got: {logged}"
+                    );
+                }
             }
         }
     }
@@ -640,6 +729,7 @@ mod tests {
             tokio::spawn(async {}),
             tokio::spawn(async {}),
             tokio::spawn(async {}),
+            Some(tokio::spawn(async {})),
             Some(tokio::spawn(async {})),
         );
         let flag = shutting_down.clone();
@@ -663,30 +753,47 @@ mod tests {
             .expect("server drain should complete")
             .expect("normal shutdown must succeed");
 
-        // 2. Tasks that stay alive until process exit (fence) or are mid-pass do not delay shutdown.
+        // 2. Tasks that stay alive until process exit (fence, lease renewal) or are mid-pass do not delay shutdown.
         let fence = spawn_pending();
+        let lease = spawn_pending();
         let slow_reconciler = spawn_pending();
         let fence_abort = fence.abort_handle();
+        let lease_abort = lease.abort_handle();
         let reconciler_abort = slow_reconciler.abort_handle();
         let tasks = supervised_tasks(
             tokio::spawn(async {}),
             tokio::spawn(async {}),
             slow_reconciler,
             fence,
+            Some(lease),
             Some(tokio::spawn(async {})),
         );
+        let logs = LogBuffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
         tokio::time::timeout(
             Duration::from_secs(1),
             serve_with_supervision(async { Ok(()) }, tasks, || true),
         )
         .await
-        .expect("shutdown must not wait on never-exiting fence or slow tasks")
-        .expect("normal shutdown with pending fence must succeed");
+        .expect("shutdown must not wait on never-exiting fence, lease renewal or slow tasks")
+        .expect("normal shutdown with pending fence and lease renewal must succeed");
+        drop(_guard);
+        assert!(
+            !logs.text().contains("ERROR"),
+            "normal shutdown must not log an error: {}",
+            logs.text()
+        );
         fence_abort.abort();
+        lease_abort.abort();
         reconciler_abort.abort();
 
         // 3. A failed server start returns the bind error immediately without waiting on tasks.
         let pending_tasks = [
+            spawn_pending(),
             spawn_pending(),
             spawn_pending(),
             spawn_pending(),
@@ -697,12 +804,12 @@ mod tests {
             .iter()
             .map(tokio::task::JoinHandle::abort_handle)
             .collect();
-        let [a, b, c, d, e] = pending_tasks;
+        let [a, b, c, d, e, f] = pending_tasks;
         let err = tokio::time::timeout(
             Duration::from_secs(1),
             serve_with_supervision(
                 async { anyhow::bail!("bind failed") },
-                supervised_tasks(a, b, c, d, Some(e)),
+                supervised_tasks(a, b, c, d, Some(e), Some(f)),
                 || false,
             ),
         )
@@ -773,6 +880,7 @@ mod tests {
                 renewals,
                 reconciler_task,
                 fence_task,
+                None,
                 Some(scrubber_task),
             );
             let server_done = Arc::new(tokio::sync::Notify::new());
