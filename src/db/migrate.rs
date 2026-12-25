@@ -232,6 +232,16 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         "outgoing_attacks",
         include_str!("../../migrations/042_outgoing_attacks.sql"),
     ),
+    (
+        43,
+        "reserved",
+        include_str!("../../migrations/043_reserved.sql"),
+    ),
+    (
+        44,
+        "outgoing_report_index",
+        include_str!("../../migrations/044_outgoing_report_index.sql"),
+    ),
 ];
 
 /// The highest version this binary knows. A database recording a higher

@@ -23,6 +23,12 @@ the documented cleanup deletes all of it after seven days.
   `sent_pps IS NOT NULL` means "this address sent an attack". Queries use that
   condition as written, because the partial index `idx_events_sent_attacks`
   needs it.
+- **The list reads only the index.** `idx_events_sent_attacks` holds every column
+  of the list, so a cold database does not fetch one table page for each report.
+  PostgreSQL refuses an index entry over about 2,700 bytes, and a refused entry
+  would lose the report. So `source` stays limited to 1024 bytes, and a customer ID
+  and the POP are limited to 255. PostgreSQL reads the table for rows newer than its
+  last vacuum, so `events` is vacuumed after every 10,000 inserts.
 - **The customer at the first report.** `events.customer_id` is set for every ban
   before the pause check and before any refusal. A resend or a later change of the
   inventory does not move an old attack to a new customer. A report that first waits

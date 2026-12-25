@@ -33,6 +33,24 @@ Unban and operator withdrawal continue to work. See [Changing a customer
 ID](../reference/configuration.md#changing-a-customer-id) for the same lifecycle
 for single addresses.
 
+## Length limits for customer IDs and the POP
+
+Before upgrading, run the new controller's `prefixd --check`. It refuses a
+`customer_id` in `inventory.yaml` or a `pop` over 255 UTF-8 bytes, because
+PostgreSQL can refuse to store a report whose index entry is too long. The new
+controller does not start with such a value; leased rules then leave rustbgpd when
+the lease ends.
+
+- Shorten a customer ID while the customer has no live rule. See
+  [Changing a customer ID](../reference/configuration.md#changing-a-customer-id).
+- Do not just shorten `pop`: stored rules, withdrawals and the speaker target belong
+  to that name, and [no procedure here renames it](#drained-target-transfer). Stay
+  on the old version and open an issue.
+
+The corroborator route now answers `400` for a `vector`, `customer_id`, `pop`,
+`service_id` or `interface` over 255 bytes. A very long one failed with `500`
+before.
+
 ## Attacks sent by customers and migration 042
 
 After 0.31.1, prefixd records which customer each ban concerned and, for an attack
@@ -47,7 +65,16 @@ migration, so every read and write of that table waits. With one million
 events (1.1 GB, mostly in memory) that took 0.1 to 4 seconds on PostgreSQL 16 and
 18 on a busy test machine; from a slow disk, allow for reading the whole table.
 
-It applies in the same one-way upgrade as migrations 040 and 041; follow the stop,
+Migration 044 replaces that index with a larger one that holds every column of the
+[list](../reference/api.md#list-addresses-that-sent-attacks). It reads the table
+once more under the same `ACCESS EXCLUSIVE` lock on `events`: 1 to 14 seconds in the
+same test, also with the table read from disk. With 50,000 sent attacks the index has
+5.8 MB instead of 2 MB. It also sets `autovacuum_vacuum_insert_scale_factor = 0` and
+`autovacuum_vacuum_insert_threshold = 10000` on `events`, so PostgreSQL vacuums this
+table after every 10,000 new events instead of after a fifth of the table. Without
+that, the list can answer `503` when the table is not in memory.
+
+Both apply in the same one-way upgrade as migrations 040 to 044; follow the stop,
 backup and restore steps of
 [migration 041](#separate-detector-incidents-and-migration-041).
 
@@ -84,11 +111,11 @@ NULL`. It runs in one transaction under the usual
 writes of this small table (30 days of resolved incidents) wait until the
 migration commits.
 
-Migrations 040, 041 and [042](#attacks-sent-by-customers-and-migration-042) apply
-in the same controller start, so one upgrade carries all three:
+Migrations 040 to 044 apply in the same controller start, so one upgrade carries
+them all, with [042 and 044](#attacks-sent-by-customers-and-migration-042):
 
 - **Stop all controllers together.** The migrations are one-way and move the
-  database to schema 42; older binaries refuse schema 42. Stop the active
+  database to schema 44; older binaries refuse schema 44. Stop the active
   controller and every standby that shares the database, take and verify a
   backup at schema 39, and upgrade them all. Do not run mixed versions.
 - **Count the stop against live rules.** Leased rules end when their lease does.
@@ -138,7 +165,7 @@ Migration 040 renames the column `mitigations.unban_hold_until` to
 `ACCESS EXCLUSIVE` lock on `mitigations` under the usual
 [lock wait limit](#postgresql-migrations-029-to-039).
 
-Migration 040 applies in the same one-way upgrade as migrations 041 and 042;
+Migration 040 applies in the same one-way upgrade as migrations 041 to 044;
 follow the stop, backup and restore steps of
 [migration 041](#separate-detector-incidents-and-migration-041).
 
@@ -262,7 +289,7 @@ name.
 To go back to the old layout only, restore the old `docker-compose.yml` and
 override files, and set `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` in `.env`
 to the new images: the old file starts 0.31.1 without them, and that controller
-refuses a database at schema 42. To go back to the old release as well, also
+refuses a database at schema 44. To go back to the old release as well, also
 restore the database backup from schema 39 as described under
 [migration 041](#separate-detector-incidents-and-migration-041) before the
 controller starts.

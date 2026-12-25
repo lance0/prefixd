@@ -505,7 +505,7 @@ accepts. The error names the field, not the value.
 
 | Value | Ban | Unban |
 |-------|-----|-------|
-| Blank `source`, or a NUL character in it | `400` | `400` |
+| Blank `source`, one over 1024 bytes, or a NUL character in it | `400` | `400` |
 | Event ID over 1024 bytes, or with a NUL | `400` | `400` |
 | Negative `bps` or `pps` | `400` | Stored as null |
 | `confidence` outside 0–1 | `400` | Stored as null |
@@ -525,8 +525,9 @@ usual status. An adapter's event ID comes from the
 is the whole payload. A generic webhook's is the node that `root_path` matched
 for that event, or the whole payload without a `root_path`. A NUL in a field
 there that prefixd doesn't use counts too. The corroborator route refuses a blank
-`source` and a NUL in any text field. A `source` with leading or trailing spaces
-is accepted as sent and counts as a different source.
+`source`, one over 1024 bytes, a NUL in any text field, and a `vector`,
+`customer_id`, `pop`, `service_id` or `interface` over 255 bytes. A `source` with
+leading or trailing spaces is accepted as sent and counts as a different source.
 
 #### Operator text
 
@@ -3915,8 +3916,8 @@ Content-Type: application/json
 - `400` — `source` is not configured, is configured as `mode=primary`,
   or none of its declared `match_dimensions` were populated on the
   signal.
-- `400` — `source` is blank, or a text field, including `raw_details`,
-  contains a NUL character.
+- `400` — `source` is blank or over 1024 bytes, another text field is over 255
+  bytes, or a text field, including `raw_details`, contains a NUL character.
 - `400` — correlation engine is disabled.
 
 **Invariant:** A signal group composed entirely of corroborating
@@ -7315,7 +7316,7 @@ who used it at that time.
 | 400 | `validation_failed`: invalid timestamp, `start` not before `end`, or more than 90 days |
 | 401 | `authentication_required`: authentication required |
 | 403 | `ingest_token_forbidden` for an ingest token; `token_pop_mismatch` for a token of another POP |
-| 503 | `storage_unavailable`: [two reads](#list-observed-rules) already run, or this one took longer than 3 seconds, for example the first after a database restart; try again or ask for a shorter period |
+| 503 | `storage_unavailable`: [two reads](#list-observed-rules) already run, or this one took longer than 3 seconds, for example because autovacuum of `events` is off or blocked; try again or ask for a shorter period |
 
 ---
 

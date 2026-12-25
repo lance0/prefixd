@@ -1858,7 +1858,7 @@ customers:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `customer_id` | string | Unique identifier |
+| `customer_id` | string | Unique identifier, at most 255 UTF-8 bytes |
 | `name` | string | Display name |
 | `prefixes` | list | Owned IP prefixes |
 | `services` | list | Services within customer |
@@ -3099,6 +3099,11 @@ scrubber profile `id`, `revision`, `scope`, `policy_binding`,
 name the playbook position, never the value. Alerting destination text and
 other correlation fields stay only in their YAML files and outbound requests,
 so they are not refused for NUL.
+
+`pop` and inventory `customer_id` are limited to 255 UTF-8 bytes, because
+PostgreSQL indexes them and refuses an index entry over about 2,700 bytes. Startup,
+reload and `prefixd --check` refuse a longer one. The error names the field and the
+position of the customer, not the value.
 
 Each error is printed to stderr on its own line with the full path of the file
 it came from, and the exit code is 1. A clean run prints a one-line summary and

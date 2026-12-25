@@ -1220,6 +1220,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reload_refuses_names_that_an_index_cannot_hold() {
+        let long = "n".repeat(256);
+        for (file, field) in [("inventory.yaml", "customer_id"), ("prefixd.yaml", "pop")] {
+            let (dir, state) = reload_state();
+            let path = dir.path().join(file);
+            let text = if field == "pop" {
+                let mut settings = state.settings.clone();
+                settings.pop = long.clone();
+                serde_saphyr::to_string(&settings).unwrap()
+            } else {
+                format!("customers:\n  - {{customer_id: {long}, name: A, prefixes: []}}\n")
+            };
+            std::fs::write(path, text).unwrap();
+            match state.reload_config().await.unwrap_err() {
+                crate::ReloadError::Invalid {
+                    file: named,
+                    detail,
+                } => {
+                    assert_eq!(named, file);
+                    let expected = format!("{field} exceeds maximum length of 255 bytes");
+                    assert!(detail.contains(&expected), "{detail}");
+                    assert!(!detail.contains("nnnn"), "{detail}");
+                }
+                other => panic!("expected invalid {file}, got {other}"),
+            }
+            assert!(state.inventory.read().await.customers.is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn reload_refuses_duplicate_inventory_owners_and_keeps_running_inventory() {
         let (dir, state) = reload_state();
         std::fs::write(

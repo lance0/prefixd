@@ -415,6 +415,59 @@ async fn outgoing_report_postgres_after_a_restart() {
     );
 }
 
+/// The longest accepted value in every indexed column of one report. Its index
+/// entries still fit, so the report is stored and listed.
+#[tokio::test]
+async fn outgoing_report_postgres_longest_values() {
+    let ctx = common::TestContext::new().await;
+    let [customer, pop] = ["customer", "pop"].map(|name| common::noise(name, 255));
+    let [source, id] = ["source", "id"].map(|name| common::noise(name, 1024));
+    let mut settings = common::test_settings();
+    settings.pop = pop.clone();
+    let mut owner = common::test_inventory().customers.remove(0);
+    owner.customer_id = customer.clone();
+    owner.prefixes = vec!["2001:db8::/32".into()];
+    let state = AppState::new(
+        settings,
+        prefixd::config::Inventory::new(vec![owner]),
+        common::test_playbooks(),
+        ctx.repo.clone(),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let address = "2001:db8:1111:2222:3333:4444:5555:6660";
+    let body = json!({"source": source, "event_id": id, "timestamp": "2026-12-22T00:00:00Z",
+        "victim_ip": address, "vector": "udp_amplification", "direction": "outgoing",
+        "outgoing_pps": i64::MAX, "outgoing_bps": i64::MAX, "pps": 0, "bps": 0});
+    let request = Request::post("/v1/events")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let (status, answer) = call(&state, request).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let stored: i32 = sqlx::query_scalar(
+        "SELECT pg_column_size(source) + pg_column_size(customer_id)
+                + pg_column_size(ban_admission_pop) FROM events",
+    )
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert!(
+        stored >= 1024 + 2 * 255,
+        "PostgreSQL compressed it: {stored}"
+    );
+    let (status, report) = try_report(&state, "").await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let sender = &report["senders"][0];
+    assert_eq!(rows(&report), json!([[address, customer, 1, 1]]));
+    let attack = &sender["attacks"][0];
+    assert_eq!(
+        (&attack["sources"], &attack["pops"]),
+        (&json!([source]), &json!([pop]))
+    );
+}
+
 #[tokio::test]
 async fn outgoing_report_postgres_limit() {
     let ctx = common::TestContext::new().await;

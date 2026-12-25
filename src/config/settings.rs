@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use super::{DefaultFlowSpecScope, VpnScopeConfig};
+use crate::domain::MAX_NAME_LEN;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -1183,6 +1184,11 @@ impl Settings {
         let mut errors = Vec::new();
         if self.pop.contains('\0') {
             errors.push("pop must not contain a NUL character".to_string());
+        }
+        if self.pop.len() > MAX_NAME_LEN {
+            errors.push(format!(
+                "pop exceeds maximum length of {MAX_NAME_LEN} bytes"
+            ));
         }
         // Alerting reports in the alerting editor's form, under its section.
         match serde_json::to_value(self) {
