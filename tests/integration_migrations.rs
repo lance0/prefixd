@@ -1593,7 +1593,11 @@ async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
         (
             before.0,
             after.0,
-            &["unban_hold_until", "deferred_unban_", "policy_decision"][..],
+            &[
+                "unban_hold_requested_until",
+                "deferred_unban_",
+                "policy_decision",
+            ][..],
         ),
         (
             before.1,
@@ -1629,7 +1633,7 @@ async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
     assert_eq!(live.len(), 2);
     assert!(
         live.iter()
-            .all(|row| row.unban_hold_until.is_none() && row.deferred_by.is_none())
+            .all(|row| row.unban_hold_requested_until.is_none() && row.deferred_by.is_none())
     );
     let replay = repo
         .find_unban_replay("pop-a", "fastnetmon", "u1")
@@ -1821,4 +1825,96 @@ async fn migration_039_adds_the_rule_report_index_without_rewriting_events() {
         .unwrap();
     assert_eq!(listed.len(), 20);
     assert!(listed.iter().all(|event| event.action == "ban"));
+}
+
+/// A filled 039 database keeps every hold as it was written: cut at the ban's
+/// expiry, off, deferred, with a pending delete and finished. The controller
+/// caps each with the expiry it reads, and a renewal gives a cut one no more.
+#[tokio::test]
+async fn migration_040_renames_the_hold_and_changes_no_row() {
+    use prefixd::db::RepositoryTrait;
+
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 39).await;
+    // Host, expiry and hold in minutes from now, deferred, status.
+    sqlx::raw_sql(
+        r#"INSERT INTO mitigations (mitigation_id, scope_hash, pop, victim_ip, vector, match_json,
+               action_type, action_params_json, status, created_at, updated_at, expires_at,
+               withdrawn_at, triggering_event_id, last_event_id, reason, origin_mode,
+               unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
+               deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
+               deferred_unban_reason, deferred_unban_at)
+         SELECT ('00000000-0000-4000-8000-0000000000' || host)::uuid, 'scope-' || host, 'pop-a',
+               '203.0.113.' || host, 'udp_flood',
+               '{"dst_prefix":"203.0.113.' || host || '/32","protocol":17,"dst_ports":[53]}',
+               'discard', '{}', status, now(), now(), now() + expires * interval '1 minute',
+               CASE WHEN status = 'withdrawn' THEN now() END, gen_random_uuid(), gen_random_uuid(),
+               'ban', 'enforced', now() + hold * interval '1 minute',
+               CASE WHEN deferred THEN gen_random_uuid() END,
+               CASE WHEN deferred THEN gen_random_uuid() END,
+               CASE WHEN deferred THEN 'fastnetmon' END, CASE WHEN deferred THEN 'detector' END,
+               CASE WHEN deferred THEN 'fastnetmon' END, CASE WHEN deferred THEN 'unban' END,
+               CASE WHEN deferred THEN now() END
+         FROM (VALUES (10, 10, 10, false, 'active'), (11, 10, NULL, false, 'active'),
+                      (12, 5, 5, true, 'active'), (13, 10, 5, false, 'active'),
+                      (14, -5, -5, true, 'withdrawn')) AS rows(host, expires, hold, deferred, status);
+         INSERT INTO withdrawal_requests (operation_id, mitigation_id, pop, nlri_hash, rule_json,
+               mitigation_updated_at, terminal_status, actor_type, actor, reason, requested_at)
+         SELECT gen_random_uuid(), mitigation_id, pop, 'hash', '{}', updated_at, 'withdrawn',
+               'operator', 'alice', 'review', now()
+         FROM mitigations WHERE victim_ip = '203.0.113.13';
+         INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+               victim_ip, vector, action, unban_pop, unban_target_ids, unban_deferred_ids)
+         SELECT deferred_unban_event_id, 'u1', 'fastnetmon', now(), now(), victim_ip, vector,
+               'unban', pop, ARRAY[mitigation_id], ARRAY[mitigation_id]
+         FROM mitigations WHERE victim_ip = '203.0.113.12';
+         INSERT INTO audit_log (audit_id, timestamp, actor_type, action, details_json)
+         SELECT gen_random_uuid(), now(), 'detector', 'unban_deferred',
+               json_build_object('hold_until', unban_hold_until)::text
+         FROM mitigations WHERE victim_ip = '203.0.113.12';"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed holds at 039");
+    let stored = async |hold: &str| -> serde_json::Value {
+        let sql = format!(
+            "SELECT jsonb_build_array(
+                 (SELECT jsonb_agg(to_jsonb(m) - '{hold}' || jsonb_build_object('hold', m.{hold})
+                      ORDER BY mitigation_id) FROM mitigations m),
+                 (SELECT jsonb_agg(to_jsonb(w) ORDER BY operation_id) FROM withdrawal_requests w),
+                 (SELECT jsonb_agg(to_jsonb(e) ORDER BY event_id) FROM events e),
+                 (SELECT jsonb_agg(to_jsonb(a) ORDER BY audit_id) FROM audit_log a))"
+        );
+        sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = stored("unban_hold_until").await;
+
+    let migrated = prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("migrate a database at 039");
+    assert_eq!(recorded(&pool).await[39].1, "unban_hold_requested");
+    assert_eq!(stored("unban_hold_requested_until").await, before);
+
+    let repo = prefixd::db::Repository::new(migrated);
+    let mut rules = repo.active_mitigations_for_pop("pop-a").await.unwrap();
+    rules.sort_by_key(|rule| rule.mitigation_id);
+    let [cut, off, deferred, pending] = &rules[..] else {
+        panic!("{rules:?}")
+    };
+    assert_eq!(cut.effective_unban_hold_until(), Some(cut.expires_at));
+    assert_eq!(off.effective_unban_hold_until(), None);
+    assert!(deferred.deferred_by.is_some());
+    assert_eq!(
+        deferred.effective_unban_hold_until(),
+        Some(deferred.expires_at)
+    );
+    assert!(pending.effective_unban_hold_until() < Some(pending.expires_at));
+    assert_eq!(repo.pending_withdrawals(None).await.unwrap().len(), 1);
+    let mut later = cut.clone();
+    later.expires_at += jiff::SignedDuration::from_mins(10);
+    assert_eq!(later.effective_unban_hold_until(), Some(cut.expires_at));
 }

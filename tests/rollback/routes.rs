@@ -155,7 +155,7 @@ pub(super) async fn insert_source(pool: &PgPool, row: &Mitigation) {
     .bind(row.acknowledged_by.as_deref())
     .bind(row.signal_group_id)
     .bind(origin_mode)
-    .bind(row.unban_hold_until.map(ToSqlx::to_sqlx))
+    .bind(row.unban_hold_requested_until.map(ToSqlx::to_sqlx))
     .bind(deferred_operation)
     .bind(deferred_event)
     .bind(deferred_source)
@@ -1095,7 +1095,7 @@ async fn deferral_shapes(f: &Fixture) {
     let live_deferred_id = id(501);
     let mut source = live(live_deferred_id, "edge", "203.0.113.51/32", now, future);
     source.expires_at = now + SignedDuration::from_mins(10);
-    source.unban_hold_until = Some(now + SignedDuration::from_mins(10));
+    source.unban_hold_requested_until = Some(now + SignedDuration::from_mins(10));
     source.deferred_by = Some(DeferredUnban {
         operation_id: id(551),
         event_id: id(552),
@@ -1119,7 +1119,7 @@ async fn deferral_shapes(f: &Fixture) {
     terminal.status = MitigationStatus::Withdrawn;
     terminal.withdrawn_at = Some(at);
     terminal.updated_at = at;
-    terminal.unban_hold_until = Some(at);
+    terminal.unban_hold_requested_until = Some(at);
     terminal.deferred_by = Some(DeferredUnban {
         operation_id: id(561),
         event_id: id(562),
@@ -1139,7 +1139,7 @@ async fn deferral_shapes(f: &Fixture) {
     // Hold deadline alone with no deferral, plus a cleared shortened TTL.
     let hold_only_id = id(503);
     let mut source = live(hold_only_id, "edge", "203.0.113.53/32", now, future);
-    source.unban_hold_until = Some(now + SignedDuration::from_mins(10));
+    source.unban_hold_requested_until = Some(now + SignedDuration::from_mins(10));
     source.expires_at = now + SignedDuration::from_mins(10);
     let mut target = source.clone();
     target.expires_at = future;

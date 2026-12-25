@@ -205,7 +205,7 @@ macro_rules! mitigation_page_sql {
                    m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
                    m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
                    m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
-                   m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
+                   m.origin_mode, m.unban_hold_requested_until, m.deferred_unban_operation_id,
                    m.deferred_unban_event_id, m.deferred_unban_source,
                    m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
                    m.deferred_unban_at, m.policy_decision,
@@ -392,7 +392,7 @@ SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id, m.vict
        m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
        m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
        m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
-       m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
+       m.origin_mode, m.unban_hold_requested_until, m.deferred_unban_operation_id,
        m.deferred_unban_event_id, m.deferred_unban_source,
        m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
        m.deferred_unban_at, m.policy_decision
@@ -1373,7 +1373,7 @@ impl Repository {
                 scope_hash = $2, status = $3, updated_at = $4, expires_at = $5,
                 withdrawn_at = $6, last_event_id = $7, match_json = $8,
                 action_type = $9, action_params_json = $10, reason = $11, rejection_reason = $12,
-                unban_hold_until = $13,
+                unban_hold_requested_until = $13,
                 deferred_unban_operation_id = $14,
                 deferred_unban_event_id = $15,
                 deferred_unban_source = $16,
@@ -1396,7 +1396,7 @@ impl Repository {
         .bind(&action_params_json)
         .bind(&m.reason)
         .bind(&m.rejection_reason)
-        .bind(m.unban_hold_until.map(ToSqlx::to_sqlx))
+        .bind(m.unban_hold_requested_until.map(ToSqlx::to_sqlx))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.operation_id))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.event_id))
         .bind(
@@ -1784,7 +1784,7 @@ impl Repository {
                 match_json, action_type, action_params_json, status,
                 created_at, updated_at, expires_at, withdrawn_at,
                 triggering_event_id, last_event_id, escalated_from_id, reason, rejection_reason,
-                signal_group_id, origin_mode, unban_hold_until,
+                signal_group_id, origin_mode, unban_hold_requested_until,
                 deferred_unban_operation_id, deferred_unban_event_id, deferred_unban_source,
                 deferred_unban_actor_type, deferred_unban_actor, deferred_unban_reason,
                 deferred_unban_at, policy_decision
@@ -1813,7 +1813,7 @@ impl Repository {
         .bind(&m.rejection_reason)
         .bind(m.signal_group_id)
         .bind(m.origin_mode.map(crate::config::OperationMode::as_str))
-        .bind(m.unban_hold_until.map(ToSqlx::to_sqlx))
+        .bind(m.unban_hold_requested_until.map(ToSqlx::to_sqlx))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.operation_id))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.event_id))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.source.as_str()))
@@ -2715,7 +2715,6 @@ impl RepositoryTrait for Repository {
             let updated = sqlx::query_as::<_, MitigationRow>(
                 r#"UPDATE mitigations SET
                     expires_at = LEAST(expires_at, $2),
-                    unban_hold_until = $2,
                     updated_at = $3,
                     deferred_unban_operation_id = $4,
                     deferred_unban_event_id = $5,
@@ -4767,7 +4766,7 @@ impl RepositoryTrait for Repository {
                 )?;
                 Self::insert_audit_on(&mut tx, &request.audit(&updated)).await?;
                 // The operator extension is the other write that clears a
-                // deferral (ADR 036 §3); it leaves `unban_hold_until` alone.
+                // deferral (ADR 036 §3); it leaves `unban_hold_requested_until` alone.
                 if let Some(deferred) = &current.deferred_by {
                     let entry = crate::observability::AuditEntry::unban_deferral_cleared(
                         &updated,
@@ -4829,7 +4828,7 @@ impl RepositoryTrait for Repository {
                    created_at, updated_at, expires_at, withdrawn_at,
                    triggering_event_id, last_event_id, escalated_from_id, reason, rejection_reason,
                    acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
-                   unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
+                   unban_hold_requested_until, deferred_unban_operation_id, deferred_unban_event_id,
                    deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
                    deferred_unban_reason, deferred_unban_at, policy_decision
             FROM mitigations WHERE mitigation_id = $1
@@ -4856,7 +4855,7 @@ impl RepositoryTrait for Repository {
                    m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
                    m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
                    m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
-                   m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
+                   m.origin_mode, m.unban_hold_requested_until, m.deferred_unban_operation_id,
                    m.deferred_unban_event_id, m.deferred_unban_source,
                    m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
                    m.deferred_unban_at, m.policy_decision,
@@ -4903,7 +4902,7 @@ impl RepositoryTrait for Repository {
                    created_at, updated_at, expires_at, withdrawn_at,
                    triggering_event_id, last_event_id, escalated_from_id, reason, rejection_reason,
                    acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
-                   unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
+                   unban_hold_requested_until, deferred_unban_operation_id, deferred_unban_event_id,
                    deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
                    deferred_unban_reason, deferred_unban_at, policy_decision
             FROM mitigations
@@ -4936,7 +4935,7 @@ impl RepositoryTrait for Repository {
                             m.status, m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
                             m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
                             m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
-                            m.origin_mode, m.unban_hold_until, m.deferred_unban_operation_id,
+                            m.origin_mode, m.unban_hold_requested_until, m.deferred_unban_operation_id,
                             m.deferred_unban_event_id, m.deferred_unban_source,
                             m.deferred_unban_actor_type, m.deferred_unban_actor,
                             m.deferred_unban_reason, m.deferred_unban_at, m.policy_decision ",
@@ -5218,7 +5217,7 @@ impl RepositoryTrait for Repository {
                    created_at, updated_at, expires_at, withdrawn_at,
                    triggering_event_id, last_event_id, escalated_from_id, reason, rejection_reason,
                    acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
-                   unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
+                   unban_hold_requested_until, deferred_unban_operation_id, deferred_unban_event_id,
                    deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
                    deferred_unban_reason, deferred_unban_at, policy_decision
             FROM mitigations
@@ -5503,7 +5502,7 @@ impl RepositoryTrait for Repository {
                        created_at, updated_at, expires_at, withdrawn_at,
                        triggering_event_id, last_event_id, escalated_from_id, reason, rejection_reason,
                        acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
-                       unban_hold_until, deferred_unban_operation_id, deferred_unban_event_id,
+                       unban_hold_requested_until, deferred_unban_operation_id, deferred_unban_event_id,
                        deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
                        deferred_unban_reason, deferred_unban_at, policy_decision
                 FROM mitigations
@@ -7371,7 +7370,7 @@ mod checked_timestamp_rows {
             [
                 withdrawn_at,
                 acknowledged_at,
-                unban_hold_until,
+                unban_hold_requested_until,
                 deferred_unban_at
             ]
         );
@@ -7749,7 +7748,7 @@ mod unban_plan_under_lock {
             let victim = format!("203.0.113.{}", 10 + index);
             let clock = crate::clock::ManualClock::new(now);
             let rule = banned(&repo, now, &victim, "detector").await;
-            let hold = rule.unban_hold_until.unwrap();
+            let hold = rule.unban_hold_requested_until.unwrap();
             if change == "operator intent after the hold" {
                 clock.set(hold);
             }
@@ -7789,7 +7788,7 @@ mod unban_plan_under_lock {
                         let sql = if change == "ended" {
                             "UPDATE mitigations SET status = 'expired' WHERE mitigation_id = $1"
                         } else {
-                            "UPDATE mitigations SET action_type = 'police', unban_hold_until = NULL,
+                            "UPDATE mitigations SET action_type = 'police', unban_hold_requested_until = NULL,
                                  action_params_json = '{\"rate_bps\": 7000000}'
                              WHERE mitigation_id = $1"
                         };
@@ -8026,7 +8025,7 @@ mod unban_plan_under_lock {
         // only target the replay record stores.
         let victim = "203.0.113.10";
         let target = banned(&repo, now, victim, "detector-a").await;
-        let hold = target.unban_hold_until.unwrap();
+        let hold = target.unban_hold_requested_until.unwrap();
         let event = unban("detector-a", victim);
         let commit = repo
             .begin_unban_plan(
@@ -8122,7 +8121,10 @@ mod unban_plan_under_lock {
         assert!(row.deferred_by.is_none());
         assert_eq!(row.updated_at, target.updated_at);
         assert_eq!(row.expires_at, target.expires_at);
-        assert_eq!(row.unban_hold_until, target.unban_hold_until);
+        assert_eq!(
+            row.unban_hold_requested_until,
+            target.unban_hold_requested_until
+        );
         // The retried intent still completes under its stored version token.
         let completed = repo
             .finish_withdrawal(&commit.requests[0], None)

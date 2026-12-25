@@ -195,7 +195,10 @@ async fn replay_respects_operator_override_during_pause(db: Db) {
     assert_eq!(status, StatusCode::OK, "{answer}");
     let longer = only(&w).await;
     assert!(longer.expires_at > held.expires_at);
-    assert_eq!(longer.unban_hold_until, held.unban_hold_until);
+    assert_eq!(
+        longer.unban_hold_requested_until,
+        held.unban_hold_requested_until
+    );
     assert!(longer.deferred_by.is_none());
     w.advance(91);
     assert_eq!(send(&w, unban).await, first);
@@ -470,7 +473,7 @@ async fn unban_shortens_an_earlier_operator_extension(db: Db) {
     let w = World::new(&db, |s| s.timers.unban_hold_seconds = 90);
     send(&w, ban("held")).await;
     let before = only(&w).await;
-    let deadline = before.unban_hold_until.unwrap();
+    let deadline = before.unban_hold_requested_until.unwrap();
     let path = format!("/v1/mitigations/{}/extend", before.mitigation_id);
     let (status, body) = w
         .call(
@@ -527,7 +530,7 @@ async fn reload_changes_only_later_ban_holds(db: Db) {
         assert_eq!(send(&w, unban).await["status"], "unban_deferred");
     }
     let rules = w.rules().await;
-    assert_eq!(rules[0].expires_at, old.unban_hold_until.unwrap());
+    assert_eq!(rules[0].expires_at, old.unban_hold_requested_until.unwrap());
     assert_eq!(
         rules[1].expires_at,
         rules[1].created_at + SignedDuration::from_secs(30)

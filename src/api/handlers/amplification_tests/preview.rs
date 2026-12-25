@@ -68,7 +68,7 @@ async fn parity(f: &Fixture, mut event: Value) -> Value {
                 "action_type":row.action_type,
                 "rate_bps":row.action_params.rate_bps,
                 "ttl_seconds":(row.expires_at - row.created_at).as_secs(),
-                "unban_hold_seconds":row.unban_hold_until.map_or(0, |until| (until-row.created_at).as_secs()),
+                "unban_hold_seconds":row.effective_unban_hold_until().map_or(0, |until| (until-row.created_at).as_secs()),
                 "check":"passed",
                 "code":null,
             })

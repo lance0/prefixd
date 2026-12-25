@@ -151,7 +151,7 @@ pub(in crate::api::handlers) struct Extension {
 type Written = (Timestamp, Uuid, Timestamp, Option<Timestamp>);
 
 fn written(rule: &Mitigation) -> Written {
-    let (expiry, hold) = (rule.expires_at, rule.unban_hold_until);
+    let (expiry, hold) = (rule.expires_at, rule.unban_hold_requested_until);
     (rule.updated_at, rule.last_event_id, expiry, hold)
 }
 
@@ -177,7 +177,7 @@ impl Extension {
                 rule.updated_at,
                 rule.last_event_id,
                 rule.expires_at,
-                rule.unban_hold_until,
+                rule.unban_hold_requested_until,
             ) = self.before;
         }
     }

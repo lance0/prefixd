@@ -784,9 +784,10 @@ is closer. New rules and operator extensions still require the minimum.
 `0` is refused at startup, on reload and by `prefixd --check`.
 
 `unban_hold_seconds` keeps a detector ban installed for at least that long
-after the latest ban. An unban inside the hold does not withdraw the rule; the
-controller lowers the mitigation's expiry to the hold deadline and the existing
-TTL expiry withdraws it with the detector's identity. The value is at or below
+after the latest ban, as long as the rule itself lasts. An unban inside the hold
+does not withdraw the rule; the controller lowers the mitigation's expiry to the
+hold deadline and the existing TTL expiry withdraws it with the detector's
+identity. An unban after the hold withdraws at once. The value is at or below
 the FlowSpec TTL cap, `timers.max_ttl_seconds`. The hold is off by default.
 Enable it only after a lab test shows that FlowSpec hides the attack from
 the detector's sampling. A true operator extension of the rule raises its
@@ -805,12 +806,19 @@ A playbook may override the global value with `unban_hold_seconds`, including
 `0` to turn the hold off for that playbook. The override must be at or below
 the first step's `ttl_seconds` and, for a blackhole step,
 `blackhole.max_ttl_seconds`. An inherited global value above a step TTL is
-accepted and warned about; the hold then lasts until expiry.
+accepted and warned about; the hold then ends with the rule.
 
-The hold never ends later than the rule's expiry right after the latest ban, so
-set the step's `ttl_seconds` to at least the hold.
-[Automatic renewal for an open attack](#open-attacks) leaves the hold as it is;
-a [renewal while a larger playbook waits](#match-criteria) refreshes it.
+A hold can be longer than the step's `ttl_seconds`. It runs from the latest ban
+and never ends later than the rule's current expiry. When
+[automatic renewal for an open attack](#open-attacks) or an operator extension
+moves the expiry, a later unban can use the rest of the hold; neither starts the
+hold again. For example, with a 300-second hold and a 120-second step, a rule
+renewed 60 and 120 seconds after its ban expires at 240 seconds. An unban at 130
+seconds then keeps it until 240, and without a renewal the rule ends at 120. The
+hold never adds time to a rule: the step TTL, attack age, rule lifetime and
+blackhole limits still end it. A
+[renewal while a larger playbook waits](#match-criteria) counts as a ban and
+starts the hold again.
 
 While the active controller runs, a one-second check withdraws rules for this
 POP from the speaker whose expiry is at or before now. A long FlowSpec or

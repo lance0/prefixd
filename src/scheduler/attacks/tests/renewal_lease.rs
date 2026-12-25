@@ -15,11 +15,21 @@ use sqlx::postgres::PgPoolOptions;
 const OWNER: &str = "prefixd.iad1.0123456789abcdef";
 
 pub(super) fn leased(db: &Db, start: Timestamp) -> World {
-    let mut w = World::at(db, Arc::new(ManualClock::new(start)), |settings| {
+    leased_with(db, Arc::new(ManualClock::new(start)), PLAYBOOKS, |_| {})
+}
+
+pub(super) fn leased_with(
+    db: &Db,
+    clock: Arc<ManualClock>,
+    playbooks: &str,
+    tweak: impl FnOnce(&mut Settings),
+) -> World {
+    let mut w = World::in_dir_playbooks(db, clock, ".".into(), playbooks, |settings| {
         settings.bgp.rustbgpd = Some(crate::config::RustBgpdConfig {
             leased_flowspec: true,
             ..Default::default()
         });
+        tweak(settings);
     });
     let lease = LeaseKeeper::new(OWNER.into(), 60).with_fence(w.state.fence.clone());
     w.state = w.state.with_lease(Arc::new(lease)).unwrap();

@@ -340,6 +340,7 @@ macro_rules! stores {
         }
     };
 }
+pub(super) use stores;
 
 stores!(
     a_deleted_configured_safelist_entry_does_not_stop_renewal,

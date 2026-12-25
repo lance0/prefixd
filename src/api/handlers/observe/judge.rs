@@ -264,7 +264,7 @@ fn apply(row: &mut ObservedRule, Applied { effect, rule }: Applied) {
     row.effective_action_type = Some(rule.action_type);
     row.effective_rate_bps = rule.action_params.rate_bps;
     row.effective_expires_at = Some(rule.expires_at);
-    row.effective_unban_hold_until = rule.unban_hold_until;
+    row.effective_unban_hold_until = rule.effective_unban_hold_until();
 }
 
 fn stop(row: &mut ObservedRule, stopped: &Stopped) {
