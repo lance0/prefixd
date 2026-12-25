@@ -185,14 +185,16 @@ impl UpstreamIntent {
         }))
     }
 
-    /// The stored object. Anything else is an error, never a local row.
-    pub(super) fn from_stored(value: serde_json::Value) -> std::result::Result<Self, String> {
-        let stored: Self = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    /// The stored object. Anything else is an error, never a local row. The
+    /// error is logged, so it never quotes the value: that can be a marker.
+    pub(super) fn from_stored(value: serde_json::Value) -> std::result::Result<Self, &'static str> {
+        let stored: Self =
+            serde_json::from_value(value).map_err(|_| "not an object of the expected form")?;
         if stored.providers.is_empty() {
-            return Err("no provider".into());
+            return Err("no provider");
         }
         if !stored.providers.is_sorted_by(|a, b| a.name < b.name) {
-            return Err("providers are not sorted by unique name".into());
+            return Err("providers are not sorted by unique name");
         }
         Ok(stored)
     }

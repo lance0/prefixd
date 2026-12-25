@@ -20549,9 +20549,11 @@ async fn prefixdctl_never_prints_a_provider_marker() {
                 .unwrap();
             let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
             // The second round withdraws a rule that is over, which fails.
+            let over = format == "json" && command.contains(&"withdraw");
+            assert_eq!(output.status.success(), !over, "{command:?}: {text}");
             assert!(!text.is_empty(), "{format} {command:?}");
             assert!(!text.contains("4142001"), "{format} {command:?}: {text}");
-            if command[..2] == ["audit", "list"] && format == "json" {
+            if command.starts_with(&["audit"]) && format == "json" {
                 assert!(text.contains("transit-a"), "{text}");
             }
         }

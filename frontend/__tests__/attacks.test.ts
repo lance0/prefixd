@@ -215,7 +215,7 @@ describe("reported addresses", () => {
 
 describe("a rule that the list can miss", () => {
   it.each<[string, Event["outcome"], number, boolean]>([
-    ["newer than the list", "mitigated", 1, true], ["stored while the list was read", "extended", -4, true], ["a dry run", "dry_run", 1, true],
+    ["newer than the list", "mitigated", 1, true], ["stored while the list was read", "extended", -4, true], ["a dry run", "dry_run", 1, true], ["covered by a blackhole", "covered", 1, true],
     ["older than the list", "mitigated", -6, false], ["without a rule", "no_playbook", 1, false], ["without an outcome", undefined, 1, false],
   ])("%s", (_name, outcome, seconds, isDue) => {
     expect(ruleIsDue({ outcome, ingested_at: at(seconds) }, now)).toBe(isDue)
