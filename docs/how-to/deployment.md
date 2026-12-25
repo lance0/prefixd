@@ -75,7 +75,9 @@ With `PREFIXD_TEST_ROUTER=1` it also peers the stack with a directly connected
 FRR router, with and without `docker-compose.router.yml`, inside a privileged
 Docker-in-Docker container. With `PREFIXD_TEST_SPEAKER_RESTART=1` it restarts
 and crashes the speaker of each profile and checks that the controller stays
-connected and restores its rules.
+connected and restores its rules. With `PREFIXD_TEST_DASHBOARD_PROXY=1` it
+recreates the GoBGP network service so the controller receives a new address and
+checks that the dashboard proxy reaches it without restarting.
 
 `python3 scripts/chaos-test.py` stops and restarts PostgreSQL, the selected
 speaker, the controller and nginx in the Compose project selected by the
@@ -1135,7 +1137,16 @@ Its locations match [`configs/nginx.conf`](../../configs/nginx.conf) apart from
 HTTPS-only directives; `scripts/check-nginx-locations.py` checks that they stay
 aligned. The dashboard ends API requests itself: 60 seconds by default, 60
 seconds plus 3 seconds per target, up to 290 seconds, for a bulk withdrawal, and
-70 seconds for an alert destination test. The WebSocket route keeps the long
+70 seconds for an alert destination test. Its server-side `/api/prefixd/` proxy
+bounds upstream requests above those browser deadlines (25 seconds per `GET` or
+`HEAD` attempt with one retry on a new connection except for the single-use
+OIDC callback, 65 seconds for ordinary writes, 75 seconds for alert destination
+tests, and 300 seconds for bulk withdrawals), aborts the upstream request when
+the client disconnects, never retries writes, answers `504` on proxy timeouts
+with an unknown-outcome message for writes, and disables Bun's 30-second DNS
+cache in the shipped image (`BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0`) so a
+recreated controller address is picked up without stalling. The WebSocket route
+(`/v1/ws/feed`) goes directly to the controller through nginx and keeps the long
 read timeout for the live event feed. The `/api/prefixd/` and `/v1/` locations
 use a 600-second read timeout so nginx does not cut those requests off first and
 can still bound other clients. If you keep your own nginx configuration, add the
