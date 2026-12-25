@@ -2,7 +2,25 @@
 
 prefixd shows what it sent to the speaker. It does not show whether the router
 installed the rule or whether the attack still reaches the customer. Check
-those two things separately.
+those two things separately, in steps 1 and 2, then read the table.
+
+## What the results mean
+
+| Router list | Attack at the customer | Meaning and next step |
+| --- | --- | --- |
+| Rule absent | Still arriving | Refused, over the limit or not received. Check policy, limit and session |
+| Rule present | Still arriving | Match too narrow, wrong interface, or fragments. Do not simply add wider rules |
+| Rule present | Gone | Probably working. The attack may also have stopped |
+| Rule absent | Gone | Not our rule. It stopped or was blocked elsewhere |
+| Cannot read | Any | Unknown |
+
+A listed rule and a rising counter do not prove that the attack is dropped. In
+a [public 2022 MX report](https://puck.nether.net/pipermail/juniper-nsp/2022-September/038959.html),
+the rule was listed and its counter was rising while the traffic still arrived.
+Only a [test with a receiver](router-test.md) proves it, for that router and path.
+
+If the rule is missing, see the [Juniper troubleshooting table](juniper.md#when-it-does-not-work)
+and [What happens at the limit](../reference/vendors.md#what-happens-at-the-limit).
 
 ## 1. Check the customer port graph
 
@@ -36,7 +54,14 @@ show firewall filter __flowspec_default_inet6__
 
 Run on vJunos-router 25.4R1.12 with rustbgpd 0.88.0 on 2026-12-20
 ([receipt](../reference/qualification/junos-import-recipe-2026-12-20.md)); not a
-physical MX. Compare rule names under **Counters** only. A police rule also
+physical MX. Each rule is one line, named after its match, with a byte and packet
+counter:
+
+```text
+203.0.113.10,*,proto=1                    504          6
+```
+
+Compare rule names under **Counters** only. A police rule also
 appears under **Policers**.
 
 The two filters disappear after the last rule is withdrawn. A name-only read then
@@ -92,28 +117,11 @@ sudo fcli show single_host_counters 203.0.113.10
 
 Use `show single_host_counters_v6` for an IPv6 address.
 
-**Warning:** with a Juniper router, FastNetMon Community 1.2.9 shows no drops
-even when the filter works. Its Juniper drop-marking logic is disabled
-([source v1.2.9](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/netflow_plugin/ipfix_collector.cpp)).
+**Warning:** with a Juniper router, FastNetMon Community shows no drops even when
+the filter works. Its code that recognizes Juniper's marking is switched off
+([source of 1.2.10](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.10/src/netflow_plugin/ipfix_collector.cpp#L1934)).
 
-## 4. Read the two results together
-
-| Router list | Attack at the customer | Meaning and next step |
-| --- | --- | --- |
-| Rule absent | Still arriving | Refused, over the limit or not received. Check policy, limit and session |
-| Rule present | Still arriving | Match too narrow, wrong interface, or fragments. Do not simply add wider rules |
-| Rule present | Gone | Probably working. The attack may also have stopped |
-| Rule absent | Gone | Not our rule. It stopped or was blocked elsewhere |
-| Cannot read | Any | Unknown |
-
-A listed rule and a rising counter do not prove that the attack is dropped. In
-a [public 2022 MX report](https://puck.nether.net/pipermail/juniper-nsp/2022-September/038959.html),
-the rule was listed and its counter was rising while the traffic still arrived.
-
-If the rule is missing, see the [Juniper troubleshooting table](juniper.md#when-it-does-not-work)
-and [What happens at the limit](../reference/vendors.md#what-happens-at-the-limit).
-
-## 5. Junos log alert for a dropped rule
+## 4. Junos log alert for a dropped rule
 
 With `drop-excess`, Junos logs `BGP_DROP_PREFIX_LIMIT_EXCEEDED` for each rule it
 drops at the FlowSpec prefix limit. Send that log to your alerting. It needs a
@@ -135,5 +143,3 @@ This asks the speaker to resend its routes; it does not reset the session.
 `clear bgp neighbor ... soft-inbound` brought a dropped rule back on
 vJunos-router 25.4R1.12
 ([import recipe receipt](../reference/qualification/junos-import-recipe-2026-12-20.md)).
-See [What happens at the limit](../reference/vendors.md#what-happens-at-the-limit)
-for the tested behavior.
