@@ -514,8 +514,8 @@ pub struct PlaybookChecks {
     /// Running refusals and next-start refusals not already reported for the
     /// running limits.
     pub errors: Vec<String>,
-    /// Running warnings and next-start warnings not already reported for the
-    /// running limits.
+    /// Running warnings, next-start warnings not already reported for the
+    /// running limits, and [`Playbooks::unknown_drop_warnings`].
     pub warnings: Vec<String>,
     /// The next-start warnings in `warnings`, for logging after a reload.
     pub next_start_warnings: Vec<String>,
@@ -638,6 +638,7 @@ impl Playbooks {
     ) -> PlaybookChecks {
         let running = self.check_limits(running_settings, speaker);
         let mut checks = running.checks();
+        checks.warnings.extend(self.unknown_drop_warnings());
         let Some(next) = next else {
             return checks;
         };
@@ -1091,10 +1092,12 @@ impl Playbooks {
     }
 
     /// Discard or blackhole playbooks that answer every host event of their
-    /// vector, whatever its detector, customer or size.
+    /// vector, whatever its detector, customer or size. For `unknown` attacks,
+    /// [`Playbooks::unknown_drop_warnings`] gives the one warning instead.
     pub fn catch_all_warnings(&self) -> Vec<String> {
         self.playbooks
             .iter()
+            .filter(|playbook| playbook.match_criteria.vector != AttackVector::Unknown)
             .filter_map(|playbook| {
                 let action = match playbook.steps.first()?.action? {
                     PlaybookAction::Discard => "discard",
@@ -1109,6 +1112,30 @@ impl Playbooks {
                         playbook.name, criteria.vector
                     )
                 })
+            })
+            .collect()
+    }
+
+    /// Enforced playbooks that take a whole address offline on a report that
+    /// nothing could classify. A discard that needs reported ports can't.
+    pub fn unknown_drop_warnings(&self) -> Vec<String> {
+        self.playbooks
+            .iter()
+            .filter(|playbook| {
+                playbook.match_criteria.vector == AttackVector::Unknown && !playbook.is_observing()
+            })
+            .filter_map(|playbook| {
+                let (action, unless) = match playbook.steps.first()?.action? {
+                    PlaybookAction::Discard if !playbook.match_criteria.require_top_ports => {
+                        ("discard", " unless the report lists destination ports")
+                    }
+                    PlaybookAction::Blackhole => ("blackhole", ""),
+                    _ => return None,
+                };
+                Some(format!(
+                    "playbook {:?} answers attacks of an unknown type, and its {action} step takes the whole address offline{unless}; use a police step to limit the traffic instead",
+                    playbook.name
+                ))
             })
             .collect()
     }
@@ -1169,6 +1196,9 @@ impl Playbooks {
         }
         for warning in self.catch_all_warnings() {
             tracing::warn!(%warning, "playbook has no measurement floor");
+        }
+        for warning in self.unknown_drop_warnings() {
+            tracing::warn!(%warning, "playbook drops all traffic on an unclassified report");
         }
         for warning in self.observe_warnings() {
             tracing::warn!(%warning, "playbook only observes");
@@ -3153,6 +3183,53 @@ mod matcher_tests {
         }
         let police = "{action: police, rate_bps: 5000000, ttl_seconds: 120}";
         assert!(warnings("", police).is_empty());
+    }
+
+    #[test]
+    fn an_unknown_vector_playbook_that_drops_an_address_warns_once() {
+        const DISCARD: &str = "{action: discard, ttl_seconds: 60}";
+        const BLACKHOLE: &str = "{action: blackhole, ttl_seconds: 60}";
+        const POLICE: &str = "{action: police, rate_bps: 5000000, ttl_seconds: 60}";
+        let warnings = |vector: &str, extra: &str, mode: &str, steps: &str| {
+            let books = parsed(&format!(
+                "playbooks:\n  - name: only\n    mode: {mode}\n    match: {{vector: {vector}{extra}}}\n    steps: [{steps}]\n"
+            ));
+            let mut warnings = books.unknown_drop_warnings();
+            warnings.extend(books.catch_all_warnings());
+            warnings
+        };
+        for (step, takes) in [
+            (
+                DISCARD,
+                "discard step takes the whole address offline unless the report lists destination ports;",
+            ),
+            (BLACKHOLE, "blackhole step takes the whole address offline;"),
+        ] {
+            // A floor or a customer bounds who is hit, not what is dropped.
+            for extra in ["", ", min_pps: 1", ", customer_id: a", ", source: a"] {
+                let found = warnings("unknown", extra, "enforce", step);
+                assert_eq!(found.len(), 1, "{extra}: {found:?}");
+                for part in ["playbook \"only\"", takes, "use a police step"] {
+                    assert!(found[0].contains(part), "{part}: {found:?}");
+                }
+            }
+            assert!(warnings("unknown", "", "observe", step).is_empty());
+            assert!(warnings("icmp_flood", ", min_pps: 1", "enforce", step).is_empty());
+            // Only the first step runs.
+            let later = format!("{POLICE}, {step}");
+            assert!(warnings("unknown", "", "enforce", &later).is_empty());
+        }
+        assert!(warnings("unknown", "", "enforce", POLICE).is_empty());
+        // Every rule of this discard names ports; a blackhole ignores them.
+        let ports = ", require_top_ports: true";
+        assert!(warnings("unknown", ports, "enforce", DISCARD).is_empty());
+        assert_eq!(warnings("unknown", ports, "enforce", BLACKHOLE).len(), 1);
+        // Another vector keeps its own warning.
+        let icmp = warnings("icmp_flood", "", "enforce", DISCARD);
+        assert_eq!(icmp.len(), 1);
+        assert!(icmp[0].contains("of any size from every source"));
+        let shipped = Playbooks::from_yaml(include_str!("../../configs/playbooks.yaml")).unwrap();
+        assert!(shipped.unknown_drop_warnings().is_empty());
     }
 
     /// Every playbooks.yaml this repository ships, or shipped, still loads.

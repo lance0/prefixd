@@ -2417,6 +2417,15 @@ playbook that sets no constraint besides `vector` and `scope`, because it
 answers an attack of any size. The shipped `icmp_flood_discard` is one. Add
 `min_pps` or `min_bps` if small ICMP floods should pass.
 
+They also warn about an enforced `vector: unknown` playbook whose first step is
+`discard` or `blackhole`, because it takes a whole address offline on a report
+that nothing could classify. Use a `police` step instead, as the shipped
+`unknown_conservative` does. A floor or a customer doesn't clear the warning,
+because the rule still drops everything. A `discard` with
+`require_top_ports: true` doesn't warn: it drops only the reported ports. The
+playbook stays allowed. A reload and a `PUT`, also with `check_only`, return
+this warning in `warnings`.
+
 Unknown keys at any level of `playbooks.yaml`, such as `match.protocol`,
 are refused. At startup the error names the file and the key. A refused reload
 keeps the running configuration and returns `422` naming `playbooks.yaml` and
@@ -3079,9 +3088,9 @@ it came from, and the exit code is 1. A clean run prints a one-line summary and
 exits 0. It also prints one `open attacks:` line per source with the effective
 [setting and ages](#open-attacks). The playbook warnings startup logs are printed to stderr too: for
 unreachable `scope: prefix` playbooks, steps after the first that are not
-executed, `discard` or `blackhole` playbooks without any constraint, and
-customers or services missing from the inventory. They do not change the exit
-code. Errors use startup's redacted
+executed, `discard` or `blackhole` playbooks without any constraint or for
+`vector: unknown`, and customers or services missing from the inventory. They do
+not change the exit code. Errors use startup's redacted
 text, so a secret is never echoed. A
 command-line usage error, such as `--check` combined with
 `--adopt-legacy-speaker`, exits 2.

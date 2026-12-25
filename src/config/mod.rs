@@ -852,6 +852,7 @@ impl AppConfig {
                     .chain(playbooks.prefix_scope_warnings(&settings.guardrails))
                     .chain(playbooks.unexecuted_steps_warnings())
                     .chain(playbooks.catch_all_warnings())
+                    .chain(playbooks.unknown_drop_warnings())
                     .chain(playbooks.observe_warnings())
                     .chain(
                         loaded
