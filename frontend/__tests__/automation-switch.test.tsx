@@ -25,7 +25,7 @@ beforeEach(() => {
   review = { paused_events_total: 1204, expiring_soon: [], unprotected_attacks_total: 0, unprotected_attacks: [] }
   served = {
     status: "healthy", mode: "enforced", version: "0.31.1", pop: "iad1", uptime_seconds: 60, bgp_sessions: {}, active_mitigations: 0, database: "connected",
-    gobgp: { status: "connected" }, auth_mode: "credentials", operations: { status: "ok", incident: null }, protection_warnings: [], playbook_ttl_warnings: [],
+    gobgp: { status: "connected" }, auth_mode: "credentials", operations: { status: "ok", incidents: [] }, protection_warnings: [], playbook_ttl_warnings: [],
   }
   controller.route("GET", "/v1/health/detail", () => json({ automation: stored, ...served }))
   controller.route("GET", "/v1/pops", () => json([]))
@@ -101,6 +101,26 @@ describe("who can pause", () => {
 
     if ("automation" in change) expect(line()).toHaveTextContent("AutomationNot known")
   })
+})
+
+it("shows a pause next to two open incidents, with the button and without a link to this page", async () => {
+  stored = paused(7)
+  const incident = { pop: "iad1", opened_at: "2026-12-20T08:00:00Z", updated_at: "2026-12-20T09:00:00Z", resolved_at: null }
+  served.status = "degraded"
+  served.operations = {
+    status: "degraded",
+    incidents: [
+      { ...incident, incident_id: "inc-1", kind: "controller", causes: ["database_unavailable"] },
+      { ...incident, incident_id: "inc-2", kind: "detector", causes: ["detector_silent"] },
+    ],
+  }
+  await show()
+  const health = within(screen.getByRole("region", { name: "Health" }))
+  expect(health.getAllByRole("listitem").map((item) => item.querySelector("strong")?.textContent?.replace(/ open since.*/, ""))).toEqual(["Controller incident", "Detector incident", "Automation is paused."])
+  expect(health.queryByRole("link", { name: "Settings > System" })).not.toBeInTheDocument()
+  expect(health.getByLabelText("Open controller incident")).toHaveTextContent("inc-1")
+  expect(health.getByLabelText("Open detector incident")).toHaveTextContent("inc-2")
+  expect(button("Resume")).toBeEnabled()
 })
 
 describe("a pause", () => {

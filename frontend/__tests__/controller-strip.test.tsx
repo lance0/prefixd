@@ -39,8 +39,8 @@ function lease(state: NonNullable<NonNullable<HealthResponse["speaker"]>["lease"
   served!.speaker!.lease = { state, remaining_seconds: remaining }
 }
 
-async function show() {
-  const view = renderApp(<ControllerStrip />)
+async function show(url = "/") {
+  const view = renderApp(<ControllerStrip />, { url })
   await waitFor(() => expect(controller.calls("GET", "/v1/health/detail")).toHaveLength(1))
   await settle()
 
@@ -611,6 +611,17 @@ describe("controller strip", () => {
     else expect(within(strip).queryByRole("link")).not.toBeInTheDocument()
     expect(strip).toHaveTextContent(isLinked ? "Resume it in Settings > System." : "An admin can resume it.")
     expect(screen.queryByRole("button")).not.toBeInTheDocument()
+  })
+
+  it.each([
+    ["/admin", "admin", ""],
+    ["/admin", "operator", " An admin can resume it."],
+    ["/admin?tab=users", "admin", " Resume it in Settings > System."],
+  ] as const)("does not send an admin to the page that is open: %s as %s", async (url, role, how) => {
+    signIn(controller, "credentials", operatorResponse(role))
+    served!.automation = { state: "paused" }
+    await show(url)
+    expect(screen.getByRole("status").textContent?.trim()).toBe(`Automation is paused. Detectors add and extend nothing, and rules still end on time.${how}`)
   })
 
   it.each([undefined, { state: "active" as const }])("says nothing about automation when it is %j", async (automation) => {

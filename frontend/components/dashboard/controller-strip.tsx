@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react"
 import Link from "next/link"
+import { usePathname, useSearchParams } from "next/navigation"
 import { CircleAlert, TriangleAlert } from "lucide-react"
 import { operationsCauseText } from "@/components/dashboard/status-pill"
 import { useNowView } from "@/components/dashboard/now-provider"
@@ -14,6 +15,7 @@ import { usePermissions } from "@/hooks/use-permissions"
 import type { HealthResponse } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { formatRelative } from "@/lib/format"
+import { placeOf } from "@/lib/navigation"
 import { exportReadFailed, speakerIsSilent, type RuleStateContext } from "@/lib/rule-state"
 import { cn } from "@/lib/utils"
 
@@ -116,6 +118,10 @@ function routerWarning(health: HealthResponse): Warning | null {
 
 function HowToResume() {
   const { isAdmin } = usePermissions()
+  const { href } = placeOf(usePathname(), useSearchParams().get("tab"))
+
+  // The button is on that page.
+  if (isAdmin && href === "/admin") return null
 
   return isAdmin ? <>Resume it in <Link href="/admin" className="underline underline-offset-4">Settings &gt; System</Link>.</> : "An admin can resume it."
 }
