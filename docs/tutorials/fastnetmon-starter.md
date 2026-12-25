@@ -1,7 +1,7 @@
 # Try prefixd with FastNetMon Community
 
 See an attack go from detection to a FlowSpec rule and back out again, on one
-machine, with no router. The kit adds FastNetMon Community 1.2.9 to the local
+machine, with no router. The kit adds FastNetMon Community to the local
 Compose stack. One command sends it a synthetic flood and shows the event, the
 rule that prefixd chose, and its withdrawal.
 
@@ -274,4 +274,6 @@ images stay in Docker until you remove them with `docker image rm`.
   only. Remove the kit first.
 
 The [dated receipt](../reference/qualification/fastnetmon-starter-2026-12-22.md)
-records what was tested, how long it took and what was not covered.
+records what was tested, how long it took and what was not covered. The
+[tested versions](../how-to/detectors/fastnetmon.md#tested-versions) list the
+FastNetMon versions that the kit has run with.

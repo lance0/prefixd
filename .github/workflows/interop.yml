@@ -156,7 +156,7 @@ jobs:
             type=gha,scope=prefixd-interop
           cache-to: type=gha,scope=prefixd-interop,mode=max,ignore-error=true
 
-      # FastNetMon Community 1.2.9, pinned by digest in lab/interop/fastnetmon.Dockerfile.
+      # FastNetMon Community, pinned by version and digest in lab/interop/fastnetmon.Dockerfile.
       - name: Run FastNetMon lane
         env:
           CLAB: sudo containerlab
