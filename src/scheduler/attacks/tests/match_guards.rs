@@ -1,7 +1,8 @@
 //! Detector rules and the rules operators made, on the mock and PostgreSQL.
-use super::renewal::send;
+use super::renewal::{check, send};
 use super::*;
-use crate::domain::{ActionType, Mitigation};
+use crate::bgp::{AddAuth, FlowSpecReader as _, FlowSpecWriter as _};
+use crate::domain::{ActionType, Mitigation, mitigation_rule};
 use crate::observability::metrics::METRICS_TEST_LOCK;
 
 async fn both_families(w: &World) {
@@ -58,6 +59,91 @@ async fn a_detector_never_prolongs_a_manual_discard_of_all_traffic(db: Db) {
     assert!(rule(w.rules().await).expires_at > first.expires_at);
 }
 
+/// 0.31.0 matched reported ports beside ICMP. After an upgrade such a rule keeps
+/// its deadline, the next ban gets a rule that can match, and an unban ends both.
+async fn a_stored_icmp_rule_with_ports_lapses_or_ends_with_its_unban(db: Db) {
+    for (victim, protocol, end) in [
+        ("203.0.113.10", 1, "deadline"),
+        ("2001:db8::10", 58, "deadline"),
+        ("203.0.113.11", 1, "unban"),
+        ("2001:db8::11", 58, "unban"),
+    ] {
+        let icmp = |id: &str, action: &str| {
+            let mut body = report(id, action);
+            body["vector"] = json!("icmp_flood");
+            body["victim_ip"] = json!(victim);
+            if action == "ban" {
+                body["top_dst_ports"] = json!([2048]);
+            }
+            body
+        };
+        let start = now() - SignedDuration::from_secs(130);
+        let w = World::at(&db, Arc::new(ManualClock::new(start)), |_| {});
+        both_families(&w).await;
+        w.state.playbooks.write().await.value = Playbooks::from_yaml(
+            "playbooks: [{name: icmp, match: {vector: icmp_flood}, steps: [{action: discard, ttl_seconds: 120}]}]",
+        )
+        .unwrap();
+        let live = async || {
+            let mut rules = w.rules().await;
+            rules.retain(|m| m.victim_ip == victim && m.is_active());
+            rules
+        };
+        let routes = async || {
+            let mut ports: Vec<_> = (w.speaker.list_active().await.unwrap().into_iter())
+                .map(|rule| (rule.nlri.protocol, rule.nlri.dst_ports))
+                .collect();
+            ports.sort();
+            ports
+        };
+        let (old_id, new_id) = (format!("old {victim}"), format!("new {victim}"));
+        send(&w, icmp(&old_id, "ban")).await;
+        // The row and the route as 0.31.0 made them.
+        let mut old = live().await.pop().unwrap();
+        let route = mitigation_rule(&old).unwrap();
+        w.speaker.withdraw(&route, &w.turn()).await.unwrap();
+        old.match_criteria.dst_ports = vec![2048];
+        old.scope_hash = old.match_criteria.compute_scope_hash();
+        w.state.repo.update_mitigation(&old).await.unwrap();
+        let route = mitigation_rule(&old).unwrap();
+        let turn = w.turn();
+        let auth = AddAuth::new(&turn, old.expires_at, w.state.clock.as_ref());
+        w.speaker.announce(&route, auth).await.unwrap();
+
+        w.advance(70);
+        check(&w, 0).await;
+        assert_eq!(send(&w, icmp(&new_id, "ban")).await["status"], "accepted");
+        let rules = live().await;
+        assert_eq!(rules.len(), 2, "{rules:?}");
+        assert_eq!(rules[0], old);
+        assert_eq!(rules[1].match_criteria.protocol, Some(protocol));
+        assert!(rules[1].match_criteria.dst_ports.is_empty());
+        let protocol = Some(protocol);
+        let portless = (protocol, vec![]);
+        assert_eq!(routes().await, [portless.clone(), (protocol, vec![2048])]);
+
+        let left = match end {
+            "deadline" => {
+                w.advance(50);
+                w.sweep().await;
+                vec![portless]
+            }
+            _ => {
+                let answer = send(&w, icmp(&old_id, "unban")).await;
+                assert_eq!(answer["status"], "withdrawn", "{answer}");
+                vec![]
+            }
+        };
+        assert_eq!(routes().await, left, "{end}");
+        assert_eq!(live().await.len(), left.len(), "{end}");
+        // Leave no rule that is due in the next case's renewal pass.
+        w.event(icmp(&new_id, "unban")).await;
+    }
+}
+
 mod both {
-    super::super::renewal::stores!(a_detector_never_prolongs_a_manual_discard_of_all_traffic,);
+    super::super::renewal::stores!(
+        a_detector_never_prolongs_a_manual_discard_of_all_traffic,
+        a_stored_icmp_rule_with_ports_lapses_or_ends_with_its_unban,
+    );
 }

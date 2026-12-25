@@ -145,3 +145,25 @@ A playbook with a `discard` step for `unknown` still creates that rule from a
 portless ban, and later bans and renewals extend the rule it created. The
 operator chose that response by writing the playbook, and refusing only the
 extension would drop the rule at its TTL while the attack goes on.
+
+## Amendment: protocols without ports
+
+Amended 2026-12-25.
+
+A FlowSpec port component is true only for TCP and UDP packets
+([RFC 8955 section 4.2.2.5](https://www.rfc-editor.org/rfc/rfc8955.html#section-4.2.2.5)).
+A rule for ICMP or ICMPv6 with a port therefore matches no packet, although
+both speakers accept it. Some detectors do report a port with an ICMP attack,
+because flow exporters put the ICMP type and code in that field.
+
+Policy drops the destination ports of an event whose vector implies protocol 1
+or 58, before it selects a playbook. The rule matches the victim and the
+protocol, and `require_top_ports: true` does not select it, as for an event
+without ports. An `unknown` event keeps its ports: a rule without a protocol
+matches them in TCP and UDP. A manual rule that combines `icmp` or `icmpv6` with
+`dst_ports` is refused instead of changed.
+
+Stored rules keep their matches, so the controller can withdraw the exact route
+it announced. A later ban or a renewal does not extend an ICMP rule with ports.
+It ends at its deadline or with its unban, and the next ban creates the rule
+that matches.

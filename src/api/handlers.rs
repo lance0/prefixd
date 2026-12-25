@@ -1020,7 +1020,8 @@ pub struct CreateMitigationRequest {
     #[schema(example = "icmpv6")]
     #[serde(default)]
     protocol: Option<String>,
-    /// Sorted and deduplicated before applying `guardrails.max_ports`.
+    /// Sorted and deduplicated before applying `guardrails.max_ports`. Refused with
+    /// protocol `icmp` or `icmpv6`, which have no ports.
     #[serde(default)]
     dst_ports: Vec<u16>,
     /// Source CIDR in the victim's address family. Requires

@@ -19,7 +19,7 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [009](009-postgresql-over-sqlite.md) | PostgreSQL over SQLite | Accepted | 2026-01-20 |
 | [010](010-signal-driven-architecture.md) | Signal-driven architecture (detectors signal, prefixd decides) | Accepted | 2026-01-15 |
 | [011](011-reconciliation-loop.md) | Reconciliation loop (desired vs actual state) | Accepted | 2026-01-20 |
-| [012](012-playbook-policy-engine.md) | Playbook-based policy engine | Accepted; amended for first-step execution, portless events, destination-port splitting and discards of all traffic | 2026-01-15 |
+| [012](012-playbook-policy-engine.md) | Playbook-based policy engine | Accepted; amended for first-step execution, portless events, destination-port splitting, discards of all traffic and protocols without ports | 2026-01-15 |
 | [013](013-dry-run-mode.md) | Dry-run mode for safe onboarding | Accepted | 2026-01-15 |
 | [014](014-allowlist-config-redaction.md) | Allowlist-based config redaction | Accepted | 2026-02-18 |
 | [015](015-health-endpoint-split.md) | Split health endpoint (public liveness + authenticated detail) | Accepted | 2026-02-18 |

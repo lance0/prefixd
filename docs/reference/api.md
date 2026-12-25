@@ -656,7 +656,11 @@ For a detector ban whose selected playbook step is an explicit destination
 action (`discard` or `police`, not a multi-rule `rules` step), destination
 ports are selected and split across rules:
 
-1. Remove port 0 from `top_dst_ports` before any other step. Port 0 was
+1. For `icmp_flood`, drop every reported port. ICMP has no ports, and a rule
+   with one matches nothing. The event then behaves like one without ports: the
+   rule matches the protocol only, and a playbook with `require_top_ports: true`
+   isn't selected. For other vectors, remove port 0 from `top_dst_ports` before
+   any other step. Port 0 was
    reported (fragments or unknown ports), not a destination port. It uses no
    slot, is not filtered or reported as disallowed, and never appears in a
    rule. A report containing only 0 behaves like a report with no reported
@@ -2334,7 +2338,7 @@ no source, customer, service or size matcher, and posts no event, so the rule is
 | `reason` | string | yes | Reason for the mitigation |
 | `victim_ip` | string | yes | Bare IPv4/IPv6 address or aligned destination CIDR for discard/police; default bounds allow only `/32` and `/128`. Blackholes require a bare host IP |
 | `protocol` | string | conditional | Required for `"discard"` and `"police"`: `"udp"`, `"tcp"`, `"icmp"` (IPv4 protocol 1), `"icmpv6"` (IPv6 protocol 58), or `"any"`; `""` also selects any protocol. Omit for `"blackhole"` |
-| `dst_ports` | array | no | Destination ports (default `[]`). prefixd sorts them and removes repeats before preview and creation. More than `guardrails.max_ports` distinct ports (default 5) are refused with 422; manual rules are not split. |
+| `dst_ports` | array | no | Destination ports (default `[]`). prefixd sorts them and removes repeats before preview and creation. More than `guardrails.max_ports` distinct ports (default 5) are refused with 422; manual rules are not split. Refused with 400 for `"icmp"` and `"icmpv6"`, which have no ports. |
 | `src_prefix` | string | no | Same-family source CIDR; requires `guardrails.allow_src_prefix_match`. Host bits are cleared. Discard, police and VPN `mark`; refused for `blackhole`; see [source-prefix matches](#source-prefix-matches) |
 | `src_ports` | array | no | UDP source ports (default `[]`, which means not matched). Discard, police and VPN `mark`; refused for `blackhole`; see [amplification matches](#amplification-matches) |
 | `fragment` | string | no | `"non_first"` matches non-first IP fragments. Discard, police and VPN `mark`; refused for `blackhole` |
@@ -2363,8 +2367,8 @@ bytes/second. Zero, missing rates and values such as 16,777,217 bits/second or
 is saved or the speaker is called. Discard requests must not carry a rate.
 
 ICMP selectors must match the victim's address family: use `"icmp"` for IPv4
-and `"icmpv6"` for IPv6. A mismatch returns `400` before intent is saved or the
-speaker is called. For example, an IPv6 ICMP discard request is:
+and `"icmpv6"` for IPv6. A mismatch, or either one with `dst_ports`, returns
+`400` before intent is saved or the speaker is called. For example, an IPv6 ICMP discard request is:
 
 ```json
 {

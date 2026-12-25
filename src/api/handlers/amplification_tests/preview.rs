@@ -281,9 +281,9 @@ async fn ports_the_service_removes_are_listed_only_where_the_step_uses_them() {
                 vec![123],
                 vec![],
             ),
-            // A blackhole has no ports, and ICMP has no allowed ports.
+            // A blackhole and ICMP match no ports.
             ("ack_flood", vec![80], vec![], vec![], vec![], vec![]),
-            ("icmp_flood", vec![80], vec![], vec![80], vec![], vec![]),
+            ("icmp_flood", vec![80], vec![], vec![], vec![], vec![]),
         ] {
             if victim == WEB && vector == "syn_flood" {
                 continue;

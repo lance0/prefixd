@@ -768,6 +768,21 @@ to at least `1` (default `500`) before upgrading.
 than 256 bytes, as the API does. A script that creates accounts with a shorter
 one exits with code 1. Existing accounts keep signing in.
 
+## ICMP rules and destination ports
+
+An `icmp_flood` ban that reported destination ports created a rule with ICMP and
+a port, which matches no packet. Policy now ignores those ports, so the next ban
+gets a rule for all ICMP to the victim. Check before upgrading:
+
+- **Playbooks.** An `icmp_flood` playbook with `require_top_ports: true` is no
+  longer selected. Remove that line to act on ICMP floods.
+- **Scripts.** `POST /v1/mitigations` and its preview refuse `icmp` or `icmpv6`
+  with `dst_ports` with `400`.
+- **Live rules.** An existing ICMP rule with ports is no longer extended or
+  renewed. It ends at its deadline or with its unban. A detector that reports an
+  attack only once doesn't replace it: create a manual rule for an ICMP attack
+  that is still running.
+
 ## PostgreSQL 16 to 18
 
 **Before.** Use the same release, project, POP, mode, speaker and password
