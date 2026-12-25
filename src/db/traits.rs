@@ -673,6 +673,14 @@ pub trait RepositoryTrait: Send + Sync {
         now: Timestamp,
         observing: &std::collections::BTreeMap<String, String>,
     ) -> Result<crate::domain::ObservedTotals>;
+
+    /// Who sent attacks at any POP, from the reports stored in `start..end`.
+    async fn attack_senders(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Result<crate::domain::AttackSenders>;
+
     /// Record an accepted speaker mutation using the turn's completion allowance.
     /// With a lifecycle budget, `fence` is checked before COMMIT; without one,
     /// the write follows `insert_audit` and checks no fence, as before budgets.

@@ -1,6 +1,7 @@
 # ADR 050: Record which customer address sent an attack
 
-**Accepted, 2026-12-25.** The record is built. The list that reads it is planned.
+**Accepted, 2026-12-25.** The record and the endpoint that lists it are built. The
+dashboard page is planned.
 
 ## Context
 
@@ -44,4 +45,7 @@ prefixd makes no rule against outgoing attacks and contacts no customer.
   operator's own records say who used it.
 - Alertmanager and generic webhook reports carry no direction. They store the
   customer but never sent rates.
-- The API does not return the new columns until the list is built.
+- `GET /v1/reports/outgoing` lists the addresses. Reports of one address and
+  customer at most an hour apart are one attack, because a detector can report the
+  same attack again and again. The answer has no attacked address: those exist only
+  in the raw detector text, which the query never reads.

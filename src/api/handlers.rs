@@ -86,6 +86,9 @@ pub use observe::{
 };
 use observe::{Evidence, Extension, ObservedBan, Observing};
 
+mod outgoing;
+pub use outgoing::{__path_outgoing_report, outgoing_report};
+
 mod rates;
 pub(crate) use rates::{__path_attack_rates, ChartWindow, RateCache, attack_rates};
 

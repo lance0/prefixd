@@ -249,6 +249,74 @@ async fn doctor_authentication_is_local_and_does_not_stamp_tokens() {
     assert!(spec.paths.paths[path].get.is_some());
 }
 
+#[tokio::test]
+async fn outgoing_report_needs_a_viewer_of_this_pop() {
+    let path = "/v1/reports/outgoing";
+    for mode in [AuthMode::None, AuthMode::Mtls] {
+        let (status, _, body) = send(&fixture(mode).app, "GET", path, &[], None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let f = fixture(AuthMode::Credentials);
+    let mut allowed = Vec::new();
+    for (name, role) in [
+        ("out-viewer", OperatorRole::Viewer),
+        ("out-operator", OperatorRole::Operator),
+        ("out-admin", OperatorRole::Admin),
+    ] {
+        allowed.push(("cookie", login(&f.app, &f.repo, name, role).await));
+    }
+    let token = async |name: &str, scope, source: Option<&str>, pop: Option<&str>| {
+        let request = prefixd::auth::token::NewToken {
+            name: name.into(),
+            scope,
+            source: source.map(Into::into),
+            pop: pop.map(Into::into),
+            expires_at: None,
+        };
+        let created = prefixd::auth::token::create(
+            f.repo.as_ref(),
+            request,
+            "admin",
+            &prefixd::domain::AccessWriter::LocalCli,
+            jiff::Timestamp::now(),
+        );
+        ("authorization", bearer(&created.await.unwrap().1))
+    };
+    for (name, scope) in [
+        ("operator", TokenScope::Operator),
+        ("admin", TokenScope::Admin),
+    ] {
+        allowed.push(token(name, scope, None, None).await);
+        allowed.push(token(&format!("{name}-here"), scope, None, Some("test-pop")).await);
+    }
+    let ingest = token("ingest", TokenScope::Ingest, Some("fastnetmon"), None).await;
+    let elsewhere = token("elsewhere", TokenScope::Admin, None, Some("another-pop")).await;
+
+    let get = async |headers: &[(&str, &str)]| send(&f.app, "GET", path, headers, None).await;
+    for (header, value) in &allowed {
+        let (status, _, body) = get(&[(*header, value)]).await;
+        assert_eq!(status, StatusCode::OK, "{header}: {body}");
+        assert!(body.contains("\"senders\":[]"), "{body}");
+    }
+    let garbage = ("authorization", "Bearer prefixd_wrong".to_string());
+    for (credential, expected) in [
+        (None, "authentication_required"),
+        (Some(&garbage), "invalid_token"),
+        (Some(&ingest), "ingest_token_forbidden"),
+        (Some(&elsewhere), "token_pop_mismatch"),
+    ] {
+        let headers: Vec<_> = (credential.iter()).map(|(h, v)| (*h, v.as_str())).collect();
+        let (status, _, body) = get(&headers).await;
+        let refused = match expected {
+            "authentication_required" | "invalid_token" => StatusCode::UNAUTHORIZED,
+            _ => StatusCode::FORBIDDEN,
+        };
+        assert_eq!(status, refused, "{body}");
+        assert!(body.contains(&format!("\"code\":\"{expected}\"")), "{body}");
+        assert!(!body.contains("senders"), "{body}");
+    }
+}
+
 /// The routes an ingest token reaches (ADR 034 §3 and ADR 047).
 const INGEST_ROUTES: [(&str, &str); 7] = [
     ("post", "/v1/events"),
@@ -2813,6 +2881,7 @@ const ROUTE_ACCESS: &[(&str, &str, RouteAccess)] = &[
     ("get", "/v1/ip/{ip}/history", RouteAccess::Viewer),
     ("get", "/v1/pops", RouteAccess::Viewer),
     ("get", "/v1/reports/incident", RouteAccess::Viewer),
+    ("get", "/v1/reports/outgoing", RouteAccess::Viewer),
     ("get", "/v1/signal-groups", RouteAccess::Viewer),
     ("get", "/v1/signal-groups/{id}", RouteAccess::Viewer),
     (
