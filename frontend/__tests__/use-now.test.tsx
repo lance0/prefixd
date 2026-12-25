@@ -230,7 +230,7 @@ describe("what is going on now", () => {
   })
 
   it("says that health is old when it cannot be read again, and that an export problem is from then", async () => {
-    const problem = { mitigation_id: "held", prefix: "203.0.113.1/32", kind: "no_matching_family" }
+    const problem = { mitigation_id: "held", prefix: "203.0.113.1/32", reason: "family_not_negotiated", message: "Family not negotiated.", observed_at: at(-9), retained: false }
     const exports = { historical: false, observed_at: at(-9), rules: 2, counts: { committed: 1, withheld: 1, pending: 0 }, errors: 0, no_local_route: 0, unexported: [problem] }
     controller.route("GET", "/v1/health/detail", () => json({ status: "healthy", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 2, database: "connected", gobgp: { status: "connected" }, auth_mode: "none", speaker: { backend: "rustbgpd", capabilities: { rule_reader: true, peer_observer: true, flowspec_export: true }, flowspec_exports: exports } }))
     const { result, handles } = show()
@@ -246,7 +246,7 @@ describe("what is going on now", () => {
   })
 
   it("claims nothing about the rules while the speaker does not answer, and reads again as soon as it does", async () => {
-    const problem = { mitigation_id: "held", prefix: "203.0.113.1/32", kind: "no_matching_family" }
+    const problem = { mitigation_id: "held", prefix: "203.0.113.1/32", reason: "family_not_negotiated", message: "Family not negotiated.", observed_at: at(-9), retained: false }
     const exports = { historical: false, observed_at: at(-9), rules: 2, counts: { committed: 1, withheld: 1, pending: 0 }, errors: 0, no_local_route: 0, unexported: [problem] }
     const slow = deferred<Response>()
     let isDown = false

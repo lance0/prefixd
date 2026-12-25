@@ -666,6 +666,14 @@ export interface ExportWarning {
   message: string
 }
 
+interface UnexportedRule extends ExportWarning {
+  mitigation_id: string
+  prefix: string
+  observed_at: string
+  /** This warning came from a previous pass, not the latest one. */
+  retained: boolean
+}
+
 export interface DispositionCounts {
   committed: number
   withheld: number
@@ -1095,7 +1103,7 @@ export interface HealthResponse {
       counts: DispositionCounts
       errors: number
       no_local_route: number
-      unexported: ({ mitigation_id: string; prefix: string } & ExportWarning)[]
+      unexported: UnexportedRule[]
     }
     /** Present when the speaker reports exact-key FlowSpec export. */
     flowspec_exports?: {
@@ -1105,7 +1113,7 @@ export interface HealthResponse {
       counts: DispositionCounts
       errors: number
       no_local_route: number
-      unexported: ({ mitigation_id: string; prefix: string } & ExportWarning)[]
+      unexported: UnexportedRule[]
     }
   }
   /** Operations incident state; additive, absent from older controllers. */
