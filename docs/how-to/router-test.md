@@ -3,7 +3,8 @@
 Open the [Junos](router-test-junos.md), [IOS XR](router-test-ios-xr.md) or
 [FRR](router-test-frr.md) sheet beside this page. All commands here come from
 [our FRR run on 2026-12-22](../reference/qualification/router-test-frr-2026-12-22.md).
-Use an authenticated operator CLI pointed at the **test** controller.
+Use an authenticated operator CLI pointed at the **test** controller. For a live
+rule during an attack, use [Is my rule working?](is-my-rule-working.md).
 
 ## Before you send anything
 

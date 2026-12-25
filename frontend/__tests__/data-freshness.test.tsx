@@ -80,7 +80,7 @@ function answer(respond: () => Response | Promise<Response>) {
 }
 
 async function renderPage(feed: "connected" | "down") {
-  const app = appWrapper({ withoutAuth: true })
+  const app = appWrapper()
   const view = render(<Page />, { wrapper: app.wrapper })
   await advance(0)
   const socket = FakeSocket.last
