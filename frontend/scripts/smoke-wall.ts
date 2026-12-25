@@ -36,7 +36,9 @@ try {
 
   await page.goto(`${origin}/correlation/groups`)
   await page.getByText("No attack is listed").waitFor()
-  assert.equal(await page.getByRole("link", { name: "1 open attack has no rule." }).count(), isOpen ? 1 : 0)
+  const withoutRule = page.getByRole("link", { name: "1 report of an open attack has no rule of its own." })
+  if (isOpen) await withoutRule.waitFor()
+  assert.equal(await withoutRule.count(), isOpen ? 1 : 0)
 } finally {
   await browser.close()
 }
