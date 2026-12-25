@@ -3958,8 +3958,10 @@ uses only the receiving controller's inventory. Check other POPs before
 adding an entry, even when this controller does not ask for confirmation.
 
 An IPv4-mapped prefix (`::ffff:203.0.113.10/128`) returns `400` naming the
-IPv4 form, because it would never protect the IPv4 host. A NUL in `prefix` or
-`reason` returns `400 validation_failed` naming that field.
+IPv4 form, because it would never protect the IPv4 host. An IPv6 prefix length
+with a leading zero (`2001:db8::/032`) returns `400`, because PostgreSQL cannot
+parse it as `inet` and one stored row would fail every safelist overlap check. A
+NUL in `prefix` or `reason` returns `400 validation_failed` naming that field.
 
 Adding an entry also withdraws every live blackhole and non-host FlowSpec rule
 on this POP whose destination overlaps the prefix in either direction, under
@@ -4053,7 +4055,9 @@ Authorization: Bearer <token>
 
 `prefix` is the stored CIDR, e.g. `8.9.8.9/32`. Both a percent-encoded separator
 (`/v1/safelist/8.9.8.9%2F32`) and a literal slash (`/v1/safelist/8.9.8.9/32`)
-are accepted, so proxies that decode `%2F` work too.
+are accepted, so proxies that decode `%2F` work too. Delete compares the exact
+stored text, so a row stored by an earlier release with a spelling the API now
+refuses, such as `2001:db8::/032`, is still removable by that spelling.
 
 **Response (204 No Content)**
 

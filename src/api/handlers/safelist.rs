@@ -1,7 +1,6 @@
 use crate::api::error::{Json, Path};
 use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
 use std::sync::Arc;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -14,10 +13,8 @@ use crate::error::PrefixdError;
 use super::{MAX_STRING_LEN, MAX_USERNAME_LEN, validate_string_len};
 
 fn validate_cidr(prefix: &str) -> Result<ipnet::IpNet, PrefixdError> {
-    prefix
-        .parse::<ipnet::IpNet>()
-        .or_else(|_| prefix.parse::<IpAddr>().map(ipnet::IpNet::from))
-        .map_err(|_| PrefixdError::InvalidRequest("invalid prefix".into()))
+    crate::config::parse_safelist_prefix(prefix)
+        .map_err(|error| PrefixdError::InvalidRequest(error.to_string()))
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -1315,6 +1312,8 @@ mod tests {
         assert!(super::validate_cidr("203.0.113.0/24").is_ok());
         assert!(super::validate_cidr("2001:db8::/64").is_ok());
         assert!(super::validate_cidr("203.0.113.10").is_ok());
+        assert!(super::validate_cidr("203.0.113.0/08").is_ok());
+        assert!(super::validate_cidr("2001:db8::/0").is_ok());
     }
 
     #[test]
@@ -1322,5 +1321,13 @@ mod tests {
         assert!(super::validate_cidr("203.0.113.0/33").is_err());
         assert!(super::validate_cidr("2001:db8::/129").is_err());
         assert!(super::validate_cidr("203.0.113.0/not-a-mask").is_err());
+    }
+
+    #[test]
+    fn test_validate_cidr_rejects_ipv6_length_with_leading_zero() {
+        for bad in ["2001:db8::/032", "2001:db8::/03", "2001:db8::/00"] {
+            assert!(super::validate_cidr(bad).is_err(), "{bad}");
+        }
+        assert!(super::validate_cidr("2001:db8::/32").is_ok());
     }
 }

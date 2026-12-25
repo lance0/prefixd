@@ -918,7 +918,11 @@ safelist:
 
 Entries are host addresses or CIDRs. An IPv4-mapped IPv6 entry
 (`::ffff:203.0.113.10/128`) is refused at load, naming the IPv4 form, because
-victims are matched as IPv4 and it would never protect the host.
+victims are matched as IPv4 and it would never protect the host. An IPv6 prefix
+length with a leading zero, such as `2001:db8::/032`, is refused too: PostgreSQL
+cannot parse it as `inet`, and one stored entry with that spelling makes every
+safelist overlap check fail. IPv4 lengths with a leading zero (`10.1.0.0/08`),
+host bits and uppercase IPv6 addresses remain accepted and are stored as typed.
 
 ### Correlation
 

@@ -71,6 +71,7 @@ whichever is longer.
 | Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.90.0. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
 | GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; skip lease checks and verify namespace and routes. [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
 | several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039) | Before, during |
+| safelist entries from an earlier release | Find stored rows PostgreSQL cannot cast to `inet` and delete them by exact text; check `safelist.prefixes` for IPv6 lengths with a leading zero. [Safelist IPv6 prefix lengths](#safelist-ipv6-prefix-lengths) | Before, after |
 | blackhole playbooks | Review blackhole leasing and detector sources, and run the new `prefixd --check` before you stop 0.30.0. It refuses an enforced blackhole step without its own lease or a listed source, as do startup, reload and save, even if 0.30.0 runs with that step now. The copy for going back needs `blackhole.detector_sources`. [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks), [Schema 029 is one-way](#schema-029-is-one-way) | Before |
 | PostgreSQL 14 or 15 | Move to 16 or 18 first. prefixd does not check the version and still starts. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
 | a connection pooler or a low `max_connections` | Allow four more connections per controller for searches and observations. [Update the API clients](#update-the-api-clients) | Before |
@@ -450,6 +451,29 @@ after a restart, remove it from every configuration file as well.
 A failed import stops initial startup or leaves a standby unready until a
 retry succeeds. Check the stored safelist for entries added by older standbys:
 upgrading never removes them.
+
+## Safelist IPv6 prefix lengths
+
+New releases refuse an IPv6 prefix length with a leading zero, such as
+`2001:db8::/032`, in the API, `prefixd --check`, startup, reload and configured
+imports. PostgreSQL cannot parse that length as `inet`, so storing it as text
+would make every safelist overlap check fail until the row is deleted. IPv4
+lengths with a leading zero, host bits and uppercase IPv6 remain accepted.
+
+A row already stored by an earlier release stays until deleted. Startup still
+starts, logs `invalid stored safelist prefix` with the prefix hash and
+`customer protection coverage unknown`, and reports protection coverage as
+unknown; safelist checks fail until the row is removed. Find every stored row
+that PostgreSQL cannot cast:
+
+```sql
+SELECT prefix FROM safelist WHERE NOT pg_input_is_valid(prefix, 'inet');
+```
+
+Delete each row by its exact stored spelling through the dashboard, the API or
+`prefixdctl safelist remove '<prefix>'`; deleting through the API records the
+audit entry. Remove the same spelling from `safelist.prefixes` in every
+controller's `prefixd.yaml`, because the new release refuses that file.
 
 ## Time text and input
 
