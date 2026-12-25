@@ -101,8 +101,8 @@ class Profiles(unittest.TestCase):
         self.assertEqual(services["dashboard"]["image"], "prefixd-dashboard:dev")
 
     def test_auxiliary_images_are_version_and_digest_pinned(self):
-        services = self.model("rustbgpd")["services"]
-        for name in ("nginx", "postgres", "prometheus", "grafana"):
+        services = self.model("gobgp")["services"]
+        for name in ("nginx", "postgres", "prometheus", "grafana", "gobgp-net"):
             with self.subTest(image=name):
                 image = services[name]["image"]
                 self.assertRegex(image, r"^[^@]+:[^:@]+@sha256:[0-9a-f]{64}$")
@@ -190,6 +190,20 @@ class Profiles(unittest.TestCase):
                     owner = services["gobgp-net"]
                     self.assertIn("prefixd", owner["networks"]["default"]["aliases"])
                     self.assertEqual([p["target"] for p in owner["ports"]], [179])
+                    # It holds a network, so it needs no root, capability or disk.
+                    for key, value in {
+                        "user": "999:999",
+                        "init": True,
+                        "entrypoint": ["sleep", "infinity"],
+                        "command": [],
+                        "read_only": True,
+                        "cap_drop": ["ALL"],
+                        "security_opt": ["no-new-privileges:true"],
+                    }.items():
+                        self.assertEqual(owner.get(key), value, key)
+                    self.assertFalse(owner.get("privileged"))
+                    self.assertFalse(owner.get("cap_add"))
+                    self.assertFalse(owner.get("volumes"))
                     self.assertIn("--api-hosts=127.0.0.1:50051", services[profile]["command"])
                     self.assertIn("--pprof-disable", services[profile]["command"])
                     self.assertIn("--metrics-path=", services[profile]["command"])
@@ -334,12 +348,18 @@ class Profiles(unittest.TestCase):
                 return result.stdout.split()
 
             base = self.model("gobgp")
-            self.assertEqual(shown("gobgp", "!reset []"), ["published:", '"179"'])
+            self.assertEqual(shown("gobgp", "!reset []"), ["target:", "179", "published:", '"179"'])
             self.assertEqual(self.model("gobgp", overlay=str(override)), base)
             self.assertEqual(shown("gobgp-net", "!reset []"), [])
             self.assertEqual(
                 shown("gobgp-net", '!override ["127.0.0.1:1179:179"]'),
-                ["host_ip:", "127.0.0.1", "published:", '"1179"'],
+                ["host_ip:", "127.0.0.1", "target:", "179", "published:", '"1179"'],
+            )
+            # A random host port has no "published" line.
+            self.assertEqual(shown("gobgp-net", '!override ["179"]'), ["target:", "179"])
+            self.assertEqual(
+                shown("gobgp-net", '!override ["127.0.0.1:1179:50051"]'),
+                ["host_ip:", "127.0.0.1", "target:", "50051", "published:", '"1179"'],
             )
 
     def test_lab_overlay_adds_frr_without_publishing_bgp_ports(self):
@@ -966,8 +986,10 @@ class SpeakerRestart(unittest.TestCase):
         def working():
             # From another container, the way nginx and the dashboard connect.
             ready = ("wget", "-q", "-T", "3", "-O", "/dev/null", "http://prefixd:8080/v1/ready")
-            if compose("exec", "-T", "postgres", *ready, check=False).returncode:
-                return False
+            bgp = ("nc", "-z", "-w", "3", "prefixd" if profile == "gobgp" else profile, "179")
+            for probe in (ready, bgp):
+                if compose("exec", "-T", "postgres", *probe, check=False).returncode:
+                    return False
             routes = ctl("speaker", "list-routes", check=False)
             return not routes.returncode and "203.0.113.10/32" in routes.stdout
 
@@ -984,10 +1006,10 @@ class SpeakerRestart(unittest.TestCase):
                 *("exec", "-T", "postgres", "psql", "-XqAt", "-U", "prefixd", "-c", query)
             ).stdout
 
-        def started():
-            speaker = compose("ps", "-q", profile).stdout.strip()
+        def started(service=profile):
+            container = compose("ps", "-q", service).stdout.strip()
             form = "{{.State.StartedAt}}"
-            return speaker, run("docker", "inspect", "--format", form, speaker).stdout
+            return container, run("docker", "inspect", "--format", form, container).stdout
 
         run("scripts/compose-bootstrap.sh", "env", profile)
         try:
@@ -1003,12 +1025,14 @@ class SpeakerRestart(unittest.TestCase):
             wait("before the restart")
             before = rules()
             self.assertIn("|active|", before)
+            controlling = started(controller)
 
             speaker, start = started()
             compose("restart", profile)
             self.assertNotEqual(started()[1], start)
             wait("after docker compose restart")
             self.assertEqual(rules(), before)
+            self.assertEqual(started(controller), controlling)
 
             speaker, start = started()
             run(
@@ -1022,6 +1046,14 @@ class SpeakerRestart(unittest.TestCase):
                 time.sleep(0.5)
             wait("after a crash")
             self.assertEqual(rules(), before)
+            self.assertEqual(started(controller), controlling)
+
+            if profile == "gobgp":
+                # Both containers must follow when their network goes away.
+                compose("restart", "gobgp-net")
+                self.assertNotEqual(started(controller), controlling)
+                wait("after a restart of its network")
+                self.assertEqual(rules(), before)
         except BaseException:
             print(compose("logs", "--tail", "50", check=False).stdout)
             raise

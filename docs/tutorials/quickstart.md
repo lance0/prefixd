@@ -369,8 +369,8 @@ profile `.env` records.
 ## Stop and start the stack
 
 `docker compose down` stops and removes every container of the deployment: the
-controller, the speaker and `init` too, because `.env` records the profile. It
-keeps the named volumes, so `docker compose up -d --no-build` brings back the
+controller, the speaker, `init` and, on GoBGP, `gobgp-net` too, because `.env`
+records the profile. It keeps the named volumes, so `docker compose up -d --no-build` brings back the
 same mitigations, operators, tokens and audit history. `down -v` also deletes
 those volumes: configuration, state and history. Do not use it as an upgrade or
 speaker-switch procedure. Check that nothing of the deployment is left running:
@@ -413,8 +413,8 @@ docker compose exec gobgp gobgp neighbor
 docker compose exec gobgp gobgp global rib -a ipv4-flowspec
 ```
 
-nginx serves HTTP/WebSocket on port 80. The selected speaker publishes BGP port
-179; Prometheus publishes 9091 and Grafana 3001 on host loopback only. PostgreSQL,
+nginx serves HTTP/WebSocket on port 80. BGP port 179 is published by `rustbgpd`,
+or by `gobgp-net` for GoBGP; Prometheus publishes 9091 and Grafana 3001 on host loopback only. PostgreSQL,
 controller HTTP and speaker management are not published separately. Public
 application proxies block metrics. Use HTTPS at the public ingress for a
 remote deployment. The running controller enforces TTLs. For what a controller
