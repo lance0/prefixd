@@ -2,6 +2,7 @@
 
 import type { ReactNode } from "react"
 import Link from "next/link"
+import { usePathname, useSearchParams } from "next/navigation"
 import { CircleAlert, TriangleAlert } from "lucide-react"
 import { operationsCauseText } from "@/components/dashboard/status-pill"
 import { useNowView } from "@/components/dashboard/now-provider"
@@ -10,9 +11,11 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
 import { useHealthDetail } from "@/hooks/use-api"
 import { useDataFreshness } from "@/hooks/use-data-freshness"
+import { usePermissions } from "@/hooks/use-permissions"
 import type { HealthResponse } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { formatRelative } from "@/lib/format"
+import { placeOf } from "@/lib/navigation"
 import { exportReadFailed, speakerIsSilent, type RuleStateContext } from "@/lib/rule-state"
 import { cn } from "@/lib/utils"
 
@@ -27,8 +30,6 @@ export interface Warning {
   lead: ReactNode
   rest?: ReactNode
 }
-
-const RESUME_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/how-to/troubleshooting.md#automatic-mitigations-are-paused"
 
 /** That rules are not known to work, that nothing new is protected, that anyone can change it: these never wait behind a click. */
 const ALWAYS_SHOWN = new Set(["speaker", "automation", "auth"])
@@ -115,6 +116,16 @@ function routerWarning(health: HealthResponse): Warning | null {
   return warning(clauses.length === 1 ? `Router ${clauses[0]}.` : `Routers: ${clauses.join("; ")}.`)
 }
 
+function HowToResume() {
+  const { isAdmin } = usePermissions()
+  const { href } = placeOf(usePathname(), useSearchParams().get("tab"))
+
+  // The button is on that page.
+  if (isAdmin && href === "/admin") return null
+
+  return isAdmin ? <>Resume it in <Link href="/admin" className="underline underline-offset-4">Settings &gt; System</Link>.</> : "An admin can resume it."
+}
+
 function automationWarning(health: HealthResponse, formatMoment: (value: string) => string): Warning | null {
   const automation = health.automation
 
@@ -128,7 +139,7 @@ function automationWarning(health: HealthResponse, formatMoment: (value: string)
       lead: "Automation is paused.",
       rest: <>
         Detectors add and extend nothing, and rules still end on time.{by || at ? ` ${/[.!?]$/.test(who) ? who : `${who}.`}` : ""}{" "}
-        An admin resumes it with <a href={RESUME_GUIDE} target="_blank" rel="noopener noreferrer" className="font-mono text-[0.8125rem] underline underline-offset-4">POST /v1/automation/resume<span className="sr-only"> (how to, opens in a new tab)</span></a>.
+        <HowToResume />
       </>,
     }
   }

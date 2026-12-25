@@ -1140,15 +1140,36 @@ export interface HealthResponse {
   /** Current inventory and safelist warnings; null when coverage could not be read. */
   protection_warnings?: string[] | null
   /** Whether detectors add and extend rules; additive, absent from older controllers. */
-  automation?: {
-    state: "active" | "paused" | "unknown"
-    paused_at?: string
-    /** `paused_by` and `reason` are only sent to operators and administrators. */
-    paused_by?: string
-    reason?: string
-  }
+  automation?: AutomationStatus
   // True only after successful observation of at least one peer, all established.
   bgp_session_up: boolean
+}
+
+export interface AutomationStatus {
+  state: "active" | "paused" | "unknown"
+  /** Changes with every pause and every resume; absent when unknown. */
+  revision?: number
+  paused_at?: string
+  /** `paused_by` and `reason` are only sent to operators and administrators. */
+  paused_by?: string
+  reason?: string
+}
+
+export interface AutomationChangeResponse extends AutomationStatus {
+  /** False when it was in this state already: nothing was written, also not the reason. */
+  changed: boolean
+  durable: boolean
+  /** Only after a pause. `unknown`: a report from before it may still add a rule. */
+  local_drain?: "finished" | "unknown"
+}
+
+/** What a pause held back. The API sends more. */
+export interface AutomationReview extends AutomationStatus {
+  paused_events_total: number
+  expiring_soon: { mitigation_id: string; victim_ip: string; expires_at: string }[]
+  /** Rules of open attacks that ended during the pause; the list has the last 100. */
+  unprotected_attacks_total: number
+  unprotected_attacks: { mitigation_id: string; victim_ip: string }[]
 }
 
 export type OperationsIncidentKind = "controller" | "detector"
@@ -1480,6 +1501,27 @@ export async function getHealthDetail(): Promise<HealthResponse> {
     build: parseControllerBuild(data.build),
     bgp_session_up: bgpSessionUp,
   }
+}
+
+/** The controller answers these reads within 5 seconds, or says that it cannot. */
+const automationRead = () => ({ cache: "no-store", signal: AbortSignal.timeout(10_000) }) as const
+
+export const getAutomation = () => fetchApi<AutomationStatus>("/v1/automation", automationRead())
+export const getAutomationReview = () => fetchApi<AutomationReview>("/v1/automation/review", automationRead())
+
+/** An answer without the wanted state confirms nothing. */
+function requireAutomation(answer: AutomationChangeResponse | null, state: "active" | "paused"): AutomationChangeResponse {
+  const saved = requireMutationField(answer, "durable", (durable) => durable === true)
+
+  return requireMutationField(saved, "state", (now) => now === state)
+}
+
+export async function pauseAutomation(reason: string): Promise<AutomationChangeResponse> {
+  return requireAutomation(await fetchApi("/v1/automation/pause", { method: "POST", body: JSON.stringify({ reason }) }), "paused")
+}
+
+export async function resumeAutomation(reason: string): Promise<AutomationChangeResponse> {
+  return requireAutomation(await fetchApi("/v1/automation/resume", { method: "POST", body: JSON.stringify({ reason }) }), "active")
 }
 
 export async function getStats(): Promise<Stats> {
