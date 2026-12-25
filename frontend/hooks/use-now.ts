@@ -158,16 +158,16 @@ export function useNow(): NowView {
   const isLatest = (report: Event) => isHeld.has(report) || (read !== undefined && reportsCover(read, Date.parse(report.ingested_at)))
   const refused = refusedAttacks(known, rows, now, held).map((report) => (isLatest(report) ? report : { ...report, outcome: undefined }))
 
-  const settled = [groups, correlation, playbooks, refusals, open].every(({ data, error }) => data || error) && (!needsReports || read || reports.error)
+  const healthIsCurrent = health.data !== undefined && !health.error && !health.isStale
+
+  const settled = [groups, correlation, playbooks, refusals, open, health].every(({ data, error }) => data || error) && (!needsReports || read || reports.error)
 
   const isComplete = groups.data !== undefined && !groups.isOld && !groups.data.has_more && correlation.data !== undefined && !correlation.error
     && !(needsReports && reports.error) && refused.every((report) => report.outcome !== undefined) && refusals.data !== undefined && !refusals.error && !isLate(performance.now() - refusals.data.receivedAt) && reportsCover(refusals.data, now - RECENT_REPORT_MS)
-    // A standby controller does not list the open attacks that have no known answer.
-    && open.data?.isAll === true && !open.error && !isLate(performance.now() - open.data.receivedAt) && health.data?.status !== "standby"
+    // A standby controller does not list the open attacks that have no known answer. Only current health tells that it is none.
+    && open.data?.isAll === true && !open.error && !isLate(performance.now() - open.data.receivedAt) && healthIsCurrent && health.data?.status !== "standby"
 
   const freshness = { page, rowsAgeMs: list.data ? performance.now() - list.data.receivedAt : null, rowsFailed: list.error !== undefined }
-
-  const healthIsCurrent = health.data !== undefined && !health.error && !health.isStale
 
   const context: RuleStateContext = {
     speakerEvidence, health: health.data, healthIsOld: health.data !== undefined && !healthIsCurrent, freshness, now, formatTime: (value) => formatMoment(value, now),

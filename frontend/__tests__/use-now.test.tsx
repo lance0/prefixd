@@ -263,6 +263,15 @@ describe("what is going on now", () => {
     expect(state()).toMatchObject({ id: "not_exported", detail: expect.stringMatching(/from an earlier read/) })
   })
 
+  it("does not call the list complete while health is unknown, because a standby controller lists less", async () => {
+    mitigations = [rule("held", "203.0.113.1")]
+    const { result, handles } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: [], isComplete: true }))
+    controller.route("GET", "/v1/health/detail", () => failure(500))
+    await act(() => handles.mutate()("health-detail"))
+    await waitFor(() => expect(addressesInNeed(result.current)).toBeNull())
+  })
+
   it("claims nothing about the rules while the speaker does not answer, and reads again as soon as it does", async () => {
     const problem = { mitigation_id: "held", prefix: "203.0.113.1/32", reason: "family_not_negotiated", message: "Family not negotiated.", observed_at: at(-9), retained: false }
     const exports = { historical: false, observed_at: at(-9), rules: 2, counts: { committed: 1, withheld: 1, pending: 0 }, errors: 0, no_local_route: 0, unexported: [problem] }
