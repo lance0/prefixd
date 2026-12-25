@@ -1375,8 +1375,9 @@ Expect repairs if the speaker lost local rules.
 ### Other Compose profiles
 
 For GoBGP use profile `gobgp`, service `prefixd-gobgp` and
-`configs/prefixd-gobgp.yaml` instead. Skip the lease check. If you recreate
-GoBGP, recreate the namespace owner and controller together with
+`configs/prefixd-gobgp.yaml` instead. Skip the lease check. If you restart or
+recreate GoBGP (or edit `configs/gobgp.conf`, which plain `up -d` does not
+notice), recreate the namespace owner and controller together with
 `docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp`.
 Do not enable both profiles. Older deployments with the `prefixd` service and
 `./configs` bind mount need the [v0.19.1 procedure](#compose-keep-your-file-and-pin-the-image);

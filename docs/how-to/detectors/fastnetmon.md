@@ -493,6 +493,28 @@ notify_script_path = /usr/local/bin/prefixd-fastnetmon.sh
 
 `notify_script_path` is the only notify-script setting in FastNetMon Community. The script file must exist when FastNetMon starts, or notifications are disabled.
 
+Setting `notify_script_path` replaces any existing notify script. To keep an existing script running beside prefixd, install a wrapper that buffers stdin once and runs both scripts in parallel so a slow or failing first script cannot delay or stop `prefixd-fastnetmon.sh`, make it executable, and point `notify_script_path` at `/usr/local/bin/fastnetmon-notify-wrapper.sh`:
+
+```bash
+#!/bin/bash
+set -u
+umask 077
+payload=$(mktemp) || exit 1
+trap 'rm -f "$payload"' EXIT
+# FastNetMon sends details only with a ban. On an unban, do not wait for them.
+if [[ "${4:-}" == ban && ! -t 0 ]]; then cat > "$payload"; fi
+
+/usr/local/bin/existing-notify.sh "$@" < "$payload" &
+existing_pid=$!
+/usr/local/bin/prefixd-fastnetmon.sh "$@" < "$payload" &
+prefixd_pid=$!
+
+wait "$prefixd_pid"
+prefixd_rc=$?
+wait "$existing_pid" || true
+exit "$prefixd_rc"
+```
+
 6. Restart FastNetMon:
 
 ```bash
