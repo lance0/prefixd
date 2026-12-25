@@ -19,7 +19,7 @@ import { useConfigDraft, useReloadBoundary } from "@/hooks/use-config-draft"
 import { usePermissions } from "@/hooks/use-permissions"
 import { useUnsavedChanges } from "@/hooks/use-unsaved-changes"
 import { useUrlFilters } from "@/hooks/use-url-filters"
-import { alertingText, canonicalDestinations, DEST_TYPES, destColor, destId, destLabel, type DestType } from "@/lib/alert-destinations"
+import { alertingText, canonicalDestinations, DEST_TYPES, destColor, destId, destLabel, hasKeptSecret, stripSavedIndex, type DestType } from "@/lib/alert-destinations"
 import { newsWords } from "@/lib/alert-news"
 import { apiErrorMessage, getAlertingConfig, serverErrors, testAlerting, updateAlertingConfig, type AlertingDestination, type AlertingTestResult } from "@/lib/api"
 import { alertingReview, configSignature } from "@/lib/config-change-review"
@@ -43,14 +43,22 @@ function emptyDest(type: DestType): DraftDestination {
   }
 }
 
-function toDraft(d: AlertingDestination, source: number): DraftDestination {
-  return { ...d, _id: newId(), _source: source, _saved: d }
+function toDraft(d: AlertingDestination, index: number): DraftDestination {
+  const clean = stripSavedIndex(d)
+
+  return { ...clean, _id: newId(), _source: d.saved_index ?? index, _saved: clean }
 }
 
 function stripDraftId(d: DraftDestination): AlertingDestination {
-  const { _id, _source, _saved, ...rest } = d
+  const { _id, _source, _saved, saved_index: _savedIndex, ...rest } = d
 
   return rest
+}
+
+function toPutDestination(d: DraftDestination): AlertingDestination {
+  const clean = stripDraftId(d)
+
+  return d._source === undefined ? clean : { ...clean, saved_index: d._source }
 }
 
 /** What the controller had against a save, with the destinations as they were sent. */
@@ -102,7 +110,7 @@ export function AlertingConfigPanel({ header = plain, onDirtyChange }: AlertingC
   baseRevision.current = base?.revision
 
   const draftPayload = draft !== null && draftEvents !== null
-    ? { destinations: draft.map(stripDraftId), events: draftEvents }
+    ? { destinations: draft.map(toPutDestination), events: draftEvents }
     : data ? { destinations: data.destinations, events: data.events } : null
 
   const review = useConfigSaveReview<{ destinations: AlertingDestination[]; events: string[] }>({
@@ -173,11 +181,17 @@ export function AlertingConfigPanel({ header = plain, onDirtyChange }: AlertingC
 
   const handleSave = async () => {
     if (!draft || !draftEvents || !base) return
-    const payload = { destinations: draft.map(stripDraftId), events: draftEvents }
+    const payload = { destinations: draft.map(toPutDestination), events: draftEvents }
     setRefusal(null)
 
     const reviewData = alertingReview(
-      { destinations: base.destinations, events: base.events },
+      {
+        destinations: base.destinations.map((dest, index) => ({
+          ...stripSavedIndex(dest),
+          saved_index: dest.saved_index ?? index,
+        })),
+        events: base.events,
+      },
       payload,
       {
         before: base.destinations.map((_, index) => `saved:${index}`),
@@ -256,14 +270,20 @@ export function AlertingConfigPanel({ header = plain, onDirtyChange }: AlertingC
     )
   }
 
-  const destinations: DraftDestination[] = draft ?? data.destinations.map((dest, index) => ({ ...dest, _id: `saved-${index}`, _source: index }))
+  const destinations: DraftDestination[] = draft ?? data.destinations.map((dest, index) => ({ ...stripSavedIndex(dest), _id: `saved-${index}`, _source: dest.saved_index ?? index }))
   const events = draftEvents ?? data.events
   // The controller tests what it uses, which is not the draft.
   const tested = data.destinations.length
 
   // Results name positions in the saved configuration. A draft can have moved,
   // removed or added some, so neither the place of a result nor that of a row is used.
-  const rows: AlertRow[] = destinations.map((dest) => ({ key: dest._id, dest: stripDraftId(dest), isDraft: draft !== null && (dest._saved === undefined ? "new" : isChanged(dest) ? "changed" : null), result: dest._source === undefined ? undefined : testResults?.find(({ index }) => index === dest._source) }))
+  const rows: AlertRow[] = destinations.map((dest) => ({
+    key: dest._id,
+    dest: stripDraftId(dest),
+    isDraft: draft !== null && (dest._saved === undefined ? "new" : isChanged(dest) ? "changed" : null),
+    needsSecret: draft !== null && !doc.saveBlocked && dest._source === undefined && dest._saved !== undefined && hasKeptSecret(dest),
+    result: dest._source === undefined ? undefined : testResults?.find(({ index }) => index === dest._source),
+  }))
 
   const test = canEditAlerting && tested > 0 ? (
     <Button variant="outline" size="sm" className="w-fit" onClick={() => { void handleTest() }} disabled={testing || busy}>
@@ -342,6 +362,7 @@ export function AlertingConfigPanel({ header = plain, onDirtyChange }: AlertingC
         index={index}
         itemId={id}
         saving={busy}
+        isOutdated={doc.saveBlocked}
         common={events}
         errorOf={(field) => byField.get(field)?.replace(/^destination\[\d+\] \([a-z]+\): /, "")}
         errors={rest.length > 0 ? <Refused errors={rest} /> : null}

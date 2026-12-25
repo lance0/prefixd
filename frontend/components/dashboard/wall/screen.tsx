@@ -296,7 +296,10 @@ export function WallScreen() {
   return (
     <main className="flex size-full flex-col gap-4 p-5">
       <header className="flex shrink-0 items-start justify-between gap-x-8 gap-y-3 portrait:flex-col-reverse">
-        <h1 className={cn("text-[1.75rem] leading-9 font-semibold tracking-tight text-pretty portrait:text-balance", lost && OLD)}>{data.title}</h1>
+        <div className={cn(lost && OLD)}>
+          <h1 className="text-[1.75rem] leading-9 font-semibold tracking-tight text-pretty portrait:text-balance">{data.title}</h1>
+          {data.titleNote ? <p className="text-xl text-pretty text-muted-foreground">{data.titleNote}</p> : null}
+        </div>
         <div className="text-right text-base text-muted-foreground portrait:flex portrait:w-full portrait:flex-row-reverse portrait:items-center portrait:justify-between">
           <div className="flex items-baseline justify-end gap-4 text-foreground">{pop ? <span className="text-[1.75rem] leading-9 font-semibold">{pop}</span> : null}<Clock /></div>
           <div className="flex justify-end">{lost ? null : <Updated at={rulesAt} />}</div>

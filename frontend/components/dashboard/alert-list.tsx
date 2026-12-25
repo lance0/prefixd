@@ -23,6 +23,8 @@ export interface AlertRow {
   result?: AlertingTestResult
   /** In the draft only: it is not saved, or not like this. */
   isDraft?: "new" | "changed" | null | false
+  /** Saved configuration changed under an open draft, so kept secrets must be re-entered. */
+  needsSecret?: boolean
 }
 
 /** What it gets: its own choice, or what is chosen for all. */
@@ -88,7 +90,7 @@ export function AlertsView({ header, notices, rows, common, test, pages = "", te
         {testError ? <p role="alert" className="border-b px-4 py-3 text-pretty text-destructive wrap-anywhere">The test could not be run. {testError}</p> : null}
         {rows.length === 0 ? <EmptyState title="No alerts are sent" description={empty} /> : (
           <ul aria-label="Destinations" className="@container">
-            {rows.map(({ key, dest, result, isDraft }, place) => {
+            {rows.map(({ key, dest, result, isDraft, needsSecret }, place) => {
               const id = destId(dest, place)
               const isEdited = editing === place
               const summary = destSummary(dest)
@@ -106,7 +108,7 @@ export function AlertsView({ header, notices, rows, common, test, pages = "", te
                           <DestName dest={dest} /><span className="sr-only">{summary ? `, ${summary}` : ""}, destination {place + 1}</span>
                         </button>
                       )}
-                      {summary || isDraft ? <span className="flex min-w-0 items-center gap-2 pl-5 text-[0.8125rem] text-muted-foreground">{summary ? <span className="truncate">{summary}</span> : null}{isDraft ? <span className="shrink-0 font-medium text-warning">Not saved</span> : null}</span> : null}
+                      {summary || isDraft || needsSecret ? <span className="flex min-w-0 items-center gap-2 pl-5 text-[0.8125rem] text-muted-foreground">{summary ? <span className="truncate">{summary}</span> : null}{needsSecret ? <span className="shrink-0 font-medium text-destructive">Enter secret again</span> : isDraft ? <span className="shrink-0 font-medium text-warning">Not saved</span> : null}</span> : null}
                     </span>
                     <span className="min-w-0 text-pretty text-muted-foreground @max-2xl:pl-5 @2xl:line-clamp-2">{news}</span>
                     {result ? <TestResult result={result} className="@max-2xl:pl-5" /> : null}
@@ -134,7 +136,7 @@ interface DestinationPanelProps extends PanelProps {
   actions?: ReactNode
 }
 
-function DestinationPanel({ row: { dest, result, isDraft }, index, total, common, test, pages, actions, ...props }: DestinationPanelProps) {
+function DestinationPanel({ row: { dest, result, isDraft, needsSecret }, index, total, common, test, pages, actions, ...props }: DestinationPanelProps) {
   const own = Boolean(dest.events && dest.events.length > 0)
   const events = eventsOf(dest, common)
   const isAll = events.length === 0
@@ -145,6 +147,7 @@ function DestinationPanel({ row: { dest, result, isDraft }, index, total, common
 
   return (
     <PanelFrame {...props} title={destLabel(dest)} isAddress={false} note={`Destination ${index + 1} of ${total}`} actions={actions}>
+      {needsSecret ? <Statement icon={<StatusIcon tone="bad" className="mt-0.5" />} lead="Enter the secret again" rest="The saved alerts changed while this draft was open, so the old secret can no longer be kept." /> : null}
       {isDraft ? <Statement icon={<StatusIcon tone="warn" className="mt-0.5" />} lead={isDraft === "new" ? "Not saved yet" : "Its changes are not saved yet"} rest={isDraft === "new" ? "Until then nothing is sent there, not even a test." : "Until then a test uses what is saved."} /> : null}
       {isDraft === "new" ? null : result ? (
         <Statement

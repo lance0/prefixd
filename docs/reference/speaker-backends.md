@@ -340,8 +340,10 @@ Tokens and credential paths remain absent from settings API responses.
 
 The Compose GoBGP profile binds its unauthenticated management listener only to
 loopback in a namespace shared with its controller. Neither profile publishes a
-management port. Recreate the GoBGP/controller pair together when replacing its
-namespace owner. Selecting a different profile on existing state requires the
+management port. Recreate the GoBGP/controller pair together when restarting or
+replacing GoBGP, or after editing `configs/gobgp.conf` (plain `up -d` does not
+notice bind-mounted file edits). Selecting a different profile on existing state
+requires the
 [upgrade and rollback procedure](../how-to/upgrading.md).
 
 Initial network connections and TLS handshakes have a ten-second budget;
@@ -573,8 +575,9 @@ count.
 Automatic detector intent uses IPv4 `/32` and IPv6 `/128` host destinations.
 ICMP floods use protocol 1 for IPv4 and 58 for IPv6 before reaching either
 speaker adapter. The manual mitigation API accepts `icmp` for IPv4 protocol 1
-and `icmpv6` for IPv6 protocol 58; cross-family choices return `400` before
-persistence or speaker mutation.
+and `icmpv6` for IPv6 protocol 58; cross-family choices, and either one with
+destination ports, return `400` before persistence or speaker mutation. FlowSpec
+ports match only TCP and UDP.
 
 The rustbgpd adapter supports destination prefix, optional protocol, equality
 lists of destination ports, and discard or traffic policing. Components are sent in RFC

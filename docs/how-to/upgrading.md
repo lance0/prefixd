@@ -43,6 +43,89 @@ status. A separate failure of either input still follows its usual thresholds.
 The recovery hold remains two reconciliation intervals or 60 seconds,
 whichever is longer.
 
+## FastNetMon vector selection after 0.31
+
+Upgrade the controller, then replace the notify script on every FastNetMon
+Community host; the native JSON endpoint needs only the controller. For the
+standard path:
+
+```bash
+sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
+```
+
+An installed old script keeps sending the old vectors. These incoming reports
+change:
+
+- A flood that FastNetMon counts only in its total, such as GRE or ESP, is now
+  `unknown` instead of the vector of whatever TCP, UDP or ICMP runs beside it.
+  The shipped `unknown_conservative` playbook then polices all traffic to the
+  victim to 1 Mbit/s. With `reports_end: true` for `fastnetmon`, that rule is
+  renewed for as long as the attack stays open, up to its automatic stop (6
+  hours by default); without it, the rule ends after 60 seconds. Check your own
+  `unknown` playbook, or add one: without it, such an attack gets no rule.
+- Small TCP ACKs beside large packets of another protocol are also `unknown`,
+  because the counters cannot tell a small ACK flood beside a large UDP download
+  from normal ACKs beside a UDP flood.
+- A mixed attack in which no protocol has half of the packets is also `unknown`.
+  On a VPN endpoint, so is a small-packet UDP flood beside large ESP or GRE
+  packets.
+- The native endpoint no longer calls an ICMP flood `syn_flood`.
+- A direct flood on a DNS, NTP or other UDP server is now `udp_flood` instead of
+  `udp_amplification` on the server's own port.
+
+[When the vector is unknown](detectors/fastnetmon.md#when-the-vector-is-unknown)
+gives the exact rule.
+
+## Alertmanager attack labels
+
+Alertmanager attack reports now read only `labels.victim_ip` and
+`labels.vector`. `labels.instance` and `labels.alertname` are ordinary alert
+labels, and annotations were never read. A firing alert without `labels.victim_ip`
+or `labels.vector` gets its own `validation_failed` result, creates no event or
+rule, leaves other alerts in the batch processed, and returns HTTP 200 so it is
+not retried forever.
+
+Setups that relied on the `labels.instance` or `labels.alertname` fallback stop
+creating rules. Set the two labels on the attack rules, or add them with
+Prometheus alert relabeling for attack alerts carrying the `prefixd_attack:
+"true"` route label used in [Alertmanager setup](deployment.md#alertmanager-setup):
+
+```yaml
+# prometheus.yml
+alerting:
+  alert_relabel_configs:
+    - source_labels: [prefixd_attack, victim_ip, instance]
+      separator: ';'
+      regex: 'true;;([0-9.]+)(?::[0-9]+)?'
+      target_label: victim_ip
+      replacement: '$1'
+    - source_labels: [prefixd_attack, vector, alertname]
+      separator: ';'
+      regex: 'true;;(.+)'
+      target_label: vector
+      replacement: '$1'
+```
+
+A label that an attack rule already sets stays as it is. For an IPv6
+`instance`, set `victim_ip` explicitly in the rule. Move the route off
+`severity` to an operator-owned label. On that route, group by `victim_ip` and
+`vector` with a short `group_wait` and `group_interval`; the defaults can hold a
+second victim's alert back for up to five minutes.
+
+**Keep the old route to prefixd beside the new one until every alert that fired
+before the change has resolved.** New labels make a new alert. The old one
+resolves with its old labels, so the new route alone never delivers its end, and
+its rule stays until it expires; with `reports_end` on, prefixd can also keep
+renewing it. Keeping the old route is safe: an ordinary alert on it gets only
+`validation_failed`.
+
+A resolved alert that lacks `labels.victim_ip` or `labels.vector` reads the
+missing values from its stored firing, found by `fingerprint` and `startsAt`, so
+an attack opened by 0.31.0 from `labels.instance` ends when its resolved
+notification arrives. A resolve with missing labels and no
+stored firing fails validation without a retry; see the
+[API reference](../reference/api.md#alertmanager-webhook).
+
 ## Upgrade checklist
 
 ### Every install
@@ -64,6 +147,7 @@ whichever is longer.
 |---|---|---|
 | FastNetMon script | Remove `EVENT_POST_ATTEMPTS`; after controller upgrades, install the new script and check `min_bps`/`min_pps` playbooks. [FastNetMon restart retries](#fastnetmon-restart-retries), [FastNetMon outgoing reports](#fastnetmon-outgoing-reports) | Before, after |
 | webhook or Alertmanager senders | Check port arrays, field paths, source/size fields, event IDs, NULs and time formats; handle `paused`, `attack_already_ended`, `awaiting_corroboration` and retryable 503 responses; inspect `failed` on 200. [Check webhook port formats](#check-webhook-port-formats), [Check webhook field paths](#check-webhook-field-paths), [Late detector reports](#late-detector-reports), [Time text and input](#time-text-and-input) | Before, after |
+| Alertmanager attack alerts | Add `labels.victim_ip` and `labels.vector` (or relabel them) and add a route for an operator-owned label. Remove the old route to prefixd only after every alert from before the change has resolved. [Alertmanager attack labels](#alertmanager-attack-labels) | Before, after |
 | own scripts that read exit codes, outcomes or times | Parse times instead of comparing their text; handle exit 4, 9 and 12, withdrawal `not_saved`/`unknown`/`pending`, `paused`, `attack_already_ended` and bulk `failed`/`pending`/`unknown` counts. [Time text and input](#time-text-and-input), [Withdrawal answers](#withdrawal-answers), [Review protection loss](#review-protection-loss) | Before, after |
 | API or configuration clients | Send configuration `revision` on every `PUT`; handle playbook `mode`, missing `policy_profile`, audit filters, account columns, typed errors and missing policy decisions. [Update configuration writers](#update-configuration-writers), [Update the API clients](#update-the-api-clients) | Before, after |
 | alert destinations with event filters | Add `event.not_owned`, `event.outgoing_only`, `attack.unprotected` and `attack.ending`; remove `mitigation.escalated` and review lists that become empty. [Uncovered address warnings](#uncovered-address-warnings), [Remove escalation filters](#remove-escalation-filters) | Before |
@@ -811,6 +895,27 @@ tables, before DDL execution or the separate wait for the migration advisory
 lock. See
 [Check the running schema version](#check-the-running-schema-version).
 
+## Alerting API secret merge (`saved_index`)
+
+`GET /v1/config/alerting` now includes a 0-based `saved_index` field on every
+returned destination, and `PUT /v1/config/alerting` resolves redacted `"***"`
+secrets and kept `*_env` bindings solely from `saved_index` (matching the
+current `revision`) instead of guessing by channel, region, URL or uniqueness.
+
+- **Clients that read, edit and write back the `GET` response keep working.**
+  Upgrade the dashboard together with the controller so edits send
+  `saved_index` back and flag cards whose saved position changed under an open
+  draft.
+- **Update hand-built `PUT /v1/config/alerting` scripts.** Any script that
+  constructs a `PUT` body by hand with `"***"` secrets or kept `*_env` keys
+  without `saved_index` now receives `400 validation_failed` naming the
+  destination. Include `saved_index` from `GET /v1/config/alerting` or supply
+  literal secrets.
+- **Keep `saved_index` out of configuration files.** `saved_index` is an
+  API-only field; it is never written to `alerting.yaml` and is refused by
+  startup, `prefixd --check` and reload if added to `alerting.yaml` or inline
+  `alerting` in `prefixd.yaml`.
+
 ## Rate limit burst minimum
 
 `http.rate_limit.burst` must now be at least `1`. Previously `burst: 0` passed
@@ -820,11 +925,53 @@ indefinitely while liveness and readiness probes stayed healthy. Any
 `prefixd --check` with an error naming `http.rate_limit.burst`; raise `burst`
 to at least `1` (default `500`) before upgrading.
 
+## Reconciliation interval minimum
+
+`timers.reconciliation_interval_seconds` must now be at least `1`. Previously
+`0` passed startup and `prefixd --check` and then panicked the reconciliation
+loop, leaving the server accepting bans without expiring or repairing rules.
+Any `prefixd.yaml` that sets `timers.reconciliation_interval_seconds: 0` now
+fails startup, reload and `prefixd --check` with an error naming
+`timers.reconciliation_interval_seconds`; raise it to at least `1` (default
+`30`) before upgrading.
+
 ## Password length in `prefixdctl`
 
 `prefixdctl operators create` now refuses a password shorter than 8 or longer
 than 256 bytes, as the API does. A script that creates accounts with a shorter
 one exits with code 1. Existing accounts keep signing in.
+
+## ICMP rules and destination ports
+
+An `icmp_flood` ban that reported destination ports created a rule with ICMP and
+a port, which matches no packet. Policy now ignores those ports, so the next ban
+gets a rule for all ICMP to the victim. Check before upgrading:
+
+- **Playbooks.** An `icmp_flood` playbook with `require_top_ports: true` is no
+  longer selected. Remove that line to act on ICMP floods.
+- **Scripts.** `POST /v1/mitigations`, `POST /v1/vpn/mitigations` and their
+  previews refuse `icmp` or `icmpv6` with `dst_ports` with `400`. So do
+  `/v1/diversions`, `/v1/vpn/diversions` and their previews for every protocol
+  number other than 6 and 17. Stored diversions stay readable and are still
+  withdrawn.
+- **Live rules.** An existing ICMP rule with ports is no longer extended or
+  renewed. It ends at its deadline or with its unban. A detector that reports an
+  attack only once doesn't replace it: create a manual rule for an ICMP attack
+  that is still running.
+- **Quotas.** The old rule and its replacement each use a quota slot until the
+  old one ends. If a quota is full, the replacement is refused with
+  `quota_exceeded`: withdraw the old rule by hand, and the next ban creates it.
+
+## Live discards of all traffic
+
+A detector ban no longer extends an operator's discard of all traffic to a host.
+Only a stored policy decision shows that a playbook created such a rule, and
+0.30.0 and earlier stored none. If an `unknown` playbook with a `discard` step
+created a rule on 0.30.0 and the rule is still live, it counts as an operator's:
+bans without ports are refused with `destination_ports_required`, and the rule
+ends at its TTL. The next ban after that creates a new rule, which later bans
+extend. If the attack is still running, [extend the old
+rule](extending-mitigations.md) by hand.
 
 ## PostgreSQL 16 to 18
 
@@ -1351,8 +1498,9 @@ Expect repairs if the speaker lost local rules.
 ### Other Compose profiles
 
 For GoBGP use profile `gobgp`, service `prefixd-gobgp` and
-`configs/prefixd-gobgp.yaml` instead. Skip the lease check. If you recreate
-GoBGP, recreate the namespace owner and controller together with
+`configs/prefixd-gobgp.yaml` instead. Skip the lease check. If you restart or
+recreate GoBGP (or edit `configs/gobgp.conf`, which plain `up -d` does not
+notice), recreate the namespace owner and controller together with
 `docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp`.
 Do not enable both profiles. Older deployments with the `prefixd` service and
 `./configs` bind mount need the [v0.19.1 procedure](#compose-keep-your-file-and-pin-the-image);

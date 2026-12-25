@@ -1,0 +1,57 @@
+IP: 0.0.0.0
+Attack type: unknown
+Initial attack power: 1000300 packets per second
+Peak attack power: 1000300 packets per second
+Attack direction: incoming
+Attack protocol: tcp
+Total incoming traffic: 4096 mbps
+Total outgoing traffic: 2 mbps
+Total incoming pps: 1000300 packets per second
+Total outgoing pps: 250 packets per second
+Total incoming flows: 0 flows per second
+Total outgoing flows: 0 flows per second
+Incoming ip fragmented traffic: 0 mbps
+Outgoing ip fragmented traffic: 0 mbps
+Incoming ip fragmented pps: 0 packets per second
+Outgoing ip fragmented pps: 0 packets per second
+Incoming dropped traffic: 0 mbps
+Outgoing dropped traffic: 0 mbps
+Incoming dropped pps: 0 packets per second
+Outgoing dropped pps: 0 packets per second
+Incoming tcp traffic: 0 mbps
+Outgoing tcp traffic: 2 mbps
+Incoming tcp pps: 300 packets per second
+Outgoing tcp pps: 250 packets per second
+Incoming syn tcp traffic: 0 mbps
+Outgoing syn tcp traffic: 0 mbps
+Incoming syn tcp pps: 0 packets per second
+Outgoing syn tcp pps: 0 packets per second
+Incoming udp traffic: 0 mbps
+Outgoing udp traffic: 0 mbps
+Incoming udp pps: 0 packets per second
+Outgoing udp pps: 0 packets per second
+Incoming icmp traffic: 0 mbps
+Outgoing icmp traffic: 0 mbps
+Incoming icmp pps: 0 packets per second
+Outgoing icmp pps: 0 packets per second
+
+
+
+Attack traffic dump
+
+2026-12-22 18:00:00.000000 2001:0db8:0005::0001:0 > 2001:0db8:0113::0010:0 protocol: gre frag: 0  packets: 1 size: 512 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:01.007919 2001:0db8:0005::0002:0 > 2001:0db8:0113::0010:0 protocol: gre frag: 0  packets: 1 size: 512 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:02.015838 2001:0db8:0005::0003:0 > 2001:0db8:0113::0010:0 protocol: gre frag: 0  packets: 1 size: 512 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:03.023757 2001:0db8:0005::0004:0 > 2001:0db8:0113::0010:0 protocol: gre frag: 0  packets: 1 size: 512 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:04.031676 2001:0db8:0005::0005:0 > 2001:0db8:0113::0010:0 protocol: gre frag: 0  packets: 1 size: 512 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:05.039595 2001:0db8:0005::0006:0 > 2001:0db8:0113::0010:0 protocol: gre frag: 0  packets: 1 size: 512 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:06.047514 2001:0db8:0005::0007:0 > 2001:0db8:0113::0010:0 protocol: gre frag: 0  packets: 1 size: 512 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:07.055433 2001:0db8:0005::0008:0 > 2001:0db8:0113::0010:0 protocol: gre frag: 0  packets: 1 size: 512 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:08.063352 2001:0db8:0005::0009:0 > 2001:0db8:0113::0010:0 protocol: gre frag: 0  packets: 1 size: 512 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:09.071271 2001:0db8:0005::000a:0 > 2001:0db8:0113::0010:0 protocol: gre frag: 0  packets: 1 size: 512 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:10.079190 2001:0db8:0005::0029:50040 > 2001:0db8:0113::0010:443 protocol: tcp flags: ack frag: 0  packets: 1 size: 60 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:11.087109 2001:0db8:0113::0010:443 > 2001:0db8:0005::0029:50040 protocol: tcp flags: psh,ack frag: 0  packets: 1 size: 1400 bytes ttl: 54 sample ratio: 1024  
+
+
+Flow dump
+

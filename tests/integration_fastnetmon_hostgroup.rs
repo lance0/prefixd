@@ -794,6 +794,7 @@ async fn portless_hostgroup_events_never_widen_into_discard_or_tcp_rules() {
     let mut syn = ban(NETWORK, "syn");
     syn["attack_details"]["incoming_udp_pps"] = json!(10);
     syn["attack_details"]["incoming_syn_tcp_pps"] = json!(5000);
+    syn["attack_details"]["total_incoming_pps"] = json!(5086);
     let (status, body) = send(&f.app, Some(&auth), &syn).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["status"], "accepted_no_playbook", "{body}");

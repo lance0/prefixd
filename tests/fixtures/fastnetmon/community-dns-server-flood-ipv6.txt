@@ -1,0 +1,61 @@
+IP: 0.0.0.0
+Attack type: udp_flood
+Initial attack power: 400000 packets per second
+Peak attack power: 400000 packets per second
+Attack direction: incoming
+Attack protocol: udp
+Total incoming traffic: 256 mbps
+Total outgoing traffic: 768 mbps
+Total incoming pps: 400000 packets per second
+Total outgoing pps: 320000 packets per second
+Total incoming flows: 0 flows per second
+Total outgoing flows: 0 flows per second
+Incoming ip fragmented traffic: 0 mbps
+Outgoing ip fragmented traffic: 0 mbps
+Incoming ip fragmented pps: 0 packets per second
+Outgoing ip fragmented pps: 0 packets per second
+Incoming dropped traffic: 0 mbps
+Outgoing dropped traffic: 0 mbps
+Incoming dropped pps: 0 packets per second
+Outgoing dropped pps: 0 packets per second
+Incoming tcp traffic: 0 mbps
+Outgoing tcp traffic: 0 mbps
+Incoming tcp pps: 0 packets per second
+Outgoing tcp pps: 0 packets per second
+Incoming syn tcp traffic: 0 mbps
+Outgoing syn tcp traffic: 0 mbps
+Incoming syn tcp pps: 0 packets per second
+Outgoing syn tcp pps: 0 packets per second
+Incoming udp traffic: 256 mbps
+Outgoing udp traffic: 768 mbps
+Incoming udp pps: 400000 packets per second
+Outgoing udp pps: 320000 packets per second
+Incoming icmp traffic: 0 mbps
+Outgoing icmp traffic: 0 mbps
+Incoming icmp pps: 0 packets per second
+Outgoing icmp pps: 0 packets per second
+
+
+
+Attack traffic dump
+
+2026-12-22 18:00:00.000000 2001:0db8:0005::0001:20011 > 2001:0db8:0113::0010:53 protocol: udp frag: 0  packets: 1 size: 80 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:01.007919 2001:0db8:0113::0010:53 > 2001:0db8:0005::0001:20011 protocol: udp frag: 0  packets: 1 size: 300 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:02.015838 2001:0db8:0005::0002:21788 > 2001:0db8:0113::0010:53 protocol: udp frag: 0  packets: 1 size: 80 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:03.023757 2001:0db8:0113::0010:53 > 2001:0db8:0005::0002:21788 protocol: udp frag: 0  packets: 1 size: 300 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:04.031676 2001:0db8:0005::0003:23565 > 2001:0db8:0113::0010:53 protocol: udp frag: 0  packets: 1 size: 80 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:05.039595 2001:0db8:0113::0010:53 > 2001:0db8:0005::0003:23565 protocol: udp frag: 0  packets: 1 size: 300 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:06.047514 2001:0db8:0005::0004:25342 > 2001:0db8:0113::0010:53 protocol: udp frag: 0  packets: 1 size: 80 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:07.055433 2001:0db8:0113::0010:53 > 2001:0db8:0005::0004:25342 protocol: udp frag: 0  packets: 1 size: 300 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:08.063352 2001:0db8:0005::0005:27119 > 2001:0db8:0113::0010:53 protocol: udp frag: 0  packets: 1 size: 80 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:09.071271 2001:0db8:0113::0010:53 > 2001:0db8:0005::0005:27119 protocol: udp frag: 0  packets: 1 size: 300 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:10.079190 2001:0db8:0005::0006:28896 > 2001:0db8:0113::0010:53 protocol: udp frag: 0  packets: 1 size: 80 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:11.087109 2001:0db8:0113::0010:53 > 2001:0db8:0005::0006:28896 protocol: udp frag: 0  packets: 1 size: 300 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:12.095028 2001:0db8:0005::0007:30673 > 2001:0db8:0113::0010:53 protocol: udp frag: 0  packets: 1 size: 80 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:13.102947 2001:0db8:0113::0010:53 > 2001:0db8:0005::0007:30673 protocol: udp frag: 0  packets: 1 size: 300 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:14.110866 2001:0db8:0005::0008:32450 > 2001:0db8:0113::0010:53 protocol: udp frag: 0  packets: 1 size: 80 bytes ttl: 54 sample ratio: 1024  
+2026-12-22 18:00:15.118785 2001:0db8:0113::0010:53 > 2001:0db8:0005::0008:32450 protocol: udp frag: 0  packets: 1 size: 300 bytes ttl: 54 sample ratio: 1024  
+
+
+Flow dump
+

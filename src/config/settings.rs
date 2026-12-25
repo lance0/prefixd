@@ -1145,7 +1145,10 @@ impl Settings {
             correlation: Option<crate::correlation::webhook::AdapterKeys>,
         }
         if let Ok(probe) = crate::config::parse_yaml::<TaggedSections>(content) {
-            let alerting = probe.alerting.unwrap_or_default().unknown();
+            let alerting_keys = probe.alerting.unwrap_or_default();
+            let refused = alerting_keys.refused_api_keys("alerting.");
+            anyhow::ensure!(refused.is_empty(), "{}", refused.join("; "));
+            let alerting = alerting_keys.unknown();
             let correlation = probe.correlation.unwrap_or_default().unknown();
             unknown_keys.extend(alerting.into_iter().map(|key| format!("alerting.{key}")));
             unknown_keys.extend(
@@ -1245,6 +1248,9 @@ impl Settings {
         }
         if self.quotas.max_active_prefix_per_customer == 0 {
             errors.push("quotas.max_active_prefix_per_customer must be nonzero".to_string());
+        }
+        if self.timers.reconciliation_interval_seconds == 0 {
+            errors.push("timers.reconciliation_interval_seconds must be nonzero".to_string());
         }
         let flowspec_ttl_cap = self.timers.max_ttl_seconds;
         if self.timers.unban_hold_seconds > flowspec_ttl_cap {
