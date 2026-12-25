@@ -213,6 +213,9 @@ pub(in crate::api::handlers) fn without_payload(event: &AttackEvent) -> AttackEv
         outcome: Default::default(),
         ban_admission_pop: None,
         attack_mode: None,
+        customer_id: None,
+        sent_bps: None,
+        sent_pps: None,
     }
 }
 

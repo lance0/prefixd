@@ -463,6 +463,14 @@ sends an `event.outgoing_only` warning, including in dry-run. A lost reply
 can leave a stored event without a warning.
 See [FastNetMon](../how-to/detectors/fastnetmon.md#outgoing-reports).
 
+The database keeps both outgoing rates of such a report in `events.sent_pps` and
+`events.sent_bps`, also when a pause or another outcome took precedence. Every
+other report has null there, so `sent_pps IS NOT NULL` means that the address sent
+an attack. Reports stored before schema 42 always have null. `events.customer_id` names the inventory customer of every ban at its
+first report; a resend or a later inventory change leaves it alone. It is null for
+an address outside the inventory and for bans stored before schema 42. API
+responses do not contain these columns.
+
 An outgoing unban by address checks each selected rule separately. It
 leaves the rule active if `last_event_id` names an explicitly incoming
 report from the same source. If another source extended the rule, the
@@ -3594,6 +3602,8 @@ Accepts FastNetMon's native JSON notify payload. Extracts attack vector from tra
 | `attack_detection_threshold_direction` | string | Trigger direction for host and total-hostgroup reports; unknown or missing means undirected |
 | `total_outgoing_pps` | integer | Total outgoing packets per second |
 | `total_outgoing_traffic_bits` | integer | Total outgoing bits per second |
+| `outgoing_udp_pps`, `outgoing_tcp_pps`, `outgoing_syn_tcp_pps`, `outgoing_icmp_pps` | integer | Outgoing packets per second by protocol. With the bits below they name an [attack that the address sent](#outgoing-reports); an invalid value counts as missing |
+| `outgoing_udp_traffic_bits`, `outgoing_tcp_traffic_bits`, `outgoing_icmp_traffic_bits` | integer | Outgoing bits per second by protocol |
 
 **Confidence Mapping:**
 
@@ -3637,7 +3647,9 @@ The attack vector is automatically classified from the traffic breakdown in `att
   of `total_incoming_traffic_bits` is outside TCP, UDP and ICMP. TCP is also
   `unknown` when SYN has less than half of `total_incoming_pps` and TCP's shares
   of the two totals add up to less than 100%. A missing or zero total is not
-  compared, and an outgoing attack keeps its vector. See the
+  compared, and an outgoing attack keeps its vector. An
+  [attack that the address sent](#outgoing-reports) is classified the same way
+  from the outgoing counters instead, and is `unknown` without them. See the
   [FastNetMon guide](../how-to/detectors/fastnetmon.md#when-the-vector-is-unknown).
 
 For a UDP-dominant attack, prefixd sums the UDP entries of
@@ -6731,7 +6743,8 @@ entries, avoiding per-victim metric labels.
 A detector event refused by a guardrail or a conflict writes a `reject` entry
 with `actor_type: "detector"`, `actor_id` set to the event `source`,
 `target_type: "event"` and `target_id` set to the event UUID. `details` holds
-`external_event_id`, `victim_ip`, `vector`, `outcome`, `guardrail` (the
+`external_event_id`, `victim_ip`, `customer_id` (null outside the inventory),
+`vector`, `outcome`, `guardrail` (the
 `prefixd_guardrail_rejections_total` reason, such as `Safelisted`,
 `QuotaExceeded` or `DetectorPrefixNotAllowed`, or `Conflict`), `reason` (the error the
 detector received) and `stored`. When `stored` is `false` the refusal came

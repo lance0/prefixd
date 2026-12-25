@@ -948,7 +948,8 @@ async fn migration_037_leaves_stored_unbans_as_they_were() {
     .await
     .unwrap();
     let rows = "SELECT md5(string_agg((to_jsonb(e) - 'unban_kept_ids'
-                       - 'unban_deferred_operation_ids')::text, '' ORDER BY event_id))
+                       - 'unban_deferred_operation_ids'
+                       - '{customer_id,sent_bps,sent_pps}'::text[])::text, '' ORDER BY event_id))
                 FROM events AS e";
     let before: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
 
@@ -1673,6 +1674,8 @@ async fn unban_hold_migration_upgrades_027_with_live_rules_and_stored_unbans() {
                 "unban_kept_ids",
                 "port_coverage",
                 "attack_",
+                "customer_id",
+                "sent_",
             ][..],
         ),
     ] {
@@ -1842,7 +1845,9 @@ async fn migration_039_adds_the_rule_report_index_without_rewriting_events() {
     .execute(&pool)
     .await
     .unwrap();
-    let rows = "SELECT md5(string_agg(to_jsonb(e)::text, '' ORDER BY event_id)) FROM events AS e";
+    let rows = "SELECT md5(string_agg((to_jsonb(e)
+                       - '{customer_id,sent_bps,sent_pps}'::text[])::text, '' ORDER BY event_id))
+                FROM events AS e";
     let before: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
 
     let migrated = prefixd::db::init_postgres_pool(&fixture.url).await.unwrap();
@@ -1949,7 +1954,8 @@ async fn migration_040_renames_the_hold_and_changes_no_row() {
                  (SELECT jsonb_agg(to_jsonb(m) - '{hold}' || jsonb_build_object('hold', m.{hold})
                       ORDER BY mitigation_id) FROM mitigations m),
                  (SELECT jsonb_agg(to_jsonb(w) ORDER BY operation_id) FROM withdrawal_requests w),
-                 (SELECT jsonb_agg(to_jsonb(e) ORDER BY event_id) FROM events e),
+                 (SELECT jsonb_agg(to_jsonb(e) - '{{customer_id,sent_bps,sent_pps}}'::text[]
+                      ORDER BY event_id) FROM events e),
                  (SELECT jsonb_agg(to_jsonb(a) ORDER BY audit_id) FROM audit_log a))"
         );
         sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
@@ -2066,7 +2072,6 @@ async fn migration_041_splits_operations_incidents_by_kind() {
         .await
         .expect("migrate 40 -> 41");
     assert_eq!(recorded(&pool).await[40].1, "operations_incident_kind");
-    assert_eq!(LATEST_VERSION, 41);
 
     // Audit history is unchanged.
     let audit_after: serde_json::Value =
@@ -2204,11 +2209,68 @@ async fn migration_041_splits_operations_incidents_by_kind() {
     assert!(
         matches!(
             refused,
-            prefixd::error::PrefixdError::SchemaNewerThanBinary {
-                found,
-                known: 41
-            } if found == 42
+            prefixd::error::PrefixdError::SchemaNewerThanBinary { found, known }
+                if (found, known) == (LATEST_VERSION + 1, LATEST_VERSION)
         ),
         "startup guard must refuse schema newer than binary: {refused:?}"
     );
+}
+
+/// A filled schema 41 database. Old rows stay as they are and readable, none
+/// becomes an attack that the address sent, and a second run changes nothing.
+#[tokio::test]
+async fn migration_042_leaves_old_reports_without_sent_rates() {
+    use prefixd::db::RepositoryTrait;
+
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 41).await;
+    sqlx::raw_sql(
+        r#"INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+               victim_ip, vector, action, bps, pps, outcome, raw_details, schema_version)
+         SELECT gen_random_uuid(), name, 'fastnetmon', now(), now(), '203.0.113.10', 'udp_flood',
+               action, 300, 3, outcome, raw::jsonb, 2
+         FROM (VALUES
+             ('sent', 'ban', 'outgoing_only',
+              '{"_prefixd":{"direction":"outgoing","outgoing_bps":9000000000,"outgoing_pps":200000}}'),
+             ('paused', 'ban', 'paused',
+              '{"_prefixd":{"direction":"outgoing","outgoing_bps":9000000000,"outgoing_pps":200000}}'),
+             ('plain', 'ban', NULL, NULL), ('end', 'unban', 'no_active_mitigation', NULL)
+         ) AS rows(name, action, outcome, raw)"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed reports at 041");
+    let others = "SELECT jsonb_agg(to_jsonb(e) - '{customer_id,sent_bps,sent_pps}'::text[]
+                      ORDER BY event_id) FROM events e";
+    let before: serde_json::Value = sqlx::query_scalar(others).fetch_one(&pool).await.unwrap();
+
+    let migrated = prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("migrate a database at 041");
+    let (_, name, sql) = MIGRATIONS[41];
+    assert_eq!(recorded(&pool).await[41].1, name);
+    sqlx::raw_sql(sql).execute(&pool).await.expect("replay 042");
+    let after: serde_json::Value = sqlx::query_scalar(others).fetch_one(&pool).await.unwrap();
+    assert_eq!(after, before);
+    let filled: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE num_nonnulls(customer_id, sent_bps, sent_pps) > 0",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(filled, 0);
+
+    let repo = prefixd::db::Repository::new(migrated);
+    for (id, outcome) in [
+        ("sent", "outgoing_only"),
+        ("paused", "paused"),
+        ("plain", "not_recorded"),
+    ] {
+        let row = repo.find_ban_event_by_external_id("fastnetmon", id).await;
+        let row = row.unwrap().unwrap();
+        assert_eq!(row.outcome.outcome.as_str(), outcome, "{id}");
+        assert_eq!((row.pps, row.sent_pps, row.sent_bps), (Some(3), None, None));
+        assert_eq!(row.customer_id, None, "{id}");
+    }
 }
