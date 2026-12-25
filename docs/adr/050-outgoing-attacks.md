@@ -32,7 +32,7 @@ the documented cleanup deletes all of it after seven days.
 - **90 days.** The documented cleanup keeps these reports for 90 days and other
   events for 7. They are addresses of customers, so an operator may choose less.
 - **Nothing from the past.** Attacks reported before the upgrade are not in the
-  list: migration 042 fills no old rows.
+  list: migration 042 fills no old rows, and the cleanup deletes them after 7 days.
 
 prefixd makes no rule against outgoing attacks and contacts no customer.
 

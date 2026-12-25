@@ -47,16 +47,17 @@ migration, so every read and write of that table waits. With one million
 events (1.1 GB, mostly in memory) that took 0.1 to 4 seconds on PostgreSQL 16 and
 18 on a busy test machine; from a slow disk, allow for reading the whole table.
 
-It applies in the same one-way upgrade as
-[migration 041](#separate-detector-incidents-and-migration-041); follow the stop,
-backup and restore steps there.
+It applies in the same one-way upgrade as migrations 040 and 041; follow the stop,
+backup and restore steps of
+[migration 041](#separate-detector-incidents-and-migration-041).
 
 - **Replace a copied cleanup job.** The
   [retention SQL](troubleshooting.md#database-growth) now keeps attacks sent by
   your own addresses for 90 days instead of 7. A job with the old SQL still
   deletes them after 7 days.
 - **The record starts with the upgrade.** Attacks reported before the upgrade are
-  not in it, nor in a list made from it.
+  not in it, nor in a list made from it. The cleanup deletes them after 7 days as
+  before.
 - **The kind of a sent attack can change.** The native FastNetMon endpoint now
   reads it from the outgoing counters, for example `syn_flood` instead of
   `ack_flood`, or `unknown` when they are missing. Check filters on
@@ -137,9 +138,9 @@ Migration 040 renames the column `mitigations.unban_hold_until` to
 `ACCESS EXCLUSIVE` lock on `mitigations` under the usual
 [lock wait limit](#postgresql-migrations-029-to-039).
 
-Migration 040 applies in the same one-way upgrade as
-[migration 041](#separate-detector-incidents-and-migration-041); follow the
-stop, backup and restore steps there.
+Migration 040 applies in the same one-way upgrade as migrations 041 and 042;
+follow the stop, backup and restore steps of
+[migration 041](#separate-detector-incidents-and-migration-041).
 
 - **Rules from before the upgrade keep the hold they have.** One that was already
   cut stays cut until the next ban of that rule. Deferred unbans, pending

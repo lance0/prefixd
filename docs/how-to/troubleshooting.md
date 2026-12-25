@@ -658,7 +658,8 @@ only when it is linked to a pause that has ended, so an old event that a resend
 turns into `paused` while the transaction runs is kept.
 
 Reports of attacks that one of your own addresses sent
-([outgoing reports](../reference/api.md#outgoing-reports)) stay for 90 days. They
+([outgoing reports](../reference/api.md#outgoing-reports)) stay for 90 days
+if they were stored at schema 42 or later, and 7 days otherwise. They
 name addresses of your customers, so choose a shorter time where your rules on
 personal data ask for one.
 

@@ -466,7 +466,7 @@ See [FastNetMon](../how-to/detectors/fastnetmon.md#outgoing-reports).
 The database keeps both outgoing rates of such a report in `events.sent_pps` and
 `events.sent_bps`, also when a pause or another outcome took precedence. Every
 other report has null there, so `sent_pps IS NOT NULL` means that the address sent
-an attack. `events.customer_id` names the inventory customer of every ban at its
+an attack. Reports stored before schema 42 always have null. `events.customer_id` names the inventory customer of every ban at its
 first report; a resend or a later inventory change leaves it alone. It is null for
 an address outside the inventory and for bans stored before schema 42. API
 responses do not contain these columns.
