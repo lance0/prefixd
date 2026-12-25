@@ -7624,7 +7624,10 @@ playbook requests cannot choose a scrubber target.
 
 Creation takes `profile`, `scope` (a complete host FlowSpec match), bounded
 `ttl_seconds`, `reason` and the exact `confirmation` returned by preview.
-Arbitrary targets, owners and health URLs are rejected. Profiles configure either
+Arbitrary targets, owners and health URLs are rejected. `scope.dst_ports` needs
+protocol 6, 17 or none: preview and creation, also on the VPN routes, refuse it
+beside any other protocol with `400`, because only TCP and UDP have ports.
+Profiles configure either
 IP targets or one `redirect_route_target`. Saved `rule.target` remains the IP
 string for existing IP-target rules; VRF redirects omit it and return
 `rule.redirect_route_target` instead. The action RT is distinct from

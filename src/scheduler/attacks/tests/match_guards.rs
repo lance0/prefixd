@@ -61,12 +61,14 @@ async fn a_detector_never_prolongs_a_manual_discard_of_all_traffic(db: Db) {
 
 /// 0.31.0 matched reported ports beside ICMP. After an upgrade such a rule keeps
 /// its deadline, the next ban gets a rule that can match, and an unban ends both.
+/// With a full quota the old rule must be withdrawn by hand first.
 async fn a_stored_icmp_rule_with_ports_lapses_or_ends_with_its_unban(db: Db) {
     for (victim, protocol, end) in [
         ("203.0.113.10", 1, "deadline"),
         ("2001:db8::10", 58, "deadline"),
         ("203.0.113.11", 1, "unban"),
         ("2001:db8::11", 58, "unban"),
+        ("203.0.113.12", 1, "full quota"),
     ] {
         let icmp = |id: &str, action: &str| {
             let mut body = report(id, action);
@@ -78,7 +80,11 @@ async fn a_stored_icmp_rule_with_ports_lapses_or_ends_with_its_unban(db: Db) {
             body
         };
         let start = now() - SignedDuration::from_secs(130);
-        let w = World::at(&db, Arc::new(ManualClock::new(start)), |_| {});
+        let w = World::at(&db, Arc::new(ManualClock::new(start)), |s| {
+            if end == "full quota" {
+                s.quotas.max_active_per_customer = 1;
+            }
+        });
         both_families(&w).await;
         w.state.playbooks.write().await.value = Playbooks::from_yaml(
             "playbooks: [{name: icmp, match: {vector: icmp_flood}, steps: [{action: discard, ttl_seconds: 120}]}]",
@@ -112,6 +118,18 @@ async fn a_stored_icmp_rule_with_ports_lapses_or_ends_with_its_unban(db: Db) {
 
         w.advance(70);
         check(&w, 0).await;
+        if end == "full quota" {
+            let (status, answer) = w.event(icmp("refused", "ban")).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+            assert_eq!(answer["code"], "quota_exceeded", "{answer}");
+            let path = format!("/v1/mitigations/{}/withdraw", old.mitigation_id);
+            let (status, answer) = w.call("POST", &path, json!({"reason": "replace"})).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            assert_eq!(send(&w, icmp(&new_id, "ban")).await["status"], "accepted");
+            assert_eq!(routes().await, [(Some(protocol), vec![])]);
+            w.event(icmp(&new_id, "unban")).await;
+            continue;
+        }
         assert_eq!(send(&w, icmp(&new_id, "ban")).await["status"], "accepted");
         let rules = live().await;
         assert_eq!(rules.len(), 2, "{rules:?}");

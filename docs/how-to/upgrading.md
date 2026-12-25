@@ -947,12 +947,29 @@ gets a rule for all ICMP to the victim. Check before upgrading:
 
 - **Playbooks.** An `icmp_flood` playbook with `require_top_ports: true` is no
   longer selected. Remove that line to act on ICMP floods.
-- **Scripts.** `POST /v1/mitigations` and its preview refuse `icmp` or `icmpv6`
-  with `dst_ports` with `400`.
+- **Scripts.** `POST /v1/mitigations`, `POST /v1/vpn/mitigations` and their
+  previews refuse `icmp` or `icmpv6` with `dst_ports` with `400`. So do
+  `/v1/diversions`, `/v1/vpn/diversions` and their previews for every protocol
+  number other than 6 and 17. Stored diversions stay readable and are still
+  withdrawn.
 - **Live rules.** An existing ICMP rule with ports is no longer extended or
   renewed. It ends at its deadline or with its unban. A detector that reports an
   attack only once doesn't replace it: create a manual rule for an ICMP attack
   that is still running.
+- **Quotas.** The old rule and its replacement each use a quota slot until the
+  old one ends. If a quota is full, the replacement is refused with
+  `quota_exceeded`: withdraw the old rule by hand, and the next ban creates it.
+
+## Live discards of all traffic
+
+A detector ban no longer extends an operator's discard of all traffic to a host.
+Only a stored policy decision shows that a playbook created such a rule, and
+0.30.0 and earlier stored none. If an `unknown` playbook with a `discard` step
+created a rule on 0.30.0 and the rule is still live, it counts as an operator's:
+bans without ports are refused with `destination_ports_required`, and the rule
+ends at its TTL. The next ban after that creates a new rule, which later bans
+extend. If the attack is still running, [extend the old
+rule](extending-mitigations.md) by hand.
 
 ## PostgreSQL 16 to 18
 
