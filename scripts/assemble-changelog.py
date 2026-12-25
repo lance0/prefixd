@@ -224,15 +224,18 @@ def run(root: Path, check: bool, base: str | None = None, edits: bool = False) -
     assembled = assemble(changelog, fragments)
     if base:
         check_against(root, base, changelog, fragments, edits)
+    # Fail while the notes are still growing or edited, not after the release merge.
+    release_notes = runpy.run_path(str(Path(__file__).with_name("release-notes.py")))
+    dated = assembled.replace(f"## [{UNRELEASED}]", "## [0.0.0] - 2000-01-01", 1)
+    for version in ("0.0.0", *list(released_sections(changelog))[:1]):
+        try:
+            release_notes["notes"](dated, version)
+        except release_notes["NoSection"]:
+            pass  # an empty [Unreleased] or an undated old heading
+        except release_notes["NotesError"] as error:
+            raise ValueError(str(error).replace("0.0.0", f"[{UNRELEASED}]")) from error
     if not fragments:
         return "no changelog fragments to assemble"
-    # Fail while the release body is still growing, not in the release PR.
-    release_notes = runpy.run_path(str(Path(__file__).with_name("release-notes.py")))
-    try:
-        dated = assembled.replace(f"## [{UNRELEASED}]", "## [0.0.0] - 2000-01-01", 1)
-        release_notes["notes"](dated, "0.0.0")
-    except release_notes["NotesError"] as error:
-        raise ValueError(str(error).replace("0.0.0", f"[{UNRELEASED}]")) from error
     counts = ", ".join(
         f"{c}: {n}" for c in CATEGORIES if (n := sum(f.category == c for f in fragments))
     )

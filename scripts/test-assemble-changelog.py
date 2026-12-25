@@ -316,6 +316,16 @@ class AssembleChangelogTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"\[Unreleased\] contain 120,\d+ characters"):
             assemble.run(root, check=True)
 
+    def test_long_notes_without_fragments_are_refused(self):
+        for heading in ("[Unreleased]", "[1.0.0] - 2026-01-01"):
+            long = CHANGELOG.replace(f"## {heading}\n", f"## {heading}\n\n{'x' * 120_000}\n")
+            with self.subTest(heading), self.assertRaisesRegex(ValueError, r"contain 120,\d+ char"):
+                assemble.run(self.tree(long), check=True)
+        empty = (
+            CHANGELOG[: CHANGELOG.index("### Added")] + CHANGELOG[CHANGELOG.index("## [1.0.0]") :]
+        )
+        assemble.run(self.tree(empty), check=True)
+
     def test_a_conflict_marker_in_the_changelog_is_refused(self):
         root = self.tree(CHANGELOG.replace("### Fixed", "<<<<<<< HEAD\n### Fixed"))
         with self.assertRaisesRegex(ValueError, "CHANGELOG.md: unresolved merge-conflict marker"):
