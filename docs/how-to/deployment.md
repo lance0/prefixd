@@ -527,10 +527,15 @@ labels. Grouping by both attack labels with short `group_wait` and
 `group_interval` stops Alertmanager's defaults (30 seconds and 5 minutes) from
 holding back another victim's alert for up to five minutes.
 
-The endpoint accepts Alertmanager's version `"4"` only. It refuses the payload
-of Grafana's webhook contact point, which has version `"1"`, with `400`: when a
-Grafana alert resolves, its start time usually changes, so the end would not
-match the attack.
+The endpoint accepts Alertmanager's version `"4"` and Grafana's webhook contact
+point version `"1"`, and refuses any other version with `400`. On both versions,
+a resolved alert keeps its own ID and closes every open firing of the same
+source, POP, address and `fingerprint` started at or before its end time, even
+when its own firing is not stored (`startsAt` on version `"4"`; `endsAt`,
+counted as now when in the future and never earlier than `startsAt`, on version
+`"1"`). Grafana data-source health alerts with `rulename` and outage/edit state
+reasons are ignored. See [Grafana Alerting webhook](detectors/grafana.md) for
+the required Grafana setup.
 
 The adapter maps Alertmanager fields to prefixd events:
 

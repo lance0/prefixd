@@ -1336,6 +1336,33 @@ fn check_warns_what_may_take_over_from_an_observing_playbook() {
     assert!(!run(&narrow.replace("observe", "enforce")).contains("observes"));
 }
 
+/// `--check` accepts a playbook that drops all traffic on an unclassified
+/// report, and warns about it once.
+#[test]
+fn check_warns_once_about_an_unknown_vector_playbook_that_drops_an_address() {
+    let run = |step: &str| {
+        let directory = tempfile::tempdir().unwrap();
+        write_directory(directory.path(), SHIPPED);
+        let playbooks = format!(
+            "playbooks:\n  - name: fallback\n    match: {{vector: unknown}}\n    steps: [{step}]\n"
+        );
+        std::fs::write(directory.path().join("playbooks.yaml"), playbooks).unwrap();
+        let output = check(directory.path());
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let stderr = run("{action: discard, ttl_seconds: 60}");
+    assert_eq!(stderr.matches("\"fallback\"").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("its discard step takes the whole address offline"),
+        "{stderr}"
+    );
+    assert_eq!(
+        run("{action: police, rate_bps: 1000000, ttl_seconds: 60}"),
+        ""
+    );
+}
+
 #[test]
 fn check_and_startup_apply_open_attack_age_only_to_reachable_steps() {
     let dir = tempfile::tempdir().unwrap();

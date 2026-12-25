@@ -145,6 +145,7 @@ impl<'a> UnbanTerms<'a> {
                 victim_ip: event.victim_ip.clone(),
                 vector: event.attack_vector(),
                 episode: None,
+                fingerprint_end: None,
                 outgoing: false,
                 at: clock.now(),
             },

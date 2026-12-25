@@ -27,6 +27,7 @@ covers the daemon.
 | See what policy would do before it announces | [Dry-run rollout](cookbook/dry-run-rollout.md) |
 | Set up a Juniper MX router and block a first test address | [Juniper](how-to/juniper.md) |
 | Try prefixd with FastNetMon Community, with no router | [FastNetMon starter kit](tutorials/fastnetmon-starter.md) |
+| Connect Grafana Alerting | [Grafana Alerting webhook](how-to/detectors/grafana.md) |
 | Connect FastNetMon | [FastNetMon](how-to/detectors/fastnetmon.md) |
 | Connect a detector without a native adapter | [Generic webhooks](how-to/detectors/generic-webhook.md) · [Wanguard 9](how-to/detectors/wanguard.md) |
 | Connect Kentik with a Custom Webhook | [Kentik](how-to/detectors/kentik.md) |
@@ -84,6 +85,7 @@ Follow a procedure for a specific task.
 | [FRR lab overlay](how-to/frr-lab.md) | Add one FRR peer to the Compose stack and watch a FlowSpec rule arrive and leave. |
 | [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the notify script and monitor Community with a [heartbeat timer](how-to/detectors/fastnetmon.md#community-heartbeats). |
 | [Alertmanager Watchdog](how-to/detectors/alertmanager.md) | Check the notification path independently of attack alerts. |
+| [Grafana Alerting webhook](how-to/detectors/grafana.md) | Connect Grafana Alerting's webhook contact point to `/v1/signals/alertmanager`. |
 | [Generic webhooks](how-to/detectors/generic-webhook.md) | Map detector payloads into attack events. |
 | [Kentik](how-to/detectors/kentik.md) | Connect one incoming host alarm through a custom webhook, starting in dry-run. |
 | [Wanguard 9](how-to/detectors/wanguard.md) | Connect one incoming host anomaly through a signed webhook, starting in dry-run. |
@@ -130,6 +132,7 @@ Inspect the receipts behind a claim, with their dates and limits.
 | [Junos installation evidence](reference/qualification/junos-router-evidence-2026-12-22.md) | Read-only access, route and filter checks, and packet observations during programming. |
 | [Junos end to end](reference/qualification/junos-end-to-end-2026-12-20.md) | Dated path from event to dropped packets on a virtual Junos router with rustbgpd, part of it with GoBGP, and what prefixd cannot see. |
 | [Junos import recipe](reference/qualification/junos-import-recipe-2026-12-20.md) | Dated router-side test of the guarded Junos configuration, with rustbgpd driven directly. |
+| [FRR upstream blackhole recipe](reference/qualification/upstream-blackhole-frr-2026-12-25.md) | Dated FRR 10.7.1 edge and border recipe test with routes injected directly at rustbgpd 0.90.0: operator own-prefix export maps without permit-all, non-speaker import marker guard, provider marker isolation, iBGP guard, withdrawal, simulated expiry and IPv6 over IPv4; prefixd cannot send marked routes yet. |
 | [Compose onboarding](reference/qualification/compose-onboarding-2026-11-16.md) | Dated fresh-stack quickstart for both profiles: bootstrap, scoped tokens, a dry-run event and its withdrawal, secret file modes, and missing-token failures. |
 | [Benchmark snapshot](perf/benchmarks.md) | Historical v0.15.0 measurements and instructions; not a current performance qualification. |
 | [Router lab](../lab/README.md) | Lab setup and topology-specific checks. |

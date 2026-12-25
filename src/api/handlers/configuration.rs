@@ -103,7 +103,8 @@ pub struct ReloadResponse {
     observe_switches_incomplete: bool,
     /// Limit issues for the running limits and issues the next start would
     /// only warn about, each reported once; a next-start issue whose text the
-    /// running limits already report is not repeated.
+    /// running limits already report is not repeated. Also one warning per
+    /// enforced playbook that drops all traffic to an address for `unknown`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
     /// Reload timestamp
@@ -426,8 +427,9 @@ pub struct ConfigPlaybooksResponse {
     /// Limit issues for the running limits and issues the next start would
     /// only warn about, each reported once; a next-start issue whose text the
     /// running limits already report is not repeated. Also holds a
-    /// `prefixd.yaml` that could not be read for the next-start check.
-    /// Omitted from a `GET`, and when there is none.
+    /// `prefixd.yaml` that could not be read for the next-start check, and one
+    /// warning per enforced playbook that drops all traffic to an address for
+    /// `unknown`. Omitted from a `GET`, and when there is none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
 }
@@ -472,8 +474,8 @@ pub async fn get_config_playbooks(
 /// preview: the validator, the rule opt-ins and speaker capability (ADR 028) and
 /// the blackhole enablement, TTL cap and lease gate (ADR 027), against both the
 /// running limits and those in `prefixd.yaml` for the next start. Warnings are
-/// the next-start issues that only warn and a `prefixd.yaml` that could not be
-/// read. No errors = valid.
+/// the next-start issues that only warn, a `prefixd.yaml` that could not be read
+/// and `unknown` playbooks that drop an address. No errors = valid.
 pub(super) async fn check_playbooks(
     state: &AppState,
     books: &crate::config::Playbooks,

@@ -3310,7 +3310,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 ```
 
-Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Any other version, including the `"1"` of Grafana's webhook contact point, is refused with `400`. Each alert in the `alerts[]` array is processed independently.
+Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config) (`version: "4"`) or a Grafana Alerting webhook contact point payload (`version: "1"`). Any other version is refused with `400`. Each alert in the `alerts[]` array is processed independently.
 
 **Request:**
 
@@ -3377,18 +3377,49 @@ fingerprints and missing or invalid `startsAt` values fail that alert with
 `status: "error"` before storing an event.
 
 A resolved notification selects only live mitigations owned by `alertmanager`
-for its victim and vector whose last creating or extending event is that
-firing. It finds the firing by `fingerprint` and `startsAt`. A resolve that
-carries neither `labels.victim_ip` nor `labels.vector` reads the missing values
-from that stored firing, so a mitigation opened by an earlier release from
-`labels.instance` or `labels.alertname` still ends. A resolve with missing
-labels and no stored firing fails with `validation_failed`. A later firing or
-another source's extension supersedes the firing, so a delayed resolve cannot
-withdraw the extended rule. With `reports_end` on for `alertmanager`, a resolve
-also decides on the other rules of its firing: see
-[other open attacks](#ingest-attack-event). A resolve without a matching firing
-selects nothing. Retries reuse the resolve's original target set, including
+for its victim and vector whose last creating or extending event belongs to
+that firing or to an earlier firing of the same `fingerprint` on this POP. The
+end time is `startsAt` on version `"4"`, and `endsAt` (counted as now when in
+the future and never earlier than `startsAt`, falling back to `startsAt` when
+missing or invalid) on version `"1"`. On both version `"4"` and version `"1"`,
+a resolve closes every open firing of that `fingerprint` on the same source,
+POP and address that started at or before the end time, whether or not the
+resolve's own firing is stored, so an older firing does not hold the rule under
+`reports_end`. A resolve keeps its own ID (`fingerprint` and `startsAt`), so
+repeated resolves replay their stored answer and a late firing with the same ID
+answers `attack_already_ended`. A firing that started after the end time stays
+open. On version `"1"` a stale `endsAt` from another Grafana instance can lie
+after a newer firing and then ends it too.
+Other sources, POPs, fingerprints and attacks on the same victim keep holding
+their rules. If a storage read or lookup fails or times out, the alert fails
+with `code: "lookup_unavailable"` and HTTP `503` so the sender retries. A
+resolve missing `labels.victim_ip` or `labels.vector` reads the missing values
+from the stored firing with the same `fingerprint` and `startsAt`, so a
+mitigation opened by an earlier release from `labels.instance` or
+`labels.alertname` still ends. A resolve with missing labels and no such
+stored firing fails with `validation_failed`. A firing after the end time or
+another source's extension supersedes the firing, so the resolve does not
+withdraw the extended rule. With `reports_end` on for `alertmanager`, a resolve also
+decides on the other rules of its firing: see
+[other open attacks](#ingest-attack-event). A resolve for which no firing is at
+or before the end time selects nothing. Retries reuse the resolve's original target set, including
 when that set was empty.
+
+On both version `"1"` and version `"4"` payloads, Grafana data source health
+alerts (`labels.alertname` of `DatasourceNoData` or `DatasourceError` carrying
+Grafana's `rulename` label), firing alerts with
+`annotations.grafana_state_reason` of exactly `NoData` or `Error`, and
+resolved alerts with `annotations.grafana_state_reason` of exactly `Updated`,
+`Error`, `NoData`, `Error, KeepLast` or `NoData, KeepLast` are ignored. Plain
+Alertmanager rules with those alert names, and resolves with other reasons such
+as `No Error`, are processed normally. Firing alerts with `Error, KeepLast` or
+`NoData, KeepLast` stay valid attacks, and resolved alerts with `Paused` or
+`RuleDeleted` still withdraw active mitigations. Each ignored alert fails as
+its own result with `status: "error"` and `code: "validation_failed"` while
+keeping the response at HTTP `200`, so Grafana does not retry indefinitely.
+Configure Grafana attack rules with `noDataState: KeepLast`,
+`execErrState: KeepLast`, and a query that always returns a value per victim;
+see [Grafana Alerting webhook](../how-to/detectors/grafana.md).
 
 For UDP reflection, set `labels.vector` to `udp_amplification` and list the
 reflector source ports in `annotations.top_src_ports`. prefixd keeps only ports
@@ -5981,6 +6012,8 @@ adds `observe_switches`, one entry per playbook:
   and checks return `warnings` for limit issues that only warn under the
   running or next-start limits, and when `prefixd.yaml` cannot be read or
   parsed for that check, without quoting the file; the save still succeeds.
+  They also hold one warning per enforced `vector: unknown` playbook that
+  [drops all traffic to an address](configuration.md#playbooks-that-can-never-be-selected).
   A draft preview refuses the same errors but returns no warnings.
 - With `"check_only": true`, the request runs the same checks and returns
   `observe_switches`, but saves and audits nothing. `playbooks`, `revision`
@@ -6031,8 +6064,9 @@ A playbook may carry more than one step. These rules accept that shape, but the
 controller executes only the first step. After a successful update it logs the
 same warnings as startup and reload: for a playbook with more than one step, a
 `scope: prefix` playbook that is unreachable under the current guardrails, a
-`discard` or `blackhole` playbook without any constraint, and a customer or
-service missing from the running inventory. Warnings do not change the response; see
+`discard` or `blackhole` playbook without any constraint or for
+`vector: unknown`, and a customer or service missing from the running inventory.
+Warnings do not change the status; see
 [step selection](configuration.md#step-selection).
 
 **Error response (400):**
@@ -6434,9 +6468,10 @@ restart the controller, to recover.
 would only warn about, such as a FlowSpec playbook TTL outside the running or
 `prefixd.yaml` limits; a next-start issue whose text the running limits already
 report is not repeated, and a next-start refusal that the running playbooks
-already have under those limits is reported as a warning. It is omitted when
-empty. A playbook that the next start would refuse fails the reload with `422`
-unless that refusal is such an existing issue.
+already have under those limits is reported as a warning. It also holds one
+warning per enforced `vector: unknown` playbook that drops all traffic to an
+address. It is omitted when empty. A playbook that the next start would refuse
+fails the reload with `422` unless that refusal is such an existing issue.
 
 `observe_switches` lists the playbooks this reload moved from enforce to
 observe, in the shape described under [Update Playbooks](#update-playbooks). A
