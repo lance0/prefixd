@@ -13,7 +13,7 @@ retention.
 
 | Item | Value |
 | --- | --- |
-| Run | 2026-12-25T15:36:33Z, local run, Linux 7.0.0-30-generic, containerlab 0.74.3 |
+| Run | 2026-12-25T15:47:33Z, local run, Linux 7.0.0-30-generic, containerlab 0.74.3 |
 | Speaker | rustbgpd 0.90.0, `ghcr.io/lance0/rustbgpd:0.90.0@sha256:59982e146b0df660442ba9402ab3276355321cba4e27d357d74ca8448c82f741` |
 | Router | FRR 10.7.1, `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2` |
 | Topology | [`lab/interop/rtbh-frr.clab.yml`](../../../lab/interop/rtbh-frr.clab.yml): speaker AS 64500 at 198.51.100.1 and on-link IPv6 2001:db8:10::1; FRR edge AS 64501 at 198.51.100.2; provider A AS 64502 at 198.51.100.6; provider B AS 64503 at 198.51.100.10; unselected eBGP peer AS 64504 at 198.51.100.14; second border AS 64501 at 198.51.100.18 over iBGP; its unselected eBGP peer AS 64505 at 198.51.100.22 |
@@ -21,7 +21,7 @@ retention.
 | Provider triggers | Provider A keeps `65535:666`; provider B replaces it with its own `64503:666`; internal markers are large communities `64500:900:1` and `64500:900:2` |
 | Policy shape | Export terms sit at the top of each operator own-prefix map on the edge and border2, with the operator's own-prefix permit after them and the implicit deny; no permit-all is used. `bgp ebgp-requires-policy` stays at the FRR 10.7.1 default (enabled), so every eBGP session has explicit inbound and outbound maps. Every non-speaker eBGP import refuses routes with an internal marker; each provider permit also matches the authorized host prefix list |
 | Config files | [`lab/interop/configs/rtbh/`](../../../lab/interop/configs/rtbh/) (`edge.conf`, `border2.conf`, provider and unselected receiver configs, `rustbgpd.toml`) |
-| Driver | [`lab/interop/rtbh_frr.py`](../../../lab/interop/rtbh_frr.py), run through `lab/interop/run-frr.sh rustbgpd rtbh`; 22 steps passed in 2m38s end to end (deploy, test, collect, destroy; 147.2 s in the driver) |
+| Driver | [`lab/interop/rtbh_frr.py`](../../../lab/interop/rtbh_frr.py), run through `lab/interop/run-frr.sh rustbgpd rtbh`; 22 steps passed in 2m12s end to end (deploy, test, collect, destroy; 124.3 s in the driver) |
 
 The provider receivers carry lab-only import maps: each denies any wire route
 that already has `no-export`, accepts its expected trigger, and permits

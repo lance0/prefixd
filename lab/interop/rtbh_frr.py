@@ -185,6 +185,10 @@ TARGETS = [
 ALL_RECEIVERS = ("provider-a", "provider-b", "unselected", "border2", "unselected2")
 EBGP_RECEIVERS = ("provider-a", "provider-b", "unselected", "unselected2")
 CHECKED_PREFIXES = [
+    V4_BASE,
+    V6_BASE,
+    V4_SKIP,
+    V6_SKIP,
     *TARGETS,
     *OUTSIDE_PREFIXES,
     *BORDER2_OUTSIDE_PREFIXES,
@@ -2083,13 +2087,7 @@ class RtbhLab(Lab):
                 lambda: [] if not paths_of(self.bgp("edge", V6_NH)) else ["edge has IPv6 route"],
                 seconds=10,
             )
-            for node in ("edge", *ALL_RECEIVERS):
-                data = self.bgp(node, V6_NH)
-                if paths_of(data):
-                    raise AssertionError(
-                        f"{label}: {node} has IPv6 route without local_ipv6_nexthop: {data}"
-                    )
-                self.write_json(label, node, V6_NH, data)
+            self.assert_absent(label, V6_NH, ("edge", *ALL_RECEIVERS), positive=False)
             config.write_text(original)
             self.run("docker", "stop", self.nodes["speaker"])
             self.run("docker", "start", self.nodes["speaker"])
@@ -2123,21 +2121,25 @@ class RtbhLab(Lab):
             self.positive_probe(label, "ipv4")
             self.positive_probe(label, "ipv6")
 
+            nodes = ("edge", *ALL_RECEIVERS)
+
             def check():
-                problems = []
-                for node in ("edge", *ALL_RECEIVERS):
-                    for family_name in ("ipv4", "ipv6"):
-                        table = json.loads(
-                            self.vtysh(node, f"show bgp {family_name} unicast json") or "{}"
-                        )
-                        routes = set((table.get("routes") or {}).keys())
-                        for prefix in CHECKED_PREFIXES:
-                            if family(prefix) == family_name and prefix in routes:
-                                problems.append(f"{node} still has {prefix}")
-                return problems
+                views = self.bgp_absence_views(
+                    (node, family_name) for node in nodes for family_name in ("ipv4", "ipv6")
+                )
+                return [
+                    f"{node} still has {prefix}: {problem}"
+                    for (node, family_name), view in views.items()
+                    for prefix in CHECKED_PREFIXES
+                    if family(prefix) == family_name
+                    for problem in absence_problems(
+                        prefix, prefix_table_paths(prefix, view["table"]), view["received"]
+                    )
+                ]
 
             self.wait_until(label, check, seconds=15)
-            for node in ("edge", *ALL_RECEIVERS):
+            self.assert_absent_batch(label, CHECKED_PREFIXES, nodes, positive=False)
+            for node in nodes:
                 for family_name in ("ipv4", "ipv6"):
                     data = json.loads(
                         self.vtysh(node, f"show bgp {family_name} unicast json") or "{}"
