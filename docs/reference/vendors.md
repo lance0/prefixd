@@ -471,7 +471,7 @@ prefixes and the implicit deny, looks like this (provider A; provider B uses
 
 ```frr
 ip prefix-list PREFIXD-HOST-V4 permit 203.0.113.0/24 ge 32 le 32
-ip prefix-list OPERATOR-OWN-V4 permit 203.0.113.0/24 le 32
+ip prefix-list OPERATOR-OWN-V4 permit 203.0.113.0/24
 bgp community-list standard BLACKHOLE permit 65535:666
 bgp large-community-list standard MARKER-A permit 64500:900:1
 bgp large-community-list standard MARKER-B permit 64500:900:2
@@ -494,7 +494,8 @@ exit
 
 Terms 10 and 20 are the recipe terms at the top of the operator's map; term 30
 stands for the operator's existing own-prefix permit, with the implicit deny
-after it. Put the same top terms into every other outbound map:
+after it. It names the exact network, so no host route leaves through it; only
+the lab also permits more specific routes there, for its control routes. Put the same top terms into every other outbound map:
 
 - **Other eBGP peers (unselected, speaker):** `deny 10 match large-community
   MARKERS`, then the operator's own-prefix term and implicit deny.
