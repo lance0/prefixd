@@ -628,34 +628,37 @@ pub async fn generate_incident_report(
 
     // CIDRs select exact stored targets. Detector events remain host-only; do not
     // substitute the network address or imply an aggregate of addresses inside it.
-    let (events, events_truncated, mitigations, mitigations_truncated) = if is_cidr {
+    let (events, events_truncated, mitigations) = if is_cidr {
         match state
             .repo
-            .list_mitigations_by_ip(&ip, MITIGATION_LIMIT + 1)
+            .list_mitigations_by_ip(&ip, MITIGATION_LIMIT)
             .await
         {
-            Ok(mut mitigations) => {
-                let truncated = mitigations.len() > MITIGATION_LIMIT as usize;
-                mitigations.truncate(MITIGATION_LIMIT as usize);
-                (Vec::new(), false, mitigations, truncated)
-            }
+            Ok(mitigations) => (Vec::new(), false, mitigations),
             Err(error) => return incident_report_internal(error),
         }
     } else {
         match tokio::try_join!(
             state.repo.list_events_by_ip(&ip, EVENT_LIMIT + 1),
-            state.repo.list_mitigations_by_ip(&ip, MITIGATION_LIMIT + 1),
+            state.repo.list_mitigations_by_ip(&ip, MITIGATION_LIMIT),
         ) {
-            Ok((mut events, mut mitigations)) => {
+            Ok((mut events, mitigations)) => {
                 let events_truncated = events.len() > EVENT_LIMIT as usize;
                 events.truncate(EVENT_LIMIT as usize);
-                let mitigations_truncated = mitigations.len() > MITIGATION_LIMIT as usize;
-                mitigations.truncate(MITIGATION_LIMIT as usize);
-                (events, events_truncated, mitigations, mitigations_truncated)
+                (events, events_truncated, mitigations)
             }
             Err(error) => return incident_report_internal(error),
         }
     };
+    let mitigations_truncated = mitigations.len() == MITIGATION_LIMIT as usize
+        && match state
+            .repo
+            .has_more_mitigations_by_ip(&ip, MITIGATION_LIMIT)
+            .await
+        {
+            Ok(more) => more,
+            Err(error) => return incident_report_internal(error),
+        };
 
     // Filter by the incident's exact targets in SQL so the limit applies to
     // matching rows, not to newer unrelated rows of the whole controller.

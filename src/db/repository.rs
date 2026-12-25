@@ -5528,6 +5528,22 @@ impl RepositoryTrait for Repository {
         }).await
     }
 
+    async fn has_more_mitigations_by_ip(&self, ip: &str, count: u32) -> Result<bool> {
+        self.read_phase("has_more_mitigations_by_ip", async |db| {
+            Ok(sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM mitigations
+                 WHERE victim_ip = $1 OR prefixd_victim_inet(victim_ip) = ANY($3::inet[])
+                 OFFSET $2)",
+            )
+            .bind(ip)
+            .bind(count as i64)
+            .bind(crate::domain::victim_lookup_keys(ip))
+            .fetch_one(&mut *db.bounded_read_connection().await?)
+            .await?)
+        })
+        .await
+    }
+
     // Operator methods
     async fn get_operator_by_username(&self, username: &str) -> Result<Option<Operator>> {
         self.credential_read(async |conn| {
