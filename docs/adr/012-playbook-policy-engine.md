@@ -161,7 +161,8 @@ or 58, before it selects a playbook. The rule matches the victim and the
 protocol, and `require_top_ports: true` does not select it, as for an event
 without ports. An `unknown` event keeps its ports: a rule without a protocol
 matches them in TCP and UDP. A manual rule that combines `icmp` or `icmpv6` with
-`dst_ports` is refused instead of changed.
+`dst_ports` is refused instead of changed, and so is a scrubber diversion with
+ports beside any protocol other than 6 and 17.
 
 Stored rules keep their matches, so the controller can withdraw the exact route
 it announced. A later ban or a renewal does not extend an ICMP rule with ports.
