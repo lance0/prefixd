@@ -10,7 +10,7 @@ use crate::domain::detector::{Evidence, WatchEvidence};
 use crate::domain::{
     CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE, CAUSE_RECONCILIATION_FAILING,
     CAUSE_SPEAKER_OBSERVATION, CAUSE_WITHDRAWAL_PENDING, DetectorNews, OperationsIncident,
-    OperationsIncidentTransition, WatchLiveness, WatchTraffic,
+    OperationsIncidentKind, OperationsIncidentTransition, WatchLiveness, WatchTraffic,
 };
 use crate::error::PrefixdError;
 use crate::{bgp::PeerStatus, fence::Turn, state::AppState};
@@ -407,75 +407,152 @@ struct Checks {
     seen: BTreeSet<String>,
 }
 
-/// In-memory confirmation timers for one active fence epoch. The durable row
-/// is the source of already-active causes after failover; a new controller
-/// requires fresh positive evidence before it can clear one.
+/// Durable and in-memory state for one incident class (`controller` or `detector`).
 #[derive(Default)]
-pub(crate) struct IncidentEvaluator {
-    withdrawal_since: Option<Instant>,
+struct ClassSlot {
     active: BTreeMap<String, Option<Instant>>,
     /// Recovered causes that stay active until the write that clears them commits.
     staged: Vec<String>,
     recorded_causes: Vec<String>,
     incident_id: Option<Uuid>,
-    last_cleanup: Option<Instant>,
-    /// `None` until the first read, and again after any failed write: an
-    /// unknown COMMIT outcome means the durable row must be read again.
+    /// `None` until the first read, and again after any failed write for this
+    /// class: an unknown COMMIT outcome means the durable row must be read again.
     last_reread: Option<Instant>,
+    last_busy_warning: Option<Instant>,
+}
+
+impl ClassSlot {
+    fn note_upsert(&mut self, transition: OperationsIncidentTransition, causes: Vec<String>) {
+        for cause in self.staged.drain(..) {
+            self.active.remove(&cause);
+        }
+        self.incident_id = Some(transition.incident.incident_id);
+        self.recorded_causes = causes;
+    }
+
+    fn note_resolved(&mut self) {
+        self.staged.clear();
+        self.incident_id = None;
+        self.recorded_causes.clear();
+        self.active.clear();
+    }
+
+    /// A write that did not commit, or whose outcome is unknown, clears
+    /// nothing. Its recovered causes stay active and need a fresh recovery
+    /// hold, and the next step reads the durable row again.
+    fn note_unconfirmed(&mut self) {
+        self.last_reread = None;
+        for cause in self.staged.drain(..) {
+            if let Some(healthy_since) = self.active.get_mut(&cause) {
+                *healthy_since = None;
+            }
+        }
+    }
+}
+
+/// In-memory confirmation timers for one active fence epoch. Each class
+/// (`controller`, `detector`) owns an independent durable row and recovery
+/// timers; a new controller requires fresh positive evidence before clearing
+/// an adopted cause.
+#[derive(Default)]
+pub(crate) struct IncidentEvaluator {
+    withdrawal_since: Option<Instant>,
+    controller: ClassSlot,
+    detector: ClassSlot,
+    last_cleanup: Option<Instant>,
     /// Committed transitions waiting for the alerting lock, in commit order.
     alerts: Option<AlertQueue>,
     checks: BTreeMap<&'static str, Checks>,
-    /// Checks removed while their cause waited for them, for the recovery text.
-    /// One that is restored and healthy leaves again.
+    /// Checks removed while their cause waited for them, for detector recovery
+    /// text. One that is restored and healthy leaves again.
     retired: BTreeSet<(&'static str, String)>,
-    /// A detector cause of this incident came from the durable row.
+    /// A detector cause of the open detector incident came from the durable row.
     is_source_unknown: bool,
     watches_reset_at: Option<Instant>,
     /// Whether only waiting detector watches kept the last step from being clean.
     is_only_waiting: bool,
+    /// Whether `step` already logged per-class write failure(s) for this step.
+    write_error_logged: bool,
     #[cfg(test)]
     queued: usize,
 }
 
 impl IncidentEvaluator {
-    /// Match memory to the durable row. Its causes join `active` without
-    /// recovery evidence, so clearing one needs a fresh hold in this epoch.
-    /// Without a row, nothing is recorded: active causes are written again.
-    pub(crate) fn adopt(&mut self, open: Option<OperationsIncident>) {
-        if self.incident_id != open.as_ref().map(|open| open.incident_id) {
-            // What is known about the detectors belongs to the old incident.
-            // Nothing failed yet in the next one, which is not `None`, unknown.
-            self.retired.clear();
-            self.is_source_unknown = false;
-            for cause in DETECTOR_CAUSES {
-                let checks = self.checks.entry(cause).or_default();
-                checks.failed = Some(BTreeSet::new());
-                checks.seen.clear();
-            }
+    fn slot(&self, kind: OperationsIncidentKind) -> &ClassSlot {
+        match kind {
+            OperationsIncidentKind::Controller => &self.controller,
+            OperationsIncidentKind::Detector => &self.detector,
         }
-        match open {
-            Some(open) => {
-                let ours = self.incident_id == Some(open.incident_id);
+    }
+
+    fn slot_mut(&mut self, kind: OperationsIncidentKind) -> &mut ClassSlot {
+        match kind {
+            OperationsIncidentKind::Controller => &mut self.controller,
+            OperationsIncidentKind::Detector => &mut self.detector,
+        }
+    }
+
+    /// Match one class slot to its durable row. Its causes join `active`
+    /// without recovery evidence, so clearing one needs a fresh hold in this
+    /// epoch. Without a row, nothing is recorded: active causes are written again.
+    pub(crate) fn adopt_slot(
+        &mut self,
+        kind: OperationsIncidentKind,
+        open: Option<OperationsIncident>,
+    ) {
+        if kind == OperationsIncidentKind::Detector {
+            if self.detector.incident_id != open.as_ref().map(|open| open.incident_id) {
+                // What is known about the detectors belongs to the old incident.
+                // Nothing failed yet in the next one, which is not `None`, unknown.
+                self.retired.clear();
+                self.is_source_unknown = false;
+                for cause in DETECTOR_CAUSES {
+                    let checks = self.checks.entry(cause).or_default();
+                    checks.failed = Some(BTreeSet::new());
+                    checks.seen.clear();
+                }
+            }
+            if let Some(open) = &open {
+                let ours = self.detector.incident_id == Some(open.incident_id);
                 for cause in DETECTOR_CAUSES {
                     let is_in = |causes: &[String]| causes.iter().any(|known| known == cause);
-                    if is_in(&open.causes) && !(ours && is_in(&self.recorded_causes)) {
+                    if is_in(&open.causes) && !(ours && is_in(&self.detector.recorded_causes)) {
                         self.checks.entry(cause).or_default().failed = None;
                         self.is_source_unknown = true;
                     }
                 }
+            }
+        }
+        let slot = self.slot_mut(kind);
+        match open {
+            Some(open) => {
                 // Causes already active keep the recovery timers this
                 // controller observed in this epoch, also after a stale upsert.
                 for cause in &open.causes {
-                    self.active.entry(cause.clone()).or_insert(None);
+                    slot.active.entry(cause.clone()).or_insert(None);
                 }
-                self.recorded_causes = open.causes;
-                self.incident_id = Some(open.incident_id);
+                slot.recorded_causes = open.causes;
+                slot.incident_id = Some(open.incident_id);
             }
             None => {
-                self.recorded_causes.clear();
-                self.incident_id = None;
+                slot.recorded_causes.clear();
+                slot.incident_id = None;
             }
         }
+    }
+
+    /// Match memory to all open durable rows for the POP (at most one per class).
+    pub(crate) fn adopt(&mut self, open: Vec<OperationsIncident>) {
+        let mut controller = None;
+        let mut detector = None;
+        for row in open {
+            match row.kind {
+                OperationsIncidentKind::Controller => controller = Some(row),
+                OperationsIncidentKind::Detector => detector = Some(row),
+            }
+        }
+        self.adopt_slot(OperationsIncidentKind::Controller, controller);
+        self.adopt_slot(OperationsIncidentKind::Detector, detector);
     }
 
     /// Apply one step's signals to the confirmation and recovery timers. A
@@ -486,9 +563,11 @@ impl IncidentEvaluator {
         } else {
             self.withdrawal_since = None;
         }
-        for (cause, healthy_since) in &mut self.active {
-            if signal_for(signals, cause) != ConditionSignal::Healthy {
-                *healthy_since = None;
+        for slot in [&mut self.controller, &mut self.detector] {
+            for (cause, healthy_since) in &mut slot.active {
+                if signal_for(signals, cause) != ConditionSignal::Healthy {
+                    *healthy_since = None;
+                }
             }
         }
     }
@@ -497,7 +576,7 @@ impl IncidentEvaluator {
     /// watch confirms a cause. Only fresh evidence from the affected sources,
     /// or the removal of their checks, can clear it.
     fn judge_detectors(&mut self, evidence: Option<&Evidence>, signals: &mut IncidentSignals) {
-        if self.active.is_empty() {
+        if self.detector.active.is_empty() {
             self.retired.clear();
             self.is_source_unknown = false;
         }
@@ -509,7 +588,7 @@ impl IncidentEvaluator {
         let is_reset = evidence.reset_at != self.watches_reset_at;
         self.watches_reset_at = evidence.reset_at;
         [signals.detector_silent, signals.detector_traffic] = DETECTOR_CAUSES.map(|cause| {
-            let is_active = self.active.contains_key(cause);
+            let is_active = self.detector.active.contains_key(cause);
             let checks = self.checks.entry(cause).or_default();
             if !is_active {
                 checks.failed = Some(BTreeSet::new());
@@ -579,55 +658,67 @@ impl IncidentEvaluator {
 
     /// Whether a degradation is still inside its confirmation hold.
     fn holding(&self) -> bool {
-        self.withdrawal_since.is_some() && !self.active.contains_key(CAUSE_WITHDRAWAL_PENDING)
+        self.withdrawal_since.is_some()
+            && !self
+                .controller
+                .active
+                .contains_key(CAUSE_WITHDRAWAL_PENDING)
     }
 
-    pub(crate) fn decide(
+    pub(crate) fn decide_kind(
         &mut self,
+        kind: OperationsIncidentKind,
         signals: &IncidentSignals,
         now: Instant,
         recovery_hold: Duration,
     ) -> IncidentAction {
-        self.staged.clear();
+        self.slot_mut(kind).staged.clear();
         if !signals.first_pass {
             return IncidentAction::None;
         }
         let mut confirmed = Vec::new();
-        if signals.withdrawal == ConditionSignal::Degraded {
-            let since = *self.withdrawal_since.get_or_insert(now);
-            if now.duration_since(since) >= Duration::from_secs(30) {
-                confirmed.push(CAUSE_WITHDRAWAL_PENDING.to_string());
+        match kind {
+            OperationsIncidentKind::Controller => {
+                if signals.withdrawal == ConditionSignal::Degraded {
+                    let since = *self.withdrawal_since.get_or_insert(now);
+                    if now.duration_since(since) >= Duration::from_secs(30) {
+                        confirmed.push(CAUSE_WITHDRAWAL_PENDING.to_string());
+                    }
+                } else {
+                    self.withdrawal_since = None;
+                }
+                if signals.speaker == ConditionSignal::Degraded {
+                    confirmed.push(CAUSE_SPEAKER_OBSERVATION.to_string());
+                }
+                if signals.reconciliation == ConditionSignal::Degraded {
+                    confirmed.push(CAUSE_RECONCILIATION_FAILING.to_string());
+                }
             }
-        } else {
-            self.withdrawal_since = None;
-        }
-        if signals.speaker == ConditionSignal::Degraded {
-            confirmed.push(CAUSE_SPEAKER_OBSERVATION.to_string());
-        }
-        if signals.reconciliation == ConditionSignal::Degraded {
-            confirmed.push(CAUSE_RECONCILIATION_FAILING.to_string());
-        }
-        for cause in DETECTOR_CAUSES {
-            // The watch's own interval was the confirmation hold.
-            if signal_for(signals, cause) == ConditionSignal::Degraded {
-                confirmed.push(cause.to_string());
+            OperationsIncidentKind::Detector => {
+                for cause in DETECTOR_CAUSES {
+                    // The watch's own interval was the confirmation hold.
+                    if signal_for(signals, cause) == ConditionSignal::Degraded {
+                        confirmed.push(cause.to_string());
+                    }
+                }
             }
         }
+        let slot = self.slot_mut(kind);
         // A cause that the durable row does not have needs a degradation right
         // now. Without one it recovered, or the write that cleared it landed
         // and only its answer was lost. An unknown cause neither opens nor
         // clears an incident, so it is dropped here and must be confirmed again
         // before it can open one. That can delay a reopen by one confirmation
         // hold, for example when inputs were unreadable during a database outage.
-        self.active.retain(|cause, _| {
-            self.recorded_causes.contains(cause)
+        slot.active.retain(|cause, _| {
+            slot.recorded_causes.contains(cause)
                 || signal_for(signals, cause) == ConditionSignal::Degraded
         });
-        let keys: Vec<String> = self.active.keys().cloned().collect();
+        let keys: Vec<String> = slot.active.keys().cloned().collect();
         let mut recovered = Vec::new();
         for cause in keys {
             let signal = signal_for(signals, &cause);
-            let Some(healthy_since) = self.active.get_mut(&cause) else {
+            let Some(healthy_since) = slot.active.get_mut(&cause) else {
                 continue;
             };
             if signal == ConditionSignal::Healthy {
@@ -644,18 +735,18 @@ impl IncidentEvaluator {
             }
         }
         for cause in confirmed {
-            self.active
+            slot.active
                 .entry(cause)
                 .and_modify(|healthy_since| *healthy_since = None)
                 .or_insert(None);
         }
-        let causes: Vec<String> = self
+        let causes: Vec<String> = slot
             .active
             .keys()
             .filter(|cause| !recovered.contains(cause))
             .cloned()
             .collect();
-        let Some(incident_id) = self.incident_id else {
+        let Some(incident_id) = slot.incident_id else {
             return if causes.is_empty() {
                 IncidentAction::None
             } else {
@@ -663,52 +754,25 @@ impl IncidentEvaluator {
             };
         };
         // A recovered cause stays active until its write commits.
-        self.staged = recovered;
+        slot.staged = recovered;
         if causes.is_empty() {
             IncidentAction::Resolve(incident_id)
-        } else if causes != self.recorded_causes {
+        } else if causes != slot.recorded_causes {
             IncidentAction::Upsert(causes)
         } else {
             IncidentAction::None
         }
     }
 
-    fn note_upsert(&mut self, transition: OperationsIncidentTransition, causes: Vec<String>) {
-        for cause in self.staged.drain(..) {
-            self.active.remove(&cause);
-        }
-        self.incident_id = Some(transition.incident.incident_id);
-        self.recorded_causes = causes;
-    }
-
-    fn note_resolved(&mut self) {
-        self.staged.clear();
-        self.incident_id = None;
-        self.recorded_causes.clear();
-        self.active.clear();
-    }
-
-    /// A write that did not commit, or whose outcome is unknown, clears
-    /// nothing. Its recovered causes stay active and need a fresh recovery
-    /// hold, and the next step reads the durable row again.
-    fn note_unconfirmed(&mut self) {
-        self.last_reread = None;
-        for cause in self.staged.drain(..) {
-            if let Some(healthy_since) = self.active.get_mut(&cause) {
-                *healthy_since = None;
-            }
-        }
-    }
-
-    /// Read the POP's open row under a short deadline. `stop` abandons it.
+    /// Read all open rows for the POP under a short deadline. `stop` abandons it.
     async fn read_open(
         state: &AppState,
         stop: &watch::Receiver<bool>,
-    ) -> crate::error::Result<Option<OperationsIncident>> {
+    ) -> crate::error::Result<Vec<OperationsIncident>> {
         let deadline = Instant::now() + Duration::from_secs(3);
         let read = async {
             let repo = state.repo.clone().for_bounded_reads(deadline)?;
-            repo.open_operations_incident(&state.settings.pop).await
+            repo.open_operations_incidents(&state.settings.pop).await
         };
         let mut stop = stop.clone();
         tokio::select! {
@@ -720,33 +784,14 @@ impl IncidentEvaluator {
         }
     }
 
-    #[cfg(test)]
     pub(super) async fn step(
         &mut self,
         state: &AppState,
         turn: &Turn,
         stop: &watch::Receiver<bool>,
     ) -> crate::error::Result<bool> {
-        self.step_inner(state, turn, stop).await
-    }
-
-    #[cfg(not(test))]
-    async fn step(
-        &mut self,
-        state: &AppState,
-        turn: &Turn,
-        stop: &watch::Receiver<bool>,
-    ) -> crate::error::Result<bool> {
-        self.step_inner(state, turn, stop).await
-    }
-
-    async fn step_inner(
-        &mut self,
-        state: &AppState,
-        turn: &Turn,
-        stop: &watch::Receiver<bool>,
-    ) -> crate::error::Result<bool> {
         self.is_only_waiting = false;
+        self.write_error_logged = false;
         if state.is_dry_run() || state.is_shutting_down() {
             return Ok(false);
         }
@@ -758,96 +803,133 @@ impl IncidentEvaluator {
         }
         let now = Instant::now();
         // Memory can go stale: a previous owner's late COMMIT can open, rewrite
-        // or resolve the row, and so can an ambiguous COMMIT of our own.
+        // or resolve a row, and so can an ambiguous COMMIT of our own.
+        let needs_reread = OperationsIncidentKind::ALL.iter().any(|&kind| {
+            self.slot(kind)
+                .last_reread
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
+        });
         let mut reread = Ok(());
-        if self
-            .last_reread
-            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
-        {
+        if needs_reread {
             reread = Self::read_open(state, stop).await.map(|open| {
                 self.adopt(open);
-                self.last_reread = Some(now);
+                self.controller.last_reread = Some(now);
+                self.detector.last_reread = Some(now);
             });
         }
-        // Read the watches after the wait above and before any write, so a
-        // reset or a removed watch cannot act through an older read.
-        let evidence = state.detector_watches.evidence(&state.fence, epoch);
-        // The wait must not count as health.
-        let now = Instant::now();
-        self.judge_detectors(evidence.as_ref(), &mut signals);
         if let Err(error) = reread {
             // Write nothing, but this step's evidence still counts: an
             // unhealthy signal restarts its recovery hold.
+            let evidence = state.detector_watches.evidence(&state.fence, epoch);
+            let now = Instant::now();
+            self.judge_detectors(evidence.as_ref(), &mut signals);
             self.observe(&signals, now);
             return Err(error);
         }
         let recovery_hold = Duration::from_secs(
             (2 * u64::from(state.settings.timers.reconciliation_interval_seconds)).max(60),
         );
-        let action = self.decide(&signals, now, recovery_hold);
         let pop = &state.settings.pop;
-        let written = match action {
-            IncidentAction::None => Ok(()),
-            IncidentAction::Upsert(causes) => {
-                let expected = self
-                    .incident_id
-                    .map(|id| (id, self.recorded_causes.as_slice()));
-                state
-                    .repo
-                    .record_operations_degraded(
-                        pop,
-                        &causes,
-                        expected,
-                        Some(turn.held()),
-                        Some(stop),
-                    )
-                    .await
-                    .map(|transition| {
-                        if transition.stale {
-                            // Someone else changed or closed the episode. Adopt
-                            // an open one now; its causes need recovery evidence
-                            // before removal. A closed one is re-read next step,
-                            // which takes the no-row branch of `decide`.
-                            self.note_unconfirmed();
-                            if transition.incident.is_open() {
-                                self.adopt(Some(transition.incident));
-                                self.last_reread = Some(now);
-                            }
-                            return;
-                        }
-                        if transition.opened || transition.updated {
-                            broadcast_incident(state, &transition.incident, "open");
-                            let news = self.detector_news(evidence.as_ref());
-                            self.alert(state, &transition.incident, &news);
-                        }
-                        self.note_upsert(transition, causes);
-                    })
+        let mut write_error: Option<PrefixdError> = None;
+        let mut detector_evidence: Option<Evidence> = None;
+        for kind in OperationsIncidentKind::ALL {
+            if kind == OperationsIncidentKind::Detector {
+                // Read the watches right before the detector class acts (after
+                // any controller write finishes), so a reset or removed watch
+                // during a slow controller write cannot open a detector page
+                // from an older read.
+                detector_evidence = state.detector_watches.evidence(&state.fence, epoch);
+                self.judge_detectors(detector_evidence.as_ref(), &mut signals);
             }
-            IncidentAction::Resolve(incident_id) => state
-                .repo
-                .resolve_operations_incident(
-                    pop,
-                    incident_id,
-                    &self.recorded_causes,
-                    Some(turn.held()),
-                    Some(stop),
-                )
-                .await
-                .map(|resolved| match resolved {
-                    Some(incident) => {
-                        broadcast_incident(state, &incident, "resolved");
-                        let news = self.detector_news(evidence.as_ref());
-                        self.alert(state, &incident, &news);
-                        self.note_resolved();
-                    }
-                    // The row is gone or changed: read it again before acting.
-                    None => self.note_unconfirmed(),
-                }),
-        };
-        if let Err(error) = written {
-            self.note_unconfirmed();
+            // Taken after the database waits above, which must not count as health.
+            let step_now = Instant::now();
+            let action = self.decide_kind(kind, &signals, step_now, recovery_hold);
+            let written = match action {
+                IncidentAction::None => Ok(()),
+                IncidentAction::Upsert(causes) => {
+                    let expected = self
+                        .slot(kind)
+                        .incident_id
+                        .map(|id| (id, self.slot(kind).recorded_causes.as_slice()));
+                    state
+                        .repo
+                        .record_operations_degraded(
+                            pop,
+                            kind,
+                            &causes,
+                            expected,
+                            Some(turn.held()),
+                            Some(stop),
+                        )
+                        .await
+                        .map(|transition| {
+                            if transition.stale {
+                                // Someone else changed or closed this class's
+                                // episode. Adopt an open one now; its causes
+                                // need recovery evidence before removal. A
+                                // closed one is re-read next step, which takes
+                                // the no-row branch of `decide_kind`.
+                                self.slot_mut(kind).note_unconfirmed();
+                                if transition.incident.is_open() {
+                                    self.adopt_slot(kind, Some(transition.incident));
+                                    self.slot_mut(kind).last_reread = Some(step_now);
+                                }
+                                return;
+                            }
+                            if transition.opened || transition.updated {
+                                broadcast_incident(state, &transition.incident, "open");
+                                let news = self.detector_news(detector_evidence.as_ref());
+                                self.alert(state, &transition.incident, &news);
+                            }
+                            self.slot_mut(kind).note_upsert(transition, causes);
+                        })
+                }
+                IncidentAction::Resolve(incident_id) => {
+                    let recorded = self.slot(kind).recorded_causes.clone();
+                    state
+                        .repo
+                        .resolve_operations_incident(
+                            pop,
+                            kind,
+                            incident_id,
+                            &recorded,
+                            Some(turn.held()),
+                            Some(stop),
+                        )
+                        .await
+                        .map(|resolved| match resolved {
+                            Some(incident) => {
+                                broadcast_incident(state, &incident, "resolved");
+                                let news = self.detector_news(detector_evidence.as_ref());
+                                self.alert(state, &incident, &news);
+                                self.slot_mut(kind).note_resolved();
+                            }
+                            // The row is gone or changed: read it again before acting.
+                            None => self.slot_mut(kind).note_unconfirmed(),
+                        })
+                }
+            };
+            if let Err(error) = written {
+                let slot = self.slot_mut(kind);
+                slot.note_unconfirmed();
+                if matches!(
+                    error,
+                    PrefixdError::Standby | PrefixdError::FenceLost | PrefixdError::ShuttingDown
+                ) {
+                    self.write_error_logged = false;
+                    return Err(error);
+                }
+                if should_warn(&error, &mut slot.last_busy_warning) {
+                    tracing::warn!(%error, kind = %kind, "operations incident write failed");
+                }
+                self.write_error_logged = true;
+                write_error.get_or_insert(error);
+            }
+        }
+        if let Some(error) = write_error {
             return Err(error);
         }
+        let now = Instant::now();
         if self
             .last_cleanup
             .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(3600))
@@ -934,6 +1016,7 @@ fn broadcast_incident(state: &AppState, incident: &OperationsIncident, status: &
             incident: crate::ws::OperationsIncidentEvent {
                 incident_id: incident.incident_id,
                 pop: incident.pop.clone(),
+                kind: incident.kind,
                 status: status.into(),
                 causes: incident.causes.clone(),
                 opened_at: incident.opened_at,
@@ -1039,7 +1122,7 @@ pub(crate) type AlertQueue = mpsc::UnboundedSender<crate::alerting::Alert>;
 /// waits for the alerting lock a configuration reload can hold. Delivery is at
 /// most once; nothing replays an alert lost to a crash or a failed delivery.
 /// The worker drains the queue and exits once every sender is dropped.
-// ponytail: unbounded, but the evaluator queues at most one transition every 5 s.
+// ponytail: unbounded, but the evaluator queues at most two transitions every 5 s.
 fn alert_queue(state: &AppState) -> AlertQueue {
     let (sender, mut queue) = mpsc::unbounded_channel();
     let alerting = Arc::clone(&state.alerting);
@@ -1130,7 +1213,7 @@ pub async fn run_incident_evaluator(state: Arc<AppState>) {
             }
             evaluator.publish_step(&state, &turn, &result);
             if let Err(error) = result {
-                if should_warn(&error, &mut last_busy_warning) {
+                if !evaluator.write_error_logged && should_warn(&error, &mut last_busy_warning) {
                     tracing::warn!(%error, "operations incident evaluation failed");
                 }
                 if matches!(error, PrefixdError::Standby | PrefixdError::FenceLost) {
@@ -1304,6 +1387,7 @@ pub(super) mod incident_evaluator_tests {
             incident: OperationsIncident {
                 incident_id: id,
                 pop: "pop-a".into(),
+                kind: OperationsIncidentKind::Controller,
                 causes,
                 opened_at: Timestamp::now(),
                 updated_at: Timestamp::now(),
@@ -1313,6 +1397,14 @@ pub(super) mod incident_evaluator_tests {
             updated: false,
             stale: false,
         }
+    }
+
+    async fn open_controller(repo: &dyn RepositoryTrait, pop: &str) -> Option<OperationsIncident> {
+        repo.open_operations_incidents(pop)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|row| row.kind == OperationsIncidentKind::Controller)
     }
 
     #[test]
@@ -1325,17 +1417,30 @@ pub(super) mod incident_evaluator_tests {
             ConditionSignal::Unknown,
             ConditionSignal::Unknown,
         );
-        assert_eq!(evaluator.decide(&degraded, t0, hold), IncidentAction::None);
         assert_eq!(
-            evaluator.decide(&degraded, t0 + Duration::from_secs(29), hold),
+            evaluator.decide_kind(OperationsIncidentKind::Controller, &degraded, t0, hold),
             IncidentAction::None
         );
         assert_eq!(
-            evaluator.decide(&degraded, t0 + Duration::from_secs(30), hold),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &degraded,
+                t0 + Duration::from_secs(29),
+                hold,
+            ),
+            IncidentAction::None
+        );
+        assert_eq!(
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &degraded,
+                t0 + Duration::from_secs(30),
+                hold,
+            ),
             IncidentAction::Upsert(vec![CAUSE_WITHDRAWAL_PENDING.into()])
         );
         let id = Uuid::new_v4();
-        evaluator.note_upsert(
+        evaluator.controller.note_upsert(
             transition(id, vec![CAUSE_WITHDRAWAL_PENDING.into()]),
             vec![CAUSE_WITHDRAWAL_PENDING.into()],
         );
@@ -1345,24 +1450,45 @@ pub(super) mod incident_evaluator_tests {
             ConditionSignal::Unknown,
         );
         let t1 = t0 + Duration::from_secs(31);
-        assert_eq!(evaluator.decide(&healthy, t1, hold), IncidentAction::None);
+        assert_eq!(
+            evaluator.decide_kind(OperationsIncidentKind::Controller, &healthy, t1, hold),
+            IncidentAction::None
+        );
         let unknown = signals(
             ConditionSignal::Unknown,
             ConditionSignal::Unknown,
             ConditionSignal::Unknown,
         );
         assert_eq!(
-            evaluator.decide(&unknown, t1 + Duration::from_secs(59), hold),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &unknown,
+                t1 + Duration::from_secs(59),
+                hold,
+            ),
             IncidentAction::None
         );
         let t2 = t1 + Duration::from_secs(60);
-        assert_eq!(evaluator.decide(&healthy, t2, hold), IncidentAction::None);
         assert_eq!(
-            evaluator.decide(&healthy, t2 + Duration::from_secs(59), hold),
+            evaluator.decide_kind(OperationsIncidentKind::Controller, &healthy, t2, hold),
             IncidentAction::None
         );
         assert_eq!(
-            evaluator.decide(&healthy, t2 + Duration::from_secs(60), hold),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &healthy,
+                t2 + Duration::from_secs(59),
+                hold,
+            ),
+            IncidentAction::None
+        );
+        assert_eq!(
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &healthy,
+                t2 + Duration::from_secs(60),
+                hold,
+            ),
             IncidentAction::Resolve(id)
         );
     }
@@ -1378,11 +1504,11 @@ pub(super) mod incident_evaluator_tests {
             ConditionSignal::Unknown,
         );
         assert_eq!(
-            evaluator.decide(&speaker, t0, hold),
+            evaluator.decide_kind(OperationsIncidentKind::Controller, &speaker, t0, hold),
             IncidentAction::Upsert(vec![CAUSE_SPEAKER_OBSERVATION.into()])
         );
         let id = Uuid::new_v4();
-        evaluator.note_upsert(
+        evaluator.controller.note_upsert(
             transition(id, vec![CAUSE_SPEAKER_OBSERVATION.into()]),
             vec![CAUSE_SPEAKER_OBSERVATION.into()],
         );
@@ -1391,15 +1517,23 @@ pub(super) mod incident_evaluator_tests {
             ConditionSignal::Unknown,
             ConditionSignal::Unknown,
         );
-        assert_eq!(evaluator.decide(&both, t0, hold), IncidentAction::None);
         assert_eq!(
-            evaluator.decide(&both, t0 + Duration::from_secs(30), hold),
+            evaluator.decide_kind(OperationsIncidentKind::Controller, &both, t0, hold),
+            IncidentAction::None
+        );
+        assert_eq!(
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &both,
+                t0 + Duration::from_secs(30),
+                hold,
+            ),
             IncidentAction::Upsert(vec![
                 CAUSE_SPEAKER_OBSERVATION.into(),
                 CAUSE_WITHDRAWAL_PENDING.into()
             ])
         );
-        evaluator.note_upsert(
+        evaluator.controller.note_upsert(
             transition(
                 id,
                 vec![
@@ -1418,7 +1552,12 @@ pub(super) mod incident_evaluator_tests {
             ConditionSignal::Unknown,
         );
         assert_eq!(
-            evaluator.decide(&unknown, t0 + Duration::from_secs(200), hold),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &unknown,
+                t0 + Duration::from_secs(200),
+                hold,
+            ),
             IncidentAction::None
         );
         let speaker_healthy = signals(
@@ -1428,15 +1567,25 @@ pub(super) mod incident_evaluator_tests {
         );
         let clean = t0 + Duration::from_secs(300);
         assert_eq!(
-            evaluator.decide(&speaker_healthy, clean, hold),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &speaker_healthy,
+                clean,
+                hold,
+            ),
             IncidentAction::None
         );
         let after_hold = clean + Duration::from_secs(60);
         assert_eq!(
-            evaluator.decide(&speaker_healthy, after_hold, hold),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &speaker_healthy,
+                after_hold,
+                hold,
+            ),
             IncidentAction::Upsert(vec![CAUSE_WITHDRAWAL_PENDING.into()])
         );
-        evaluator.note_upsert(
+        evaluator.controller.note_upsert(
             transition(id, vec![CAUSE_WITHDRAWAL_PENDING.into()]),
             vec![CAUSE_WITHDRAWAL_PENDING.into()],
         );
@@ -1446,11 +1595,21 @@ pub(super) mod incident_evaluator_tests {
             ConditionSignal::Healthy,
         );
         assert_eq!(
-            evaluator.decide(&all_healthy, after_hold, hold),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &all_healthy,
+                after_hold,
+                hold,
+            ),
             IncidentAction::None
         );
         assert_eq!(
-            evaluator.decide(&all_healthy, after_hold + Duration::from_secs(60), hold),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &all_healthy,
+                after_hold + Duration::from_secs(60),
+                hold,
+            ),
             IncidentAction::Resolve(id)
         );
     }
@@ -1459,14 +1618,15 @@ pub(super) mod incident_evaluator_tests {
     fn failover_adopts_open_row_and_requires_fresh_timers() {
         let mut evaluator = IncidentEvaluator::default();
         let id = Uuid::new_v4();
-        evaluator.adopt(Some(OperationsIncident {
+        evaluator.adopt(vec![OperationsIncident {
             incident_id: id,
             pop: "pop-a".into(),
+            kind: OperationsIncidentKind::Controller,
             causes: vec![CAUSE_RECONCILIATION_FAILING.into()],
             opened_at: Timestamp::now(),
             updated_at: Timestamp::now(),
             resolved_at: None,
-        }));
+        }]);
         let t0 = Instant::now();
         let hold = Duration::from_secs(60);
         let healthy = signals(
@@ -1474,13 +1634,26 @@ pub(super) mod incident_evaluator_tests {
             ConditionSignal::Healthy,
             ConditionSignal::Healthy,
         );
-        assert_eq!(evaluator.decide(&healthy, t0, hold), IncidentAction::None);
         assert_eq!(
-            evaluator.decide(&healthy, t0 + Duration::from_secs(59), hold),
+            evaluator.decide_kind(OperationsIncidentKind::Controller, &healthy, t0, hold),
             IncidentAction::None
         );
         assert_eq!(
-            evaluator.decide(&healthy, t0 + Duration::from_secs(60), hold),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &healthy,
+                t0 + Duration::from_secs(59),
+                hold,
+            ),
+            IncidentAction::None
+        );
+        assert_eq!(
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &healthy,
+                t0 + Duration::from_secs(60),
+                hold,
+            ),
             IncidentAction::Resolve(id)
         );
     }
@@ -1495,7 +1668,12 @@ pub(super) mod incident_evaluator_tests {
         );
         input.first_pass = false;
         assert_eq!(
-            evaluator.decide(&input, Instant::now(), Duration::from_secs(60)),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &input,
+                Instant::now(),
+                Duration::from_secs(60),
+            ),
             IncidentAction::None
         );
     }
@@ -1640,12 +1818,7 @@ pub(super) mod incident_evaluator_tests {
                 .unwrap(),
             "a confirmed degradation is never a clean step"
         );
-        assert!(
-            repo.open_operations_incident("test")
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(open_controller(&*repo, "test").await.is_some());
         // Control: healthy evidence after the first pass is a clean step.
         let (state, _) = incident_state(crate::config::OperationMode::Enforced);
         let turn = state.fence.begin_turn().unwrap();
@@ -1676,12 +1849,7 @@ pub(super) mod incident_evaluator_tests {
                 .unwrap(),
             "a dry-run step evaluates nothing"
         );
-        assert!(
-            repo.open_operations_incident("test")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(open_controller(&*repo, "test").await.is_none());
 
         let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
         let turn = state.fence.begin_turn().unwrap();
@@ -1692,12 +1860,7 @@ pub(super) mod incident_evaluator_tests {
             .step(&state, &turn, &stop)
             .await;
         assert!(matches!(lost, Err(PrefixdError::FenceLost)), "{lost:?}");
-        assert!(
-            repo.open_operations_incident("test")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(open_controller(&*repo, "test").await.is_none());
 
         let (state, repo) = incident_state(crate::config::OperationMode::Enforced);
         let turn = state.fence.begin_turn().unwrap();
@@ -1716,12 +1879,7 @@ pub(super) mod incident_evaluator_tests {
                 .unwrap(),
             "a step before the first pass evaluates nothing"
         );
-        assert!(
-            repo.open_operations_incident("test")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(open_controller(&*repo, "test").await.is_none());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1731,6 +1889,7 @@ pub(super) mod incident_evaluator_tests {
         let open = repo
             .record_operations_degraded(
                 "test",
+                OperationsIncidentKind::Controller,
                 &[CAUSE_SPEAKER_OBSERVATION.into()],
                 None,
                 None,
@@ -1761,7 +1920,7 @@ pub(super) mod incident_evaluator_tests {
         );
         tokio::time::advance(Duration::from_secs(5)).await;
         evaluator.step(&state, &turn, &stop).await.unwrap();
-        let still = repo.open_operations_incident("test").await.unwrap();
+        let still = open_controller(&*repo, "test").await;
         assert_eq!(still.map(|row| row.incident_id), Some(open.incident_id));
     }
 
@@ -1777,6 +1936,7 @@ pub(super) mod incident_evaluator_tests {
         let late = repo
             .record_operations_degraded(
                 "test",
+                OperationsIncidentKind::Controller,
                 &[CAUSE_SPEAKER_OBSERVATION.into()],
                 None,
                 None,
@@ -1791,10 +1951,7 @@ pub(super) mod incident_evaluator_tests {
             evaluator.step(&state, &turn, &stop).await.unwrap();
         }
         assert!(
-            repo.open_operations_incident("test")
-                .await
-                .unwrap()
-                .is_none(),
+            open_controller(&*repo, "test").await.is_none(),
             "incident {} stayed open",
             late.incident_id
         );
@@ -1820,20 +1977,23 @@ pub(super) mod incident_evaluator_tests {
         let mut evaluator = IncidentEvaluator::default();
         set_snapshot(&state, &turn, speaker_degraded(&state));
         evaluator.step(&state, &turn, &stop).await.unwrap();
-        let first = repo
-            .open_operations_incident("test")
-            .await
-            .unwrap()
-            .unwrap();
-        repo.resolve_operations_incident("test", first.incident_id, &first.causes, None, None)
-            .await
-            .unwrap();
+        let first = open_controller(&*repo, "test").await.unwrap();
+        repo.resolve_operations_incident(
+            "test",
+            OperationsIncidentKind::Controller,
+            first.incident_id,
+            &first.causes,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         for _ in 0..30 {
             tokio::time::advance(Duration::from_secs(5)).await;
             set_snapshot(&state, &turn, speaker_degraded(&state));
             evaluator.step(&state, &turn, &stop).await.unwrap();
         }
-        let reopened = repo.open_operations_incident("test").await.unwrap();
+        let reopened = open_controller(&*repo, "test").await;
         assert!(
             reopened.is_some_and(|row| row.causes == [CAUSE_SPEAKER_OBSERVATION]),
             "the speaker is still failing but no incident is open"
@@ -1850,14 +2010,11 @@ pub(super) mod incident_evaluator_tests {
         set_snapshot(&state, &turn, speaker_degraded(&state));
         evaluator.step(&state, &turn, &stop).await.unwrap();
         // The previous owner knew this episode and commits its own causes.
-        let ours = repo
-            .open_operations_incident("test")
-            .await
-            .unwrap()
-            .unwrap();
+        let ours = open_controller(&*repo, "test").await.unwrap();
         let rewritten = repo
             .record_operations_degraded(
                 "test",
+                OperationsIncidentKind::Controller,
                 &[CAUSE_RECONCILIATION_FAILING.into()],
                 Some((ours.incident_id, ours.causes.as_slice())),
                 None,
@@ -1871,11 +2028,7 @@ pub(super) mod incident_evaluator_tests {
             set_snapshot(&state, &turn, speaker_degraded(&state));
             evaluator.step(&state, &turn, &stop).await.unwrap();
         }
-        let row = repo
-            .open_operations_incident("test")
-            .await
-            .unwrap()
-            .unwrap();
+        let row = open_controller(&*repo, "test").await.unwrap();
         assert_eq!(row.causes, [CAUSE_SPEAKER_OBSERVATION]);
     }
 
@@ -1902,12 +2055,20 @@ pub(super) mod incident_evaluator_tests {
             ConditionSignal::Unknown,
         );
         assert!(!evaluator.holding());
-        assert_eq!(evaluator.decide(&degraded, t0, hold), IncidentAction::None);
+        assert_eq!(
+            evaluator.decide_kind(OperationsIncidentKind::Controller, &degraded, t0, hold),
+            IncidentAction::None
+        );
         assert!(evaluator.holding());
         evaluator.publish_step(&state, &turn, &Ok(true));
         assert!(!evaluated(), "ok during the confirmation hold");
         assert_eq!(
-            evaluator.decide(&degraded, t0 + Duration::from_secs(30), hold),
+            evaluator.decide_kind(
+                OperationsIncidentKind::Controller,
+                &degraded,
+                t0 + Duration::from_secs(30),
+                hold,
+            ),
             IncidentAction::Upsert(vec![CAUSE_WITHDRAWAL_PENDING.into()])
         );
         assert!(!evaluator.holding());
@@ -1929,13 +2090,10 @@ pub(super) mod incident_evaluator_tests {
         let mut evaluator = IncidentEvaluator::default();
         set_snapshot(&state, &turn, speaker_degraded(&state));
         evaluator.step(&state, &turn, &stop).await.unwrap();
-        let ours = repo
-            .open_operations_incident("test")
-            .await
-            .unwrap()
-            .unwrap();
+        let ours = open_controller(&*repo, "test").await.unwrap();
         repo.record_operations_degraded(
             "test",
+            OperationsIncidentKind::Controller,
             &[
                 CAUSE_SPEAKER_OBSERVATION.into(),
                 CAUSE_WITHDRAWAL_PENDING.into(),
@@ -1959,11 +2117,7 @@ pub(super) mod incident_evaluator_tests {
             set_snapshot(&state, &turn, both(&state));
             evaluator.step(&state, &turn, &stop).await.unwrap();
         }
-        let row = repo
-            .open_operations_incident("test")
-            .await
-            .unwrap()
-            .unwrap();
+        let row = open_controller(&*repo, "test").await.unwrap();
         assert_eq!(row.incident_id, ours.incident_id);
         assert_eq!(
             row.causes,
@@ -2025,6 +2179,7 @@ pub(super) mod incident_evaluator_tests {
         let open = repo
             .record_operations_degraded(
                 "test",
+                OperationsIncidentKind::Controller,
                 &[CAUSE_SPEAKER_OBSERVATION.into()],
                 None,
                 None,
@@ -2049,9 +2204,16 @@ pub(super) mod incident_evaluator_tests {
             evaluator.step(&state, &turn, &stop).await.unwrap();
         }
         // A late COMMIT closes the row before our resolve at t0 + 65 s.
-        repo.resolve_operations_incident("test", open.incident_id, &open.causes, None, None)
-            .await
-            .unwrap();
+        repo.resolve_operations_incident(
+            "test",
+            OperationsIncidentKind::Controller,
+            open.incident_id,
+            &open.causes,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         for _ in 0..30 {
             tokio::time::advance(Duration::from_secs(5)).await;
             set_snapshot(&state, &turn, healthy_snapshot(&state));
@@ -2071,6 +2233,7 @@ pub(super) mod incident_evaluator_tests {
         let turn = state.fence.begin_turn().unwrap();
         repo.record_operations_degraded(
             "test",
+            OperationsIncidentKind::Controller,
             &[CAUSE_SPEAKER_OBSERVATION.into()],
             None,
             None,
@@ -2087,12 +2250,7 @@ pub(super) mod incident_evaluator_tests {
         repo.lose_operations_resolve_ack
             .store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(evaluator.step(&state, &turn, &stop).await.is_err());
-        assert!(
-            repo.open_operations_incident("test")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(open_controller(&*repo, "test").await.is_none());
         for _ in 0..30 {
             tokio::time::advance(Duration::from_secs(5)).await;
             set_snapshot(&state, &turn, healthy_snapshot(&state));
@@ -2115,14 +2273,17 @@ pub(super) mod incident_evaluator_tests {
         let mut evaluator = IncidentEvaluator::default();
         set_snapshot(&state, &turn, speaker_degraded(&state));
         evaluator.step(&state, &turn, &stop).await.unwrap();
-        let open = repo
-            .open_operations_incident("test")
-            .await
-            .unwrap()
-            .unwrap();
-        repo.resolve_operations_incident("test", open.incident_id, &open.causes, None, None)
-            .await
-            .unwrap();
+        let open = open_controller(&*repo, "test").await.unwrap();
+        repo.resolve_operations_incident(
+            "test",
+            OperationsIncidentKind::Controller,
+            open.incident_id,
+            &open.causes,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
         tokio::time::advance(Duration::from_secs(5)).await;
         set_snapshot(&state, &turn, speaker_degraded(&state));
         let result = evaluator.step(&state, &turn, &stop).await;
@@ -2137,6 +2298,7 @@ pub(super) mod incident_evaluator_tests {
         let turn = state.fence.begin_turn().unwrap();
         repo.record_operations_degraded(
             "test",
+            OperationsIncidentKind::Controller,
             &[CAUSE_SPEAKER_OBSERVATION.into()],
             None,
             None,
@@ -2173,10 +2335,7 @@ pub(super) mod incident_evaluator_tests {
         set_snapshot(&state, &turn, healthy_snapshot(&state));
         evaluator.step(&state, &turn, &stop).await.unwrap();
         assert!(
-            repo.open_operations_incident("test")
-                .await
-                .unwrap()
-                .is_some(),
+            open_controller(&*repo, "test").await.is_some(),
             "resolved without a fresh recovery hold"
         );
     }
@@ -2193,6 +2352,7 @@ pub(super) mod incident_evaluator_tests {
             let open = repo
                 .record_operations_degraded(
                     "test",
+                    OperationsIncidentKind::Controller,
                     &[
                         CAUSE_RECONCILIATION_FAILING.into(),
                         CAUSE_SPEAKER_OBSERVATION.into(),
@@ -2220,9 +2380,16 @@ pub(super) mod incident_evaluator_tests {
                 evaluator.step(&state, &turn, &stop).await.unwrap();
             }
             // After the t0 + 60 s re-read, a late COMMIT closes the episode.
-            repo.resolve_operations_incident("test", open.incident_id, &open.causes, None, None)
-                .await
-                .unwrap();
+            repo.resolve_operations_incident(
+                "test",
+                OperationsIncidentKind::Controller,
+                open.incident_id,
+                &open.causes,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             for _ in 0..30 {
                 tokio::time::advance(Duration::from_secs(5)).await;
                 let snapshot = if degraded {
@@ -2239,7 +2406,7 @@ pub(super) mod incident_evaluator_tests {
                 set_snapshot(&state, &turn, snapshot);
                 let _ = evaluator.step(&state, &turn, &stop).await;
             }
-            let reopened = repo.open_operations_incident("test").await.unwrap();
+            let reopened = open_controller(&*repo, "test").await;
             if degraded {
                 assert_eq!(
                     reopened.map(|row| row.causes),
@@ -2414,11 +2581,8 @@ pub(super) mod incident_evaluator_tests {
             serde_json::json!([CAUSE_SPEAKER_OBSERVATION])
         );
         let id = opened["incident_id"].as_str().unwrap().to_string();
-        let open = repo
-            .open_operations_incident("test")
-            .await
-            .unwrap()
-            .unwrap();
+        assert_eq!(opened["incident_kind"], "controller");
+        let open = open_controller(&*repo, "test").await.unwrap();
         assert_eq!(id, open.incident_id.to_string());
 
         set_snapshot(&state, &turn, speaker_degraded(&state));
@@ -2458,12 +2622,7 @@ pub(super) mod incident_evaluator_tests {
         assert_eq!(recovered["severity"], "info");
         assert_eq!(recovered["incident_id"], id.as_str());
         assert!(recovered["resolved_at"].is_string());
-        assert!(
-            repo.open_operations_incident("test")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(open_controller(&*repo, "test").await.is_none());
 
         deliveries_finished(&state).await;
         assert!(
@@ -2484,6 +2643,7 @@ pub(super) mod incident_evaluator_tests {
         let previous = repo
             .record_operations_degraded(
                 "test",
+                OperationsIncidentKind::Controller,
                 &[CAUSE_SPEAKER_OBSERVATION.into()],
                 None,
                 None,
@@ -2538,12 +2698,7 @@ pub(super) mod incident_evaluator_tests {
             step_counting_handoffs(&mut IncidentEvaluator::default(), &state, &turn, &stop).await;
         result.unwrap();
         assert_eq!(handed_off.len(), 0, "dry run");
-        assert!(
-            repo.open_operations_incident("test")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(open_controller(&*repo, "test").await.is_none());
 
         let (state, repo) = incident_state_with(
             crate::config::OperationMode::Enforced,
@@ -2556,12 +2711,7 @@ pub(super) mod incident_evaluator_tests {
             step_counting_handoffs(&mut IncidentEvaluator::default(), &state, &turn, &stop).await;
         assert!(matches!(result, Err(PrefixdError::FenceLost)), "{result:?}");
         assert_eq!(handed_off.len(), 0, "standby");
-        assert!(
-            repo.open_operations_incident("test")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(open_controller(&*repo, "test").await.is_none());
     }
 
     /// A destination that holds its connection does not delay the step, a
@@ -2615,16 +2765,11 @@ pub(super) mod incident_evaluator_tests {
             evaluator.step(&state, &turn, &stop).await.unwrap();
             // Both causes have been healthy for longer than the recovery hold.
             set_snapshot(&state, &turn, healthy_snapshot(&state));
-            for healthy_since in evaluator.active.values_mut() {
+            for healthy_since in evaluator.controller.active.values_mut() {
                 *healthy_since = Some(Instant::now() - Duration::from_secs(61));
             }
             evaluator.step(&state, &turn, &stop).await.unwrap();
-            assert!(
-                repo.open_operations_incident("test")
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(open_controller(&*repo, "test").await.is_none());
             assert_eq!(evaluator.queued, 3);
             assert!(
                 service.lock_notified().is_empty(),
@@ -2695,17 +2840,12 @@ pub(super) mod incident_evaluator_tests {
             let mut new = IncidentEvaluator::new(alerts.clone());
             set_snapshot(&state, &turn, healthy_snapshot(&state));
             new.step(&state, &turn, &stop).await.unwrap();
-            for healthy_since in new.active.values_mut() {
+            for healthy_since in new.controller.active.values_mut() {
                 *healthy_since = Some(Instant::now() - Duration::from_secs(61));
             }
             set_snapshot(&state, &turn, healthy_snapshot(&state));
             new.step(&state, &turn, &stop).await.unwrap();
-            assert!(
-                repo.open_operations_incident("test")
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(open_controller(&*repo, "test").await.is_none());
             assert_eq!(new.queued, 1);
             assert!(
                 service.lock_notified().is_empty(),

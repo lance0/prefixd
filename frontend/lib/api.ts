@@ -1123,14 +1123,7 @@ export interface HealthResponse {
     status: "ok" | "degraded" | "unknown" | "not_evaluated"
     /** Why `status` is `unknown`: the read failed, no fresh clean evaluation yet, or only a detector has not checked in yet. */
     reason?: "read_failed" | "not_confirmed" | "detector_waiting"
-    incident: {
-      incident_id: string
-      pop: string
-      causes: string[]
-      opened_at: string
-      updated_at: string
-      resolved_at: string | null
-    } | null
+    incidents: OperationsIncident[]
   }
   /** Stable degraded causes; empty unless status is degraded. */
   reasons?: HealthReason[]
@@ -1175,6 +1168,18 @@ export interface AutomationReview extends AutomationStatus {
   /** Rules of open attacks that ended during the pause; the list has the last 100. */
   unprotected_attacks_total: number
   unprotected_attacks: { mitigation_id: string; victim_ip: string }[]
+}
+
+export type OperationsIncidentKind = "controller" | "detector"
+
+export interface OperationsIncident {
+  incident_id: string
+  pop: string
+  kind: OperationsIncidentKind
+  causes: string[]
+  opened_at: string
+  updated_at: string
+  resolved_at: string | null
 }
 
 export interface SafelistEntry {

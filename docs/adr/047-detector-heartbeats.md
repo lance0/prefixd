@@ -207,3 +207,92 @@ Land after the switch to jiff and open attacks step 2 (migration 037).
 
 Compare live rules, deadlines, speaker calls and readiness with monitoring off
 throughout, including normal TTL expiry. Any difference fails.
+
+## Amendment 2026-12-24: Separate pages for controller and detector incidents
+
+A POP previously held one open operations incident, so a silent detector could
+keep the single PagerDuty or Opsgenie page open for days while a later
+controller failure only updated that open page with no new alert and the old
+summary.
+
+### Decision: one open incident per class (Option B)
+
+Split `operations_incidents` into two independent classes per POP, stored as
+`kind` (`controller` or `detector`), with at most one open row per `(pop, kind)`:
+
+| Class (`kind`) | Causes |
+| --- | --- |
+| `controller` | `withdrawal_pending`, `speaker_observation`, `reconciliation_failing` |
+| `detector` | `detector_silent`, `detector_traffic_stale` |
+
+No per-cause pages and no new configuration switches: `operations: true` stays
+the sole opt-in.
+
+Option A (one durable row with a second provider key suffix for detectors)
+loses: (1) a detector-only incident already open before the upgrade holds bare
+`incident_id` at PagerDuty and Opsgenie, so a post-upgrade controller failure
+reusing bare `incident_id` deduplicates into the detector page instead of
+paging again, while resolving a suffixed detector key leaves bare `incident_id`
+open unless legacy-key state is persisted; (2) sharing one row mixes
+`opened_at`, leaks `DetectorNews` across separate detector faults while a
+controller cause stays open, forces synthetic provider-only resolves on an open
+row and couples both classes on one optimistic write guard.
+
+### Lifecycle, holds and failure modes
+
+- **Open, update and resolve:** Each class runs the evaluator state machine
+  independently against its `(pop, kind)` row. The first confirmed cause opens
+  the row and sends `operations.degraded` with that row's `incident_id`, which
+  remains the PagerDuty `dedup_key` and Opsgenie `alias`. Causes joining or
+  clearing within the same class update the row and send `operations.degraded`
+  with the same `incident_id` (deduplicated at pagers; delivered to chat and
+  webhooks). Clearing the last cause resolves only that row and sends
+  `operations.recovered` for that `incident_id`, closing only that class's
+  page. `DetectorNews` attaches only to `detector` alerts.
+- **Recovery hold:** Unchanged per cause inside each class (`max(2 *
+  reconciliation_interval_seconds, 60)` s). Neither class's failures, flaps or
+  blind periods reset the other class's recovery timers.
+- **Restart, takeover, lost write answer and standby:** Standby never evaluates,
+  writes or alerts. On fence acquisition the evaluator reads all open rows for
+  the POP in one query (at most two) and adopts each into its class slot
+  without alerting; `is_source_unknown` and `failed = None` apply only to the
+  `detector` slot. A lost write reply or stale optimistic check resets reread
+  and staged recovery timers for that class only; the next step adopts the
+  committed row without re-sending (delivery stays at most once). A non-fence
+  write failure on one class does not block observing the other and withholds
+  `incidents_evaluated_at`.
+- **Alert storms:** Existing confirmation thresholds (30 s after 120 s backlog
+  age, >= 2 speaker failures or >= 3 reconciliation failures over 60 s, >= 60 s
+  minimum heartbeat interval) and >= 60 s recovery holds bound both classes
+  flapping together to at most twice the single-incident rate (one open and
+  resolve per ~120 s per class). Extra silent sources joining an open detector
+  cause still send nothing, classes never cross-trigger, and per-destination
+  in-flight caps and per-`incident_id` trigger/resolve ordering stay intact.
+
+### Migration, upgrade, downgrade and surfaces
+
+- **Migration 041 (`migrations/041_operations_incident_kind.sql`, 040 taken):**
+  Adds `kind TEXT NOT NULL DEFAULT 'controller'`, sets `kind = 'detector'` on
+  detector-only rows, narrows any **open** mixed row to `kind = 'controller'`
+  by removing detector causes, enforces class-matched causes on open rows
+  (`resolved_at IS NOT NULL OR ...`) while preserving resolved history, and
+  replaces `operations_incidents_one_open` on `(pop)` with
+  `operations_incidents_one_open_per_kind` on `(pop, kind) WHERE resolved_at IS
+  NULL`.
+- **Incident open during upgrade:** Controller-only and detector-only open rows
+  keep their `incident_id` and `causes`, so pre-upgrade pages resolve normally
+  and the other class can open a second page immediately. A mixed open row
+  keeps its `incident_id` on `controller` (closing its page when controller
+  causes clear); a detector still silent after restart re-opens under
+  `detector` after one heartbeat interval, avoiding an unpaged adopted row and
+  permanent mixed-row code.
+- **Downgrade:** One-way migration; older binaries refuse schema 41 at startup.
+  Controllers sharing a database upgrade together; going back requires a
+  pre-upgrade backup restore and checking provider pages opened afterward.
+- **Surfaces:** `GET /v1/health/detail` replaces `operations.incident` with
+  `operations.incidents` (ordered `controller`, `detector`; no legacy alias;
+  upgrade dashboard with controller) and adds `kind` to `OperationsIncident`.
+  WebSocket `operations_incident` adds `kind`; `websocket-provider` already
+  keys by `incident_id`. Generic webhooks and PagerDuty/Opsgenie details add
+  `incident_kind`; chat keeps its format per class. Prometheus metrics and
+  PromQL rules do not change.

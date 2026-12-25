@@ -555,6 +555,7 @@ fn longest_alerts() -> Vec<(AlertEventType, Alert)> {
     let incident = OperationsIncident {
         incident_id: uuid::Uuid::new_v4(),
         pop: long.clone(),
+        kind: crate::domain::OperationsIncidentKind::Detector,
         causes: vec![CAUSE_DETECTOR_SILENT.into()],
         opened_at: jiff::Timestamp::now(),
         updated_at: jiff::Timestamp::now(),

@@ -326,7 +326,13 @@ async fn export_read_error_does_not_restart_operations_incident_recovery_hold() 
         crate::scheduler::operations::incident_evaluator_tests::speaker_degraded(&state),
     );
     evaluator.step(&state, &turn, &stop).await.unwrap();
-    assert!(repo.open_operations_incident(&pop).await.unwrap().is_some());
+    assert!(
+        !repo
+            .open_operations_incidents(&pop)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Start recovery at t=0, fail export read at t=30s, succeed again at t=60s.
     for (elapsed, fail_export) in [(0, false), (30, true), (30, false)] {
@@ -367,7 +373,10 @@ async fn export_read_error_does_not_restart_operations_incident_recovery_hold() 
         evaluator.step(&state, &turn, &stop).await.unwrap();
     }
     assert!(
-        repo.open_operations_incident(&pop).await.unwrap().is_none(),
+        repo.open_operations_incidents(&pop)
+            .await
+            .unwrap()
+            .is_empty(),
         "export read error at 30 s must not restart the 60 s recovery hold"
     );
 }

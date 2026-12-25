@@ -167,6 +167,7 @@ use crate::error::ApiErrorCode;
             crate::doctor::DoctorState,
             OperationsHealth,
             crate::domain::OperationsIncident,
+            crate::domain::OperationsIncidentKind,
             super::handlers::SchemaHealth,
             WithdrawalBacklogHealth,
             super::handlers::AutomationState,
@@ -1625,6 +1626,22 @@ mod tests {
                 enum_values!(
                     crate::api::handlers::OperationsReason,
                     [ReadFailed, NotConfirmed, DetectorWaiting]
+                ),
+            ),
+            (
+                "OperationsIncident",
+                "kind",
+                enum_values!(
+                    crate::domain::OperationsIncidentKind,
+                    [Controller, Detector]
+                ),
+            ),
+            (
+                "OperationsIncidentEvent",
+                "kind",
+                enum_values!(
+                    crate::domain::OperationsIncidentKind,
+                    [Controller, Detector]
                 ),
             ),
             (

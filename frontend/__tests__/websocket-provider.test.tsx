@@ -74,6 +74,7 @@ const diversionFrame: WsMessage = { type: "diversion_updated", diversion: divers
 const testIncident = (overrides: Partial<OperationsIncidentEvent> = {}): OperationsIncidentEvent => ({
   incident_id: "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21",
   pop: "test",
+  kind: "controller",
   status: "open",
   causes: ["speaker_observation"],
   opened_at: "2026-12-21T02:00:00Z",
@@ -628,7 +629,7 @@ describe("WebSocketProvider server frames", () => {
     act(() => socket.receive({ type: "operations_incident", incident }))
     await settle()
     expect(invalidatedKeys(preferenceReads)).toEqual(["health-detail"])
-    const opened = await screen.findByText("Incident open")
+    const opened = await screen.findByText("Controller incident open")
     expect(opened.closest("[data-slot='toast']")).toHaveAttribute("data-type", "warning")
 
     fetches.clear()
@@ -636,14 +637,21 @@ describe("WebSocketProvider server frames", () => {
     await waitFor(() => expect(healthReads()).toBeGreaterThan(0))
     expect(toasts()).toHaveLength(1)
 
+    // Opening a detector incident raises its own toast without replacing the controller toast.
+    const detector = testIncident({ incident_id: "det-1", kind: "detector", causes: ["detector_silent"] })
+    act(() => socket.receive({ type: "operations_incident", incident: detector }))
+    await screen.findByText("Detector incident open")
+    expect(toasts()).toHaveLength(2)
+
     fetches.clear()
     act(() => socket.receive({ type: "operations_incident", incident: { ...incident, status: "resolved", causes: ["speaker_observation"], resolved_at: "2026-12-21T02:10:00Z" } }))
     await waitFor(() => expect(healthReads()).toBeGreaterThan(0))
-    const resolved = await screen.findByText("Incident resolved")
+    const resolved = await screen.findByText("Controller incident resolved")
     expect(resolved.closest("[data-slot='toast']")).toHaveAttribute("data-type", "success")
-    // One message about the incident at a time: "resolved" takes the place of "opened".
-    expect(screen.queryByText("Incident open")).not.toBeInTheDocument()
-    expect(toasts()).toHaveLength(1)
+    // Resolving controller replaces only the controller toast and leaves the detector toast intact.
+    expect(screen.queryByText("Controller incident open")).not.toBeInTheDocument()
+    expect(screen.getByText("Detector incident open")).toBeInTheDocument()
+    expect(toasts()).toHaveLength(2)
   })
 
   it.each<[string, WsMessage]>([

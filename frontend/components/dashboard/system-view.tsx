@@ -2,7 +2,7 @@
 
 import { Fragment, useId, useState, type ReactNode } from "react"
 import Link from "next/link"
-import { CalendarClock, EyeOff, Eye, GitCommitHorizontal, Hash, KeyRound, MapPin, Power, RadioTower, Timer, ToggleRight, Waypoints, Zap } from "lucide-react"
+import { Activity, CalendarClock, EyeOff, Eye, GitCommitHorizontal, Hash, KeyRound, MapPin, Power, RadioTower, Timer, ToggleRight, Waypoints, Zap } from "lucide-react"
 import { useAutomationSwitch } from "@/components/dashboard/automation-switch"
 import { Block } from "@/components/dashboard/block"
 import { useWarnings, WarningText } from "@/components/dashboard/controller-strip"
@@ -13,7 +13,7 @@ import { readiness } from "@/components/dashboard/overview/parts"
 import { PageHeader } from "@/components/dashboard/page-header"
 import { Ago, StatusDot, StatusIcon } from "@/components/dashboard/rule-parts"
 import { EmptyState, ErrorState, LoadingRows } from "@/components/dashboard/states"
-import { operationsCauseText } from "@/components/dashboard/status-pill"
+import { operationsCauseText, operationsKindLabel } from "@/components/dashboard/status-pill"
 import { UpdateCheck } from "@/components/dashboard/update-check"
 import { useReload } from "@/components/dashboard/use-reload"
 import { useTimeFormat } from "@/components/time-zone-provider"
@@ -93,7 +93,7 @@ const INCIDENT_TONE: Record<string, Tone> = { ok: "ok", degraded: "warn" }
 function Health({ health }: { health: HealthResponse }) {
   const warnings = useWarnings()
   const { formatTime } = useTimeFormat()
-  const incident = health.operations?.incident
+  const incidents = health.operations?.incidents ?? []
   const isHealthy = health.status === "healthy"
   const isDatabaseUp = health.database === "connected"
 
@@ -121,14 +121,15 @@ function Health({ health }: { health: HealthResponse }) {
           </div>
         ))}
       </dl>
-      {incident ? (
-        <dl className="border-t px-4 py-2.5" aria-label="Open incident">
+      {incidents.map((incident) => (
+        <dl key={incident.incident_id} className="border-t px-4 py-2.5" aria-label={`Open ${incident.kind} incident`}>
+          <Fact icon={Activity} label="Class">{operationsKindLabel(incident.kind)}</Fact>
           <Fact icon={Zap} label="Causes">{operationsCauseText(incident.causes)}</Fact>
           <Fact icon={CalendarClock} label="Opened"><time dateTime={incident.opened_at}>{formatTime(incident.opened_at)}</time> <span className="text-muted-foreground">(<Ago at={incident.opened_at} />)</span></Fact>
           <Fact icon={CalendarClock} label="Last change"><time dateTime={incident.updated_at}>{formatTime(incident.updated_at)}</time> <span className="text-muted-foreground">(<Ago at={incident.updated_at} />)</span></Fact>
           <Fact icon={Hash} label="Incident"><Id name="the incident ID">{incident.incident_id}</Id></Fact>
         </dl>
-      ) : null}
+      ))}
     </Card>
   )
 }

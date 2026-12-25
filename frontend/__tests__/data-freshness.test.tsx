@@ -179,7 +179,7 @@ describe("connection panel", () => {
       speaker: { backend: "rustbgpd", capabilities: {}, daemon: { status: "observed", ready: true, observed_at: "2026-12-21T02:00:00Z" } },
       router_sessions: { status: "observed", configured: 3, disabled: 1, established: 1 },
       automation: { state: "paused" },
-      operations: { status: "unknown", reason, incident: null },
+      operations: { status: "unknown", reason, incidents: [] },
     }))
     await renderPage("connected")
     expect((await facts()).values).toMatchObject({
@@ -189,7 +189,7 @@ describe("connection panel", () => {
   })
 
   it.each([
-    ["the controller does not report them", () => json({ ...HEALTH, router_sessions: { status: "error" }, operations: { status: "unknown", reason: "read_failed", incident: null } }), "Not connected"],
+    ["the controller does not report them", () => json({ ...HEALTH, router_sessions: { status: "error" }, operations: { status: "unknown", reason: "read_failed", incidents: [] } }), "Not connected"],
     ["health could not be read", () => failure(503), "Unknown"],
   ])("says Unknown, never OK, when %s", async (_, respond, database) => {
     controller.route("GET", "/v1/health/detail", async () => {

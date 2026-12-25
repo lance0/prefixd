@@ -5125,7 +5125,7 @@ unchanged.
   },
   "operations": {
     "status": "ok",
-    "incident": null
+    "incidents": []
   },
   "gobgp": {
     "status": "connected"
@@ -5341,8 +5341,11 @@ this POP.
   a degradation. No incident is open. A speaker without peer observation is a
   supported state, not a missing input. For the inputs themselves, see
   `withdrawal_backlog`, `router_sessions` and `reasons`.
-- `degraded`: an incident is open. `incident` carries its UUID, POP, active
-  causes and timestamps.
+- `degraded`: one or two incidents are open (at most one per class).
+  `incidents` lists them ordered `controller`, then `detector`; each entry
+  carries its UUID (`incident_id`), `pop`, `kind` (`controller` or `detector`),
+  active `causes` and timestamps. `incidents` is empty unless `status` is
+  `degraded`.
 - `unknown`, with a `reason`:
   - `read_failed`: the bounded incident read failed or timed out.
   - `not_confirmed`: no clean evaluator step within 15 seconds. The step has
@@ -6487,7 +6490,7 @@ and the client can try again. Each text frame is one JSON object shaped by
 {"type": "mitigation_withdrawn", "mitigation_id": "3f2b8a52-1d53-4f0e-8c3a-6f6a3f1f2b10"}
 {"type": "diversion_updated", "diversion": {...}}
 {"type": "scrubber_updated", "profile": "scrubber-a", "state": {...}}
-{"type": "operations_incident", "incident": {"incident_id": "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21", "pop": "pop-a", "status": "open", "causes": ["withdrawal_pending"], "opened_at": "...", "updated_at": "...", "resolved_at": null}}
+{"type": "operations_incident", "incident": {"incident_id": "2c1f6a0e-5d1b-4a8e-9f3c-7b6d5e4c3a21", "pop": "pop-a", "kind": "controller", "status": "open", "causes": ["withdrawal_pending"], "opened_at": "...", "updated_at": "...", "resolved_at": null}}
 {"type": "resync_required"}
 ```
 
@@ -6508,10 +6511,11 @@ admission, withdrawal and each durable lifecycle transition, including
 sends nothing. `scrubber_updated` carries one profile's readiness and arm state,
 the same object as `GET /v1/scrubbers` `profiles`, after re-arm and each
 lifecycle pass. `operations_incident` carries the full incident snapshot after
-an incident opens, its active causes change, or it resolves; `status` is `open`
-or `resolved`, and `causes` lists codes from `withdrawal_pending`,
-`speaker_observation`, `reconciliation_failing`, `detector_silent` and
-`detector_traffic_stale`. It is sent after the database commit. None replaces a
+an incident opens, its active causes change, or it resolves; `kind` is
+`controller` or `detector`, `status` is `open` or `resolved`, and `causes`
+lists codes for that class (`withdrawal_pending`, `speaker_observation`,
+`reconciliation_failing` for `controller`; `detector_silent`,
+`detector_traffic_stale` for `detector`). It is sent after the database commit. None replaces a
 refresh after `resync_required`.
 
 Event ingestion is not a frame type: the feed carries mitigation and scrubber

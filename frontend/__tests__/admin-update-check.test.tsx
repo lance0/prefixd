@@ -74,10 +74,21 @@ describe("Administration operations incident status", () => {
     ["unknown", "Unknown", "text-muted-foreground"],
     ["degraded", "Incident open", "text-warning"],
   ] as const)("shows %s as %s in its own color", async (status, words, color) => {
-    const shown = await check({ status, incident: null })
+    const shown = await check({ status, incidents: [] })
     expect(shown).toHaveTextContent(words)
     // The label above is always muted, so only the dot counts.
     expect(shown.querySelector("dd [aria-hidden]")).toHaveClass(color)
+  })
+
+  it("counts two open incidents when both classes are degraded", async () => {
+    const shown = await check({
+      status: "degraded",
+      incidents: [
+        { incident_id: "c1", pop: "edge-1", kind: "controller", causes: ["withdrawal_pending"], opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:00:00Z", resolved_at: null },
+        { incident_id: "d1", pop: "edge-1", kind: "detector", causes: ["detector_silent"], opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:00:00Z", resolved_at: null },
+      ],
+    })
+    expect(shown).toHaveTextContent("2 incidents open")
   })
 
   it("never shows a missing operations field as healthy", async () => {
