@@ -628,7 +628,8 @@ docker compose --profile gobgp restart gobgp
 `gobgp-net` only holds the network. Set ports, addresses and extra networks for
 GoBGP on that service. Restart it through Compose, which then restarts GoBGP and
 the controller too; a plain `docker restart prefixd-gobgp-net` leaves both
-without a network.
+without a network. Restart it only when needed: each time, about ten PostgreSQL
+sessions of the old controller stay open for up to two hours.
 
 The published port suits iBGP and IPv4 eBGP routers several hops away. For eBGP
 across hops, set multihop on both sides. In `configs/gobgp.conf`, inside that

@@ -84,8 +84,13 @@ recreated it.
 4. Schedule the change when no attack is running, and start the new layout:
 
    ```bash
+   docker compose --profile gobgp stop prefixd-gobgp &&
    docker compose --profile gobgp up -d --no-build
    ```
+
+   Do not skip the `stop`. Otherwise the controller loses its network before it
+   can close its PostgreSQL sessions, and the new one can wait in standby until
+   PostgreSQL drops the old lock.
 
    GoBGP is recreated once. BGP sessions drop, and routers lose the rules until
    the sessions return and the controller has announced its active rules again.
@@ -98,9 +103,10 @@ keep running. After the change, `docker network connect` commands need
 `prefixd-gobgp-net`. Everything else keeps its name.
 
 To go back, restore the old `docker-compose.yml`, override files and image
-settings, then run this without `--no-deps`. BGP sessions drop once more:
+settings, then run this, without `--no-deps`. BGP sessions drop once more:
 
 ```bash
+docker compose --profile gobgp stop prefixd-gobgp &&
 docker compose --profile gobgp up -d --no-build --remove-orphans
 ```
 
