@@ -561,7 +561,7 @@ providers and one unselected peer, IPv4 and IPv6. FRR is CI; Junos is a dated ma
 | Bar | Control |
 | --- | --- |
 | Create with providers over 3600 s refused with `max_ttl_seconds` above 3600; untested create/add needs exact names per family, `400` lists them | Raise cap: accepted; remove family check: IPv4 accepted from IPv6 date |
-| `none`, `bearer`, `credentials` and `mtls` modes: Operator/ingest `403` on create/change, Operator withdraws, warning under `none`; unknown field, provider fields on other action and unknown provider are `400` | Remove role check: succeeds; remove warning: log missing; drop unknown-field refusal: typo creates local |
+| `none`, `credentials` (login and API token) and `mtls` modes: Operator/ingest `403` on create/change, Operator withdraws, warning under `none`; unknown field, provider fields on other action and unknown provider are `400` | Remove role check: succeeds; remove warning: log missing; drop unknown-field refusal: typo creates local |
 | Covered ban changes no rule field (end, updated_at, hold, lease bound), does not raise `attack.unprotected`, resend duplicate FastNetMon accepts, response/outcome `covered`; observing effect `covered` passes CHECK | Remove `covered` from coverage: unprotected/retry fails; remove from CHECK: write fails |
 | Unban keeps row with `rule_kept`; ADR 045 decision stored; replay same with `reports_end` on/off | Store only kept IDs: replay differs with `reports_end` off |
 | Marker conflict with live or pending row refuses startup naming row; `--check` sees no DB; safelist withdraws; inventory/prefix loss warns and blocks change | Remove conflict check: starts; remove safelist recheck: stays; remove inventory block: change succeeds |
