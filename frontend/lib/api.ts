@@ -1524,6 +1524,8 @@ export async function getMitigations(params?: {
   victim_ip?: string
   pop?: string
   acknowledged?: boolean
+  /** The newest first, or the next to expire first. */
+  sort?: "created_at" | "expires_at"
   limit?: number
   cursor?: string
   start?: string
@@ -1544,6 +1546,8 @@ export async function getMitigations(params?: {
   if (params?.pop) searchParams.set("pop", params.pop)
 
   if (params?.acknowledged !== undefined) searchParams.set("acknowledged", params.acknowledged.toString())
+
+  if (params?.sort) searchParams.set("sort", params.sort)
 
   if (params?.limit) searchParams.set("limit", params.limit.toString())
 
@@ -3159,6 +3163,8 @@ export interface IpHistoryEvent {
 // Alerting
 
 interface AlertingDestinationFields {
+  /** 0-based position in the saved list; sent back on PUT to keep redacted secrets. */
+  saved_index?: number
   webhook_url?: string
   webhook_url_env?: string | null
   channel?: string | null

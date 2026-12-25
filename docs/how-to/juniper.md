@@ -149,6 +149,27 @@ normal port forwarding is a second hop, so the session would never come up. It n
 Docker Compose 2.24.4 or later. If the host has a firewall, allow TCP port 179 from the
 router only.
 
+`prefixdctl update verify` refuses this three-file `COMPOSE_FILE` layout with
+`drift: unsupported Compose layout or override` because it checks only the plain and
+inventory Compose layouts. To verify a signed release and its image digests before
+installing or upgrading on this layout, run `scripts/release-manifest.py verify-release`
+from a trusted checkout (requires Python 3.11+, `gh`, `cosign` 3.1.6 and Docker Buildx;
+add `--from-version <installed>` when verifying an upgrade), as in
+[Verify a signed release](upgrading.md#verify-a-signed-release):
+
+```bash
+tag=v0.31.0
+work=$(mktemp -d)
+gh release download "$tag" --repo lance0/prefixd --dir "$work"
+commit=$(gh api "repos/lance0/prefixd/commits/refs/tags/$tag" --jq .sha)
+scripts/release-manifest.py verify-release \
+  --manifest "$work/prefixd-release-manifest.json" \
+  --bundle "$work/prefixd-release-manifest.sigstore.json" \
+  --tag "$tag" --version "${tag#v}" --commit "$commit" \
+  --assets "$work" --check-registry
+rm -rf "$work"
+```
+
 The stack also uses host ports 80, 9091, 3001 and, on loopback, 9179. If 80, 9091 or 3001
 is taken, change it in `docker-compose.override.yml` as in
 [host ports](../tutorials/quickstart.md#host-ports). Add that file to the end of the

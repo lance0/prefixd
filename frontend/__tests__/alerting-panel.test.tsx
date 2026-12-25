@@ -251,3 +251,117 @@ describe("alerting panel operational incidents", () => {
     expect(screen.queryByRole("button", { name: /^(Edit|Remove|Add|Change|Send)/ })).toBeNull()
   })
 })
+
+describe("alerting panel saved_index and secret re-entry", () => {
+  const twoSlacks: AlertingDestination[] = [
+    { saved_index: 0, type: "slack", webhook_url: "***", channel: "#a" },
+    { saved_index: 1, type: "slack", webhook_url: "***", channel: "#b" },
+  ]
+
+  it("sends saved_index when renaming or deleting Slack cards so each keeps its own URL", async () => {
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: twoSlacks, events: [], revision: "rev-1" }))
+    controller.route("PUT", "/v1/config/alerting", (req) => {
+      const parsed = JSON.parse(String(req.body)) as { destinations: AlertingDestination[]; events: string[] }
+      return json({
+        destinations: parsed.destinations.map((dest, index) => ({ ...dest, saved_index: index })),
+        events: parsed.events,
+        revision: "rev-2",
+      })
+    })
+    renderApp(<AlertingConfigPanel />)
+
+    // Rename card 1 (#a -> #b) while keeping card 2 (#b), and add a new Discord card.
+    await editDestination("slack-1")
+    fireEvent.change(screen.getByLabelText("Channel (legacy only)"), { target: { value: "#b" } })
+    fireEvent.click(screen.getByRole("button", { name: "Done" }))
+    fireEvent.click(screen.getByRole("button", { name: "Add destination" }))
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Discord" }))
+    fireEvent.change(screen.getByLabelText("Webhook URL"), { target: { value: "https://discord.com/api/webhooks/1/new" } })
+    fireEvent.click(screen.getByRole("button", { name: "Done" }))
+
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
+    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0].body))
+    expect(body.destinations[0]).toMatchObject({ type: "slack", channel: "#b", webhook_url: "***", saved_index: 0 })
+    expect(body.destinations[1]).toMatchObject({ type: "slack", channel: "#b", webhook_url: "***", saved_index: 1 })
+    expect(body.destinations[2]).not.toHaveProperty("saved_index")
+  })
+
+  it("removes card 2 and renames card 1 to #b while sending saved_index 0", async () => {
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: twoSlacks, events: [], revision: "rev-1" }))
+    controller.route("PUT", "/v1/config/alerting", () => json({ destinations: [{ ...twoSlacks[0], channel: "#b", saved_index: 0 }], events: [], revision: "rev-2" }))
+    renderApp(<AlertingConfigPanel />)
+
+    await openDestination("slack-2")
+    fireEvent.click(screen.getByRole("button", { name: "Remove Slack destination 2" }))
+    await editDestination("slack-1")
+    fireEvent.change(screen.getByLabelText("Channel (legacy only)"), { target: { value: "#b" } })
+    fireEvent.click(screen.getByRole("button", { name: "Done" }))
+
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
+    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0].body))
+    expect(body.destinations).toHaveLength(1)
+    expect(body.destinations[0]).toMatchObject({ type: "slack", channel: "#b", webhook_url: "***", saved_index: 0 })
+  })
+
+  it("tells the operator which cards need their secret again when saved alerts change under an open draft", async () => {
+    let saved = twoSlacks
+    controller.route("GET", "/v1/config/alerting", () => json({ destinations: saved, events: [], revision: "rev-1" }))
+    const app = renderApp(<AlertingConfigPanel />)
+
+    // Make a draft edit so the draft stays open when the saved configuration changes.
+    fireEvent.click((await editCommonNews()).getByRole("checkbox", { name: /mitigation\.created/ }))
+    saved = [{ saved_index: 0, type: "slack", webhook_url: "***", channel: "#c" }]
+    await act(async () => {
+      await app.mutate()("alerting-config")
+    })
+    await waitFor(() => expect(controller.calls("GET", "/v1/config/alerting")).toHaveLength(2))
+
+    // Both draft cards lost their saved position and still carry redacted secrets.
+    expect(await within(destinationRow("slack-1")).findByText("Enter secret again")).toBeVisible()
+    expect(within(destinationRow("slack-2")).getByText("Enter secret again")).toBeVisible()
+
+    // Opening card 1 shows the re-entry guidance instead of "Set. Leave it empty to keep it."
+    await editDestination("slack-1")
+    const input = screen.getByLabelText("Webhook URL")
+    expect(input).toHaveAccessibleDescription(/Saved alerts changed; enter this secret again before saving\./)
+    expect(screen.queryByText(/Leave it empty to keep it/)).toBeNull()
+
+    // Entering a new secret clears the card's warning while card 2 still warns.
+    fireEvent.change(input, { target: { value: "https://hooks.slack.com/services/T1/B1/new" } })
+    fireEvent.click(screen.getByRole("button", { name: "Done" }))
+    expect(within(destinationRow("slack-1")).queryByText("Enter secret again")).toBeNull()
+    expect(within(destinationRow("slack-2")).getByText("Enter secret again")).toBeVisible()
+
+    // Saving after `_source` was cleared must not send stale `saved_index` values.
+    controller.route("PUT", "/v1/config/alerting", () => json({ code: "validation_failed", error: "invalid", details: { errors: ["destination[1] (slack): webhook_url cannot be kept without saved_index; enter the secret again"] } }, 400))
+    fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
+    confirmSaveReview()
+    await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
+    const body = JSON.parse(String(controller.calls("PUT", "/v1/config/alerting")[0].body))
+    expect(body.destinations[0]).not.toHaveProperty("saved_index")
+    expect(body.destinations[1]).not.toHaveProperty("saved_index")
+  })
+
+  it("asks for the newer version, not for secrets, while another save blocks this draft", async () => {
+    let answer = { destinations: twoSlacks, events: [], revision: "rev-1" }
+    controller.route("GET", "/v1/config/alerting", () => json(answer))
+    const app = renderApp(<AlertingConfigPanel />)
+
+    fireEvent.click((await editCommonNews()).getByRole("checkbox", { name: /mitigation\.created/ }))
+    answer = { ...answer, revision: "rev-2" }
+    await act(async () => {
+      await app.mutate()("alerting-config")
+    })
+
+    expect(await screen.findByText("Review the newer version")).toBeVisible()
+    expect(screen.queryByText("Enter secret again")).toBeNull()
+    expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
+
+    await editDestination("slack-1")
+    expect(screen.getByLabelText("Webhook URL")).not.toHaveAccessibleDescription(/enter this secret again/)
+  })
+})

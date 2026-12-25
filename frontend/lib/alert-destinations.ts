@@ -63,11 +63,25 @@ export function destSummary({ type, channel, chat_id: chat, events_url: url, reg
 /** What stands for each destination in the address of the page. */
 export const destId = ({ type }: Pick<AlertingDestination, "type">, index: number) => `${type}-${index + 1}`
 
+/** Drop the wire-only saved position so diffs, dirty checks and YAML copies stay clean. */
+export function stripSavedIndex(dest: AlertingDestination): AlertingDestination {
+  const { saved_index: _savedIndex, ...rest } = dest
+
+  return rest
+}
+
+/** Whether a destination still relies on a redacted `***` secret, header or `*_env` binding. */
+export function hasKeptSecret(dest: AlertingDestination): boolean {
+  if (SECRET_FIELDS.some(([field]) => envOf(dest, field) !== null || dest[field] === "***")) return true
+
+  return Object.values(dest.headers ?? {}).some((value) => value === "***")
+}
+
 // Destinations as JSON with each destination's keys sorted, so a field the
 // draft removed and added again compares equal wherever its key now sits.
 // The editor never reorders nested `headers` or `events`.
 export function canonicalDestinations(destinations: AlertingDestination[]): string {
-  return JSON.stringify(destinations.map((dest) => Object.fromEntries(Object.entries(dest).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))))
+  return JSON.stringify(destinations.map((dest) => Object.fromEntries(Object.entries(stripSavedIndex(dest)).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))))
 }
 
 /** The configuration as text, without the secrets typed into it. The controller masks saved ones. */
@@ -82,7 +96,7 @@ export function alertingText({ destinations, events }: { destinations: AlertingD
       return HIDDEN_SECRET
     }
 
-    const copy = { ...dest }
+    const copy = { ...stripSavedIndex(dest) }
 
     for (const [field, label] of SECRET_FIELDS) {
       const value = dest[field]
