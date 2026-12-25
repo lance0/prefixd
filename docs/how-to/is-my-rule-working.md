@@ -70,13 +70,12 @@ exist ([vJunos-router 25.4R1.12, 2026-12-22](../reference/qualification/junos-ro
 Check `show route table inetflow.0` and `show route table inet6flow.0` as well;
 see the [Junos verify commands](../reference/vendors.md#verify).
 
-Do not count FlowSpec rules over SNMP (`jnxFWCounterTable`); use the
-`show firewall filter` commands above instead. On one virtual router running
-Junos 25.4R1.12 (MX hardware not tested), a rate limit creates two rows (counter
-and policer), rule churn or a persistent general error returned low or zero
-counts with a successful response, a 250-rule burst took over 35 seconds to
-fill, and SNMP labels expose the matched addresses
-([SNMP rule-count receipt](../reference/qualification/junos-snmp-rule-count-2026-12-25.md)).
+Do not count rules over SNMP (`jnxFWCounterTable`). While rules change, the count
+can be far too low, or zero, although the rules are installed and the SNMP query
+succeeds. After 250 new rules it took more than 35 seconds to catch up. A rate
+limit adds two rows, and the metric labels contain the matched addresses. This was
+measured on one virtual router with Junos 25.4R1.12, not on MX hardware; see the
+[receipt](../reference/qualification/junos-snmp-rule-count-2026-12-25.md).
 
 ### IOS XR
 

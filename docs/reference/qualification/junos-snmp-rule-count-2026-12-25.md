@@ -43,8 +43,9 @@ Settled counts matched `show firewall filter` and `inetflow.0` / `inet6flow.0`:
   (250 IPv4 drop), 35.55 s (250 IPv6 drop), and 39.8 s in an incremental trace
   (`0 -> 30 -> 69 -> 117 -> 167 -> 229 -> 250`, exit code 0).
 - **Walks during churn:** with 50 untouched baseline IPv4 rules and 15 swapped
-  continuously (24 cycles), 32 of 60 `snmpbulkwalk` runs returned fewer than 50
-  rules (minimum 0; 42 of 60 omitted untouched rules), all exit code 0; 13 of 60
+  continuously (24 cycles), 42 of 60 `snmpbulkwalk` runs missed at least one
+  untouched rule and 32 of them returned fewer than 50 rules in total (minimum 0),
+  all exit code 0; 13 of 60
   `snmp_exporter 0.31.0` scrapes returned fewer than 50 rules (10 to 30), all
   HTTP 200 and `up=1`.
 - **Persistent general error:** polling during `0 -> 1` filter creation triggered
@@ -54,8 +55,9 @@ Settled counts matched `show firewall filter` and `inetflow.0` / `inet6flow.0`:
   returned HTTP 200 (`up=1`, `snmp_scrape_pdus_returned=1`, zero firewall rows).
 - **Refusals and restarts:** policy-refused, validation-refused, and
   `drop-excess` excess rules did not appear; BGP session loss cleared SNMP to 0;
-  Graceful Restart kept stale rules until End-of-RIB; `restart routing` returned
-  0 rules with exit code 0 for ~8 s before recovering at 19.1 s.
+  Graceful Restart kept stale rules until End-of-RIB; after `restart
+  routing`, every query from 11.2 to 17.8 s returned 0 rules with exit code 0, and
+  the query at 19.1 s returned all of them.
 
 ## Exporter failure behavior and labels
 
