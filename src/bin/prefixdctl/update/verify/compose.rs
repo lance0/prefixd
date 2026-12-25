@@ -448,6 +448,7 @@ fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static 
         if owner != p.profile
             && (services[owner]["user"] != "999:999"
                 || services[owner]["entrypoint"] != serde_json::json!(["sleep", "infinity"])
+                || services[owner]["command"] != serde_json::json!([])
                 || services[owner]["ports"]
                     .as_array()
                     .is_some_and(|ports| ports.iter().any(|port| port["target"] != 179)))
@@ -1198,6 +1199,7 @@ mod tests {
                 refused(&|services| services["gobgp-net"]["networks"] = Value::Null);
                 refused(&|services| services["gobgp-net"]["user"] = Value::Null);
                 refused(&|services| services["gobgp-net"]["entrypoint"] = Value::Null);
+                refused(&|services| services["gobgp-net"]["command"] = serde_json::json!(["x"]));
                 refused(&|services| services["gobgp-net"]["ports"][0]["target"] = 50051.into());
                 // Another host port, or none, is the operator's choice.
                 let mut own = config.clone();

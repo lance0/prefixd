@@ -1007,7 +1007,8 @@ class SpeakerRestart(unittest.TestCase):
             ).stdout
 
         def started(service=profile):
-            container = compose("ps", "-q", service).stdout.strip()
+            # Also while it is stopped, as it is for a moment after a crash.
+            container = compose("ps", "-aq", service).stdout.strip()
             form = "{{.State.StartedAt}}"
             return container, run("docker", "inspect", "--format", form, container).stdout
 
