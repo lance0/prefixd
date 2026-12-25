@@ -2804,6 +2804,24 @@ async fn admit_ban(
     trace.automation_revision = automation.revision;
 
     let destination = validate_event_destination(&event.victim_ip).map_err(AppError)?;
+    // Before the pause and every refusal, so that the row and the audit entry
+    // name the customer of the first report (ADR 050). An inventory error stops
+    // only a ban that goes on; a resend keeps the stored customer.
+    let owner = crate::policy::resolve_inventory(
+        &*state.inventory.read().await,
+        &destination,
+        &event.victim_ip,
+    );
+    if !retry {
+        // Overwrites an earlier look at this report before a withdrawal wait.
+        event.customer_id = match &owner {
+            Ok((Some(context), _)) => Some(context.customer_id.clone()),
+            _ => None,
+        };
+        if let Some(refused) = &mut trace.event {
+            refused.customer_id = event.customer_id.clone();
+        }
+    }
     if automation.paused {
         if state.is_shutting_down() {
             return Err(AppError(PrefixdError::ShuttingDown));
@@ -2826,10 +2844,7 @@ async fn admit_ban(
         crate::guardrails::check_detector_prefix(&state.settings.guardrails, &event.source)
             .map_err(|error| refuse(error, None))?;
     }
-    let inventory = state.inventory.read().await;
-    let (context, is_owned) =
-        crate::policy::resolve_inventory(&inventory, &destination, &event.victim_ip)
-            .map_err(AppError)?;
+    let (context, is_owned) = owner.map_err(AppError)?;
     if is_prefix && !is_owned {
         return Err(refuse(
             PrefixdError::InvalidRequest(format!(
@@ -2838,7 +2853,6 @@ async fn admit_ban(
             Some("PrefixOwnership"),
         ));
     }
-    drop(inventory);
     if let Some(end) = end {
         if state.is_shutting_down() {
             return Err(AppError(PrefixdError::ShuttingDown));

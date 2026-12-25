@@ -12579,6 +12579,9 @@ async fn test_decay_refresh_lowers_derived_confidence() {
         outcome: Default::default(),
         ban_admission_pop: None,
         attack_mode: None,
+        customer_id: None,
+        sent_bps: None,
+        sent_pps: None,
     })
     .await
     .unwrap();
@@ -12604,6 +12607,9 @@ async fn test_decay_refresh_lowers_derived_confidence() {
         outcome: Default::default(),
         ban_admission_pop: None,
         attack_mode: None,
+        customer_id: None,
+        sent_bps: None,
+        sent_pps: None,
     })
     .await
     .unwrap();
@@ -12717,6 +12723,9 @@ async fn test_decay_one_shot_corroboration_no_flap_back() {
         outcome: Default::default(),
         ban_admission_pop: None,
         attack_mode: None,
+        customer_id: None,
+        sent_bps: None,
+        sent_pps: None,
     })
     .await
     .unwrap();
@@ -12742,6 +12751,9 @@ async fn test_decay_one_shot_corroboration_no_flap_back() {
         outcome: Default::default(),
         ban_admission_pop: None,
         attack_mode: None,
+        customer_id: None,
+        sent_bps: None,
+        sent_pps: None,
     })
     .await
     .unwrap();
@@ -12843,6 +12855,9 @@ async fn test_decay_disabled_does_not_touch_groups() {
         outcome: Default::default(),
         ban_admission_pop: None,
         attack_mode: None,
+        customer_id: None,
+        sent_bps: None,
+        sent_pps: None,
     })
     .await
     .unwrap();

@@ -200,7 +200,7 @@ async fn every_automatic_route_records_paused_and_a_resend_after_resume_is_a_dup
             async move {
                 sqlx::query_as::<_, (Option<String>, Vec<Uuid>, Option<String>)>(
                     "SELECT outcome, outcome_mitigation_ids, outcome_reason FROM events
-                     WHERE external_event_id LIKE '%' || $1 || '%'",
+                     WHERE external_event_id LIKE '%' || $1 || '%' AND customer_id = 'owner'",
                 )
                 .bind(id)
                 .fetch_all(&pool)
@@ -260,6 +260,51 @@ async fn every_automatic_route_records_paused_and_a_resend_after_resume_is_a_dup
             "{route}"
         );
         assert_eq!(ban.speaker.all_adds(), adds + 1, "{route}");
+    }
+}
+
+/// A ban that a safelist refuses or that no playbook matches names its customer
+/// on every route: in its row, and in the audit entry of a refusal, which is all
+/// that is left of a refused network.
+#[tokio::test]
+async fn every_automatic_route_keeps_the_customer_of_a_ban_without_a_rule() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = route_fixture().await;
+    let repo = Repository::new(ban.pool.clone());
+    let safe = "203.0.113.0/24";
+    repo.insert_safelist(safe, "test", None).await.unwrap();
+    let customers = "SELECT outcome, customer_id FROM events
+        WHERE external_event_id LIKE '%' || $1 || '%'
+        UNION ALL SELECT 'refused', details_json::jsonb->>'customer_id' FROM audit_log
+        WHERE action = 'reject' AND details_json LIKE '%' || $1 || '%'
+        ORDER BY 1";
+    for (case, expected) in [
+        ("safe", &["refused", "safelisted"][..]),
+        ("unmatched", &["no_playbook"][..]),
+    ] {
+        for (index, route) in ROUTES.into_iter().enumerate() {
+            let id = format!("{route}-{case}");
+            let (_, answer) = route_ban(&ban.app, route, &id, 16 * (index as u8 + 1)).await;
+            let rows: Vec<(Option<String>, Option<String>)> = sqlx::query_as(customers)
+                .bind(&id)
+                .fetch_all(&ban.pool)
+                .await
+                .unwrap();
+            // A refused network is never stored.
+            let expected = match (route, case) {
+                ("hostgroup", "safe") => &expected[..1],
+                _ => expected,
+            };
+            let expected: Vec<_> = (expected.iter())
+                .map(|outcome| (Some((*outcome).into()), Some("owner".into())))
+                .collect();
+            assert_eq!(rows, expected, "{id}: {answer}");
+        }
+        sqlx::raw_sql("DELETE FROM safelist")
+            .execute(&ban.pool)
+            .await
+            .unwrap();
+        ban.state.playbooks.write().await.value.playbooks.clear();
     }
 }
 

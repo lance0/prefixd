@@ -413,3 +413,204 @@ async fn outgoing_batch_keeps_nonobject_evidence() {
         assert_eq!(details["_prefixd"]["outgoing_pps"], 200000);
     }
 }
+
+async fn row(state: &Arc<AppState>, id: &str) -> prefixd::domain::AttackEvent {
+    let row = state.repo.find_ban_event_by_external_id("test", id).await;
+    row.unwrap().unwrap_or_else(|| panic!("{id} is not stored"))
+}
+
+/// The customer of each refused report's audit entry, by its external ID.
+async fn refused_customer(state: &Arc<AppState>, id: &str) -> Value {
+    let params = prefixd::db::ListParams {
+        limit: 100,
+        ..Default::default()
+    };
+    let entries = state.repo.list_audit(&params).await.unwrap();
+    // Newest first.
+    let refused = entries
+        .into_iter()
+        .find(|entry| entry.action == "reject" && entry.details["external_event_id"] == id);
+    refused
+        .unwrap_or_else(|| panic!("{id} has no entry"))
+        .details["customer_id"]
+        .clone()
+}
+
+async fn try_post(state: &Arc<AppState>, body: Value) -> StatusCode {
+    let request = Request::post("/v1/events")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let app = create_test_router(state.clone());
+    app.oneshot(request).await.unwrap().status()
+}
+
+/// Every ban keeps its customer. The sent rates stand only on a report that
+/// passes the one-tenth test, whatever became of it.
+async fn records_customer_and_sent_rates(state: &Arc<AppState>) {
+    let customer = Some("cust_integration");
+    let sent = (Some(160_000_000), Some(200_000));
+    let none = (None, None);
+    let host = |mut ban: Value, ip: &str| {
+        ban["victim_ip"] = json!(ip);
+        ban
+    };
+    let undirected = |id| sample(id, None);
+    let safe = "203.0.113.20";
+    let safelist = state.repo.insert_safelist(safe, "test", None);
+    safelist.await.unwrap();
+    let mut no_playbook = sample("no-playbook", Some("incoming"));
+    no_playbook["vector"] = json!("icmp_flood");
+    let mut batch = sample("batch", Some("outgoing"));
+    batch["victim_ip"] = json!("203.0.113.12");
+    assert_eq!(
+        post(state, json!({"events":[batch]})).await["status"],
+        "outgoing_only"
+    );
+    for (ban, status, outcome, rates, owner) in [
+        (
+            sample("sent", Some("outgoing")),
+            202,
+            "outgoing_only",
+            sent,
+            customer,
+        ),
+        (
+            sample("in", Some("incoming")),
+            202,
+            "dry_run",
+            none,
+            customer,
+        ),
+        (mixed("mixed"), 202, "dry_run", none, customer),
+        (
+            host(undirected("safe"), safe),
+            422,
+            "safelisted",
+            none,
+            customer,
+        ),
+        (
+            host(sample("safe-sent", Some("outgoing")), safe),
+            202,
+            "outgoing_only",
+            sent,
+            customer,
+        ),
+        (no_playbook, 202, "no_playbook", none, customer),
+        (
+            host(undirected("other"), "198.51.100.1"),
+            202,
+            "not_owned",
+            none,
+            None,
+        ),
+        (
+            host(sample("other-sent", Some("outgoing")), "198.51.100.1"),
+            202,
+            "outgoing_only",
+            sent,
+            None,
+        ),
+    ] {
+        let id = ban["event_id"].as_str().unwrap().to_string();
+        assert_eq!(try_post(state, ban).await.as_u16(), status, "{id}");
+        let row = row(state, &id).await;
+        assert_eq!(row.outcome.outcome.as_str(), outcome, "{id}");
+        assert_eq!((row.sent_bps, row.sent_pps), rates, "{id}");
+        assert_eq!(row.customer_id.as_deref(), owner, "{id}");
+    }
+    assert_eq!(row(state, "batch").await.sent_pps, sent.1);
+    assert_eq!(row(state, "batch").await.customer_id.as_deref(), customer);
+    assert_eq!(refused_customer(state, "safe").await, "cust_integration");
+
+    // Refused before it is stored: this source may not report a whole network.
+    let network = host(undirected("network"), "203.0.113.0/25");
+    assert_eq!(
+        try_post(state, network).await,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(refused_customer(state, "network").await, "cust_integration");
+
+    let pop = &state.settings.pop;
+    let pause = async |paused| {
+        let change = state
+            .repo
+            .set_automation(pop, paused, "admin", Some("test"), None);
+        change.await.unwrap();
+    };
+    pause(true).await;
+    for (ban, rates) in [
+        (sample("paused-sent", Some("outgoing")), sent),
+        (sample("paused-in", Some("incoming")), none),
+        (mixed("paused-mixed"), none),
+    ] {
+        let id = ban["event_id"].as_str().unwrap().to_string();
+        assert_eq!(post(state, ban).await["status"], "paused", "{id}");
+        let row = row(state, &id).await;
+        assert_eq!((row.sent_bps, row.sent_pps), rates, "{id}");
+        assert_eq!(row.customer_id.as_deref(), customer, "{id}");
+    }
+    pause(false).await;
+}
+
+/// The address moves to another customer. Every resend leaves the first one,
+/// also the resend of a ban that runs again because it never finished.
+async fn resend_keeps_the_first_customer(state: &Arc<AppState>) {
+    use prefixd::domain::AttackEvent;
+    let safe = "203.0.113.20";
+    let safelist = state.repo.insert_safelist(safe, "test", None);
+    safelist.await.unwrap();
+    let sent = sample("sent", Some("outgoing"));
+    post(state, sent.clone()).await;
+    let mut unfinished = sample("unfinished", None);
+    unfinished["victim_ip"] = json!(safe);
+    let mut held = unfinished.clone();
+    held["event_id"] = json!("held");
+    for ban in [&unfinished, &held] {
+        // A controller that stopped after it stored the ban leaves this row.
+        let mut stored = AttackEvent::from_input(serde_json::from_value(ban.clone()).unwrap());
+        stored.ban_admission_pop = Some(state.settings.pop.clone());
+        stored.customer_id = Some("cust_integration".into());
+        state.repo.insert_event(&stored).await.unwrap();
+    }
+
+    let mut inventory = common::test_inventory();
+    inventory.customers[0].customer_id = "cust_next".into();
+    *state.inventory.write().await = prefixd::config::Inventory::new(inventory.customers);
+    let first = Some("cust_integration");
+    assert_eq!(post(state, sent).await["status"], "outgoing_only");
+    assert_eq!(try_post(state, unfinished).await.as_u16(), 422);
+    assert_eq!(
+        refused_customer(state, "unfinished").await,
+        "cust_integration"
+    );
+    let pause = state
+        .repo
+        .set_automation(&state.settings.pop, true, "admin", Some("test"), None);
+    pause.await.unwrap();
+    assert_eq!(post(state, held).await["status"], "paused");
+    for id in ["sent", "unfinished", "held"] {
+        assert_eq!(row(state, id).await.customer_id.as_deref(), first, "{id}");
+    }
+    let new = sample("new", Some("outgoing"));
+    assert_eq!(post(state, new).await["status"], "paused");
+    assert_eq!(
+        row(state, "new").await.customer_id.as_deref(),
+        Some("cust_next")
+    );
+}
+
+#[tokio::test]
+async fn outgoing_record_mock() {
+    records_customer_and_sent_rates(&mock()).await;
+    resend_keeps_the_first_customer(&mock()).await;
+}
+
+#[tokio::test]
+async fn outgoing_record_postgres() {
+    let ctx = common::TestContext::new().await;
+    records_customer_and_sent_rates(&ctx.state).await;
+    let ctx = common::TestContext::new().await;
+    resend_keeps_the_first_customer(&ctx.state).await;
+}
