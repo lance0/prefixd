@@ -72,8 +72,10 @@ def interactive(username, steps, expected):
             secret = answer.strip()
             if secret and secret not in (b"\x03", b"\x04"):
                 assert secret not in output, "password appeared in terminal output"
-        if username == "pty-empty":
-            assert b"password cannot be empty" in output, "blank password was not rejected"
+        if username in ("pty-empty", "pty-short", "pty-long"):
+            assert b"password must be 8 to 256 bytes" in output, (
+                f"{username}: password length was not rejected"
+            )
     finally:
         if not finished:
             os.kill(pid, signal.SIGKILL)
@@ -97,6 +99,12 @@ interactive(
     0,
 )
 interactive("pty-empty", [(b"Password:", b"\n"), (b"Confirmation:", b"\n")], 1)
+interactive("pty-short", [(b"Password:", b"short7!\n"), (b"Confirmation:", b"short7!\n")], 1)
+interactive(
+    "pty-long",
+    [(b"Password:", b"x" * 257 + b"\n"), (b"Confirmation:", b"x" * 257 + b"\n")],
+    1,
+)
 interactive("pty-interrupt", [(b"Password:", b"\x03")], 1)
 interactive("pty-eof", [(b"Password:", b"\x04")], 1)
 interactive(
