@@ -588,10 +588,13 @@ in `docker-compose.yml`. Its binary reports 4.10.0; the third-party OCI image
 revision identifies its image-build repository, not an upstream source
 attestation. The controller shares its network namespace and uses only the
 loopback management listener. BGP port 179 is published; management port 50051
-is not. Recreate both services together when replacing GoBGP:
+is not. Do not restart or recreate `gobgp` alone: either replaces its network
+namespace and cuts off `prefixd-gobgp` until `prefixd-gobgp` is recreated too,
+and plain `up -d` does not notice edits to `configs/gobgp.conf`. Recreate both
+services together when restarting GoBGP or applying `configs/gobgp.conf` edits:
 
 ```bash
-docker compose --profile gobgp up -d --force-recreate gobgp prefixd-gobgp
+docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp
 ```
 
 The published port suits iBGP and IPv4 eBGP routers several hops away. For eBGP

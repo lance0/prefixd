@@ -359,8 +359,11 @@ Use `--profile gobgp` and `prefixd-gobgp` wherever the rustbgpd commands above
 name `--profile rustbgpd` and `prefixd-rustbgpd`.
 
 The controller shares GoBGP's network namespace; management listens only on
-`127.0.0.1:50051`. Recreate both together if that namespace owner is recreated:
-`docker compose --profile gobgp up -d --force-recreate gobgp prefixd-gobgp`.
+`127.0.0.1:50051`. Do not restart or recreate `gobgp` alone (either replaces
+that namespace and disconnects `prefixd-gobgp`), and plain `up -d` does not
+notice edits to `configs/gobgp.conf`. Recreate both together whenever restarting
+GoBGP or applying `configs/gobgp.conf` changes:
+`docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp`.
 Do not select both profiles. Profile selection does not transfer an existing
 database's speaker ownership binding, and the bootstrap refuses to change the
 profile `.env` records.
