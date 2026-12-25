@@ -31,10 +31,10 @@ impl InFlightGuard {
     fn finish(mut self, status_class: &str) {
         self.completed = true;
         HTTP_REQUESTS_TOTAL
-            .with_label_values(&[&self.method, &self.route, status_class])
+            .with_label_values(&[self.method.as_str(), self.route.as_str(), status_class])
             .inc();
         HTTP_REQUEST_DURATION
-            .with_label_values(&[&self.method, &self.route, status_class])
+            .with_label_values(&[self.method.as_str(), self.route.as_str(), status_class])
             .observe(self.start.elapsed().as_secs_f64());
     }
 }
@@ -46,10 +46,10 @@ impl Drop for InFlightGuard {
             .dec();
         if !self.completed {
             HTTP_REQUESTS_TOTAL
-                .with_label_values(&[&self.method, &self.route, "canceled"])
+                .with_label_values(&[self.method.as_str(), self.route.as_str(), "canceled"])
                 .inc();
             HTTP_REQUEST_DURATION
-                .with_label_values(&[&self.method, &self.route, "canceled"])
+                .with_label_values(&[self.method.as_str(), self.route.as_str(), "canceled"])
                 .observe(self.start.elapsed().as_secs_f64());
         }
     }
