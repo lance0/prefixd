@@ -6,13 +6,12 @@ import { useSWR } from "@/hooks/use-swr"
 import { useSpeakerEvidence } from "@/hooks/use-speaker-evidence"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigPlaybooks, useCorrelationConfig, useHealthDetail, useSignalGroups, OPEN_GROUPS } from "@/hooks/use-api"
-import { seenAt, useReports } from "@/hooks/use-attack-rates"
+import { NONE_HELD, seenAt, useHeldAttacks, useReports } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { useFreshnessState } from "@/hooks/use-data-freshness"
 import { useWebSocket } from "@/hooks/use-websocket"
 import { getAllMitigations, getEvents, type Event, type Mitigation, type SignalGroup } from "@/lib/api"
-import { attackKey } from "@/lib/attack-rates"
-import { mergeRefusals, RECENT_REPORT_MS, REFUSED_OR_OVER, refusedAttacks, reportsCover, waitingAttack, type WaitingAttack } from "@/lib/attacks"
+import { isOfGroup, mergeRefusals, ONE_REQUEST_MS, RECENT_REPORT_MS, REFUSED_OR_OVER, refusedAttacks, reportsCover, waitingAttack, type WaitingAttack } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { resolveCorroborationRequirement } from "@/lib/corroboration"
 import { canonicalAddress } from "@/lib/destination"
@@ -98,15 +97,17 @@ export interface NowView {
   rulesAskedAt: number | null
   /**
    * Attacks that have no rule because the controller waits for more detectors. While the
-   * reports are not read they are not confirmed: one of those can have settled the attack.
+   * reports are not read, or not all are here, they are not confirmed: one of those can have
+   * settled the attack.
    */
   waiting: { group: SignalGroup; attack: WaitingAttack; isConfirmed: boolean }[]
   /**
-   * The latest report of each attack that has no rule because the controller refused or failed
-   * to add one. Its outcome is left out when a later report can be missing here.
+   * The latest report of each attack that should have a rule and has none: the controller
+   * refused it, failed to add it, or the rule ended before the attack. Its outcome is left out
+   * when a later report can be missing here.
    */
   refused: Event[]
-  /** `unknown` when `waiting` or `refused` can be too short: the groups, what they need, or the reports could not be read. */
+  /** `unknown` when `waiting` or `refused` can be too short: the groups, what they need, the reports or the open attacks could not be read. */
   attacks: "loading" | "known" | "unknown"
   /** What the states were worked out from. */
   context: RuleStateContext
@@ -139,38 +140,49 @@ export function useNow(): NowView {
     return waitingAttack(group, { requirement, events: [], liveRules: rows, now }) ? [{ group, requirement }] : []
   })
 
+  const open = useHeldAttacks()
+  const held = open.data?.reports ?? NONE_HELD
   const refusals = useSWR(["events", "refusals"], fetchRefusals, { refreshInterval: REFRESH_INTERVAL, revalidateOnFocus: true })
   const refusalEvents = refusals.data?.events ?? NO_EVENTS
   // The other reports only say why an attack has no rule, so most of the time nobody needs them.
-  const needsReports = candidates.length > 0 || refusedAttacks(refusalEvents, rows, now).length > 0
+  const needsReports = candidates.length > 0 || refusedAttacks(refusalEvents, rows, now, NONE_HELD).length > 0
   const reports = useReports(needsReports)
   // Kept from when they were needed before, they say nothing about now.
   const read = reports.data && !isLate(performance.now() - reports.data.receivedAt, reports.error !== undefined) ? reports.data.page : undefined
   const latest = read?.events ?? NO_EVENTS
-  const latestOf = useMemo(() => Map.groupBy(latest, attackKey), [latest])
+  const latestOf = useMemo(() => Map.groupBy(latest, ({ victim_ip }) => victim_ip), [latest])
   // One list, because a call-off in one answer can end an attack in the other. Kept, so that it is gone through once a second.
   const known = useMemo(() => (refusals.data ? mergeRefusals(latest, refusals.data, seenAt) : latest), [latest, refusals.data])
   // A later report that settled the attack is not among the refusals, so all reports since then must be here.
-  const isLatest = (report: Event) => read !== undefined && reportsCover(read, Date.parse(report.ingested_at))
-  const refused = refusedAttacks(known, rows, now).map((report) => (isLatest(report) ? report : { ...report, outcome: undefined }))
+  // What the controller holds open is not settled, whatever came later. An old list does not say that it still does,
+  // and the reports do not either: a held one counts also after its call-off.
+  const isHeld = new Set(held)
+  const heldIsCurrent = open.data !== undefined && !open.error && !isLate(performance.now() - open.data.receivedAt)
+  const isLatest = (report: Event) => (isHeld.has(report) ? heldIsCurrent : read !== undefined && reportsCover(read, Date.parse(report.ingested_at)))
+  const refused = refusedAttacks(known, rows, now, held).map((report) => (isLatest(report) ? report : { ...report, outcome: undefined }))
 
-  const settled = [groups, correlation, playbooks, refusals].every(({ data, error }) => data || error) && (!needsReports || read || reports.error)
+  const healthIsCurrent = health.data !== undefined && !health.error && !health.isStale
+
+  const settled = [groups, correlation, playbooks, refusals, open, health].every(({ data, error }) => data || error) && (!needsReports || read || reports.error)
 
   const isComplete = groups.data !== undefined && !groups.isOld && !groups.data.has_more && correlation.data !== undefined && !correlation.error
     && !(needsReports && reports.error) && refused.every((report) => report.outcome !== undefined) && refusals.data !== undefined && !refusals.error && !isLate(performance.now() - refusals.data.receivedAt) && reportsCover(refusals.data, now - RECENT_REPORT_MS)
+    // A standby controller does not list the open attacks that have no known answer. Only current health tells that it is none.
+    && heldIsCurrent && open.data?.isAll === true && healthIsCurrent && health.data?.status !== "standby"
 
   const freshness = { page, rowsAgeMs: list.data ? performance.now() - list.data.receivedAt : null, rowsFailed: list.error !== undefined }
-
-  const healthIsCurrent = health.data !== undefined && !health.error && !health.isStale
 
   const context: RuleStateContext = {
     speakerEvidence, health: health.data, healthIsOld: health.data !== undefined && !healthIsCurrent, freshness, now, formatTime: (value) => formatMoment(value, now),
   }
 
   const waiting = candidates.flatMap(({ group, requirement }) => {
-    const attack = waitingAttack(group, { requirement, events: latestOf.get(attackKey(group)) ?? NO_EVENTS, liveRules: rows, now })
+    const events = latestOf.get(group.victim_ip) ?? NO_EVENTS
+    const attack = waitingAttack(group, { requirement, events, liveRules: rows, now })
+    // The newest reports come first: with one of this attack here, its latest one is here too.
+    const isConfirmed = read !== undefined && (events.some((event) => event.action === "ban" && isOfGroup(group, event)) || reportsCover(read, Date.parse(group.created_at) - ONE_REQUEST_MS))
 
-    return attack ? [{ group, attack, isConfirmed: read !== undefined }] : []
+    return attack ? [{ group, attack, isConfirmed }] : []
   })
 
   return {
@@ -180,7 +192,7 @@ export function useNow(): NowView {
     // Without the rules nobody knows that an attack has none.
     waiting: list.data ? waiting : [],
     refused: list.data ? refused : [],
-    attacks: !settled ? "loading" : isComplete ? "known" : "unknown",
+    attacks: !settled ? "loading" : isComplete && (!read || waiting.every(({ isConfirmed }) => isConfirmed)) ? "known" : "unknown",
     context,
     healthIsCurrent,
   }

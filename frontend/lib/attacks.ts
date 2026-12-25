@@ -18,7 +18,7 @@ export function reportOf(rule: Pick<Mitigation, "last_event_id">, events: Event[
 }
 
 /** Storing a report and what follows from it take one request, which is no longer than this. */
-const ONE_REQUEST_MS = 5_000
+export const ONE_REQUEST_MS = 5_000
 
 /**
  * Who made a rule. The controller names only a detector's decision, so a rule
@@ -44,8 +44,23 @@ export interface WaitingAttack {
   detail: string
 }
 
-function sameAttack(a: { victim_ip: string; vector: string }, b: { victim_ip: string; vector: string }): boolean {
-  return a.victim_ip === b.victim_ip && a.vector === b.vector
+/** One attack is one kind of attack on, or from, one address at one location. A rule of another location does nothing here. */
+export type Place = Pick<Event, "victim_ip" | "vector" | "pop">
+
+function sameAttack(a: Place, b: Place): boolean {
+  return a.victim_ip === b.victim_ip && a.vector === b.vector && a.pop === b.pop
+}
+
+/** All locations that share a database add to one group. */
+export function isOfGroup({ victim_ip, vector, primary_dimensions }: SignalGroup, place: Place): boolean {
+  return victim_ip === place.victim_ip && vector === place.vector && (place.pop !== null && primary_dimensions?.pops?.includes(place.pop) === true)
+}
+
+/** Where the attack of a group counts: the first of its locations that still reports it, and without one its first. */
+export function placeOf({ victim_ip, vector, primary_dimensions }: SignalGroup, reported: { has(key: string): boolean }): Place {
+  const places = (primary_dimensions?.pops ?? []).map((pop): Place => ({ victim_ip, vector, pop }))
+
+  return places.find((place) => reported.has(attackKey(place))) ?? places[0] ?? { victim_ip, vector, pop: null }
 }
 
 const NUMBER_WORDS = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"]
@@ -101,18 +116,18 @@ export function waitingAttack(
   { requirement, events, liveRules, now }: {
     requirement: CorroborationRequirement
     events: Event[]
-    liveRules: Pick<Mitigation, "victim_ip" | "vector">[]
+    liveRules: Place[]
     now: number
   },
 ): WaitingAttack | null {
   if (group.status !== "open" || group.corroboration_met || !(Date.parse(group.window_expires_at) > now)) return null
 
-  if (requirement.kind === "correlation_off" || liveRules.some((rule) => sameAttack(rule, group))) return null
+  if (requirement.kind === "correlation_off" || liveRules.some((rule) => isOfGroup(group, rule))) return null
   // The report that opens a group is stored just before the group.
   const since = Date.parse(group.created_at) - ONE_REQUEST_MS
 
   const [latest] = events
-    .filter((event) => event.action === "ban" && sameAttack(event, group) && Date.parse(event.ingested_at) >= since)
+    .filter((event) => event.action === "ban" && isOfGroup(group, event) && Date.parse(event.ingested_at) >= since)
     .toSorted((a, b) => Date.parse(b.ingested_at) - Date.parse(a.ingested_at))
 
   if (latest?.outcome && latest.outcome !== "awaiting_corroboration" && latest.outcome !== "not_recorded") return null
@@ -139,7 +154,7 @@ const saysIncoming = (ban: Event | undefined) => ban !== undefined && eventDirec
  * outgoing only did not change the rule.
  */
 function endedBy(unban: Event, open: Event[]): Set<Event> {
-  const ended = open.filter((ban) => ban.source === unban.source && ban.victim_ip === unban.victim_ip && unbanSelects(unban.vector, ban.vector))
+  const ended = open.filter((ban) => ban.source === unban.source && ban.pop === unban.pop && ban.victim_ip === unban.victim_ip && unbanSelects(unban.vector, ban.vector))
 
   if (eventDirection(unban)?.direction !== "outgoing") return new Set(ended)
   // The oldest come first, so the latest one stays.
@@ -149,18 +164,22 @@ function endedBy(unban: Event, open: Event[]): Set<Event> {
 }
 
 /** The chart and the title ask the same about thousands of reports. */
-const lastOpen = new WeakMap<Event[], { now: number; open: Event[] }>()
+const lastOpen = new WeakMap<Event[], { now: number; held: Event[]; open: Event[] }>()
 
 /**
- * The reports of attacks that a detector made in the last 15 minutes and has not
- * called off since. A report counts whatever came of it, also without a recorded
- * outcome, and only the same detector can call its own attack off. A late report
- * of an attack that had already ended does not open one.
+ * The reports of open attacks, the oldest first.
+ *
+ * `held` are those that the controller holds open without a certain rule. They count
+ * whatever their age: some detectors report an attack once and are silent until its end.
+ * Of the others, and for detectors that never report an end, it is what a detector
+ * reported in the last 15 minutes and has not called off since. A report counts whatever
+ * came of it, also without a recorded outcome, and only the same detector can call its own
+ * attack off. A late report of an attack that had already ended does not open one.
  */
-export function openReports(events: Event[], now: number): Event[] {
+export function openReports(events: Event[], now: number, held: Event[]): Event[] {
   const last = lastOpen.get(events)
 
-  if (last?.now === now) return last.open
+  if (last?.now === now && last.held === held) return last.open
 
   const oldestFirst = events
     .flatMap((event) => {
@@ -182,7 +201,9 @@ export function openReports(events: Event[], now: number): Event[] {
     }
   }
 
-  lastOpen.set(events, { now, open })
+  const heldIds = new Set(held.map(({ event_id }) => event_id))
+  open = [...held, ...open.filter(({ event_id }) => !heldIds.has(event_id))].toSorted((a, b) => Date.parse(a.ingested_at) - Date.parse(b.ingested_at))
+  lastOpen.set(events, { now, held, open })
 
   return open
 }
@@ -190,14 +211,13 @@ export function openReports(events: Event[], now: number): Event[] {
 /** The controller found that the address sends the attack, so it is not attacked and gets no rule. */
 export const isOutgoing = ({ outcome }: Pick<Event, "outcome">) => outcome === "outgoing_only"
 
-/** One attack is one kind of attack on, or from, one address. */
-export const attackKey = ({ victim_ip, vector }: { victim_ip: string; vector: string }) => `${victim_ip} ${vector}`
+export const attackKey = ({ victim_ip, vector, pop }: Place) => `${victim_ip} ${vector} ${pop}`
 
 /** The open attacks on addresses, by key. */
-export const reportedAttacks = (events: Event[], now: number) => new Set(openReports(events, now).flatMap((ban) => (isOutgoing(ban) ? [] : [attackKey(ban)])))
+export const reportedAttacks = (events: Event[], now: number, held: Event[]) => new Set(openReports(events, now, held).flatMap((ban) => (isOutgoing(ban) ? [] : [attackKey(ban)])))
 
 /** The open attacks that come from addresses, by key. */
-export const sendingAttacks = (events: Event[], now: number) => new Set(openReports(events, now).flatMap((ban) => (isOutgoing(ban) ? [attackKey(ban)] : [])))
+export const sendingAttacks = (events: Event[], now: number, held: Event[]) => new Set(openReports(events, now, held).flatMap((ban) => (isOutgoing(ban) ? [attackKey(ban)] : [])))
 
 const MADE_A_RULE: ReadonlySet<string> = new Set(["mitigated", "extended", "dry_run"])
 
@@ -235,20 +255,33 @@ export function mergeRefusals(reports: Event[], refusals: ReportPage & { receive
   return [...new Map([...older, ...refusals.events, ...reports.filter(isNewer)].map((report) => [report.event_id, report])).values()]
 }
 
-/** The latest report of each open attack that was refused a rule and has none. */
-export function refusedAttacks(events: Event[], liveRules: Pick<Mitigation, "victim_ip" | "vector">[], now: number): Event[] {
-  // The oldest come first, so the latest one stays.
-  const latest = new Map(openReports(events, now).map((report) => [attackKey(report), report]))
+/** An attack that the controller holds open needs somebody, unless it has no rule on purpose. As `needs_attention` in src/domain/attack.rs. */
+const ON_PURPOSE: ReadonlySet<string> = new Set(["no_playbook", "awaiting_corroboration", "not_owned", "safelisted"])
 
-  return [...latest.values()].filter((report) => REFUSED.has(report.outcome ?? "")
-    // In a conflict another rule for the address can have the traffic already.
-    && !liveRules.some((rule) => (report.outcome === "conflict" ? rule.victim_ip === report.victim_ip : sameAttack(rule, report))))
+/** The latest report of each open attack that should have a rule and has none. */
+export function refusedAttacks(events: Event[], liveRules: Place[], now: number, held: Event[]): Event[] {
+  const isHeld = new Set(held)
+  const found = new Map<string, Event>()
+
+  // The oldest come first, so the latest one stays.
+  for (const report of openReports(events, now, held)) {
+    const key = attackKey(report)
+    const earlier = found.get(key)
+
+    if (isHeld.has(report) ? !ON_PURPOSE.has(report.outcome ?? "") : REFUSED.has(report.outcome ?? "")) found.set(key, report)
+    // A later report of another detector does not settle what the controller still holds open.
+    else if (earlier && !isHeld.has(earlier)) found.delete(key)
+  }
+
+  // In a conflict another rule for the address can have the traffic already.
+  return [...found.values()].filter((report) => !liveRules.some((rule) => (report.outcome === "conflict" ? rule.victim_ip === report.victim_ip && rule.pop === report.pop : sameAttack(rule, report))))
 }
 
 /** One line of the Now page: a live rule, or a waiting attack that has none. */
 export interface NowRow {
   address: string
   vector: string
+  pop: string | null
   /** False for a waiting attack. */
   isRule: boolean
   origin: ReturnType<typeof ruleOrigin>
@@ -289,7 +322,7 @@ const addressesOf = (keys: Iterable<string>) => new Set(Array.from(keys, (key) =
 
 /** `reported`, `sending` and `due` hold keys. An attack whose detectors are silent still counts while it has a rule or waits for one. */
 export function countAttacks({ rows, reported, sending, due }: { rows: NowRow[]; reported: ReadonlySet<string>; sending: ReadonlySet<string>; due: ReadonlySet<string> }): AttackCounts {
-  const live = rows.filter(({ group }) => group !== "ended").map((row) => ({ ...row, key: attackKey({ victim_ip: row.address, vector: row.vector }) }))
+  const live = rows.filter(({ group }) => group !== "ended").map((row) => ({ ...row, key: attackKey({ victim_ip: row.address, vector: row.vector, pop: row.pop }) }))
   const on = new Set([...live.flatMap(({ key, origin }) => (origin === "detector" ? [key] : [])), ...reported])
   const ruled = new Set(live.flatMap(({ key, isRule }) => (isRule ? [key] : [])))
   const open = [...on].filter((key) => !ruled.has(key))

@@ -141,10 +141,14 @@ export function seenInSpeaker(mitigation: Mitigation, context: RuleStateContext)
   const seen = speakerEvidence(mitigation, currentSpeaker(context), controllerPop)
   const isUnsupported = mitigation.export_evidence?.status === "unsupported"
 
+  const exports = context.health?.speaker?.blackhole_exports
+
   // A blackhole is in no list of the speaker, only in the export read, which is from before then.
   // Which location answers is not known after a failed health read, and that makes the export read no newer.
+  // An old read of another blackhole says nothing about this one.
   return mitigation.action_type === "blackhole" && (!controllerPop || mitigation.pop === controllerPop) && !isUnsupported
-    && exportIsEarlier(mitigation, context) ? "unknown" : seen
+    && (speakerIsSilent(context) || exportReadFailed(exports) || exports?.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id && rule.retained !== false))
+    ? "unknown" : seen
 }
 
 type NotChecked = { id: "unsupported" | "other_location" | "blackhole"; why: string }
@@ -188,14 +192,18 @@ export function exportIsEarlier(mitigation: Mitigation, context: Pick<RuleStateC
   return summary?.historical === true
 }
 
-function isUnexported(mitigation: Mitigation, context: RuleStateContext): boolean {
-  if (exportIsEarlier(mitigation, context)) return false
+/** Whether no peer had the rule when its export was last read. `earlier`: that read is not from now, but nothing newer says otherwise. */
+function unexportedSince(mitigation: Mitigation, context: RuleStateContext): "now" | "earlier" | null {
+  const summary = exportSummary(mitigation, context.health)
+  if (speakerIsSilent(context) || exportReadFailed(summary)) return null
 
-  const listed = exportSummary(mitigation, context.health)?.unexported.find((rule) => rule.mitigation_id === mitigation.mitigation_id)
-  if (listed) return listed.retained === false
+  const listed = summary?.unexported.find((rule) => rule.mitigation_id === mitigation.mitigation_id)
+  if (listed?.retained === false) return "now"
+  if (summary?.historical) return null
+  if (listed) return "earlier"
 
   const own = mitigation.export_evidence
-  return own?.status === "observed" && !own.historical && Boolean(own.warning)
+  return own?.status === "observed" && !own.historical && own.warning ? "now" : null
 }
 
 /** States from the speaker and export reads, for a live enforced rule that should be in the speaker now. */
@@ -217,13 +225,16 @@ function evidenceStates(mitigation: Mitigation, context: RuleStateContext): Rule
     })
   }
 
-  if (isUnexported(mitigation, context)) {
+  const unexported = unexportedSince(mitigation, context)
+
+  if (unexported) {
     found.push({
       id: "not_exported", group: "needs_you", line: "broken",
       problem: "Not exported to any peer.",
       detail: sentences(
         seen === "confirmed" ? "The speaker holds it." : null,
-        context.healthIsOld ? "This is from an earlier read; the export state could not be read again." : null,
+        context.healthIsOld ? "This is from an earlier read; the export state could not be read again."
+          : unexported === "earlier" ? "Not every export could be read again, so this can be from an earlier read." : null,
         ASSUME_ARRIVING,
       ),
     })

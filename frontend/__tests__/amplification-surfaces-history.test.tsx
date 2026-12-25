@@ -54,7 +54,7 @@ describe("amplification match display", () => {
 
   it("shows the event's top source ports, and nothing when the detector sent none", () => {
     const event: Event = {
-      event_id: "event-amp", external_event_id: null, action: "ban", source: "fastnetmon", event_timestamp: createdAt,
+      event_id: "event-amp", external_event_id: null, pop: "iad1", action: "ban", source: "fastnetmon", event_timestamp: createdAt,
       ingested_at: createdAt, victim_ip: "203.0.113.10", vector: "udp_amplification", protocol: 17,
       bps: 1_000_000_000, pps: 100_000, top_dst_ports_json: "[]", top_src_ports_json: "[123,389]", confidence: 0.9,
     }

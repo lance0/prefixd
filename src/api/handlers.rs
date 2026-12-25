@@ -650,6 +650,10 @@ pub struct MitigationsListResponse {
 pub struct ListedEvent {
     #[serde(flatten)]
     event: AttackEvent,
+    /// The POP whose controller received the event. Null for events stored
+    /// before prefixd recorded it.
+    #[schema(required = true)]
+    pop: Option<String>,
     /// Null for an event that opened no attack at this controller's POP, and
     /// for a ban that is still being answered.
     #[schema(required = true)]
@@ -660,6 +664,10 @@ pub struct ListedEvent {
 pub struct DetailedEvent {
     #[serde(flatten)]
     event: AttackEvent,
+    /// The POP whose controller received the event. Null for events stored
+    /// before prefixd recorded it.
+    #[schema(required = true)]
+    pop: Option<String>,
     #[schema(required = true)]
     attack: Option<AttackView<DetailedRule>>,
 }
@@ -4747,6 +4755,7 @@ pub async fn list_events(
         .into_iter()
         .map(|event| ListedEvent {
             attack: attacks.remove(&event.event_id),
+            pop: event.ban_admission_pop.clone(),
             event,
         })
         .collect();
@@ -4791,6 +4800,7 @@ pub async fn get_event(
     for _ in 0..2 {
         let Some(view) = attack_views(&state, Some(&[id])).await?.remove(&id) else {
             return Ok(Json(DetailedEvent {
+                pop: event.ban_admission_pop.clone(),
                 event,
                 attack: None,
             }));
@@ -4822,7 +4832,11 @@ pub async fn get_event(
             ended_at: view.ended_at,
             ended_by: view.ended_by,
         });
-        return Ok(Json(DetailedEvent { event, attack }));
+        return Ok(Json(DetailedEvent {
+            pop: event.ban_admission_pop.clone(),
+            event,
+            attack,
+        }));
     }
     Err(AppError(PrefixdError::StorageUnavailable))
 }

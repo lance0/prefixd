@@ -12,7 +12,7 @@ function report(victim_ip: string, ago: number, bps: number | null, overrides: P
   const at = new Date(end - ago * MINUTE).toISOString()
 
   return {
-    event_id: `${victim_ip}-${ago}`, external_event_id: null, source: "edge-sflow", event_timestamp: at, ingested_at: at, victim_ip, vector: "udp_flood",
+    event_id: `${victim_ip}-${ago}`, external_event_id: null, pop: "iad1", source: "edge-sflow", event_timestamp: at, ingested_at: at, victim_ip, vector: "udp_flood",
     action: "ban", protocol: 17, bps, pps: null, top_dst_ports_json: "[]", confidence: 0.8, outcome: "extended", ...overrides,
   }
 }
@@ -20,8 +20,17 @@ function report(victim_ip: string, ago: number, bps: number | null, overrides: P
 const page = (events: Event[], has_more = false) => ({ events, has_more })
 
 describe("the reported rate of each attack", () => {
+  it("keeps an attack that the controller holds open, also when its report is older than the hour", () => {
+    const [recent, old] = [report("203.0.113.1", 40, 5e9), report("203.0.113.2", 150, 4e9)]
+    const { attacks } = attackRates(page([recent, report("203.0.113.3", 40, 1e9)]), end, HOUR, [recent, old])
+    expect(attacks.map(({ address, open }) => [address, open])).toEqual([["203.0.113.1", true], ["203.0.113.3", false], ["203.0.113.2", true]])
+    // What was reported before the hour is not a rate of this hour.
+    expect(attacks[2]).toMatchObject({ last: old, peak: null, reports: 0, isUnrated: true, detectors: [old.source] })
+    expect(Math.max(...attacks[2].bps)).toBe(0)
+  })
+
   it("holds the highest report of the last two minutes and is 0 only where nothing was reported", () => {
-    const { attacks: [attack], shortened } = attackRates(page([report("203.0.113.1", 10, 5e9), report("203.0.113.1", 10.5, 8e9), report("203.0.113.1", 70, 1e9)]), end, HOUR)
+    const { attacks: [attack], shortened } = attackRates(page([report("203.0.113.1", 10, 5e9), report("203.0.113.1", 10.5, 8e9), report("203.0.113.1", 70, 1e9)]), end, HOUR, [])
     const at = (ago: number) => attack.bps[attack.times.indexOf(end - ago * MINUTE)]
 
     expect(shortened).toBe(false)
@@ -30,44 +39,44 @@ describe("the reported rate of each attack", () => {
   })
 
   it("does not take a report without a rate for a rate of zero", () => {
-    const { attacks: [attack] } = attackRates(page([report("203.0.113.1", 0.5, null), report("203.0.113.1", 10, 5e9)]), end, HOUR)
+    const { attacks: [attack] } = attackRates(page([report("203.0.113.1", 0.5, null), report("203.0.113.1", 10, 5e9)]), end, HOUR, [])
     expect(attack).toMatchObject({ peak: 5e9, isUnrated: true })
     expect([attack.unrated.at(-1), attack.unrated[attack.times.indexOf(end - 9 * MINUTE)], attack.unrated[0]]).toEqual([true, false, false])
     expect(stack([attack], () => 0).at(-1)).toMatchObject({ total: 0, unrated: true })
   })
 
   it("has no time before now when the loaded reports do not reach back far enough", () => {
-    const { span, attacks: [attack] } = attackRates(page([report("203.0.113.1", 0.1, 5e9), report("203.0.113.1", 0.2, 5e9)], true), end, HOUR)
+    const { span, attacks: [attack] } = attackRates(page([report("203.0.113.1", 0.1, 5e9), report("203.0.113.1", 0.2, 5e9)], true), end, HOUR, [])
     expect(span).toEqual([end, end])
     expect(attack.bps).toEqual([5e9])
   })
 
   it("adds up each window of the same reports", () => {
     const reports = page([report("203.0.113.1", 1, 5e9)])
-    expect(attackRates(reports, end, HOUR).span).toEqual([end - HOUR, end])
-    expect(attackRates(reports, end, 15 * MINUTE).span).toEqual([end - 15 * MINUTE, end])
+    expect(attackRates(reports, end, HOUR, []).span).toEqual([end - HOUR, end])
+    expect(attackRates(reports, end, 15 * MINUTE, []).span).toEqual([end - 15 * MINUTE, end])
   })
 
   it("begins where the loaded reports begin, and says so, instead of drawing zero", () => {
-    const partial = attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", 19, 5e9), report("203.0.113.1", 20, 1e9)], true), end, HOUR)
+    const partial = attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", 19, 5e9), report("203.0.113.1", 20, 1e9)], true), end, HOUR, [])
     // The first point also needs the two minutes before it.
     expect(partial).toMatchObject({ shortened: true, span: [end - 18 * MINUTE, end] })
     expect(partial.attacks[0].times[0]).toBe(end - 18 * MINUTE)
     expect(partial.attacks[0].bps[0]).toBe(5e9)
 
     // The same reports answer a shorter window in full.
-    expect(attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", 20, 5e9)], true), end, 15 * MINUTE)).toMatchObject({ shortened: false, span: [end - 15 * MINUTE, end] })
+    expect(attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", 20, 5e9)], true), end, 15 * MINUTE, [])).toMatchObject({ shortened: false, span: [end - 15 * MINUTE, end] })
   })
 
   it("needs the reports before the first point too", () => {
-    const oldest = (ago: number) => attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", ago, 5e9)], true), end, HOUR)
+    const oldest = (ago: number) => attackRates(page([report("203.0.113.1", 1, 5e9), report("203.0.113.1", ago, 5e9)], true), end, HOUR, [])
     // One that is not loaded, from 61.5 minutes ago, would still count at the first point.
     expect(oldest(61)).toMatchObject({ shortened: true, span: [end - 59 * MINUTE, end] })
     expect(oldest(62.1)).toMatchObject({ shortened: false, span: [end - HOUR, end] })
   })
 
   it("keeps a report without a rate apart from a rate of zero", () => {
-    const { attacks } = attackRates(page([report("203.0.113.1", 1, null), report("203.0.113.2", 1, 0)]), end, HOUR)
+    const { attacks } = attackRates(page([report("203.0.113.1", 1, null), report("203.0.113.2", 1, 0)]), end, HOUR, [])
     expect(attacks.map(({ peak }) => peak)).toEqual([null, 0])
     expect(seriesOf(attacks, () => 0).map(({ label }) => label)).toEqual(["203.0.113.2"])
   })
@@ -76,7 +85,7 @@ describe("the reported rate of each attack", () => {
     const { attacks } = attackRates(page([
       report("203.0.113.1", 1, null, { action: "unban", event_id: "off" }), report("203.0.113.1", 5, 1e9),
       report("203.0.113.2", 1, null, { action: "unban" }), report("203.0.113.3", 5, 1e9),
-    ]), end, HOUR)
+    ]), end, HOUR, [])
 
     expect(attacks.map(({ address, open }) => [address, open])).toEqual([["203.0.113.1", false], ["203.0.113.3", true]])
   })
@@ -142,7 +151,7 @@ describe("the markers of added rules", () => {
 
 describe("the stacked chart", () => {
   it("adds the attacks without a color together", () => {
-    const { attacks } = attackRates(page([report("203.0.113.1", 1, 3), report("203.0.113.2", 1, 4), report("203.0.113.3", 1, 5)]), end, HOUR)
+    const { attacks } = attackRates(page([report("203.0.113.1", 1, 3), report("203.0.113.2", 1, 4), report("203.0.113.3", 1, 5)]), end, HOUR, [])
     const slotOf = ({ key }: Pick<Attack, "key">) => (key.startsWith("203.0.113.1") ? 0 : null)
 
     expect(stack(attacks, slotOf).at(-1)).toMatchObject({ s0: 3, other: 9, total: 12 })
@@ -158,7 +167,7 @@ describe("the scales of the chart", () => {
   })
 
   it("stacks the series so that the top line is the total", () => {
-    const { attacks } = attackRates(page([report("203.0.113.1", 1, 3e9), report("203.0.113.2", 1, 1e9)]), end, HOUR)
+    const { attacks } = attackRates(page([report("203.0.113.1", 1, 3e9), report("203.0.113.2", 1, 1e9)]), end, HOUR, [])
     const slotOf = ({ key }: { key: string }) => (key.startsWith("203.0.113.1") ? 0 : null)
     const points = stack(attacks, slotOf)
     const layers = layersOf(points, seriesOf(attacks, slotOf))

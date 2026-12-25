@@ -104,7 +104,37 @@ export interface AttackRatesView extends AttackRates {
   /** `stale`: the last answers failed, so the span ends at the last good one. */
   status: "loading" | "failed" | "stale" | "current"
   page: ReportPage | undefined
+  /** As `HeldAttacks` has them, or the last ones that could be read. */
+  held: Event[]
 }
+
+export interface HeldAttacks {
+  /** The reports that opened them, newest first. */
+  reports: Event[]
+  /** False when there are more than one answer holds. */
+  isAll: boolean
+  /** Monotonic browser clock. */
+  receivedAt: number
+}
+
+let lastHeld: { text: string; reports: Event[] } = { text: "[]", reports: [] }
+
+async function loadHeld(): Promise<HeldAttacks> {
+  const { events, has_more } = await getEvents({ attack: "none,unknown", limit: PAGE })
+  const reports = events.filter(({ attack }) => attack?.coverage === "none" || attack?.coverage === "unknown")
+  const text = JSON.stringify(reports)
+
+  // The same list while nothing changed, so that nothing is added up again.
+  if (text !== lastHeld.text) lastHeld = { text, reports }
+
+  return { reports: lastHeld.reports, isAll: !has_more, receivedAt: performance.now() }
+}
+
+/**
+ * The attacks that the controller holds open at its own location without a certain rule. Most
+ * of the time there are none. Those with a rule are known by it.
+ */
+export const useHeldAttacks = () => useSWR(["events", "held"], loadHeld, { refreshInterval: REFRESH_INTERVAL, revalidateOnFocus: true })
 
 /** The reports of the last hour, which all users share. It asks for nothing while `isNeeded` is false. */
 export function useReports(isNeeded = true) {
@@ -123,9 +153,12 @@ export const useTick = () => useDeferredValue(useEverySecond((now) => Math.floor
 
 const NOTHING: ReportPage = { events: [], has_more: false }
 
+export const NONE_HELD: Event[] = []
+
 /** The reported rate of each attack over the last `windowMs`, at most an hour. It moves every 10 seconds. */
 export function useAttackRates(windowMs: number): AttackRatesView {
   const { data: latest, error } = useReports()
+  const held = useDeferredValue(useHeldAttacks().data?.reports ?? NONE_HELD)
 
   // Adding up takes a while with many attacks, so it does not hold up what is due at once.
   const data = useDeferredValue(latest)
@@ -135,10 +168,10 @@ export function useAttackRates(windowMs: number): AttackRatesView {
   const tick = useTick()
   const end = isStale && readAt !== null ? readAt : tick
   const page = data?.page
-  const rates = useMemo(() => attackRates(page ?? NOTHING, end, windowMs), [page, end, windowMs])
+  const rates = useMemo(() => attackRates(page ?? NOTHING, end, windowMs, held), [page, end, windowMs, held])
 
   const status = page ? (isStale ? "stale" : "current") : error ? "failed" : "loading"
 
   // The same object until something changes, so that a second in which nothing did draws nothing.
-  return useMemo(() => ({ ...rates, page, status }), [rates, page, status])
+  return useMemo(() => ({ ...rates, page, status, held }), [rates, page, status, held])
 }

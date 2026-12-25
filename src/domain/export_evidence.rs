@@ -571,7 +571,11 @@ impl ExportEvidenceStore {
             .as_ref()
             .is_some_and(|failure| Some(failure.epoch) == epoch);
         let mut summary = BlackholeExportSummary {
-            historical: snapshot.observed_at.is_some() && snapshot.observed_epoch != epoch,
+            // Without a rule there is no evidence that could be old, and nothing
+            // to read that would end it.
+            historical: !snapshot.routes.is_empty()
+                && snapshot.observed_at.is_some()
+                && snapshot.observed_epoch != epoch,
             observed_at: snapshot.observed_at,
             blackholes: snapshot.routes.len(),
             ..Default::default()
@@ -1361,11 +1365,11 @@ mod tests {
         assert_eq!(after_end.observed_at, Some(t0));
         assert!(!after_end.historical);
 
-        // Takeover to epoch 2: empty pass or first failed read keeps t0 marked historical.
+        // Takeover to epoch 2: an empty pass keeps t0 but has nothing historical; a first failed read has.
         store.replace(t60, 2, HashMap::new());
         let empty_new_epoch = store.summary(Some(2));
         assert_eq!(empty_new_epoch.observed_at, Some(t0));
-        assert!(empty_new_epoch.historical);
+        assert!(!empty_new_epoch.historical);
 
         store.replace(
             t90,

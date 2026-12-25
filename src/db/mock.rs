@@ -2474,10 +2474,17 @@ impl RepositoryTrait for MockRepository {
             })
             .collect();
         matching.sort_unstable_by_key(|e| std::cmp::Reverse((e.ingested_at, e.event_id)));
+        let unbans = self.unban_replays.lock().unwrap();
         Ok(matching
             .into_iter()
             .take(params.limit as usize)
             .cloned()
+            .map(|mut event| {
+                if let Some(unban) = unbans.get(&event.event_id) {
+                    event.ban_admission_pop = Some(unban.pop.clone());
+                }
+                event
+            })
             .collect())
     }
 

@@ -6,9 +6,9 @@ import { useTimeFormat } from "@/components/time-zone-provider"
 import { useConfigInventory, useMitigations } from "@/hooks/use-api"
 import { HOUR, useAttackRates, useTick, type AttackRatesView } from "@/hooks/use-attack-rates"
 import { addressesInNeed, type NowView } from "@/hooks/use-now"
-import type { HealthResponse, Mitigation } from "@/lib/api"
+import type { Event, HealthResponse, Mitigation } from "@/lib/api"
 import { assignSlots, attackKey, rateNow, type Attack, type Slot } from "@/lib/attack-rates"
-import { countAttacks, needWords, nowTitle, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type ReportPage } from "@/lib/attacks"
+import { countAttacks, needWords, nowTitle, placeOf, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type Place, type ReportPage } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { highestTotal } from "@/lib/rates-chart"
 import { byUrgency, ENDED, noRuleWords, ruleRow, type Names, type RuleRow } from "@/lib/rule-row"
@@ -19,6 +19,7 @@ export interface Need {
   tone: "bad" | "warn"
   address: string
   vector: string
+  pop: string | null
   problem: string
   detail: string | null
   rule: RuleRow | null
@@ -53,7 +54,7 @@ export interface OverviewData {
   /** The attacks of the last hour: open ones first, then by the order of the chart. */
   attacks: Attack[]
   slotOf: (attack: Pick<Attack, "key">) => Slot
-  attackOf: (rule: Pick<Mitigation, "victim_ip" | "vector">) => Attack | null
+  attackOf: (rule: Place) => Attack | null
   /** The live rule for an attack. */
   ruleOf: (attack: Pick<Attack, "key">) => RuleRow | null
   /** The attacks without a live rule whose rule can be newer than the list of rules, by key. */
@@ -68,6 +69,8 @@ export interface OverviewData {
 }
 
 const NO_ROWS: Mitigation[] = []
+
+const NO_EVENTS: Event[] = []
 
 /** How many of the ended rules are looked at, the last added first. */
 export const ENDED_READ = 100
@@ -160,8 +163,8 @@ export function useOverview(): OverviewData {
   const endedIs = history.isOld ? "unknown" : !history.data ? "loading" : history.data.has_more ? "newest" : "known"
   const names = useNames()
   const { formatClock } = useTimeFormat()
-  const { status, waiting, refused, healthIsCurrent, context: { speakerEvidence: { speaker }, health: detail } } = view
-  const { attacks: found, page, span: [, end] } = rates
+  const { status, waiting, refused, healthIsCurrent, context: { speakerEvidence: { speaker, controllerPop }, health: detail } } = view
+  const { attacks: found, page, held, span: [, end] } = rates
   // Not `end`, which stands still when no reports arrive.
   const tick = useTick()
 
@@ -191,38 +194,39 @@ export function useOverview(): OverviewData {
     return {
       slotOf: ({ key }: Pick<Attack, "key">): Slot => colors.get(key) ?? null,
       attacks: found.toSorted((a, b) => Number(b.open) - Number(a.open) || place(a) - place(b) || (b.peak ?? 0) - (a.peak ?? 0) || a.key.localeCompare(b.key)),
-      attackOf: (rule: Pick<Mitigation, "victim_ip" | "vector">) => byKey.get(attackKey(rule)) ?? null,
+      attackOf: (rule: Place) => byKey.get(attackKey(rule)) ?? null,
       total: open.length === 0 || open.some(({ isUnrated }) => !isUnrated) ? found.reduce((sum, attack) => sum + rateNow(attack), 0) : null,
       highest: highestTotal(found),
     }
   }, [found])
+
+  const reported = useMemo(() => reportedAttacks(page?.events ?? NO_EVENTS, end, held), [page, end, held])
 
   // An old list of rules does not say that there is none now.
   const isOld = status === "stale"
 
   const needs = useSteady<Need>([
     ...rules.flatMap((rule): Need[] => (rule.tone === "bad"
-      ? [{ id: rule.id, tone: "bad", address: rule.address, vector: rule.mitigation.vector, problem: rule.state.problem ?? rule.label, detail: rule.state.detail, rule, group: null }]
+      ? [{ id: rule.id, tone: "bad", address: rule.address, vector: rule.mitigation.vector, pop: rule.mitigation.pop, problem: rule.state.problem ?? rule.label, detail: rule.state.detail, rule, group: null }]
       : [])),
     ...waiting.map(({ group, attack }): Need => ({
-      id: group.group_id, tone: "warn", address: group.victim_ip, vector: group.vector, problem: `${isOld ? "No rule when last read" : "No rule yet"}. ${attack.problem}`, detail: attack.detail, rule: null, group: group.group_id,
+      id: group.group_id, tone: "warn", address: group.victim_ip, vector: group.vector, pop: placeOf(group, reported).pop, problem: `${isOld ? "No rule when last read" : "No rule yet"}. ${attack.problem}`, detail: attack.detail, rule: null, group: group.group_id,
     })),
     ...refused.map((last): Need => ({
-      id: attackKey(last), tone: last.outcome === "failed" ? "bad" : "warn", address: last.victim_ip, vector: last.vector, problem: `${isOld ? "No rule when last read" : "No rule"}. ${noRuleWords({ last }, false)}.`,
-      detail: `Reported by ${last.source}.`, rule: null, group: null,
+      id: attackKey(last), tone: last.outcome === "failed" ? "bad" : "warn", address: last.victim_ip, vector: last.vector, pop: last.pop, problem: `${isOld ? "No rule when last read" : "No rule"}. ${noRuleWords({ last }, false)}.`,
+      detail: `Reported by ${last.source}${last.pop && controllerPop && last.pop !== controllerPop ? ` at ${last.pop}` : ""}.`, rule: null, group: null,
     })),
   ].toSorted((a, b) => Number(b.tone === "bad") - Number(a.tone === "bad")))
 
-  const reported = useMemo(() => reportedAttacks(page?.events ?? [], end), [page, end])
-  const sending = useMemo(() => sendingAttacks(page?.events ?? [], end), [page, end])
+  const sending = useMemo(() => sendingAttacks(page?.events ?? NO_EVENTS, end, held), [page, end, held])
 
   const isDue = ({ key, open, last }: Attack) => open && view.rulesAskedAt !== null && ruleIsDue(last, view.rulesAskedAt) && !ruleOf({ key })
   const due = useSteadySet(attacks.filter(isDue).map(({ key }) => key))
 
   const lines: NowRow[] = [
-    ...rules.map(({ mitigation, state }) => ({ address: mitigation.victim_ip, vector: mitigation.vector, isRule: true, origin: originOf(mitigation, page), group: state.group })),
-    ...waiting.map(({ group }): NowRow => ({ address: group.victim_ip, vector: group.vector, isRule: false, origin: "detector", group: "needs_you" })),
-    ...refused.map(({ victim_ip, vector }): NowRow => ({ address: victim_ip, vector, isRule: false, origin: "detector", group: "needs_you" })),
+    ...rules.map(({ mitigation, state }) => ({ address: mitigation.victim_ip, vector: mitigation.vector, pop: mitigation.pop, isRule: true, origin: originOf(mitigation, page), group: state.group })),
+    ...waiting.map(({ group }): NowRow => ({ address: group.victim_ip, vector: group.vector, pop: placeOf(group, reported).pop, isRule: false, origin: "detector", group: "needs_you" })),
+    ...refused.map(({ victim_ip, vector, pop }): NowRow => ({ address: victim_ip, vector, pop, isRule: false, origin: "detector", group: "needs_you" })),
   ]
 
   const [counts] = useSteady([countAttacks({ rows: lines, reported, sending, due })])
@@ -241,7 +245,7 @@ export function useOverview(): OverviewData {
   const titleNote = inNeed && inNeed.addresses.length > 0
     ? needWords({
       rules: needs.flatMap(({ rule }) => (rule ? [rule.state.id] : [])),
-      waiting: new Set([...waiting.flatMap(({ group, isConfirmed }) => (isConfirmed ? [attackKey(group)] : [])), ...refused.flatMap((last) => (last.outcome ? [attackKey(last)] : []))]).size,
+      waiting: new Set([...waiting.flatMap(({ group, isConfirmed }) => (isConfirmed ? [attackKey(placeOf(group, reported))] : [])), ...refused.flatMap((last) => (last.outcome ? [attackKey(last)] : []))]).size,
       without: counts.without,
       isAll: countsKnown,
     })

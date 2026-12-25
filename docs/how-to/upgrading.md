@@ -9,11 +9,9 @@ fallback for older controllers:
   `retained` as unreadable and omits per-prefix `unexported` detail lines
   under `*_export_unexported` (the top-level health status and reason still
   display).
-- The newer dashboard requires `retained: false` before a listed health entry
-  gives the current `"Not exported to any peer."` label, so it hides that label
-  against an older controller. A rule's own page can still show it from the
-  rule's own export evidence when that evidence is `observed` and not
-  `historical`; both controllers report that.
+- The newer dashboard shows a listed rule without `retained: false` as
+  `"Not exported to any peer."` with a note that this can be from an earlier
+  read. Against an older controller it says so for every listed rule.
 - Older clients ignore `retained` and treat retained warnings as current export
   failures.
 
@@ -22,8 +20,8 @@ Update other health clients to check `retained` on each `unexported` entry and
 read failed, its ownership tenure ended, the candidate inventory failed in this
 tenure, or one of its listed Established peers changed state or restarted; a
 retained warning is not a current export failure. `observed_at` now dates
-successful reads only and stays historical across ownership loss until a read
-succeeds in the new tenure. Blackhole read failures degrade health with
+successful reads only. While there are rules, it stays historical across
+ownership loss until a read succeeds in the new tenure. Blackhole read failures degrade health with
 `blackhole_export_error` even after a committed read.
 
 Reload the [alert rules](grafana.md#export-alerts) and route
@@ -42,39 +40,6 @@ reconciliation result, not the [health detail](../reference/api.md#health-detail
 status. A separate failure of either input still follows its usual thresholds.
 The recovery hold remains two reconciliation intervals or 60 seconds,
 whichever is longer.
-
-## FastNetMon vector selection after 0.31
-
-Upgrade the controller, then replace the notify script on every FastNetMon
-Community host; the native JSON endpoint needs only the controller. For the
-standard path:
-
-```bash
-sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
-```
-
-An installed old script keeps sending the old vectors. These incoming reports
-change:
-
-- A flood that FastNetMon counts only in its total, such as GRE or ESP, is now
-  `unknown` instead of the vector of whatever TCP, UDP or ICMP runs beside it.
-  The shipped `unknown_conservative` playbook then polices all traffic to the
-  victim to 1 Mbit/s. With `reports_end: true` for `fastnetmon`, that rule is
-  renewed for as long as the attack stays open, up to its automatic stop (6
-  hours by default); without it, the rule ends after 60 seconds. Check your own
-  `unknown` playbook, or add one: without it, such an attack gets no rule.
-- Small TCP ACKs beside large packets of another protocol are also `unknown`,
-  because the counters cannot tell a small ACK flood beside a large UDP download
-  from normal ACKs beside a UDP flood.
-- A mixed attack in which no protocol has half of the packets is also `unknown`.
-  On a VPN endpoint, so is a small-packet UDP flood beside large ESP or GRE
-  packets.
-- The native endpoint no longer calls an ICMP flood `syn_flood`.
-- A direct flood on a DNS, NTP or other UDP server is now `udp_flood` instead of
-  `udp_amplification` on the server's own port.
-
-[When the vector is unknown](detectors/fastnetmon.md#when-the-vector-is-unknown)
-gives the exact rule.
 
 ## Alertmanager attack labels
 
@@ -125,6 +90,39 @@ an attack opened by 0.31.0 from `labels.instance` ends when its resolved
 notification arrives. A resolve with missing labels and no
 stored firing fails validation without a retry; see the
 [API reference](../reference/api.md#alertmanager-webhook).
+
+## FastNetMon vector selection after 0.31
+
+Upgrade the controller, then replace the notify script on every FastNetMon
+Community host; the native JSON endpoint needs only the controller. For the
+standard path:
+
+```bash
+sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
+```
+
+An installed old script keeps sending the old vectors. These incoming reports
+change:
+
+- A flood that FastNetMon counts only in its total, such as GRE or ESP, is now
+  `unknown` instead of the vector of whatever TCP, UDP or ICMP runs beside it.
+  The shipped `unknown_conservative` playbook then polices all traffic to the
+  victim to 1 Mbit/s. With `reports_end: true` for `fastnetmon`, that rule is
+  renewed for as long as the attack stays open, up to its automatic stop (6
+  hours by default); without it, the rule ends after 60 seconds. Check your own
+  `unknown` playbook, or add one: without it, such an attack gets no rule.
+- Small TCP ACKs beside large packets of another protocol are also `unknown`,
+  because the counters cannot tell a small ACK flood beside a large UDP download
+  from normal ACKs beside a UDP flood.
+- A mixed attack in which no protocol has half of the packets is also `unknown`.
+  On a VPN endpoint, so is a small-packet UDP flood beside large ESP or GRE
+  packets.
+- The native endpoint no longer calls an ICMP flood `syn_flood`.
+- A direct flood on a DNS, NTP or other UDP server is now `udp_flood` instead of
+  `udp_amplification` on the server's own port.
+
+[When the vector is unknown](detectors/fastnetmon.md#when-the-vector-is-unknown)
+gives the exact rule.
 
 ## Upgrade checklist
 
