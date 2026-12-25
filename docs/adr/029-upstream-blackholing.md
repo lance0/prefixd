@@ -415,7 +415,7 @@ inventory at load and `--check`, no unleased fallback; `blackhole` stays restart
 Refuse invalid/duplicate name or marker, marker in `blackhole.large_communities`,
 missing/duplicate routers or prefixes, prefix outside inventory, or over 32 configured plus selected markers.
 
-Migration 042 adds `mitigations.upstreams JSONB` with a blackhole-only CHECK and extends
+A new migration adds `mitigations.upstreams JSONB` with a blackhole-only CHECK and extends
 `observed_rules.effect` CHECK with `covered`; no table or index. NULL is local. The row
 object holds sorted providers and stored markers, earlier large-community sets, and terminal
 warnings:
@@ -436,8 +436,8 @@ marker is on a row without that provider name. `--check` sees no database; never
 removed provider's marker, since a router may keep its policy.
 
 Config changes never rewrite rows. A provider gone from config or whose stored marker differs
-shows unknown with a warning; withdraw the whole rule to remove it. Migration 042 is one-way:
-stop all controllers, verify a backup and upgrade together. An older binary refuses schema 42;
+shows unknown with a warning; withdraw the whole rule to remove it. That migration is one-way:
+stop all controllers, verify a backup and upgrade together. An older binary refuses the new schema;
 rollback restores the backup, never an old controller on rows with providers.
 
 ### Rights, create and change
@@ -494,7 +494,7 @@ protected. Response `202`, status and rule outcome `covered`, reason `already co
 `extended`. Add `covered` to `EventOutcome`, `RuleOutcome`, attack coverage, renewal and
 lost-rule selection, unban and held-rule selection, event filters, CLI, dashboard, API
 reference, FastNetMon retry and mocks. Observing uses `ObservedEffect::Covered` with unchanged
-expiry; migration 042 extends the observed effect CHECK.
+expiry; the same migration extends the observed effect CHECK.
 
 A detector unban never withdraws or defers such a row: it answers `rule_kept` with the row in
 `kept_mitigation_ids`, third reason "rule has providers; only an operator or end stops it".
@@ -582,7 +582,7 @@ providers and one unselected peer, IPv4 and IPv6. FRR is CI; Junos is a dated ma
 | Covered ban changes no rule field (end, updated_at, hold, lease bound), does not raise `attack.unprotected`, resend duplicate FastNetMon accepts, response/outcome `covered`; observing effect `covered` passes CHECK | Remove `covered` from coverage: unprotected/retry fails; remove from CHECK: write fails |
 | Unban keeps row with `rule_kept`; ADR 045 decision stored; replay same with `reports_end` on/off | Store only kept IDs: replay differs with `reports_end` off |
 | Marker conflict with live or pending row refuses startup naming row; `--check` sees no DB; safelist withdraws; inventory/prefix loss warns and blocks change | Remove conflict check: starts; remove safelist recheck: stays; remove inventory block: change succeeds |
-| Restart/takeover repair same markers; schema 41 upgrade with live local and pending works; older binary refuses 42; every read returns providers, missing column errors | Drop history/upstreams from read: treated local; omit migration: old binary starts; remove one SELECT column: defaults local |
+| Restart/takeover repair same markers; upgrade from the previous schema with live local and pending works; older binary refuses the new schema; every read returns providers, missing column errors | Drop history/upstreams from read: treated local; omit migration: old binary starts; remove one SELECT column: defaults local |
 | Saved add failure is `202` unconfirmed; lost COMMIT is `503` unknown; never "sent" | Return `202` on commit loss or `503` when saved: both wrong |
 | Unknown beats down beats sent; missing route, failed read or old evidence is `unknown`; unselected line shown; down router does not refuse create, shows waiting | Remove precedence: shows sent; drop route/marker check: falsely sent; ignore failed read or drop unselected line: fails; refuse down router: fails |
 | One health reason when selected provider not sent; no new metric or alert; wording never "exported to provider"/"dropped" | Remove health condition: missing; add metric/alert: fails; grep forbidden wording: fails |

@@ -2386,6 +2386,11 @@ async fn reconnect_failure_names_the_cause_without_secrets() {
     // and the client closes its idle connection when it reads that GOAWAY, so
     // the first attempt reconnects and is refused.
     server.stop().await;
+    // Bound but not listening, the port refuses and no parallel test gets it.
+    let port = tokio::net::TcpSocket::new_v4().unwrap();
+    port.set_reuseaddr(true).unwrap();
+    let address = config.endpoint.strip_prefix("https://").unwrap();
+    port.bind(address.parse().unwrap()).unwrap();
     let payload = encode(&rule("192.0.2.231/32", 0)).unwrap();
     let status = speaker
         .call_with_policy("AddFlowSpec", RetryPolicy::Durable, || async {

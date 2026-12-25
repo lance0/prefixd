@@ -2349,6 +2349,41 @@ async fn script_outgoing_report_skips_building_while_reply_flood_keeps_rule() {
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert!(body["mitigation_id"].is_string(), "{body}");
     assert_eq!(repo.count_active_global().await.unwrap(), 1);
+
+    // What FastNetMon Community 1.2.10 itself said about a flood that a customer
+    // address sent: `fastnetmon-probe.sh OUT_DIR outgoing`. The other outgoing
+    // files here are made by hand.
+    let calls = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("lab/interop/fixtures/fastnetmon/probe-1.2.10-outgoing/calls");
+    let recorded = |name: &str| fs::read_to_string(calls.join(name)).unwrap();
+    let args = recorded("01-203.0.113.70-ban.args");
+    let stdin = recorded("01-203.0.113.70-ban.stdin");
+    let sent = |bps, pps| (Some(bps), Some(pps));
+    for (direction, rates) in [
+        ("outgoing", sent(14_000_000, 3625)),
+        ("incoming", (None, None)),
+    ] {
+        let args = args.replace("outgoing", direction);
+        let args: Vec<_> = args.lines().collect();
+        let [ip, given, power, action] = args[..] else {
+            panic!("four arguments, not {args:?}");
+        };
+        assert_eq!((given, action), (direction, "ban"));
+        let stdin = stdin.replace("direction: outgoing", &format!("direction: {direction}"));
+        let run = run_script_args(action, ip, given, power, &stdin, &["202"], &[]);
+        let payload = run.calls[0].payload();
+        let (_, body) = post(payload.clone()).await;
+        let row = repo
+            .find_ban_event_by_external_id("fastnetmon", payload["event_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((row.sent_bps, row.sent_pps), rates, "{direction}: {body}");
+        assert_eq!(row.vector, "udp_flood", "{direction}");
+        assert_eq!(row.customer_id.as_deref(), Some("test"), "{direction}");
+        let skipped = body["status"] == "outgoing_only";
+        assert_eq!(skipped, direction == "outgoing", "{body}");
+    }
 }
 
 /// The script's ban and unban payloads pair on a controller: the unban, sent

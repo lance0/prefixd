@@ -1,0 +1,73 @@
+FastNetMon Community probe, 2026-12-25T14:02:53Z
+base image: ghcr.io/pavel-odintsov/fastnetmon-community:1.2.10@sha256:f4fe32ed7086b8eea55489e6e97cc1a3ec7dbd42f23fa2fd963e033f6c98b481
+probe image: prefixd-fastnetmon:interop sha256:21bf5a2b94ac19a4b2ed4222f4d95ec69c9828d8cdde600e8828b5ac1df17e31
+
+$ docker run --rm --cpuset-cpus 24-31,56-63 --entrypoint bash ghcr.io/pavel-odintsov/fastnetmon-community:1.2.10@sha256:f4fe32ed7086b8eea55489e6e97cc1a3ec7dbd42f23fa2fd963e033f6c98b481 -c 'for c in curl flock jq python3 wget bash uuidgen mktemp mv awk; do printf "%s: " "$c"; command -v "$c" || echo MISSING; done'
+curl: MISSING
+flock: /usr/bin/flock
+jq: MISSING
+python3: /usr/bin/python3
+wget: /usr/bin/wget
+bash: /usr/bin/bash
+uuidgen: MISSING
+mktemp: /usr/bin/mktemp
+mv: /usr/bin/mv
+awk: /usr/bin/awk
+[exit 0]
+
+$ docker run --rm --cpuset-cpus 24-31,56-63 --entrypoint bash prefixd-fastnetmon:interop -c 'for c in curl flock jq python3 wget bash uuidgen mktemp mv awk; do printf "%s: " "$c"; command -v "$c" || echo MISSING; done; ls -d /var/lib/prefixd-fastnetmon /var/log/fastnetmon_attacks'
+curl: /usr/bin/curl
+flock: /usr/bin/flock
+jq: /usr/bin/jq
+python3: /usr/bin/python3
+wget: /usr/bin/wget
+bash: /usr/bin/bash
+uuidgen: MISSING
+mktemp: /usr/bin/mktemp
+mv: /usr/bin/mv
+awk: /usr/bin/awk
+ls: cannot access '/var/lib/prefixd-fastnetmon': No such file or directory
+/var/log/fastnetmon_attacks
+[exit 2]
+
+$ docker exec prefixd-fnm-probe-outgoing bash -c 'flock --version'
+flock from util-linux 2.39.3
+[exit 0]
+
+$ docker exec prefixd-fnm-probe-outgoing bash -c 'flock -x /tmp/l -c "touch /tmp/held; sleep 5" & until [ -e /tmp/held ]; do sleep 0.1; done; start=$(date +%s%N); flock -w 1 -x /tmp/l true; rc=$?; echo "flock -w 1 -x returned $rc after $(( ($(date +%s%N) - start) / 1000000 )) ms"; wait'
+flock -w 1 -x returned 1 after 1002 ms
+[exit 0]
+
+$ docker exec prefixd-fnm-probe-outgoing bash -c 'printf "url = \"http://127.0.0.1:9/from-stdin-config\"\n" | curl -sS -K - --connect-timeout 2'
+curl: (7) Failed to connect to 127.0.0.1 port 9 after 0 ms: Couldn't connect to server
+[exit 7]
+
+$ python3 -I lab/interop/netflow_v5.py 172.17.0.5:2055 203.0.113.70 --outgoing --seconds 45
+[exit 0]
+
+notify calls during the 45 s flood: 1
+notify calls after the flood and the timer unban: 2
+
+$ docker exec prefixd-fnm-probe-outgoing bash -c 'grep -E '\''detected attack|Call script|Skip unban|API'\'' /var/log/fastnetmon.log'
+2026-12-25 14:02:55,362 [INFO] Launch API server
+2026-12-25 14:02:55,370 [INFO] API server listening on 127.0.0.1:50052
+2026-12-25 14:02:55,385 [INFO] API we asked for banlist
+2026-12-25 14:03:01,363 [INFO] We have detected attack for 203.0.113.70 using packets per second threshold in direction unknown host group: global
+2026-12-25 14:03:02,364 [INFO] Call script for ban client: 203.0.113.70
+2026-12-25 14:03:25,362 [INFO] Skip unban operation for 203.0.113.70 because attack is still active
+2026-12-25 14:03:35,362 [INFO] Skip unban operation for 203.0.113.70 because attack is still active
+2026-12-25 14:03:45,363 [INFO] Skip unban operation for 203.0.113.70 because attack is still active
+2026-12-25 14:03:55,363 [INFO] Skip unban operation for 203.0.113.70 because attack is still active
+2026-12-25 14:04:05,363 [INFO] Call script for unban client: 203.0.113.70
+[exit 0]
+
+$ sh -c 'for f in *.args; do printf "%s: " "$f"; tr "\n" " " <"$f"; echo; done; wc -c *.stdin; md5sum *.stdin'
+01-203.0.113.70-ban.args: 203.0.113.70 outgoing 3625 ban 
+02-203.0.113.70-unban.args: 203.0.113.70 outgoing 3625 unban 
+5607 01-203.0.113.70-ban.stdin
+   0 02-203.0.113.70-unban.stdin
+5607 total
+4401a851b3df185da374d4909179657e  01-203.0.113.70-ban.stdin
+d41d8cd98f00b204e9800998ecf8427e  02-203.0.113.70-unban.stdin
+[exit 0]
+

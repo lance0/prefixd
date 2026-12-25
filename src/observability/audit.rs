@@ -412,6 +412,7 @@ impl AuditEntry {
                 "source": event.source,
                 "external_event_id": event.external_event_id,
                 "victim_ip": event.victim_ip,
+                "customer_id": event.customer_id,
                 "vector": event.vector,
                 "outcome": outcome,
                 "guardrail": guardrail,

@@ -338,6 +338,38 @@ pub struct AttackEvent {
     #[serde(skip)]
     #[sqlx(default)]
     pub attack_mode: Option<crate::config::OperationMode>,
+    /// The customer that had the address when the first report arrived (ADR
+    /// 050). Set for a ban before anything can refuse it; a resend keeps it.
+    /// Event history queries select none of these three.
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub customer_id: Option<String>,
+    /// The outgoing rates of a ban that passes `sends_attack`, whatever its
+    /// outcome. Not null means that this address sent an attack.
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub sent_bps: Option<i64>,
+    #[serde(skip)]
+    #[sqlx(default)]
+    pub sent_pps: Option<i64>,
+}
+
+/// The one-tenth test, the only place that decides whether an address sent an
+/// attack: a detector's explicit `outgoing`, with both incoming rates strictly
+/// below a tenth of the outgoing ones. A victim that answers an attack fails it.
+pub(crate) fn sends_attack(
+    direction: Option<Direction>,
+    [pps, bps]: [Option<i64>; 2],
+    [out_pps, out_bps]: [Option<i64>; 2],
+) -> bool {
+    let (Some(Direction::Outgoing), Some(pps), Some(bps), Some(out_pps), Some(out_bps)) =
+        (direction, pps, bps, out_pps, out_bps)
+    else {
+        return false;
+    };
+    (pps == 0) == (bps == 0)
+        && i128::from(pps) * 10 < i128::from(out_pps)
+        && i128::from(bps) * 10 < i128::from(out_bps)
 }
 
 /// What ingestion did with a stored event.
@@ -583,6 +615,12 @@ impl AttackEvent {
     }
 
     pub fn from_input(input: AttackEventInput) -> Self {
+        let sent = input.action != "unban"
+            && sends_attack(
+                input.direction,
+                [input.pps, input.bps],
+                [input.outgoing_pps, input.outgoing_bps],
+            );
         // Every route builds its event here, so every stored victim has one
         // spelling. An invalid value is kept for the caller's validation to refuse.
         let victim_ip = crate::domain::canonical_destination(&input.victim_ip)
@@ -633,24 +671,15 @@ impl AttackEvent {
             outcome: EventOutcomeRecord::default(),
             ban_admission_pop: None,
             attack_mode: None,
+            customer_id: None,
+            sent_bps: input.outgoing_bps.filter(|_| sent),
+            sent_pps: input.outgoing_pps.filter(|_| sent),
         }
     }
 
     /// Only for a fresh, normalized ban. Never reclassify a stored retry.
     pub(crate) fn outgoing_only(&self) -> Option<String> {
-        let report = self.raw_details.as_ref()?.get("_prefixd")?;
-        if report.get("direction")? != "outgoing" {
-            return None;
-        }
-        let (pps, bps) = (self.pps?, self.bps?);
-        let out_pps = report["outgoing_pps"].as_i64()?;
-        let out_bps = report["outgoing_bps"].as_i64()?;
-        if (pps == 0) != (bps == 0)
-            || i128::from(pps) * 10 >= i128::from(out_pps)
-            || i128::from(bps) * 10 >= i128::from(out_bps)
-        {
-            return None;
-        }
+        let (pps, bps, out_pps, out_bps) = (self.pps?, self.bps?, self.sent_pps?, self.sent_bps?);
         Some(format!(
             "incoming {pps} pps, {bps} bps; outgoing {out_pps} pps, {out_bps} bps"
         ))
