@@ -109,7 +109,7 @@ complete and is not kept current, so check the vendor's page:
 
 We publish configuration to paste only for a router we have tested:
 
-- **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([recipe receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end with prefixd](qualification/junos-end-to-end-2026-12-20.md)). Hardware is unproven. The [Juniper guide](../how-to/juniper.md) has the steps around it.
+- **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([recipe receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end with prefixd](qualification/junos-end-to-end-2026-12-20.md)). Hardware is unproven. The [Juniper guide](../how-to/juniper.md) has the steps around it. The [Junos upstream-blackhole recipe](#juniper-junos--guarded-upstream-blackhole-recipe) was tested on a virtual router running Junos 25.4R1.12 with rustbgpd 0.90.0 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-junos-2026-12-25.md)); **prefixd cannot send marked routes yet**.
 - **[FRR](#frr--guarded-upstream-blackhole-recipe):** the marked upstream-blackhole recipe for FRR 10.7.1, tested with rustbgpd 0.90.0 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)). **prefixd cannot send marked routes yet**; this is not an installable prefixd feature.
 - **[Cisco IOS XR](#cisco-ios-xr--import-checklist-no-tested-recipe)** and **[Arista EOS](#arista-eos--import-checklist-no-tested-recipe):** a checklist only, not tested.
 - **[Nokia SR OS](#nokia-sr-os--no-recipe-provided-untestable):** no recipe.
@@ -368,6 +368,209 @@ show route advertising-protocol bgp 198.51.100.50
 
 ---
 
+### Juniper Junos — Guarded Upstream-Blackhole Recipe
+
+| Detail | Value |
+| --- | --- |
+| Status | Tested with rustbgpd 0.90.0 on one virtual router running Junos 25.4R1.12 ([receipt](qualification/upstream-blackhole-junos-2026-12-25.md)); IPv4 and IPv6 unicast over one IPv4 speaker session, native IPv4/IPv6 peering to two provider receivers, an unselected eBGP peer, and a second border over iBGP with its own unselected eBGP peer |
+| Evidence | [Marked upstream-blackhole recipe receipt](qualification/upstream-blackhole-junos-2026-12-25.md), 2026-12-25. Control plane and router RIB/FIB on a virtual router only; no forwarded packets, no MX hardware, and no real provider acceptance or discard result |
+| Reference docs | [Routing policy chains](https://networkingdocs.hpe.com/documentation/us/en/software/junos/routing-policy/topics/concept/policy-routing-policies-chain-evaluation-method.html), [`community` policy options](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/statement/community-edit-policy-options.html), [`insert` configuration mode](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/command/insert.html) |
+
+> **prefixd cannot send marked routes yet.** The ADR 029 upstream slice has no
+> configuration, admission or TTL worker; the receipt injected routes directly
+> at rustbgpd. Do not install this recipe expecting a working prefixd feature.
+> It defines the Junos router side for the later implementation.
+
+One route per victim carries `65535:666`, the standard communities and one
+large-community marker per selected provider. The edge discards it locally and
+exports it only to the provider whose marker it carries, replacing all
+communities with that provider's complete list and removing every marker. A
+route without a marker falls through to `PREFIXD-IN` as a local blackhole, gets
+`no-export` and `next-hop discard`, and stays away from every eBGP peer.
+
+**Junos 25.4R1.12 behavior:** Junos does not add `no-export` automatically when
+it receives `65535:666`, so `PREFIXD-IN` adds `no-export` for unmarked local
+blackholes. A route that already carries `no-export` at import is suppressed
+before eBGP export policy runs, even when export executes `community set`.
+`PREFIXD-RTBH-IN` therefore matches marked host routes ahead of `PREFIXD-IN`,
+sets `next-hop discard`, deletes `65535:666` so mixed-vendor iBGP peers such as
+FRR do not add `no-export`, and never adds `no-export` or `no-advertise`. On
+export, `community set` replaces all standard and large communities with the
+provider's exact list. Listing multiple names in `from community [ A B ]` is
+logical OR; putting multiple members inside one `policy-options community`
+definition is logical AND and would miss single-provider routes.
+
+Replace the documentation values (`203.0.113.0/24` and `2001:db8:113::/48` are
+the authorized blocks; edge AS 64501, speaker AS 64500 at `198.51.100.1`,
+provider A AS 64502 with `{65535:666}`, provider B AS 64503 with `{64503:666}`,
+unselected peer AS 64504, iBGP border AS 64501). On the speaker, set
+`local_ipv6_nexthop` to the speaker's on-link IPv6 address so IPv6 unicast
+travels over the IPv4 speaker session.
+
+**Never bind these export policies alone as a replacement.** In Junos, BGP's
+default export action accepts every active BGP route that falls off the end of
+the last policy. Always chain each recipe policy ahead of the existing outbound
+policy (`export [ PREFIXD-RTBH-TO-PROVIDER-A OPERATOR-OUT ]`) using `set` and
+`insert ... before ...`, and confirm the existing outbound policy ends with
+`then reject`. No accept-all term belongs anywhere in the recipe.
+
+In the example below, `OPERATOR-IN`, `OPERATOR-OUT` and `OPERATOR-IBGP-OUT`
+stand for the router's existing policies (where `OPERATOR-OUT` accepts only the
+operator's exact aggregates and ends with `term reject-all then reject`), and
+`PREFIXD-IN` is the speaker import policy from the
+[guarded Junos recipe](#juniper-junos--guarded-recipe).
+
+**Step 1 — Guard every eBGP session on every border router first:**
+
+```junos
+set policy-options community PREFIXD-MARKER-A members large:64500:900:1
+set policy-options community PREFIXD-MARKER-B members large:64500:900:2
+set policy-options policy-statement PREFIXD-RTBH-GUARD-IN term reject-marked from community [ PREFIXD-MARKER-A PREFIXD-MARKER-B ]
+set policy-options policy-statement PREFIXD-RTBH-GUARD-IN term reject-marked then reject
+set policy-options policy-statement PREFIXD-RTBH-GUARD-OUT term reject-marked from community [ PREFIXD-MARKER-A PREFIXD-MARKER-B ]
+set policy-options policy-statement PREFIXD-RTBH-GUARD-OUT term reject-marked then reject
+set protocols bgp group PROVIDER-A import PREFIXD-RTBH-GUARD-IN
+insert protocols bgp group PROVIDER-A import PREFIXD-RTBH-GUARD-IN before OPERATOR-IN
+set protocols bgp group PROVIDER-A export PREFIXD-RTBH-GUARD-OUT
+insert protocols bgp group PROVIDER-A export PREFIXD-RTBH-GUARD-OUT before OPERATOR-OUT
+set protocols bgp group PROVIDER-B import PREFIXD-RTBH-GUARD-IN
+insert protocols bgp group PROVIDER-B import PREFIXD-RTBH-GUARD-IN before OPERATOR-IN
+set protocols bgp group PROVIDER-B export PREFIXD-RTBH-GUARD-OUT
+insert protocols bgp group PROVIDER-B export PREFIXD-RTBH-GUARD-OUT before OPERATOR-OUT
+set protocols bgp group UNSELECTED import PREFIXD-RTBH-GUARD-IN
+insert protocols bgp group UNSELECTED import PREFIXD-RTBH-GUARD-IN before OPERATOR-IN
+set protocols bgp group UNSELECTED export PREFIXD-RTBH-GUARD-OUT
+insert protocols bgp group UNSELECTED export PREFIXD-RTBH-GUARD-OUT before OPERATOR-OUT
+```
+
+**Step 2 — Permit each marker only toward its provider on the edge router:**
+
+```junos
+set policy-options community PREFIXD-PROVIDER-A members 65535:666
+set policy-options community PREFIXD-PROVIDER-B members 64503:666
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v4 from rib inet.0
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v4 from community PREFIXD-MARKER-A
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v4 from route-filter 203.0.113.0/24 prefix-length-range /32-/32
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v4 then community set PREFIXD-PROVIDER-A
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v4 then next-hop self
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v4 then accept
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v6 from rib inet6.0
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v6 from community PREFIXD-MARKER-A
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v6 from route-filter 2001:db8:113::/48 prefix-length-range /128-/128
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v6 then community set PREFIXD-PROVIDER-A
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v6 then next-hop self
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term allow-v6 then accept
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term reject-marked from community [ PREFIXD-MARKER-A PREFIXD-MARKER-B ]
+set policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A term reject-marked then reject
+set protocols bgp group PROVIDER-A export PREFIXD-RTBH-TO-PROVIDER-A
+insert protocols bgp group PROVIDER-A export PREFIXD-RTBH-TO-PROVIDER-A before PREFIXD-RTBH-GUARD-OUT
+delete protocols bgp group PROVIDER-A export PREFIXD-RTBH-GUARD-OUT
+```
+
+Mirror `PREFIXD-RTBH-TO-PROVIDER-A` for `PROVIDER-B` with `PREFIXD-MARKER-B` and
+`PREFIXD-PROVIDER-B`.
+
+**Step 3 — Accept marked routes without `no-export` from the speaker on the edge router:**
+
+```junos
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v4 from rib inet.0
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v4 from community [ PREFIXD-MARKER-A PREFIXD-MARKER-B ]
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v4 from route-filter 203.0.113.0/24 prefix-length-range /32-/32
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v4 then community delete PREFIXD-BLACKHOLE
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v4 then next-hop discard
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v4 then accept
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v6 from rib inet6.0
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v6 from community [ PREFIXD-MARKER-A PREFIXD-MARKER-B ]
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v6 from route-filter 2001:db8:113::/48 prefix-length-range /128-/128
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v6 then community delete PREFIXD-BLACKHOLE
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v6 then next-hop discard
+set policy-options policy-statement PREFIXD-RTBH-IN term marked-v6 then accept
+set policy-options policy-statement PREFIXD-RTBH-IN term reject-marked from community [ PREFIXD-MARKER-A PREFIXD-MARKER-B ]
+set policy-options policy-statement PREFIXD-RTBH-IN term reject-marked then reject
+set protocols bgp group PREFIXD import PREFIXD-RTBH-IN
+insert protocols bgp group PREFIXD import PREFIXD-RTBH-IN before PREFIXD-IN
+```
+
+- **Other eBGP peers:** `PREFIXD-RTBH-GUARD-OUT` sits ahead of `OPERATOR-OUT`
+  and rejects every marked route. Unmarked routes fall through to `OPERATOR-OUT`.
+- **Provider permits:** each allow term requires both the provider's marker and
+  the authorized host `route-filter`, then runs `community set` and
+  `next-hop self`. Any other marker hits `term reject-marked`.
+- **Trusted speaker import:** `PREFIXD-RTBH-IN` sits ahead of `PREFIXD-IN`.
+  Authorized marked host routes get `next-hop discard` without `no-export`;
+  marked routes outside the authorized blocks or lengths hit `term reject-marked`;
+  unmarked `65535:666` host routes fall through to `PREFIXD-IN` and receive
+  `no-export` and `next-hop discard`.
+- **Every other eBGP import, on every border router:** `PREFIXD-RTBH-GUARD-IN`
+  sits ahead of `OPERATOR-IN` and rejects any route carrying an internal marker
+  before route selection. Rejecting is fail-closed; deleting only the marker
+  values would still accept the route.
+- **iBGP to other border routers:** if outbound iBGP is filtered and step 1 is
+  installed on every border router, prepend a `PREFIXD-RTBH-IBGP-OUT` policy
+  (matching authorized marked host routes with `then next-hop self` and
+  `then accept`, followed by `term reject-marked then reject`) ahead of
+  `OPERATOR-IBGP-OUT`. Otherwise keep `PREFIXD-RTBH-GUARD-OUT` on iBGP too.
+
+**Install order.** Run `commit check` (zero warnings) and `commit confirmed 10`,
+then `commit`, after each step; prefixd cannot check router policy.
+
+1. **On every border router, install step 1 first.** Confirm `show protocols bgp`
+   lists `PREFIXD-RTBH-GUARD-IN` ahead of `OPERATOR-IN` and
+   `PREFIXD-RTBH-GUARD-OUT` ahead of `OPERATOR-OUT`. Check that a marked route
+   stays local and does not appear in `show route advertising-protocol bgp` for
+   any eBGP peer, and that a marked route from any non-speaker peer is hidden
+   with `Hidden reason: Rejected by import policy`.
+2. **On the edge router, install step 2.** Confirm `PREFIXD-RTBH-TO-PROVIDER-*`
+   sits ahead of `OPERATOR-OUT` (never alone). Confirm no route is advertised to
+   providers before step 3.
+3. **On the edge router, install step 3.** Confirm `PREFIXD-RTBH-IN` sits ahead
+   of `PREFIXD-IN`. Check the edge route has `Next hop type: Discard`, `dscd` in
+   the forwarding table, and no `no-export`, and that `advertising-protocol`
+   toward the selected provider shows only that provider's community list and no
+   large communities.
+4. **Add `blackhole.upstreams` in prefixd.** Not implemented yet, so there is no
+   step 4 to install now. When it lands, verify provider session prefix limits
+   exceed normal announcements plus `blackhole.max_active_per_pop`, and turn
+   Graceful Restart and LLGR off where allowed.
+
+**Rollback, in reverse order.** Remove router steps only after no marked route
+exists.
+
+1. Withdraw every marked route at its source and verify the edge, every border
+   router and every provider Adj-RIB-Out has none.
+2. Remove step 3: `delete protocols bgp group PREFIXD import PREFIXD-RTBH-IN`
+   and `delete policy-options policy-statement PREFIXD-RTBH-IN`. `PREFIXD-IN`
+   keeps handling FlowSpec and local blackholes.
+3. Remove step 2: re-insert `PREFIXD-RTBH-GUARD-OUT` ahead of
+   `PREFIXD-RTBH-TO-PROVIDER-*`, delete `PREFIXD-RTBH-TO-PROVIDER-*` from the
+   provider groups and `policy-options`, and delete `PREFIXD-PROVIDER-*`.
+4. Remove step 1 last: delete `PREFIXD-RTBH-GUARD-IN`, `PREFIXD-RTBH-GUARD-OUT`
+   and `PREFIXD-RTBH-IBGP-OUT` from each group and `policy-options`, then delete
+   `PREFIXD-MARKER-*`. Run `commit check` and `commit`, and confirm
+   `show configuration | display set | match "PREFIXD-RTBH|PREFIXD-MARKER|PREFIXD-PROVIDER"`
+   prints nothing.
+
+**Verify on Junos:**
+
+```junos
+show route table inet.0 203.0.113.50/32 exact extensive
+show route table inet6.0 2001:db8:113::50/128 exact extensive
+show route forwarding-table destination 203.0.113.50/32
+show route forwarding-table destination 2001:db8:113::50/128
+show route advertising-protocol bgp 198.51.100.6 203.0.113.50/32 exact extensive
+show route advertising-protocol bgp 2001:db8:11::2 2001:db8:113::50/128 exact extensive
+show route table inet.0 203.0.113.71/32 hidden extensive
+```
+
+In `show route ... extensive`, inspect the active `*BGP` section for
+`Next hop type: Discard`, no `no-export`, and the expected `large:` marker; the
+`TSI:` header above `*BGP` shows per-group advertised communities. Confirm
+`dscd` in the forwarding table, confirm `advertising-protocol` toward every
+unselected eBGP peer prints nothing, and confirm refused peer or speaker routes
+show `Hidden reason: Rejected by import policy`.
+
+---
+
 ### Arista EOS — Import Checklist (No Tested Recipe)
 
 We have not tested an EOS import policy, so there is no configuration to paste here.
@@ -431,8 +634,8 @@ Send us a dated receipt from your router and we will add a tested recipe; see
 > **prefixd cannot send marked routes yet.** The ADR 029 upstream slice has no
 > configuration, admission or TTL worker; the receipt injected routes directly
 > at rustbgpd with `rbgp`. Do not install this recipe expecting a working prefixd
-> feature. It defines the router side for the later implementation; Junos is a
-> separate later part.
+> feature. It defines the router side for the later implementation; see also the
+> [Junos upstream-blackhole recipe](#juniper-junos--guarded-upstream-blackhole-recipe).
 
 One route per victim carries `65535:666`, the standard communities and one
 large-community marker per selected provider. The edge drops it locally and
