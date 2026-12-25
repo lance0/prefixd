@@ -571,7 +571,9 @@ async fn process_alertmanager_alert(
         .ok_or_else(|| {
             AlertError::validation("startsAt is required and must be an RFC3339 timestamp")
         })?;
-    // Alertmanager v4 preserves startsAt (so endsAt from resolve_timeout or a second Prometheus can overtake a newer firing); Grafana v1 may shift startsAt or differ across HA peers.
+    // Alertmanager keeps startsAt, and its endsAt (resolve_timeout, a second
+    // Prometheus) can lie after a newer firing. Grafana can shift startsAt, or
+    // it differs between instances.
     let end_at = if grafana_v1 {
         let ends_at = alert
             .ends_at
