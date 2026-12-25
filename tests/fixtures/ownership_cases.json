@@ -33,10 +33,21 @@
     "service_id": null
   },
   {
-    "name": "longest IPv6 prefix wins with either customer first",
+    "name": "longest IPv6 prefix wins with the broad customer first",
     "customers": [
       { "customer_id": "broad", "name": "Broad", "prefixes": ["2001:db8::/32"], "services": [] },
       { "customer_id": "narrow", "name": "Narrow", "prefixes": ["2001:db8:8000::/48"], "services": [] }
+    ],
+    "query": "2001:db8:8000::1",
+    "kind": "one",
+    "customer_id": "narrow",
+    "service_id": null
+  },
+  {
+    "name": "longest IPv6 prefix wins with the narrow customer first",
+    "customers": [
+      { "customer_id": "narrow", "name": "Narrow", "prefixes": ["2001:db8:8000::/48"], "services": [] },
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["2001:db8::/32"], "services": [] }
     ],
     "query": "2001:db8:8000::1",
     "kind": "one",

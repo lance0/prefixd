@@ -1,10 +1,12 @@
+// @vitest-environment node
+
+import { readFileSync } from "node:fs"
 import { describe, expect, it } from "vitest"
 import type { ConfigCustomer } from "@/lib/api"
 import { containsNetwork, overlap, parseNetwork, type Network } from "@/lib/destination"
 import { ownerOf, ownershipOf } from "@/lib/ownership"
 import { effectsOf, protectionOf } from "@/lib/safelist"
 import { at, customer, entry, rule, service } from "./support/inventory"
-import sharedCases from "../../tests/fixtures/ownership_cases.json"
 
 function net(text: string): Network {
   const network = parseNetwork(text)
@@ -85,7 +87,7 @@ describe("shared table of ownership cases", () => {
     owner_ids?: string[]
   }
 
-  const cases: SharedCase[] = sharedCases
+  const cases = JSON.parse(readFileSync(new URL("../../tests/fixtures/ownership_cases.json", import.meta.url), "utf8")) as SharedCase[]
 
   for (const test of cases) {
     it(test.name, () => {
