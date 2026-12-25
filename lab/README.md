@@ -20,10 +20,11 @@ prefixd ── loopback gRPC ── speaker (AS 65010, 10.0.0.1) ── eBGP ─
 | GoBGP | `interop/frr-gobgp.clab.yml` | `jauderho/gobgp` digest that CI pins as 4.10.0 |
 
 CI runs `flowspec` and `amplification` with both speakers, plus `blackhole` with
-rustbgpd. Each job keeps the existing 30-minute timeout and
-uploads any generated receipt even after failure. Artifact names include the
-scenario, speaker and workflow attempt; failed scenarios are not retried by the
-lab runner. The jobs retain the existing path filters and nightly schedule.
+rustbgpd. A separate RTBH job runs the upstream-blackhole recipe scenario with
+rustbgpd and no prefixd image. Each job keeps its timeout and uploads any
+generated receipt even after failure. Artifact names include the scenario,
+speaker and workflow attempt; failed scenarios are not retried by the lab
+runner. The jobs retain the existing path filters and nightly schedule.
 
 Both speakers negotiate IPv4 and IPv6 FlowSpec with FRR; rustbgpd also
 negotiates IPv4 and IPv6 unicast for the blackhole scenario below. After each step,
@@ -213,6 +214,59 @@ events. `interop/fastnetmon-probe.sh OUT_DIR` answers the FastNetMon lab checks
 in a single recording container. The
 [tested versions](../docs/how-to/detectors/fastnetmon.md#tested-versions) link the
 dated records of both.
+
+### Upstream-blackhole recipe scenario (rustbgpd)
+
+`just interop-frr-rtbh` runs `run-frr.sh rustbgpd rtbh`, which qualifies the
+FRR router recipe in the
+[ADR 029 amendment](../docs/adr/029-upstream-blackholing.md#amendment-2026-12-25-edge-router-first-and-selected-providers).
+**prefixd cannot send marked routes yet:** the topologies and driver inject
+routes directly at rustbgpd with `rbgp`; no prefixd controller, database or
+`prefixd:interop` image is involved. The topology,
+`interop/rtbh-frr.clab.yml`, has a rustbgpd speaker (AS 64500), one FRR edge
+router (AS 64501), two FRR provider receivers (AS 64502 keeping `65535:666`
+and AS 64503 replacing it with `64503:666`), one unselected eBGP peer, and a
+second border router (AS 64501) over iBGP with its own unselected eBGP peer.
+IPv4 and IPv6 unicast travel over IPv4 transport on every session. Configs are
+in `interop/configs/rtbh/`.
+
+`interop/rtbh_frr.py` installs the edge and border policy in the ADR install
+order, starting from a router without any recipe bindings. It checks the edge
+router's BGP table, zebra RIB and kernel FIB for discard, inspects each
+provider's raw `received-routes` (wire communities before its own import
+policy) and stored JSON, and checks edge `advertised-routes` plus every
+receiver's JSON. Every "must not arrive" assertion follows a fresh unmarked
+control route that reached that receiver; edge-local absence follows a fresh
+speaker route. The 18 steps cover:
+
+1. Baseline with no recipe: marked routes stay local through FRR's automatic
+   `no-export`; control routes reach every receiver.
+2. Negative control: skipping step 1 (binding only the edge import/discard
+   term) leaks marked routes to unselected and provider eBGP peers.
+3. Install order: reject marked routes toward every eBGP peer on the edge and
+   border2; permit each marker toward its provider ahead of the generic reject;
+   accept marked routes without `no-export` and discard locally.
+4. Negative controls: dropping the provider B marker match, removing the import
+   community removal, adding `no-export` on marked import, removing the edge
+   unselected reject, and removing the border2 reject each leak or block
+   delivery as expected.
+5. Marker isolation: provider A only, provider B only, both markers, and local
+   unmarked blackholes staying local. Removing the local `no-export` leaks the
+   local blackhole to providers.
+6. Append and replace: adding marker B keeps provider A's route and reaches B;
+   replacing with marker B loses A.
+7. Withdrawal and a 3 s expiry stand-in as the speaker withdrawal; both remove
+   the route from the edge and both providers.
+8. Remove `local_ipv6_nexthop` from the speaker config and restart: IPv6 stops
+   arriving while IPv4 over the same session and edge-originated IPv6 export
+   continue; restoring it returns IPv6 delivery.
+
+The receipt lands in `target/interop/frr-rustbgpd-rtbh-<UTC stamp>/` with
+`receipt.json`, `summary.md`, `commands.log`, raw JSON under `frr/` and logs.
+The dated [FRR upstream recipe receipt](../docs/reference/qualification/upstream-blackhole-frr-2026-12-25.md)
+records the results. It is control-plane and kernel FIB evidence only; no
+packets are forwarded, no provider acceptance is claimed, and the expiry step
+is not a product TTL worker.
 
 ## Juniper lab (vJunos-router, rustbgpd)
 

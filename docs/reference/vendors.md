@@ -110,6 +110,7 @@ complete and is not kept current, so check the vendor's page:
 We publish configuration to paste only for a router we have tested:
 
 - **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([recipe receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end with prefixd](qualification/junos-end-to-end-2026-12-20.md)). Hardware is unproven. The [Juniper guide](../how-to/juniper.md) has the steps around it.
+- **[FRR](#frr--guarded-upstream-blackhole-recipe):** the marked upstream-blackhole recipe for FRR 10.7.1, tested with rustbgpd 0.90.0 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)). **prefixd cannot send marked routes yet**; this is not an installable prefixd feature.
 - **[Cisco IOS XR](#cisco-ios-xr--import-checklist-no-tested-recipe)** and **[Arista EOS](#arista-eos--import-checklist-no-tested-recipe):** a checklist only, not tested.
 - **[Nokia SR OS](#nokia-sr-os--no-recipe-provided-untestable):** no recipe.
 
@@ -419,6 +420,257 @@ Send us a dated receipt from your router and we will add a tested recipe; see
 
 ---
 
+### FRR — Guarded Upstream-Blackhole Recipe
+
+| Detail | Value |
+| --- | --- |
+| Status | Recipe tested with rustbgpd 0.90.0 and FRR 10.7.1 in an isolated lab ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)). IPv4 and IPv6 unicast over IPv4 transport, edge router, two provider receivers, unselected eBGP peer, and a second border router over iBGP with its own unselected eBGP peer |
+| Evidence | [Marked upstream-blackhole recipe receipt](qualification/upstream-blackhole-frr-2026-12-25.md), 2026-12-25. Control-plane, zebra RIB and container kernel FIB only; no packet forwarding, provider acceptance or provider discard result |
+| Exact lab files | [`lab/interop/configs/rtbh/`](../../lab/interop/configs/rtbh/) and [`lab/interop/rtbh_frr.py`](../../lab/interop/rtbh_frr.py); run with `just interop-frr-rtbh` |
+
+> **prefixd cannot send marked routes yet.** The ADR 029 upstream slice has no
+> configuration, admission or TTL worker. The receipt drove routes directly at
+> rustbgpd with `rbgp`. Do not install this recipe expecting a working prefixd
+> feature. It defines the router side that the later upstream implementation
+> will rely on; Junos is a separate later part.
+
+The recipe uses one route per victim with `65535:666`, the standard communities
+and one **large-community marker per selected provider**. The edge router drops
+the route locally and exports it only to the provider whose marker it carries,
+replacing every standard community and removing the markers. A route without a
+marker is a local blackhole: it keeps `65535:666`, so FRR adds `no-export` and
+keeps it away from every eBGP peer.
+
+**FRR 10.7.1 behavior that shapes the recipe:** FRR adds `no-export` itself,
+after the input route-map, whenever the received communities still contain
+`65535:666`; the export NO_EXPORT check runs before the output route-map. An
+import policy therefore cannot delete the added `no-export`, and an export map
+that replaces communities cannot rescue it. The marked-route import term removes
+`65535:666` with `set community none` before FRR's check, so no `no-export` is
+added and the route can reach its provider. Do not add `no-export` or
+`no-advertise` on that term: delivery stops even if the export map strips it.
+Never disable RFC 1997 interpretation globally to work around this.
+
+Replace the documentation values: edge AS 64501, speaker AS 64500 at
+198.51.100.1, provider A AS 64502 at 198.51.100.6 with complete community list
+`{65535:666}`, provider B AS 64503 at 198.51.100.10 with its complete list
+`{64503:666}`, edge unselected eBGP peer AS 64504 at 198.51.100.14, second
+border AS 64501 at 198.51.100.18 over iBGP, and its unselected eBGP peer AS
+64505 at 198.51.100.22. Customer space is `203.0.113.0/24` and
+`2001:db8:113::/48`. Use your agreed provider prefixes and probe the exact
+session behavior you need; the tested lab sets `no bgp ebgp-requires-policy`
+and uses static `blackhole` next hops for discard.
+
+**Edge router policy** (bind `RTBH-IN-V4`/`RTBH-IN-V6` inbound from the speaker,
+`RTBH-TO-PROVIDER-A`/`-B` outbound to each provider, and `RTBH-REJECT-MARKED`
+outbound to every other eBGP peer):
+
+```frr
+ip route 192.0.2.1/32 blackhole
+ipv6 route 2001:db8:ffff::1/128 blackhole
+
+ip prefix-list PREFIXD-HOST-V4 permit 203.0.113.0/24 ge 32 le 32
+ipv6 prefix-list PREFIXD-HOST-V6 permit 2001:db8:113::/48 ge 128 le 128
+
+bgp community-list standard BLACKHOLE permit 65535:666
+bgp large-community-list standard MARKER-A permit 64500:900:1
+bgp large-community-list standard MARKER-B permit 64500:900:2
+bgp large-community-list standard MARKERS permit 64500:900:1
+bgp large-community-list standard MARKERS permit 64500:900:2
+
+! Step 3: marked routes lose 65535:666 before FRR can add no-export, keep
+! the marker for egress policy, and discard through the static route.
+route-map RTBH-IN-V4 permit 10
+ match large-community MARKERS
+ match ip address prefix-list PREFIXD-HOST-V4
+ set community none
+ set ip next-hop 192.0.2.1
+exit
+! Unmarked local blackholes keep BLACKHOLE; FRR adds no-export and keeps
+! them local.
+route-map RTBH-IN-V4 permit 20
+ match community BLACKHOLE
+ match ip address prefix-list PREFIXD-HOST-V4
+ set ip next-hop 192.0.2.1
+exit
+route-map RTBH-IN-V6 permit 10
+ match large-community MARKERS
+ match ipv6 address prefix-list PREFIXD-HOST-V6
+ set community none
+ set ipv6 next-hop global 2001:db8:ffff::1
+exit
+route-map RTBH-IN-V6 permit 20
+ match community BLACKHOLE
+ match ipv6 address prefix-list PREFIXD-HOST-V6
+ set ipv6 next-hop global 2001:db8:ffff::1
+exit
+
+! Step 2: replace all standard communities with the provider's complete list
+! and remove the internal markers. FRR eBGP next hop self is the default.
+route-map RTBH-TO-PROVIDER-A permit 10
+ match large-community MARKER-A
+ set community 65535:666
+ set large-community none
+exit
+route-map RTBH-TO-PROVIDER-A deny 20
+ match large-community MARKERS
+exit
+route-map RTBH-TO-PROVIDER-A permit 30
+exit
+route-map RTBH-TO-PROVIDER-B permit 10
+ match large-community MARKER-B
+ set community 64503:666
+ set large-community none
+exit
+route-map RTBH-TO-PROVIDER-B deny 20
+ match large-community MARKERS
+exit
+route-map RTBH-TO-PROVIDER-B permit 30
+exit
+
+! Step 1: generic marked-route reject for every eBGP peer that has no
+! provider marker permit ahead of it. Normal routes keep being exported;
+! local blackholes are stopped first by their automatic no-export.
+route-map RTBH-REJECT-MARKED deny 10
+ match large-community MARKERS
+exit
+route-map RTBH-REJECT-MARKED permit 20
+exit
+
+router bgp 64501
+ bgp router-id 198.51.100.2
+ no bgp default ipv4-unicast
+ neighbor 198.51.100.1 remote-as 64500
+ neighbor 198.51.100.6 remote-as 64502
+ neighbor 198.51.100.10 remote-as 64503
+ neighbor 198.51.100.14 remote-as 64504
+ neighbor 198.51.100.18 remote-as 64501
+ address-family ipv4 unicast
+  neighbor 198.51.100.1 activate
+  neighbor 198.51.100.1 route-map RTBH-IN-V4 in
+  neighbor 198.51.100.1 route-map RTBH-REJECT-MARKED out
+  neighbor 198.51.100.6 activate
+  neighbor 198.51.100.6 route-map RTBH-TO-PROVIDER-A out
+  neighbor 198.51.100.10 activate
+  neighbor 198.51.100.10 route-map RTBH-TO-PROVIDER-B out
+  neighbor 198.51.100.14 activate
+  neighbor 198.51.100.14 route-map RTBH-REJECT-MARKED out
+  neighbor 198.51.100.18 activate
+  neighbor 198.51.100.18 next-hop-self
+ exit-address-family
+ address-family ipv6 unicast
+  neighbor 198.51.100.1 activate
+  neighbor 198.51.100.1 route-map RTBH-IN-V6 in
+  neighbor 198.51.100.1 route-map RTBH-REJECT-MARKED out
+  neighbor 198.51.100.6 activate
+  neighbor 198.51.100.6 route-map RTBH-TO-PROVIDER-A out
+  neighbor 198.51.100.10 activate
+  neighbor 198.51.100.10 route-map RTBH-TO-PROVIDER-B out
+  neighbor 198.51.100.14 activate
+  neighbor 198.51.100.14 route-map RTBH-REJECT-MARKED out
+  neighbor 198.51.100.18 activate
+  neighbor 198.51.100.18 next-hop-self
+ exit-address-family
+exit
+```
+
+The edge needs `neighbor <border> next-hop-self` in **both** address families
+for the iBGP border: with IPv6 over IPv4 transport the iBGP route otherwise
+keeps the edge's static discard next hop, which the border does not resolve.
+The speaker needs `local_ipv6_nexthop` set when IPv6 is advertised over an IPv4
+eBGP session; without it IPv6 routes are silently withheld.
+
+**Second border router (iBGP with the edge, its own eBGP peer):** every border
+router that can learn a marked route, over eBGP or iBGP, needs the export guard.
+Only the edge needs the discard/import policy and the provider permits.
+
+```frr
+bgp large-community-list standard MARKERS permit 64500:900:1
+bgp large-community-list standard MARKERS permit 64500:900:2
+
+route-map RTBH-REJECT-MARKED deny 10
+ match large-community MARKERS
+exit
+route-map RTBH-REJECT-MARKED permit 20
+exit
+
+router bgp 64501
+ bgp router-id 198.51.100.18
+ no bgp default ipv4-unicast
+ neighbor 198.51.100.17 remote-as 64501
+ neighbor 198.51.100.22 remote-as 64505
+ address-family ipv4 unicast
+  neighbor 198.51.100.17 activate
+  neighbor 198.51.100.22 activate
+  neighbor 198.51.100.22 route-map RTBH-REJECT-MARKED out
+ exit-address-family
+ address-family ipv6 unicast
+  neighbor 198.51.100.17 activate
+  neighbor 198.51.100.22 activate
+  neighbor 198.51.100.22 route-map RTBH-REJECT-MARKED out
+ exit-address-family
+exit
+```
+
+**Install order.** Install and check each step before the next; a
+half-installed recipe can pass a marked route to a network nobody chose.
+prefixd cannot check any of this.
+
+1. **Reject marked routes toward every eBGP peer, on every border router
+   first.** Bind `RTBH-REJECT-MARKED out` on every eBGP neighbor, including
+   each provider peer before step 2 adds its marker permit. Check that no
+   unselected peer or ordinary peer receives a marked route.
+2. **Permit each marker only toward its provider, on the edge router, ahead
+   of the generic reject.** Bind `RTBH-TO-PROVIDER-A` and
+   `RTBH-TO-PROVIDER-B` (or your own profile maps). Each term matches one
+   marker, replaces all standard communities with that provider's complete
+   list (including `65535:666` only when the provider wants it), removes every
+   large-community marker with `set large-community none`, and leaves no
+   `no-export` or `no-advertise`. Check each provider's received route and
+   `advertised-routes`: only its own list, no marker.
+3. **Accept marked routes without `no-export` and discard locally, on the edge
+   router.** Bind `RTBH-IN-V4`/`RTBH-IN-V6` from the speaker. Match the marker
+   and host prefix before the unmarked local blackhole term; `set community
+   none` removes `65535:666` before FRR's automatic `no-export`; set the static
+   discard next hop. Check the edge BGP table has no `no-export`, zebra and the
+   kernel show a blackhole route, and no marked route reaches an unselected
+   peer. Keep `no-export` on unmarked local blackholes.
+4. **Add `blackhole.upstreams` in prefixd.** This is not implemented yet:
+   prefixd cannot send marked routes, so there is no step 4 to install now.
+   When the upstream implementation lands, the operator must also check that
+   provider session prefix limits exceed normal announcements plus
+   `blackhole.max_active_per_pop`, and turn Graceful Restart and LLGR off where
+   the provider permits it. Provider acceptance, discard and stale retention
+   are not proven by this recipe or by prefixd.
+
+**Rollback, in reverse order.** prefixd config is not available yet; ensure no
+marked route exists while removing the router steps.
+
+1. Withdraw every marked route at its source (when prefixd can send them,
+   withdraw the rule; in the lab, delete the injected route with `rbgp rib
+   delete`). Verify the edge, every border router and every provider Adj-RIB-Out
+   has no marked route.
+2. Remove the edge marked-route import/discard bindings and terms (step 3).
+   Keep the ordinary local `BLACKHOLE` term if that recipe remains in use.
+3. Remove the provider marker permit terms or revert those eBGP neighbors to
+   the generic marked-route reject (step 2).
+4. Remove the `RTBH-REJECT-MARKED` export guards (step 1) last, after no marked
+   route exists anywhere. If a marked route was still exported when a guard was
+   removed, withdraw that prefix at the router that learned it and check the
+   providers.
+
+**Verify on FRR:** `show bgp ipv4 unicast <victim>/32 json` and the IPv6
+equivalent on the edge, each provider and an unselected peer;
+`show bgp ipv4 unicast neighbors <provider> advertised-routes <victim>/32 json`;
+`show bgp ipv4 unicast neighbors <speaker> received-routes <victim>/32 json`
+for the wire communities before receiver policy; `show ip route <victim> json`
+or `show ipv6 route <victim> json`; and `ip -j route show exact <victim>` in
+the router namespace. A receiver FRR that accepts `65535:666` adds `no-export`
+itself after import; compare its raw received-routes view or its import policy
+to tell that apart from a wire `no-export`.
+
+---
+
 ### Nokia SR OS — No Recipe Provided (Untestable)
 
 No SR OS import recipe is shipped here because this project cannot test SR OS (testing requires a licensed Nokia SR-SIM image). See [Nokia SR OS — Expected (untested)](#nokia-sr-os--expected-untested) below. Nokia SR Linux does not support BGP FlowSpec ([Nokia SR Linux — Not supported](#nokia-sr-linux--not-supported)).
@@ -505,6 +757,11 @@ The [RPKI blackhole receipt](qualification/blackhole-rpki-frr-2026-10-20.md)
 repeats it on rustbgpd 0.79.0 with an RTR cache: a ban passes the speaker's
 Invalid export filter, FRR rates it Invalid, and an FRR Invalid filter drops
 it unless BLACKHOLE is matched first.
+The [upstream-blackhole recipe receipt](qualification/upstream-blackhole-frr-2026-12-25.md)
+qualifies the [guarded FRR upstream recipe](#frr--guarded-upstream-blackhole-recipe)
+with routes injected directly at rustbgpd 0.90.0. It covers IPv4 and IPv6 over
+IPv4 transport, provider marker isolation, an iBGP second border, withdrawal
+and a simulated expiry; prefixd cannot send marked routes yet.
 
 Amplification rules ([ADR 028](../adr/028-amplification-matches.md)) have a
 separate [FRR amplification receipt](qualification/amplification-frr-2026-10-19.md):

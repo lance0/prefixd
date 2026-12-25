@@ -755,6 +755,7 @@ Do not use accept-all FlowSpec import policies in production. Every receiving ro
 We publish configuration to paste only for a router we have tested. See [Router Import Recipes](../reference/vendors.md#router-import-recipes):
 
 - [Juniper Junos](../reference/vendors.md#juniper-junos--guarded-recipe) — step-by-step [Juniper guide](juniper.md), and a guarded recipe tested on a virtual router with prefixd 0.30.0 and rustbgpd 0.88.0 ([receipt](../reference/qualification/junos-end-to-end-2026-12-20.md); hardware unproven; historical GoBGP-only report in [Tested Environments](../reference/vendors.md#juniper--reported-gobgp-lab))
+- [FRR upstream blackhole recipe](../reference/vendors.md#frr--guarded-upstream-blackhole-recipe) — guarded edge and border router recipe tested with rustbgpd 0.90.0 and routes injected directly at the speaker ([receipt](../reference/qualification/upstream-blackhole-frr-2026-12-25.md)). **prefixd cannot send marked routes yet**; do not install it expecting a working feature
 - [Cisco IOS XR](../reference/vendors.md#cisco-ios-xr--import-checklist-no-tested-recipe) — checklist only, not tested
 - [Arista EOS](../reference/vendors.md#arista-eos--import-checklist-no-tested-recipe) — checklist only, not tested
 - [Nokia SR OS](../reference/vendors.md#nokia-sr-os--no-recipe-provided-untestable) — no recipe provided (untestable without SR-SIM); SR Linux does not support FlowSpec
