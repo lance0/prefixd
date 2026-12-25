@@ -503,6 +503,19 @@ prefixd-browser = "operator"
                         log = log.replace(secret, "[redacted]")
                     print(log, file=sys.stderr)
                     raise AssertionError("the wall does not say what the controller holds open")
+            stage = "pause and resume automation"
+            automation = stack.process(
+                "automation",
+                ["bun", "scripts/smoke-automation.ts"],
+                ROOT / "frontend",
+                {**browser_env, "PREFIXD_SMOKE_ADMIN": "browser-layout"},
+            )
+            if automation.wait(timeout=120) != 0:
+                log = (stack.logs / "automation.log").read_text()
+                for secret in stack.secrets:
+                    log = log.replace(secret, "[redacted]")
+                print(log, file=sys.stderr)
+                raise AssertionError("automation could not be paused and resumed in the browser")
         receipt["status"] = "passed"
     except (Exception, KeyboardInterrupt) as error:
         receipt.update(failed_stage=stage, error_type=type(error).__name__)

@@ -1,6 +1,6 @@
 "use client"
 
-import { useId, useRef, useState, type ReactNode, type RefObject } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react"
 import {
   AlertDialog,
   AlertDialogCancel,
@@ -27,15 +27,20 @@ interface WithdrawConfirmDialogProps {
   onClose: () => void
   title: string
   description: ReactNode
+  reasonLabel?: string
   reasonPlaceholder: string
   reasonReadOnly?: boolean
   submitLabel?: string
+  /** On the button while the request runs. */
+  busyLabel?: string
+  /** False for what takes no protection away. */
+  destructive?: boolean
   /** Leaves everything as it is. */
   keepLabel?: string
   pendingStatus: string
   /** Disable submission while the current state is unknown and a fresh read is required. */
   confirmDisabled?: boolean
-  /** Sends the withdrawal. Resolve true when it completed and the dialog should close. */
+  /** Sends the request. Resolve true when it completed and the dialog should close. */
   onConfirm: (reason: string) => Promise<boolean>
   error?: string | null
   errorDetail?: string
@@ -50,15 +55,16 @@ interface WithdrawConfirmDialogProps {
 const MAX_REASON_BYTES = 1024
 const encoder = new TextEncoder()
 
-/** The one withdrawal confirmation: a request in flight cannot be repeated or dismissed. */
+/** The one confirmation with a reason, for withdrawals and for automation: a request in flight cannot be repeated or dismissed. */
 export function WithdrawConfirmDialog({
-  open, onClose, title, description, reasonPlaceholder, submitLabel = "Withdraw rule", keepLabel = "Keep rule", pendingStatus,
-  confirmDisabled, onConfirm, reasonReadOnly, error, errorDetail, trigger, fallback, children,
+  open, onClose, title, description, reasonLabel = "Withdrawal reason", reasonPlaceholder, submitLabel = "Withdraw rule", busyLabel = "Withdrawing…",
+  destructive = true, keepLabel = "Keep rule", pendingStatus, confirmDisabled, onConfirm, reasonReadOnly, error, errorDetail, trigger, fallback, children,
 }: WithdrawConfirmDialogProps) {
   const reasonId = useId()
   const [reason, setReason] = useState("")
   const [busy, setBusy] = useState(false)
   const reasonInput = useRef<HTMLInputElement>(null)
+  const submitButton = useRef<HTMLButtonElement>(null)
   const inFlight = useRef(false)
   const completed = useRef(false)
   // Count what is sent: the trimmed reason.
@@ -67,6 +73,13 @@ export function WithdrawConfirmDialog({
 
   // A parent can close a completed batch without calling the dialog's close handler.
   if (!open && reason) setReason("")
+
+  const isBlocked = open && !busy && confirmDisabled === true
+
+  // A button that can no longer be used loses the focus, and a keyboard would be outside of the dialog.
+  useEffect(() => {
+    if (isBlocked && document.activeElement === submitButton.current) reasonInput.current?.focus()
+  }, [isBlocked])
 
   const confirm = async () => {
     const trimmed = reason.trim()
@@ -113,7 +126,7 @@ export function WithdrawConfirmDialog({
           <AlertDialogDescription render={<div className="grid gap-4" />}>{description}</AlertDialogDescription>
         </AlertDialogHeader>
         <div>
-          <Label htmlFor={reasonId}>Withdrawal reason</Label>
+          <Label htmlFor={reasonId}>{reasonLabel}</Label>
           <Input
             ref={reasonInput}
             id={reasonId}
@@ -142,8 +155,8 @@ export function WithdrawConfirmDialog({
         <AlertDialogFooter>
           <AlertDialogCancel disabled={busy}>{keepLabel}</AlertDialogCancel>
           {/* Keeps the focus while the request runs. */}
-          <Button type="button" variant="destructive" focusableWhenDisabled={busy} onClick={confirm} disabled={busy || confirmDisabled || !reason.trim() || overLimit}>
-            {busy ? "Withdrawing…" : submitLabel}
+          <Button ref={submitButton} type="button" variant={destructive ? "destructive" : "default"} focusableWhenDisabled={busy} onClick={confirm} disabled={busy || confirmDisabled || !reason.trim() || overLimit}>
+            {busy ? busyLabel : submitLabel}
           </Button>
         </AlertDialogFooter>
       </AlertDialogContent>
