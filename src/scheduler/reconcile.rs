@@ -1261,7 +1261,7 @@ impl ReconciliationLoop {
     }
 
     #[cfg(test)]
-    async fn sync_announcements(&self) -> anyhow::Result<()> {
+    pub(crate) async fn sync_announcements(&self) -> anyhow::Result<()> {
         let turn = self.fence.begin_turn()?;
         self.sync_announcements_with(&turn, false, &mut false, &mut None, None)
             .await

@@ -182,7 +182,7 @@ function OwnerAnswer({ isOld, text, asked, owner, onSelect }: { isOld: boolean; 
             <>
               {owner.service ? <>Service {owner.service.name}{owner.asset?.role ? `, listed as ${owner.asset.role}` : ""}.</> : isHost ? "No service lists it." : "Services have single addresses, so a network has none."}
               {owner.prefix ? <> It is in <span className="font-mono text-[0.8125rem] inline-block wrap-anywhere">{owner.prefix}</span>.</> : " No prefix of the customer has it, only the service."}
-              {owner.others.length > 0 ? <> {owner.others.map(({ name }) => name).join(", ")} {owner.others.length === 1 ? "has" : "have"} a prefix with it too, but {owner.service ? "the one with the service" : "the first one in the file"} counts.</> : null}
+              {owner.others.length > 0 ? <> {owner.others.map(({ name }) => name).join(", ")} {owner.others.length === 1 ? "has" : "have"} a prefix with it too, but {owner.service ? "the one with the service" : "the longest prefix"} counts.</> : null}
             </>
           )}
         />

@@ -1220,6 +1220,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reload_refuses_duplicate_inventory_owners_and_keeps_running_inventory() {
+        let (dir, state) = reload_state();
+        std::fs::write(
+            dir.path().join("inventory.yaml"),
+            "customers:\n  - {customer_id: a, name: A, prefixes: [203.0.113.0/24]}\n  - {customer_id: b, name: B, prefixes: [203.0.113.0/24]}\n",
+        )
+        .unwrap();
+        let error = state.reload_config().await.unwrap_err();
+        match &error {
+            crate::ReloadError::Invalid { file, detail } => {
+                assert_eq!(*file, "inventory.yaml");
+                assert!(detail.contains("203.0.113.0/24"), "{detail}");
+                assert!(detail.contains('a') && detail.contains('b'), "{detail}");
+            }
+            other => panic!("expected invalid inventory, got {other}"),
+        }
+        assert!(state.inventory.read().await.customers.is_empty());
+    }
+
+    #[tokio::test]
     async fn stale_running_revision_is_refused_even_when_the_file_matches() {
         let (_dir, state) = reload_state();
         let path = state.alerting_path();
