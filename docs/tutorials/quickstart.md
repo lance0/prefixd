@@ -358,9 +358,10 @@ The rehearsal works the same way, on a fresh stack only: edit
 Use `--profile gobgp` and `prefixd-gobgp` wherever the rustbgpd commands above
 name `--profile rustbgpd` and `prefixd-rustbgpd`.
 
-The controller shares GoBGP's network namespace; management listens only on
-`127.0.0.1:50051`. Recreate both together if that namespace owner is recreated:
-`docker compose --profile gobgp up -d --force-recreate gobgp prefixd-gobgp`.
+GoBGP and the controller share the network of the small `gobgp-net` container;
+management listens only on `127.0.0.1:50051` there. After a change to
+`configs/gobgp.conf`, run `docker compose restart gobgp`; the controller keeps
+running and announces its rules again.
 Do not select both profiles. Profile selection does not transfer an existing
 database's speaker ownership binding, and the bootstrap refuses to change the
 profile `.env` records.
@@ -438,7 +439,7 @@ services:
       - "8080:80"
   rustbgpd:
     ports: !reset []
-  gobgp:
+  gobgp-net:
     ports: !reset []
 ```
 
@@ -463,11 +464,11 @@ docker compose --profile rustbgpd config nginx rustbgpd | grep -E '^  (nginx|rus
 For GoBGP:
 
 ```bash
-docker compose --profile gobgp config nginx gobgp | grep -E '^  (nginx|gobgp):|published'
+docker compose --profile gobgp config nginx gobgp-net | grep -E '^  (nginx|gobgp-net):|published'
 ```
 
 It must print `published: "8080"` under `nginx` and no port under the speaker,
-`rustbgpd` or `gobgp`.
+`rustbgpd` or `gobgp-net`.
 Then use your port wherever this guide uses `http://localhost`, such as
 `http://localhost:8080`.
 

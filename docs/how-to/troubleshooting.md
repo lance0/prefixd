@@ -390,9 +390,25 @@ FlowSpec-only Junos neighbor, configure the GoBGP neighbor with **only**
 ```
 
 For the compatibility profile, restart GoBGP after changing the config:
-`docker compose --profile gobgp restart gobgp`. If you recreate its container,
-recreate the namespace-sharing controller together as described in the
-[upgrade guide](upgrading.md#controller-restart).
+`docker compose --profile gobgp restart gobgp`. `docker compose up -d` does not
+notice an edited file. BGP sessions drop. The controller keeps running and
+announces its active rules again within one reconciliation interval, 30 seconds
+by default, with the same IDs and deadlines.
+
+**The API answers `502` after a GoBGP restart, and the controller logs
+`failed to lookup address information`:**
+
+The controller is on a network that no longer exists. Up to 0.31.0, any restart
+or crash of GoBGP does this. Recreate both, then move to the layout with
+[its own network service](upgrading.md#gobgp-network-service):
+
+```bash
+docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp
+```
+
+On the current layout, only a restart of `prefixd-gobgp-net` outside Compose
+causes it. The same command recovers, and
+`docker compose --profile gobgp restart gobgp-net` avoids it.
 
 **"License key missing; requires 'BGP' license":**
 

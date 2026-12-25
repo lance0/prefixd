@@ -340,8 +340,8 @@ Tokens and credential paths remain absent from settings API responses.
 
 The Compose GoBGP profile binds its unauthenticated management listener only to
 loopback in a namespace shared with its controller. Neither profile publishes a
-management port. Recreate the GoBGP/controller pair together when replacing its
-namespace owner. Selecting a different profile on existing state requires the
+management port. The `gobgp-net` container holds that namespace, so a GoBGP
+restart or crash does not disconnect the controller. Selecting a different profile on existing state requires the
 [upgrade and rollback procedure](../how-to/upgrading.md).
 
 Initial network connections and TLS handshakes have a ten-second budget;

@@ -43,6 +43,45 @@ status. A separate failure of either input still follows its usual thresholds.
 The recovery hold remains two reconciliation intervals or 60 seconds,
 whichever is longer.
 
+## GoBGP network service
+
+Only for Compose installs with the `gobgp` profile, after 0.31.0. The new
+`gobgp-net` container (`prefixd-gobgp-net`) holds the network that GoBGP and
+the controller share. Before, GoBGP held it, and any restart or crash of GoBGP
+left the controller without PostgreSQL, GoBGP or clients until someone
+recreated it.
+
+1. Run [`prefixd --check`](../reference/configuration.md#validation)
+   with the new image before you replace `docker-compose.yml`. With the new
+   file, `docker compose run --no-deps prefixd-gobgp` needs a running
+   `gobgp-net`.
+2. If an override file sets `ports` or `networks` for `gobgp`, move them to
+   `gobgp-net`. Compose refuses `networks` that stay on `gobgp`, but not
+   `ports`: after a leftover `ports: !reset []`, port 179 is published again.
+   Check the result:
+
+   ```bash
+   docker compose --profile gobgp config gobgp-net
+   ```
+
+3. Schedule the change when no attack is running, and start the new layout:
+
+   ```bash
+   docker compose --profile gobgp up -d --no-build
+   ```
+
+   GoBGP is recreated once. BGP sessions drop, and routers lose the rules until
+   the sessions return and the controller has announced its active rules again.
+   Rule IDs and deadlines stay the same.
+
+Starting only the controller with `--no-deps` first is refused with `cannot
+share network namespace with service gobgp-net: container missing`; the old
+controller keeps running. After the change, use `prefixd-gobgp-net` in
+`docker network connect` commands. Everything else keeps its name.
+
+To go back to an older `docker-compose.yml`, restore the override file too and
+add `--remove-orphans`, because `gobgp-net` still holds port 179.
+
 ## Upgrade checklist
 
 ### Every install
@@ -69,7 +108,7 @@ whichever is longer.
 | alert destinations with event filters | Add `event.not_owned`, `event.outgoing_only`, `attack.unprotected` and `attack.ending`; remove `mitigation.escalated` and review lists that become empty. [Uncovered address warnings](#uncovered-address-warnings), [Remove escalation filters](#remove-escalation-filters) | Before |
 | monitoring and alert rules | Update alert rules and log filters for health reasons, lease `estimate_lapsed`/`unknown`, `router_sessions`, timeout causes and read-abort counts. [Update monitoring](#update-monitoring), [Update lease state monitors](#update-lease-state-monitors) | After |
 | Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.90.0. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
-| GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; skip lease checks and verify namespace and routes. [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
+| GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; move `ports` and `networks` overrides to `gobgp-net`, skip lease checks and verify routes. [GoBGP network service](#gobgp-network-service), [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
 | several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039) | Before, during |
 | blackhole playbooks | Review blackhole leasing and detector sources, and run the new `prefixd --check` before you stop 0.30.0. It refuses an enforced blackhole step without its own lease or a listed source, as do startup, reload and save, even if 0.30.0 runs with that step now. The copy for going back needs `blackhole.detector_sources`. [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks), [Schema 029 is one-way](#schema-029-is-one-way) | Before |
 | PostgreSQL 14 or 15 | Move to 16 or 18 first. prefixd does not check the version and still starts. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
@@ -1278,9 +1317,10 @@ Expect repairs if the speaker lost local rules.
 ### Other Compose profiles
 
 For GoBGP use profile `gobgp`, service `prefixd-gobgp` and
-`configs/prefixd-gobgp.yaml` instead. Skip the lease check. If you recreate
-GoBGP, recreate the namespace owner and controller together with
-`docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp`.
+`configs/prefixd-gobgp.yaml` instead. Skip the lease check. The first start of
+the new controller also needs the new [GoBGP network service](#gobgp-network-service):
+run the `--check` step before you stage `docker-compose.yml`, leave out
+`--no-deps` when you start the controller, and expect GoBGP to be recreated.
 Do not enable both profiles. Older deployments with the `prefixd` service and
 `./configs` bind mount need the [v0.19.1 procedure](#compose-keep-your-file-and-pin-the-image);
 named volumes do not import their configuration.

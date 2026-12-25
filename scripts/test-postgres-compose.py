@@ -46,9 +46,6 @@ class PostgresCompose(unittest.TestCase):
         ):
             self.env.pop(key, None)
         self.override = self.root / "docker-compose.override.yml"
-        with self.override.open("a") as file:
-            file.write("  prefixd-gobgp:\n    container_name: !reset null\n")
-            file.write("  gobgp:\n    container_name: !reset null\n    ports: !reset []\n")
         if cpus := self.env.get("PREFIXD_TEST_CPUSET"):
             text = re.sub(
                 r"^  ([\w-]+):$",
@@ -223,6 +220,15 @@ class PostgresCompose(unittest.TestCase):
                 self.assertEqual(self.sql("show max_connections"), "234")
 
     def legacy_compose(self):
+        # 0.30.0 has no gobgp-net: GoBGP itself published the BGP port there.
+        self.current_override = self.override.read_text()
+        self.override.write_text(
+            re.sub(
+                r"  gobgp-net:\n(?:    .*\n)+  gobgp:\n",
+                "  gobgp:\n    ports: !reset []\n",
+                self.current_override,
+            )
+        )
         base = self.root / "docker-compose.yml"
         base.write_bytes(
             subprocess.check_output(
@@ -230,6 +236,10 @@ class PostgresCompose(unittest.TestCase):
             )
         )
         return base
+
+    def current_compose(self, base):
+        shutil.copy(ROOT / base.name, base)
+        self.override.write_text(self.current_override)
 
     def test_legacy_bind(self):
         for subdir in ("", "/cluster"):
@@ -246,7 +256,7 @@ class PostgresCompose(unittest.TestCase):
                 base = self.legacy_compose()
                 self.compose("up", "-d", "--wait", "postgres")
                 old = self.seed(16)
-                shutil.copy(ROOT / base.name, base)
+                self.current_compose(base)
                 before = self.dotenv.read_bytes()
                 subprocess.run(
                     ["scripts/compose-bootstrap.sh", "env", "rustbgpd"],
@@ -297,7 +307,7 @@ class PostgresCompose(unittest.TestCase):
             )
 
         original = started()
-        shutil.copy(ROOT / base.name, base)
+        self.current_compose(base)
         guard = self.root / "scripts/postgres-guard.sh"
         guard.unlink()
         result = self.compose("up", "-d", "postgres", check=False)
@@ -315,7 +325,7 @@ class PostgresCompose(unittest.TestCase):
                 self.compose("up", "-d", "--wait", "--no-build")
                 old = self.seed(16)
                 previous = self.compose("ps", "-q", "postgres").stdout
-                shutil.copy(ROOT / base.name, base)
+                self.current_compose(base)
                 self.use_tested_images()
                 self.compose("up", "-d")
                 self.healthy(f"prefixd-{profile}")

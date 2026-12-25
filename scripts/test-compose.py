@@ -2,6 +2,7 @@
 """Check profile isolation and missing-only initialization using the built image.
 
 PREFIXD_TEST_QUICKSTART=1 also starts the rustbgpd stack in a disposable project.
+PREFIXD_TEST_SPEAKER_RESTART=1 also restarts and crashes each profile's speaker.
 PREFIXD_TEST_FASTNETMON=1 also runs the FastNetMon starter kit's demo in another.
 PREFIXD_TEST_ROUTER=1 also peers that stack with a directly connected FRR router,
 inside a disposable Docker host (privileged Docker-in-Docker).
@@ -181,8 +182,14 @@ class Profiles(unittest.TestCase):
                     }
                     self.assertEqual(socket_users, {"init", "rustbgpd", selected})
                 else:
-                    self.assertEqual(services[selected]["network_mode"], "service:gobgp")
-                    self.assertIn("prefixd", services[profile]["networks"]["default"]["aliases"])
+                    # Neither depends on the other's network: a GoBGP restart
+                    # must leave the controller connected.
+                    for name in (selected, profile):
+                        self.assertEqual(services[name]["network_mode"], "service:gobgp-net")
+                        self.assertTrue(services[name]["depends_on"]["gobgp-net"]["restart"])
+                    owner = services["gobgp-net"]
+                    self.assertIn("prefixd", owner["networks"]["default"]["aliases"])
+                    self.assertEqual([p["target"] for p in owner["ports"]], [179])
                     self.assertIn("--api-hosts=127.0.0.1:50051", services[profile]["command"])
                     self.assertIn("--pprof-disable", services[profile]["command"])
                     self.assertIn("--metrics-path=", services[profile]["command"])
@@ -222,7 +229,8 @@ class Profiles(unittest.TestCase):
     def test_env_profile_covers_plain_commands_and_a_flag_replaces_it(self):
         # The bootstrap records COMPOSE_PROFILES in .env, so plain commands
         # (down included) see the controller and speaker; --profile still wins.
-        profiled = {"init", "rustbgpd", "prefixd-rustbgpd", "gobgp", "prefixd-gobgp"}
+        gobgp = {"init", "gobgp-net", "gobgp", "prefixd-gobgp"}
+        profiled = {"rustbgpd", "prefixd-rustbgpd"} | gobgp
         env = {k: v for k, v in os.environ.items() if k != "COMPOSE_PROFILES"}
         env["POSTGRES_PASSWORD"] = DB_PASSWORD
         with tempfile.TemporaryDirectory() as project:
@@ -248,7 +256,6 @@ class Profiles(unittest.TestCase):
             self.assertEqual(services(), set())
             dotenv.write_text("COMPOSE_PROFILES=rustbgpd\n")
             self.assertEqual(services(), {"init", "rustbgpd", "prefixd-rustbgpd"})
-            gobgp = {"init", "gobgp", "prefixd-gobgp"}
             self.assertEqual(services("--profile", "gobgp"), gobgp)
             self.assertEqual(services(shell="gobgp"), gobgp)
             self.assertEqual(services(shell=""), set())
@@ -332,8 +339,9 @@ class Profiles(unittest.TestCase):
                 frr = services["frr"]
                 self.assertEqual(frr["image"], frr_image)
                 self.assertEqual(frr["networks"]["lab"]["ipv4_address"], "192.0.2.1")
-                self.assertEqual(services[profile]["networks"]["lab"]["ipv4_address"], "192.0.2.2")
-                self.assertFalse(services[profile].get("ports"))
+                speaker = "gobgp-net" if profile == "gobgp" else profile
+                self.assertEqual(services[speaker]["networks"]["lab"]["ipv4_address"], "192.0.2.2")
+                self.assertFalse(services[speaker].get("ports"))
                 self.assertEqual(
                     {volume["target"] for volume in frr["volumes"]},
                     {"/etc/frr/frr.conf", "/etc/frr/vtysh.conf", "/etc/frr/daemons"},
@@ -342,7 +350,7 @@ class Profiles(unittest.TestCase):
                     self.assertEqual(volume["type"], "bind")
                     self.assertTrue(Path(volume["source"]).is_file(), volume["source"])
                 for name, service in services.items():
-                    if name not in ("frr", profile):
+                    if name not in ("frr", speaker):
                         self.assertEqual(service, base["services"][name])
                 lab = model["networks"]["lab"]
                 self.assertTrue(lab["enable_ipv6"])
@@ -760,6 +768,13 @@ def disposable_checkout(case):
   rustbgpd:
     container_name: !reset null
     ports: !reset []
+  prefixd-gobgp:
+    container_name: !reset null
+  gobgp-net:
+    container_name: !reset null
+    ports: !reset []
+  gobgp:
+    container_name: !reset null
   prometheus:
     container_name: !reset null
     ports: !reset []
@@ -874,6 +889,111 @@ class Quickstart(unittest.TestCase):
             raise
         finally:
             compose("down", "--volumes")
+
+
+@unittest.skipUnless(
+    os.environ.get("PREFIXD_TEST_SPEAKER_RESTART") == "1", "starts two Compose stacks"
+)
+class SpeakerRestart(unittest.TestCase):
+    """The controller stays connected and restores its rules, with nobody's help."""
+
+    # One reconciliation interval, plus time for the speaker to start again.
+    LIMIT = 60
+
+    def test_controller_survives_a_speaker_restart_and_crash(self):
+        # SIGQUIT is a Go crash. PID 1 only gets signals that it handles, and
+        # rustbgpd handles SIGTERM; the restart policy applies to either exit.
+        for profile, signal in (("gobgp", "QUIT"), ("rustbgpd", "TERM")):
+            with self.subTest(profile=profile):
+                self.exercise(profile, signal)
+
+    def exercise(self, profile, signal):
+        root, env = disposable_checkout(self)
+        controller = f"prefixd-{profile}"
+
+        def run(*command, check=True, stdin=None):
+            result = subprocess.run(
+                command, cwd=root, env=env, input=stdin, text=True, capture_output=True, timeout=180
+            )
+            if check and result.returncode:
+                self.fail(f"{command}: {result.stdout}\n{result.stderr}")
+            return result
+
+        def compose(*args, **options):
+            return run("docker", "compose", *args, **options)
+
+        def ctl(*args, check=True):
+            return compose(
+                *("exec", "-T", "-e", "PREFIXD_TOKEN_FILE=/dev/stdin", controller),
+                *("prefixdctl", "--format", "json", *args),
+                stdin=token,
+                check=check,
+            )
+
+        def working():
+            # From another container, the way nginx and the dashboard connect.
+            ready = ("wget", "-q", "-T", "3", "-O", "/dev/null", "http://prefixd:8080/v1/ready")
+            if compose("exec", "-T", "postgres", *ready, check=False).returncode:
+                return False
+            routes = ctl("speaker", "list-routes", check=False)
+            return not routes.returncode and "203.0.113.10/32" in routes.stdout
+
+        def wait(what):
+            deadline = time.monotonic() + self.LIMIT
+            while not working():
+                if time.monotonic() > deadline:
+                    self.fail(f"{profile}: no connected controller with its rule {what}")
+                time.sleep(1)
+
+        def rules():
+            query = "SELECT mitigation_id, status, expires_at FROM mitigations"
+            return compose(
+                *("exec", "-T", "postgres", "psql", "-XqAt", "-U", "prefixd", "-c", query)
+            ).stdout
+
+        def started():
+            speaker = compose("ps", "-q", profile).stdout.strip()
+            form = "{{.State.StartedAt}}"
+            return speaker, run("docker", "inspect", "--format", form, speaker).stdout
+
+        run("scripts/compose-bootstrap.sh", "env", profile)
+        try:
+            compose("up", "-d", "--no-build", "--wait", controller)
+            token = compose(
+                *("exec", "-T", controller, "prefixdctl", "tokens", "create"),
+                *("--name", "test", "--scope", "operator"),
+            ).stdout
+            ctl(
+                *("mitigations", "create", "203.0.113.10", "--protocol", "udp"),
+                *("--dst-ports", "53", "--ttl-seconds", "1800", "--reason", "speaker restart"),
+            )
+            wait("before the restart")
+            before = rules()
+            self.assertIn("|active|", before)
+
+            speaker, start = started()
+            compose("restart", profile)
+            self.assertNotEqual(started()[1], start)
+            wait("after docker compose restart")
+            self.assertEqual(rules(), before)
+
+            speaker, start = started()
+            run(
+                *("docker", "run", "--rm", "--network", "none", "--pid", f"container:{speaker}"),
+                *("--user", "999:999", "--entrypoint", "bash", CONTROLLER_IMAGE),
+                *("-c", f"kill -{signal} 1"),
+            )
+            deadline = time.monotonic() + self.LIMIT
+            while started()[1] == start:
+                self.assertLess(time.monotonic(), deadline, "the speaker did not crash")
+                time.sleep(0.5)
+            wait("after a crash")
+            self.assertEqual(rules(), before)
+        except BaseException:
+            print(compose("logs", "--tail", "50", check=False).stdout)
+            raise
+        finally:
+            compose("down", "--volumes", check=False)
 
 
 @unittest.skipUnless(

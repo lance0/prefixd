@@ -307,10 +307,10 @@ sudo clab deploy -t cjunos-flowspec.clab.yml
 
 # First configure configs/gobgp.conf with this lab's neighbor 172.30.31.3,
 # peer AS 65003 and IPv4 FlowSpec family; the shipped peer is a placeholder.
-# Connect prefixd-gobgp to clab network
-docker network connect clab-mgmt-evo prefixd-gobgp --ip 172.30.31.10
+# Connect GoBGP's network container to the clab network
+docker network connect clab-mgmt-evo prefixd-gobgp-net --ip 172.30.31.10
 
-# Restart GoBGP after editing its config (same container/network namespace)
+# Restart GoBGP after editing its config; the controller stays connected
 docker restart prefixd-gobgp
 
 # Wait ~3-5 min for cJunos to boot, then verify BGP session
@@ -337,7 +337,7 @@ show route table inetflow.0
 ### Cleanup
 
 ```bash
-docker network disconnect clab-mgmt-evo prefixd-gobgp
+docker network disconnect clab-mgmt-evo prefixd-gobgp-net
 sudo clab destroy -t cjunos-flowspec.clab.yml --cleanup
 ```
 
