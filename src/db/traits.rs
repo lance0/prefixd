@@ -992,6 +992,9 @@ pub trait RepositoryTrait: Send + Sync {
     // IP history
     async fn list_events_by_ip(&self, ip: &str, limit: u32) -> Result<Vec<AttackEvent>>;
     async fn list_mitigations_by_ip(&self, ip: &str, limit: u32) -> Result<Vec<Mitigation>>;
+    /// Whether the history holds more than `count` rules. Does not decode the
+    /// others, so a corrupt row outside the limit cannot fail the ones inside.
+    async fn has_more_mitigations_by_ip(&self, ip: &str, count: u32) -> Result<bool>;
 
     // Operators
     async fn get_operator_by_username(&self, username: &str) -> Result<Option<Operator>>;

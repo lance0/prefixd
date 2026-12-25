@@ -4347,6 +4347,15 @@ impl RepositoryTrait for MockRepository {
             .collect())
     }
 
+    async fn has_more_mitigations_by_ip(&self, ip: &str, count: u32) -> Result<bool> {
+        let mitigations = self.mitigations.lock().unwrap();
+        Ok(mitigations
+            .iter()
+            .filter(|m| crate::domain::same_victim(&m.victim_ip, ip))
+            .nth(count as usize)
+            .is_some())
+    }
+
     // Operator methods
     async fn get_operator_by_username(&self, username: &str) -> Result<Option<Operator>> {
         let operators = self.operators.lock().unwrap();
