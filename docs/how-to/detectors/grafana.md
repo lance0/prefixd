@@ -86,10 +86,12 @@ payloads):
 - **Alert state if no data or all values are null**: `KeepLast`
 - **Alert state if execution error or timeout**: `KeepLast`
 
-Never set either field to **Alerting**: Grafana then reports the alert as firing
-with reason `Error` or `NoData`, which prefixd ignores, so an active attack
-stops renewing under `reports_end` and can expire at its playbook TTL while the
-outage lasts. Do not leave the defaults (**No Data** / **Error**).
+Do not use **Alerting**: during an outage Grafana would then raise an alert for
+every watched address. prefixd ignores those alerts (reason `Error` or
+`NoData`), so they open no attack. Do not leave the defaults (**No Data** /
+**Error**) either: they can end the alert of a running attack. An attack that is
+already open keeps its rule during the outage until Grafana reports the end or
+the open-attack age limit is reached.
 
 ## 6. Enable `reports_end` for `alertmanager`
 
@@ -117,8 +119,7 @@ With prefixd in `mode: dry-run`:
 
 1. Raise the metric for one test address (for example `203.0.113.10`) above the
    rule threshold and confirm the mitigation appears in
-   `prefixdctl mitigations list --victim-ip 203.0.113.10` or
-   `GET /v1/mitigations`.
+   `prefixdctl mitigations list --status active`.
 2. Drop the metric back below the threshold so the query still returns a normal
    value for `203.0.113.10`.
 3. Confirm the mitigation moves to `withdrawn`. If it stays active, check that

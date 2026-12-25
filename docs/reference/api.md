@@ -3387,7 +3387,9 @@ POP and address that started at or before the end time, whether or not the
 resolve's own firing is stored, so an older firing does not hold the rule under
 `reports_end`. A resolve keeps its own ID (`fingerprint` and `startsAt`), so
 repeated resolves replay their stored answer and a late firing with the same ID
-answers `attack_already_ended`. A late resolve never touches a newer firing.
+answers `attack_already_ended`. A firing that started after the end time stays
+open. On version `"1"` a stale `endsAt` from another Grafana instance can lie
+after a newer firing and then ends it too.
 Other sources, POPs, fingerprints and attacks on the same victim keep holding
 their rules. If a storage read or lookup fails or times out, the alert fails
 with `code: "lookup_unavailable"` and HTTP `503` so the sender retries. A
@@ -3395,12 +3397,12 @@ resolve missing `labels.victim_ip` or `labels.vector` reads the missing values
 from the stored firing with the same `fingerprint` and `startsAt`, so a
 mitigation opened by an earlier release from `labels.instance` or
 `labels.alertname` still ends. A resolve with missing labels and no such
-stored firing fails with `validation_failed`. A later firing or another
-source's extension supersedes the firing, so a delayed resolve cannot withdraw
-the extended rule. With `reports_end` on for `alertmanager`, a resolve also
+stored firing fails with `validation_failed`. A firing after the end time or
+another source's extension supersedes the firing, so the resolve does not
+withdraw the extended rule. With `reports_end` on for `alertmanager`, a resolve also
 decides on the other rules of its firing: see
-[other open attacks](#ingest-attack-event). A resolve without a matching firing
-selects nothing. Retries reuse the resolve's original target set, including
+[other open attacks](#ingest-attack-event). A resolve for which no firing is at
+or before the end time selects nothing. Retries reuse the resolve's original target set, including
 when that set was empty.
 
 On both version `"1"` and version `"4"` payloads, Grafana data source health
