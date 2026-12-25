@@ -234,3 +234,6 @@ Alertmanager `group_wait`, `group_interval`, HA peer waits and retries can delay
 or repeat delivery, and `group_interval` cancels a slow notification pipeline. A
 `204` from this route says only that the notification chain delivered a beat, not
 that a ban adapter, speaker export or router enforcement works.
+
+For attack alerts from Grafana Alerting's webhook contact point (`version: "1"`),
+see [Grafana Alerting webhook](grafana.md).

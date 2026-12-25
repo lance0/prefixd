@@ -117,7 +117,37 @@ macro_rules! live_rules_of_source_sql {
                    WHERE u.source = $3 AND u.external_event_id = l.external_event_id
                      AND l.external_event_id <> ''
                      AND u.action = 'unban' AND u.unban_pop = $2
-                     AND u.unban_target_ids IS NOT NULL)))"
+                     AND u.unban_target_ids IS NOT NULL)
+                 AND NOT EXISTS (
+                   SELECT 1 FROM attack_ends a
+                   WHERE a.event_id = l.event_id)))"
+    };
+}
+
+/// Canonical Alertmanager/Grafana event ID `"{fingerprint}:{startsAt:.9}"` at
+/// or before an end time. The range drives `events_source_external_ban_key`;
+/// `starts_with` excludes neighbor prefixes under non-C collations; the
+/// anchored 30-byte UTC timestamp regex excludes non-timestamp suffixes.
+macro_rules! fingerprint_id_sql {
+    ($col:expr, $prefix:literal, $lower:literal, $upper:literal) => {
+        concat!(
+            $col,
+            " >= ",
+            $lower,
+            " AND ",
+            $col,
+            " <= ",
+            $upper,
+            " AND starts_with(",
+            $col,
+            ", ",
+            $prefix,
+            ") AND substring(",
+            $col,
+            " FROM char_length(",
+            $prefix,
+            ") + 1) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{9}Z$'"
+        )
     };
 }
 
@@ -126,16 +156,27 @@ macro_rules! live_rules_of_source_sql {
 macro_rules! unban_selection_sql {
     () => {
         concat!(
-            "WITH selected AS (
+            "WITH episode_ban AS (
+                 SELECT b.event_id FROM events b
+                 WHERE $8::text IS NOT NULL
+                   AND b.source = $3 AND b.external_event_id = $8 AND b.action = 'ban'
+                 ORDER BY b.ingested_at DESC, b.event_id DESC LIMIT 1
+             ), selected AS (
                  SELECT m.mitigation_id, m.created_at ",
             live_rules_of_source_sql!(),
             // An unknown stored vector stays selected, so that reading the rule
             // refuses the unban instead of leaving it out.
             "      AND m.vector <> ALL($7)
-                   AND ($8::text IS NULL OR m.last_event_id = (
-                       SELECT b.event_id FROM events b
-                       WHERE b.source = $3 AND b.external_event_id = $8 AND b.action = 'ban'
-                       ORDER BY b.ingested_at DESC, b.event_id DESC LIMIT 1))
+                   AND ($8::text IS NULL
+                        OR m.last_event_id = (SELECT event_id FROM episode_ban)
+                        OR ($11::text IS NOT NULL
+                            AND m.last_event_id IN (
+                                SELECT b.event_id FROM events b
+                                WHERE b.source = $3 AND b.action = 'ban'
+                                  AND (b.ban_admission_pop = $2 OR b.ban_admission_pop IS NULL)
+                                  AND ",
+            fingerprint_id_sql!("b.external_event_id", "$11", "$12", "$13"),
+            ")))
              ), ending AS (
                  -- The index on the address finds them.
                  SELECT e.event_id FROM events e
@@ -143,7 +184,12 @@ macro_rules! unban_selection_sql {
             unended_sql!("$9"),
             "      AND e.ban_admission_pop = $2 AND e.source = $3
                    AND prefixd_victim_inet(e.victim_ip) = prefixd_victim_inet($1)
-                   AND CASE WHEN $8 IS NOT NULL THEN e.external_event_id = $8
+                   AND CASE WHEN $8 IS NOT NULL THEN
+                         e.external_event_id = $8
+                         OR ($11::text IS NOT NULL
+                             AND ",
+            fingerprint_id_sql!("e.external_event_id", "$11", "$12", "$13"),
+            ")
                        ELSE e.vector = ANY($10)
                             AND (NOT $6 OR (e.raw_details #>> '{_prefixd,direction}')
                                  IS DISTINCT FROM 'incoming') END
@@ -152,12 +198,12 @@ macro_rules! unban_selection_sql {
     };
 }
 
-/// An attack `e` that counts today: of mode $12 and a source in $11, and received
-/// after $13. Test `open_attack_sql` too.
+/// An attack `e` that counts today: of mode $15 and a source in $14, and received
+/// after $16. Test `open_attack_sql` too.
 macro_rules! current_attack_sql {
     () => {
-        "e.ban_admission_pop = $2 AND e.attack_mode = $12 AND e.source = ANY($11)
-         AND e.ingested_at > $13"
+        "e.ban_admission_pop = $2 AND e.attack_mode = $15 AND e.source = ANY($14)
+         AND e.ingested_at > $16"
     };
 }
 
@@ -2099,19 +2145,19 @@ impl Repository {
         } else {
             concat!(
                 unban_selection_sql!(),
-                // Storing this unban also ends the ban with its ID ($15), whatever
+                // Storing this unban also ends the ban with its ID ($18), whatever
                 // the vector of either is. See `own_unban_sql`.
                 ", over AS (
                      SELECT event_id FROM ending
                      UNION SELECT e.event_id FROM events e
-                     WHERE e.source = $3 AND e.external_event_id = $15
+                     WHERE e.source = $3 AND e.external_event_id = $18
                        AND e.external_event_id <> '' AND e.action = 'ban'
                        AND e.ban_admission_pop = $2
                        AND prefixd_victim_inet(e.victim_ip)
                            IS NOT DISTINCT FROM prefixd_victim_inet($1)
                  ), held AS (
                      SELECT unnest(e.outcome_mitigation_ids) AS mitigation_id, ",
-                open_attack_sql!("$13"),
+                open_attack_sql!("$16"),
                 " AS open FROM events e
                      -- IS TRUE keeps this a hash lookup. As a join it could compare
                      -- each attack with each.
@@ -2128,7 +2174,7 @@ impl Repository {
                        AND m.mitigation_id NOT IN (SELECT mitigation_id FROM selected)
                        AND (m.mitigation_id IN (SELECT mitigation_id FROM held WHERE open)
                             AND ",
-                live_rule_sql!("$14"),
+                live_rule_sql!("$17"),
                 "           OR m.mitigation_id IN (SELECT mitigation_id FROM held)
                             AND m.status IN ('active', 'escalated')
                             AND EXISTS (SELECT 1 FROM withdrawal_requests w
@@ -2149,7 +2195,7 @@ impl Repository {
                      -- Whatever its answer was, an unknown one too.
                      SELECT unnest(e.outcome_mitigation_ids) AS mitigation_id FROM listing e
                      WHERE e.event_id NOT IN (SELECT event_id FROM over) AND ",
-                open_attack_sql!("$13"),
+                open_attack_sql!("$16"),
                 "
                  ), kept AS (
                      SELECT r.mitigation_id, r.created_at FROM considered r
@@ -2179,6 +2225,14 @@ impl Repository {
                               ORDER BY created_at, mitigation_id) AS kept"
             )
         };
+        let (fp_prefix, fp_lower, fp_upper) = match &unban.fingerprint_end {
+            Some(fp) => (
+                Some(fp.prefix()),
+                Some(fp.lower_bound()),
+                Some(fp.upper_bound()),
+            ),
+            None => (None, None, None),
+        };
         let mut query = sqlx::query_as(sql)
             .bind(&unban.victim_ip)
             .bind(&unban.pop)
@@ -2189,7 +2243,10 @@ impl Repository {
             .bind(unban.vectors(false))
             .bind(&unban.episode)
             .bind((unban.at - MAX_ATTACK_AGE).to_sqlx())
-            .bind(unban.vectors(true));
+            .bind(unban.vectors(true))
+            .bind(fp_prefix)
+            .bind(fp_lower)
+            .bind(fp_upper);
         if let Some((_, policy)) = &attacks {
             query = query
                 .bind(policy.sources.iter().cloned().collect::<Vec<_>>())
@@ -3729,20 +3786,31 @@ impl RepositoryTrait for Repository {
         unban: &crate::domain::ObservedUnban,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
+        let (fp_prefix, fp_lower, fp_upper) = match &unban.fingerprint_end {
+            Some(fp) => (
+                Some(fp.prefix()),
+                Some(fp.lower_bound()),
+                Some(fp.upper_bound()),
+            ),
+            None => (None, None, None),
+        };
         let (tx, ()) = self
             .observed_write(&unban.pop, async |tx| {
-                sqlx::query(
+                sqlx::query(concat!(
                     "UPDATE observed_rules SET unban_reported_at = $4
                      WHERE pop = $1 AND source = $2 AND victim_ip = $3
                        AND result = 'would_apply' AND unban_reported_at IS NULL
                        AND effective_expires_at > $4
                        AND vector = ANY($5)
-                       AND ($6::text IS NULL OR external_event_id = $6)
+                       AND ($6::text IS NULL OR external_event_id = $6
+                            OR ($8::text IS NOT NULL AND ",
+                    fingerprint_id_sql!("external_event_id", "$8", "$9", "$10"),
+                    "))
                        AND (NOT $7 OR COALESCE(direction <> 'incoming', NOT EXISTS (
                            SELECT 1 FROM events e WHERE e.event_id = observed_rules.event_id
                              AND e.schema_version = 2
                              AND e.raw_details #>> '{_prefixd,direction}' = 'incoming')))",
-                )
+                ))
                 .bind(&unban.pop)
                 .bind(&unban.source)
                 .bind(&unban.victim_ip)
@@ -3750,6 +3818,9 @@ impl RepositoryTrait for Repository {
                 .bind(unban.vectors(true))
                 .bind(&unban.episode)
                 .bind(unban.outgoing)
+                .bind(fp_prefix)
+                .bind(fp_lower)
+                .bind(fp_upper)
                 .execute(&mut *tx)
                 .await?;
                 Ok(())
