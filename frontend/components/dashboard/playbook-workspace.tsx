@@ -232,6 +232,7 @@ export function PlaybookWorkspace({ data, response, view, onViewChange, onDirtyC
           revision: reviewedRevision,
           payload: playbooks,
           switchReports: reports,
+          warning: checked.warnings?.join("; "),
           title,
           confirmLabel: "Save switch to observe",
           returnFocus: saveButton,

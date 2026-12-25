@@ -2753,6 +2753,62 @@ async fn a_reload_warns_about_a_takeover_and_applies_the_switch() {
     assert_eq!(reload_ok(&f.app).await["observe_switches"], json!([]));
 }
 
+/// A check, a save and a reload each answer and log one warning for a playbook
+/// that drops all traffic on an unclassified report. The status stays `200`.
+#[tokio::test]
+async fn a_playbook_that_drops_an_unclassified_attack_warns_and_still_applies() {
+    const POLICE: &str = "
+playbooks:
+  - name: fallback
+    match: {vector: unknown}
+    steps: [{action: police, rate_bps: 1000000, ttl_seconds: 60}]
+";
+    let discard = POLICE.replace("police, rate_bps: 1000000", "discard");
+    let (dir, f) = observe_fixture(AuthMode::None, POLICE).await;
+    let logs = common::log_capture::CapturedLogs::default();
+    let capture = common::log_capture::capture(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    let logged = || {
+        let text = logs.text();
+        text.matches("takes the whole address offline").count()
+    };
+    let assert_warns = |answer: &Value| {
+        let warnings = answer["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{answer}");
+        let warning = warnings[0].as_str().unwrap();
+        assert!(
+            warning.contains("\"fallback\"") && warning.contains("use a police step"),
+            "{answer}"
+        );
+    };
+
+    // Control: a police step has nothing to warn about.
+    let (status, saved) = put_books(&f, &[], observe_books(POLICE), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert!(saved.get("warnings").is_none(), "{saved}");
+
+    let books = observe_books(&discard);
+    let check = json!({"check_only": true});
+    let (status, checked) = put_books(&f, &[], books.clone(), check).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_warns(&checked);
+    assert_eq!(logged(), 0);
+
+    let (status, saved) = put_books(&f, &[], books, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_warns(&saved);
+    assert_eq!(logged(), 1);
+
+    std::fs::write(dir.path().join("playbooks.yaml"), &discard).unwrap();
+    assert_warns(&reload_ok(&f.app).await);
+    assert_eq!(logged(), 2);
+    drop(capture);
+}
+
 /// A switch hides behind no other edit: it is its own save. Everything else
 /// that touches observing playbooks stays free.
 #[tokio::test]
