@@ -109,7 +109,7 @@ complete and is not kept current, so check the vendor's page:
 
 We publish configuration to paste only for a router we have tested:
 
-- **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([recipe receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end with prefixd](qualification/junos-end-to-end-2026-12-20.md)). Hardware is unproven. The [Juniper guide](../how-to/juniper.md) has the steps around it. The [Junos upstream-blackhole recipe](#juniper-junos--guarded-upstream-blackhole-recipe) was tested on a virtual router running Junos 25.4R1.12 with rustbgpd 0.90.0 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-junos-2026-12-25.md)); **prefixd cannot send marked routes yet**.
+- **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([recipe receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end with prefixd](qualification/junos-end-to-end-2026-12-20.md)). Hardware is unproven. The [Juniper guide](../how-to/juniper.md) has the steps around it. The [Junos upstream-blackhole recipe](#juniper-junos--guarded-upstream-blackhole-recipe) was tested on a virtual router running Junos 25.4R1.12 with rustbgpd 0.90.1 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-junos-2026-12-25.md)); **prefixd cannot send marked routes yet**.
 - **[FRR](#frr--guarded-upstream-blackhole-recipe):** the marked upstream-blackhole recipe for FRR 10.7.1, tested with rustbgpd 0.90.0 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)). **prefixd cannot send marked routes yet**; this is not an installable prefixd feature.
 - **[Cisco IOS XR](#cisco-ios-xr--import-checklist-no-tested-recipe)** and **[Arista EOS](#arista-eos--import-checklist-no-tested-recipe):** a checklist only, not tested.
 - **[Nokia SR OS](#nokia-sr-os--no-recipe-provided-untestable):** no recipe.
@@ -406,7 +406,8 @@ IPv4 session. Providers see `<edge-as> <speaker-as>` (for example
 `AS path:` in `advertising-protocol`. If the speaker uses a private AS
 (`64512`–`65534`), `set protocols bgp group PROVIDER-A remove-private` strips
 it so the provider sees only the edge AS (tested with speaker AS `64512` on
-Junos 25.4R1.12).
+Junos 25.4R1.12). It applies to every route sent to that group, and the
+rollback below does not remove it.
 
 **Never bind these export policies alone.** Junos's default eBGP export action
 accepts active BGP routes that fall off the chain. Always prepend with `set`
@@ -414,8 +415,10 @@ and `insert ... before ...` ahead of an existing policy ending in `then reject`.
 
 **Match each session's exact policy level.** This recipe covers the main
 routing instance only (routing-instance sessions do not match `rib inet.0` /
-`inet6.0`). Junos uses only the most specific `import` or `export` statement
-across global (`protocols bgp`), group, neighbor and `family <nlri>` levels.
+`inet6.0`). A neighbor's own `import` or `export` statement replaces the
+group's, and the group's replaces the global one under `protocols bgp`. Junos
+does not document how a statement under `family <nlri>` ranks, and it was not
+tested: move such a policy to the group or neighbor first.
 List every active statement (including routing instances and logical systems):
 
 ```junos
@@ -428,9 +431,10 @@ show configuration | display inheritance | display set | match "protocols bgp.*(
 - **No policy at any level:** check `Default eBGP mode` in `show bgp summary`.
   Where a direction is `accept`, use `set` without `insert`. Where it is
   `reject` (`defaults ebgp no-policy`), Junos already refuses every route in
-  that direction, so no guard is needed there until a policy is added (tested
-  in both directions on Junos 25.4R1.12; binding only the guard also kept
-  unmatched routes rejected).
+  that direction, so no guard is needed there until a policy is added. This
+  applies to eBGP only: an iBGP group without an export policy always needs the
+  guard, with `set` and no `insert`. A provider session without an export policy
+  first needs one that ends in `then reject`.
 
 Below, `OPERATOR-IN`, `OPERATOR-OUT` and `OPERATOR-IBGP-OUT` represent the
 first existing policy in each list, and `PREFIXD-IN` is the speaker import
@@ -443,9 +447,9 @@ or `then reject`. Before every commit, run
 confirm the exact line count and that every allow/marked term has `rib`,
 `community` and `route-filter`, and every `reject-marked` term has `then reject`.
 Run `commit check` (zero warnings), `commit confirmed 10`, the step's checks,
-and an explicit `commit` before pasting the next step. Juniper documents (and
-Junos 25.4R1.12 confirms) that `commit check` also confirms a pending
-`commit confirmed`, so never start the next step before checking this one.
+and an explicit `commit` before pasting the next step. In configuration mode,
+put `run` before each `show bgp`, `show route` and `show system` check. Juniper
+documents that `commit check` also confirms a pending `commit confirmed`, so never start the next step before checking this one.
 
 **Step 1 — Guard every non-speaker eBGP session and iBGP on every border router:**
 
@@ -618,7 +622,8 @@ commit check
 commit
 ```
 
-4. Step 1 last:
+4. Step 1 last. Also remove the guard from every other group that has it, or
+   `commit check` refuses the block:
 
 ```junos
 delete protocols bgp group PROVIDER-A import PREFIXD-RTBH-GUARD-IN

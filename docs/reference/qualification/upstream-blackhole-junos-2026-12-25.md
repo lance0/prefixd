@@ -36,7 +36,9 @@ pre-import `received-routes` view, where FRR lists a filtered prefix key with an
 empty entry. Every receiver absence check ran only after a fresh unmarked static
 probe route, originated at the Junos edge inside `203.0.113.0/24` or
 `2001:db8:113::/48`, reached every receiver; post-withdrawal edge absence checks
-also followed a fresh speaker probe route. No absence check relied on a sleep.
+also followed a fresh speaker probe route. No absence check relied on a sleep. The outbound and
+guard-only checks of the no-policy test in step 14 are the exception: they had no
+fresh probe.
 
 ## Results
 
@@ -48,7 +50,7 @@ also followed a fresh speaker probe route. No absence check relied on a sleep.
 | Marked routes from non-speaker eBGP peers refused at import; invalid speaker routes refused | Step 11: all four non-speaker eBGP sessions sent four marked routes each (16 total, IPv4 and IPv6, inside and outside customer space). Junos hid all 12 peer routes with `Hidden reason: Rejected by import policy`, border2 refused unselected2's four, and no other peer learned them. Speaker routes outside customer space (`192.0.2.80/32`, `2001:db8:200::80/128`) and non-host routes inside customer space (`203.0.113.128/25`, `2001:db8:113:8000::/64`) were all hidden with `Hidden reason: Rejected by import policy` and absent at every receiver. |
 | Recipe sits on top of existing export policy without replacing or widening it; no accept-all | Step 10: unmarked outside-prefix routes (static `192.0.2.100/32`, `2001:db8:200::100/128` on the edge and eBGP-learned `192.0.2.102/32`, `2001:db8:200::102/128` from unselected) were absent at all non-originating receivers while positive probes inside customer space arrived. Chaining `export [ PREFIXD-RTBH-TO-PROVIDER-A PREFIXD-RTBH-GUARD-OUT OPERATOR-OUT ]` kept `OPERATOR-OUT`'s `reject-all` intact. |
 | Install order, read-back line counts and neighbor chains verified; adding marker B keeps A | Steps 01, 03, 04, 05 and 06: each published block extracted from `vendors.md` produced the documented `show \| display set \| match` line count (15, 29/43, 61, 74), passed `commit check` with zero warnings (output saved), showed `rollback pending` under `commit confirmed 10` before explicit `commit`, and matched `show bgp neighbor` effective policy order. Step 13: re-injecting `203.0.113.54/32` and `2001:db8:113::54/128` with markers A and B kept provider A's route and delivered it to provider B; replacing with marker B alone removed it from provider A. |
-| `defaults ebgp no-policy reject` and `remove-private` verified | Step 14: with `defaults ebgp no-policy receive reject` and `advertise reject`, an unconfigured eBGP session refused both directions (`Hidden reason: Rejected by import policy` inbound, empty outbound), and binding only `PREFIXD-RTBH-GUARD-IN` / `PREFIXD-RTBH-GUARD-OUT` kept both directions closed, while removing `defaults` caused the same guard-only bindings to accept and advertise unmarked routes. Switching the speaker to private AS 64512 showed `AS path: [64501] 64512 I` without `remove-private` and `AS path: [64501] I` with `set protocols bgp group PROVIDER-A remove-private`. |
+| `defaults ebgp no-policy reject` refuses inbound routes; `remove-private` verified | Step 14: with `defaults ebgp no-policy receive reject` and `advertise reject`, an eBGP session without a policy refused an inbound route (`Hidden reason: Rejected by import policy`). Removing `defaults` made guard-only bindings accept and advertise unmarked routes. The outbound refusal, and the guard-only case under `reject`, were read without a fresh route and prove nothing on their own. Switching the speaker to private AS 64512 showed `AS path: [64501] 64512 I` without `remove-private` and `AS path: [64501] I` with `set protocols bgp group PROVIDER-A remove-private`. |
 | Withdrawal and speaker session loss remove routes everywhere | Step 15: after explicit withdrawal (`203.0.113.55/32`, `2001:db8:113::55/128`) and fresh speaker and edge probes, both prefixes were absent from Junos `inet.0`/`inet6.0`, the forwarding table and every receiver's table and `received-routes`. Stopping the speaker container (`203.0.113.56/32`, `2001:db8:113::56/128`) dropped the speaker session and removed both prefixes from Junos RIB, forwarding table and all receivers; restarting the speaker restored the session. |
 | IPv6 over IPv4 session delivers the route | Steps 05 and 15: IPv6 unicast routes traveled over the IPv4 speaker session (`local_ipv6_nexthop` set to `2001:db8:10::1`), installed `dscd` in `default.inet6`, and reached provider A over IPv6 eBGP. |
 | Per-step literal rollback and clean re-apply from `vendors.md` | Step 16: each of the four published rollback blocks ran in its own `commit check` and `commit` with zero warnings (all four outputs saved), verifying `show bgp neighbor` reverted one layer at a time (`IBGP`, `PREFIXD`, `PROVIDER-A`/`PROVIDER-B`, then all guards). `show configuration \| display set \| match "PREFIXD-RTBH\|PREFIXD-MARKER\|PREFIXD-PROVIDER"` printed nothing and baseline local-only behavior returned. Re-applying all extracted blocks passed `commit check` with zero warnings and restored delivery. |
@@ -185,8 +187,8 @@ verified that the matching check failed, and restored it to green:
   prefix to marker B alone removed provider A's route while provider B kept it.
 - **Remove `defaults ebgp no-policy` with guard-only bindings (step 14):**
   deleting `protocols bgp defaults` while `UNSELECTED` carried only
-  `PREFIXD-RTBH-GUARD-IN` / `PREFIXD-RTBH-GUARD-OUT` switched unmarked inbound
-  and outbound routes from rejected to accepted/advertised.
+  `PREFIXD-RTBH-GUARD-IN` / `PREFIXD-RTBH-GUARD-OUT` made Junos accept and
+  advertise unmarked routes.
 - **Remove `remove-private` with private speaker AS 64512 (step 14):**
   deleting `remove-private` from `PROVIDER-A` restored `64512` in the
   advertised AS path (`[64501] 64512 I`).
@@ -214,20 +216,14 @@ verified that the matching check failed, and restored it to green:
 - **Deleting `65535:666` in `PREFIXD-RTBH-IN` keeps mixed-vendor iBGP clean.**
   Removing `PREFIXD-BLACKHOLE` on marked speaker import prevented FRR 10.7.1 on
   `border2` from attaching automatic `no-export` to iBGP-learned marked routes.
-- **BGP default export in Junos is accept for active BGP routes, unless
-  `defaults ebgp no-policy` is set to `reject`.** Step 10 confirmed that
+- **BGP default export in Junos is accept for active BGP routes.** Step 10 confirmed that
   binding `PREFIXD-RTBH-TO-PROVIDER-A` alone exported unrelated eBGP routes to
-  provider A under the default `accept` mode; step 14 confirmed that under
-  `defaults ebgp no-policy receive/advertise reject`, binding only
-  `PREFIXD-RTBH-GUARD-IN`/`OUT` kept unmatched routes rejected in both
-  directions.
+  provider A. Juniper documents `defaults ebgp no-policy` as the way to change
+  that for eBGP; step 14 confirmed only the inbound refusal.
 - **`show | display set` expands bracketed community lists onto one line per
   member.** Step 03–06 read-backs printed 15, 29/43, 61 and 74 lines matching
   `PREFIXD-RTBH|PREFIXD-MARKER|PREFIXD-PROVIDER`, and every `commit check`
   passed with zero warnings.
-- **`commit check` confirms a pending `commit confirmed`.** Verified on Junos
-  25.4R1.12 before the main run: `rollback pending` in `show system commit`
-  cleared immediately upon `commit check`.
 - **`show route ... extensive` prints advertised metrics in `TSI:` above `*BGP`.**
   When checking that a route in `inet.0`/`inet6.0` carries no `no-export`,
   inspect the `Communities:` line under `*BGP`, not the `TSI:` header.
