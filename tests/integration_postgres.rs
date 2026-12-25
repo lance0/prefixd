@@ -331,11 +331,17 @@ async fn test_cli_operator_password_terminal() {
     );
 
     let backend = AuthBackend::new(ctx.repo.clone(), prefixd::config::AuthMode::Credentials);
-    for username in ["pty-admin", "pty-corrected", "pty-explicit"] {
+    // `pty-admin` typed outer spaces; verify exact-as-typed hashing and that
+    // the trimmed variant does not authenticate.
+    for (username, password) in [
+        ("pty-admin", "  pty-test-password  "),
+        ("pty-corrected", "pty-test-password"),
+        ("pty-explicit", "pty-test-password"),
+    ] {
         let operator = backend
             .authenticate(Credentials {
                 username: username.to_string(),
-                password: "pty-test-password".into(),
+                password: password.into(),
             })
             .await
             .unwrap()
@@ -354,9 +360,22 @@ async fn test_cli_operator_password_terminal() {
             "{username}"
         );
     }
-    first_admin_signs_in_over_http(&ctx, "pty-admin", "pty-test-password").await;
+    assert!(
+        backend
+            .authenticate(Credentials {
+                username: "pty-admin".to_string(),
+                password: "pty-test-password".into(),
+            })
+            .await
+            .unwrap()
+            .is_none(),
+        "prompted password must not be trimmed before hashing"
+    );
+    first_admin_signs_in_over_http(&ctx, "pty-admin", "  pty-test-password  ").await;
     for username in [
         "pty-empty",
+        "pty-short",
+        "pty-long",
         "pty-interrupt",
         "pty-eof",
         "pty-confirm-interrupt",
@@ -11177,6 +11196,48 @@ mod api_tokens {
             );
             let stderr = String::from_utf8(output.stderr).unwrap();
             assert_eq!(stderr.trim_end(), format!("error: {expected}"), "{label}");
+        }
+
+        // `operators create` enforces the API's 8 to 256 byte password rule
+        // and preserves exact bytes including outer spaces.
+        let pw_256 = "p".repeat(256);
+        let pw_257 = "p".repeat(257);
+        for (username, password, accepted) in [
+            ("pw-too-long", pw_257.as_str(), false),
+            ("pw-short", "short7!", false),
+            ("pw-empty", "", false),
+            ("pw-min8", "12345678", true),
+            ("pw-max256", pw_256.as_str(), true),
+        ] {
+            let output = cli(
+                &ctx,
+                &[
+                    "operators",
+                    "create",
+                    "--username",
+                    username,
+                    "--password",
+                    password,
+                    "--role",
+                    "operator",
+                ],
+            )
+            .await;
+            assert_eq!(
+                output.status.success(),
+                accepted,
+                "{username}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let stored = ctx.repo.get_operator_by_username(username).await.unwrap();
+            assert_eq!(stored.is_some(), accepted, "{username}");
+            if !accepted {
+                let stderr = String::from_utf8(output.stderr).unwrap();
+                assert!(
+                    stderr.contains("password must be 8 to 256 bytes"),
+                    "{username}: {stderr}"
+                );
+            }
         }
 
         sqlx::raw_sql(

@@ -122,6 +122,19 @@ impl From<Operator> for OperatorResponse {
 /// accepts.
 pub const MAX_USERNAME_LEN: usize = 64;
 
+/// Shortest password accepted when creating or changing a local operator account.
+pub const MIN_PASSWORD_LEN: usize = 8;
+
+/// Longest password accepted when creating, changing, or signing in with a
+/// local operator account.
+pub const MAX_PASSWORD_LEN: usize = 256;
+
+/// Passwords for new or changed local operator accounts must be 8 to 256
+/// bytes, the rule shared by the API and `prefixdctl operators create`.
+pub fn is_valid_password(value: &str) -> bool {
+    (MIN_PASSWORD_LEN..=MAX_PASSWORD_LEN).contains(&value.len())
+}
+
 /// Actor IDs prefixd records for principals that are not operator accounts.
 /// No username may take one, in any case, so audit rows and `created_by`
 /// cannot confuse an operator with the local CLI, `none` mode or an mTLS
@@ -166,6 +179,16 @@ mod tests {
             "MTLS-CLIENT",
         ] {
             assert!(!is_valid_username(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn passwords_match_the_shared_length_rule() {
+        for valid in ["12345678", "  spaced  ", &"x".repeat(256)] {
+            assert!(is_valid_password(valid), "len {}", valid.len());
+        }
+        for invalid in ["", "1234567", &"x".repeat(257)] {
+            assert!(!is_valid_password(invalid), "len {}", invalid.len());
         }
     }
 }

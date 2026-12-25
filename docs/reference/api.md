@@ -6208,6 +6208,12 @@ Validation rules (rejected with 400 on failure):
 - Per-source `mode=corroborating` requires a non-empty `match_dimensions`; `mode=primary` requires empty `match_dimensions`
 - Per-source `reports_end: true` is refused for a corroborating source, `fastnetmon-hostgroup`, and a webhook adapter without `fields.source_id` and `fields.action`
 - Webhook adapter `name` must match `^[a-z0-9][a-z0-9-]{0,63}$` and be unique
+- Enabled webhook adapters and heartbeat watches must fit `http.auth`,
+  `blackhole.detector_sources` and `guardrails.detector_prefix_sources`, both in
+  the running controller and in the `prefixd.yaml` on disk, which the next start
+  uses. An adapter that conflicts with an edited file blocks every correlation
+  save until one of the two is corrected. If the file can't be read, the save
+  logs a warning
 
 Turning `reports_end` on first ends the [attacks](#open-attacks) of that source
 that are still open from the last time it was on. If that cannot be stored, the
@@ -6702,6 +6708,20 @@ prefixd_http_requests_total{method="POST",route="/v1/events",status_class="2xx"}
 prefixd_http_rate_limited_total{class="ingest"} 12
 ```
 
+### HTTP request series
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `prefixd_http_in_flight_requests` | `method`, `route` | Requests currently executing in the HTTP middleware. Decremented on normal completion and when a client disconnects before a response is sent. |
+| `prefixd_http_requests_total` | `method`, `route`, `status_class` | Completed and canceled HTTP requests. `status_class` is one of `1xx`, `2xx`, `3xx`, `4xx`, `5xx`, or `canceled`. |
+| `prefixd_http_request_duration_seconds` | `method`, `route`, `status_class` | Request latency in seconds (or time waited before disconnect when `status_class="canceled"`). |
+
+Scrapes of `/metrics` are excluded from these three series. When a client
+disconnects while a request is still running, the middleware's drop guard
+lowers `prefixd_http_in_flight_requests` and records the canceled request under
+`status_class="canceled"` so client timeouts remain visible in total request
+rate and duration histograms without triggering `status_class="5xx"` alerts.
+
 ### Alerting series
 
 | Metric | Labels | Meaning |
@@ -7035,9 +7055,21 @@ The report includes a summary, chronological timeline, host events with peak
 traffic when applicable, mitigation matches/actions/expiry/durations, and audit
 trail. It identifies saved intent and leaves router enforcement unobserved.
 
-The report selects the newest 100 mitigations for the exact stored target. An undecodable mitigation
-within that selection returns `500` rather than a successful report missing that
-row. Mitigations for other targets or outside that limit do not affect the selection.
+The report selects the newest 100 mitigations and, for a host report, the newest
+1,000 events for the exact stored target. It selects up to the newest 1,000
+audit entries whose target is one of those mitigations or events, filtered in
+SQL before the limit is applied, so newer audit rows for other targets do not
+hide this incident's trail. When any of these limits cuts the selection short,
+the report states the limit and that older rows are omitted. An undecodable
+mitigation within the mitigation selection returns `500` rather than a
+successful report missing that row. Mitigations for other targets or outside
+that limit do not affect the selection.
+
+The report requires only authentication and stays available to every role.
+Operator and Admin reports include audit actors and withdrawal reasons. Below
+Operator, audit actors are omitted from the timeline and audit trail, and
+withdrawal reasons are omitted from the timeline; audit timestamps, actions and
+targets remain.
 
 **Response:** `200 OK` with `Content-Type: text/markdown`
 

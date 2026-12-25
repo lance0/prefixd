@@ -2791,6 +2791,11 @@ impl RepositoryTrait for MockRepository {
                         .target_id
                         .as_ref()
                         .is_none_or(|id| e.target_id.as_ref() == Some(id))
+                    && (filters.targets.is_empty()
+                        || filters.targets.iter().any(|(target_type, target_id)| {
+                            e.target_type.as_deref() == Some(target_type.as_str())
+                                && e.target_id.as_deref() == Some(target_id.as_str())
+                        }))
             })
             .filter(|e| {
                 params
@@ -4350,6 +4355,15 @@ impl RepositoryTrait for MockRepository {
             .take(limit as usize)
             .cloned()
             .collect())
+    }
+
+    async fn has_more_mitigations_by_ip(&self, ip: &str, count: u32) -> Result<bool> {
+        let mitigations = self.mitigations.lock().unwrap();
+        Ok(mitigations
+            .iter()
+            .filter(|m| crate::domain::same_victim(&m.victim_ip, ip))
+            .nth(count as usize)
+            .is_some())
     }
 
     // Operator methods
