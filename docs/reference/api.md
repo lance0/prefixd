@@ -3441,14 +3441,15 @@ receivers:
             credentials_file: /etc/alertmanager/prefixd-token
         send_resolved: true
 
+# Merge into the existing route tree; the root keeps its own receiver.
 route:
-  group_by: ['victim_ip', 'vector']
-  group_wait: 1s
-  group_interval: 15s
   routes:
     - matchers:
         - prefixd_attack="true"
       receiver: 'prefixd'
+      group_by: ['victim_ip', 'vector']
+      group_wait: 1s
+      group_interval: 15s
 ```
 
 Attack alert rules set the `prefixd_attack: "true"`, `victim_ip` and `vector`

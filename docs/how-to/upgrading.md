@@ -61,21 +61,21 @@ Prometheus alert relabeling for attack alerts carrying the `prefixd_attack:
 # prometheus.yml
 alerting:
   alert_relabel_configs:
-    - source_labels: [prefixd_attack, instance]
+    - source_labels: [prefixd_attack, victim_ip, instance]
       separator: ';'
-      regex: 'true;([0-9.]+)(?::[0-9]+)?'
+      regex: 'true;;([0-9.]+)(?::[0-9]+)?'
       target_label: victim_ip
       replacement: '$1'
-    - source_labels: [prefixd_attack, alertname]
+    - source_labels: [prefixd_attack, vector, alertname]
       separator: ';'
-      regex: 'true;(.+)'
+      regex: 'true;;(.+)'
       target_label: vector
       replacement: '$1'
 ```
 
-For an IPv6 `instance`, set `victim_ip` explicitly in the rule. Move the route
-off `severity` to an operator-owned label, group by `victim_ip` and `vector`,
-and use short `group_wait` and `group_interval`; the defaults can hold a second
+A label that an attack rule already sets stays as it is. For an IPv6 `instance`, set `victim_ip` explicitly in the rule. Move the route
+off `severity` to an operator-owned label, and on that route
+group by `victim_ip` and `vector` with short `group_wait` and `group_interval`; the defaults can hold a second
 victim's alert back for up to five minutes.
 
 A resolved alert that lacks `labels.victim_ip` or `labels.vector` reads the
