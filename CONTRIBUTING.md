@@ -96,10 +96,10 @@ tag moves until every suite it depends on has passed.
 
 A pull request also tests the next version bump. `just next-version` clones the
 last commit, sets the next minor version with `scripts/release-prepare.sh` and
-runs the checks that read it; it needs cosign 3.1.6 on `PATH`. CI runs the Compose suites from such a clone too,
-where the default application images don't exist. Take a version under test from
-`CARGO_PKG_VERSION` or Cargo.toml, and pass the built image to every Compose
-stack a test starts.
+runs the checks that read it; it needs cosign 3.1.6 on `PATH`. CI runs the
+Compose suites from such a clone too, where the default application images don't
+exist. Take a version under test from `CARGO_PKG_VERSION` or Cargo.toml, and
+pass the built image to every Compose stack a test starts.
 
 The Rust advisory recipe audits both the controller and separate fuzz lockfiles
 with CI's explicit `rsa` exception; warnings remain visible.
