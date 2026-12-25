@@ -81,6 +81,8 @@ def parse_fragment(name: str, text: str) -> Fragment:
                 f"{name}:{number}: expected a `- ` bullet or an indented "
                 f"continuation line, got {line!r}"
             )
+        if re.match(r"\s*(?:- )?\[[^\]]+\]:\s", line):
+            raise ValueError(f"{name}:{number}: write the link inline, `[text](../docs/...)`")
     return Fragment(name, category, root_relative_links(body) + "\n")
 
 
@@ -144,7 +146,7 @@ def assemble(changelog: str, fragments: list[Fragment]) -> str:
         return changelog
     preamble, parts = subsections(body)
     seen: dict[str, str] = {}
-    for category, text in parts:
+    for category, text in [("(top)", preamble), *parts]:
         for bullet in bullets(text):
             seen.setdefault(bullet, f"[{UNRELEASED}] `### {category}`")
     for fragment in fragments:
@@ -180,10 +182,15 @@ def assemble(changelog: str, fragments: list[Fragment]) -> str:
 
 def released_sections(changelog: str) -> dict[str, str]:
     """Each version's section, without the compare links that end the file."""
-    text = re.sub(r"(?m)^\[[^\]\n]+\]: \S+$", "", changelog)
+    text = re.sub(rf"(?m)^\[(?:{UNRELEASED}|\d[^\]\n]*)\]: \S+$", "", changelog)
     starts = [match.start() for match in SECTION.finditer(text)]
     sections = [text[a:b].rstrip() for a, b in zip(starts, [*starts[1:], len(text)], strict=True)]
-    found = {section[4 : section.index("]")]: section for section in sections}
+    found = {}
+    for section in sections:
+        name = section[4 : section.index("]")]
+        if name in found:
+            raise ValueError(f"{CHANGELOG}: more than one `## [{name}]` section")
+        found[name] = section
     found.pop(UNRELEASED, None)
     return found
 
@@ -201,7 +208,7 @@ def check_against(root: Path, base: str, changelog: str, fragments: list, edits:
     if fragments and release != version(git("show", f"{base}:Cargo.toml")):
         raise ValueError(
             f"{fragments[0].name}: left over in the release of {release}; "
-            "merge it with scripts/assemble-changelog.py"
+            f"move its entry into the `## [{release}]` section of {CHANGELOG}"
         )
     if edits:
         return
@@ -226,14 +233,16 @@ def run(root: Path, check: bool, base: str | None = None, edits: bool = False) -
         check_against(root, base, changelog, fragments, edits)
     # Fail while the notes are still growing or edited, not after the release merge.
     release_notes = runpy.run_path(str(Path(__file__).with_name("release-notes.py")))
-    dated = assembled.replace(f"## [{UNRELEASED}]", "## [0.0.0] - 2000-01-01", 1)
-    for version in ("0.0.0", *list(released_sections(changelog))[:1]):
+    # Links in the notes contain the version, so stand in one that is long enough.
+    pending = "99.99.99"
+    dated = assembled.replace(f"## [{UNRELEASED}]", f"## [{pending}] - 2000-01-01", 1)
+    for version in (pending, *list(released_sections(changelog))[:1]):
         try:
             release_notes["notes"](dated, version)
         except release_notes["NoSection"]:
             pass  # an empty [Unreleased] or an undated old heading
         except release_notes["NotesError"] as error:
-            raise ValueError(str(error).replace("0.0.0", f"[{UNRELEASED}]")) from error
+            raise ValueError(str(error).replace(pending, f"[{UNRELEASED}]")) from error
     if not fragments:
         return "no changelog fragments to assemble"
     counts = ", ".join(

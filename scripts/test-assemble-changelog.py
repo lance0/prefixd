@@ -326,6 +326,26 @@ class AssembleChangelogTests(unittest.TestCase):
         )
         assemble.run(self.tree(empty), check=True)
 
+    def test_reference_definitions_in_fragments_are_refused(self):
+        for text in ("- See [a][a].\n  [a]: ../docs/a.md\n", "- [a]: ../docs/a.md\n"):
+            root = self.tree(**{"fixed-a.md": f"### Fixed\n\n{text}"})
+            with self.subTest(text), self.assertRaisesRegex(ValueError, "write the link inline"):
+                assemble.run(root, check=True)
+
+    def test_a_bullet_above_the_first_subsection_counts_as_present(self):
+        changelog = CHANGELOG.replace("### Added", "- Early.\n\n### Added", 1)
+        root = self.tree(changelog, **{"fixed-a.md": "### Fixed\n\n- Early.\n"})
+        with self.assertRaisesRegex(ValueError, "already present"):
+            assemble.run(root, check=True)
+
+    def test_released_sections_keep_references_and_refuse_duplicates(self):
+        links = "\n[guide]: docs/a.md\n[1.0.0]: https://example.net/compare\n"
+        section = assemble.released_sections(CHANGELOG + links)["1.0.0"]
+        self.assertIn("[guide]: docs/a.md", section)
+        self.assertNotIn("compare", section)
+        with self.assertRaisesRegex(ValueError, "more than one"):
+            assemble.released_sections(CHANGELOG + "\n## [1.0.0] - 2026-01-01\n\n- Again.\n")
+
     def test_a_conflict_marker_in_the_changelog_is_refused(self):
         root = self.tree(CHANGELOG.replace("### Fixed", "<<<<<<< HEAD\n### Fixed"))
         with self.assertRaisesRegex(ValueError, "CHANGELOG.md: unresolved merge-conflict marker"):
