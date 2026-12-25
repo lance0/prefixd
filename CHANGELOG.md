@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **[Upgrade export clients and reload export
+  alerts](docs/how-to/upgrading.md#export-evidence-after-031).** Upgrade
+  `prefixdctl`, the dashboard and the controller together: against an older
+  controller without `retained`, newer `prefixdctl status` omits per-prefix
+  `unexported` detail lines and the newer dashboard hides current no-export
+  labels, while older clients treat retained warnings as current. Update other
+  health clients to check per-row `retained` and summary `historical`, reload
+  `PrefixdBlackholeNotExported` (now grouped by `fence_domain` without
+  `instance`) and route `PrefixdBlackholeExportUnknown`.
+
 ## [0.31.0] - 2026-12-25
 
 prefixd 0.31.0 can keep FlowSpec rules active while a detector reports an open
@@ -295,15 +307,6 @@ the controller upgrade.
   monitors](docs/how-to/upgrading.md#update-lease-state-monitors).** Watch
   `estimate_lapsed`, `unknown` and `prefixd_injection_lease_renewal_overdue`.
   Only a complete speaker read confirms `expired` for the held generation.
-- **[Upgrade export clients and reload export
-  alerts](docs/how-to/upgrading.md#export-evidence-after-031).** Upgrade
-  `prefixdctl`, the dashboard and the controller together: against an older
-  controller without `retained`, newer `prefixdctl status` omits per-prefix
-  `unexported` detail lines and the newer dashboard hides current no-export
-  labels, while older clients treat retained warnings as current. Update other
-  health clients to check per-row `retained` and summary `historical`, reload
-  `PrefixdBlackholeNotExported` (now grouped by `fence_domain` without
-  `instance`) and route `PrefixdBlackholeExportUnknown`.
 - **[Update speaker logs](docs/how-to/upgrading.md#update-monitoring).** Match
   `export observation summary` once per affected pass and read
   `export_evidence.error` on the rule. Update Unix socket refusal matches and
