@@ -1,7 +1,9 @@
 ### Upgrade notes
 
-- **GoBGP on Compose has a new `gobgp-net` service.** Move `ports` and
-  `networks` overrides from `gobgp` to `gobgp-net`, then run
+- **GoBGP on Compose: move `ports` overrides from `gobgp` to `gobgp-net`, or
+  port 179 is published again without a warning.** Before `up -d`, check with
+  `docker compose --profile gobgp config gobgp-net | grep -E 'host_ip|published'`;
+  no output means no published port. Move `networks` overrides too, then run
   `docker compose --profile gobgp up -d --no-build` when no attack is running.
   GoBGP is recreated once, so BGP sessions drop and rules return after the
   controller's first pass. See

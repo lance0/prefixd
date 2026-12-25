@@ -309,6 +309,39 @@ class Profiles(unittest.TestCase):
                         self.assertEqual(speaker[key], before[key])
                 self.assertEqual(services, base)
 
+    def test_guide_shows_the_bgp_port_that_a_leftover_override_publishes(self):
+        # Compose merges a leftover reset away, so no check of the merged
+        # configuration can find it. The guide's command is the safeguard.
+        guide = (ROOT / "docs/how-to/upgrading.md").read_text()
+        section = guide.split("## GoBGP network service\n")[1].split("\n## ")[0]
+        command = section.split("```bash\n")[1].split("```")[0]
+        self.assertIn("config gobgp-net", command)
+        with tempfile.TemporaryDirectory() as directory:
+            override = Path(directory) / "override.yml"
+
+            def shown(service, ports):
+                override.write_text(f"services:\n  {service}:\n    ports: {ports}\n")
+                env = {
+                    **os.environ,
+                    "COMPOSE_FILE": f"docker-compose.yml:{override}",
+                    "POSTGRES_PASSWORD": DB_PASSWORD,
+                }
+                # grep exits 1 without a match; anything on stderr is a failure.
+                result = subprocess.run(
+                    ["bash", "-c", command], cwd=ROOT, env=env, text=True, capture_output=True
+                )
+                self.assertEqual(result.stderr, "")
+                return result.stdout.split()
+
+            base = self.model("gobgp")
+            self.assertEqual(shown("gobgp", "!reset []"), ["published:", '"179"'])
+            self.assertEqual(self.model("gobgp", overlay=str(override)), base)
+            self.assertEqual(shown("gobgp-net", "!reset []"), [])
+            self.assertEqual(
+                shown("gobgp-net", '!override ["127.0.0.1:1179:179"]'),
+                ["host_ip:", "127.0.0.1", "published:", '"1179"'],
+            )
+
     def test_lab_overlay_adds_frr_without_publishing_bgp_ports(self):
         frr_image = (
             "quay.io/frrouting/frr:10.7.1"

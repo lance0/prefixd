@@ -45,25 +45,33 @@ whichever is longer.
 
 ## GoBGP network service
 
-Only for Compose installs with the `gobgp` profile, after 0.31.0. The new
-`gobgp-net` container (`prefixd-gobgp-net`) holds the network that GoBGP and
-the controller share. Before, GoBGP held it, and any restart or crash of GoBGP
-left the controller without PostgreSQL, GoBGP or clients until someone
+Only for Compose installs with the `gobgp` profile, after 0.31.0.
+
+**If an override file changes `ports` for `gobgp`, move that setting to
+`gobgp-net` before `up -d`, or port 179 is published on every host address
+again, without a warning.** With the new `docker-compose.yml` and your override
+files in place, this prints what the next `up -d` publishes:
+
+```bash
+docker compose --profile gobgp config gobgp-net | grep -E 'host_ip|published'
+```
+
+No output means no published port. `published: "179"` without a `host_ip` line
+means port 179 on every address. No prefixd command can find a leftover
+`ports: !reset []`: Compose merges it away, and `prefixdctl update verify`
+refuses override files without reading them.
+
+The new `gobgp-net` container (`prefixd-gobgp-net`) holds the network that GoBGP
+and the controller share. Before, GoBGP held it, and any restart or crash of
+GoBGP left the controller without PostgreSQL, GoBGP or clients until someone
 recreated it.
 
 1. Run [`prefixd --check`](../reference/configuration.md#validation)
    with the new image before you replace `docker-compose.yml`. With the new
    file, `docker compose run --no-deps prefixd-gobgp` needs a running
    `gobgp-net`.
-2. If an override file sets `ports` or `networks` for `gobgp`, move them to
-   `gobgp-net`. Compose refuses `networks` that stay on `gobgp`, but not
-   `ports`: after a leftover `ports: !reset []`, port 179 is published again.
-   Check the result:
-
-   ```bash
-   docker compose --profile gobgp config gobgp-net
-   ```
-
+2. Move `ports` and `networks` overrides from `gobgp` to `gobgp-net`, and run
+   the command above. Compose refuses `networks` that stay on `gobgp`.
 3. Schedule the change when no attack is running, and start the new layout:
 
    ```bash
