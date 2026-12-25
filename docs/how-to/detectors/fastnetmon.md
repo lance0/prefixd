@@ -1100,11 +1100,12 @@ protocol with the total. The vector becomes `unknown` when:
 | TCP, with SYN packets below half of all incoming packets | its share of the packets plus its share of the bits is less than 100%, for example small ACKs beside a flood of large UDP packets |
 
 ICMP, and TCP whose SYN packets alone are half of all incoming packets, need
-only the first row: that is no normal share for either. Large packets that the
-victim receives at the same time, such as a download or QUIC, therefore do not
-hide a SYN, ICMP or small-packet UDP flood.
+only the first row: that is no normal share for either. A download or QUIC at
+the same time therefore does not hide a SYN, ICMP or small-packet UDP flood that
+has at least half of the packets. Large ESP or GRE packets do hide a
+small-packet UDP flood, for example on a VPN endpoint: that is `unknown`.
 
-One case stays unclear: a small ACK flood beside a large UDP download has the
+Another case stays unclear: a small ACK flood beside a large UDP download has the
 same counters as the ACKs of normal traffic beside a UDP flood. Both are
 `unknown`.
 

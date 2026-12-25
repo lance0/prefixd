@@ -53,8 +53,8 @@ standard path:
 sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
 ```
 
-An installed old script keeps sending the old vectors. Three kinds of
-incoming report change:
+An installed old script keeps sending the old vectors. These incoming reports
+change:
 
 - A flood that FastNetMon counts only in its total, such as GRE or ESP, is now
   `unknown` instead of the vector of whatever TCP, UDP or ICMP runs beside it.
@@ -66,6 +66,10 @@ incoming report change:
 - Small TCP ACKs beside large packets of another protocol are also `unknown`,
   because the counters cannot tell a small ACK flood beside a large UDP download
   from normal ACKs beside a UDP flood.
+- A mixed attack in which no protocol has half of the packets is also `unknown`.
+  On a VPN endpoint, so is a small-packet UDP flood beside large ESP or GRE
+  packets.
+- The native endpoint no longer calls an ICMP flood `syn_flood`.
 - A direct flood on a DNS, NTP or other UDP server is now `udp_flood` instead of
   `udp_amplification` on the server's own port.
 
