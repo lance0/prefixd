@@ -382,6 +382,21 @@ prefixd cannot check it.
    marked routes over iBGP unless step 1 is on every border router.
 4. **Add `blackhole.upstreams` in prefixd.**
 
+Every export term goes at the top of the operator's existing outbound map for that
+neighbor, with its own terms and implicit deny after it; never bind a recipe map as a
+replacement, use no permit-all term anywhere, and keep `bgp ebgp-requires-policy` at its
+default with explicit inbound and outbound maps on every eBGP session. The edge's iBGP
+outbound map keeps marked host routes unchanged for the border guard and otherwise permits
+only the operator's own prefixes, so an unmarked route outside the operator's prefixes
+reaches no provider or peer.
+
+Every eBGP session except the speaker, on every border router, refuses routes carrying an
+internal marker on import before the operator's inbound terms; deny is preferred to
+deleting only the marker values, which would accept a route that the operator's own
+outbound terms could re-export. Each provider permit also matches the authorized host
+prefix list, so only an authorized host route carrying that marker can become a provider
+blackhole.
+
 FRR 10.7.1 adds `no-export` itself to a received BLACKHOLE route with `65535:666`; its
 recipe must show none after import. If import policy cannot, FRR is unsupported here.
 
@@ -555,6 +570,8 @@ providers and one unselected peer, IPv4 and IPv6. FRR is CI; Junos is a dated ma
 | One, other or both providers each see only their communities, no marker; local blackholes stay local | Drop marker match: other provider gets route; remove unmarked `no-export`: provider gets local |
 | Withdrawal and expiry remove route at both; add marker B leaves A's route and reaches B | Skip withdrawal: route stays; replace instead of append: A loses route |
 | IPv6 over IPv4 session delivers route | Remove `local_ipv6_nexthop`: no IPv6 route arrives |
+| Export terms sit at the top of the operator's own outbound map with no permit-all or replacement binding; an unmarked route outside the operator's prefixes reaches no provider or peer, on the edge and the second border | Bind the recipe map as a replacement or add a permit-all: the outside route reaches a provider or peer |
+| Every non-speaker eBGP import refuses marked routes; each provider permit also matches the host prefix list; a marked route from a provider or unselected peer, inside or outside customer space, is not exported as a blackhole | Remove the import guard and the prefix match: the route reaches a provider as a blackhole |
 
 **PR 2: Config, storage, create, protection, status and end alert.**
 

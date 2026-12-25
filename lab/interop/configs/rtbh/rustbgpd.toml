@@ -1,0 +1,38 @@
+# Speaker for the upstream-blackhole recipe lab (ADR 029 PR 1).
+# Routes are injected directly with rbgp; no controller is involved. The single
+# eBGP session to the edge router carries IPv4 and IPv6 unicast over IPv4.
+config_epoch = 2
+
+[global]
+asn = 64500
+router_id = "198.51.100.1"
+listen_port = 179
+runtime_state_dir = "/tmp/rustbgpd"
+ebgp_requires_policy = false
+
+[global.telemetry]
+prometheus_addr = "127.0.0.1:9179"
+log_format = "json"
+
+[global.telemetry.grpc_uds]
+enabled = false
+
+[global.telemetry.grpc_tcp]
+address = "127.0.0.1:50051"
+token_file = "/run/lab/rustbgpd.token"
+principal = "rtbh-lab"
+max_tier = "operator_only"
+
+[security.grpc.roles]
+rtbh-lab = "operator"
+
+[[neighbors]]
+address = "198.51.100.2"
+remote_asn = 64501
+description = "edge"
+families = ["ipv4_unicast", "ipv6_unicast"]
+# Over IPv4 transport rustbgpd suppresses IPv6 unicast to an eBGP peer unless
+# an IPv6 next hop is set. Use the speaker's on-link IPv6 address on eth1 so
+# the edge can resolve a valid best path before the step 3 discard rewrite.
+local_ipv6_nexthop = "2001:db8:10::1"
+hold_time = 30

@@ -1,0 +1,139 @@
+# Upstream-blackhole router recipe lab (ADR 029 PR 1, FRR).
+#
+# rustbgpd speaker (AS 64500) -> one FRR edge router (AS 64501, 198.51.100.2)
+#   -> provider A (AS 64502, keeps 65535:666)
+#   -> provider B (AS 64503, replaces it with 64503:666)
+#   -> unselected eBGP peer (AS 64504)
+#   -> iBGP border2 (AS 64501) -> its unselected eBGP peer (AS 64505)
+#
+# Routes are injected directly at the speaker; no prefixd or database runs here.
+# IPv4 and IPv6 unicast travel over IPv4 transport on every session. Run it
+# through lab/interop/run-frr.sh rustbgpd rtbh, which writes .run secrets.
+name: prefixd-frr-rtbh
+
+mgmt:
+  network: prefixd-frr-rtbh
+  ipv4-subnet: 172.31.233.0/24
+
+topology:
+  nodes:
+    # The rustbgpd image has no iproute2, like the FlowSpec lab's postgres
+    # namespace holder: this node owns eth1 for the speaker.
+    speaker-host:
+      kind: linux
+      image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+      entrypoint: sleep
+      cmd: infinity
+      exec:
+        - ip addr add 198.51.100.1/30 dev eth1
+        - ip -6 addr add 2001:db8:10::1/64 dev eth1
+        - ip link set eth1 up
+
+    speaker:
+      kind: linux
+      image: ghcr.io/lance0/rustbgpd:0.90.0@sha256:59982e146b0df660442ba9402ab3276355321cba4e27d357d74ca8448c82f741
+      network-mode: container:speaker-host
+      stages:
+        create:
+          wait-for:
+            - node: speaker-host
+              stage: create
+      cmd: rustbgpd /etc/rustbgpd/config.toml
+      binds:
+        - .run/prefixd-frr-rtbh/rustbgpd.toml:/etc/rustbgpd/config.toml:ro
+        - .run/prefixd-frr-rtbh/rustbgpd.token:/run/lab/rustbgpd.token:ro
+
+    edge:
+      kind: linux
+      image: quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+      binds:
+        - configs/frr-daemons:/etc/frr/daemons:ro
+        - configs/rtbh/vtysh.conf:/etc/frr/vtysh.conf:ro
+        - configs/rtbh/edge.conf:/etc/frr/frr.conf:ro
+      exec:
+        - ip addr add 198.51.100.2/30 dev eth1
+        - ip -6 addr add 2001:db8:10::2/64 dev eth1
+        - ip link set eth1 up
+        - ip addr add 198.51.100.5/30 dev eth2
+        - ip -6 addr add 2001:db8:11::1/64 dev eth2
+        - ip link set eth2 up
+        - ip addr add 198.51.100.9/30 dev eth3
+        - ip -6 addr add 2001:db8:12::1/64 dev eth3
+        - ip link set eth3 up
+        - ip addr add 198.51.100.13/30 dev eth4
+        - ip -6 addr add 2001:db8:13::1/64 dev eth4
+        - ip link set eth4 up
+        - ip addr add 198.51.100.17/30 dev eth5
+        - ip -6 addr add 2001:db8:14::1/64 dev eth5
+        - ip link set eth5 up
+
+    provider-a:
+      kind: linux
+      image: quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+      binds:
+        - configs/frr-daemons:/etc/frr/daemons:ro
+        - configs/rtbh/vtysh.conf:/etc/frr/vtysh.conf:ro
+        - configs/rtbh/provider-a.conf:/etc/frr/frr.conf:ro
+      exec:
+        - ip addr add 198.51.100.6/30 dev eth1
+        - ip -6 addr add 2001:db8:11::2/64 dev eth1
+        - ip link set eth1 up
+
+    provider-b:
+      kind: linux
+      image: quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+      binds:
+        - configs/frr-daemons:/etc/frr/daemons:ro
+        - configs/rtbh/vtysh.conf:/etc/frr/vtysh.conf:ro
+        - configs/rtbh/provider-b.conf:/etc/frr/frr.conf:ro
+      exec:
+        - ip addr add 198.51.100.10/30 dev eth1
+        - ip -6 addr add 2001:db8:12::2/64 dev eth1
+        - ip link set eth1 up
+
+    unselected:
+      kind: linux
+      image: quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+      binds:
+        - configs/frr-daemons:/etc/frr/daemons:ro
+        - configs/rtbh/vtysh.conf:/etc/frr/vtysh.conf:ro
+        - configs/rtbh/unselected.conf:/etc/frr/frr.conf:ro
+      exec:
+        - ip addr add 198.51.100.14/30 dev eth1
+        - ip -6 addr add 2001:db8:13::2/64 dev eth1
+        - ip link set eth1 up
+
+    border2:
+      kind: linux
+      image: quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+      binds:
+        - configs/frr-daemons:/etc/frr/daemons:ro
+        - configs/rtbh/vtysh.conf:/etc/frr/vtysh.conf:ro
+        - configs/rtbh/border2.conf:/etc/frr/frr.conf:ro
+      exec:
+        - ip addr add 198.51.100.18/30 dev eth1
+        - ip -6 addr add 2001:db8:14::2/64 dev eth1
+        - ip link set eth1 up
+        - ip addr add 198.51.100.21/30 dev eth2
+        - ip -6 addr add 2001:db8:15::1/64 dev eth2
+        - ip link set eth2 up
+
+    unselected2:
+      kind: linux
+      image: quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2
+      binds:
+        - configs/frr-daemons:/etc/frr/daemons:ro
+        - configs/rtbh/vtysh.conf:/etc/frr/vtysh.conf:ro
+        - configs/rtbh/unselected2.conf:/etc/frr/frr.conf:ro
+      exec:
+        - ip addr add 198.51.100.22/30 dev eth1
+        - ip -6 addr add 2001:db8:15::2/64 dev eth1
+        - ip link set eth1 up
+
+  links:
+    - endpoints: ["speaker-host:eth1", "edge:eth1"]
+    - endpoints: ["edge:eth2", "provider-a:eth1"]
+    - endpoints: ["edge:eth3", "provider-b:eth1"]
+    - endpoints: ["edge:eth4", "unselected:eth1"]
+    - endpoints: ["edge:eth5", "border2:eth1"]
+    - endpoints: ["border2:eth2", "unselected2:eth1"]

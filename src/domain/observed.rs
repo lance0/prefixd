@@ -160,6 +160,71 @@ pub struct ObservedCounts {
     pub not_evaluated: u64,
 }
 
+/// Canonical Alertmanager/Grafana fingerprint and end-time bound.
+///
+/// Every firing of one alert `(source, pop, fingerprint)` has an
+/// `external_event_id` of the form `"{fingerprint}:{startsAt:.9}"`. When that
+/// alert ends, every firing at or before `at_or_before` closes together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlertFingerprintEnd {
+    pub fingerprint: String,
+    pub at_or_before: Timestamp,
+}
+
+impl AlertFingerprintEnd {
+    pub fn new(fingerprint: impl Into<String>, at_or_before: Timestamp) -> Self {
+        Self {
+            fingerprint: fingerprint.into(),
+            at_or_before,
+        }
+    }
+
+    pub fn prefix(&self) -> String {
+        format!("{}:", self.fingerprint)
+    }
+
+    pub fn lower_bound(&self) -> String {
+        format!("{}:0000-01-01T00:00:00.000000000Z", self.fingerprint)
+    }
+
+    pub fn upper_bound(&self) -> String {
+        format!("{}:{:.9}", self.fingerprint, self.at_or_before)
+    }
+
+    pub fn matches(&self, external_event_id: Option<&str>) -> bool {
+        let Some(id) = external_event_id else {
+            return false;
+        };
+        let prefix = self.prefix();
+        let Some(suffix) = id.strip_prefix(&prefix) else {
+            return false;
+        };
+        let upper = format!("{:.9}", self.at_or_before);
+        is_canonical_utc_nanos(suffix) && suffix <= upper.as_str()
+    }
+}
+
+/// Match `YYYY-MM-DDTHH:MM:SS.NNNNNNNNNZ` (30 ASCII bytes), the canonical UTC
+/// timestamp suffix written by `/v1/signals/alertmanager`.
+pub(crate) fn is_canonical_utc_nanos(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 30 {
+        return false;
+    }
+    b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'.'
+        && b[29] == b'Z'
+        && [
+            0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+        ]
+        .into_iter()
+        .all(|i| b[i].is_ascii_digit())
+}
+
 /// The unban that marks observed rules.
 #[derive(Clone, Debug)]
 pub struct ObservedUnban {
@@ -170,6 +235,9 @@ pub struct ObservedUnban {
     pub vector: AttackVector,
     /// Set when only the ban with this event ID ends.
     pub episode: Option<String>,
+    /// Set by `/v1/signals/alertmanager`: every firing of this fingerprint on
+    /// the same source and POP at or before the end time closes with `episode`.
+    pub fingerprint_end: Option<AlertFingerprintEnd>,
     /// Victim-wide outgoing release, never an exact episode resolution.
     pub outgoing: bool,
     pub at: Timestamp,
@@ -200,7 +268,12 @@ impl ObservedUnban {
             && row.result == ObservedResult::WouldApply
             && row.unban_reported_at.is_none()
             && self.vector.unban_selects(row.vector)
-            && (self.episode.is_none() || self.episode == row.external_event_id)
+            && (self.episode.is_none()
+                || self.episode == row.external_event_id
+                || self
+                    .fingerprint_end
+                    .as_ref()
+                    .is_some_and(|fp| fp.matches(row.external_event_id.as_deref())))
             && row.effective_expires_at.is_some_and(|end| end > self.at)
     }
 }
