@@ -16,7 +16,7 @@ commercial provider's acceptance, discard or stale-route retention.
 | --- | --- |
 | Run | 2026-12-25T18:16:52Z, local run, Linux 7.0.0-30-generic; 16 steps passed in 660.6 s (every published Junos block extracted directly from `docs/reference/vendors.md`) |
 | Speaker | rustbgpd 0.90.1, AS 64500 at 198.51.100.1 and on-link IPv6 2001:db8:10::1 (`local_ipv6_nexthop`) |
-| Edge router | One virtual router running Junos 25.4R1.12 (model `vmx`), AS 64501, router ID 198.51.100.2 |
+| Edge router | One virtual router running Junos 25.4R1.12, AS 64501, router ID 198.51.100.2 |
 | Peer routers | FRR 10.7.1 peers: provider A (AS 64502, 198.51.100.6 / 2001:db8:11::2), provider B (AS 64503, 198.51.100.10 / 2001:db8:12::2), unselected eBGP peer (AS 64504, 198.51.100.14 / 2001:db8:13::2), iBGP border2 (AS 64501, 198.51.100.18 / 2001:db8:14::2), and border2's unselected eBGP peer (AS 64505, 198.51.100.22 / 2001:db8:15::2) |
 | Families | IPv4 and IPv6 unicast over one IPv4 eBGP session from the speaker; native IPv4 and IPv6 sessions from the edge to provider A, provider B, unselected peer and border2, and from border2 to unselected2 |
 | Provider triggers | Provider A keeps `65535:666`; provider B replaces it with `64503:666`; internal markers are `large:64500:900:1` and `large:64500:900:2` |

@@ -513,14 +513,26 @@ Mirror for `PROVIDER-B` (`PREFIXD-MARKER-B`, `PREFIXD-PROVIDER-B` `64503:666`).
 Read-back: **+14 lines per provider** (**43 total** with two). After
 `commit confirmed 10`, check `show bgp neighbor <provider> | match "Export:"`
 prints `[ PREFIXD-RTBH-TO-PROVIDER-A PREFIXD-RTBH-GUARD-OUT OPERATOR-OUT ]`
-(never alone), then `commit`. To add a provider later, add its marker to every
-`[ PREFIXD-MARKER-... ]` list on every border router first; routes with only
-the new marker stay local until then.
+(never alone), then `commit`.
+
+**To add a provider later,** work in this order, and check and commit each part
+on every router before the next:
+
+1. Define the new marker and add it to `PREFIXD-RTBH-GUARD-IN` and
+   `PREFIXD-RTBH-GUARD-OUT` on **every** border router.
+2. Add the provider's permit on the edge as in step 2.
+3. Only then add the marker to `PREFIXD-RTBH-IN`, and to
+   `PREFIXD-RTBH-IBGP-OUT` if you use it.
+
+Until part 3, a route with only the new marker stays local. If part 3 comes
+before a border router has the new guard, that router can pass the route on to
+its other peers.
 
 **Step 3 — Accept marked routes without `no-export` from the speaker:**
 
 Confirm `show system commit` on every border router has no `rollback pending`
-and `show bgp neighbor` still lists step 1 guards first.
+and `show bgp neighbor` still lists the step 1 guards: first in every list, or
+second behind `PREFIXD-RTBH-TO-PROVIDER-*` in a provider's export list.
 
 ```junos
 set policy-options policy-statement PREFIXD-RTBH-IN term marked-v4 from rib inet.0
@@ -825,6 +837,11 @@ check any of it.
    exceed normal announcements plus `blackhole.max_active_per_pop`, and turn
    Graceful Restart and LLGR off where allowed. Provider acceptance, discard
    and stale retention are not proven by this recipe or by prefixd.
+
+**To add a provider later,** add its marker to `MARKERS` on every other border
+router first and on the edge last. The edge uses the same list to accept marked
+routes from the speaker, so an edge that knows the new marker too early can send
+such a route to a border router that does not refuse it yet.
 
 **Rollback, in reverse order.** prefixd config is not available yet; remove
 router steps only after no marked route exists.
