@@ -6045,7 +6045,7 @@ value and adds the variable name in its `*_env` key, such as `routing_key_env`.
 Variable names are not secret; their values are never returned. See
 [alert destination secrets](configuration.md#alert-destination-secrets).
 
-**Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. See ADR 017.
+**Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. Alert deliveries follow no redirects; a 3xx response fails the delivery. Set each destination to its final URL. See ADR 017.
 
 **Operational incidents:** `operations` is a per-destination boolean, default `false`, returned only when `true`. A destination with `operations: true` receives `operations.degraded` and `operations.recovered`; filters never select them. Startup, reload and `PUT /v1/config/alerting` reject either name in the global or a destination's `events` list with `400` and `validation_failed` and `details.errors`, each error naming the key path and telling the operator to set `operations: true` instead. The editor's `PUT` keeps the flag as sent. See [operational incidents](../how-to/alerting.md#send-operational-incidents).
 
@@ -6121,7 +6121,11 @@ from 0; clients key results by it rather than by array position. Requires admin
 role. PagerDuty and Opsgenie incidents the test opens are resolved or closed
 using a unique `prefixd-test-<UUID>` ID. Opsgenie confirms asynchronous
 creation before cleanup and confirms closure; failed cleanup is a test error.
-HTTP error bodies are omitted; errors contain only the destination and status. See
+HTTP error bodies are omitted; errors contain only the destination and status.
+A 3xx response is a failed delivery because prefixd follows no redirects; its
+error is `<type> answered with a redirect (HTTP <status>); configure the final
+URL for this destination`. Redirect errors contain neither the configured URL
+nor the `Location` header. See
 [send a test alert](../how-to/alerting.md#send-a-test-alert).
 
 **Response:**

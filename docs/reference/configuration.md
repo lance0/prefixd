@@ -2809,10 +2809,11 @@ where applicable. IPv4-mapped
 IPv6 literals are checked as their underlying IPv4 addresses. Public IP literals
 and domain names remain accepted.
 
-These are URL and literal-address checks, not DNS resolution or redirect-target
-checks. They do not prevent a domain from resolving to a local address or a
-remote server from redirecting requests there. Apply network egress restrictions
-to alert destinations as needed.
+These are URL and literal-address checks, not DNS resolution checks. They do
+not prevent a domain from resolving to a local address. Alert deliveries follow
+no redirects: a 3xx response fails the delivery, and its error names neither
+the configured URL nor the `Location` header, so set each destination to its
+final URL. Apply network egress restrictions to alert destinations as needed.
 
 ---
 

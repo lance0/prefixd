@@ -24,22 +24,25 @@ pub async fn send(
 }
 
 pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value {
+    let clipped = |text: String, limit: usize| super::clip_to_limit(&text, limit).to_owned();
     let mut fields = vec![
         serde_json::json!({
             "type": "mrkdwn",
-            "text": format!("*Severity:* {}", alert.severity.label())
+            "text": clipped(format!("*Severity:* {}", alert.severity.label()), 2000)
         }),
         serde_json::json!({
             "type": "mrkdwn",
-            "text": format!("*Event:* {}", alert.event_type)
+            "text": clipped(format!("*Event:* {}", alert.event_type), 2000)
         }),
     ];
 
     let mut fallback = format!("{}: {}", alert.title, alert.message);
     if let Some((name, kind)) = alert.actor() {
         use std::fmt::Write;
-        fields
-            .push(serde_json::json!({"type": "plain_text", "text": format!("By {name} ({kind})")}));
+        fields.push(serde_json::json!({
+            "type": "plain_text",
+            "text": clipped(format!("By {name} ({kind})"), 2000)
+        }));
         // Screen readers use top-level text, where Slack parses mrkdwn.
         fallback.push_str(". By `");
         for ch in name.chars() {
@@ -63,28 +66,28 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
     if let Some(ref ip) = alert.victim_ip {
         fields.push(serde_json::json!({
             "type": "mrkdwn",
-            "text": format!("*Victim IP:* `{}`", ip)
+            "text": clipped(format!("*Victim IP:* `{}`", ip), 2000)
         }));
     }
 
     if let Some(ref vector) = alert.vector {
         fields.push(serde_json::json!({
             "type": "mrkdwn",
-            "text": format!("*Vector:* {}", vector)
+            "text": clipped(format!("*Vector:* {}", vector), 2000)
         }));
     }
 
     if let Some(ref customer) = alert.customer_id {
         fields.push(serde_json::json!({
             "type": "mrkdwn",
-            "text": format!("*Customer:* {}", customer)
+            "text": clipped(format!("*Customer:* {}", customer), 2000)
         }));
     }
 
     if let Some(ref pop) = alert.pop {
         fields.push(serde_json::json!({
             "type": "mrkdwn",
-            "text": format!("*POP:* {}", pop)
+            "text": clipped(format!("*POP:* {}", pop), 2000)
         }));
     }
 
@@ -93,7 +96,7 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
             "type": "header",
             "text": {
                 "type": "plain_text",
-                "text": alert.title,
+                "text": clipped(alert.title.clone(), 150),
                 "emoji": true
             }
         }),
@@ -101,7 +104,7 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": alert.message
+                "text": clipped(alert.message.clone(), 3000)
             }
         }),
         serde_json::json!({
@@ -112,7 +115,7 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
             "type": "context",
             "elements": [{
                 "type": "mrkdwn",
-                "text": format!("prefixd | {}", crate::time::rfc3339(alert.timestamp))
+                "text": clipped(format!("prefixd | {}", crate::time::rfc3339(alert.timestamp)), 3000)
             }]
         }),
     ];
@@ -122,7 +125,7 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
             "type": "context",
             "elements": [{
                 "type": "mrkdwn",
-                "text": format!("Mitigation ID: `{}`", mid)
+                "text": clipped(format!("Mitigation ID: `{}`", mid), 3000)
             }]
         }));
     }
@@ -132,13 +135,13 @@ pub fn build_payload(alert: &Alert, channel: Option<&str>) -> serde_json::Value 
             "type": "context",
             "elements": [{
                 "type": "mrkdwn",
-                "text": format!("Incident ID: `{}`", incident)
+                "text": clipped(format!("Incident ID: `{}`", incident), 3000)
             }]
         }));
     }
 
     let mut payload = serde_json::json!({
-        "text": fallback,
+        "text": clipped(fallback, 40000),
         "blocks": blocks,
     });
     if alert.actor().is_some() {
