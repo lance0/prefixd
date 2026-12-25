@@ -20,7 +20,7 @@ service, so `service_id` does not change. Whole-network destinations still need
 one customer's prefix to cover the network without another customer's prefix or
 asset overlapping it, and remain refused or withdrawn under an overlap as before.
 
-Only a live host rule whose ADDRESS CHANGES OWNER stops renewing; all other rules
+Only a live host rule whose address changes owner stops renewing; all other rules
 renew as before. Such a rule keeps its recorded customer and ends at its deadline.
 `attack.ending` and `attack.unprotected` tell the operator; destinations with an
 explicit `events` list need both names. FastNetMon reports an attack once, so no
