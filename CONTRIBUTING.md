@@ -86,6 +86,21 @@ Use `just --list` for focused checks such as `just fmt`, `just python`, `just sh
 `just clippy`, `just test-fast`, `just msrv` or
 `just frontend`. Recipes expose ordinary commands, and CI shares them while
 retaining separate jobs and speaker versions.
+
+CI splits each Rust feature set into two parallel jobs: library and binary tests
+(`just test-all-unit`, `just test-gobgp-unit`), and integration targets with
+doctests (`just test-all-integration`, `just test-gobgp-integration`).
+`just test-parts` checks that the two run every target cargo knows exactly once.
+The Docker job builds and tests the images at the same time; on `main` no image
+tag moves until every suite it depends on has passed.
+
+A pull request also tests the next version bump. `just next-version` clones the
+last commit, sets the next minor version with `scripts/release-prepare.sh` and
+runs the checks that read it; it needs cosign 3.1.6 on `PATH`. CI runs the
+Compose suites from such a clone too, where the default application images don't
+exist. Take a version under test from `CARGO_PKG_VERSION` or Cargo.toml, and
+pass the built image to every Compose stack a test starts.
+
 The Rust advisory recipe audits both the controller and separate fuzz lockfiles
 with CI's explicit `rsa` exception; warnings remain visible.
 
@@ -396,8 +411,9 @@ Follow the [release checklist](docs/project/release-checklist.md). In short:
 1. Run `just release-prepare X.Y.Z` on a branch. It bumps the version, points
    the Compose image defaults at the release, refreshes Cargo.lock, merges the
    changelog fragments and rolls the CHANGELOG; finish the manual items it prints.
-2. Open `chore(release): prepare vX.Y.Z`. It must pass `just gate`, every
-   rustbgpd fixture pin in CI and the upgrade proof, as recorded in its body.
+2. Open `chore(release): prepare vX.Y.Z`. It must pass `just gate`,
+   `just test-recorded-release`, every rustbgpd fixture pin in CI and the
+   upgrade proof, as recorded in its body.
 3. Merge it. `ci.yml` starts the release workflow, which requires the latest CI
    and Interop push runs to pass on that merge commit. It signs the release
    manifest before tagging `vX.Y.Z`, moving the image tags and publishing the

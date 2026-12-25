@@ -1,6 +1,6 @@
 import { eventDirection, type Event, type EventsResponse, type Mitigation, type SignalGroup } from "./api"
 import type { CorroborationRequirement } from "./corroboration"
-import type { RuleGroup } from "./rule-state"
+import type { RuleGroup, RuleStateId } from "./rule-state"
 
 /** The loaded reports, newest first, as `/v1/events` returns them. */
 export type ReportPage = Pick<EventsResponse, "events" | "has_more">
@@ -263,6 +263,8 @@ export type NowTitle =
   | {
       state: "current"
       rows: NowRow[]
+      /** How many addresses need a person, as in the menu, and whether that is all of them. Null while that is not known. */
+      inNeed: { addresses: number; isAll: boolean } | null
       /** Of the same `rows`. */
       counts: AttackCounts
       /** True only when the groups are loaded and `reportsCover` the last 15 minutes. */
@@ -278,8 +280,6 @@ export interface AttackCounts {
   /** Their rule can be newer than the list of rules. */
   late: number
   without: number
-  /** How many of `without` wait for a person. */
-  needing: number
   /** Attacks that an address sends. They get no rule. */
   from: number
   fromAddresses: number
@@ -293,11 +293,10 @@ export function countAttacks({ rows, reported, sending, due }: { rows: NowRow[];
   const on = new Set([...live.flatMap(({ key, origin }) => (origin === "detector" ? [key] : [])), ...reported])
   const ruled = new Set(live.flatMap(({ key, isRule }) => (isRule ? [key] : [])))
   const open = [...on].filter((key) => !ruled.has(key))
-  const without = new Set(open.filter((key) => !due.has(key)))
+  const without = open.filter((key) => !due.has(key)).length
 
   return {
-    on: on.size, onAddresses: addressesOf(on), covered: on.size - open.length, late: open.length - without.size, without: without.size,
-    needing: new Set(live.flatMap(({ key, group }) => (group === "needs_you" && without.has(key) ? [key] : []))).size,
+    on: on.size, onAddresses: addressesOf(on), covered: on.size - open.length, late: open.length - without, without,
     from: sending.size, fromAddresses: addressesOf(sending),
   }
 }
@@ -306,20 +305,32 @@ function addressWords(count: number): string {
   return `${count} address${count === 1 ? "" : "es"}`
 }
 
-/** How many attacks have no rule, and how many of those need a person. */
-function withoutWords({ on, late, without, needing }: AttackCounts): string | null {
+/** How many attacks have no rule. */
+function withoutWords({ on, late, without }: AttackCounts): string | null {
   if (without === 0) return on === 1 && late === 1 ? "Its rule is not known yet." : null
 
-  if (on === 1) return needing === 1 ? "It has no rule and needs you." : "It has no rule."
-  const lead = without === on ? "None of them has a rule" : `${countWords(without)} ${without === 1 ? "has" : "have"} no rule`
+  if (on === 1) return "It has no rule."
 
-  if (needing === 0) return `${lead}.`
+  return without === on ? "None of them has a rule." : `${countWords(without)} ${without === 1 ? "has" : "have"} no rule.`
+}
 
-  if (without === 1) return `${lead} and needs you.`
+const RULE_TROUBLE: Partial<Record<RuleStateId, string>> = { not_exported: "not exported to any peer", missing: "missing from the speaker" }
 
-  if (needing === without) return `${lead}, and ${needing === 2 ? "both" : `all ${needing}`} need you.`
+/**
+ * What the addresses in the title need a person for: "11 rules are not exported to any peer.
+ * 1 attack has no rule." An address can have several of them. `rules` holds the state of each rule
+ * in trouble, `waiting` counts the attacks that need a person, and `without` all that have no rule.
+ * Without `isAll` there can be more attacks than these.
+ */
+export function needWords({ rules, waiting, without, isAll }: { rules: RuleStateId[]; waiting: number; without: number; isAll: boolean }): string {
+  const troubles = Map.groupBy(rules, (id) => RULE_TROUBLE[id] ?? "not removed")
+  const attacks = Math.max(waiting, without)
 
-  return `${lead}, and ${countWords(needing).toLowerCase()} of them need${needing === 1 ? "s" : ""} you.`
+  return [
+    ...Array.from(troubles, ([trouble, { length }]) => `${length} rule${length === 1 ? " is" : "s are"} ${trouble}.`),
+    // What the configuration leaves out on purpose needs nobody.
+    ...(waiting > 0 ? [`${isAll ? "" : "At least "}${attacks} attack${attacks === 1 ? " has" : "s have"} no rule${attacks > waiting ? `, and ${isAll ? "" : "at least "}${waiting} of them wait${waiting === 1 ? "s" : ""} for you` : ""}.`] : []),
+  ].join(" ")
 }
 
 /** Rules that no loaded report explains. Says "by hand" only when that is known of each. */
@@ -343,7 +354,10 @@ export function nowTitle(view: NowTitle): string {
     return `Last known at ${view.at}. ${attacked.size > 0 ? `Attacks were reported on ${addressWords(attacked.size)}.` : others}`
   }
 
-  const { reportsKnown, counts } = view
+  const { reportsKnown, counts, inNeed } = view
+
+  // Only addresses are counted here, so that this is the number in the menu. `needWords` says the rest.
+  if (inNeed && inNeed.addresses > 0) return `${inNeed.isAll ? "" : "At least "}${addressWords(inNeed.addresses)} need${inNeed.addresses === 1 ? "s" : ""} you.`
 
   const attacksOn = (count: number, addresses: number, where: "on" | "from") => {
     const least = reportsKnown ? "" : "at least "
@@ -355,13 +369,9 @@ export function nowTitle(view: NowTitle): string {
   }
 
   const from = counts.from > 0 ? attacksOn(counts.from, counts.fromAddresses, "from") : null
-  const troubled = live.filter((row) => row.isRule && row.group === "needs_you").length
-  const trouble = troubled > 0 ? `${countWords(troubled)} rule${troubled === 1 ? " needs" : "s need"} you.` : null
 
-  if (counts.on > 0) return [attacksOn(counts.on, counts.onAddresses, "on"), withoutWords(counts), trouble, from].filter(Boolean).join(" ")
+  if (counts.on > 0) return [attacksOn(counts.on, counts.onAddresses, "on"), withoutWords(counts), from].filter(Boolean).join(" ")
   const none = from ?? (reportsKnown ? "No attacks reported." : "Whether attacks are reported is unknown.")
-
-  if (trouble) return `${none} ${trouble}`
   const active = live.filter((row) => row.group === "held" || row.group === "not_confirmed")
 
   return active.length > 0 ? `${none} ${otherRules(active, "is", "are")}` : none

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { mitigationTargetHref, parseDestination } from "@/lib/destination"
+import { canonicalAddress, mitigationTargetHref, parseDestination } from "@/lib/destination"
 
 describe("manual destination parsing", () => {
   it.each([
@@ -24,6 +24,15 @@ describe("manual destination parsing", () => {
 
   it.each(["", "203.0.113.1/33", "2001:db8::/129", "1:2:3/64", "1::2::3/64", "1.2.3.999/24", "192.0.2.01", "192.0.2.0/", "192.0.2.0/-1", "192.0.2.0/24/0", "fe80::1%eth0/128"])("refuses invalid destination %s", input => {
     expect(parseDestination(input)).toBeNull()
+  })
+
+  // The same cases as in src/domain/destination.rs, and text that is no address.
+  it.each([
+    ["2001:0db8:0113::0010", "2001:db8:113::10"], ["2001:0DB8:0113:0000:0000:0000:0000:0010", "2001:db8:113::10"], ["2001:DB8:113::10/128", "2001:db8:113::10"],
+    ["::ffff:203.0.113.10", "203.0.113.10"], ["::FFFF:CB00:710A", "203.0.113.10"], ["203.0.113.10/32", "203.0.113.10"], ["203.0.113.10", "203.0.113.10"],
+    ["2001:0DB8:0001::/48", "2001:db8:1::/48"], ["203.0.112.0/22", "203.0.112.0/22"], ["203.0.113.1/24", "203.0.113.1/24"], ["198.51.100.0/24 → any", "198.51.100.0/24 → any"],
+  ])("has one spelling for %s", (input, expected) => {
+    expect(canonicalAddress(input)).toBe(expected)
   })
 
   it("links only single destinations to address history", () => {
