@@ -4845,7 +4845,8 @@ it returns `200` for standby and draining controllers too.
 
 Pause stops automatic mitigations at this controller's POP without a restart
 ([ADR 039](../adr/039-pause-automated-mitigations.md)). Use it when a detector
-sends bad data.
+sends bad data. In the dashboard, an Admin pauses and resumes under
+**Settings → System**, which always asks for a reason.
 
 | Endpoint | Role | Purpose |
 |----------|------|---------|

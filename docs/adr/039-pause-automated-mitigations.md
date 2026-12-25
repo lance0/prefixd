@@ -3,7 +3,8 @@
 ## Status
 
 Accepted 2026-12-20; section 6's first PR is built, with the
-[amendment](#amendment-2026-12-20-as-built) below. Extends [ADR 010](010-signal-driven-architecture.md),
+[amendment](#amendment-2026-12-20-as-built) below, and the dashboard controls
+with a [second one](#amendment-2026-12-25-dashboard-controls). Extends [ADR 010](010-signal-driven-architecture.md),
 [ADR 011](011-reconciliation-loop.md), [ADR 027](027-blackhole-mitigations.md),
 [ADR 036](036-unban-hold.md) and [ADR 038](038-lifecycle-database-budget.md).
 
@@ -213,3 +214,27 @@ differs.
   an event that is gone.
 - **`corroboration_met` is sticky in storage.** Every group update keeps a stored
   `true`, so a write based on an older read never clears it.
+
+## Amendment 2026-12-25: Dashboard controls
+
+Section 6 left the dashboard controls for later. The control row, the review, the
+audit entries, the forgotten-pause alert and the state on every page are built, so
+the controls add no API and no new state.
+
+- **One place.** The button is on the Automation line of **Settings → System** and
+  exists for Admins only. Overview, Live and the wall have none: next to Withdraw
+  during an attack, a pause is the opposite of what is usually wanted. The strip
+  above every page links an Admin there, except on that page itself, and tells everyone else that an Admin can
+  resume.
+- **Both directions ask first and need a reason.** The pause says what stops and
+  what goes on. The resume shows the numbers of the review before it can be
+  confirmed. A review that cannot be read is said to be unknown and does not block
+  the resume. The API is unchanged: a resume without a reason is still accepted.
+- **Only the controller says what the state is.** A `200` counts when it is durable
+  and names the wanted state. Any answer that is not a documented refusal makes the
+  state "Not known" until `GET /v1/automation` settles it. `local_drain: unknown`
+  stays on the page as a warning.
+- **A resume is for the pause that was reviewed.** The dashboard compares the
+  revision while the dialog is open and again right before it sends. The API takes
+  no expected revision, so a pause that starts between that read and the resume can
+  still be ended by it. An expected revision in the API would close this gap.
