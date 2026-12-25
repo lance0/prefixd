@@ -1167,9 +1167,11 @@ fn exports_follow_rule_scope_session_age_epoch_and_read_cause() {
     let mut failed = BlackholeExportEvidence::from_read(
         &Err(PrefixdError::Internal("seeded_error".into())),
         None,
-        at,
+        now,
     );
-    assert_eq!(check(&rule, &peers, failed.clone(), 0, now).state, Fail);
+    let row = check(&rule, &peers, failed.clone(), 0, now);
+    assert_eq!(row.state, Fail);
+    assert_eq!(row.observed_at, Some(at));
     failed.set_read_cause(ExportReadCause::BudgetExhausted);
     let row = check(&rule, &peers, failed.clone(), 0, now);
     assert_eq!(
