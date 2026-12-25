@@ -329,133 +329,257 @@ promises to preserve service availability for the victim.
 
 ## Amendment 2026-12-25: Edge router first and selected providers
 
-First slice; supersedes §§1–5 where they differ. One local blackhole row and
-route per victim and POP remains, lease-gated, with `65535:666` and frozen next
-hop and communities.
+An Admin can send a host blackhole to chosen transit providers through the operator's edge
+router, so the attack stops before it fills the link. prefixd makes one route with one
+internal large-community marker per provider; the edge router drops traffic locally and
+passes it only to marked providers. An upstream route lasts at most one hour and is offline
+for everyone through those providers. prefixd sees only that it reached the edge router.
+Design only; no upstream code is implemented.
 
-### Shape, configuration and storage
+For example, `203.0.113.20` for Transit A and B is one route to `198.51.100.9` with both markers.
 
-The speaker sends the route to the operator's edge router over eBGP; router policy
-applies each provider's contract and exports to it (direct session later). One
-route carries one marker per selected provider in `BlackholeRule.large_communities`;
-two providers put two markers on one route. Router policy puts the marked term
-before any term adding `no-export`, discards locally without it (a route with
-`no-export` is not sent to eBGP even after export strips it; operator report,
-untested), exports to a provider only on its marker with all communities replaced
-by that provider's own and next hop self, rejects marked routes toward other eBGP
-peers first, and keeps `no-export` on unmarked blackholes. An operator term adding
-`no-export` or `no-advertise` suppresses delivery.
+```yaml
+blackhole:
+  enabled: true
+  leased: true
+  upstreams:
+    - {name: transit-a, marker: "64500:900:1", prefixes: ["203.0.113.0/24"],
+       edge_routers: ["198.51.100.9"], tested_ipv4: 2026-12-20}
+    - {name: transit-b, marker: "64500:900:2", prefixes: ["203.0.113.0/24"],
+       edge_routers: ["198.51.100.9"], tested_ipv6: 2026-12-22}
+```
 
-`blackhole.upstreams` entries have `name`, large-community `marker`, `prefixes`,
-nonempty speaker-peer `edge_routers`, optional `tested_ipv4`/`tested_ipv6` dates
-(absent = untested). Empty means off; entries require `enabled`, `leased`, speaker
-lease capability and inventory at load and `--check`, no unleased fallback. Refuse
-duplicate or invalid name/marker, marker in `blackhole.large_communities`, unowned
-prefix, >32 configured plus selected markers, or victim outside chosen prefixes;
-routers and prefixes must be unique.
+| Earlier rule | This slice |
+| --- | --- |
+| Target set fixed; per-provider withdrawal deferred (§1, decision 3) | Admin adds providers; no removal; withdraw the whole rule to remove one |
+| Removing/repointing a profile with live intent refused (§1) | Allowed; startup refuses only a marker conflict with a live or pending row |
+| Profile caps, 600 s, two victims, ten per minute (decision 1) | Out; blackhole quotas, shared rate limit and the one-hour cap apply |
+| Provider session max-prefix headroom (§3) | Operator checks it; the guide says so |
+| Unknown stale retention blocks a profile (decision 4) | Untested, with withdrawal warning; turn GR/LLGR off where possible |
+| Qualification before enforcement (§5) | Dated test plus one extra confirmation; absent date means untested |
+| Per-peer attribute check (§4) | Replaced: local route equals frozen route and listed edge routers committed; export policy changes are unseen |
+| Inventory recheck before repair (§3) | Safelist still withdraws; inventory or prefix loss warns and blocks changes |
+| Leased only; Admin create; no detector markers | Unchanged; Admin also changes or sets end; Operator may withdraw only |
 
-Migration 042 adds only `mitigations.upstream_profiles TEXT[]` with
-`CHECK (upstream_profiles IS NULL OR (action_type = 'blackhole' AND cardinality(upstream_profiles) > 0))`.
-NULL is local; a non-empty sorted name list is upstream. Markers stay in frozen
-`BlackholeRule.large_communities`; add no fields (`deny_unknown_fields`). No table
-or index. Migration 042 is one-way: stop all controllers, verify a backup and
-upgrade together. An older binary refuses schema 42; rollback restores the backup,
-never an old controller on a row with providers. A row owns its markers: repair
-and withdrawal use the frozen route, not config, so removing or repointing a
-provider does not block either. An extension only appends; never reuse a marker
-while a live or pending row carries it. A provider gone from config or missing its
-marker is unknown with a warning.
+### Router recipe and install order
 
-### Create, change and detectors
+One blackhole row and route remain per victim/POP, keeping `65535:666`, frozen next hop and
+standard communities, configured large communities, and one marker per provider in
+`BlackholeRule.large_communities`. The speaker exports to every permitted peer; limit it to
+`edge_routers`. Every border router that can learn a marked route, over eBGP or iBGP, needs
+the export guard. Install in this order, checking each step, and roll back in reverse;
+prefixd cannot check it.
 
-Manual creation is Admin only with optional `upstreams` names; omitted or empty
-is a local blackhole. Reason, `confirm_victim_ip` and explicit positive TTL
-remain required. An untested provider for the victim's family shows a red
-warning and needs one extra confirmation (UI tick, CLI flag; API refuses).
-Detectors create local blackholes only. Existing blackhole quotas and shared
-rate limit apply; one route is one slot.
+1. **Reject marked routes toward every eBGP peer, on every border router first.** No
+   unselected peer may receive them; otherwise eBGP or iBGP reaches a border router that exports.
+2. **Permit each marker only toward its provider, on the edge router, ahead of the generic
+   reject.** Replace all communities, markers included, with that provider's complete list
+   and next hop self; `65535:666` comes from this term if wanted. `no-export` or
+   `no-advertise` added here or by policy suppresses delivery.
+3. **Accept marked routes without `no-export` and discard locally, on the edge router.**
+   Match before any blackhole term adding `no-export`; it would block eBGP even if export
+   strips it (operator report, untested). Keep `no-export` on local blackholes. Do not send
+   marked routes over iBGP unless step 1 is on every border router.
+4. **Add `blackhole.upstreams` in prefixd.**
 
-An Admin may add providers to a live blackhole and/or set a new end with a new
-Admin action; the Operator extension stays FlowSpec-only. A new end is from now,
-at most `min(blackhole.max_ttl_seconds, 3600)`, never shortens, and ignores
-`guardrails.max_lifetime_seconds` and open-attack age; providers may be added
-without moving it. Removing one withdraws the rule. It holds the lifecycle
-mutex, rechecks safelist, inventory, added provider prefixes and pending
-withdrawal, refuses dry-run, ownership loss or an unleased row, saves first,
-then re-adds the same key. It clears `deferred_by` (`unban_deferral_cleared`)
-and audits the Admin, provider/end change and reason with the original creator
-kept. Reconciliation replaces a recognized route differing from its row via
-`AddLeasedPath`; unrecognized routes stay.
+FRR 10.7.1 adds `no-export` itself to a received BLACKHOLE route with `65535:666`; its
+recipe must show none after import. If import policy cannot, FRR is unsupported here.
 
-A detector ban on a row with providers changes nothing: no end, hold, event write,
-audit, broadcast or lease-bound change. It answers `202` with status and rule
-outcome `covered`, reason `already covered`, never `extended`; observing playbooks
-record covered unchanged. A detector unban neither withdraws nor defers and
-answers `rule_kept` in `kept_mitigation_ids`, with `reports_end` on or off, stored
-in `unban_kept_ids` for replay.
+### Configuration and storage
 
-A down edge-router session does not refuse: the row is saved, the speaker
-accepts it, exports to routers that are up, and warns by showing waiting for
-session. Bad victim, safelist, inventory, pending withdrawal or full limit still
-refuses.
+| Field | Meaning |
+| --- | --- |
+| `name` | Unique nonempty name; rows and responses select by name |
+| `marker` | Unique large community, not in `blackhole.large_communities`; internal |
+| `prefixes` | Nonempty unique agreed CIDRs; victim must lie in each selected provider's prefixes |
+| `edge_routers` | Nonempty unique speaker-peer addresses, not provider addresses |
+| `tested_ipv4`, `tested_ipv6` | Optional dates; absent = never tested; families independent |
 
-### What is shown, alerted and bounded
+Empty `upstreams` is off. Entries require `enabled`, `leased`, speaker lease capability and
+inventory at load and `--check`, no unleased fallback; `blackhole` stays restart-only.
+Refuse invalid/duplicate name or marker, marker in `blackhole.large_communities`,
+missing/duplicate routers or prefixes, prefix outside inventory, or over 32 configured plus selected markers.
 
-One line per selected provider; unselected ones say "not selected. The attack can
-still fill this link." "sent to edge router. Drop not confirmed." means every
-listed edge router has the route in the speaker's Adj-RIB-Out; "waiting for
-session" means not Established; "unknown" covers withheld, pending, failed,
-partial or unobserved reads. None proves install or provider discard. Never write
-"exported to provider" or "dropped". Show: "This address is offline for its users
-too. Less traffic in your detector does not prove that the attack has ended."
+Migration 042 adds `mitigations.upstreams JSONB` with a blackhole-only CHECK and extends
+`observed_rules.effect` CHECK with `covered`; no table or index. NULL is local. The row
+object holds sorted providers and stored markers, earlier large-community sets, and terminal
+warnings:
 
-Add a per-provider warning, health reason, metric and alert when any listed
-edge router of a selected provider lacks the route; `prefixd_blackhole_unexported`
-fires only when no Established peer has it. Reuse `attack.ending` once per
-unchanged end at 10 minutes before it for rows with providers, with or without
-an open attack, with "Traffic to this address returns at HH:MM UTC. We cannot
-see if the attack has ended." Do not also send the open-attack warning.
+```json
+{"providers":[{"name":"transit-a","marker":"64500:900:1"}],
+ "earlier_large_communities":[["65000:1"]],
+ "withdrawn_not_established":[{"provider":"transit-a","router":"198.51.100.9"}]}
+```
 
-If prefixd stops, rustbgpd removes the local route within one lease plus RIB
-lag; router and provider may keep a stale route via Graceful Restart or LLGR,
-unmeasured. In a database outage renewal stops one margin after the latest
-leased expiry of the owner, then one lease passes: a 3600-second blackhole with
-60-second settings is about 62 minutes plus RIB lag.
+Final large communities stay in frozen `BlackholeRule.large_communities`; each route change
+appends the previous set to history. Add no fields to `BlackholeRule` (`deny_unknown_fields`).
+Every mitigation read selects `upstreams`; an omitted column is an error, never NULL. A
+terminal leftover matches the row's prefix, next hop, owner and standard communities, and
+large communities equal final or earlier set; orphan cleanup and startup use it. Startup
+also reads live rows and pending withdrawals and refuses, naming rows, if a configured
+marker is on a row without that provider name. `--check` sees no database; never reuse a
+removed provider's marker, since a router may keep its policy.
+
+Config changes never rewrite rows. A provider gone from config or whose stored marker differs
+shows unknown with a warning; withdraw the whole rule to remove it. Migration 042 is one-way:
+stop all controllers, verify a backup and upgrade together. An older binary refuses schema 42;
+rollback restores the backup, never an old controller on rows with providers.
+
+### Rights, create and change
+
+`none` and `mtls` act as other Admin actions (`none` = anonymous Admin; `mtls` = every
+verified certificate). With upstreams under `none`, startup warns anyone reaching the API
+can start them. Operator may withdraw (end) an upstream blackhole but gets `403` to create,
+extend or widen; ingest tokens get `403` for new actions; Operator FlowSpec extension stays
+FlowSpec-only.
+
+Manual `action: blackhole` create takes optional `upstreams` names (empty local). Blackhole
+create/change refuse unknown fields with `400`; `upstreams`/`confirm_untested_providers` with
+another action, unknown or duplicate provider names are `400`; clients compare returned names.
+Reason, `confirm_victim_ip` and positive TTL stay required. Upstream TTL is at most
+`min(blackhole.max_ttl_seconds, 3600)`.
+An untested provider for the victim's family warns red and needs `confirm_untested_providers`
+exactly listing those names; missing or different returns `400`, code
+`untested_provider_confirmation_required`, names in `details.providers`. Later adds need the
+same; families do not substitute. Detectors create local only. Blackhole quotas and shared
+`max_new_per_minute` apply; one route is one slot. Dry-run create records provider intent,
+sends nothing and shows no delivery line; observing playbooks create local only and record
+`covered` on a row with providers.
+
+Admin change is `POST /v1/mitigations/{id}/upstreams` with `upstreams` to add, optional
+`ttl_seconds`, required `expected_updated_at`, `reason` and `confirm_untested_providers`.
+An existing name is a no-op; no added provider and unchanged end returns `200` with no write,
+audit or deferral clear. Only live enforced rows change: dry-run, pending withdrawal,
+ownership loss, unleased row or changed `expected_updated_at` is `409`. Under lifecycle
+mutex it rechecks safelist, inventory and every selected/added provider prefix, rebuilds the
+route under the same key and owner with appended markers, saves first, then re-adds via
+`AddLeasedPath` under that owner.
+
+The first provider on a local row requires `ttl_seconds` at most one hour from now,
+replacing the end even when earlier. On a row with providers, a new end is optional, capped,
+never earlier (`422`); Admin may set only a new end on a local row, same rules. The cap is
+`min(blackhole.max_ttl_seconds, 3600)` and ignores `guardrails.max_lifetime_seconds` and open
+attack age. Change only adds providers; removing one withdraws the whole rule. Any real change
+clears `deferred_by` (`unban_deferral_cleared`) and audits Admin, old/new providers/end and
+reason; the admission audit with creator stays. Adding only a provider leaves the end. A down
+edge-router session never refuses create or change: the row is saved, the speaker accepts the
+local route and exports to routers that are up.
+
+Saved plus failed speaker add returns `202`, `announcement_outcome: "unconfirmed"`, "saved,
+add not confirmed"; reconciliation replaces a recognized route via `AddLeasedPath`, never an
+unrecognized one. Lost COMMIT returns `503` with commit unknown, not "saved"; refresh before
+retry. Late older adds can revert markers until repair; terminal cleanup removes them from
+history.
+
+### Detectors, covered outcome and unban
+
+A detector ban on a row with providers changes no end, hold, route or lease bound. The event
+is stored and linked with outcome `covered`, so a resend is a duplicate and the attack is
+protected. Response `202`, status and rule outcome `covered`, reason `already covered`, never
+`extended`. Add `covered` to `EventOutcome`, `RuleOutcome`, attack coverage, renewal and
+lost-rule selection, unban and held-rule selection, event filters, CLI, dashboard, API
+reference, FastNetMon retry and mocks. Observing uses `ObservedEffect::Covered` with unchanged
+expiry; migration 042 extends the observed effect CHECK.
+
+A detector unban never withdraws or defers such a row: it answers `rule_kept` with the row in
+`kept_mitigation_ids`, third reason "rule has providers; only an operator or end stops it".
+It always stores the ADR 045 decision (kept, deferred and deferred operation IDs) even with
+`reports_end` off in `unban_kept_ids`; replay is identical. `unban_kept_ids` is also the ADR
+045 version marker, so partial storage changes replay for other rules.
+
+### Status, warning and health
+
+Create/change responses, rule details and mitigation WebSocket messages carry `upstreams`
+lines `{name, selected, state, warning}`; the CLI prints them. Markers and provider
+community lists are not returned. For each selected provider on a live enforced row:
+
+| Line | Condition |
+| --- | --- |
+| `sent to edge router. Drop not confirmed.` | Pass started after last row change; local route equals frozen route; every router listed for it Established and committed |
+| `waiting for session` | Local route known, no unknown/uncommitted router, at least one router listed for it not Established |
+| `unknown` | Anything else: no later pass, local route absent/different, failed/partial/unobserved read, Established router withholds/pends, config provider missing/marker differs |
+
+Unknown beats down beats sent. A configured provider not selected says `not selected. The
+attack can still fill this link.` None proves router install, provider acceptance or discard;
+export policy stripping the marker is undetected. This replaces the §4 attribute check.
+
+If a listed router was not Established at withdrawal or expiry, store and show per pair:
+`withdrawn here. {router} was not connected and may still send this route to {provider}. Check
+the router.` Turn GR/LLGR off where allowed; unknown retention is untested, not blocking.
+Show: `This address is offline for its users too. Less traffic in your detector does not prove
+that the attack has ended.` Never write "exported to provider" or "dropped".
+
+Add one health reason `upstream_blackhole_not_sent` when any selected provider is not sent;
+existing `prefixd_blackhole_unexported` still fires only with no Established peer. No
+per-provider metric or alert yet.
+
+Ten minutes before a live provider row ends, or at once if less, send `attack.ending` once
+per unchanged end and controller run from the row's own end, even without open attack;
+restart may repeat. Message: `prefixd withdraws this blackhole at HH:MM UTC. Traffic to the
+address can return after that. We cannot see if the attack has ended.` Do not also send the
+open-attack warning.
+
+### Lifecycle, outage and inventory limits
+
+When prefixd stops, rustbgpd removes the local route within one lease plus RIB lag;
+router/provider may retain it via GR or LLGR, unmeasured. During a database outage rustbgpd
+removes it only after the latest end of any leased rule of this controller, plus one margin
+and one lease. A 3600-second blackhole with 60-second settings ending last lasts about 62
+minutes; a later leased FlowSpec extends it. The guide shows manual edge-router removal.
+
+A safelist entry withdraws the row, as today. Inventory or provider-prefix loss leaves it
+until its end with a warning; no provider can be added and no new end set. This replaces §3's
+inventory recheck for repairs. Provider prefix limits must exceed normal routes plus
+`blackhole.max_active_per_pop`; prefixd cannot see it.
 
 ### Not proven and left for later
 
-The router recipe is untested; provider acceptance, discard, activation and stale
-retention are unproven (a test date records a practice test only). Later: direct
-provider sessions (dedicated session, one `default_action = "deny"` export policy
-because rustbgpd permits a route no policy denies, an import policy accepting
-nothing, whole-chain check); IX route servers; verification records; provider
-presets; automatic leak removal; per-provider withdrawal.
+The router recipe is untested. Provider acceptance, discard, activation and stale retention
+are not proven by prefixd; a test date records a practice test only. Later: direct provider
+sessions (dedicated session, one `default_action = "deny"` export policy because rustbgpd
+permits a route no policy denies, an import policy accepting nothing, whole-chain check); IX
+route servers; verification records; provider presets; leak removal; per-provider withdrawal.
 
 ### Delivery
 
-**PR 1: Router recipe and lab.** Junos and FRR recipes; lab with an edge router,
-two fake providers and one unselected peer, IPv4 and IPv6. One provider keeps
-`65535:666`, one replaces it. Must fail if the isolation term is removed (the
-unselected peer receives the route) or `no-export` is added on marked import (the
-provider receives nothing). Local blackholes still work and stay local.
+PR 2 and PR 3 ship in one release; do not announce upstream blackholes before PR 3. Each bar
+has its control next to it.
 
-**PR 2: Config, storage, create, protection, display.** Config validation,
-migration 042, manual create with `upstreams`, detector protection, status,
-warning and alert, CLI, form and guide. Bars: duplicate name/marker, marker in
-`blackhole.large_communities`, unleased or disabled config, unowned prefix, victim
-outside provider prefix and over 32 markers are refused; a detector ban on a live
-upstream row leaves `expires_at`, `updated_at`, hold and lease bound unchanged; an
-unban keeps it with `rule_kept`; a down edge router does not refuse; a failed read
-is unknown; either edge router missing the route warns; no output says "exported
-to provider" or "dropped". Negative controls remove each guard and must fail; an
-older binary refuses schema 42.
+**PR 1: Router recipe and lab.** Junos and FRR recipes; lab with an edge router, two fake
+providers and one unselected peer, IPv4 and IPv6. FRR is CI; Junos is a dated manual receipt.
 
-**PR 3: Add providers, extend, expiry alert.** Admin-only add and/or new end;
-expiry alert. Tests use a local blackhole created by a detector. Bars: adding a
-provider keeps the row ID and key, sends no withdrawal and replaces the route;
-removing one withdraws the rule; Operator gets 403; a new end is from now, never
-shortens, never exceeds the cap and ignores `max_lifetime_seconds`; safelist,
-inventory, pending-withdrawal and unleased refusals; a waiting unban is cleared
-with audit; the 10-minute alert fires once without an open attack. Negative
-controls remove the cap, shorten, skip the recheck, keep the deferral, and
-duplicate the alert; each must fail. Do not announce before PR 3.
+| Bar | Control |
+| --- | --- |
+| FRR import leaves no `no-export` despite `65535:666`; second border over iBGP reaches no unselected eBGP peer | Remove import removal: provider gets nothing; remove reject term: peer gets route |
+| Each install step in order leaks nothing; no `no-export` reaches provider import; router without recipe keeps routes local | Skip step 1 and do step 3: peer gets route; add `no-export` on marked import: provider gets nothing; install without reject: peer gets it |
+| One, other or both providers each see only their communities, no marker; local blackholes stay local | Drop marker match: other provider gets route; remove unmarked `no-export`: provider gets local |
+| Withdrawal and expiry remove route at both; add marker B leaves A's route and reaches B | Skip withdrawal: route stays; replace instead of append: A loses route |
+| IPv6 over IPv4 session delivers route | Remove `local_ipv6_nexthop`: no IPv6 route arrives |
+
+**PR 2: Config, storage, create, protection, status and end alert.**
+
+| Bar | Control |
+| --- | --- |
+| Create with providers over 3600 s refused with `max_ttl_seconds` above 3600; untested create/add needs exact names per family, `400` lists them | Raise cap: accepted; remove family check: IPv4 accepted from IPv6 date |
+| `none`, `bearer`, `credentials` and `mtls` modes: Operator/ingest `403` on create/change, Operator withdraws, warning under `none`; unknown field, provider fields on other action and unknown provider are `400` | Remove role check: succeeds; remove warning: log missing; drop unknown-field refusal: typo creates local |
+| Covered ban changes no rule field (end, updated_at, hold, lease bound), does not raise `attack.unprotected`, resend duplicate FastNetMon accepts, response/outcome `covered`; observing effect `covered` passes CHECK | Remove `covered` from coverage: unprotected/retry fails; remove from CHECK: write fails |
+| Unban keeps row with `rule_kept`; ADR 045 decision stored; replay same with `reports_end` on/off | Store only kept IDs: replay differs with `reports_end` off |
+| Marker conflict with live or pending row refuses startup naming row; `--check` sees no DB; safelist withdraws; inventory/prefix loss warns and blocks change | Remove conflict check: starts; remove safelist recheck: stays; remove inventory block: change succeeds |
+| Restart/takeover repair same markers; schema 41 upgrade with live local and pending works; older binary refuses 42; every read returns providers, missing column errors | Drop history/upstreams from read: treated local; omit migration: old binary starts; remove one SELECT column: defaults local |
+| Saved add failure is `202` unconfirmed; lost COMMIT is `503` unknown; never "sent" | Return `202` on commit loss or `503` when saved: both wrong |
+| Unknown beats down beats sent; missing route, failed read or old evidence is `unknown`; unselected line shown; down router does not refuse create, shows waiting | Remove precedence: shows sent; drop route/marker check: falsely sent; ignore failed read or drop unselected line: fails; refuse down router: fails |
+| One health reason when selected provider not sent; no new metric or alert; wording never "exported to provider"/"dropped" | Remove health condition: missing; add metric/alert: fails; grep forbidden wording: fails |
+| Ten-minute alert once per unchanged end, less than ten at once, exact message, no duplicate open-attack warning | Duplicate alert; remove dedup; old message; send both: each fails |
+| Dry-run create sends nothing, no delivery line; dry-run change `409`; observing creates local only | Let dry-run change call speaker: test fails |
+
+**PR 3: Add providers, new end and change safety.** Tests use a local blackhole made by a detector.
+
+| Bar | Control |
+| --- | --- |
+| Adding provider keeps row ID/key, no withdrawal, replaces route; first provider on long local needs TTL capped at one hour, sets end from now even if shorter | Withdraw first: ID changes/old marker stays; omit TTL: accepted; keep old end: fails |
+| Row with providers: provider-only add leaves end; end-only local capped at one hour ignoring `max_lifetime_seconds`, never earlier; earlier end `422`; existing provider idempotent `200`, no audit/write | Shorten end: accepted; move end on provider-only add or apply `max_lifetime_seconds`: fails; write timestamp: idempotency fails |
+| Provider-only add clears waiting unban with `unban_deferral_cleared` audit, end stays | Keep `deferred_by`: still deferred; clear end: changes |
+| Two Admins: one `409`, no provider lost; detector ban/unban between read and save does not win; row change `409` | Drop `expected_updated_at`: both overwrite; remove expected check: Admin overwrites detector |
+| Safelist, inventory, pending withdrawal and unleased row refuse change; Operator `403` for change, can withdraw; later untested add needs confirmation | Remove each check: matching refusal fails; remove role check: Operator succeeds; remove family check: accepted |
+| Saved add failure shows new provider `unknown`, never sent; next pass repairs; held old add after change/withdrawal cleaned, restart not refused; handshake, not sleep | Skip reconciliation: remains sent; skip marker check: falsely sent; remove history match: leftover remains/startup refuses |
+| No request removes one provider while keeping the rule; withdrawing removes both markers | Skip one marker withdrawal: remains; rule kept |
