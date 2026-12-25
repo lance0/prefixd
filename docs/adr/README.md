@@ -36,7 +36,7 @@ Format follows [Michael Nygard's template](https://cognitect.com/blog/2011/11/15
 | [026](026-facelift-framework-scope.md) | Defer framework migration during the facelift | Accepted; amended 2026-11-14 to cancel the Loco migration | 2026-10-17 |
 | [027](027-blackhole-mitigations.md) | Remotely triggered blackhole host routes as a second mitigation kind | Accepted; amended by [034](034-source-bound-api-tokens.md); controller fence superseded by [042](042-controller-fence.md) | 2026-10-19 |
 | [028](028-amplification-matches.md) | Amplification-aware FlowSpec matches | Accepted; amended 2026-11-12 for manual TCP flags | 2026-10-19 |
-| [029](029-upstream-blackholing.md) | Provider-scoped upstream blackholing | Accepted (design only) | 2026-10-24 |
+| [029](029-upstream-blackholing.md) | Provider-scoped upstream blackholing | Accepted (design only); amended 2026-12-25 for an edge-router first slice | 2026-10-24 |
 | [030](030-scrubber-diversion.md) | Guarded diversion to an external scrubber | Accepted; return-leg amendment accepted 2026-11-12 and implemented | 2026-11-02 |
 | [031](031-source-prefix-matches.md) | Manual source-prefix FlowSpec matches | Accepted; implemented in v0.23.0 | 2026-10-22 |
 | [032](032-vpn-flowspec-scope.md) | Scoped VPN FlowSpec origination | Accepted (implementation in progress) | 2026-11-08 |
