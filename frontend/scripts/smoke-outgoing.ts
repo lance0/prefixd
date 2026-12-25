@@ -35,8 +35,8 @@ try {
   await page.getByRole("navigation", { name: "History" }).getByRole("link", { name: "Outgoing attacks" }).focus()
   await page.keyboard.press("Enter")
   await page.getByRole("heading", { level: 1, name: "Outgoing attacks" }).waitFor()
-  await itemOf(page, ADDRESS).getByText("2 attacks on 2 days").waitFor()
-  await itemOf(page, OTHER).getByText("No customer recorded").filter({ visible: true }).waitFor()
+  await itemOf(page, ADDRESS).getByText("Attacks: 2 attacks on 2 days").waitFor()
+  await itemOf(page, OTHER).getByText("No customer recorded").filter({ visible: true }).last().waitFor()
   assert.deepEqual(await page.locator("[data-item]").allTextContents(), [`${ADDRESS}, Example Customer, 2 attacks on 2 days`, `${OTHER}, No customer recorded, 1 attack`], "the order of the controller")
 
   await page.keyboard.press("j")
@@ -67,7 +67,7 @@ try {
 
   const phone = await open(390, 844)
   await phone.goto(`${origin}/outgoing-attacks`)
-  await itemOf(phone, ADDRESS).getByText("2 attacks on 2 days").waitFor()
+  await itemOf(phone, ADDRESS).getByText("Attacks: 2 attacks on 2 days").waitFor()
   await itemOf(phone, OTHER).locator("time").waitFor()
   const fits = () => phone.evaluate(() => [...document.querySelectorAll("html, [data-panel] .overflow-y-auto")].every((element) => element.scrollWidth <= element.clientWidth))
   assert(await fits(), "the list must not scroll sideways")
