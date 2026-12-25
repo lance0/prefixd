@@ -921,7 +921,11 @@ safelist:
 
 Entries are host addresses or CIDRs. An IPv4-mapped IPv6 entry
 (`::ffff:203.0.113.10/128`) is refused at load, naming the IPv4 form, because
-victims are matched as IPv4 and it would never protect the host.
+victims are matched as IPv4 and it would never protect the host. An IPv6 prefix
+length with a leading zero, such as `2001:db8::/032`, is refused too: PostgreSQL
+cannot parse it as `inet`, and one stored entry with that spelling makes every
+safelist overlap check fail. IPv4 lengths with a leading zero (`10.1.0.0/08`),
+host bits and uppercase IPv6 addresses remain accepted and are stored as typed.
 
 ### Correlation
 
@@ -1344,6 +1348,19 @@ correlation:
 | `confidence_scale` | no | float | Divisor (e.g. `100` for 0–100 scales) |
 | `source_id_prefix` | no | string | Prefix prepended to extracted `source_id` |
 | `transforms` | no | map | Per-field transforms applied post-extraction (see below) |
+
+Every `fields.*` JSONPath must select at most one value. A missing path keeps
+the field's default: `ban` for action, receipt time for timestamp, absent
+rates, confidence, source ID and ports, and `unknown` or `default_vector` for
+vector. A `null` value keeps that default for action, vector, rates,
+confidence, source ID and ports; `victim_ip` is required, so a missing or null
+`victim_ip` is refused, and a null `timestamp` refuses a ban and becomes the
+receipt time for an unban. Selecting several values rejects the event with a
+mapping error (`validation_failed`), including each path of a `computed`
+transform. An unban still reaches its rules when `timestamp`, `bps`, `pps`,
+`confidence` or either port path selects several values: those fields are
+dropped as they are for a bad value. Several matches on `action`, `vector`,
+`victim_ip` or `source_id` refuse the event.
 
 Untransformed `bps` and `pps` JSON integers retain their exact signed 64-bit
 values, including both endpoints. Fractional sizes round down, so a ban with

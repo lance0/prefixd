@@ -1547,10 +1547,11 @@ async fn ingest_webhook_inner(
     // A signed body carries no nonce: only its event ID makes a replay a
     // duplicate. An adapter on an allowlist reaches blackholes or prefix
     // rules, so a ban without an ID refuses the whole payload before
-    // admission, whatever made `fields.source_id` miss (absent, null, wrong
-    // type or ambiguous). An HMAC adapter's unban needs one too, so a replay
-    // reuses its original targets instead of withdrawing a later ban's
-    // mitigation; only that item is refused.
+    // admission, whatever made `fields.source_id` miss (absent, null or the
+    // wrong type); several matches are a per-item mapping error. An HMAC
+    // adapter's unban needs one too, so a replay reuses its original targets
+    // instead of withdrawing a later ban's mitigation; only that item is
+    // refused.
     let allowlisted = state
         .settings
         .blackhole
