@@ -33,6 +33,25 @@ Unban and operator withdrawal continue to work. See [Changing a customer
 ID](../reference/configuration.md#changing-a-customer-id) for the same lifecycle
 for single addresses.
 
+## Transit providers and migration 045
+
+Migration 045 prepares blackholes that go to selected transit providers. It adds
+the column `upstreams` to `mitigations` and allows one more value in
+`observed_rules.effect`. Existing rules, pending withdrawals and observed rules do
+not change, and every blackhole stays local: no request can use providers yet. See
+[transit providers](../reference/configuration.md#transit-providers).
+
+The migration rewrites no rows, but it reads `mitigations` and `observed_rules`
+once to check the new constraints. It holds an `ACCESS EXCLUSIVE` lock on each
+table until it commits, so every read and write of them waits. It takes the locks
+under the usual [lock wait limit](#postgresql-migrations-029-to-039).
+
+It is one-way: an older binary refuses the new schema. Stop all controllers that
+share the database, verify a backup and upgrade them together; follow the stop,
+backup and restore steps of
+[migration 041](#separate-detector-incidents-and-migration-041). To go back,
+restore the backup.
+
 ## Attacks sent by customers and migration 042
 
 After 0.31.1, prefixd records which customer each ban concerned and, for an attack

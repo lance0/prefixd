@@ -254,7 +254,7 @@ macro_rules! mitigation_page_sql {
                    m.origin_mode, m.unban_hold_requested_until, m.deferred_unban_operation_id,
                    m.deferred_unban_event_id, m.deferred_unban_source,
                    m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
-                   m.deferred_unban_at, m.policy_decision,
+                   m.deferred_unban_at, m.policy_decision, m.upstreams,
                    w.requested_at AS pending_requested_at,
                    w.operation_id AS pending_operation_id,
                    w.actor AS pending_actor,
@@ -441,7 +441,7 @@ SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id, m.vict
        m.origin_mode, m.unban_hold_requested_until, m.deferred_unban_operation_id,
        m.deferred_unban_event_id, m.deferred_unban_source,
        m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
-       m.deferred_unban_at, m.policy_decision
+       m.deferred_unban_at, m.policy_decision, m.upstreams
 FROM mitigations m
 WHERE m.status IN ('active', 'escalated')
   AND m.expires_at <= $1
@@ -1442,7 +1442,8 @@ impl Repository {
                 deferred_unban_actor_type = $17,
                 deferred_unban_actor = $18,
                 deferred_unban_reason = $19,
-                deferred_unban_at = $20
+                deferred_unban_at = $20,
+                upstreams = $21
             WHERE mitigation_id = $1
             "#,
         )
@@ -1486,6 +1487,7 @@ impl Repository {
                 .as_ref()
                 .map(|deferred| deferred.deferred_at.to_sqlx()),
         )
+        .bind(m.upstreams.as_ref().map(sqlx::types::Json))
         .execute(connection)
         .await?;
         Ok(())
@@ -1849,8 +1851,8 @@ impl Repository {
                 signal_group_id, origin_mode, unban_hold_requested_until,
                 deferred_unban_operation_id, deferred_unban_event_id, deferred_unban_source,
                 deferred_unban_actor_type, deferred_unban_actor, deferred_unban_reason,
-                deferred_unban_at, policy_decision
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
+                deferred_unban_at, policy_decision, upstreams
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
             "#,
         )
         .bind(m.mitigation_id)
@@ -1884,6 +1886,7 @@ impl Repository {
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.reason.as_str()))
         .bind(m.deferred_by.as_ref().map(|deferred| deferred.deferred_at.to_sqlx()))
         .bind(m.policy_decision.as_ref().map(sqlx::types::Json))
+        .bind(m.upstreams.as_ref().map(sqlx::types::Json))
         .execute(connection)
         .await?;
         Ok(())
@@ -4932,7 +4935,7 @@ impl RepositoryTrait for Repository {
                    acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
                    unban_hold_requested_until, deferred_unban_operation_id, deferred_unban_event_id,
                    deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
-                   deferred_unban_reason, deferred_unban_at, policy_decision
+                   deferred_unban_reason, deferred_unban_at, policy_decision, upstreams
             FROM mitigations WHERE mitigation_id = $1
             "#,
             )
@@ -4960,7 +4963,7 @@ impl RepositoryTrait for Repository {
                    m.origin_mode, m.unban_hold_requested_until, m.deferred_unban_operation_id,
                    m.deferred_unban_event_id, m.deferred_unban_source,
                    m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
-                   m.deferred_unban_at, m.policy_decision,
+                   m.deferred_unban_at, m.policy_decision, m.upstreams,
                    w.requested_at AS pending_requested_at,
                    w.operation_id AS pending_operation_id,
                    w.actor AS pending_actor,
@@ -5006,7 +5009,7 @@ impl RepositoryTrait for Repository {
                    acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
                    unban_hold_requested_until, deferred_unban_operation_id, deferred_unban_event_id,
                    deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
-                   deferred_unban_reason, deferred_unban_at, policy_decision
+                   deferred_unban_reason, deferred_unban_at, policy_decision, upstreams
             FROM mitigations
             WHERE scope_hash = $1 AND pop = $2 AND status IN ('active', 'escalated')
             "#,
@@ -5040,7 +5043,7 @@ impl RepositoryTrait for Repository {
                             m.origin_mode, m.unban_hold_requested_until, m.deferred_unban_operation_id,
                             m.deferred_unban_event_id, m.deferred_unban_source,
                             m.deferred_unban_actor_type, m.deferred_unban_actor,
-                            m.deferred_unban_reason, m.deferred_unban_at, m.policy_decision ",
+                            m.deferred_unban_reason, m.deferred_unban_at, m.policy_decision, m.upstreams ",
                     live_rules_of_source_sql!(),
                     " ORDER BY m.created_at, m.mitigation_id"
                 ),
@@ -5321,7 +5324,7 @@ impl RepositoryTrait for Repository {
                    acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
                    unban_hold_requested_until, deferred_unban_operation_id, deferred_unban_event_id,
                    deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
-                   deferred_unban_reason, deferred_unban_at, policy_decision
+                   deferred_unban_reason, deferred_unban_at, policy_decision, upstreams
             FROM mitigations
             WHERE status IN ('active', 'escalated') AND expires_at <= $1
               AND ($2::text IS NULL OR pop = $2)
@@ -5606,7 +5609,7 @@ impl RepositoryTrait for Repository {
                        acknowledged_at, acknowledged_by, signal_group_id, origin_mode,
                        unban_hold_requested_until, deferred_unban_operation_id, deferred_unban_event_id,
                        deferred_unban_source, deferred_unban_actor_type, deferred_unban_actor,
-                       deferred_unban_reason, deferred_unban_at, policy_decision
+                       deferred_unban_reason, deferred_unban_at, policy_decision, upstreams
                 FROM mitigations
                 WHERE victim_ip = $1 OR prefixd_victim_inet(victim_ip) = ANY($3::inet[])
                 ORDER BY created_at DESC LIMIT $2
@@ -7467,7 +7470,7 @@ mod checked_timestamp_rows {
         );
         check_row!(
             MitigationRow,
-            "gen_random_uuid() AS mitigation_id, 'scope'::text AS scope_hash, 'test'::text AS pop, NULL::text AS customer_id, NULL::text AS service_id, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, '{}'::text AS match_json, 'discard'::text AS action_type, NULL::text AS action_params_json, 'active'::text AS status, gen_random_uuid() AS triggering_event_id, gen_random_uuid() AS last_event_id, NULL::uuid AS escalated_from_id, NULL::text AS reason, NULL::text AS rejection_reason, NULL::text AS acknowledged_by, NULL::uuid AS signal_group_id, NULL::text AS origin_mode, NULL::uuid AS deferred_unban_operation_id, NULL::uuid AS deferred_unban_event_id, NULL::text AS deferred_unban_source, NULL::text AS deferred_unban_actor_type, NULL::text AS deferred_unban_actor, NULL::text AS deferred_unban_reason, NULL::jsonb AS policy_decision",
+            "gen_random_uuid() AS mitigation_id, 'scope'::text AS scope_hash, 'test'::text AS pop, NULL::text AS customer_id, NULL::text AS service_id, '203.0.113.1'::text AS victim_ip, 'udp_flood'::text AS vector, '{}'::text AS match_json, 'discard'::text AS action_type, NULL::text AS action_params_json, 'active'::text AS status, gen_random_uuid() AS triggering_event_id, gen_random_uuid() AS last_event_id, NULL::uuid AS escalated_from_id, NULL::text AS reason, NULL::text AS rejection_reason, NULL::text AS acknowledged_by, NULL::uuid AS signal_group_id, NULL::text AS origin_mode, NULL::uuid AS deferred_unban_operation_id, NULL::uuid AS deferred_unban_event_id, NULL::text AS deferred_unban_source, NULL::text AS deferred_unban_actor_type, NULL::text AS deferred_unban_actor, NULL::text AS deferred_unban_reason, NULL::jsonb AS policy_decision, NULL::jsonb AS upstreams",
             [created_at, updated_at, expires_at],
             [
                 withdrawn_at,

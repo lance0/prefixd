@@ -17,6 +17,8 @@ pub mod repository;
 pub mod traits;
 #[cfg(all(test, feature = "test-utils"))]
 pub(crate) mod turn_tests;
+#[cfg(all(test, feature = "test-utils"))]
+mod upstream_tests;
 
 pub use mock::*;
 pub use repository::*;

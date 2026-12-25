@@ -1991,6 +1991,7 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         deferred_by: None,
         origin_mode: None,
         policy_decision: None,
+        upstreams: None,
     };
 
     ctx.repo
@@ -2105,6 +2106,7 @@ async fn test_ttl_expiry() {
         deferred_by: None,
         origin_mode: None,
         policy_decision: None,
+        upstreams: None,
     };
 
     // Insert the expired mitigation

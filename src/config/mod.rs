@@ -627,6 +627,7 @@ pub const CHECK_SKIPPED: &[&str] = &[
     "blackhole, VPN scope and injection-lease support checks against the speaker",
     "scrubber readiness probes and outstanding-diversion checks",
     "database connection, registration, fencing and migrations",
+    "blackhole.upstreams markers against live blackholes and pending withdrawals",
     "binding the HTTP listen address",
 ];
 
@@ -934,6 +935,14 @@ impl AppConfig {
         if let Err(error) = crate::bgp::check_speaker_config(&settings.bgp) {
             push(format!("{error:#}"));
         }
+        if !settings.blackhole.upstreams.is_empty()
+            && !configured_capabilities(settings).blackhole_lease
+        {
+            push(
+                "blackhole.upstreams requires the rustbgpd injection lease, which the configured speaker backend does not provide"
+                    .into(),
+            );
+        }
         if let Err(error) = crate::scrubber::ScrubberController::new(settings) {
             push(error.to_string());
         }
@@ -1075,6 +1084,21 @@ impl AppConfig {
                 }
             }
         });
+        if let (Some(settings), Some(inventory)) = (&settings, &inventory) {
+            for upstream in &settings.blackhole.upstreams {
+                for prefix in &upstream.prefixes {
+                    if !inventory.covers(prefix) {
+                        check.fail(
+                            &path("prefixd.yaml"),
+                            format!(
+                                "blackhole.upstreams: provider {}: prefix {prefix} is not inside one inventory prefix",
+                                upstream.name
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         let mut playbooks_bytes = None;
         let playbooks = read(&mut check, playbooks_file).and_then(|content| {
             playbooks_bytes = Some(content.as_bytes().to_vec());
@@ -1945,6 +1969,66 @@ mod tests {
         assert!(
             errors.contains("blackhole") && errors.contains("injection lease"),
             "{errors}"
+        );
+    }
+
+    /// Startup and `--check` refuse a provider prefix outside the inventory
+    /// and a backend without the lease, both without a database.
+    #[test]
+    fn upstreams_need_inventory_prefixes_and_a_backend_with_the_lease() {
+        let directory = fixture();
+        let mut settings: Settings = crate::config::parse_yaml(SHIPPED).unwrap();
+        settings.blackhole = crate::config::parse_yaml(
+            "{enabled: true, leased: true, next_hop_ipv4: 192.0.2.1, upstreams: [\
+               {name: transit-a, marker: '64500:900:1', edge_routers: [198.51.100.9],\
+                prefixes: [203.0.113.0/24, 203.0.113.128/25, 198.51.100.77/32]}]}",
+        )
+        .unwrap();
+        settings.bgp.gobgp_grpc = "127.0.0.1:50051".into();
+        std::fs::write(
+            directory.path().join("inventory.yaml"),
+            "customers:\n  - customer_id: a\n    name: A\n    prefixes: [203.0.113.0/24]\n    services:\n      - service_id: s\n        name: S\n        assets: [{ip: 198.51.100.77}]\n  - customer_id: b\n    name: B\n    prefixes: [203.0.113.128/25]\n",
+        )
+        .unwrap();
+        let errors = |settings: &Settings| {
+            std::fs::write(
+                directory.path().join("prefixd.yaml"),
+                serde_saphyr::to_string(settings).unwrap(),
+            )
+            .unwrap();
+            let checked = AppConfig::check(directory.path()).errors;
+            let started = match AppConfig::load(directory.path()) {
+                Ok(config) => config.preflight_errors(directory.path()).join("\n"),
+                Err(error) => error.to_string(),
+            };
+            assert_eq!(checked.join("\n"), started);
+            started
+        };
+        settings.bgp.mode = BgpMode::Mock;
+        assert_eq!(errors(&settings), "");
+
+        settings.bgp.mode = BgpMode::Gobgp;
+        let error = errors(&settings);
+        assert!(
+            error.contains("blackhole.upstreams requires the rustbgpd injection lease"),
+            "{error}"
+        );
+
+        settings.bgp.mode = BgpMode::Mock;
+        for outside in ["203.0.112.0/23", "198.51.100.76/31", "2001:db8::/48"] {
+            settings.blackhole.upstreams[0].prefixes = vec![outside.parse().unwrap()];
+            let error = errors(&settings);
+            assert!(
+                error.contains(&format!(
+                    "provider transit-a: prefix {outside} is not inside one inventory prefix"
+                )) && !error.contains("64500:900:1"),
+                "{error}"
+            );
+        }
+        assert!(
+            CHECK_SKIPPED
+                .iter()
+                .any(|line| line.contains("upstreams markers against live blackholes"))
         );
     }
 

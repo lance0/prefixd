@@ -553,8 +553,11 @@ pub struct BlackholeRouteResponse {
     pub large_communities: Vec<String>,
 }
 
-impl From<&crate::domain::BlackholeRule> for BlackholeRouteResponse {
-    fn from(rule: &crate::domain::BlackholeRule) -> Self {
+impl BlackholeRouteResponse {
+    fn new(
+        rule: &crate::domain::BlackholeRule,
+        upstreams: Option<&crate::domain::UpstreamIntent>,
+    ) -> Self {
         Self {
             next_hop: rule.next_hop.to_string(),
             communities: rule
@@ -562,11 +565,10 @@ impl From<&crate::domain::BlackholeRule> for BlackholeRouteResponse {
                 .iter()
                 .map(|community| format!("{}:{}", community >> 16, community & 0xFFFF))
                 .collect(),
-            large_communities: rule
-                .large_communities
-                .iter()
-                .map(|[global, first, second]| format!("{global}:{first}:{second}"))
-                .collect(),
+            large_communities: crate::domain::public_large_communities(
+                &rule.large_communities,
+                upstreams,
+            ),
         }
     }
 }
@@ -625,7 +627,11 @@ impl From<&Mitigation> for MitigationResponse {
             correlation: m
                 .policy_record()
                 .and_then(|d| CorrelationContext::at_admission(&d.correlation, false)),
-            blackhole: m.action_params.blackhole.as_ref().map(Into::into),
+            blackhole: m
+                .action_params
+                .blackhole
+                .as_ref()
+                .map(|rule| BlackholeRouteResponse::new(rule, m.upstreams.as_ref())),
             export_evidence: None,
         }
     }
@@ -6658,6 +6664,49 @@ mod tests {
                 json["cookie"] = cookie.into();
             }
             (status, json)
+        }
+
+        #[test]
+        fn rule_details_leave_provider_markers_out() {
+            use super::super::*;
+            let mut row: Mitigation = Mitigation::from_intent(
+                crate::domain::MitigationIntent {
+                    event_id: Uuid::new_v4(),
+                    customer_id: None,
+                    service_id: None,
+                    pop: "test".into(),
+                    match_criteria: MatchCriteria {
+                        dst_prefix: "203.0.113.10/32".into(),
+                        ..Default::default()
+                    },
+                    action_type: ActionType::Blackhole,
+                    action_params: serde_json::from_value(json!({"blackhole": {
+                        "prefix": "203.0.113.10/32", "next_hop": "192.0.2.66",
+                        "communities": [], "owner": "",
+                        "large_communities": [[64500, 1, 1], [64500, 900, 1]],
+                    }}))
+                    .unwrap(),
+                    ttl_seconds: 60,
+                    unban_hold_seconds: 0,
+                    reason: "test".into(),
+                },
+                "203.0.113.10".into(),
+                crate::domain::AttackVector::Unknown,
+            );
+            let shown = |row: &Mitigation| {
+                serde_json::to_value(MitigationResponse::from(row)).unwrap()["blackhole"]
+                    ["large_communities"]
+                    .clone()
+            };
+            // Control: on a local row it is an ordinary configured community.
+            assert_eq!(shown(&row), json!(["64500:1:1", "64500:900:1"]));
+            row.upstreams = Some(
+                serde_json::from_value(
+                    json!({"providers": [{"name": "transit-a", "marker": "64500:900:1"}]}),
+                )
+                .unwrap(),
+            );
+            assert_eq!(shown(&row), json!(["64500:1:1"]));
         }
 
         async fn login(

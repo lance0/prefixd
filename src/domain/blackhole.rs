@@ -101,6 +101,123 @@ pub fn blackhole_rule(mitigation: &Mitigation) -> Result<BlackholeRule> {
     Ok(rule)
 }
 
+/// A large community in its text form, `global:local1:local2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LargeCommunity(pub [u32; 3]);
+
+impl TryFrom<String> for LargeCommunity {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> std::result::Result<Self, Self::Error> {
+        crate::config::parse_community_parts(&text)
+            .map(Self)
+            .ok_or("a large community must be global:local1:local2")
+    }
+}
+
+impl From<LargeCommunity> for String {
+    fn from(LargeCommunity([global, first, second]): LargeCommunity) -> Self {
+        format!("{global}:{first}:{second}")
+    }
+}
+
+/// The providers of one blackhole row, stored in `mitigations.upstreams`
+/// (ADR 029). A row without this object is local. The route itself, markers
+/// included, stays in [`BlackholeRule`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamIntent {
+    /// Nonempty and sorted by unique name.
+    pub providers: Vec<UpstreamProvider>,
+    /// Large communities the route had before each change, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub earlier_large_communities: Vec<Vec<LargeCommunity>>,
+    /// Edge routers without a session when the route was withdrawn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn_not_established: Vec<UnreachedRouter>,
+}
+
+/// A selected provider with the marker its edge router matched at that time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamProvider {
+    pub name: String,
+    pub marker: LargeCommunity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnreachedRouter {
+    pub provider: String,
+    pub router: IpAddr,
+}
+
+impl UpstreamIntent {
+    /// The stored object. Anything else is an error, never a local row.
+    pub(super) fn from_stored(value: serde_json::Value) -> std::result::Result<Self, String> {
+        let stored: Self = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        if stored.providers.is_empty() {
+            return Err("no provider".into());
+        }
+        if !stored.providers.is_sorted_by(|a, b| a.name < b.name) {
+            return Err("providers are not sorted by unique name".into());
+        }
+        Ok(stored)
+    }
+
+    pub fn has_marker(&self, community: [u32; 3]) -> bool {
+        self.providers
+            .iter()
+            .any(|provider| provider.marker.0 == community)
+    }
+}
+
+/// Large communities of `route` for people, without the provider markers that
+/// `upstreams` records: markers are internal (ADR 029).
+pub fn public_large_communities(
+    large_communities: &[[u32; 3]],
+    upstreams: Option<&UpstreamIntent>,
+) -> Vec<String> {
+    large_communities
+        .iter()
+        .filter(|community| !upstreams.is_some_and(|stored| stored.has_marker(**community)))
+        .map(|community| LargeCommunity(*community).into())
+        .collect()
+}
+
+/// Whether prefixd left `route` behind for `row`, a terminal, enforced-origin
+/// blackhole: same prefix, next hop, owner and standard communities, and large
+/// communities equal to the row's final set or to one it had before (ADR 029).
+/// Startup and the orphan cleanup share this match.
+pub(crate) fn is_terminal_leftover(row: &Mitigation, route: &BlackholeRoute) -> bool {
+    use super::MitigationStatus::{Expired, Withdrawn};
+    if row.action_type != ActionType::Blackhole
+        || !matches!(row.status, Withdrawn | Expired)
+        || row.is_dry_run_origin()
+    {
+        return false;
+    }
+    let Ok(rule) = blackhole_rule(row) else {
+        return false;
+    };
+    let earlier = row
+        .upstreams
+        .iter()
+        .flat_map(|stored| &stored.earlier_large_communities)
+        .map(|set| set.iter().map(|community| community.0).collect());
+    std::iter::once(rule.large_communities.clone())
+        .chain(earlier)
+        .any(|large_communities| {
+            BlackholeRule {
+                large_communities,
+                ..rule.clone()
+            }
+            .route()
+            .is_ok_and(|frozen| frozen == *route)
+        })
+}
+
 /// Unleased pre-read before the first add (ADR 027 §5). The caller has found
 /// no owner in the ledger, so any local route at the prefix is untracked:
 /// prefixd-shaped or unrecognized, including another `path_id`. A failed read
@@ -410,5 +527,44 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_stored_providers_parse_strictly() {
+        let stored = serde_json::json!({
+            "providers": [
+                {"name": "transit-a", "marker": "64500:900:1"},
+                {"name": "transit-b", "marker": "64500:900:2"},
+            ],
+            "earlier_large_communities": [["64500:1:1"], []],
+            "withdrawn_not_established": [{"provider": "transit-a", "router": "198.51.100.9"}],
+        });
+        let parsed = UpstreamIntent::from_stored(stored.clone()).unwrap();
+        assert_eq!(parsed.providers[1].marker, LargeCommunity([64500, 900, 2]));
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), stored);
+        let one = |name: &str| serde_json::json!({"name": name, "marker": "64500:900:1"});
+        for (case, value) in [
+            ("null", serde_json::Value::Null),
+            ("empty object", serde_json::json!({})),
+            ("no provider", serde_json::json!({"providers": []})),
+            (
+                "unsorted",
+                serde_json::json!({"providers": [one("b"), one("a")]}),
+            ),
+            (
+                "duplicate",
+                serde_json::json!({"providers": [one("a"), one("a")]}),
+            ),
+            (
+                "marker",
+                serde_json::json!({"providers": [{"name": "a", "marker": "64500:900"}]}),
+            ),
+            (
+                "unknown key",
+                serde_json::json!({"providers": [one("a")], "scope": "x"}),
+            ),
+        ] {
+            assert!(UpstreamIntent::from_stored(value).is_err(), "{case}");
+        }
     }
 }

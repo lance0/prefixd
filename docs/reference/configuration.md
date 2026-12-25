@@ -1531,6 +1531,7 @@ blackhole:
 | `detector_sources` | `[]` | Sources matching `^[a-z0-9][a-z0-9_-]{0,63}$`, matched exactly against an event's bound `source`. An HMAC webhook adapter named here must map `fields.source_id` |
 | `leased` | `false` | Startup refuses `true` if the controller cannot list the owner's leases, and refuses `false` while leased blackholes are active or awaiting withdrawal |
 | `lease_seconds` | `60` | `5..=3600`, validated even while `leased` is false. Every leased add and renewal uses it |
+| `upstreams` | `[]` | See [transit providers](#transit-providers). No request can use them yet |
 
 prefixd validates every key at load, even when `enabled` is false, and
 unknown keys in `blackhole` fail configuration loading. Scope routes in the
@@ -1591,6 +1592,49 @@ admissions cannot exceed them. FlowSpec active quotas do not apply to
 blackholes, and blackholes do not consume FlowSpec slots. The shared
 `max_new_per_minute` still applies. A quota rejection names `blackhole_pop`
 or `blackhole_global`.
+
+#### Transit providers
+
+`upstreams` describes the transit providers that accept blackholes through your
+edge router
+([ADR 029](../adr/029-upstream-blackholing.md#amendment-2026-12-25-edge-router-first-and-selected-providers)).
+
+**This release only reads and checks the list. No API request, playbook or
+detector can send a blackhole to a provider yet, and every blackhole stays
+local.** Leave the list empty in production until a release adds the request.
+
+```yaml
+blackhole:
+  enabled: true
+  leased: true
+  next_hop_ipv4: 192.0.2.66
+  upstreams:
+    - name: transit-a
+      marker: "64500:900:1"
+      prefixes: ["203.0.113.0/24"]
+      edge_routers: ["198.51.100.9"]
+      tested_ipv4: 2026-12-20
+```
+
+| Key | Meaning | Refused |
+| --- | --- | --- |
+| `name` | The provider's name in requests and answers | Empty, with surrounding spaces or control characters, or used twice |
+| `marker` | Internal large community (`global:local1:local2`) that the edge router matches to pass the route to this provider | Used twice, or also in `large_communities` |
+| `prefixes` | Networks for which the provider agreed to accept blackholes | An empty list, a network twice, an IPv4-mapped network, or one that is not inside one inventory prefix. A single address can also be an inventory asset |
+| `edge_routers` | Speaker peers that carry the route to this provider, not the provider's own addresses | An empty list or an address twice |
+| `tested_ipv4`, `tested_ipv6` | Date of the last practice test for each family. Leave it out if there was none | Not a `YYYY-MM-DD` date |
+
+A nonempty list also needs `enabled: true`, `leased: true` and a speaker with the
+injection lease (rustbgpd). `large_communities` and all markers together can have
+at most 32 entries. Startup and `prefixd --check` both refuse all of this. Errors
+name the provider, never its marker.
+
+Startup also reads the active blackholes of its POP and those awaiting
+withdrawal. It refuses, naming the rows, when one of them carries a configured
+marker without having been made for this provider, for example after a value moved
+from `large_communities` to `marker`. `--check` cannot see this, because it does
+not open the database. Never reuse the marker of a removed provider: a router may
+still have its policy.
 
 #### Blackhole steps
 
@@ -3121,6 +3165,8 @@ output:
 - blackhole, VPN scope and injection-lease support checks against the speaker;
 - scrubber readiness probes and outstanding diversions;
 - the database connection, registration, fencing and migrations;
+- `blackhole.upstreams` markers against active blackholes and blackholes
+  awaiting withdrawal;
 - binding the HTTP listen address.
 
 A passing check therefore does not promise that startup succeeds, only that it
