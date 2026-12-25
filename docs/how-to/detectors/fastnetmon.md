@@ -220,7 +220,8 @@ inventory ownership, safelists, quotas and TTL limits, evaluates playbooks, and
 records mitigation and withdrawal audit history. It supports FlowSpec through
 rustbgpd or GoBGP, and opt-in host blackholes through rustbgpd. The dashboard
 shows desired intent and the available speaker evidence; neither local RPC
-acceptance nor peer health proves router enforcement.
+acceptance nor peer health proves router enforcement. To check a live rule on the
+router and in customer traffic, see [Is my rule working?](../is-my-rule-working.md).
 
 FastNetMon also has a native rustbgpd action for direct RTBH:
 
