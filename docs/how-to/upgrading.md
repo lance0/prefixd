@@ -47,9 +47,9 @@ whichever is longer.
 
 Only for Compose installs with the `gobgp` profile, after 0.31.0.
 
-**If an override file changes `ports` for `gobgp`, move that setting to
-`gobgp-net` before `up -d`, or port 179 is published on every host address
-again, without a warning.** With the new `docker-compose.yml` and your override
+**If an override file sets or resets `ports` for `gobgp`, move that to
+`gobgp-net` before `up -d`. A leftover `ports: !reset []` publishes port 179 on
+every host address again, without a warning.** With the new `docker-compose.yml` and your override
 files in place, this prints what the next `up -d` publishes:
 
 ```bash
@@ -71,7 +71,8 @@ recreated it.
    file, `docker compose run --no-deps prefixd-gobgp` needs a running
    `gobgp-net`.
 2. Move `ports` and `networks` overrides from `gobgp` to `gobgp-net`, and run
-   the command above. Compose refuses `networks` that stay on `gobgp`.
+   the command above. `up -d` fails if `networks` or a port mapping stays on
+   `gobgp`; only the reset passes unnoticed.
 3. Schedule the change when no attack is running, and start the new layout:
 
    ```bash
