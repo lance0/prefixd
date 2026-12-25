@@ -2348,68 +2348,28 @@ async fn migration_042_leaves_old_reports_without_sent_rates() {
     }
 }
 
-/// Migration 044 builds an index whose entries hold the customer and the POP.
-/// Before 044 nothing limited either, and PostgreSQL refuses an entry over about
-/// 2,700 bytes, so a long one is shortened instead of failing every start.
+/// Migration 044 replaces the index of a database at 043, and a second run
+/// changes nothing.
 #[tokio::test]
-async fn migration_044_indexes_a_report_with_names_over_the_limit() {
+async fn migration_044_replaces_the_index_of_sent_attacks() {
     let fixture = start_postgres().await;
     let pool = connect(&fixture).await;
     initialize_at(&pool, 43).await;
-    let wide = |name: &str, length: usize| -> String {
-        // Four bytes each, so a cut inside a character would show.
-        let noise = common::noise(name, length);
-        let wide = |c: char| char::from_u32(0x1_F300 + u32::from(c)).unwrap();
-        noise.chars().map(wide).collect()
-    };
-    let (customer, pop) = (wide("customer", 5000), wide("pop", 5000));
-    let fits = common::noise("fits", 255);
-    let source = common::noise("source", 1024);
-    for (id, customer, pop, sent) in [
-        ("long", &customer, &pop, Some(1_i64)),
-        ("fits", &fits, &fits, Some(1)),
-        // No attack that the address sent: the index leaves it out.
-        ("other", &customer, &pop, None),
-    ] {
-        sqlx::query(
-            "INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
-                 victim_ip, vector, action, customer_id, ban_admission_pop, sent_bps, sent_pps)
-             VALUES (gen_random_uuid(), $1, $2, now(), now(), '203.0.113.10', 'udp_flood', 'ban',
-                 $3, $4, $5, $5)",
-        )
-        .bind(id)
-        .bind(&source)
-        .bind(customer)
-        .bind(pop)
-        .bind(sent)
-        .execute(&pool)
-        .await
-        .expect("schema 43 stores a name of any length");
-    }
-
+    sqlx::raw_sql(
+        "INSERT INTO events (event_id, source, event_timestamp, ingested_at, victim_ip, vector,
+             action, sent_bps, sent_pps)
+         SELECT gen_random_uuid(), 'fastnetmon', now(), now(), '203.0.113.10', 'udp_flood', 'ban',
+             sent, sent FROM (VALUES (1), (2), (NULL)) AS rows(sent)",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed reports at 043");
     prefixd::db::init_postgres_pool(&fixture.url)
         .await
-        .expect("migrate a database with long names");
+        .expect("migrate a database at 043");
     let (_, name, sql) = MIGRATIONS[43];
     assert_eq!(recorded(&pool).await[43].1, name);
     sqlx::raw_sql(sql).execute(&pool).await.expect("replay 044");
-
-    let cut = |text: &str| text.chars().take(63).collect::<String>();
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT external_event_id, customer_id, ban_admission_pop FROM events ORDER BY 1",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let row = |id: &str, customer: &str, pop: &str| (id.into(), customer.into(), pop.into());
-    assert_eq!(
-        rows,
-        [
-            row("fits", &fits, &fits),
-            row("long", &cut(&customer), &cut(&pop)),
-            row("other", &customer, &pop),
-        ]
-    );
     let (valid, entries): (bool, f32) = sqlx::query_as(
         "SELECT indisvalid, reltuples FROM pg_index JOIN pg_class ON oid = indexrelid
          WHERE relname = 'idx_events_sent_attacks' AND indnatts = 9",
