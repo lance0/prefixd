@@ -472,8 +472,11 @@ set protocols bgp group IBGP export PREFIXD-RTBH-GUARD-OUT
 insert protocols bgp group IBGP export PREFIXD-RTBH-GUARD-OUT before OPERATOR-IBGP-OUT
 ```
 
-Read-back: **15 lines** (`display set` expands `[ PREFIXD-MARKER-A PREFIXD-MARKER-B ]`
-to one line per marker). After `commit confirmed 10`, check
+Read-back: **15 lines** for the four groups shown: 8 for the policies and
+markers, plus one for each `import` or `export` guard you bind. (`display set`
+expands `[ PREFIXD-MARKER-A PREFIXD-MARKER-B ]` to one line per marker.) With
+other groups or more providers, work out your own number first; the totals below
+move with it. After `commit confirmed 10`, check
 `show bgp neighbor <peer> | match "Import:|Export:"` lists
 `PREFIXD-RTBH-GUARD-IN` first on import and `PREFIXD-RTBH-GUARD-OUT` first on
 export for every non-speaker eBGP neighbor, and `PREFIXD-RTBH-GUARD-OUT` first
@@ -581,22 +584,30 @@ lands, raise provider prefix limits above normal routes plus
 allowed.
 
 **Rollback, in reverse order.** Withdraw every marked route at its source and
-confirm none remain on the edge, borders or providers, then commit each step:
+confirm none remain on the edge, borders or providers, then paste and commit one
+block at a time.
+
+1. The optional iBGP permit, if installed:
 
 ```junos
-# 1. Optional iBGP permit (if installed)
 delete protocols bgp group IBGP export PREFIXD-RTBH-IBGP-OUT
 delete policy-options policy-statement PREFIXD-RTBH-IBGP-OUT
 commit check
 commit
+```
 
-# 2. Step 3 (PREFIXD-IN keeps FlowSpec and local blackholes)
+2. Step 3. `PREFIXD-IN` keeps FlowSpec and local blackholes:
+
+```junos
 delete protocols bgp group PREFIXD import PREFIXD-RTBH-IN
 delete policy-options policy-statement PREFIXD-RTBH-IN
 commit check
 commit
+```
 
-# 3. Step 2 (PREFIXD-RTBH-GUARD-OUT stays in place on each provider)
+3. Step 2. `PREFIXD-RTBH-GUARD-OUT` stays in place on each provider:
+
+```junos
 delete protocols bgp group PROVIDER-A export PREFIXD-RTBH-TO-PROVIDER-A
 delete protocols bgp group PROVIDER-B export PREFIXD-RTBH-TO-PROVIDER-B
 delete policy-options policy-statement PREFIXD-RTBH-TO-PROVIDER-A
@@ -605,8 +616,11 @@ delete policy-options community PREFIXD-PROVIDER-A
 delete policy-options community PREFIXD-PROVIDER-B
 commit check
 commit
+```
 
-# 4. Step 1 last
+4. Step 1 last:
+
+```junos
 delete protocols bgp group PROVIDER-A import PREFIXD-RTBH-GUARD-IN
 delete protocols bgp group PROVIDER-A export PREFIXD-RTBH-GUARD-OUT
 delete protocols bgp group PROVIDER-B import PREFIXD-RTBH-GUARD-IN
@@ -723,6 +737,8 @@ session. Set it to the speaker's on-link address on the shared link so the edge
 can resolve a valid best path; with an unreachable address the edge never uses
 the route. The edge
 needs `neighbor <border> next-hop-self` in both address families for iBGP.
+Providers see `<edge-as> <speaker-as>` in the AS path (`64501 64500` here), so
+ask each provider which origin AS it accepts for blackhole routes.
 
 **Never bind these terms as a replacement outbound map.** They go at the top of
 the operator's own outbound map for that neighbor, with the operator's existing
