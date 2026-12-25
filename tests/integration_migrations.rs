@@ -1413,11 +1413,9 @@ async fn force_parallel(connection: &mut sqlx::PgConnection) {
     .unwrap();
 }
 
-/// `prefixd_victim_inet` starts a subtransaction for its EXCEPTION block.
-/// PostgreSQL 16 cannot start one in a parallel worker; PostgreSQL 18 can.
-/// Marked PARALLEL RESTRICTED, the function stays in the leader on both, so a
-/// parallel query or index build cannot change its behavior. The catalog check
-/// pins that declaration.
+/// `prefixd_victim_inet` runs in parallel queries and index builds. The catalog
+/// check pins the declaration; the real lookups run in
+/// `scheduler::attacks::tests::parallel_plans`.
 #[tokio::test]
 async fn victim_inet_function_runs_under_forced_parallelism() {
     let fixture = start_postgres().await;
@@ -1454,16 +1452,146 @@ async fn victim_inet_function_runs_under_forced_parallelism() {
     .await
     .expect("rebuild the index with parallel workers allowed");
 
-    let parallel: String = sqlx::query_scalar(
+    assert_eq!(victim_inet_label(&setup).await, "s");
+}
+
+async fn victim_inet_label(pool: &PgPool) -> String {
+    sqlx::query_scalar(
         "SELECT proparallel::text FROM pg_proc WHERE proname = 'prefixd_victim_inet'",
     )
-    .fetch_one(&mut *connection)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Migration 043 replaces the function of an upgraded database, also after an
+/// operator relabeled it by hand. It returns what the old one did for every text,
+/// needs no table lock and keeps both indexes, whose stored values stay right.
+#[tokio::test]
+async fn migration_043_replaces_the_address_function_and_locks_no_table() {
+    let fixture = start_postgres().await;
+    let setup = connect(&fixture).await;
+    prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("migrate a fresh database");
+    sqlx::raw_sql(
+        r#"CREATE TABLE texts AS
+           SELECT DISTINCT a || b || c AS t FROM
+             unnest(ARRAY['', ' ', E'\t', '0', '::', '::ffff:', 'fe80::1', '2001:DB8::1',
+                 '2001:0db8:0:0::1', '203.0.113.10', '203.0.113.010', '203.0.113', '203.0.113.256',
+                 '0x7f.1', '1.2.3.4.5', 'any', 'host.example', '1:2:3:4:5:6:7:8',
+                 '1:2:3:4:5:6:7:8:9', ':::', '\x', 'ä', '"', '-1', '4294967296']) a,
+             unnest(ARRAY['', '203.0.113.10', '%eth0', ' ', E'\n', '.', ':', '/', ',']) b,
+             unnest(ARRAY['', '/0', '/24', '/32', '/33', '/64', '/128', '/129', '/-1', '/08',
+                 '/ 8', '/x', '/255.255.255.0', '/24/24', ' ']) c
+           UNION SELECT repeat('1', 100000) UNION SELECT repeat('203.0.113.10', 20000)
+           UNION SELECT '203.0.113.10/' || repeat('0', 5000) || '8' UNION SELECT NULL"#,
+    )
+    .execute(&setup)
     .await
     .unwrap();
-    assert_eq!(
-        parallel, "r",
-        "prefixd_victim_inet must stay PARALLEL RESTRICTED"
-    );
+    let indexes = async || -> Vec<(String, bool, i64)> {
+        sqlx::query_as(
+            "SELECT indexrelid::regclass::text, indisvalid,
+                    pg_relation_filenode(indexrelid)::bigint
+             FROM pg_index WHERE pg_get_indexdef(indexrelid) LIKE '%prefixd_victim_inet%'
+             ORDER BY 1",
+        )
+        .fetch_all(&setup)
+        .await
+        .unwrap()
+    };
+    let before = indexes().await;
+    assert_eq!(before.len(), 2, "{before:?}");
+
+    for by_hand in [false, true] {
+        // Back at 042, with the definition that migration 023 stored.
+        sqlx::raw_sql(VICTIM_MIGRATION)
+            .execute(&setup)
+            .await
+            .unwrap();
+        assert_eq!(victim_inet_label(&setup).await, "r");
+        sqlx::raw_sql(
+            "DROP TABLE IF EXISTS old;
+             CREATE TABLE old AS SELECT t, prefixd_victim_inet(t) AS value FROM texts;
+             DELETE FROM events;
+             INSERT INTO events (event_id, source, event_timestamp, ingested_at, victim_ip, vector,
+                 top_dst_ports_json, action)
+             SELECT gen_random_uuid(), 'texts', now(), now(), t, 'udp_flood', '[]', 'ban'
+             FROM texts WHERE length(t) < 1000",
+        )
+        .execute(&setup)
+        .await
+        .unwrap();
+        if by_hand {
+            sqlx::raw_sql("ALTER FUNCTION prefixd_victim_inet(text) PARALLEL UNSAFE")
+                .execute(&setup)
+                .await
+                .expect("the workaround of the troubleshooting guide");
+        }
+        sqlx::raw_sql("DELETE FROM schema_migrations WHERE version = 43")
+            .execute(&setup)
+            .await
+            .unwrap();
+        // A migration that locks one of these tables gives up instead.
+        let mut busy = setup.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE events, mitigations IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *busy)
+            .await
+            .unwrap();
+        prefixd::db::init_postgres_pool(&fixture.url)
+            .await
+            .expect("migrate while both tables are locked");
+        busy.rollback().await.unwrap();
+        for replay in 0..3 {
+            let (texts, addresses, different): (i64, i64, i64) = sqlx::query_as(
+                "SELECT count(*), count(value), count(*) FILTER (
+                     WHERE prefixd_victim_inet(t)::text IS DISTINCT FROM value::text) FROM old",
+            )
+            .fetch_one(&setup)
+            .await
+            .unwrap();
+            assert!(texts > 2000 && addresses > 50, "{texts} {addresses}");
+            assert_eq!(different, 0, "by hand: {by_hand}, replay {replay}");
+            assert_eq!(victim_inet_label(&setup).await, "s", "by hand: {by_hand}");
+            assert_eq!(indexes().await, before, "by hand: {by_hand}");
+            sqlx::raw_sql(MIGRATIONS[42].2)
+                .execute(&setup)
+                .await
+                .expect("replay 043");
+        }
+        // The index holds what the old function returned, the scan asks the new one.
+        let query = "SELECT (SELECT count(*) FROM events e
+                             WHERE prefixd_victim_inet(e.victim_ip) = o.value)
+                     FROM (SELECT DISTINCT value FROM old WHERE value IS NOT NULL) o
+                     ORDER BY o.value";
+        let mut found = Vec::new();
+        for (disabled, node) in [
+            ("seqscan", "idx_events_victim_inet"),
+            ("indexscan", "Seq Scan on events"),
+        ] {
+            let mut session = setup.begin().await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "SET LOCAL enable_bitmapscan = off; SET LOCAL enable_{disabled} = off"
+            )))
+            .execute(&mut *session)
+            .await
+            .unwrap();
+            let explain = sqlx::AssertSqlSafe(format!("EXPLAIN {query}"));
+            let plan: Vec<String> = sqlx::query_scalar(explain)
+                .fetch_all(&mut *session)
+                .await
+                .unwrap();
+            assert!(plan.iter().any(|line| line.contains(node)), "{plan:?}");
+            let rows: Vec<i64> = sqlx::query_scalar(query)
+                .fetch_all(&mut *session)
+                .await
+                .unwrap();
+            assert!(rows.len() > 20 && !rows.contains(&0), "{rows:?}");
+            found.push(rows);
+        }
+        assert_eq!(found[0], found[1], "by hand: {by_hand}");
+    }
 }
 
 /// The upgrade guide's pre-window build is the migration's own function and

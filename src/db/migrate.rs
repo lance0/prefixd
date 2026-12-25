@@ -233,6 +233,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         include_str!("../../migrations/042_outgoing_attacks.sql"),
     ),
     (
+        43,
+        "victim_lookup_parallel_safe",
+        include_str!("../../migrations/043_victim_lookup_parallel_safe.sql"),
+    ),
+    (
         45,
         "provider_blackholes",
         include_str!("../../migrations/045_provider_blackholes.sql"),
@@ -274,9 +279,30 @@ const RETRY_BASE: Duration = Duration::from_millis(250);
 const LOCK_NOT_AVAILABLE: &str = "55P03";
 const LOCK_NOT_AVAILABLE_HINT: &str = ": another session held a conflicting lock, on every attempt, on a table the migration's file under migrations/ alters. `SELECT a.pid, a.xact_start, a.state, l.relation::regclass, l.mode, a.query FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE l.locktype = 'relation' AND l.granted ORDER BY a.xact_start` lists the sessions holding table locks, oldest transaction first; while a start is retrying, `pg_blocking_pids(pid)` in pg_stat_activity names the blocker directly. Let it finish or end it, then start again";
 
+/// The oldest PostgreSQL major version the schema and the queries work on.
+const MIN_POSTGRES: i32 = 16;
+
+/// Refuse a server that a later migration or an event insert would fail on.
+/// `version` is its `server_version_num`.
+fn check_server(version: i32) -> Result<()> {
+    let found = version / 10_000;
+    if found < MIN_POSTGRES {
+        return Err(PrefixdError::PostgresTooOld {
+            found,
+            minimum: MIN_POSTGRES,
+        });
+    }
+    Ok(())
+}
+
 /// Apply every embedded migration this database has not recorded yet.
 pub async fn run(pool: &PgPool) -> Result<()> {
     let mut connection = pool.acquire().await?;
+    check_server(
+        sqlx::query_scalar("SELECT current_setting('server_version_num')::int")
+            .fetch_one(&mut *connection)
+            .await?,
+    )?;
     // The session lock lives as long as this session. Closing it on drop, never
     // returning it to the pool, keeps a cancelled start from leaving the lock
     // held by a pooled connection.
@@ -572,6 +598,21 @@ mod tests {
             .map(|(version, name, sql)| (*version, (*name).to_string(), (*sql).to_string()))
             .collect();
         assert_eq!(files, embedded, "migrations/*.sql and MIGRATIONS differ");
+    }
+
+    #[test]
+    fn a_server_older_than_postgresql_16_is_refused() {
+        for (version, found) in [(90_624, 9), (140_019, 14), (159_999, 15)] {
+            let refused = check_server(version).unwrap_err().to_string();
+            assert!(
+                refused.contains(&format!("runs PostgreSQL {found},"))
+                    && refused.contains("needs PostgreSQL 16 or later"),
+                "{refused}"
+            );
+        }
+        for version in [160_000, 160_016, 180_007] {
+            check_server(version).unwrap();
+        }
     }
 
     #[test]
