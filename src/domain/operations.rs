@@ -1,3 +1,5 @@
+use std::fmt;
+
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -7,6 +9,63 @@ pub const CAUSE_SPEAKER_OBSERVATION: &str = "speaker_observation";
 pub const CAUSE_RECONCILIATION_FAILING: &str = "reconciliation_failing";
 pub const CAUSE_DETECTOR_SILENT: &str = "detector_silent";
 pub const CAUSE_DETECTOR_TRAFFIC_STALE: &str = "detector_traffic_stale";
+
+/// Operations incident class: controller and detector faults page independently (ADR 047).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OperationsIncidentKind {
+    Controller,
+    Detector,
+}
+
+impl OperationsIncidentKind {
+    pub const ALL: [Self; 2] = [Self::Controller, Self::Detector];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Controller => "controller",
+            Self::Detector => "detector",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "controller" => Some(Self::Controller),
+            "detector" => Some(Self::Detector),
+            _ => None,
+        }
+    }
+
+    pub fn allows_cause(self, cause: &str) -> bool {
+        match self {
+            Self::Controller => matches!(
+                cause,
+                CAUSE_WITHDRAWAL_PENDING | CAUSE_SPEAKER_OBSERVATION | CAUSE_RECONCILIATION_FAILING
+            ),
+            Self::Detector => {
+                matches!(cause, CAUSE_DETECTOR_SILENT | CAUSE_DETECTOR_TRAFFIC_STALE)
+            }
+        }
+    }
+}
+
+impl fmt::Display for OperationsIncidentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// A cause code in plain words, for alert text.
 pub fn operations_cause_text(cause: &str) -> &str {
@@ -104,11 +163,12 @@ impl DetectorNews {
 pub const OPERATIONS_DEGRADED: &str = "operations.degraded";
 pub const OPERATIONS_RECOVERED: &str = "operations.recovered";
 
-/// One open operations incident for a POP, or a retained resolved episode.
+/// One open operations incident for a POP and class, or a retained resolved episode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct OperationsIncident {
     pub incident_id: Uuid,
     pub pop: String,
+    pub kind: OperationsIncidentKind,
     pub causes: Vec<String>,
     pub opened_at: Timestamp,
     pub updated_at: Timestamp,
@@ -146,24 +206,18 @@ pub fn operations_episode_matches(
     })
 }
 
-/// Validate and sort cause codes before persistence.
-pub fn normalize_operations_causes(causes: &[&str]) -> Option<Vec<String>> {
+/// Validate and sort cause codes for one incident class before persistence.
+pub fn normalize_operations_causes_for_kind(
+    kind: OperationsIncidentKind,
+    causes: &[&str],
+) -> Option<Vec<String>> {
     if causes.is_empty() {
         return None;
     }
     let mut sorted: Vec<String> = causes.iter().map(|cause| (*cause).to_string()).collect();
     sorted.sort();
     sorted.dedup();
-    if sorted.iter().any(|cause| {
-        !matches!(
-            cause.as_str(),
-            CAUSE_WITHDRAWAL_PENDING
-                | CAUSE_SPEAKER_OBSERVATION
-                | CAUSE_RECONCILIATION_FAILING
-                | CAUSE_DETECTOR_SILENT
-                | CAUSE_DETECTOR_TRAFFIC_STALE
-        )
-    }) {
+    if sorted.iter().any(|cause| !kind.allows_cause(cause)) {
         return None;
     }
     Some(sorted)

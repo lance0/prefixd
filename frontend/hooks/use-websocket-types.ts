@@ -1,4 +1,4 @@
-import type { Mitigation, ScrubberDiversion, ScrubberState } from "@/lib/api"
+import type { Mitigation, OperationsIncidentKind, ScrubberDiversion, ScrubberState } from "@/lib/api"
 
 export type OperationsIncidentStatus = "open" | "resolved"
 export type OperationsIncidentCause = "withdrawal_pending" | "speaker_observation" | "reconciliation_failing" | "detector_silent" | "detector_traffic_stale"
@@ -6,6 +6,7 @@ export type OperationsIncidentCause = "withdrawal_pending" | "speaker_observatio
 export interface OperationsIncidentEvent {
   incident_id: string
   pop: string
+  kind: OperationsIncidentKind
   status: OperationsIncidentStatus
   causes: OperationsIncidentCause[]
   opened_at: string
