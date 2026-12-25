@@ -27,6 +27,61 @@ Unban and operator withdrawal continue to work. After the rule ends, the next
 report creates a rule under the new owner. See [Changing a customer
 ID](#changing-a-customer-id) for the same lifecycle when only the ID changes.
 
+## Separate detector incidents and migration 041
+
+After 0.31.1, controller faults (`withdrawal_pending`, `speaker_observation`,
+`reconciliation_failing`) and detector faults (`detector_silent`,
+`detector_traffic_stale`) open and resolve separate incidents per POP so a
+silent detector cannot keep the single PagerDuty or Opsgenie page open over a
+later controller failure.
+
+Migration 041 adds `kind` (`controller` or `detector`) to
+`operations_incidents`, enforces class-matched causes on open rows, and
+replaces `operations_incidents_one_open` on `(pop)` with
+`operations_incidents_one_open_per_kind` on `(pop, kind) WHERE resolved_at IS
+NULL`. It runs in one transaction under the usual
+[lock wait limit](#postgresql-migrations-029-to-039) and takes an
+`ACCESS EXCLUSIVE` lock on `operations_incidents` for the full migration
+(`ALTER TABLE`, row updates, constraint checks and index build), so reads and
+writes of this small table (30 days of resolved incidents) wait until the
+migration commits.
+
+Migrations 040 and 041 apply in the same controller start, so one upgrade
+carries both:
+
+- **Stop all controllers together.** Both migrations are one-way and move the
+  database to schema 41; older binaries refuse schema 41. Stop the active
+  controller and every standby that shares the database, take and verify a
+  backup at schema 39, and upgrade them all. Do not run mixed versions.
+- **Count the stop against live rules.** Leased rules end when their lease does.
+  Unleased rules, including every GoBGP rule, can outlive their expiry until a
+  controller runs again. See [Controller restart](#controller-restart).
+- **Open incidents across the upgrade.** Controller-only and detector-only open
+  rows keep their `incident_id` and `causes`, so pre-upgrade pages resolve
+  normally and the other class can open a second page immediately. An open row
+  that mixes both classes becomes `controller` with detector causes removed
+  (closing its existing page when controller causes clear); a detector that is
+  still silent after restart opens a new `detector` page after one heartbeat
+  interval. Resolved rows keep their original `causes` as history.
+- **Update API and webhook clients, and upgrade the dashboard with the
+  controller.** `GET /v1/health/detail` replaces `operations.incident` with
+  `operations.incidents` (a list ordered `controller`, then `detector`, with no
+  legacy `incident` field) and adds `kind` to each incident. WebSocket
+  `operations_incident` frames add `kind`. Generic webhooks and PagerDuty and
+  Opsgenie details add `incident_kind`. `operations.recovered` alert messages
+  now also name the ended causes (`Operations recovered at <pop>: <causes>`).
+- **Update log alerts for incident failures.** Failed incident writes now log
+  `operations incident write failed` (carrying `kind`) instead of
+  `operations incident evaluation failed`, which still logs read and evaluation
+  failures. Match both messages in log alerts for operations incident failures.
+- **Go back only by restore.** There is no down migration. Stop every writer,
+  compare the restored rules and withdrawals with the live rules on the speaker,
+  and follow the
+  [database downgrade procedure](#database-schema-version-and-downgrade). If the
+  two cannot be reconciled, stay on the new version and fix the problem there.
+  Never edit `schema_migrations` to start an older binary. Check provider pages
+  opened after the upgrade.
+
 ## Unban hold and migration 040
 
 This section matters for behavior only if `timers.unban_hold_seconds` or a
@@ -45,13 +100,10 @@ Migration 040 renames the column `mitigations.unban_hold_until` to
 `ACCESS EXCLUSIVE` lock on `mitigations` under the usual
 [lock wait limit](#postgresql-migrations-029-to-039).
 
-- **Stop all controllers together.** The migration is one-way and moves the
-  database to schema 40; older binaries refuse it. Stop the active controller and
-  every standby that shares the database, take and verify a backup at schema 39,
-  and upgrade them all. Do not run mixed versions.
-- **Count the stop against live rules.** Leased rules end when their lease does.
-  Unleased rules, including every GoBGP rule, can outlive their expiry until a
-  controller runs again. See [Controller restart](#controller-restart).
+Migration 040 applies in the same one-way upgrade as
+[migration 041](#separate-detector-incidents-and-migration-041); follow the
+stop, backup and restore steps there.
+
 - **Rules from before the upgrade keep the hold they have.** One that was already
   cut stays cut until the next ban of that rule. Deferred unbans, pending
   withdrawals and stored decisions do not change.
@@ -61,12 +113,6 @@ Migration 040 renames the column `mitigations.unban_hold_until` to
   `CASE WHEN unban_hold_requested_until IS NOT NULL THEN
   LEAST(unban_hold_requested_until, expires_at) END`. `LEAST` alone ignores
   `NULL` and shows a hold for a rule without one.
-- **Go back only by restore.** There is no down migration. Stop every writer,
-  compare the restored rules and withdrawals with the live rules on the speaker,
-  and follow the
-  [database downgrade procedure](#database-schema-version-and-downgrade). If the
-  two cannot be reconciled, stay on the new version and fix the problem there.
-  Never edit `schema_migrations` to start an older binary.
 
 ## Export evidence after 0.31
 
@@ -160,7 +206,8 @@ recreated it.
    can close its PostgreSQL sessions, and the new one can wait in standby until
    PostgreSQL drops the old lock. If the controller image is newer too, the start
    also migrates the database: take the backup from
-   [migration 040](#unban-hold-and-migration-040) between the two commands.
+   [migration 041](#separate-detector-incidents-and-migration-041) between the
+   two commands.
 
    GoBGP is recreated once. BGP sessions drop, and routers lose the rules until
    the sessions return and the controller has announced its active rules again.
@@ -177,9 +224,10 @@ name.
 To go back to the old layout only, restore the old `docker-compose.yml` and
 override files, and set `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` in `.env`
 to the new images: the old file starts 0.31.1 without them, and that controller
-refuses a database at schema 40. To go back to the old release as well, also
+refuses a database at schema 41. To go back to the old release as well, also
 restore the database backup from schema 39 as described under
-[migration 040](#unban-hold-and-migration-040) before the controller starts.
+[migration 041](#separate-detector-incidents-and-migration-041) before the
+controller starts.
 Then run this, without `--no-deps`. BGP sessions drop once more:
 
 ```bash
@@ -2107,12 +2155,20 @@ Do this only for those two causes. The controller resolves every other
 incident after recovery. Closing an incident whose cause is still live hides
 it until the controller reopens it.
 
-To close one, stop all controllers sharing the database, then resolve the row.
-For a renamed POP, `<pop>` is the old POP name.
+To close every open incident for `<pop>` (for a renamed POP, `<pop>` is the old
+POP name), stop all controllers sharing the database and run:
 
 ```sql
 UPDATE operations_incidents SET resolved_at = now(), updated_at = now()
 WHERE pop = '<pop>' AND resolved_at IS NULL;
+```
+
+On schema 41 and later, filter by `kind = 'controller'` (or `'detector'`) to
+close only one class:
+
+```sql
+UPDATE operations_incidents SET resolved_at = now(), updated_at = now()
+WHERE pop = '<pop>' AND kind = 'controller' AND resolved_at IS NULL;
 ```
 
 Start the controllers again. A cause that is still present opens a new

@@ -93,7 +93,7 @@ export function incidentText({ operations }: HealthResponse): string {
     case "ok":
       return "No open incident"
     case "degraded":
-      return "Incident open"
+      return (operations.incidents?.length ?? 0) > 1 ? `${operations.incidents.length} incidents open` : "Incident open"
     case "not_evaluated":
       return "Not evaluated"
     case "unknown":

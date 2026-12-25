@@ -83,26 +83,58 @@ describe("controller strip", () => {
   it("shows an open operations incident with its causes", async () => {
     served!.operations = {
       status: "degraded",
-      incident: {
+      incidents: [{
         incident_id: "incident-1",
         pop: "test",
+        kind: "controller",
         causes: ["withdrawal_pending", "reconciliation_failing"],
         opened_at: "2026-12-21T02:00:00Z",
         updated_at: "2026-12-21T02:01:00Z",
         resolved_at: null,
-      },
+      }],
     }
     await show()
-    expect(screen.getByRole("status")).toHaveTextContent(/^Operations incident open since 21 Dec( 2026)? 02:00:00 UTC \(.+ ago\): pending withdrawals, reconciliation failing\.$/)
+    expect(screen.getByRole("status")).toHaveTextContent(/^Controller incident open since 21 Dec( 2026)? 02:00:00 UTC \(.+ ago\): pending withdrawals, reconciliation failing\.$/)
+  })
+
+  it("shows both controller and detector incidents when both classes are open", async () => {
+    served!.operations = {
+      status: "degraded",
+      incidents: [
+        {
+          incident_id: "incident-ctrl",
+          pop: "test",
+          kind: "controller",
+          causes: ["withdrawal_pending"],
+          opened_at: "2026-12-21T02:00:00Z",
+          updated_at: "2026-12-21T02:01:00Z",
+          resolved_at: null,
+        },
+        {
+          incident_id: "incident-det",
+          pop: "test",
+          kind: "detector",
+          causes: ["detector_silent"],
+          opened_at: "2026-12-21T01:00:00Z",
+          updated_at: "2026-12-21T01:05:00Z",
+          resolved_at: null,
+        },
+      ],
+    }
+    await show()
+    expect(screen.getByRole("status")).toHaveTextContent(/^Controller incident open since .+: pending withdrawals\./)
+    fireEvent.click(screen.getByRole("button", { name: "1 more warning" }))
+    const dialog = await screen.findByRole("dialog", { name: "More warnings" })
+    expect(dialog).toHaveTextContent(/Detector incident open since .+: a detector missed its heartbeat\. See detectors/)
   })
 
   it("says in plain words which detector check failed and links to the detectors", async () => {
     const incident = { incident_id: "incident-1", pop: "test", opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:01:00Z", resolved_at: null }
-    served!.operations = { status: "degraded", incident: { ...incident, causes: ["detector_silent", "detector_traffic_stale"] } }
+    served!.operations = { status: "degraded", incidents: [{ ...incident, kind: "detector", causes: ["detector_silent", "detector_traffic_stale"] }] }
     const view = await show()
     expect(screen.getByRole("status")).toHaveTextContent(/: a detector missed its heartbeat, a detector's traffic counters are not advancing\. See detectors$/)
     expect(screen.getByRole("link", { name: "See detectors" })).toHaveAttribute("href", "/correlation")
-    served!.operations = { status: "degraded", incident: { ...incident, causes: ["speaker_observation"] } }
+    served!.operations = { status: "degraded", incidents: [{ ...incident, kind: "controller", causes: ["speaker_observation"] }] }
     await act(() => view.mutate()("health-detail"))
     await settle()
     expect(screen.getByRole("status")).toHaveTextContent(/: speaker observation failing\.$/)
@@ -115,14 +147,14 @@ describe("controller strip", () => {
     ["not_confirmed", "Operations state is not confirmed: evidence is missing or still being confirmed. Oldest pending withdrawal: 120 s."],
   ] as const)("tells an unconfirmed evaluation apart from a failed read: %s", async (reason, text) => {
     served!.withdrawal_backlog = { status: "observed", pending: 1, oldest_age_seconds: 120 }
-    served!.operations = { status: "unknown", reason, incident: null }
+    served!.operations = { status: "unknown", reason, incidents: [] }
     await show()
     expect(screen.getByRole("status").textContent).toBe(text)
   })
 
   it("names an old pending withdrawal while evaluation is unconfirmed", async () => {
     served!.withdrawal_backlog = { status: "observed", pending: 2, oldest_age_seconds: 150.4 }
-    served!.operations = { status: "unknown", reason: "not_confirmed", incident: null }
+    served!.operations = { status: "unknown", reason: "not_confirmed", incidents: [] }
     await show()
     expect(screen.getByRole("status")).toHaveTextContent(/^Operations state is not confirmed: evidence is missing or still being confirmed\. Oldest pending withdrawal: 150 s\.$/)
   })
@@ -132,14 +164,15 @@ describe("controller strip", () => {
     served!.reasons = [{ code: "flowspec_export_unexported", message: "unexported" }]
     served!.operations = {
       status: "degraded",
-      incident: {
+      incidents: [{
         incident_id: "incident-1",
         pop: "test",
+        kind: "controller",
         causes: ["reconciliation_failing"],
         opened_at: "2026-12-21T02:00:00Z",
         updated_at: "2026-12-21T02:01:00Z",
         resolved_at: null,
-      },
+      }],
     }
     await show()
     expect(screen.getByRole("status")).toHaveTextContent("An active FlowSpec rule is not exported to any Established router.")
@@ -493,14 +526,14 @@ describe("controller strip", () => {
     served!.automation = { state: "paused", paused_at: "2026-12-21T02:00:00Z", paused_by: "alice", reason: "maintenance" }
     served!.operations = {
       status: "degraded",
-      incident: { incident_id: "incident-1", pop: "test", causes: ["withdrawal_pending"], opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:01:00Z", resolved_at: null },
+      incidents: [{ incident_id: "incident-1", pop: "test", kind: "controller", causes: ["withdrawal_pending"], opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:01:00Z", resolved_at: null }],
     }
     await show()
     expect(screen.getByRole("status")).toHaveTextContent(/^Dry run\. This controller sends no routing changes\.Automation is paused\./)
     fireEvent.click(screen.getByRole("button", { name: "2 more warnings" }))
     const items = within(await screen.findByRole("dialog", { name: "More warnings" })).getAllByRole("listitem")
     expect(items.map((item) => item.querySelector("strong")?.textContent?.replace(/ since.*/, ""))).toEqual([
-      "Router edge2 is not connected.", "Operations incident open",
+      "Router edge2 is not connected.", "Controller incident open",
     ])
   })
 
@@ -519,7 +552,7 @@ describe("controller strip", () => {
       ...served!, status: "standby", mode: undefined, auth_mode: "none",
       reasons: [{ code: "database_unavailable", message: "" }],
       automation: { state: "unknown" },
-      operations: { status: "unknown", reason: "read_failed", incident: null },
+      operations: { status: "unknown", reason: "read_failed", incidents: [] },
     }
     lease("expired", 0)
     await show()
@@ -576,7 +609,7 @@ describe("controller strip", () => {
 
   it.each(["not_confirmed", "detector_waiting"] as const)("leaves an evaluation that is %s to the Live panel", async (reason) => {
     served!.withdrawal_backlog = { status: "observed", pending: 1, oldest_age_seconds: 119 }
-    served!.operations = { status: "unknown", reason, incident: null }
+    served!.operations = { status: "unknown", reason, incidents: [] }
     await show()
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
   })
@@ -584,14 +617,14 @@ describe("controller strip", () => {
   it("does not announce text that only counts", async () => {
     served!.operations = {
       status: "degraded",
-      incident: { incident_id: "incident-1", pop: "test", causes: ["withdrawal_pending"], opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:01:00Z", resolved_at: null },
+      incidents: [{ incident_id: "incident-1", pop: "test", kind: "controller", causes: ["withdrawal_pending"], opened_at: "2026-12-21T02:00:00Z", updated_at: "2026-12-21T02:01:00Z", resolved_at: null }],
     }
     await show()
     const spoken = screen.getByRole("status").cloneNode(true)
 
     if (!(spoken instanceof HTMLElement)) throw new Error("no element")
     spoken.querySelectorAll("[aria-hidden='true']").forEach((node) => node.remove())
-    expect(spoken).toHaveTextContent(/^Operations incident open since .+: pending withdrawals\.$/)
+    expect(spoken).toHaveTextContent(/^Controller incident open since .+: pending withdrawals\.$/)
     expect(spoken).not.toHaveTextContent("ago")
   })
 

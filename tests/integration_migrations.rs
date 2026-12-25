@@ -838,7 +838,7 @@ async fn migration_038_adds_only_the_detector_causes() {
         .execute(&pool)
     };
     assert!(insert("pop-2", "detector_silent").await.is_err());
-    let rows = "SELECT md5(string_agg(to_jsonb(i)::text, '' ORDER BY incident_id))
+    let rows = "SELECT md5(string_agg((to_jsonb(i) - 'kind')::text, '' ORDER BY incident_id))
                 FROM operations_incidents AS i";
     let before: String = sqlx::query_scalar(rows).fetch_one(&pool).await.unwrap();
     let check = "SELECT pg_get_constraintdef(oid) FROM pg_constraint
@@ -881,28 +881,39 @@ async fn migration_038_adds_only_the_detector_causes() {
         assert!(insert("pop-2", causes).await.is_err(), "{causes:?}");
     }
     assert!(
-        insert("pop-1", "detector_silent").await.is_err(),
-        "a second open incident for one POP"
+        insert("pop-1", "reconciliation_failing").await.is_err(),
+        "a second open controller incident for one POP"
     );
     let repo = prefixd::db::Repository::new(migrated);
-    let open = repo.open_operations_incident("pop-1").await.unwrap();
-    let open = open.expect("the old open incident survives");
+    let open = repo.open_operations_incidents("pop-1").await.unwrap();
+    assert_eq!(open.len(), 1, "the old open incident survives");
+    let open = &open[0];
     assert_eq!(
         open.incident_id,
         uuid::Uuid::from_u128(0x4000_8000_0000_0000_0001)
     );
-    let causes = [
+    assert_eq!(
+        open.kind,
+        prefixd::domain::OperationsIncidentKind::Controller
+    );
+    let detector = [
         CAUSE_DETECTOR_SILENT.to_string(),
         CAUSE_DETECTOR_TRAFFIC_STALE.to_string(),
     ];
-    let known = Some((open.incident_id, open.causes.as_slice()));
-    let changed = repo
-        .record_operations_degraded("pop-1", &causes, known, None, None)
+    let opened = repo
+        .record_operations_degraded(
+            "pop-1",
+            prefixd::domain::OperationsIncidentKind::Detector,
+            &detector,
+            None,
+            None,
+            None,
+        )
         .await
         .unwrap();
-    assert!(changed.updated && !changed.opened);
-    assert_eq!(changed.incident.incident_id, open.incident_id);
-    assert_eq!(changed.incident.causes, causes);
+    assert!(opened.opened && !opened.updated);
+    assert_ne!(opened.incident.incident_id, open.incident_id);
+    assert_eq!(opened.incident.causes, detector);
 }
 
 /// The unbans of a filled 036 database keep their rows and their replay, and
@@ -1917,4 +1928,232 @@ async fn migration_040_renames_the_hold_and_changes_no_row() {
     let mut later = cut.clone();
     later.expires_at += jiff::SignedDuration::from_mins(10);
     assert_eq!(later.effective_unban_hold_until(), Some(cut.expires_at));
+}
+
+/// Filled schema 40 database -> migration 041:
+/// - open controller-only row keeps incident_id and causes on `controller`;
+/// - open detector-only row keeps incident_id and causes on `detector`;
+/// - open mixed row becomes `controller` with detector causes stripped, keeping
+///   its incident_id;
+/// - closed rows (controller-only, detector-only, mixed) keep their original
+///   causes as history;
+/// - audit_log is untouched;
+/// - open-row CHECK constraint and per-(pop, kind) unique index reject invalid
+///   writes;
+/// - lock_timeout bounds the exclusive lock wait (55P03);
+/// - an older binary refuses schema 41 (`SchemaNewerThanBinary`).
+#[tokio::test]
+async fn migration_041_splits_operations_incidents_by_kind() {
+    use prefixd::db::RepositoryTrait;
+    use prefixd::domain::{
+        CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE, CAUSE_RECONCILIATION_FAILING,
+        CAUSE_SPEAKER_OBSERVATION, CAUSE_WITHDRAWAL_PENDING, OperationsIncidentKind,
+    };
+
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 40).await;
+
+    let id = |n: u128| uuid::Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0000 + n);
+    sqlx::raw_sql(
+        r#"INSERT INTO operations_incidents (incident_id, pop, causes, opened_at, updated_at, resolved_at)
+         VALUES
+           ('00000000-0000-4000-8000-000000000001', 'pop-ctrl',
+            ARRAY['speaker_observation', 'withdrawal_pending'],
+            now() - interval '20 minutes', now() - interval '10 minutes', NULL),
+           ('00000000-0000-4000-8000-000000000002', 'pop-det',
+            ARRAY['detector_silent', 'detector_traffic_stale'],
+            now() - interval '20 minutes', now() - interval '10 minutes', NULL),
+           ('00000000-0000-4000-8000-000000000003', 'pop-mix',
+            ARRAY['detector_silent', 'reconciliation_failing', 'withdrawal_pending'],
+            now() - interval '20 minutes', now() - interval '10 minutes', NULL),
+           ('00000000-0000-4000-8000-000000000011', 'pop-ctrl',
+            ARRAY['withdrawal_pending'],
+            now() - interval '3 hours', now() - interval '2 hours', now() - interval '2 hours'),
+           ('00000000-0000-4000-8000-000000000012', 'pop-det',
+            ARRAY['detector_silent'],
+            now() - interval '3 hours', now() - interval '2 hours', now() - interval '2 hours'),
+           ('00000000-0000-4000-8000-000000000013', 'pop-mix',
+            ARRAY['detector_silent', 'speaker_observation'],
+            now() - interval '3 hours', now() - interval '2 hours', now() - interval '2 hours');
+         INSERT INTO audit_log (audit_id, timestamp, actor_type, action, details_json)
+         VALUES ('00000000-0000-4000-8000-000000000099', now(), 'system', 'test', '{"keep":true}');"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("seed schema 40 incidents");
+
+    let audit_before: serde_json::Value =
+        sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(a) ORDER BY audit_id) FROM audit_log a")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Verify bounded lock wait under a concurrent reader.
+    let (version, name, sql) = MIGRATIONS[40];
+    assert_eq!((version, name), (41, "operations_incident_kind"));
+    let mut reader = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE operations_incidents IN ACCESS SHARE MODE")
+        .execute(&mut *reader)
+        .await
+        .unwrap();
+    let mut blocked = pool.begin().await.unwrap();
+    prefixd::db::migrate::set_local_lock_timeout(&mut blocked)
+        .await
+        .unwrap();
+    let err = sqlx::raw_sql(sql).execute(&mut *blocked).await.unwrap_err();
+    let code = err.as_database_error().and_then(|e| e.code());
+    assert_eq!(code.as_deref(), Some("55P03"), "{err}");
+    blocked.rollback().await.unwrap();
+    reader.rollback().await.unwrap();
+
+    let migrated = prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("migrate 40 -> 41");
+    assert_eq!(recorded(&pool).await[40].1, "operations_incident_kind");
+    assert_eq!(LATEST_VERSION, 41);
+
+    // Audit history is unchanged.
+    let audit_after: serde_json::Value =
+        sqlx::query_scalar("SELECT jsonb_agg(to_jsonb(a) ORDER BY audit_id) FROM audit_log a")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_after, audit_before);
+
+    let repo = prefixd::db::Repository::new(migrated);
+
+    // Open controller-only row kept its ID and causes.
+    let ctrl_open = repo.open_operations_incidents("pop-ctrl").await.unwrap();
+    assert_eq!(ctrl_open.len(), 1);
+    assert_eq!(ctrl_open[0].incident_id, id(1));
+    assert_eq!(ctrl_open[0].kind, OperationsIncidentKind::Controller);
+    assert_eq!(
+        ctrl_open[0].causes,
+        [CAUSE_SPEAKER_OBSERVATION, CAUSE_WITHDRAWAL_PENDING]
+    );
+
+    // Open detector-only row moved to `detector`, keeping its ID and causes,
+    // and now allows a controller incident to open alongside it immediately.
+    let det_open = repo.open_operations_incidents("pop-det").await.unwrap();
+    assert_eq!(det_open.len(), 1);
+    assert_eq!(det_open[0].incident_id, id(2));
+    assert_eq!(det_open[0].kind, OperationsIncidentKind::Detector);
+    assert_eq!(
+        det_open[0].causes,
+        [CAUSE_DETECTOR_SILENT, CAUSE_DETECTOR_TRAFFIC_STALE]
+    );
+    let new_ctrl = repo
+        .record_operations_degraded(
+            "pop-det",
+            OperationsIncidentKind::Controller,
+            &[CAUSE_WITHDRAWAL_PENDING.into()],
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(new_ctrl.opened);
+    assert_ne!(new_ctrl.incident.incident_id, id(2));
+    let both = repo.open_operations_incidents("pop-det").await.unwrap();
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].kind, OperationsIncidentKind::Controller);
+    assert_eq!(both[1].kind, OperationsIncidentKind::Detector);
+
+    // Open mixed row became `controller` with detector causes removed, keeping its ID.
+    let mix_open = repo.open_operations_incidents("pop-mix").await.unwrap();
+    assert_eq!(mix_open.len(), 1);
+    assert_eq!(mix_open[0].incident_id, id(3));
+    assert_eq!(mix_open[0].kind, OperationsIncidentKind::Controller);
+    assert_eq!(
+        mix_open[0].causes,
+        [CAUSE_RECONCILIATION_FAILING, CAUSE_WITHDRAWAL_PENDING]
+    );
+
+    // Closed rows keep their original causes (including pre-upgrade mixed history).
+    let closed: Vec<(uuid::Uuid, String, Vec<String>)> = sqlx::query_as(
+        "SELECT incident_id, kind, causes FROM operations_incidents
+         WHERE resolved_at IS NOT NULL ORDER BY incident_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        closed,
+        vec![
+            (
+                id(0x11),
+                "controller".into(),
+                vec![CAUSE_WITHDRAWAL_PENDING.into()]
+            ),
+            (
+                id(0x12),
+                "detector".into(),
+                vec![CAUSE_DETECTOR_SILENT.into()]
+            ),
+            (
+                id(0x13),
+                "controller".into(),
+                vec![
+                    CAUSE_DETECTOR_SILENT.into(),
+                    CAUSE_SPEAKER_OBSERVATION.into(),
+                ],
+            ),
+        ]
+    );
+
+    // Open-row CHECK constraint refuses mixed or wrong-class open rows.
+    for (pop, kind, causes) in [
+        ("pop-bad", "controller", &["detector_silent"][..]),
+        ("pop-bad", "detector", &["withdrawal_pending"][..]),
+        (
+            "pop-bad",
+            "controller",
+            &["withdrawal_pending", "detector_silent"][..],
+        ),
+        ("pop-bad", "bogus", &["withdrawal_pending"][..]),
+    ] {
+        assert!(
+            sqlx::query(
+                "INSERT INTO operations_incidents (pop, kind, causes) VALUES ($1, $2, $3)",
+            )
+            .bind(pop)
+            .bind(kind)
+            .bind(causes)
+            .execute(&pool)
+            .await
+            .is_err(),
+            "constraint should refuse ({kind}, {causes:?})"
+        );
+    }
+
+    // Per-(pop, kind) partial unique index refuses a second open row of the same kind.
+    assert!(
+        sqlx::query(
+            "INSERT INTO operations_incidents (pop, kind, causes)
+             VALUES ('pop-ctrl', 'controller', ARRAY['reconciliation_failing'])",
+        )
+        .execute(&pool)
+        .await
+        .is_err()
+    );
+
+    // A schema newer than this binary is refused by the startup version guard.
+    sqlx::query("INSERT INTO schema_migrations (version, name) VALUES ($1, 'future_after_41')")
+        .bind(LATEST_VERSION + 1)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = prefixd::db::migrate::run(&pool).await.unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            prefixd::error::PrefixdError::SchemaNewerThanBinary {
+                found,
+                known: 41
+            } if found == 42
+        ),
+        "startup guard must refuse schema newer than binary: {refused:?}"
+    );
 }
