@@ -10,6 +10,7 @@ import { Field } from "@/components/dashboard/form-parts"
 import { destLabel, envOf, type DestType, type SecretField } from "@/lib/alert-destinations"
 import { NEVER_SENT, NEWS, newsLabel, newsWords, otherNews } from "@/lib/alert-news"
 import type { AlertingDestination } from "@/lib/api"
+import { cn } from "@/lib/utils"
 
 export type DraftDestination = AlertingDestination & {
   _id: string
@@ -94,9 +95,22 @@ function DestinationField({ spec: { field, label, example, help, isOptional }, d
   const value = (dest[field] as string | undefined) ?? ""
   const env = isSecret(field) ? envOf(dest, field) : null
   const kept = isSecret(field) ? dest._saved?.[field] ?? "" : ""
-  const isKept = kept !== "" && value === kept
+  const canKeep = dest._source !== undefined && kept !== ""
+  const isKept = canKeep && value === kept
+  const lostKept = dest._source === undefined && isSecret(field) && value === "***"
 
-  if (env) return <div className="grid content-start gap-1.5"><p className="font-medium">{label}</p><p className="wrap-anywhere text-muted-foreground">The controller reads it from its variable <span className="font-mono text-[0.8125rem]">{env}</span>. Change that in the file.</p></div>
+  if (env) {
+    return (
+      <div className="grid content-start gap-1.5">
+        <p className="font-medium">{label}</p>
+        <p className={cn("wrap-anywhere", dest._source === undefined ? "text-destructive" : "text-muted-foreground")}>
+          {dest._source === undefined
+            ? <>Saved alerts changed; reload the saved configuration to keep reading from <span className="font-mono text-[0.8125rem]">{env}</span>.</>
+            : <>The controller reads it from its variable <span className="font-mono text-[0.8125rem]">{env}</span>. Change that in the file.</>}
+        </p>
+      </div>
+    )
+  }
 
   if (field === "region") {
     return (
@@ -109,8 +123,17 @@ function DestinationField({ spec: { field, label, example, help, isOptional }, d
     )
   }
 
-  const state = isKept ? isOptional ? "The controller does not tell whether one is set. Leave it empty to change nothing." : "Set. Leave it empty to keep it."
-    : kept && value === "" ? "It will be removed when you save." : help
+  const state = lostKept
+    ? isOptional
+      ? "Saved alerts changed; enter a new secret or remove it before saving."
+      : "Saved alerts changed; enter this secret again before saving."
+    : isKept
+      ? isOptional
+        ? "The controller does not tell whether one is set. Leave it empty to change nothing."
+        : "Set. Leave it empty to keep it."
+      : canKeep && value === ""
+        ? "It will be removed when you save."
+        : help
 
   return (
     <Field id={id} label={label} help={state} error={error}>
@@ -120,13 +143,13 @@ function DestinationField({ spec: { field, label, example, help, isOptional }, d
           className="font-mono text-[0.8125rem]"
           autoComplete="off"
           spellCheck={false}
-          placeholder={isKept ? undefined : example}
-          aria-invalid={error !== undefined}
+          placeholder={isKept || lostKept ? undefined : example}
+          aria-invalid={error !== undefined || lostKept}
           aria-describedby={[error ? `${id}-error` : null, state ? `${id}-help` : null].filter(Boolean).join(" ") || undefined}
-          value={isKept ? "" : value}
-          onChange={(event) => onChange(event.target.value === "" && kept ? kept : event.target.value)}
+          value={isKept || lostKept ? "" : value}
+          onChange={(event) => onChange(event.target.value === "" && canKeep ? kept : event.target.value)}
         />
-        {isOptional && kept ? <Button variant="outline" aria-label={value === "" ? "Keep the secret" : "Remove the secret"} onClick={() => onChange(value === "" ? kept : "")}>{value === "" ? "Keep" : "Remove"}</Button> : null}
+        {isOptional && (canKeep || lostKept) ? <Button variant="outline" aria-label={value === "" ? "Keep the secret" : "Remove the secret"} onClick={() => onChange(value === "" ? kept : "")}>{value === "" ? "Keep" : "Remove"}</Button> : null}
       </div>
     </Field>
   )
@@ -166,7 +189,11 @@ export function DestinationForm({ dest, index, itemId, saving, common, errorOf, 
         <div className="grid gap-x-4 gap-y-3.5 @xl:grid-cols-2">
           {(FIELDS[dest.type] ?? []).map((spec) => <DestinationField key={spec.field} spec={spec} dest={dest} error={errorOf(spec.field)} onChange={(value) => onChange({ ...dest, [spec.field]: value })} />)}
         </div>
-        {dest.headers && Object.keys(dest.headers).length > 0 ? <p className="text-muted-foreground">It also sends the header {Object.keys(dest.headers).map((name, place) => <span key={name}>{place > 0 ? ", " : ""}<span className="font-mono text-[0.8125rem]">{name}</span></span>)}. Change that in the file.</p> : null}
+        {dest.headers && Object.keys(dest.headers).length > 0 ? (
+          <p className={dest._source === undefined && Object.values(dest.headers).some((v) => v === "***") ? "text-destructive" : "text-muted-foreground"}>
+            It also sends the header {Object.keys(dest.headers).map((name, place) => <span key={name}>{place > 0 ? ", " : ""}<span className="font-mono text-[0.8125rem]">{name}</span></span>)}. {dest._source === undefined && Object.values(dest.headers).some((v) => v === "***") ? "Saved alerts changed; reload the saved configuration to keep redacted headers." : "Change that in the file."}
+          </p>
+        ) : null}
         <fieldset aria-describedby={`${id}-news`} className="border-t pt-3">
           <legend className="float-left font-medium">Its own choice of news</legend>
           <p id={`${id}-news`} className="clear-both mb-3 text-pretty text-muted-foreground">{own.length === 0 ? `Nothing is chosen, so it gets what all destinations get: ${newsWords(common).replace(/^./, (letter) => letter.toLowerCase())}.` : "It gets only these, whatever is chosen for all."}</p>

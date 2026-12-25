@@ -615,6 +615,24 @@ pub enum DestinationConfig {
     },
 }
 
+/// API wire representation of an alert destination on `/v1/config/alerting`.
+///
+/// `GET /v1/config/alerting` populates `saved_index` with each destination's
+/// 0-based position in the saved list at that `revision`. `PUT /v1/config/alerting`
+/// reads it back to resolve `"***"` secrets and kept `*_env` bindings without
+/// guessing by channel, region, URL or uniqueness. Never written to or accepted
+/// from `alerting.yaml`.
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ApiAlertDestination {
+    /// 0-based position of this destination in the saved list at the requested
+    /// `revision`. Required on `PUT` whenever a secret field is `"***"` or a
+    /// `*_env` key is kept; omit for new destinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_index: Option<usize>,
+    #[serde(flatten)]
+    pub destination: DestinationConfig,
+}
+
 impl std::fmt::Debug for DestinationConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DestinationConfig")
@@ -694,6 +712,20 @@ pub(crate) struct DestinationKeys {
 }
 
 impl DestinationKeys {
+    /// API-only keys (`saved_index`) that are never accepted from configuration files.
+    pub(crate) fn refused_api_keys(&self, prefix: &str) -> Vec<String> {
+        self.destinations
+            .iter()
+            .enumerate()
+            .filter(|(_, destination)| destination.has_key("saved_index"))
+            .map(|(index, _)| {
+                format!(
+                    "{prefix}destinations[{index}].saved_index: saved_index is an API-only position field and is not accepted in configuration files"
+                )
+            })
+            .collect()
+    }
+
     pub(crate) fn unknown(&self) -> Vec<String> {
         self.destinations
             .iter()
@@ -923,6 +955,89 @@ impl DestinationConfig {
         }
     }
 
+    /// Whether this destination carries any redacted `"***"` inline secret or
+    /// header value (after `clear_env_sentinels` has run).
+    fn has_redacted_secrets(&self) -> bool {
+        match self {
+            Self::Slack {
+                webhook_url,
+                webhook_url_env,
+                ..
+            }
+            | Self::Discord {
+                webhook_url,
+                webhook_url_env,
+                ..
+            }
+            | Self::Teams {
+                webhook_url,
+                webhook_url_env,
+                ..
+            } => webhook_url_env.is_none() && webhook_url == REDACTED,
+            Self::Telegram {
+                bot_token,
+                bot_token_env,
+                ..
+            } => bot_token_env.is_none() && bot_token == REDACTED,
+            Self::Pagerduty {
+                routing_key,
+                routing_key_env,
+                ..
+            } => routing_key_env.is_none() && routing_key == REDACTED,
+            Self::Opsgenie {
+                api_key,
+                api_key_env,
+                ..
+            } => api_key_env.is_none() && api_key == REDACTED,
+            Self::Generic {
+                url,
+                url_env,
+                secret,
+                secret_env,
+                headers,
+                ..
+            } => {
+                (url_env.is_none() && url == REDACTED)
+                    || (secret_env.is_none() && secret.as_deref() == Some(REDACTED))
+                    || headers.values().any(|value| value == REDACTED)
+            }
+        }
+    }
+
+    /// Primary secret field name for refusal messages matching the dashboard's
+    /// field error patterns.
+    fn primary_redacted_field(&self) -> &'static str {
+        match self {
+            Self::Slack { .. } | Self::Discord { .. } | Self::Teams { .. } => "webhook_url",
+            Self::Telegram { .. } => "bot_token",
+            Self::Pagerduty { .. } => "routing_key",
+            Self::Opsgenie { .. } => "api_key",
+            Self::Generic {
+                url,
+                url_env,
+                secret,
+                secret_env,
+                ..
+            } => {
+                if url_env.is_none() && url == REDACTED {
+                    "url"
+                } else if secret_env.is_none() && secret.as_deref() == Some(REDACTED) {
+                    "secret"
+                } else {
+                    "headers"
+                }
+            }
+        }
+    }
+
+    /// Return a redacted copy for API exposure, tagged with its 0-based
+    /// position in the saved list so `PUT` can identify it unambiguously.
+    pub fn redacted_at(&self, saved_index: usize) -> serde_json::Value {
+        let mut obj = self.redacted();
+        obj["saved_index"] = saved_index.into();
+        obj
+    }
+
     /// Return a redacted copy for API exposure
     pub fn redacted(&self) -> serde_json::Value {
         let events = self.events();
@@ -1035,6 +1150,8 @@ impl AlertingConfig {
             }
         };
         if let Ok(probe) = crate::config::parse_yaml::<DestinationKeys>(content) {
+            let refused = probe.refused_api_keys("");
+            anyhow::ensure!(refused.is_empty(), "{}", refused.join("; "));
             unknown_keys.extend(probe.unknown());
         }
         Ok((config, unknown_keys))
@@ -1239,438 +1356,322 @@ impl AlertingConfig {
         errors
     }
 
-    /// Merge redacted secret sentinel values with real secrets from the current config.
-    /// Returns errors if a "***" value has no matching unused existing destination
-    /// to inherit from.
-    pub fn merge_secrets(&mut self, current: &AlertingConfig) -> Vec<String> {
+    /// Merge redacted secret sentinel values (`"***"`) and verify kept `*_env`
+    /// bindings strictly by each incoming destination's `saved_index` in
+    /// `current.destinations`.
+    ///
+    /// Nothing is guessed by channel, region, URL or uniqueness:
+    /// - Each saved position can be used at most once and must match the
+    ///   incoming destination's type.
+    /// - `"***"` without a valid unused `saved_index` is refused, naming the
+    ///   destination and asking the operator to enter the secret again.
+    /// - Changing `chat_id` (Telegram), `events_url` (PagerDuty), `region`
+    ///   (OpsGenie) or `url` (Generic) while keeping a saved secret or `*_env`
+    ///   key is refused, naming that destination. Only Slack's `channel` may
+    ///   change with a kept secret.
+    pub fn merge_secrets(
+        &mut self,
+        current: &AlertingConfig,
+        sources: &[Option<usize>],
+    ) -> Vec<String> {
         let mut errors = Vec::new();
-        // Each saved destination may supply its secret to one incoming
-        // destination only, so two saved URLs can never collapse into one.
         let mut used = vec![false; current.destinations.len()];
 
         for (i, dest) in self.destinations.iter_mut().enumerate() {
             dest.clear_env_sentinels();
             let ctx = destination_ctx(i, dest);
-            // The editor may keep an existing `*_env` key, never add or retarget
-            // one: a new variable name or destination would send that variable,
-            // such as DATABASE_URL, wherever the request says. This runs before
-            // any environment lookup, so a refusal reveals nothing about one.
-            if let Some(binding) = dest.env_binding()
-                && !current
-                    .destinations
-                    .iter()
-                    .any(|existing| existing.binds(&binding))
-            {
-                errors.push(format!(
-                    "{ctx}: set *_env keys in alerting.yaml on the controller host; the editor \
-                     keeps one only for an unchanged destination"
-                ));
+            let source = sources.get(i).copied().flatten();
+            let env_binding = dest.env_binding();
+            let needs_redacted = dest.has_redacted_secrets();
+
+            // Fresh literal secrets with no `*_env` key need nothing from `current`.
+            if env_binding.is_none() && !needs_redacted {
                 continue;
             }
-            match dest {
-                DestinationConfig::Slack {
-                    webhook_url,
-                    channel,
-                    ..
-                } => {
-                    if webhook_url.as_str() == REDACTED {
-                        let channel_match = channel.clone();
-                        let exact_matches: Vec<usize> = current
-                            .destinations
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, d)| match d {
-                                DestinationConfig::Slack {
-                                    webhook_url: u,
-                                    webhook_url_env: None,
-                                    channel: existing_channel,
-                                    ..
-                                } if !u.is_empty() => (channel_match.is_some()
-                                    && channel_match.as_ref() == existing_channel.as_ref())
-                                .then_some(index),
-                                _ => None,
-                            })
-                            .collect();
 
-                        let matches = if exact_matches.is_empty() {
-                            current
-                                .destinations
-                                .iter()
-                                .enumerate()
-                                .filter_map(|(index, d)| match d {
-                                    DestinationConfig::Slack {
-                                        webhook_url: u,
-                                        webhook_url_env: None,
-                                        ..
-                                    } if !u.is_empty() => Some(index),
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                        } else {
-                            exact_matches
-                        };
+            let env_refusal = || {
+                format!(
+                    "{ctx}: set *_env keys in alerting.yaml on the controller host; the editor \
+                     keeps one only for an unchanged destination"
+                )
+            };
+            let field = dest.primary_redacted_field();
 
-                        match resolve_redacted_index(
-                            &matches,
-                            &mut used,
-                            &ctx,
-                            "webhook_url",
-                            "Slack",
-                            &mut errors,
-                        ) {
-                            Some(index) => {
-                                if let DestinationConfig::Slack {
-                                    webhook_url: existing,
-                                    ..
-                                } = &current.destinations[index]
-                                {
-                                    *webhook_url = existing.clone();
-                                }
-                            }
-                            None if matches.is_empty() => errors.push(format!(
-                                "{}: cannot resolve redacted webhook_url — no matching existing Slack destination",
-                                ctx
-                            )),
-                            None if matches.len() == 1 => {}
-                            None => errors.push(format!(
-                                "{}: ambiguous redacted webhook_url — multiple matching Slack destinations",
-                                ctx
-                            )),
-                        }
+            let Some(saved_idx) = source else {
+                if env_binding.is_some() {
+                    errors.push(env_refusal());
+                } else {
+                    errors.push(format!(
+                        "{ctx}: {field} cannot be kept without saved_index; enter the secret again"
+                    ));
+                }
+                continue;
+            };
+
+            let Some(existing) = current.destinations.get(saved_idx) else {
+                if env_binding.is_some() {
+                    errors.push(env_refusal());
+                } else {
+                    errors.push(format!(
+                        "{ctx}: {field} cannot be kept from saved_index {saved_idx} (out of range); enter the secret again"
+                    ));
+                }
+                continue;
+            };
+
+            if used[saved_idx] {
+                if env_binding.is_some() {
+                    errors.push(env_refusal());
+                } else {
+                    errors.push(format!(
+                        "{ctx}: {field} cannot be kept from saved_index {saved_idx} (already used); enter the secret again"
+                    ));
+                }
+                continue;
+            }
+
+            if existing.destination_type() != dest.destination_type() {
+                if env_binding.is_some() {
+                    errors.push(env_refusal());
+                } else {
+                    errors.push(format!(
+                        "{ctx}: {field} cannot be kept from saved_index {saved_idx} (saved destination is {}); enter the secret again",
+                        existing.destination_type()
+                    ));
+                }
+                continue;
+            }
+
+            used[saved_idx] = true;
+
+            // Keep an existing `*_env` binding only for the same unchanged saved
+            // destination. Runs before any environment lookup so refusals reveal
+            // nothing about host variables.
+            if let Some(binding) = env_binding
+                && !existing.binds(&binding)
+            {
+                errors.push(env_refusal());
+                continue;
+            }
+
+            if !needs_redacted {
+                continue;
+            }
+
+            match (dest, existing) {
+                (
+                    DestinationConfig::Slack { webhook_url, .. },
+                    DestinationConfig::Slack {
+                        webhook_url: existing_url,
+                        webhook_url_env: existing_env,
+                        ..
+                    },
+                )
+                | (
+                    DestinationConfig::Discord { webhook_url, .. },
+                    DestinationConfig::Discord {
+                        webhook_url: existing_url,
+                        webhook_url_env: existing_env,
+                        ..
+                    },
+                )
+                | (
+                    DestinationConfig::Teams { webhook_url, .. },
+                    DestinationConfig::Teams {
+                        webhook_url: existing_url,
+                        webhook_url_env: existing_env,
+                        ..
+                    },
+                ) => {
+                    if existing_env.is_some() {
+                        errors.push(format!(
+                            "{ctx}: webhook_url cannot be kept from saved_index {saved_idx} \
+                             (saved destination reads it from webhook_url_env); enter the secret again"
+                        ));
+                    } else if existing_url.is_empty() {
+                        errors.push(format!(
+                            "{ctx}: webhook_url cannot be kept from saved_index {saved_idx} \
+                             (no saved inline secret); enter the secret again"
+                        ));
+                    } else {
+                        *webhook_url = existing_url.clone();
                     }
                 }
-                DestinationConfig::Discord { webhook_url, .. } => {
-                    if webhook_url.as_str() == REDACTED {
-                        let matches: Vec<usize> = current
-                            .destinations
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, d)| match d {
-                                DestinationConfig::Discord {
-                                    webhook_url: u,
-                                    webhook_url_env: None,
-                                    ..
-                                } if !u.is_empty() => Some(index),
-                                _ => None,
-                            })
-                            .collect();
-                        match resolve_redacted_index(
-                            &matches,
-                            &mut used,
-                            &ctx,
-                            "webhook_url",
-                            "Discord",
-                            &mut errors,
-                        ) {
-                            Some(index) => {
-                                if let DestinationConfig::Discord {
-                                    webhook_url: existing,
-                                    ..
-                                } = &current.destinations[index]
-                                {
-                                    *webhook_url = existing.clone();
-                                }
-                            }
-                            None if matches.is_empty() => errors.push(format!(
-                                "{}: cannot resolve redacted webhook_url — no existing Discord destination",
-                                ctx
-                            )),
-                            None if matches.len() == 1 => {}
-                            None => errors.push(format!(
-                                "{}: ambiguous redacted webhook_url — multiple Discord destinations",
-                                ctx
-                            )),
-                        }
+                (
+                    DestinationConfig::Telegram {
+                        bot_token, chat_id, ..
+                    },
+                    DestinationConfig::Telegram {
+                        bot_token: existing_token,
+                        bot_token_env: existing_env,
+                        chat_id: existing_chat_id,
+                        ..
+                    },
+                ) => {
+                    if chat_id != existing_chat_id {
+                        errors.push(format!(
+                            "{ctx}: bot_token cannot be kept after changing chat_id; enter the secret again"
+                        ));
+                    } else if existing_env.is_some() {
+                        errors.push(format!(
+                            "{ctx}: bot_token cannot be kept from saved_index {saved_idx} \
+                             (saved destination reads it from bot_token_env); enter the secret again"
+                        ));
+                    } else if existing_token.is_empty() {
+                        errors.push(format!(
+                            "{ctx}: bot_token cannot be kept from saved_index {saved_idx} \
+                             (no saved inline secret); enter the secret again"
+                        ));
+                    } else {
+                        *bot_token = existing_token.clone();
                     }
                 }
-                DestinationConfig::Teams { webhook_url, .. } => {
-                    if webhook_url.as_str() == REDACTED {
-                        let matches: Vec<usize> = current
-                            .destinations
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, d)| match d {
-                                DestinationConfig::Teams {
-                                    webhook_url: u,
-                                    webhook_url_env: None,
-                                    ..
-                                } if !u.is_empty() => Some(index),
-                                _ => None,
-                            })
-                            .collect();
-                        match resolve_redacted_index(
-                            &matches,
-                            &mut used,
-                            &ctx,
-                            "webhook_url",
-                            "Teams",
-                            &mut errors,
-                        ) {
-                            Some(index) => {
-                                if let DestinationConfig::Teams {
-                                    webhook_url: existing,
-                                    ..
-                                } = &current.destinations[index]
-                                {
-                                    *webhook_url = existing.clone();
-                                }
-                            }
-                            None if matches.is_empty() => errors.push(format!(
-                                "{}: cannot resolve redacted webhook_url — no existing Teams destination",
-                                ctx
-                            )),
-                            None if matches.len() == 1 => {}
-                            None => errors.push(format!(
-                                "{}: ambiguous redacted webhook_url — multiple Teams destinations",
-                                ctx
-                            )),
-                        }
+                (
+                    DestinationConfig::Pagerduty {
+                        routing_key,
+                        events_url,
+                        ..
+                    },
+                    DestinationConfig::Pagerduty {
+                        routing_key: existing_key,
+                        routing_key_env: existing_env,
+                        events_url: existing_events_url,
+                        ..
+                    },
+                ) => {
+                    if events_url != existing_events_url {
+                        errors.push(format!(
+                            "{ctx}: routing_key cannot be kept after changing events_url; enter the secret again"
+                        ));
+                    } else if existing_env.is_some() {
+                        errors.push(format!(
+                            "{ctx}: routing_key cannot be kept from saved_index {saved_idx} \
+                             (saved destination reads it from routing_key_env); enter the secret again"
+                        ));
+                    } else if existing_key.is_empty() {
+                        errors.push(format!(
+                            "{ctx}: routing_key cannot be kept from saved_index {saved_idx} \
+                             (no saved inline secret); enter the secret again"
+                        ));
+                    } else {
+                        *routing_key = existing_key.clone();
                     }
                 }
-                DestinationConfig::Telegram {
-                    bot_token, chat_id, ..
-                } => {
-                    if bot_token.as_str() == REDACTED {
-                        let matches: Vec<usize> = current
-                            .destinations
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, d)| match d {
-                                DestinationConfig::Telegram {
-                                    bot_token: t,
-                                    bot_token_env: None,
-                                    chat_id: c,
-                                    ..
-                                } if c.as_str() == chat_id.as_str() && !t.is_empty() => Some(index),
-                                _ => None,
-                            })
-                            .collect();
-                        match resolve_redacted_index(
-                            &matches,
-                            &mut used,
-                            &ctx,
-                            "bot_token",
-                            "Telegram",
-                            &mut errors,
-                        ) {
-                            Some(index) => {
-                                if let DestinationConfig::Telegram {
-                                    bot_token: existing,
-                                    ..
-                                } = &current.destinations[index]
-                                {
-                                    *bot_token = existing.clone();
-                                }
-                            }
-                            None if matches.is_empty() => errors.push(format!(
-                                "{}: cannot resolve redacted bot_token — no existing Telegram destination with chat_id={}",
-                                ctx, chat_id
-                            )),
-                            None if matches.len() == 1 => {}
-                            None => errors.push(format!(
-                                "{}: ambiguous redacted bot_token — multiple Telegram destinations with chat_id={}",
-                                ctx, chat_id
-                            )),
-                        }
+                (
+                    DestinationConfig::Opsgenie {
+                        api_key, region, ..
+                    },
+                    DestinationConfig::Opsgenie {
+                        api_key: existing_key,
+                        api_key_env: existing_env,
+                        region: existing_region,
+                        ..
+                    },
+                ) => {
+                    if region != existing_region {
+                        errors.push(format!(
+                            "{ctx}: api_key cannot be kept after changing region; enter the secret again"
+                        ));
+                    } else if existing_env.is_some() {
+                        errors.push(format!(
+                            "{ctx}: api_key cannot be kept from saved_index {saved_idx} \
+                             (saved destination reads it from api_key_env); enter the secret again"
+                        ));
+                    } else if existing_key.is_empty() {
+                        errors.push(format!(
+                            "{ctx}: api_key cannot be kept from saved_index {saved_idx} \
+                             (no saved inline secret); enter the secret again"
+                        ));
+                    } else {
+                        *api_key = existing_key.clone();
                     }
                 }
-                DestinationConfig::Pagerduty {
-                    routing_key,
-                    events_url,
-                    ..
-                } => {
-                    if routing_key.as_str() == REDACTED {
-                        let matches: Vec<usize> = current
-                            .destinations
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, d)| match d {
-                                DestinationConfig::Pagerduty {
-                                    routing_key: k,
-                                    routing_key_env: None,
-                                    events_url: e,
-                                    ..
-                                } if e.as_str() == events_url.as_str() && !k.is_empty() => {
-                                    Some(index)
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        match resolve_redacted_index(
-                            &matches,
-                            &mut used,
-                            &ctx,
-                            "routing_key",
-                            "PagerDuty",
-                            &mut errors,
-                        ) {
-                            Some(index) => {
-                                if let DestinationConfig::Pagerduty {
-                                    routing_key: existing,
-                                    ..
-                                } = &current.destinations[index]
-                                {
-                                    *routing_key = existing.clone();
-                                }
-                            }
-                            None if matches.is_empty() => errors.push(format!(
-                                "{}: cannot resolve redacted routing_key — no existing PagerDuty destination with events_url={}",
-                                ctx, events_url
-                            )),
-                            None if matches.len() == 1 => {}
-                            None => errors.push(format!(
-                                "{}: ambiguous redacted routing_key — multiple PagerDuty destinations with events_url={}",
-                                ctx, events_url
-                            )),
-                        }
-                    }
-                }
-                DestinationConfig::Opsgenie {
-                    api_key, region, ..
-                } => {
-                    if api_key.as_str() == REDACTED {
-                        let matches: Vec<usize> = current
-                            .destinations
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(index, d)| match d {
-                                DestinationConfig::Opsgenie {
-                                    api_key: k,
-                                    api_key_env: None,
-                                    region: reg,
-                                    ..
-                                } if reg.as_str() == region.as_str() && !k.is_empty() => {
-                                    Some(index)
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        match resolve_redacted_index(
-                            &matches,
-                            &mut used,
-                            &ctx,
-                            "api_key",
-                            "OpsGenie",
-                            &mut errors,
-                        ) {
-                            Some(index) => {
-                                if let DestinationConfig::Opsgenie {
-                                    api_key: existing,
-                                    ..
-                                } = &current.destinations[index]
-                                {
-                                    *api_key = existing.clone();
-                                }
-                            }
-                            None if matches.is_empty() => errors.push(format!(
-                                "{}: cannot resolve redacted api_key — no existing OpsGenie destination for region={}",
-                                ctx, region
-                            )),
-                            None if matches.len() == 1 => {}
-                            None => errors.push(format!(
-                                "{}: ambiguous redacted api_key — multiple OpsGenie destinations for region={}",
-                                ctx, region
-                            )),
-                        }
-                    }
-                }
-                DestinationConfig::Generic {
-                    secret,
-                    url,
-                    url_env,
-                    headers,
-                    ..
-                } => {
-                    let redacted_headers: Vec<String> = headers
-                        .iter()
-                        .filter(|(_, value)| value.as_str() == REDACTED)
-                        .map(|(key, _)| key.clone())
-                        .collect();
-                    let redacted_url = url_env.is_none() && url == REDACTED;
-                    if !redacted_url
-                        && secret.as_deref() != Some(REDACTED)
-                        && redacted_headers.is_empty()
-                    {
-                        continue;
-                    }
-                    // One running destination supplies every redacted value, so
-                    // a `***` is never saved literally. An env-backed URL
-                    // matches by variable; a redacted inline URL by uniqueness.
-                    let matches: Vec<usize> = current
-                        .destinations
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, d)| match d {
-                            DestinationConfig::Generic {
-                                url: existing_url,
-                                url_env: existing_url_env,
-                                ..
-                            } => match url_env {
-                                Some(_) => (existing_url_env == url_env).then_some(index),
-                                None if url == REDACTED => {
-                                    existing_url_env.is_none().then_some(index)
-                                }
-                                None => (existing_url_env.is_none() && existing_url == url)
-                                    .then_some(index),
-                            },
-                            _ => None,
-                        })
-                        .collect();
-                    let Some(index) = resolve_redacted_index(
-                        &matches,
-                        &mut used,
-                        &ctx,
-                        "url, secret or headers",
-                        "Generic",
-                        &mut errors,
-                    ) else {
-                        match matches.len() {
-                            0 => errors.push(format!(
-                                "{ctx}: cannot resolve redacted url, secret or headers — no matching existing Generic destination"
-                            )),
-                            // resolve_redacted_index already named this
-                            // destination as needing its secret again.
-                            1 => {}
-                            _ => errors.push(format!(
-                                "{ctx}: ambiguous redacted url, secret or headers — multiple matching Generic destinations"
-                            )),
-                        }
-                        continue;
-                    };
-                    let DestinationConfig::Generic {
+                (
+                    DestinationConfig::Generic {
+                        url,
+                        url_env,
+                        secret,
+                        secret_env,
+                        headers,
+                        ..
+                    },
+                    DestinationConfig::Generic {
                         url: existing_url,
+                        url_env: existing_url_env,
                         secret: existing_secret,
                         secret_env: existing_secret_env,
                         headers: existing_headers,
                         ..
-                    } = &current.destinations[index]
-                    else {
-                        continue;
-                    };
+                    },
+                ) => {
+                    let redacted_url = url_env.is_none() && url == REDACTED;
+                    let redacted_secret =
+                        secret_env.is_none() && secret.as_deref() == Some(REDACTED);
+                    let mut redacted_headers: Vec<String> = headers
+                        .iter()
+                        .filter(|(_, value)| value.as_str() == REDACTED)
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    redacted_headers.sort();
+
                     if redacted_url {
+                        if existing_url_env.is_some() {
+                            errors.push(format!(
+                                "{ctx}: url cannot be kept from saved_index {saved_idx} \
+                                 (saved destination reads it from url_env); enter the secret again"
+                            ));
+                            continue;
+                        }
+                        if existing_url.is_empty() {
+                            errors.push(format!(
+                                "{ctx}: url cannot be kept from saved_index {saved_idx} \
+                                 (no saved inline url); enter the secret again"
+                            ));
+                            continue;
+                        }
                         *url = existing_url.clone();
+                    } else if url_env.is_none()
+                        && (existing_url_env.is_some() || url != existing_url)
+                    {
+                        // Target URL changed: never forward kept signing secret or
+                        // redacted headers to a different endpoint.
+                        if redacted_secret {
+                            errors.push(format!(
+                                "{ctx}: secret cannot be kept after changing url; enter the secret again"
+                            ));
+                        }
+                        for key in redacted_headers {
+                            errors.push(format!(
+                                "{ctx}: header {key} cannot be kept after changing url; enter the secret again"
+                            ));
+                        }
+                        continue;
                     }
-                    if secret.as_deref() == Some(REDACTED) {
+
+                    if redacted_secret {
                         if existing_secret_env.is_some() {
                             errors.push(format!(
-                                "{ctx}: cannot resolve redacted secret — the matching destination reads it from secret_env"
+                                "{ctx}: secret cannot be kept from saved_index {saved_idx} \
+                                 (saved destination reads it from secret_env); enter the secret again"
                             ));
                         } else {
                             // An absent or empty signing secret stays absent or empty.
                             *secret = existing_secret.clone();
                         }
                     }
+
                     for key in redacted_headers {
                         match existing_headers.get(&key) {
                             Some(value) => {
                                 headers.insert(key, value.clone());
                             }
                             None => errors.push(format!(
-                                "{ctx}: cannot resolve redacted header {key} — the matching destination has no such header"
+                                "{ctx}: cannot resolve redacted header {key} — saved_index {saved_idx} has no such header"
                             )),
                         }
                     }
                 }
+                _ => unreachable!("destination type equality verified before matching"),
             }
         }
 
@@ -1680,30 +1681,6 @@ impl AlertingConfig {
 
 fn destination_ctx(i: usize, dest: &DestinationConfig) -> String {
     format!("destination[{i}] ({})", dest.destination_type())
-}
-
-/// Consume the single matching saved destination, if it is still unused.
-/// A sole match already claimed by an earlier incoming destination names this
-/// destination as needing its secret again instead of duplicating the secret.
-fn resolve_redacted_index(
-    matches: &[usize],
-    used: &mut [bool],
-    ctx: &str,
-    field: &str,
-    kind: &str,
-    errors: &mut Vec<String>,
-) -> Option<usize> {
-    let [index] = matches else {
-        return None;
-    };
-    if used[*index] {
-        errors.push(format!(
-            "{ctx}: ambiguous redacted {field} — the matching existing {kind} destination was already used; enter the secret again"
-        ));
-        return None;
-    }
-    used[*index] = true;
-    Some(*index)
 }
 
 /// The secret's value: the named environment variable when `env` is set,
@@ -3682,6 +3659,29 @@ mod tests {
         }
     }
 
+    fn merge_api_json(
+        current: &AlertingConfig,
+        incoming_json: serde_json::Value,
+    ) -> (AlertingConfig, Vec<String>) {
+        let entries: Vec<ApiAlertDestination> =
+            serde_json::from_value(incoming_json["destinations"].clone()).unwrap();
+        let (sources, destinations): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .map(|entry| (entry.saved_index, entry.destination))
+            .unzip();
+        let events = incoming_json
+            .get("events")
+            .cloned()
+            .map(|v| serde_json::from_value(v).unwrap())
+            .unwrap_or_default();
+        let mut incoming = AlertingConfig {
+            destinations,
+            events,
+        };
+        let errors = incoming.merge_secrets(current, &sources);
+        (incoming, errors)
+    }
+
     #[test]
     fn test_merge_secrets_preserves_existing() {
         let current = AlertingConfig {
@@ -3704,8 +3704,8 @@ mod tests {
             }],
             events: vec![],
         };
-        let errors = incoming.merge_secrets(&current);
-        assert!(errors.is_empty());
+        let errors = incoming.merge_secrets(&current, &[Some(0)]);
+        assert!(errors.is_empty(), "{errors:?}");
         if let DestinationConfig::Slack {
             webhook_url,
             channel,
@@ -3731,13 +3731,15 @@ mod tests {
             }],
             events: vec![],
         };
-        let errors = incoming.merge_secrets(&current);
-        assert_eq!(errors.len(), 1);
-        assert!(errors[0].contains("cannot resolve"));
+        let errors = incoming.merge_secrets(&current, &[None]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("destination[0] (discord)"), "{errors:?}");
+        assert!(errors[0].contains("without saved_index"), "{errors:?}");
+        assert!(errors[0].contains("enter the secret again"), "{errors:?}");
     }
 
     #[test]
-    fn test_merge_secrets_generic_by_url() {
+    fn test_merge_secrets_generic_by_saved_index() {
         let current = AlertingConfig {
             destinations: vec![DestinationConfig::Generic {
                 url: "https://example.com/hook".into(),
@@ -3762,8 +3764,13 @@ mod tests {
             }],
             events: vec![],
         };
-        let errors = incoming.merge_secrets(&current);
-        assert!(errors.is_empty());
+        // Without saved_index, matching by URL is no longer guessed.
+        let without_pos = incoming.clone().merge_secrets(&current, &[None]);
+        assert_eq!(without_pos.len(), 1, "{without_pos:?}");
+        assert!(without_pos[0].contains("without saved_index"));
+
+        let errors = incoming.merge_secrets(&current, &[Some(0)]);
+        assert!(errors.is_empty(), "{errors:?}");
         if let DestinationConfig::Generic { secret, .. } = &incoming.destinations[0] {
             assert_eq!(secret.as_deref(), Some("real-secret"));
         }
@@ -3773,8 +3780,11 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
+    /// Slack channel may change freely with a kept secret because `saved_index`
+    /// pins the source destination: swapping card 0 to `#b` keeps S1 and S2,
+    /// and removing card 1 while renaming card 0 to `#b` keeps S1 (never S2).
     #[test]
-    fn redacted_slack_channel_swap_cannot_reuse_saved_url() {
+    fn redacted_slack_channel_swap_and_remove_rename_keep_each_saved_url() {
         let current = alerting_from_json(serde_json::json!({
             "destinations": [
                 {
@@ -3789,19 +3799,19 @@ mod tests {
                 },
             ],
         }));
-        let mut incoming = alerting_from_json(serde_json::json!({
-            "destinations": [
-                { "type": "slack", "webhook_url": "***", "channel": "#b" },
-                { "type": "slack", "webhook_url": "***", "channel": "#b" },
-            ],
-        }));
-        let errors = incoming.merge_secrets(&current);
-        assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].contains("destination[1] (slack)"), "{errors:?}");
-        assert!(errors[0].contains("already used"), "{errors:?}");
-        assert!(errors[0].contains("enter the secret again"), "{errors:?}");
-        assert!(!errors[0].contains("hooks.slack.com"), "{errors:?}");
-        let urls: Vec<_> = incoming
+
+        // Change card 0 to #b while card 1 stays #b: each keeps its own saved URL.
+        let (merged, errors) = merge_api_json(
+            &current,
+            serde_json::json!({
+                "destinations": [
+                    { "saved_index": 0, "type": "slack", "webhook_url": "***", "channel": "#b" },
+                    { "saved_index": 1, "type": "slack", "webhook_url": "***", "channel": "#b" },
+                ],
+            }),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let urls: Vec<_> = merged
             .destinations
             .iter()
             .map(|dest| match dest {
@@ -3812,14 +3822,32 @@ mod tests {
         assert_eq!(
             urls,
             [
+                "https://hooks.slack.com/services/T1/B1/secret-one",
                 "https://hooks.slack.com/services/T1/B2/secret-two",
-                REDACTED,
             ]
+        );
+
+        // Remove card 1 (#b, S2) and rename card 0 (#a -> #b): keeps S1, never steals S2.
+        let (merged, errors) = merge_api_json(
+            &current,
+            serde_json::json!({
+                "destinations": [
+                    { "saved_index": 0, "type": "slack", "webhook_url": "***", "channel": "#b" },
+                ],
+            }),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let DestinationConfig::Slack { webhook_url, .. } = &merged.destinations[0] else {
+            panic!("expected Slack");
+        };
+        assert_eq!(
+            webhook_url,
+            "https://hooks.slack.com/services/T1/B1/secret-one"
         );
     }
 
     #[test]
-    fn redacted_slack_reorder_keeps_each_saved_url() {
+    fn redacted_slack_reorder_and_delete_keep_each_saved_url() {
         let current = alerting_from_json(serde_json::json!({
             "destinations": [
                 {
@@ -3834,14 +3862,19 @@ mod tests {
                 },
             ],
         }));
-        let mut incoming = alerting_from_json(serde_json::json!({
-            "destinations": [
-                { "type": "slack", "webhook_url": "***", "channel": "#b" },
-                { "type": "slack", "webhook_url": "***", "channel": "#a" },
-            ],
-        }));
-        assert!(incoming.merge_secrets(&current).is_empty());
-        let urls: Vec<_> = incoming
+
+        // Reorder [card 1, card 0] keeps [S2, S1].
+        let (merged, errors) = merge_api_json(
+            &current,
+            serde_json::json!({
+                "destinations": [
+                    { "saved_index": 1, "type": "slack", "webhook_url": "***", "channel": "#b" },
+                    { "saved_index": 0, "type": "slack", "webhook_url": "***", "channel": "#a" },
+                ],
+            }),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let urls: Vec<_> = merged
             .destinations
             .iter()
             .map(|dest| match dest {
@@ -3856,41 +3889,198 @@ mod tests {
                 "https://hooks.slack.com/services/T1/B1/secret-one",
             ]
         );
-    }
 
-    #[test]
-    fn redacted_slack_removed_neighbor_keeps_remaining_url() {
-        let current = alerting_from_json(serde_json::json!({
-            "destinations": [
-                {
-                    "type": "slack",
-                    "webhook_url": "https://hooks.slack.com/services/T1/B1/secret-one",
-                    "channel": "#a",
-                },
-                {
-                    "type": "slack",
-                    "webhook_url": "https://hooks.slack.com/services/T1/B2/secret-two",
-                    "channel": "#b",
-                },
-            ],
-        }));
-        let mut incoming = alerting_from_json(serde_json::json!({
-            "destinations": [
-                { "type": "slack", "webhook_url": "***", "channel": "#a" },
-            ],
-        }));
-        assert!(incoming.merge_secrets(&current).is_empty());
-        let DestinationConfig::Slack { webhook_url, .. } = &incoming.destinations[0] else {
+        // Delete card 0: remaining card 1 keeps S2.
+        let (merged, errors) = merge_api_json(
+            &current,
+            serde_json::json!({
+                "destinations": [
+                    { "saved_index": 1, "type": "slack", "webhook_url": "***", "channel": "#b" },
+                ],
+            }),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let DestinationConfig::Slack { webhook_url, .. } = &merged.destinations[0] else {
             panic!("expected Slack");
         };
         assert_eq!(
             webhook_url,
-            "https://hooks.slack.com/services/T1/B1/secret-one"
+            "https://hooks.slack.com/services/T1/B2/secret-two"
         );
     }
 
+    /// Two-step target change with kept secret for every type whose target
+    /// cannot change with a kept secret: OpsGenie (`region`), PagerDuty
+    /// (`events_url`), Telegram (`chat_id`), and Generic (`url`).
+    /// Step 1 refuses and names `destination[0]` (the edited card, not card 1)
+    /// without leaking any secret. Step 2 re-enters the secret on card 0 and
+    /// preserves card 1's saved secret.
     #[test]
-    fn every_redacted_destination_type_uses_a_saved_destination_once() {
+    fn changed_target_with_kept_secret_refuses_edited_card_and_recovers_after_reentry() {
+        let cases = [
+            (
+                "opsgenie",
+                "region",
+                "api_key",
+                serde_json::json!([
+                    { "type": "opsgenie", "api_key": "og-secret-1", "region": "us" },
+                    { "type": "opsgenie", "api_key": "og-secret-2", "region": "eu" },
+                ]),
+                serde_json::json!([
+                    { "saved_index": 0, "type": "opsgenie", "api_key": "***", "region": "eu" },
+                    { "saved_index": 1, "type": "opsgenie", "api_key": "***", "region": "eu" },
+                ]),
+                serde_json::json!([
+                    { "saved_index": 0, "type": "opsgenie", "api_key": "og-secret-1-new", "region": "eu" },
+                    { "saved_index": 1, "type": "opsgenie", "api_key": "***", "region": "eu" },
+                ]),
+                "og-secret-1",
+                "og-secret-1-new",
+                "og-secret-2",
+            ),
+            (
+                "pagerduty",
+                "events_url",
+                "routing_key",
+                serde_json::json!([
+                    { "type": "pagerduty", "routing_key": "pd-secret-1", "events_url": "https://events.pagerduty.com/v2/enqueue" },
+                    { "type": "pagerduty", "routing_key": "pd-secret-2", "events_url": "https://events.eu.pagerduty.com/v2/enqueue" },
+                ]),
+                serde_json::json!([
+                    { "saved_index": 0, "type": "pagerduty", "routing_key": "***", "events_url": "https://events.eu.pagerduty.com/v2/enqueue" },
+                    { "saved_index": 1, "type": "pagerduty", "routing_key": "***", "events_url": "https://events.eu.pagerduty.com/v2/enqueue" },
+                ]),
+                serde_json::json!([
+                    { "saved_index": 0, "type": "pagerduty", "routing_key": "pd-secret-1-new", "events_url": "https://events.eu.pagerduty.com/v2/enqueue" },
+                    { "saved_index": 1, "type": "pagerduty", "routing_key": "***", "events_url": "https://events.eu.pagerduty.com/v2/enqueue" },
+                ]),
+                "pd-secret-1",
+                "pd-secret-1-new",
+                "pd-secret-2",
+            ),
+            (
+                "telegram",
+                "chat_id",
+                "bot_token",
+                serde_json::json!([
+                    { "type": "telegram", "bot_token": "111:tg-secret-1", "chat_id": "-1001" },
+                    { "type": "telegram", "bot_token": "222:tg-secret-2", "chat_id": "-1002" },
+                ]),
+                serde_json::json!([
+                    { "saved_index": 0, "type": "telegram", "bot_token": "***", "chat_id": "-1002" },
+                    { "saved_index": 1, "type": "telegram", "bot_token": "***", "chat_id": "-1002" },
+                ]),
+                serde_json::json!([
+                    { "saved_index": 0, "type": "telegram", "bot_token": "111:tg-secret-1-new", "chat_id": "-1002" },
+                    { "saved_index": 1, "type": "telegram", "bot_token": "***", "chat_id": "-1002" },
+                ]),
+                "tg-secret-1",
+                "111:tg-secret-1-new",
+                "222:tg-secret-2",
+            ),
+            (
+                "generic",
+                "url",
+                "secret",
+                serde_json::json!([
+                    {
+                        "type": "generic",
+                        "url": "https://a.example/hook",
+                        "secret": "gen-secret-1",
+                        "headers": { "X-Auth": "hdr-secret-1" },
+                    },
+                    {
+                        "type": "generic",
+                        "url": "https://b.example/hook",
+                        "secret": "gen-secret-2",
+                        "headers": { "X-Auth": "hdr-secret-2" },
+                    },
+                ]),
+                serde_json::json!([
+                    {
+                        "saved_index": 0,
+                        "type": "generic",
+                        "url": "https://b.example/hook",
+                        "secret": "***",
+                        "headers": { "X-Auth": "***" },
+                    },
+                    {
+                        "saved_index": 1,
+                        "type": "generic",
+                        "url": "***",
+                        "secret": "***",
+                        "headers": { "X-Auth": "***" },
+                    },
+                ]),
+                serde_json::json!([
+                    {
+                        "saved_index": 0,
+                        "type": "generic",
+                        "url": "https://b.example/hook",
+                        "secret": "gen-secret-1-new",
+                        "headers": { "X-Auth": "hdr-secret-1-new" },
+                    },
+                    {
+                        "saved_index": 1,
+                        "type": "generic",
+                        "url": "***",
+                        "secret": "***",
+                        "headers": { "X-Auth": "***" },
+                    },
+                ]),
+                "gen-secret-1",
+                "gen-secret-1-new",
+                "gen-secret-2",
+            ),
+        ];
+
+        for (
+            kind,
+            target_field,
+            secret_field,
+            saved,
+            step1,
+            step2,
+            old_secret1,
+            new_secret1,
+            secret2,
+        ) in cases
+        {
+            let current = alerting_from_json(serde_json::json!({ "destinations": saved }));
+            let (_, errs1) = merge_api_json(&current, serde_json::json!({ "destinations": step1 }));
+            assert!(!errs1.is_empty(), "{kind}: expected refusal on step 1");
+            for err in &errs1 {
+                assert!(
+                    err.starts_with(&format!("destination[0] ({kind}):")),
+                    "{kind}: must name edited card destination[0], got {errs1:?}"
+                );
+                assert!(
+                    err.contains(&format!("changing {target_field}")),
+                    "{kind}: {err}"
+                );
+                assert!(err.contains("enter the secret again"), "{kind}: {err}");
+                assert!(!err.contains(old_secret1), "{kind}: leaked secret: {err}");
+                assert!(!err.contains(secret2), "{kind}: leaked secret2: {err}");
+                assert!(
+                    !err.contains("hdr-secret-1"),
+                    "{kind}: leaked header: {err}"
+                );
+            }
+
+            let (merged2, errs2) =
+                merge_api_json(&current, serde_json::json!({ "destinations": step2 }));
+            assert!(errs2.is_empty(), "{kind} step 2: {errs2:?}");
+            let v = serde_json::to_value(&merged2).unwrap();
+            assert_eq!(v["destinations"][0][secret_field], new_secret1, "{kind}");
+            assert_eq!(v["destinations"][1][secret_field], secret2, "{kind}");
+        }
+    }
+
+    /// Every destination type refuses missing `saved_index`, out-of-range
+    /// `saved_index`, duplicate `saved_index`, and mismatched destination type
+    /// without leaking any saved secret.
+    #[test]
+    fn every_redacted_destination_type_enforces_saved_index_rules() {
         let cases = [
             (
                 "slack",
@@ -3902,6 +4092,11 @@ mod tests {
                 serde_json::json!({
                     "type": "slack", "webhook_url": "***", "channel": "#alerts",
                 }),
+                "discord",
+                serde_json::json!({
+                    "type": "discord",
+                    "webhook_url": "https://discord.com/api/webhooks/9/other-secret",
+                }),
                 "secret-slack",
             ),
             (
@@ -3911,6 +4106,11 @@ mod tests {
                     "webhook_url": "https://discord.com/api/webhooks/1/secret-discord",
                 }),
                 serde_json::json!({ "type": "discord", "webhook_url": "***" }),
+                "slack",
+                serde_json::json!({
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T/B/other-secret",
+                }),
                 "secret-discord",
             ),
             (
@@ -3920,6 +4120,11 @@ mod tests {
                     "webhook_url": "https://example.webhook.office.com/webhookb2/secret-teams",
                 }),
                 serde_json::json!({ "type": "teams", "webhook_url": "***" }),
+                "slack",
+                serde_json::json!({
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T/B/other-secret",
+                }),
                 "secret-teams",
             ),
             (
@@ -3929,6 +4134,11 @@ mod tests {
                 }),
                 serde_json::json!({
                     "type": "telegram", "bot_token": "***", "chat_id": "12345",
+                }),
+                "slack",
+                serde_json::json!({
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T/B/other-secret",
                 }),
                 "secret-telegram",
             ),
@@ -3944,6 +4154,11 @@ mod tests {
                     "routing_key": "***",
                     "events_url": "https://events.pagerduty.com/v2/enqueue",
                 }),
+                "slack",
+                serde_json::json!({
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T/B/other-secret",
+                }),
                 "secret-pagerduty",
             ),
             (
@@ -3953,6 +4168,11 @@ mod tests {
                 }),
                 serde_json::json!({
                     "type": "opsgenie", "api_key": "***", "region": "us",
+                }),
+                "slack",
+                serde_json::json!({
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T/B/other-secret",
                 }),
                 "secret-opsgenie",
             ),
@@ -3964,27 +4184,72 @@ mod tests {
                     "secret": "secret-generic",
                 }),
                 serde_json::json!({
-                    "type": "generic", "url": "https://example.com/hook", "secret": "***",
+                    "type": "generic", "url": "***", "secret": "***",
+                }),
+                "slack",
+                serde_json::json!({
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T/B/other-secret",
                 }),
                 "secret-generic",
             ),
         ];
-        for (kind, current_dest, incoming_dest, secret) in cases {
+
+        for (kind, current_dest, incoming_dest, other_kind, other_dest, secret) in cases {
             let current = alerting_from_json(serde_json::json!({
-                "destinations": [current_dest],
+                "destinations": [current_dest, other_dest],
             }));
-            let mut incoming = alerting_from_json(serde_json::json!({
-                "destinations": [incoming_dest.clone(), incoming_dest],
-            }));
-            let errors = incoming.merge_secrets(&current);
-            assert_eq!(errors.len(), 1, "{kind}: {errors:?}");
-            assert!(
-                errors[0].contains(&format!("destination[1] ({kind})")),
-                "{kind}: {errors:?}"
+
+            // 1. Missing saved_index.
+            let (_, missing_errs) = merge_api_json(
+                &current,
+                serde_json::json!({ "destinations": [incoming_dest.clone()] }),
             );
-            assert!(errors[0].contains("already used"), "{kind}: {errors:?}");
-            assert!(!errors[0].contains(secret), "{kind}: {errors:?}");
-            let serialized = serde_json::to_string(&incoming).unwrap();
+            assert_eq!(missing_errs.len(), 1, "{kind} missing: {missing_errs:?}");
+            assert!(
+                missing_errs[0].contains("without saved_index"),
+                "{kind}: {missing_errs:?}"
+            );
+            assert!(!missing_errs[0].contains(secret));
+
+            // 2. Out-of-range saved_index.
+            let mut oob = incoming_dest.clone();
+            oob["saved_index"] = 99.into();
+            let (_, oob_errs) =
+                merge_api_json(&current, serde_json::json!({ "destinations": [oob] }));
+            assert_eq!(oob_errs.len(), 1, "{kind} oob: {oob_errs:?}");
+            assert!(oob_errs[0].contains("out of range"), "{kind}: {oob_errs:?}");
+            assert!(!oob_errs[0].contains(secret));
+
+            // 3. Wrong destination type at saved_index.
+            let mut wrong_type = incoming_dest.clone();
+            wrong_type["saved_index"] = 1.into();
+            let (_, wt_errs) = merge_api_json(
+                &current,
+                serde_json::json!({ "destinations": [wrong_type] }),
+            );
+            assert_eq!(wt_errs.len(), 1, "{kind} wrong type: {wt_errs:?}");
+            assert!(
+                wt_errs[0].contains(&format!("saved destination is {other_kind}")),
+                "{kind}: {wt_errs:?}"
+            );
+            assert!(!wt_errs[0].contains(secret));
+
+            // 4. Same saved_index claimed twice.
+            let mut with_pos = incoming_dest.clone();
+            with_pos["saved_index"] = 0.into();
+            let (merged, dup_errs) = merge_api_json(
+                &current,
+                serde_json::json!({ "destinations": [with_pos.clone(), with_pos] }),
+            );
+            assert_eq!(dup_errs.len(), 1, "{kind} dup: {dup_errs:?}");
+            assert!(
+                dup_errs[0].contains(&format!("destination[1] ({kind})")),
+                "{kind}: {dup_errs:?}"
+            );
+            assert!(dup_errs[0].contains("already used"), "{kind}: {dup_errs:?}");
+            assert!(!dup_errs[0].contains(secret), "{kind}: {dup_errs:?}");
+            let serialized = serde_json::to_string(&merged).unwrap();
             assert_eq!(
                 serialized.matches(secret).count(),
                 1,
@@ -3994,7 +4259,7 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_secrets_ambiguous_discord() {
+    fn test_merge_secrets_two_discord_destinations_resolve_by_saved_index() {
         let current = AlertingConfig {
             destinations: vec![
                 DestinationConfig::Discord {
@@ -4012,17 +4277,68 @@ mod tests {
             ],
             events: vec![],
         };
-        let mut incoming = AlertingConfig {
-            destinations: vec![DestinationConfig::Discord {
-                webhook_url: "***".into(),
-                webhook_url_env: None,
-                events: vec![],
-                operations: false,
-            }],
-            events: vec![],
+        // Without saved_index, refused.
+        let (_, missing) = merge_api_json(
+            &current,
+            serde_json::json!({
+                "destinations": [{ "type": "discord", "webhook_url": "***" }],
+            }),
+        );
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("without saved_index"));
+
+        // With saved_index: 1, resolves unambiguously to the second Discord URL.
+        let (merged, errors) = merge_api_json(
+            &current,
+            serde_json::json!({
+                "destinations": [{ "saved_index": 1, "type": "discord", "webhook_url": "***" }],
+            }),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let DestinationConfig::Discord { webhook_url, .. } = &merged.destinations[0] else {
+            panic!("expected Discord");
         };
-        let errors = incoming.merge_secrets(&current);
-        assert!(errors.iter().any(|e| e.contains("ambiguous")));
+        assert_eq!(webhook_url, "https://discord.com/api/webhooks/two");
+    }
+
+    #[test]
+    fn saved_index_is_never_written_to_yaml_and_is_refused_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("alerting.yaml");
+        let current = alerting_from_json(serde_json::json!({
+            "destinations": [{
+                "type": "slack",
+                "webhook_url": "https://hooks.slack.com/services/T/B/C",
+                "channel": "#ops",
+            }],
+        }));
+        current.save(&path).unwrap();
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        assert!(!yaml.contains("saved_index"), "{yaml}");
+
+        let with_saved_index = "\
+destinations:
+  - type: slack
+    saved_index: 0
+    webhook_url: https://hooks.slack.com/services/T/B/C
+";
+        let err = AlertingConfig::from_yaml(with_saved_index)
+            .expect_err("alerting.yaml must refuse saved_index")
+            .to_string();
+        assert!(err.contains("destinations[0].saved_index"), "{err}");
+
+        let inline = format!(
+            "{}\nalerting:\n  destinations:\n    - type: slack\n      saved_index: 0\n      \
+             webhook_url: https://hooks.slack.com/services/T/B/C\n",
+            include_str!("../../configs/prefixd.yaml")
+        );
+        let inline_err = crate::config::Settings::from_yaml(&inline)
+            .expect_err("inline alerting in prefixd.yaml must refuse saved_index")
+            .to_string();
+        assert!(
+            inline_err.contains("alerting.destinations[0].saved_index"),
+            "{inline_err}"
+        );
     }
 
     #[test]
@@ -4320,11 +4636,13 @@ mod tests {
             }],
             events: vec![],
         };
-        let mut incoming: AlertingConfig = serde_json::from_value(serde_json::json!({
-            "destinations": [current.destinations[0].redacted()],
-        }))
-        .unwrap();
-        assert!(incoming.merge_secrets(&current).is_empty());
+        let (incoming, errors) = merge_api_json(
+            &current,
+            serde_json::json!({
+                "destinations": [current.destinations[0].redacted_at(0)],
+            }),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
         assert!(incoming.validate().is_empty());
         assert_eq!(
             serde_json::to_value(&incoming).unwrap(),
@@ -4333,8 +4651,7 @@ mod tests {
     }
 
     fn editor_merge(current: &AlertingConfig, incoming: serde_json::Value) -> Vec<String> {
-        let mut incoming: AlertingConfig = serde_json::from_value(incoming).unwrap();
-        let mut errors = incoming.merge_secrets(current);
+        let (incoming, mut errors) = merge_api_json(current, incoming);
         if errors.is_empty() {
             errors = incoming.validate();
         }
@@ -4351,6 +4668,7 @@ mod tests {
                        controller host; the editor keeps one only for an unchanged destination";
         let retargeted = serde_json::json!({
             "destinations": [{
+                "saved_index": 0,
                 "type": "pagerduty",
                 "routing_key_env": PRESENT_ENV,
                 "events_url": "https://attacker.example/x",
@@ -4361,6 +4679,32 @@ mod tests {
         let control: AlertingConfig = serde_json::from_value(retargeted.clone()).unwrap();
         assert!(control.validate().is_empty());
         assert_eq!(editor_merge(&current, retargeted), vec![refused]);
+        // Omitting saved_index or duplicating an env-backed destination is also refused.
+        assert_eq!(
+            editor_merge(
+                &current,
+                serde_json::json!({
+                    "destinations": [{ "type": "pagerduty", "routing_key_env": PRESENT_ENV }],
+                }),
+            ),
+            vec![refused]
+        );
+        let dup_env = editor_merge(
+            &current,
+            serde_json::json!({
+                "destinations": [
+                    current.destinations[0].redacted_at(0),
+                    current.destinations[0].redacted_at(0),
+                ],
+            }),
+        );
+        assert_eq!(
+            dup_env,
+            vec![
+                "destination[1] (pagerduty): set *_env keys in alerting.yaml on the controller \
+                 host; the editor keeps one only for an unchanged destination"
+            ]
+        );
         for env in [MISSING_ENV, "DATABASE_URL"] {
             // Refused before any lookup, so the error does not reveal whether
             // the variable exists.
@@ -4372,7 +4716,7 @@ mod tests {
                 vec![refused]
             );
         }
-        let kept = serde_json::json!({ "destinations": [current.destinations[0].redacted()] });
+        let kept = serde_json::json!({ "destinations": [current.destinations[0].redacted_at(0)] });
         assert!(editor_merge(&current, kept).is_empty());
     }
 
@@ -4395,32 +4739,34 @@ mod tests {
             ],
         }))
         .unwrap();
-        let mut incoming: AlertingConfig = serde_json::from_value(serde_json::json!({
-            "destinations": current.destinations.iter().map(|d| d.redacted()).collect::<Vec<_>>(),
-        }))
-        .unwrap();
-        assert!(incoming.merge_secrets(&current).is_empty());
-        // Generic `url` has no redacted merge, so only the other secrets compare.
-        for (index, dest) in incoming.destinations.iter().enumerate().take(4) {
+        let (incoming, errors) = merge_api_json(
+            &current,
+            serde_json::json!({
+                "destinations": current
+                    .destinations
+                    .iter()
+                    .enumerate()
+                    .map(|(i, d)| d.redacted_at(i))
+                    .collect::<Vec<_>>(),
+            }),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        for (index, dest) in incoming.destinations.iter().enumerate() {
             assert_eq!(
                 serde_json::to_value(dest).unwrap(),
                 serde_json::to_value(&current.destinations[index]).unwrap()
             );
         }
-        let secrets: Vec<_> = incoming.destinations[4..]
-            .iter()
-            .map(|dest| match dest {
-                DestinationConfig::Generic { secret, .. } => secret.clone(),
-                _ => panic!("expected generic"),
-            })
-            .collect();
-        assert_eq!(
-            secrets,
-            [
-                Some("env-url-signing-secret".to_string()),
-                Some("inline-url-signing-secret".to_string())
-            ]
+
+        // Pointing an inline "***" at an env-backed saved_index (without *_env) is refused.
+        let (_, env_refused) = merge_api_json(
+            &current,
+            serde_json::json!({
+                "destinations": [{ "saved_index": 0, "type": "slack", "webhook_url": "***" }],
+            }),
         );
+        assert_eq!(env_refused.len(), 1, "{env_refused:?}");
+        assert!(env_refused[0].contains("webhook_url_env"));
     }
 
     #[tokio::test]
@@ -4447,7 +4793,8 @@ mod tests {
             }],
         }))
         .unwrap();
-        let redacted = serde_json::json!({ "destinations": [current.destinations[0].redacted()] });
+        let redacted =
+            serde_json::json!({ "destinations": [current.destinations[0].redacted_at(0)] });
         // Negative control: the earlier merge cleared only the URL sentinel and
         // left headers alone, so the editor saved and sent `Authorization: ***`.
         let mut control: AlertingConfig = serde_json::from_value(redacted.clone()).unwrap();
@@ -4457,8 +4804,8 @@ mod tests {
         };
         assert_eq!(headers["Authorization"], REDACTED);
 
-        let mut incoming: AlertingConfig = serde_json::from_value(redacted.clone()).unwrap();
-        assert!(incoming.merge_secrets(&current).is_empty());
+        let (incoming, errors) = merge_api_json(&current, redacted.clone());
+        assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(
             serde_json::to_value(&incoming).unwrap(),
             serde_json::to_value(&current).unwrap()
@@ -4469,18 +4816,18 @@ mod tests {
         assert_eq!(
             editor_merge(&current, added),
             [
-                "destination[0] (generic): cannot resolve redacted header X-New — the matching \
-              destination has no such header"
+                "destination[0] (generic): cannot resolve redacted header X-New — saved_index 0 \
+              has no such header"
             ]
         );
+        // With two identical saved Generic destinations, saved_index: 0 resolves unambiguously.
         let mut twice = current.clone();
         twice.destinations.push(current.destinations[0].clone());
+        let (merged, errs) = merge_api_json(&twice, redacted);
+        assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(
-            editor_merge(&twice, redacted),
-            [
-                "destination[0] (generic): ambiguous redacted url, secret or headers — multiple \
-              matching Generic destinations"
-            ]
+            serde_json::to_value(&merged.destinations[0]).unwrap(),
+            serde_json::to_value(&current.destinations[0]).unwrap()
         );
     }
 
@@ -4499,12 +4846,11 @@ mod tests {
                 }],
                 events: vec![],
             };
-            let redacted = current.destinations[0].redacted();
+            let redacted = current.destinations[0].redacted_at(0);
             // Negative control: GET reports `***` even without a signing secret.
             assert_eq!(redacted["secret"], REDACTED);
-            let mut incoming: AlertingConfig =
-                serde_json::from_value(serde_json::json!({ "destinations": [redacted] })).unwrap();
-            let errors = incoming.merge_secrets(&current);
+            let (incoming, errors) =
+                merge_api_json(&current, serde_json::json!({ "destinations": [redacted] }));
             assert!(errors.is_empty(), "{secret:?}: {errors:?}");
             assert_eq!(
                 serde_json::to_value(&incoming).unwrap(),
@@ -4521,7 +4867,7 @@ mod tests {
             }],
         }))
         .unwrap();
-        let redacted = current.destinations[0].redacted();
+        let redacted = current.destinations[0].redacted_at(0);
         assert_eq!(redacted["url"], REDACTED);
         let incoming: AlertingConfig =
             serde_json::from_value(serde_json::json!({ "destinations": [redacted.clone()] }))
@@ -4533,16 +4879,21 @@ mod tests {
             current.destinations[0].env_binding()
         );
         assert!(
-            editor_merge(&current, serde_json::json!({ "destinations": [redacted] })).is_empty()
+            editor_merge(
+                &current,
+                serde_json::json!({ "destinations": [redacted.clone()] })
+            )
+            .is_empty()
         );
-        let mut merged = incoming;
-        assert!(merged.merge_secrets(&current).is_empty());
+        let (merged, errors) =
+            merge_api_json(&current, serde_json::json!({ "destinations": [redacted] }));
+        assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(
             serde_json::to_value(&merged).unwrap(),
             serde_json::to_value(&current).unwrap()
         );
 
-        // With two inline-URL generic destinations the redacted URL is ambiguous.
+        // Even with two inline-URL generic destinations, saved_index: 0 resolves unambiguously.
         let mut two = current.clone();
         two.destinations.push(
             serde_json::from_value(serde_json::json!({
@@ -4550,14 +4901,8 @@ mod tests {
             }))
             .unwrap(),
         );
-        let redacted = serde_json::json!({ "destinations": [two.destinations[0].redacted()] });
-        assert_eq!(
-            editor_merge(&two, redacted),
-            [
-                "destination[0] (generic): ambiguous redacted url, secret or headers — multiple \
-              matching Generic destinations"
-            ]
-        );
+        let redacted = serde_json::json!({ "destinations": [two.destinations[0].redacted_at(0)] });
+        assert!(editor_merge(&two, redacted).is_empty());
     }
 
     #[test]
@@ -6329,12 +6674,14 @@ mod tests {
                 .is_none()
         );
         // The editor's redacted copy keeps the flag through a save.
-        let mut incoming: AlertingConfig = serde_json::from_value(serde_json::json!({
-            "destinations": [config.destinations[0].redacted()],
-            "events": [],
-        }))
-        .unwrap();
-        assert!(incoming.merge_secrets(&config).is_empty());
+        let (incoming, errors) = merge_api_json(
+            &config,
+            serde_json::json!({
+                "destinations": [config.destinations[0].redacted_at(0)],
+                "events": [],
+            }),
+        );
+        assert!(errors.is_empty(), "{errors:?}");
         assert!(incoming.destinations[0].operations());
     }
 }

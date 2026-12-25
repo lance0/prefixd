@@ -3151,6 +3151,8 @@ export interface IpHistoryEvent {
 // Alerting
 
 interface AlertingDestinationFields {
+  /** 0-based position in the saved list; sent back on PUT to keep redacted secrets. */
+  saved_index?: number
   webhook_url?: string
   webhook_url_env?: string | null
   channel?: string | null

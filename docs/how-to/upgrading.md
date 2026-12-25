@@ -710,6 +710,27 @@ tables, before DDL execution or the separate wait for the migration advisory
 lock. See
 [Check the running schema version](#check-the-running-schema-version).
 
+## Alerting API secret merge (`saved_index`)
+
+`GET /v1/config/alerting` now includes a 0-based `saved_index` field on every
+returned destination, and `PUT /v1/config/alerting` resolves redacted `"***"`
+secrets and kept `*_env` bindings solely from `saved_index` (matching the
+current `revision`) instead of guessing by channel, region, URL or uniqueness.
+
+- **Clients that read, edit and write back the `GET` response keep working.**
+  Upgrade the dashboard together with the controller so edits send
+  `saved_index` back and flag cards whose saved position changed under an open
+  draft.
+- **Update hand-built `PUT /v1/config/alerting` scripts.** Any script that
+  constructs a `PUT` body by hand with `"***"` secrets or kept `*_env` keys
+  without `saved_index` now receives `400 validation_failed` naming the
+  destination. Include `saved_index` from `GET /v1/config/alerting` or supply
+  literal secrets.
+- **Keep `saved_index` out of configuration files.** `saved_index` is an
+  API-only field; it is never written to `alerting.yaml` and is refused by
+  startup, `prefixd --check` and reload if added to `alerting.yaml` or inline
+  `alerting` in `prefixd.yaml`.
+
 ## PostgreSQL 16 to 18
 
 **Before.** Use the same release, project, POP, mode, speaker and password
