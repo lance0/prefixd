@@ -689,109 +689,602 @@ async fn postgres_end_time_uses_clamped_ends_at_and_never_precedes_starts_at() {
         stamp(now + jiff::SignedDuration::from_secs(3600)),
     );
     for reports_end in [false, true] {
-        for version in ["1", "4"] {
-            let ctx = TestContext::new().await;
-            {
-                let mut corr = ctx.state.correlation_config.write().await;
-                corr.sources.insert(
-                    "alertmanager".into(),
-                    prefixd::correlation::SourceConfig {
-                        weight: 1.0,
-                        r#type: "telemetry".into(),
-                        confidence_mapping: std::collections::HashMap::new(),
-                        reports_end: Some(reports_end),
-                        ..Default::default()
-                    },
-                );
-            }
-            let app = create_test_router(ctx.state.clone());
+        let ctx = TestContext::new().await;
+        {
+            let mut corr = ctx.state.correlation_config.write().await;
+            corr.sources.insert(
+                "alertmanager".into(),
+                prefixd::correlation::SourceConfig {
+                    weight: 1.0,
+                    r#type: "telemetry".into(),
+                    confidence_mapping: std::collections::HashMap::new(),
+                    reports_end: Some(reports_end),
+                    ..Default::default()
+                },
+            );
+        }
+        let app = create_test_router(ctx.state.clone());
 
-            // A firing between startsAt and endsAt closes with the resolve.
-            for t in [past0, past1] {
-                let (status, body) = post_json(
-                    &app,
-                    "/v1/signals/alertmanager",
-                    &payload_v(
-                        version,
-                        &[alert_at("pg-ends-at", "firing", t, "0001-01-01T00:00:00Z")],
-                    ),
-                )
-                .await;
-                assert_eq!(status, StatusCode::OK, "{body}");
-            }
-            let (status, end) = post_json(
+        // Version "1": a firing between startsAt and endsAt closes with the resolve.
+        for t in [past0, past1] {
+            let (status, body) = post_json(
                 &app,
                 "/v1/signals/alertmanager",
                 &payload_v(
-                    version,
+                    "1",
+                    &[alert_at("pg-ends-at", "firing", t, "0001-01-01T00:00:00Z")],
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let (status, end) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &payload_v(
+                "1",
+                &[alert_at(
+                    "pg-ends-at",
+                    "resolved",
+                    "2026-01-16T14:00:00Z",
+                    "2026-01-16T14:10:00Z",
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{end}");
+        assert_eq!(
+            end["results"][0]["status"], "withdrawn",
+            "v=1 reports_end={reports_end}: {end}"
+        );
+        assert_eq!(active_count(&ctx).await, 0);
+
+        // Version "1": a future endsAt counts as now, so the later firing stays open.
+        for t in [&t0, &later] {
+            let (status, body) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(
+                    "1",
                     &[alert_at(
-                        "pg-ends-at",
-                        "resolved",
-                        "2026-01-16T14:00:00Z",
-                        "2026-01-16T14:10:00Z",
+                        "pg-future-end",
+                        "firing",
+                        t,
+                        "0001-01-01T00:00:00Z",
                     )],
                 ),
             )
             .await;
-            assert_eq!(status, StatusCode::OK, "{end}");
-            assert_eq!(
-                end["results"][0]["status"], "withdrawn",
-                "v={version} reports_end={reports_end}: {end}"
-            );
-            assert_eq!(active_count(&ctx).await, 0);
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let (status, end) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &payload_v("1", &[alert_at("pg-future-end", "resolved", &t0, &future)]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{end}");
+        let expected = if reports_end {
+            "rule_kept"
+        } else {
+            "no_active_mitigation"
+        };
+        assert_eq!(
+            end["results"][0]["status"], expected,
+            "v=1 reports_end={reports_end}: {end}"
+        );
+        assert_eq!(active_count(&ctx).await, 1);
 
-            // A future endsAt counts as now, so the later firing stays open.
-            for t in [&t0, &later] {
-                let (status, body) = post_json(
-                    &app,
-                    "/v1/signals/alertmanager",
-                    &payload_v(
-                        version,
-                        &[alert_at(
-                            "pg-future-end",
-                            "firing",
-                            t,
-                            "0001-01-01T00:00:00Z",
-                        )],
-                    ),
-                )
-                .await;
-                assert_eq!(status, StatusCode::OK, "{body}");
-            }
-            let (status, end) = post_json(
+        // Version "1": startsAt is a floor: a firing before a future startsAt still closes.
+        let (status, end) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &payload_v(
+                "1",
+                &[alert_at("pg-future-end", "resolved", &starts, &future)],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{end}");
+        assert_eq!(end["results"][0]["status"], "withdrawn", "{end}");
+        assert_eq!(active_count(&ctx).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn postgres_v4_stale_ends_at_leaves_ongoing_attack_active() {
+    for reports_end in [false, true] {
+        // Case 1a: two Prometheus servers, one Alertmanager.
+        let ctx = TestContext::new().await;
+        {
+            let mut corr = ctx.state.correlation_config.write().await;
+            corr.sources.insert(
+                "alertmanager".into(),
+                prefixd::correlation::SourceConfig {
+                    weight: 1.0,
+                    r#type: "telemetry".into(),
+                    confidence_mapping: std::collections::HashMap::new(),
+                    reports_end: Some(reports_end),
+                    ..Default::default()
+                },
+            );
+        }
+        let app = create_test_router(ctx.state.clone());
+
+        let (status, _) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &payload_v(
+                "4",
+                &[alert_at(
+                    "pg-v4-two-prom",
+                    "firing",
+                    "2026-01-16T14:00:00Z",
+                    "0001-01-01T00:00:00Z",
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, end1) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &payload_v(
+                "4",
+                &[alert_at(
+                    "pg-v4-two-prom",
+                    "resolved",
+                    "2026-01-16T14:00:00Z",
+                    "2026-01-16T14:01:00Z",
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{end1}");
+        assert_eq!(end1["results"][0]["status"], "withdrawn", "{end1}");
+        assert_eq!(active_count(&ctx).await, 0);
+
+        let (status, fire2) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &payload_v(
+                "4",
+                &[alert_at(
+                    "pg-v4-two-prom",
+                    "firing",
+                    "2026-01-16T14:01:05Z",
+                    "0001-01-01T00:00:00Z",
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{fire2}");
+        assert_eq!(active_count(&ctx).await, 1);
+
+        let (status, stale) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &payload_v(
+                "4",
+                &[alert_at(
+                    "pg-v4-two-prom",
+                    "resolved",
+                    "2026-01-16T14:00:10Z",
+                    "2026-01-16T14:01:10Z",
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{stale}");
+        assert_eq!(
+            stale["results"][0]["status"], "no_active_mitigation",
+            "case 1a reports_end={reports_end}: {stale}"
+        );
+        assert_eq!(
+            active_count(&ctx).await,
+            1,
+            "case 1a must keep Attack 2 active"
+        );
+
+        let (status, real_end) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &payload_v(
+                "4",
+                &[alert_at(
+                    "pg-v4-two-prom",
+                    "resolved",
+                    "2026-01-16T14:01:05Z",
+                    "2026-01-16T14:02:00Z",
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{real_end}");
+        assert_eq!(real_end["results"][0]["status"], "withdrawn", "{real_end}");
+        assert_eq!(active_count(&ctx).await, 0);
+
+        // Case 1b: Alertmanager HA pair + resolve_timeout / ValidUntil.
+        for t in ["2026-01-16T14:00:00Z", "2026-01-16T14:01:10Z"] {
+            let (status, body) = post_json(
                 &app,
                 "/v1/signals/alertmanager",
                 &payload_v(
-                    version,
-                    &[alert_at("pg-future-end", "resolved", &t0, &future)],
+                    "4",
+                    &[alert_at("pg-v4-am-ha", "firing", t, "0001-01-01T00:00:00Z")],
                 ),
             )
             .await;
-            assert_eq!(status, StatusCode::OK, "{end}");
-            let expected = if reports_end {
-                "rule_kept"
-            } else {
-                "no_active_mitigation"
-            };
-            assert_eq!(
-                end["results"][0]["status"], expected,
-                "v={version} reports_end={reports_end}: {end}"
-            );
-            assert_eq!(active_count(&ctx).await, 1);
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        assert_eq!(active_count(&ctx).await, 1);
 
-            // startsAt is a floor: a firing before a future startsAt still closes.
-            let (status, end) = post_json(
-                &app,
-                "/v1/signals/alertmanager",
-                &payload_v(
-                    version,
-                    &[alert_at("pg-future-end", "resolved", &starts, &future)],
-                ),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{end}");
-            assert_eq!(end["results"][0]["status"], "withdrawn", "{end}");
-            assert_eq!(active_count(&ctx).await, 0);
+        let (status, timeout_end) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &payload_v(
+                "4",
+                &[alert_at(
+                    "pg-v4-am-ha",
+                    "resolved",
+                    "2026-01-16T14:00:00Z",
+                    "2026-01-16T14:05:00Z",
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{timeout_end}");
+        let expected = if reports_end {
+            "rule_kept"
+        } else {
+            "no_active_mitigation"
+        };
+        assert_eq!(
+            timeout_end["results"][0]["status"], expected,
+            "case 1b reports_end={reports_end}: {timeout_end}"
+        );
+        assert_eq!(
+            active_count(&ctx).await,
+            1,
+            "case 1b must keep Attack 2 active"
+        );
+
+        let (status, real_end) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &payload_v(
+                "4",
+                &[alert_at(
+                    "pg-v4-am-ha",
+                    "resolved",
+                    "2026-01-16T14:01:10Z",
+                    "2026-01-16T14:06:00Z",
+                )],
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{real_end}");
+        assert_eq!(real_end["results"][0]["status"], "withdrawn", "{real_end}");
+        assert_eq!(active_count(&ctx).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn postgres_shifted_resolve_ending_kept_rule_blocks_earned_rule_renewal() {
+    use prefixd::config::{Playbook, PlaybookAction, PlaybookMatch, PlaybookStep, Playbooks};
+    use prefixd::correlation::{PlaybookCorrelationOverride, SourceConfig};
+    use prefixd::db::LiveRules;
+
+    let ctx = TestContext::new().await;
+    {
+        let mut corr = ctx.state.correlation_config.write().await;
+        corr.enabled = true;
+        corr.min_sources = 1;
+        corr.confidence_threshold = 0.5;
+        corr.sources.insert(
+            "alertmanager".into(),
+            SourceConfig {
+                weight: 1.0,
+                r#type: "telemetry".into(),
+                confidence_mapping: std::collections::HashMap::new(),
+                reports_end: Some(true),
+                ..Default::default()
+            },
+        );
+        corr.sources.insert(
+            "detector_b".into(),
+            SourceConfig {
+                weight: 1.0,
+                r#type: "detector".into(),
+                confidence_mapping: std::collections::HashMap::new(),
+                reports_end: Some(true),
+                ..Default::default()
+            },
+        );
+    }
+    {
+        let mut large_match = PlaybookMatch::new(AttackVector::UdpFlood);
+        large_match.min_bps = Some(500_000_000);
+        let mut books = ctx.state.playbooks.write().await;
+        **books = Playbooks {
+            playbooks: vec![
+                Playbook {
+                    name: "large".into(),
+                    mode: None,
+                    match_criteria: large_match,
+                    correlation: Some(PlaybookCorrelationOverride {
+                        min_sources: Some(3),
+                        confidence_threshold: None,
+                        confidence_decay_half_life_seconds: None,
+                    }),
+                    unban_hold_seconds: None,
+                    steps: vec![PlaybookStep {
+                        action: Some(PlaybookAction::Police),
+                        rate_bps: Some(1_000_000),
+                        ttl_seconds: 120,
+                        require_confidence_at_least: None,
+                        require_persistence_seconds: None,
+                        rules: Vec::new(),
+                    }],
+                },
+                Playbook {
+                    name: "small".into(),
+                    mode: None,
+                    match_criteria: PlaybookMatch::new(AttackVector::UdpFlood),
+                    correlation: Some(PlaybookCorrelationOverride {
+                        min_sources: Some(1),
+                        confidence_threshold: None,
+                        confidence_decay_half_life_seconds: None,
+                    }),
+                    unban_hold_seconds: None,
+                    steps: vec![PlaybookStep {
+                        action: Some(PlaybookAction::Police),
+                        rate_bps: Some(10_000_000),
+                        ttl_seconds: 120,
+                        require_confidence_at_least: None,
+                        require_persistence_seconds: None,
+                        rules: Vec::new(),
+                    }],
+                },
+            ],
+        };
+    }
+    let app = create_test_router(ctx.state.clone());
+
+    let t0 = "2026-01-16T14:00:00Z";
+    let t1 = "2026-01-16T14:05:00Z";
+    let t2 = "2026-01-16T14:06:00Z";
+
+    let (status, fire0) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &payload_v(
+            "1",
+            &[alert_at(
+                "pg-renew-fp",
+                "firing",
+                t0,
+                "0001-01-01T00:00:00Z",
+            )],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fire0}");
+    assert_eq!(fire0["results"][0]["status"], "accepted", "{fire0}");
+
+    let (status, other) = post_json(
+        &app,
+        "/v1/events",
+        &json!({
+            "timestamp": t0,
+            "source": "detector_b",
+            "victim_ip": "203.0.113.10",
+            "vector": "udp_flood",
+            "bps": 100_000_000,
+            "pps": 50_000,
+            "confidence": 0.9,
+            "event_id": "pg-other-open-1",
+            "action": "ban"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{other}");
+
+    let (status, fire_b0) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &payload_v(
+            "1",
+            &[alert_at(
+                "pg-renew-fp",
+                "firing",
+                "2026-01-16T14:01:00Z",
+                "0001-01-01T00:00:00Z",
+            )],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fire_b0}");
+
+    let (status, end) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &payload_v("1", &[alert_at("pg-renew-fp", "resolved", t1, t1)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{end}");
+    assert_eq!(end["results"][0]["status"], "rule_kept", "{end}");
+
+    let resolvable = ctx
+        .repo
+        .list_live_by_victim_and_source(
+            "203.0.113.10",
+            &ctx.state.settings.pop,
+            "alertmanager",
+            LiveRules::Resolvable,
+        )
+        .await
+        .unwrap();
+    assert!(
+        resolvable.is_empty(),
+        "ended firing must not remain resolvable: {resolvable:?}"
+    );
+
+    let mut large = alert_at("pg-renew-fp-2", "firing", t2, "0001-01-01T00:00:00Z");
+    large["annotations"]["bps"] = json!("900000000");
+    let (status, waiting) =
+        post_json(&app, "/v1/signals/alertmanager", &payload_v("1", &[large])).await;
+    assert_eq!(status, StatusCode::OK, "{waiting}");
+    assert_eq!(
+        waiting["results"][0]["status"], "awaiting_corroboration",
+        "must not renew an already-ended earned rule: {waiting}"
+    );
+}
+
+#[tokio::test]
+async fn postgres_unban_selection_matches_legacy_null_pop_fractional_and_filters_neighbors() {
+    use prefixd::domain::{
+        ActionParams, ActionType, MatchCriteria, Mitigation, MitigationIntent, MitigationStatus,
+    };
+
+    let ctx = TestContext::new().await;
+    let pop = ctx.state.settings.pop.clone();
+    let app = create_test_router(ctx.state.clone());
+
+    let cases: &[(&str, &str, Option<&str>, u16, bool)] = &[
+        (
+            "deadbeef01234567:2026-01-16T10:00:00.000000000Z",
+            "2026-01-16T10:00:00Z",
+            None, // legacy pre-026 ban with NULL admission POP
+            5001,
+            true,
+        ),
+        (
+            "deadbeef01234567:2026-01-16T10:05:00.123456789Z",
+            "2026-01-16T10:05:00.123456789Z",
+            Some(&pop),
+            5002,
+            true,
+        ),
+        (
+            "deadbeef01234567:2026-01-16T10:10:00.123456789Z",
+            "2026-01-16T10:10:00.123456789Z",
+            Some(&pop),
+            5003,
+            true,
+        ),
+        (
+            "deadbeef01234567:2026-01-16T10:10:00.123456790Z",
+            "2026-01-16T10:10:00.123456790Z",
+            Some(&pop),
+            5004,
+            false,
+        ),
+        (
+            "deadbeef012345671:2026-01-16T10:06:00.000000000Z",
+            "2026-01-16T10:06:00Z",
+            Some(&pop),
+            5005,
+            false,
+        ),
+        (
+            "deadbeef01234567:2026-01-16T10:07:00.000000000Z:extra",
+            "2026-01-16T10:07:00Z",
+            Some(&pop),
+            5006,
+            false,
+        ),
+        (
+            "deadbeef01234567:1234",
+            "2026-01-16T10:08:00Z",
+            Some(&pop),
+            5007,
+            false,
+        ),
+    ];
+
+    let mut expected_kept = std::collections::BTreeSet::new();
+    for &(ext_id, ts, admission_pop, port, should_withdraw) in cases {
+        let mut event = AttackEvent::from_input(AttackEventInput {
+            event_id: Some(ext_id.into()),
+            timestamp: ts.parse().unwrap(),
+            source: "alertmanager".into(),
+            victim_ip: "203.0.113.10".into(),
+            vector: AttackVector::UdpFlood,
+            bps: None,
+            pps: None,
+            direction: None,
+            outgoing_bps: None,
+            outgoing_pps: None,
+            top_dst_ports: None,
+            top_src_ports: None,
+            confidence: Some(0.9),
+            action: "ban".into(),
+            raw_details: None,
+        });
+        event.ban_admission_pop = admission_pop.map(str::to_string);
+        ctx.repo.insert_event(&event).await.unwrap();
+
+        let criteria = MatchCriteria {
+            dst_prefix: "203.0.113.10/32".into(),
+            protocol: Some(17),
+            dst_ports: vec![port],
+            ..Default::default()
+        };
+        let mut mitigation = Mitigation::from_intent(
+            MitigationIntent {
+                event_id: event.event_id,
+                customer_id: Some("cust_integration".into()),
+                service_id: Some("svc_web".into()),
+                pop: pop.clone(),
+                match_criteria: criteria,
+                action_type: ActionType::Police,
+                action_params: ActionParams {
+                    rate_bps: Some(10_000_000),
+                    ..Default::default()
+                },
+                ttl_seconds: 300,
+                unban_hold_seconds: 0,
+                reason: format!("seed {ext_id}"),
+            },
+            "203.0.113.10".into(),
+            AttackVector::UdpFlood,
+        );
+        mitigation.status = MitigationStatus::Active;
+        ctx.repo.insert_mitigation(&mitigation).await.unwrap();
+        if !should_withdraw {
+            expected_kept.insert(mitigation.mitigation_id);
         }
     }
+    assert_eq!(active_count(&ctx).await, cases.len());
+
+    let (status, end) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &payload_v(
+            "4",
+            &[alert_at(
+                "deadbeef01234567",
+                "resolved",
+                "2026-01-16T10:10:00.123456789Z",
+                "2026-01-16T10:15:00Z",
+            )],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{end}");
+    assert_eq!(end["results"][0]["status"], "withdrawn", "{end}");
+
+    let remaining: std::collections::BTreeSet<_> = ctx
+        .repo
+        .active_mitigations_for_pop(&pop)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| m.mitigation_id)
+        .collect();
+    assert_eq!(
+        remaining, expected_kept,
+        "only legacy NULL-POP, fractional, and exact-bound firings should withdraw"
+    );
 }

@@ -388,14 +388,15 @@ async fn ingest_alertmanager_inner(
     let payload: AlertmanagerWebhookPayload =
         crate::api::error::decode_value(&raw).map_err(malformed)?;
 
-    match payload.version.as_str() {
-        "4" | "1" => {}
+    let grafana_v1 = match payload.version.as_str() {
+        "4" => false,
+        "1" => true,
         _ => {
             return Err(AppError(PrefixdError::InvalidRequest(
                 "unsupported Alertmanager webhook version, expected '4' or '1'".into(),
             )));
         }
-    }
+    };
 
     // Validate alerts array is not empty
     if payload.alerts.is_empty() {
@@ -411,7 +412,9 @@ async fn ingest_alertmanager_inner(
 
     let mut wait_until = None;
     for (index, alert) in payload.alerts.into_iter().enumerate() {
-        match process_alertmanager_alert(&state, &grant, &alert, index, &mut wait_until).await {
+        match process_alertmanager_alert(&state, &grant, &alert, index, grafana_v1, &mut wait_until)
+            .await
+        {
             Ok(result) => {
                 processed += 1;
                 results.push(result);
@@ -492,6 +495,7 @@ async fn process_alertmanager_alert(
     grant: &SourceGrant,
     alert: &AlertmanagerAlert,
     index: usize,
+    grafana_v1: bool,
     wait_until: &mut Option<tokio::time::Instant>,
 ) -> Result<AlertmanagerAlertResult, AlertError> {
     let action = if alert.status == "resolved" {
@@ -567,12 +571,16 @@ async fn process_alertmanager_alert(
         .ok_or_else(|| {
             AlertError::validation("startsAt is required and must be an RFC3339 timestamp")
         })?;
-    let ends_at = alert
-        .ends_at
-        .as_deref()
-        .and_then(|value| crate::time::parse_report(value).ok());
-    // A future end time counts as now, never earlier than startsAt.
-    let end_at = ends_at.map_or(timestamp, |end| end.min(state.clock.now()).max(timestamp));
+    // Alertmanager v4 preserves startsAt (so endsAt from resolve_timeout or a second Prometheus can overtake a newer firing); Grafana v1 may shift startsAt or differ across HA peers.
+    let end_at = if grafana_v1 {
+        let ends_at = alert
+            .ends_at
+            .as_deref()
+            .and_then(|value| crate::time::parse_report(value).ok());
+        ends_at.map_or(timestamp, |end| end.min(state.clock.now()).max(timestamp))
+    } else {
+        timestamp
+    };
     let external_event_id = format!("{fingerprint}:{timestamp:.9}");
     validate_string_len(&external_event_id, "event_id", MAX_STRING_LEN)
         .map_err(AlertError::from_error)?;

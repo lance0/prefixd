@@ -1953,51 +1953,44 @@ async fn empty_event_id_unban_acts_like_missing_id_in_memory() {
 #[tokio::test]
 async fn alertmanager_end_time_uses_ends_at_clamped_to_now_and_floored_at_starts_at() {
     for reports_end in [false, true] {
-        for version in ["1", "4"] {
-            let speaker = Arc::new(MockAnnouncer::new());
-            let (app, _) = router_with_settings(
-                settings_with_reports_end(reports_end, 0),
-                speaker.clone(),
-                None,
-            )
-            .await;
-            let wrap = |alerts: &[Value]| {
-                let mut p = grafana_v1_payload(alerts);
-                p["version"] = json!(version);
-                p
-            };
+        let speaker = Arc::new(MockAnnouncer::new());
+        let (app, _) = router_with_settings(
+            settings_with_reports_end(reports_end, 0),
+            speaker.clone(),
+            None,
+        )
+        .await;
 
-            // A firing between startsAt and endsAt closes with the resolved firing.
-            for t in ["2026-01-16T14:00:00Z", "2026-01-16T14:05:00Z"] {
-                let (status, body) = post_json(
-                    &app,
-                    "/v1/signals/alertmanager",
-                    &wrap(&[alert_at("ends-at", "firing", t, "0001-01-01T00:00:00Z")]),
-                )
-                .await;
-                assert_eq!(status, StatusCode::OK, "{body}");
-            }
-            let (status, end) = post_json(
+        // Version "1": a firing between startsAt and endsAt closes with the resolve.
+        for t in ["2026-01-16T14:00:00Z", "2026-01-16T14:05:00Z"] {
+            let (status, body) = post_json(
                 &app,
                 "/v1/signals/alertmanager",
-                &wrap(&[alert_at(
-                    "ends-at",
-                    "resolved",
-                    "2026-01-16T14:00:00Z",
-                    "2026-01-16T14:10:00Z",
-                )]),
+                &grafana_v1_payload(&[alert_at("ends-at", "firing", t, "0001-01-01T00:00:00Z")]),
             )
             .await;
-            assert_eq!(status, StatusCode::OK, "{end}");
-            assert_eq!(
-                end["results"][0]["status"], "withdrawn",
-                "v={version} reports_end={reports_end}: {end}"
-            );
-            assert_eq!(speaker.announced_count().await, 0);
+            assert_eq!(status, StatusCode::OK, "{body}");
         }
+        let (status, end) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &grafana_v1_payload(&[alert_at(
+                "ends-at",
+                "resolved",
+                "2026-01-16T14:00:00Z",
+                "2026-01-16T14:10:00Z",
+            )]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{end}");
+        assert_eq!(
+            end["results"][0]["status"], "withdrawn",
+            "v=1 reports_end={reports_end}: {end}"
+        );
+        assert_eq!(speaker.announced_count().await, 0);
     }
 
-    // A future endsAt counts as the controller's clock, so a later firing stays open.
+    // Version "1": a future endsAt counts as the controller's clock, so a later firing stays open.
     let now = jiff::Timestamp::now();
     let stamp = |t: jiff::Timestamp| format!("{t}");
     let (t0, later, future) = (
@@ -2006,69 +1999,18 @@ async fn alertmanager_end_time_uses_ends_at_clamped_to_now_and_floored_at_starts
         stamp(now + jiff::SignedDuration::from_secs(3600)),
     );
     for reports_end in [false, true] {
-        for version in ["1", "4"] {
-            let speaker = Arc::new(MockAnnouncer::new());
-            let (app, _) = router_with_settings(
-                settings_with_reports_end(reports_end, 0),
-                speaker.clone(),
-                None,
-            )
-            .await;
-            let wrap = |alerts: &[Value]| {
-                let mut p = grafana_v1_payload(alerts);
-                p["version"] = json!(version);
-                p
-            };
-            for t in [&t0, &later] {
-                let (status, body) = post_json(
-                    &app,
-                    "/v1/signals/alertmanager",
-                    &wrap(&[alert_at("future-end", "firing", t, "0001-01-01T00:00:00Z")]),
-                )
-                .await;
-                assert_eq!(status, StatusCode::OK, "{body}");
-            }
-            let (status, end) = post_json(
-                &app,
-                "/v1/signals/alertmanager",
-                &wrap(&[alert_at("future-end", "resolved", &t0, &future)]),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{end}");
-            let expected = if reports_end {
-                "rule_kept"
-            } else {
-                "no_active_mitigation"
-            };
-            assert_eq!(
-                end["results"][0]["status"], expected,
-                "v={version} reports_end={reports_end}: {end}"
-            );
-            assert_eq!(speaker.announced_count().await, 1);
-        }
-    }
-
-    // A future endsAt never precedes startsAt: a firing before startsAt still closes.
-    let (t0, later, starts, future) = (
-        stamp(now - jiff::SignedDuration::from_secs(600)),
-        stamp(now + jiff::SignedDuration::from_secs(300)),
-        stamp(now + jiff::SignedDuration::from_secs(600)),
-        stamp(now + jiff::SignedDuration::from_secs(3600)),
-    );
-    for version in ["1", "4"] {
         let speaker = Arc::new(MockAnnouncer::new());
-        let (app, _) =
-            router_with_settings(settings_with_reports_end(true, 0), speaker.clone(), None).await;
-        let wrap = |alerts: &[Value]| {
-            let mut p = grafana_v1_payload(alerts);
-            p["version"] = json!(version);
-            p
-        };
+        let (app, _) = router_with_settings(
+            settings_with_reports_end(reports_end, 0),
+            speaker.clone(),
+            None,
+        )
+        .await;
         for t in [&t0, &later] {
             let (status, body) = post_json(
                 &app,
                 "/v1/signals/alertmanager",
-                &wrap(&[alert_at("floor-end", "firing", t, "0001-01-01T00:00:00Z")]),
+                &grafana_v1_payload(&[alert_at("future-end", "firing", t, "0001-01-01T00:00:00Z")]),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
@@ -2076,11 +2018,367 @@ async fn alertmanager_end_time_uses_ends_at_clamped_to_now_and_floored_at_starts
         let (status, end) = post_json(
             &app,
             "/v1/signals/alertmanager",
-            &wrap(&[alert_at("floor-end", "resolved", &starts, &future)]),
+            &grafana_v1_payload(&[alert_at("future-end", "resolved", &t0, &future)]),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{end}");
-        assert_eq!(end["results"][0]["status"], "withdrawn", "{end}");
+        let expected = if reports_end {
+            "rule_kept"
+        } else {
+            "no_active_mitigation"
+        };
+        assert_eq!(
+            end["results"][0]["status"], expected,
+            "v=1 reports_end={reports_end}: {end}"
+        );
+        assert_eq!(speaker.announced_count().await, 1);
+    }
+
+    // Version "1": a future endsAt never precedes startsAt: a firing before startsAt still closes.
+    let (t0, later, starts, future) = (
+        stamp(now - jiff::SignedDuration::from_secs(600)),
+        stamp(now + jiff::SignedDuration::from_secs(300)),
+        stamp(now + jiff::SignedDuration::from_secs(600)),
+        stamp(now + jiff::SignedDuration::from_secs(3600)),
+    );
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, _) =
+        router_with_settings(settings_with_reports_end(true, 0), speaker.clone(), None).await;
+    for t in [&t0, &later] {
+        let (status, body) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &grafana_v1_payload(&[alert_at("floor-end", "firing", t, "0001-01-01T00:00:00Z")]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, end) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &grafana_v1_payload(&[alert_at("floor-end", "resolved", &starts, &future)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{end}");
+    assert_eq!(end["results"][0]["status"], "withdrawn", "{end}");
+    assert_eq!(speaker.announced_count().await, 0);
+}
+
+#[tokio::test]
+async fn alertmanager_v4_stale_ends_at_leaves_ongoing_attack_active() {
+    for reports_end in [false, true] {
+        // Case 1a (two Prometheus servers, one Alertmanager): P1 fires Attack 1 at 14:00:00,
+        // resolves 14:00:00..14:01:00, then fires Attack 2 at 14:01:05. Staggered P2 resolves
+        // Attack 1 with startsAt=14:00:10, endsAt=14:01:10 (after Attack 2's startsAt).
+        let speaker = Arc::new(MockAnnouncer::new());
+        let (app, _) = router_with_settings(
+            settings_with_reports_end(reports_end, 0),
+            speaker.clone(),
+            None,
+        )
+        .await;
+        let (status, _) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &alertmanager_payload(&[alert_at(
+                "v4-two-prom",
+                "firing",
+                "2026-01-16T14:00:00Z",
+                "0001-01-01T00:00:00Z",
+            )]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, end1) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &alertmanager_payload(&[alert_at(
+                "v4-two-prom",
+                "resolved",
+                "2026-01-16T14:00:00Z",
+                "2026-01-16T14:01:00Z",
+            )]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{end1}");
+        assert_eq!(end1["results"][0]["status"], "withdrawn", "{end1}");
+        assert_eq!(speaker.announced_count().await, 0);
+
+        let (status, fire2) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &alertmanager_payload(&[alert_at(
+                "v4-two-prom",
+                "firing",
+                "2026-01-16T14:01:05Z",
+                "0001-01-01T00:00:00Z",
+            )]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{fire2}");
+        assert_eq!(speaker.announced_count().await, 1);
+
+        let (status, stale) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &alertmanager_payload(&[alert_at(
+                "v4-two-prom",
+                "resolved",
+                "2026-01-16T14:00:10Z",
+                "2026-01-16T14:01:10Z",
+            )]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{stale}");
+        assert_eq!(
+            stale["results"][0]["status"], "no_active_mitigation",
+            "case 1a reports_end={reports_end}: {stale}"
+        );
+        assert_eq!(
+            speaker.announced_count().await,
+            1,
+            "case 1a must keep Attack 2 active"
+        );
+
+        let (status, real_end) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &alertmanager_payload(&[alert_at(
+                "v4-two-prom",
+                "resolved",
+                "2026-01-16T14:01:05Z",
+                "2026-01-16T14:02:00Z",
+            )]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{real_end}");
+        assert_eq!(real_end["results"][0]["status"], "withdrawn", "{real_end}");
+        assert_eq!(speaker.announced_count().await, 0);
+
+        // Case 1b (Alertmanager HA pair + resolve_timeout / ValidUntil): AM1 sends Attack 1
+        // (14:00:00), coalesces Attack 1's resolve with Attack 2 (14:01:10), and flushes Attack 2.
+        // AM2 times out Attack 1 with startsAt=14:00:00, endsAt=14:05:00.
+        let speaker = Arc::new(MockAnnouncer::new());
+        let (app, _) = router_with_settings(
+            settings_with_reports_end(reports_end, 0),
+            speaker.clone(),
+            None,
+        )
+        .await;
+        for t in ["2026-01-16T14:00:00Z", "2026-01-16T14:01:10Z"] {
+            let (status, body) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &alertmanager_payload(&[alert_at("v4-am-ha", "firing", t, "0001-01-01T00:00:00Z")]),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        assert_eq!(speaker.announced_count().await, 1);
+
+        let (status, timeout_end) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &alertmanager_payload(&[alert_at(
+                "v4-am-ha",
+                "resolved",
+                "2026-01-16T14:00:00Z",
+                "2026-01-16T14:05:00Z",
+            )]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{timeout_end}");
+        let expected = if reports_end {
+            "rule_kept"
+        } else {
+            "no_active_mitigation"
+        };
+        assert_eq!(
+            timeout_end["results"][0]["status"], expected,
+            "case 1b reports_end={reports_end}: {timeout_end}"
+        );
+        assert_eq!(
+            speaker.announced_count().await,
+            1,
+            "case 1b must keep Attack 2 active"
+        );
+
+        let (status, real_end) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &alertmanager_payload(&[alert_at(
+                "v4-am-ha",
+                "resolved",
+                "2026-01-16T14:01:10Z",
+                "2026-01-16T14:06:00Z",
+            )]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{real_end}");
+        assert_eq!(real_end["results"][0]["status"], "withdrawn", "{real_end}");
         assert_eq!(speaker.announced_count().await, 0);
     }
+}
+
+#[tokio::test]
+async fn shifted_resolve_ending_kept_rule_blocks_earned_rule_renewal() {
+    use prefixd::config::{Playbook, PlaybookAction, PlaybookMatch, PlaybookStep, Playbooks};
+    use prefixd::correlation::PlaybookCorrelationOverride;
+    use prefixd::db::LiveRules;
+    use prefixd::domain::AttackVector;
+
+    let mut settings = settings_with_reports_end(true, 0);
+    settings.correlation.sources.insert(
+        "detector_b".into(),
+        SourceConfig {
+            weight: 1.0,
+            r#type: "detector".into(),
+            confidence_mapping: HashMap::new(),
+            reports_end: Some(true),
+            ..Default::default()
+        },
+    );
+    let mut large_match = PlaybookMatch::new(AttackVector::UdpFlood);
+    large_match.min_bps = Some(500_000_000);
+    let playbooks = Playbooks {
+        playbooks: vec![
+            Playbook {
+                name: "large".into(),
+                mode: None,
+                match_criteria: large_match,
+                correlation: Some(PlaybookCorrelationOverride {
+                    min_sources: Some(3),
+                    confidence_threshold: None,
+                    confidence_decay_half_life_seconds: None,
+                }),
+                unban_hold_seconds: None,
+                steps: vec![PlaybookStep {
+                    action: Some(PlaybookAction::Police),
+                    rate_bps: Some(1_000_000),
+                    ttl_seconds: 120,
+                    require_confidence_at_least: None,
+                    require_persistence_seconds: None,
+                    rules: Vec::new(),
+                }],
+            },
+            Playbook {
+                name: "small".into(),
+                mode: None,
+                match_criteria: PlaybookMatch::new(AttackVector::UdpFlood),
+                correlation: Some(PlaybookCorrelationOverride {
+                    min_sources: Some(1),
+                    confidence_threshold: None,
+                    confidence_decay_half_life_seconds: None,
+                }),
+                unban_hold_seconds: None,
+                steps: vec![PlaybookStep {
+                    action: Some(PlaybookAction::Police),
+                    rate_bps: Some(10_000_000),
+                    ttl_seconds: 120,
+                    require_confidence_at_least: None,
+                    require_persistence_seconds: None,
+                    rules: Vec::new(),
+                }],
+            },
+        ],
+    };
+
+    let speaker = Arc::new(MockAnnouncer::new());
+    let repo = Arc::new(MockRepository::new());
+    let state = AppState::new(
+        settings,
+        common::test_inventory(),
+        playbooks,
+        repo.clone(),
+        speaker.clone(),
+        std::path::PathBuf::from("."),
+    )
+    .expect("app state");
+    let app = create_test_router(state.clone());
+
+    let t0 = "2026-01-16T14:00:00Z";
+    let t1 = "2026-01-16T14:05:00Z";
+    let t2 = "2026-01-16T14:06:00Z";
+
+    // Alertmanager opens earned police rule M0 (small), then detector_b also holds M0.
+    let (status, fire0) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &grafana_v1_payload(&[alert_at("renew-fp", "firing", t0, "0001-01-01T00:00:00Z")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fire0}");
+    assert_eq!(fire0["results"][0]["status"], "accepted", "{fire0}");
+
+    let (status, other) = post_json(
+        &app,
+        "/v1/events",
+        &json!({
+            "timestamp": t0,
+            "source": "detector_b",
+            "victim_ip": "203.0.113.10",
+            "vector": "udp_flood",
+            "bps": 100_000_000,
+            "pps": 50_000,
+            "confidence": 0.9,
+            "event_id": "other-open-1",
+            "action": "ban"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{other}");
+
+    // Another alertmanager firing takes last_event_id = B0 (still open before the shifted resolve).
+    let (status, fire_b0) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &grafana_v1_payload(&[alert_at(
+            "renew-fp",
+            "firing",
+            "2026-01-16T14:01:00Z",
+            "0001-01-01T00:00:00Z",
+        )]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fire_b0}");
+
+    // Shifted resolve (startsAt=T1) ends alertmanager's firings in attack_ends, while detector_b keeps M0.
+    let (status, end) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &grafana_v1_payload(&[alert_at("renew-fp", "resolved", t1, t1)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{end}");
+    assert_eq!(end["results"][0]["status"], "rule_kept", "{end}");
+
+    // Resolvable must exclude M0 because its last_event_id is ended in attack_ends.
+    let resolvable = repo
+        .list_live_by_victim_and_source(
+            "203.0.113.10",
+            &state.settings.pop,
+            "alertmanager",
+            LiveRules::Resolvable,
+        )
+        .await
+        .unwrap();
+    assert!(
+        resolvable.is_empty(),
+        "ended firing must not remain resolvable: {resolvable:?}"
+    );
+
+    // A later larger firing waiting for corroboration must not renew M0 under small.
+    let mut large = alert_at("renew-fp-2", "firing", t2, "0001-01-01T00:00:00Z");
+    large["annotations"]["bps"] = json!("900000000");
+    let (status, waiting) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &grafana_v1_payload(&[large]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{waiting}");
+    assert_eq!(
+        waiting["results"][0]["status"], "awaiting_corroboration",
+        "must not renew an already-ended earned rule: {waiting}"
+    );
 }

@@ -117,7 +117,10 @@ macro_rules! live_rules_of_source_sql {
                    WHERE u.source = $3 AND u.external_event_id = l.external_event_id
                      AND l.external_event_id <> ''
                      AND u.action = 'unban' AND u.unban_pop = $2
-                     AND u.unban_target_ids IS NOT NULL)))"
+                     AND u.unban_target_ids IS NOT NULL)
+                 AND NOT EXISTS (
+                   SELECT 1 FROM attack_ends a
+                   WHERE a.event_id = l.event_id)))"
     };
 }
 

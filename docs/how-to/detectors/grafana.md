@@ -127,41 +127,35 @@ With prefixd in `mode: dry-run`:
 
 ## Limits and behavior
 
-- **Grafana version**: Use **Grafana 13.1 or later**, which sends the original
-  firing `startsAt` on resolved alerts by default. Grafana 12.1 through 13.0
-  only preserve `startsAt` when the experimental
-  `alertRuleUseFiredAtForStartsAt` feature toggle is enabled; Grafana 12.0 and
-  older always overwrite `startsAt` with the resolve time. An out-of-order
-  resolve arriving before its firing cannot match that firing later; if an
-  older firing is open, the resolve closes it and the late firing opens a fresh
-  rule, which stays until TTL or open-attack expiry. Keep Grafana instance
-  clocks synchronised; a future `endsAt` counts as now.
-- **Partial data-source outages**: `KeepLast` covers an outage where the whole
-  query fails or returns no data. If one victim's series disappears while other
-  victims still return data, Grafana resolves that instance as `MissingSeries`
-  after **Missing series evaluations to resolve** (default 2). prefixd treats
-  `MissingSeries` as a normal end because it cannot distinguish a partial
-  outage from a series that stopped reporting after recovery.
-- **Why Keep Last State is required**: With Grafana's default `NoData` and
-  `Error` settings, a data source outage emits `DatasourceNoData` or
-  `DatasourceError` (ignored by prefixd) and also resolves the original firing
-  alert via stale-series expiry (`MissingSeries`) or Alertmanager expiry with
-  no failure marker, withdrawing an active rule during an attack.
-- **Ignored Grafana alerts and state reasons**: On both version `"1"` and
-  version `"4"`, prefixd ignores `DatasourceNoData` and `DatasourceError`
-  alerts that carry Grafana's `rulename` label, firing alerts with
-  `annotations.grafana_state_reason` exactly `Error` or `NoData`, and resolved
-  alerts with exactly `Updated`, `Error`, `NoData`, `Error, KeepLast` or
-  `NoData, KeepLast` (HTTP `200`, `code: "validation_failed"`, no event or rule
-  changed). Plain Alertmanager rules with those names and resolves with other
-  reasons such as `No Error` are processed normally. Firing alerts with
-  `Error, KeepLast` or `NoData, KeepLast` stay valid attacks. If an attack ends
-  while a rule edit (`Updated`) is in flight, the rule stays active until its
-  TTL or open-attack age limit.
+- **Grafana version and HA**: Use **Grafana 13.1 or later**, which preserves
+  firing `startsAt` on resolved alerts by default (12.1–13.0 require the
+  experimental `alertRuleUseFiredAtForStartsAt` toggle; 12.0 and older overwrite
+  `startsAt` with the resolve time). When `startsAt` differs between firing and
+  resolve (Grafana before 13.1 or a separate HA peer), an out-of-order resolve
+  arriving before its firing cannot pair with it later, so the late firing opens
+  a fresh rule until TTL or open-attack expiry. Keep Grafana instance clocks
+  synchronized; a future `endsAt` counts as now. In a multi-instance Grafana HA
+  deployment, each instance evaluates rules and tracks alert expiry
+  independently, so a stale peer resolve whose `endsAt` falls after a newer
+  firing's `startsAt` can withdraw that active rule.
+- **Data-source outages**: Default `NoData`/`Error` settings resolve an active
+  alert via stale-series or Alertmanager expiry without a failure marker,
+  withdrawing the rule during an attack; `KeepLast` protects whole-query
+  outages. If one victim's series disappears while others still report, Grafana
+  resolves that instance as `MissingSeries` after **Missing series evaluations
+  to resolve** (default 2), which prefixd treats as a normal end.
 - **Paused and deleted rules**: Resolved alerts with `grafana_state_reason` of
-  `Paused` or `RuleDeleted` **do** withdraw active mitigations because Grafana
-  will send no later resolve for that rule.
-- **Multiple Grafana organizations**: Grafana includes the rule UID in each
-  alert's fingerprint, so two organizations sharing one POP collide only if
-  they reuse identical rule UIDs and labels (for example from identical
-  provisioning files); add a distinct organization label if that applies.
+  `Paused` or `RuleDeleted` withdraw active mitigations because no later resolve
+  will follow.
+- **Ignored alerts and state reasons**: On both version `"1"` and version `"4"`,
+  prefixd ignores `DatasourceNoData` and `DatasourceError` alerts carrying
+  `labels.rulename`, firing alerts with `annotations.grafana_state_reason` of
+  exact `Error` or `NoData`, and resolved alerts with exact `Updated`, `Error`,
+  `NoData`, `Error, KeepLast`, or `NoData, KeepLast` (HTTP `200`,
+  `code: "validation_failed"`, no event or rule changed). Firing alerts with
+  `Error, KeepLast` or `NoData, KeepLast` remain valid attacks; if an attack
+  ends during a rule edit (`Updated`), the rule stays until TTL or open-attack
+  expiry.
+- **Multiple Grafana organizations**: Fingerprints include the rule UID, so two
+  organizations sharing a POP collide only if they reuse identical rule UIDs and
+  labels; add a distinct organization label if needed.

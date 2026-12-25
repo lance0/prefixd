@@ -3379,19 +3379,19 @@ fingerprints and missing or invalid `startsAt` values fail that alert with
 A resolved notification selects only live mitigations owned by `alertmanager`
 for its victim and vector whose last creating or extending event belongs to
 that firing or to an earlier firing of the same `fingerprint` on this POP. The
-end time is `endsAt` when it parses, counted as now when it is in the future
-and never earlier than `startsAt`; a missing or invalid `endsAt` uses
-`startsAt`. On both version `"4"` and version `"1"`, a resolve closes every
-open firing of that `fingerprint` on the same source, POP and address that
-started at or before the end time, whether or not the resolve's own firing is
-stored, so an older firing does not hold the rule under `reports_end`. A
-resolve keeps its own ID (`fingerprint` and `startsAt`), so repeated resolves
-replay their stored answer and a late firing with the same ID answers
-`attack_already_ended`. A late resolve never touches a newer firing. Other
-sources, POPs, fingerprints and attacks on the same victim keep holding their
-rules. If a storage read or lookup fails or times out, the alert fails with
-`code: "lookup_unavailable"` and HTTP `503` so Grafana retries. A resolve that
-carries neither `labels.victim_ip` nor `labels.vector` reads the missing values
+end time is `startsAt` on version `"4"`, and `endsAt` (counted as now when in
+the future and never earlier than `startsAt`, falling back to `startsAt` when
+missing or invalid) on version `"1"`. On both version `"4"` and version `"1"`,
+a resolve closes every open firing of that `fingerprint` on the same source,
+POP and address that started at or before the end time, whether or not the
+resolve's own firing is stored, so an older firing does not hold the rule under
+`reports_end`. A resolve keeps its own ID (`fingerprint` and `startsAt`), so
+repeated resolves replay their stored answer and a late firing with the same ID
+answers `attack_already_ended`. A late resolve never touches a newer firing.
+Other sources, POPs, fingerprints and attacks on the same victim keep holding
+their rules. If a storage read or lookup fails or times out, the alert fails
+with `code: "lookup_unavailable"` and HTTP `503` so the sender retries. A
+resolve missing `labels.victim_ip` or `labels.vector` reads the missing values
 from the stored firing with the same `fingerprint` and `startsAt`, so a
 mitigation opened by an earlier release from `labels.instance` or
 `labels.alertname` still ends. A resolve with missing labels and no such

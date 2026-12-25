@@ -528,14 +528,14 @@ labels. Grouping by both attack labels with short `group_wait` and
 holding back another victim's alert for up to five minutes.
 
 The endpoint accepts Alertmanager's version `"4"` and Grafana's webhook contact
-point version `"1"`, and refuses any other version with `400`. For version `"1"`
-resolved alerts whose `startsAt` shifted or came from an HA peer, prefixd
-matches the newest stored `alertmanager` firing on the same POP with the same
-`fingerprint` at or before the later of `startsAt` and `endsAt`. On both
-versions, a resolved alert closes every open firing of that fingerprint at or
-before the end time, and Grafana data-source health alerts and outage/edit
-state reasons are ignored. See [Grafana Alerting webhook](detectors/grafana.md)
-for the required Grafana setup.
+point version `"1"`, and refuses any other version with `400`. On both versions,
+a resolved alert keeps its own ID and closes every open firing of the same
+source, POP, address and `fingerprint` started at or before its end time, even
+when its own firing is not stored (`startsAt` on version `"4"`; `endsAt`,
+counted as now when in the future and never earlier than `startsAt`, on version
+`"1"`). Grafana data-source health alerts with `rulename` and outage/edit state
+reasons are ignored. See [Grafana Alerting webhook](detectors/grafana.md) for
+the required Grafana setup.
 
 The adapter maps Alertmanager fields to prefixd events:
 

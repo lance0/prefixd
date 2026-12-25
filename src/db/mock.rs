@@ -516,6 +516,12 @@ impl MockRepository {
                                 .is_none_or(|id| self.stored_unban(pop, source, id).is_none())
                     })
             });
+            let attacks = self.attacks.lock().unwrap();
+            found.retain(|m| {
+                attacks
+                    .get(&m.last_event_id)
+                    .is_none_or(|attack| attack.ended.is_none())
+            });
         }
         found.sort_by_key(|m| (m.created_at, m.mitigation_id));
         found
