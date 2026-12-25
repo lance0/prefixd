@@ -14,9 +14,10 @@ const API_BASE = "/api/prefixd"
  * default. Bulk withdrawals run one bounded speaker call per target, so they
  * get 60 seconds plus 3 seconds per target, capped at 290 seconds. Alert
  * destination tests can take up to 66 seconds and get 70 seconds. The Next.js
- * proxy bounds upstream requests above those deadlines (25 s per read attempt,
- * 65 s for ordinary writes, 75 s for alert tests and 300 s for bulk
- * withdrawals; Node/undici also defaults headersTimeout to 300 seconds).
+ * proxy bounds upstream response headers above those deadlines (25 s per read
+ * attempt, 65 s for ordinary writes, 75 s for alert tests and 300 s for bulk
+ * withdrawals; once headers arrive, only the client's deadline or disconnect
+ * ends transfer).
  */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 60_000
 export const BULK_WITHDRAW_TARGET_TIMEOUT_MS = 3_000

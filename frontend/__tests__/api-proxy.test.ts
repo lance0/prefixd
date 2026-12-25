@@ -255,43 +255,65 @@ describe("dashboard API proxy boundary", () => {
 
 describe("dashboard API proxy timeouts, aborts, and retries against a real upstream", () => {
   const realFetch = globalThis.fetch
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
 
-  interface ControlledTimeout {
-    ms: number
-    controller: AbortController
-    abort: () => void
-  }
+  function controlProxyClock() {
+    let now = 0
+    const timers = new Map<ReturnType<typeof setTimeout>, { due: number; callback: () => void }>()
 
-  function controlTimeouts() {
-    const calls: ControlledTimeout[] = []
-    const waiters: (() => void)[] = []
+    const setSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      callback: (...args: unknown[]) => void,
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      if (typeof delay === "number" && delay >= 25_000) {
+        // Allocate a real timer token and clear it immediately so it never runs on wall time.
+        const handle = realSetTimeout(() => {}, 0)
+        realClearTimeout(handle)
+        timers.set(handle, { due: now + delay, callback: () => callback(...args) })
 
-    const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
-      const controller = new AbortController()
-      const entry: ControlledTimeout = {
-        ms,
-        controller,
-        abort: () => controller.abort(new DOMException("The operation timed out.", "TimeoutError")),
+        return handle
       }
 
-      calls.push(entry)
-      waiters.splice(0).forEach((wake) => wake())
+      return realSetTimeout(callback, delay, ...args)
+    }) as typeof setTimeout)
 
-      return controller.signal
-    })
+    const clearSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation(((
+      handle: ReturnType<typeof setTimeout> | undefined,
+    ) => {
+      if (handle !== undefined && timers.delete(handle)) return
+      realClearTimeout(handle)
+    }) as typeof clearTimeout)
 
-    const nextTimeout = async (index: number): Promise<ControlledTimeout> => {
-      while (calls.length <= index) {
-        const { promise, resolve } = Promise.withResolvers<void>()
-        waiters.push(resolve)
-        await promise
+    const advance = async (ms: number) => {
+      now += ms
+      for (const [handle, entry] of [...timers.entries()].sort((a, b) => a[1].due - b[1].due)) {
+        if (entry.due <= now && timers.delete(handle)) {
+          entry.callback()
+        }
       }
-
-      return calls[index]
+      await Promise.resolve()
     }
 
-    return { calls, spy, nextTimeout }
+    const restore = () => {
+      timers.clear()
+      setSpy.mockRestore()
+      clearSpy.mockRestore()
+    }
+
+    return { advance, pendingCount: () => timers.size, restore }
   }
+
+  let clock: ReturnType<typeof controlProxyClock>
+
+  beforeEach(() => {
+    clock = controlProxyClock()
+  })
+
+  afterEach(() => {
+    clock.restore()
+  })
 
   async function loadRoutesFor(baseUrl: string) {
     vi.unstubAllGlobals()
@@ -361,13 +383,13 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
     "times out a silent upstream, retries %s once on a new connection, and hides secrets and addresses",
     async (method) => {
       const server = await startSilentTcpServer()
-      const timeouts = controlTimeouts()
       const errorLog = vi.spyOn(console, "error").mockImplementation(() => {})
       const token = "prefixd_secret_token_do_not_leak"
       const querySecret = "seed-query-secret-99"
 
       try {
         const liveRoutes = await loadRoutesFor(`http://127.0.0.1:${server.port}`)
+        let settled = false
         const pending = liveRoutes[method](
           new NextRequest(`http://dashboard/api/prefixd/v1/auth/me?secret=${querySecret}`, {
             method,
@@ -376,23 +398,30 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
           { params: Promise.resolve({ path: ["v1", "auth", "me"] }) },
         )
 
+        void pending.then(() => {
+          settled = true
+        })
+
         await server.waitAccepted(1)
-        const first = await timeouts.nextTimeout(0)
-        expect(first.ms).toBe(25_000)
-        first.abort()
+        await clock.advance(24_999)
+        expect(server.accepted).toHaveLength(1)
+        expect(settled).toBe(false)
 
+        await clock.advance(1)
         await server.waitAccepted(2)
-        const second = await timeouts.nextTimeout(1)
-        expect(second.ms).toBe(25_000)
         expect(server.accepted[1].remotePort).not.toBe(server.accepted[0].remotePort)
-        second.abort()
 
+        await clock.advance(24_999)
+        expect(settled).toBe(false)
+
+        await clock.advance(1)
         const response = await pending
         const body = await response.text()
 
         expect(response.status).toBe(504)
         expect(JSON.parse(body)).toEqual({ error: "Controller did not answer in time" })
         expect(server.accepted).toHaveLength(2)
+        expect(clock.pendingCount()).toBe(0)
         expect(errorLog.mock.calls).toEqual([["Proxy request failed:", "PROXY_TIMEOUT"]])
         for (const forbidden of [token, querySecret, "127.0.0.1", String(server.port), "TimeoutError"]) {
           expect(body).not.toContain(forbidden)
@@ -400,7 +429,6 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
         }
       } finally {
         errorLog.mockRestore()
-        timeouts.spy.mockRestore()
         await server.close()
       }
     },
@@ -436,7 +464,6 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
       })
 
       const port = await listenServer(server)
-      const timeouts = controlTimeouts()
 
       try {
         const liveRoutes = await loadRoutesFor(`http://127.0.0.1:${port}`)
@@ -446,15 +473,15 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
         )
 
         await firstAccepted.promise
-        ;(await timeouts.nextTimeout(0)).abort()
+        await clock.advance(25_000)
 
         const response = await pending
         expect(response.status).toBe(200)
         expect(connections).toBe(2)
         expect(remotePorts[1]).not.toBe(remotePorts[0])
+        expect(clock.pendingCount()).toBe(0)
         if (method === "GET") expect(await response.json()).toEqual({ status: "ok" })
       } finally {
-        timeouts.spy.mockRestore()
         await closeServer(server, sockets)
       }
     },
@@ -462,7 +489,6 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
 
   it("does not retry the OIDC callback on timeout and redirects without leaking query secrets", async () => {
     const server = await startSilentTcpServer()
-    const timeouts = controlTimeouts()
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {})
 
     try {
@@ -473,23 +499,78 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
       )
 
       await server.waitAccepted(1)
-      ;(await timeouts.nextTimeout(0)).abort()
+      await clock.advance(25_000)
 
       const response = await pending
       expect(response.status).toBe(303)
       expect(response.headers.get("location")).toBe("/login?sso_error=internal_error")
       expect(server.accepted).toHaveLength(1)
+      expect(clock.pendingCount()).toBe(0)
       expect(JSON.stringify(errorLog.mock.calls)).not.toContain("seed-code")
       expect(JSON.stringify(errorLog.mock.calls)).not.toContain("seed-state")
     } finally {
       errorLog.mockRestore()
-      timeouts.spy.mockRestore()
       await server.close()
     }
   })
 
-  it("aborts the body stream and closes the upstream socket when headers arrive and the body stalls", async () => {
-    const headersSent = Promise.withResolvers<void>()
+  it("clears the timer once headers arrive so a slow body longer than the limit arrives complete", async () => {
+    const firstChunkSent = Promise.withResolvers<void>()
+    const finishBody = Promise.withResolvers<void>()
+    const sockets = new Set<net.Socket>()
+
+    const server = http.createServer((req, res) => {
+      sockets.add(req.socket)
+      req.socket.once("close", () => sockets.delete(req.socket))
+      res.writeHead(200, { "content-type": "application/json" })
+      res.write('{"part":1,')
+      firstChunkSent.resolve()
+      void finishBody.promise.then(() => {
+        res.end('"part":2}')
+      })
+    })
+
+    const port = await listenServer(server)
+
+    try {
+      const liveRoutes = await loadRoutesFor(`http://127.0.0.1:${port}`)
+      const response = await liveRoutes.GET(
+        new NextRequest("http://dashboard/api/prefixd/v1/reports/incident"),
+        { params: Promise.resolve({ path: ["v1", "reports", "incident"] }) },
+      )
+
+      expect(response.status).toBe(200)
+      expect(clock.pendingCount()).toBe(0)
+      await firstChunkSent.promise
+
+      const reader = response.body?.getReader()
+      if (!reader) throw new Error("expected response body stream")
+
+      const decoder = new TextDecoder()
+      const first = await reader.read()
+      expect(first.done).toBe(false)
+      let text = decoder.decode(first.value, { stream: true })
+
+      // Advance well past the 25 s header limit while the body is still transferring.
+      await clock.advance(60_000)
+
+      finishBody.resolve()
+      for (;;) {
+        const chunk = await reader.read()
+        if (chunk.done) break
+        text += decoder.decode(chunk.value, { stream: true })
+      }
+      text += decoder.decode()
+
+      expect(text).toBe('{"part":1,"part":2}')
+    } finally {
+      finishBody.resolve()
+      await closeServer(server, sockets)
+    }
+  })
+
+  it("closes the upstream socket when the client aborts after headers arrive in the middle of the body", async () => {
+    const firstChunkSent = Promise.withResolvers<void>()
     const upstreamClosed = Promise.withResolvers<void>()
     const sockets = new Set<net.Socket>()
 
@@ -500,36 +581,41 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
         upstreamClosed.resolve()
       })
       res.writeHead(200, { "content-type": "application/json" })
-      res.flushHeaders()
-      headersSent.resolve()
+      res.write('{"part":1,')
+      firstChunkSent.resolve()
     })
 
     const port = await listenServer(server)
-    const timeouts = controlTimeouts()
 
     try {
       const liveRoutes = await loadRoutesFor(`http://127.0.0.1:${port}`)
+      const client = new AbortController()
       const response = await liveRoutes.GET(
-        new NextRequest("http://dashboard/api/prefixd/v1/mitigations"),
+        new NextRequest("http://dashboard/api/prefixd/v1/mitigations", { signal: client.signal }),
         { params: Promise.resolve({ path: ["v1", "mitigations"] }) },
       )
 
       expect(response.status).toBe(200)
-      await headersSent.promise
-      const reading = response.text()
-      ;(await timeouts.nextTimeout(0)).abort()
+      expect(clock.pendingCount()).toBe(0)
+      await firstChunkSent.promise
 
-      await expect(reading).rejects.toMatchObject({ name: "TimeoutError" })
+      const reader = response.body?.getReader()
+      if (!reader) throw new Error("expected response body stream")
+
+      const first = await reader.read()
+      expect(first.done).toBe(false)
+      expect(new TextDecoder().decode(first.value)).toBe('{"part":1,')
+
+      client.abort()
+      await expect(reader.read()).rejects.toMatchObject({ name: "AbortError" })
       await upstreamClosed.promise
     } finally {
-      timeouts.spy.mockRestore()
       await closeServer(server, sockets)
     }
   })
 
-  it("ends the upstream request without retrying when the client aborts", async () => {
+  it("ends the upstream request without retrying when the client aborts before headers", async () => {
     const server = await startSilentTcpServer()
-    const timeouts = controlTimeouts()
     const errorLog = vi.spyOn(console, "error").mockImplementation(() => {})
 
     try {
@@ -548,10 +634,10 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
 
       expect(response.status).toBe(499)
       expect(server.accepted).toHaveLength(1)
+      expect(clock.pendingCount()).toBe(0)
       expect(errorLog).not.toHaveBeenCalled()
     } finally {
       errorLog.mockRestore()
-      timeouts.spy.mockRestore()
       await server.close()
     }
   })
@@ -566,11 +652,11 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
     "never retries %s /%s on timeout, applies the %ims bound, and reports an unknown outcome",
     async (method, path, expectedTimeoutMs) => {
       const server = await startSilentTcpServer()
-      const timeouts = controlTimeouts()
       const errorLog = vi.spyOn(console, "error").mockImplementation(() => {})
 
       try {
         const liveRoutes = await loadRoutesFor(`http://127.0.0.1:${server.port}`)
+        let settled = false
         const pending = liveRoutes[method](
           new NextRequest(`http://dashboard/api/prefixd/${path.map(encodeURIComponent).join("/")}`, {
             method,
@@ -580,23 +666,27 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
           { params: Promise.resolve({ path: [...path] }) },
         )
 
-        await server.waitAccepted(1)
-        const timeout = await timeouts.nextTimeout(0)
-        expect(timeout.ms).toBe(expectedTimeoutMs)
-        timeout.abort()
+        void pending.then(() => {
+          settled = true
+        })
 
+        await server.waitAccepted(1)
+        await clock.advance(expectedTimeoutMs - 1)
+        expect(settled).toBe(false)
+
+        await clock.advance(1)
         const response = await pending
         const rawBody = await response.text()
         const body = JSON.parse(rawBody) as { error: string; code?: string }
 
         expect(response.status).toBe(504)
         expect(server.accepted).toHaveLength(1)
+        expect(clock.pendingCount()).toBe(0)
         expect(body.error).toContain("outcome is unknown")
         expect(body.error).not.toMatch(/failed to connect|not saved|nothing happened/i)
         expect(requestOutcomeUnknown(new ApiError(response.status, rawBody))).toBe(true)
       } finally {
         errorLog.mockRestore()
-        timeouts.spy.mockRestore()
         await server.close()
       }
     },
@@ -635,6 +725,7 @@ describe("dashboard API proxy timeouts, aborts, and retries against a real upstr
 
         expect(response.status).toBe(502)
         expect(requests).toBe(1)
+        expect(clock.pendingCount()).toBe(0)
         expect(body.code).toBe("upstream_unreachable")
         expect(body.error).toContain("outcome is unknown")
         expect(body.error).not.toMatch(/failed to connect|not saved|nothing happened/i)

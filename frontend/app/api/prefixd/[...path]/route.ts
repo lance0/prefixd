@@ -5,13 +5,15 @@ export const dynamic = "force-dynamic"
 // Backend URL - only accessed server-side, so no NEXT_PUBLIC_ needed
 const PREFIXD_API = process.env.PREFIXD_API || "http://prefixd:8080"
 
-// Proxy bounds derived from controller limits and browser deadlines (frontend/lib/api.ts):
+// Response-header bounds derived from controller limits and browser deadlines (frontend/lib/api.ts):
 // - Reads (GET/HEAD): 25 s per attempt (above the 10 s OIDC issuer deadline,
 //   5 s health detail timeout, 3 s speaker read deadline and 5 s DB pool wait;
 //   two attempts stay inside the 60 s browser deadline).
 // - Ordinary writes: 65 s (above the 60 s browser deadline and 30 s body limit).
 // - Alert destination test: 75 s (above the 66 s Opsgenie server bound and 70 s browser deadline).
 // - Bulk withdrawal: 300 s (above the 290 s browser cap for up to 100 targets).
+// Each timer is cleared once response headers arrive; after that only the
+// client's deadline or disconnect ends the response stream.
 const READ_TIMEOUT_MS = 25_000
 const WRITE_TIMEOUT_MS = 65_000
 const ALERT_TEST_TIMEOUT_MS = 75_000
@@ -96,8 +98,12 @@ async function proxyRequest(request: NextRequest, path: string) {
         return new NextResponse(null, { status: 499 })
       }
 
-      timeoutSignal = AbortSignal.timeout(timeoutMs)
-      const signal = AbortSignal.any([request.signal, timeoutSignal])
+      const timeoutController = new AbortController()
+      timeoutSignal = timeoutController.signal
+      const timer = setTimeout(() => {
+        timeoutController.abort(new DOMException("The operation timed out.", "TimeoutError"))
+      }, timeoutMs)
+      const signal = AbortSignal.any([request.signal, timeoutController.signal])
 
       try {
         response = await fetch(url, {
@@ -116,6 +122,8 @@ async function proxyRequest(request: NextRequest, path: string) {
         if (request.signal.aborted || attempt >= maxAttempts) {
           throw error
         }
+      } finally {
+        clearTimeout(timer)
       }
     }
 
