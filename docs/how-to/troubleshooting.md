@@ -176,7 +176,7 @@ somewhere between 95,000 and 125,000 with two million older events. It also does
 when the `events` table has no statistics, for example after `pg_upgrade`: then an
 ordinary history of 500,000 events was enough.
 
-**Fix:** Upgrade to a release with migration 042. Until then, change the function
+**Fix:** Upgrade to a release with migration 043. Until then, change the function
 once. This locks no table, needs no restart and applies to the next unban:
 
 ```bash
@@ -195,7 +195,7 @@ docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd \
 docker compose restart prefixd
 ```
 
-Migration 042 makes the function change and still applies afterward. Releases with
+Migration 043 makes the function change and still applies afterward. Releases with
 it also decide unbans without that compilation.
 
 Then find the rules whose unban failed. A detector that does not resend its unbans

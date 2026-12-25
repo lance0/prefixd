@@ -1465,10 +1465,10 @@ async fn victim_inet_label(pool: &PgPool) -> String {
     .unwrap()
 }
 
-/// Migration 042 relabels the function of an upgraded database, also after an
+/// Migration 043 relabels the function of an upgraded database, also after an
 /// operator did it by hand. It needs no table lock and keeps both indexes.
 #[tokio::test]
-async fn migration_042_relabels_the_address_function_and_locks_no_table() {
+async fn migration_043_relabels_the_address_function_and_locks_no_table() {
     let fixture = start_postgres().await;
     let setup = connect(&fixture).await;
     prefixd::db::init_postgres_pool(&fixture.url)
@@ -1489,7 +1489,7 @@ async fn migration_042_relabels_the_address_function_and_locks_no_table() {
     assert_eq!(before.len(), 2, "{before:?}");
 
     for by_hand in [false, true] {
-        // Back at 041, with the definition that migration 023 stored.
+        // Back at 042, with the definition that migration 023 stored.
         sqlx::raw_sql(VICTIM_MIGRATION)
             .execute(&setup)
             .await
@@ -1501,7 +1501,7 @@ async fn migration_042_relabels_the_address_function_and_locks_no_table() {
                 .await
                 .expect("the workaround of the troubleshooting guide");
         }
-        sqlx::raw_sql("DELETE FROM schema_migrations WHERE version = 42")
+        sqlx::raw_sql("DELETE FROM schema_migrations WHERE version = 43")
             .execute(&setup)
             .await
             .unwrap();

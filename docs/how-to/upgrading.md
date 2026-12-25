@@ -88,21 +88,21 @@ carries both:
   Never edit `schema_migrations` to start an older binary. Check provider pages
   opened after the upgrade.
 
-## Address lookups and migration 042
+## Address lookups and migration 043
 
 On PostgreSQL 16, prefixd 0.31.0 and 0.31.1 can refuse detector unbans with
 `503` after a burst of attacks or while the `events` table has no statistics. See
 [Unbans answer 503 on PostgreSQL 16](troubleshooting.md#unbans-answer-503-on-postgresql-16)
 for the error text and a statement that fixes a running 0.31 database.
 
-Migration 042 marks the function `prefixd_victim_inet` as `PARALLEL UNSAFE`, so
+Migration 043 marks the function `prefixd_victim_inet` as `PARALLEL UNSAFE`, so
 PostgreSQL plans lookups by address without parallel workers. It locks and
 rewrites no table, and the indexes on the function stay valid. It also applies
 after the workaround.
 
-It runs in the same one-way upgrade as
-[migration 041](#separate-detector-incidents-and-migration-041), so the database
-ends at schema 42. Follow the stop, backup and restore steps there.
+It runs in the same one-way upgrade as migrations 040, 041 and 042, so the database
+ends at schema 43. Follow the stop, backup and restore steps of
+[migration 041](#separate-detector-incidents-and-migration-041).
 
 ## Unban hold and migration 040
 
@@ -3914,7 +3914,7 @@ unaffected by the prepared function and index.
 
 Run these statements only before migration 023. The index build runs without
 parallel workers, whatever `max_parallel_maintenance_workers` says.
-[Migration 042](#address-lookups-and-migration-042) later marks the function
+[Migration 043](#address-lookups-and-migration-043) later marks the function
 `PARALLEL UNSAFE`; creating it again as above on a newer database would undo
 that. Never mark it `PARALLEL SAFE`: PostgreSQL 16 refuses its exception handler
 in a parallel query.

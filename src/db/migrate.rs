@@ -228,9 +228,9 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         include_str!("../../migrations/041_operations_incident_kind.sql"),
     ),
     (
-        42,
+        43,
         "victim_lookup_parallel_unsafe",
-        include_str!("../../migrations/042_victim_lookup_parallel_unsafe.sql"),
+        include_str!("../../migrations/043_victim_lookup_parallel_unsafe.sql"),
     ),
 ];
 

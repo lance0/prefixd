@@ -4,7 +4,7 @@
   burst of attacks, or while the `events` table had no statistics, PostgreSQL
   could plan the unban lookup with parallel workers and then refuse it with
   `cannot start subtransactions during a parallel operation`. The unban answered
-  `503`, the rule stayed active and was renewed. Migration 042 keeps
+  `503`, the rule stayed active and was renewed. Migration 043 keeps
   lookups by address out of parallel plans. PostgreSQL 17 and later were not
   affected. On 0.31.0 and 0.31.1 a
   [single statement](../docs/how-to/troubleshooting.md#unbans-answer-503-on-postgresql-16)

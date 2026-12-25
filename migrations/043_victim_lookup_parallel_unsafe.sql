@@ -1,4 +1,4 @@
--- Migration 042: keep address lookups out of parallel queries.
+-- Migration 043: keep address lookups out of parallel queries.
 --
 -- prefixd_victim_inet (migration 023) catches text that is not an address in an
 -- EXCEPTION block, which starts a subtransaction. PostgreSQL 16 refuses one
