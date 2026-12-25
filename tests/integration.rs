@@ -14258,6 +14258,34 @@ mod manual_protocol {
     }
 
     #[tokio::test]
+    async fn icmp_with_destination_ports_is_refused_naming_both_fields() {
+        for (ip, protocol) in [("203.0.113.10", "icmp"), ("2001:db8::10", "icmpv6")] {
+            for action in ["discard", "police"] {
+                let (state, repo, speaker) = state(AuthMode::None);
+                let mut request = payload(ip, protocol);
+                request["dst_ports"] = serde_json::json!([2048]);
+                request["action"] = action.into();
+                if action == "police" {
+                    request["rate_bps"] = 10_000_000.into();
+                }
+                let response = post(state, request).await;
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let error = body["error"].as_str().unwrap();
+                assert!(
+                    error.contains(&format!("protocol {protocol}")) && error.contains("dst_ports"),
+                    "{error}"
+                );
+                assert_eq!(repo.count_active_global().await.unwrap(), 0);
+                assert_eq!(speaker.mutations.load(SeqCst), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_protocols_and_families_cause_no_mutation() {
         for (ip, protocol, error) in [
             ("2001:db8::10", "icmp", "address family"),

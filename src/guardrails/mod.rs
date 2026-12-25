@@ -16,7 +16,9 @@ use std::net::IpAddr;
 
 use crate::config::{GuardrailsConfig, QuotasConfig, TimersConfig};
 use crate::db::RepositoryTrait;
-use crate::domain::{ActionType, FlowSpecAction, FlowSpecNlri, MatchCriteria, MitigationIntent};
+use crate::domain::{
+    ActionType, FlowSpecAction, FlowSpecNlri, MatchCriteria, Mitigation, MitigationIntent,
+};
 use crate::error::{GuardrailError, PrefixdError, Result};
 
 /// Refuse a detector prefix event unless the feature and its source allowlist
@@ -63,18 +65,39 @@ pub(crate) fn check_detector_discard_scope(
 ) -> Result<()> {
     if action_type == ActionType::Discard
         && matches!(criteria.protocol, Some(6 | 17))
-        && criteria.dst_ports.is_empty()
-        && criteria.src_ports.is_empty()
-        && criteria.src_prefix.is_none()
-        && criteria.fragment.is_none()
-        && criteria.packet_length.is_none()
-        && criteria.tcp_flags.is_none()
+        && matches_whole_protocol(criteria)
     {
         return Err(PrefixdError::GuardrailViolation(
             GuardrailError::DestinationPortsRequired,
         ));
     }
     Ok(())
+}
+
+/// Beside `check_detector_discard_scope`, a detector cannot prolong an operator's
+/// discard of all traffic (ADR 012). It can extend the one that a playbook made.
+/// A rule without a readable policy decision counts as an operator's.
+pub(crate) fn check_detector_extension_scope(rule: &Mitigation) -> Result<()> {
+    if rule.action_type == ActionType::Discard
+        && rule.match_criteria.protocol.is_none()
+        && matches_whole_protocol(&rule.match_criteria)
+        && rule.policy_record().is_none()
+    {
+        return Err(PrefixdError::GuardrailViolation(
+            GuardrailError::DestinationPortsRequired,
+        ));
+    }
+    check_detector_discard_scope(rule.action_type, &rule.match_criteria)
+}
+
+/// Whether nothing narrows the match beside its destination and protocol.
+fn matches_whole_protocol(criteria: &MatchCriteria) -> bool {
+    criteria.dst_ports.is_empty()
+        && criteria.src_ports.is_empty()
+        && criteria.src_prefix.is_none()
+        && criteria.fragment.is_none()
+        && criteria.packet_length.is_none()
+        && criteria.tcp_flags.is_none()
 }
 
 pub(crate) fn validate_total_lifetime(
@@ -439,6 +462,94 @@ mod tests {
             ttl_seconds: 60,
             unban_hold_seconds: 0,
             reason: "amplification guardrails".into(),
+        }
+    }
+
+    /// ADR 012 by hand: `R` is refused, `-` allowed. A policer is never refused.
+    #[test]
+    fn detector_discard_scope_per_protocol_and_match_component() {
+        use crate::domain::{
+            AttackVector, FragmentMatch, PacketLengthRange, StoredPolicyDecision, TcpFlag,
+            TcpFlagsMatch,
+        };
+        let narrow: [fn(&mut MatchCriteria); 7] = [
+            |_| {},
+            |m| m.dst_ports = vec![80],
+            |m| m.src_ports = vec![53],
+            |m| m.src_prefix = Some("198.51.100.0/24".into()),
+            |m| m.fragment = Some(FragmentMatch::NonFirst),
+            |m| m.packet_length = Some(PacketLengthRange { min: 100, max: 200 }),
+            |m| {
+                m.tcp_flags = Some(TcpFlagsMatch {
+                    set: [TcpFlag::Syn].into(),
+                    not_set: Default::default(),
+                })
+            },
+        ];
+        let made_by_playbook = StoredPolicyDecision::Recorded(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "version": "v1",
+                "selection": {
+                    "playbook": "any", "step_index": 0, "rule_index": null, "chunk_index": 0,
+                    "original_vector": "unknown", "effective_vector": "unknown",
+                    "fallback_reason": null
+                },
+                "correlation": {"status": "disabled"}
+            }))
+            .unwrap(),
+        ));
+        let unreadable = StoredPolicyDecision::Unreadable(serde_json::json!({"version": "v9"}));
+        // Columns: nothing else, destination ports, source ports, source prefix,
+        // fragment, packet length, TCP flags.
+        for (protocol, create, extend_manual, extend_own) in [
+            (None, "-------", "R------", "-------"),
+            (Some(1), "-------", "-------", "-------"),
+            (Some(6), "R------", "R------", "R------"),
+            (Some(17), "R------", "R------", "R------"),
+            (Some(58), "-------", "-------", "-------"),
+        ] {
+            let seen = |verdict: &dyn Fn(MatchCriteria) -> Result<()>| -> String {
+                narrow
+                    .iter()
+                    .map(|narrow| {
+                        let mut criteria = MatchCriteria {
+                            dst_prefix: "192.0.2.1/32".into(),
+                            protocol,
+                            ..Default::default()
+                        };
+                        narrow(&mut criteria);
+                        match verdict(criteria) {
+                            Ok(()) => '-',
+                            Err(PrefixdError::GuardrailViolation(
+                                GuardrailError::DestinationPortsRequired,
+                            )) => 'R',
+                            Err(error) => panic!("{error}"),
+                        }
+                    })
+                    .collect()
+            };
+            let extend = |action, decision: Option<&StoredPolicyDecision>| {
+                seen(&|criteria| {
+                    let mut rule = Mitigation::from_intent(
+                        intent_for(criteria),
+                        "192.0.2.1".into(),
+                        AttackVector::Unknown,
+                    );
+                    rule.action_type = action;
+                    rule.policy_decision = decision.cloned();
+                    check_detector_extension_scope(&rule)
+                })
+            };
+            use ActionType::{Discard, Police};
+            let created = |action| seen(&|m| check_detector_discard_scope(action, &m));
+            assert_eq!(created(Discard), create, "{protocol:?}");
+            assert_eq!(extend(Discard, None), extend_manual, "{protocol:?}");
+            let unread = extend(Discard, Some(&unreadable));
+            assert_eq!(unread, extend_manual, "{protocol:?}");
+            let own = extend(Discard, Some(&made_by_playbook));
+            assert_eq!(own, extend_own, "{protocol:?}");
+            assert_eq!(created(Police), "-------");
+            assert_eq!(extend(Police, None), "-------");
         }
     }
 

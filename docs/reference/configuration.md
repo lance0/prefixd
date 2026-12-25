@@ -1899,7 +1899,9 @@ is refused; prefix TCP police also still requires ports.
 
 An omitted or empty service list leaves reported detector ports unchanged.
 UDP floods use `udp`; SYN/ACK floods use `tcp`. ICMP policy and explicit manual
-mitigations do not use this intersection.
+mitigations do not use this intersection. ICMP has no ports, so policy ignores
+any that an `icmp_flood` event reports, and `require_top_ports: true` never
+selects a playbook for that vector.
 
 These are equality matches: the listed ports are mitigation candidates, not
 protected ports. For a DNS service with `udp: [53]`, a detector reporting port 53

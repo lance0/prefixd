@@ -234,7 +234,12 @@ impl PolicyEngine {
         mut trace: Option<&mut Vec<Attempt>>,
     ) -> Result<Option<PolicyDecision>> {
         let dst_prefix = destination.to_string();
-        let (ports, reported_port_zero) = reported_destination_ports(event);
+        let protocol = vector.to_protocol_for(destination.addr());
+        let (mut ports, reported_port_zero) = reported_destination_ports(event);
+        if !crate::domain::protocol_has_ports(protocol) {
+            // Some exporters send the ICMP type and code as a port.
+            ports.clear();
+        }
         let has_ports = !ports.is_empty();
 
         let query = PlaybookQuery {
@@ -395,7 +400,7 @@ impl PolicyEngine {
         let port_zero_reported = reported_port_zero && !dst_ports.is_empty();
         let criteria = MatchCriteria {
             dst_prefix,
-            protocol: vector.to_protocol_for(destination.addr()),
+            protocol,
             dst_ports,
             ..Default::default()
         };
@@ -1528,21 +1533,61 @@ mod tests {
         }
     }
 
+    /// RFC 8955 matches a port only in TCP and UDP packets, so ICMP ports would
+    /// make a rule that matches nothing. Without a protocol they stay.
     #[test]
-    fn policy_preserves_other_vectors_port_selection() {
-        for vector in [AttackVector::IcmpFlood, AttackVector::Unknown] {
+    fn only_protocols_with_ports_keep_the_reported_ports() {
+        let many: Vec<u16> = (1..=9).collect();
+        for (vector, ip, protocol, ports, expected) in [
+            ("icmp_flood", "203.0.113.10", Some(1), vec![2048], vec![]),
+            ("icmp_flood", "2001:db8::10", Some(58), vec![32768], vec![]),
+            ("icmp_flood", "203.0.113.10", Some(1), vec![0, 2048], vec![]),
+            ("icmp_flood", "203.0.113.10", Some(1), many, vec![]),
+            ("icmp_flood", "203.0.113.10", Some(1), vec![], vec![]),
+            (
+                "unknown",
+                "203.0.113.10",
+                None,
+                vec![80, 443],
+                vec![80, 443],
+            ),
+        ] {
+            for action in [PlaybookAction::Police, PlaybookAction::Discard] {
+                let mut playbooks = test_playbooks();
+                playbooks.playbooks[0].match_criteria.vector = vector.parse().unwrap();
+                playbooks.playbooks[0].steps[0].action = Some(action);
+                if action == PlaybookAction::Discard {
+                    playbooks.playbooks[0].steps[0].rate_bps = None;
+                }
+                let engine = PolicyEngine::new(playbooks, "test".into(), 120);
+                let context = make_context("customer", vec![53], vec![53]);
+                let decision = engine
+                    .evaluate(&make_event(ip, vector, &ports), Some(&context))
+                    .unwrap();
+                assert_eq!(decision.intents.len(), 1, "{vector} {ports:?}");
+                let criteria = &decision.intents[0].intent.match_criteria;
+                assert_eq!(criteria.protocol, protocol);
+                assert_eq!(criteria.dst_ports, expected);
+                assert!(decision.omitted_dst_ports.is_empty());
+                assert!(!decision.port_zero_reported);
+            }
+        }
+    }
+
+    /// The rule would cover all ICMP, which `require_top_ports` declines.
+    #[test]
+    fn icmp_ports_do_not_satisfy_require_top_ports() {
+        for (vector, selected) in [("icmp_flood", false), ("unknown", true)] {
             let mut playbooks = test_playbooks();
-            playbooks.playbooks[0].match_criteria.vector = vector;
+            playbooks.playbooks[0].match_criteria.vector = vector.parse().unwrap();
+            playbooks.playbooks[0].match_criteria.require_top_ports = true;
             let engine = PolicyEngine::new(playbooks, "test".into(), 120);
-            let context = make_context("customer", vec![53], vec![53]);
-            let event = make_event("203.0.113.10", vector.as_str(), &[80, 443]);
-            assert_eq!(
-                engine.evaluate(&event, Some(&context)).unwrap().intents[0]
-                    .intent
-                    .match_criteria
-                    .dst_ports,
-                [80, 443]
-            );
+            let result = engine.evaluate(&make_event("203.0.113.10", vector, &[2048]), None);
+            match result {
+                Ok(_) => assert!(selected),
+                Err(PrefixdError::NoPlaybookFound(_)) => assert!(!selected),
+                Err(error) => panic!("{error}"),
+            }
         }
     }
 

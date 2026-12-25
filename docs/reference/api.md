@@ -656,7 +656,11 @@ For a detector ban whose selected playbook step is an explicit destination
 action (`discard` or `police`, not a multi-rule `rules` step), destination
 ports are selected and split across rules:
 
-1. Remove port 0 from `top_dst_ports` before any other step. Port 0 was
+1. For `icmp_flood`, drop every reported port. ICMP has no ports, and a rule
+   with one matches nothing. The event then behaves like one without ports: the
+   rule matches the protocol only, and a playbook with `require_top_ports: true`
+   isn't selected. For other vectors, remove port 0 from `top_dst_ports` before
+   any other step. Port 0 was
    reported (fragments or unknown ports), not a destination port. It uses no
    slot, is not filtered or reported as disallowed, and never appears in a
    rule. A report containing only 0 behaves like a report with no reported
@@ -835,7 +839,11 @@ For UDP/TCP events without destination ports, a police playbook produces a
 protocol-only match. Service `allowed_ports` never supplies missing attack
 ports. A UDP/TCP detector discard without destination ports is refused with
 `422` and guardrail reason `DestinationPortsRequired`, including a detector
-request that would extend an existing protocol-only discard. Explicit
+request that would extend an existing protocol-only discard. An `unknown` ban
+without destination ports is refused the same way when it would extend an
+operator's discard of all traffic to the victim; that rule keeps its deadline.
+A playbook with a `discard` step for `unknown` still creates such a rule from a
+portless ban, and later bans extend the rule it created. Explicit
 multi-rule matches retain their own selectors. See
 [allowed ports](configuration.md#allowed-ports) for collateral effects and
 the explicit-port intersection.
@@ -2346,7 +2354,7 @@ no source, customer, service or size matcher, and posts no event, so the rule is
 | `reason` | string | yes | Reason for the mitigation |
 | `victim_ip` | string | yes | Bare IPv4/IPv6 address or aligned destination CIDR for discard/police; default bounds allow only `/32` and `/128`. Blackholes require a bare host IP |
 | `protocol` | string | conditional | Required for `"discard"` and `"police"`: `"udp"`, `"tcp"`, `"icmp"` (IPv4 protocol 1), `"icmpv6"` (IPv6 protocol 58), or `"any"`; `""` also selects any protocol. Omit for `"blackhole"` |
-| `dst_ports` | array | no | Destination ports (default `[]`). prefixd sorts them and removes repeats before preview and creation. More than `guardrails.max_ports` distinct ports (default 5) are refused with 422; manual rules are not split. |
+| `dst_ports` | array | no | Destination ports (default `[]`). prefixd sorts them and removes repeats before preview and creation. More than `guardrails.max_ports` distinct ports (default 5) are refused with 422; manual rules are not split. Refused with 400 for `"icmp"` and `"icmpv6"`, which have no ports. |
 | `src_prefix` | string | no | Same-family source CIDR; requires `guardrails.allow_src_prefix_match`. Host bits are cleared. Discard, police and VPN `mark`; refused for `blackhole`; see [source-prefix matches](#source-prefix-matches) |
 | `src_ports` | array | no | UDP source ports (default `[]`, which means not matched). Discard, police and VPN `mark`; refused for `blackhole`; see [amplification matches](#amplification-matches) |
 | `fragment` | string | no | `"non_first"` matches non-first IP fragments. Discard, police and VPN `mark`; refused for `blackhole` |
@@ -2375,8 +2383,8 @@ bytes/second. Zero, missing rates and values such as 16,777,217 bits/second or
 is saved or the speaker is called. Discard requests must not carry a rate.
 
 ICMP selectors must match the victim's address family: use `"icmp"` for IPv4
-and `"icmpv6"` for IPv6. A mismatch returns `400` before intent is saved or the
-speaker is called. For example, an IPv6 ICMP discard request is:
+and `"icmpv6"` for IPv6. A mismatch, or either one with `dst_ports`, returns
+`400` before intent is saved or the speaker is called. For example, an IPv6 ICMP discard request is:
 
 ```json
 {
@@ -7259,7 +7267,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `prefix_match_requires_ports` | 422 | Prefix rule lacks a required protocol/port match |
 | `prefix_blackhole_not_allowed` | 422 | Prefix event selected a blackhole action |
 | `no_allowed_ports` | 422 | No allowed ports for the service |
-| `destination_ports_required` | 422 | UDP/TCP discard requires destination ports |
+| `destination_ports_required` | 422 | A detector discard of a whole UDP or TCP protocol, or a ban that would extend an operator's discard of all traffic |
 | `blackhole_disabled` | 422 | Blackhole mitigation is disabled |
 | `invalid_blackhole` | 422 | Blackhole request is refused |
 | `blackhole_source_not_allowed` | 422 | Source is not blackhole-allowlisted |

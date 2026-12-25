@@ -1009,7 +1009,8 @@ pub struct CreateMitigationRequest {
     #[schema(example = "icmpv6")]
     #[serde(default)]
     protocol: Option<String>,
-    /// Sorted and deduplicated before applying `guardrails.max_ports`.
+    /// Sorted and deduplicated before applying `guardrails.max_ports`. Refused with
+    /// protocol `icmp` or `icmpv6`, which have no ports.
     #[serde(default)]
     dst_ports: Vec<u16>,
     /// Source CIDR in the victim's address family. Requires
@@ -4549,7 +4550,7 @@ async fn rule_owner(
 
 /// Whether a detector may extend this live rule.
 fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Result<()> {
-    crate::guardrails::check_detector_discard_scope(owner.action_type, &owner.match_criteria)?;
+    crate::guardrails::check_detector_extension_scope(owner)?;
     // Extending a simulation in enforced mode would leave the attack unmitigated.
     if owner.is_dry_run_origin() && !state.is_dry_run() {
         return Err(PrefixdError::conflict(
