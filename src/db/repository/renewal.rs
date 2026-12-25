@@ -49,15 +49,7 @@ impl Repository {
         ids: &[Uuid],
         sources: Option<&[String]>,
     ) -> Result<Vec<AttackEvent>> {
-        // PostgreSQL prices the correlated unban probe for every attack,
-        // even though only links to due rules reach it. Compiling that plan
-        // can consume most of a tick's statement budget. Never alter the pool
-        // session: this setting ends with the bounded read transaction.
-        if matches!(db, ReadConnection::ReadOnly(..)) {
-            sqlx::query("SET LOCAL jit = off")
-                .execute(&mut **db)
-                .await?;
-        }
+        db.without_jit().await?;
         let events = sqlx::query_as::<_, AttackEvent>(concat!(
             "SELECT e.event_id, e.external_event_id, e.source, ",
             event_time_sql!(),

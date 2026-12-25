@@ -177,7 +177,8 @@ when the `events` table has no statistics, for example after `pg_upgrade`: then 
 ordinary history of 500,000 events was enough.
 
 **Fix:** Upgrade to a release with migration 043. Until then, change the function
-once. This locks no table, needs no restart and applies to the next unban:
+once. This locks no table, needs no restart and applies to the next unban. The full
+rule list gets somewhat slower until the upgrade:
 
 ```bash
 docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd \
@@ -192,11 +193,12 @@ restart prefixd:
 ```bash
 docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U prefixd \
   -c 'ALTER DATABASE prefixd SET jit = off'
-docker compose restart prefixd
+docker compose --profile rustbgpd restart prefixd-rustbgpd
 ```
 
-Migration 043 makes the function change and still applies afterward. Releases with
-it also decide unbans without that compilation.
+With GoBGP, restart `prefixd-gobgp` with `--profile gobgp` instead. After the
+upgrade, undo the setting with `ALTER DATABASE prefixd RESET jit` and restart once
+more. Migration 043 replaces the function in either case.
 
 Then find the rules whose unban failed. A detector that does not resend its unbans
 leaves them active, so [withdraw](../reference/api.md#withdraw-mitigation) those

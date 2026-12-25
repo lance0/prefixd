@@ -40,10 +40,12 @@ On PostgreSQL 16, prefixd 0.31.0 and 0.31.1 can refuse detector unbans with
 [Unbans answer 503 on PostgreSQL 16](troubleshooting.md#unbans-answer-503-on-postgresql-16)
 for the error text and a statement that fixes a running 0.31 database.
 
-Migration 043 marks the function `prefixd_victim_inet` as `PARALLEL UNSAFE`, so
-PostgreSQL plans lookups by address without parallel workers. It locks and
-rewrites no table, and the indexes on the function stay valid. It also applies
-after the workaround.
+Migration 043 replaces the function `prefixd_victim_inet` with one that gives the
+same results and also runs in parallel workers. It locks and rewrites no table, and
+the indexes on the function stay valid. It also applies after the workaround. The new
+function needs PostgreSQL 16, so prefixd now
+[refuses to start on an older server](#postgresql-16-minimum) before it applies any
+migration.
 
 It runs in the same one-way upgrade as migrations 040, 041 and 042, so the database
 ends at schema 43. Follow the stop, backup and restore steps of
@@ -416,7 +418,7 @@ These steps are for an upgrade from 0.30.0. From 0.31.0 follow
 | several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039) | Before, during |
 | safelist entries from an earlier release | Find stored rows PostgreSQL cannot cast to `inet` and delete them by exact text before upgrading; check `safelist.prefixes` for IPv6 lengths with a leading zero. [Safelist IPv6 prefix lengths](#safelist-ipv6-prefix-lengths) | Before |
 | blackhole playbooks | Review blackhole leasing and detector sources, and run the new `prefixd --check` before you stop 0.30.0. It refuses an enforced blackhole step without its own lease or a listed source, as do startup, reload and save, even if 0.30.0 runs with that step now. The copy for going back needs `blackhole.detector_sources`. [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks), [Schema 029 is one-way](#schema-029-is-one-way) | Before |
-| PostgreSQL 14 or 15 | Move to 16 or 18 first. prefixd does not check the version and still starts. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
+| PostgreSQL 14 or 15 | Move to 16 or 18 first. Releases after 0.31.1 refuse to start on them. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
 | a connection pooler or a low `max_connections` | Allow four more connections per controller for searches and observations. [Update the API clients](#update-the-api-clients) | Before |
 | moving PostgreSQL from 16 to 18 | Rehearse it, then do it in a separate window with its own backup and comparison. [PostgreSQL 16 to 18](#postgresql-16-to-18) | Before or after |
 | open attacks | Set `reports_end: true` only for sources that send ends, set Alertmanager `send_resolved: true`, reload and rerun `prefixd --check`. [Open attacks and migration 035](#open-attacks-and-migration-035) | After |
@@ -1855,8 +1857,10 @@ counts: a single failed walk can include several aborted attempts.
 
 ### PostgreSQL 16 minimum
 
-PostgreSQL 16 is the minimum supported version; 16 and 18 are tested. prefixd
-does not check the server version, so 14 or 15 still starts; to move off them,
+PostgreSQL 16 is the minimum supported version; 16 and 18 are tested. After 0.31.1,
+prefixd refuses to start on an older server, before it changes the database, so the
+old release still runs there. `prefixd --check` does not connect to the database and
+cannot tell; ask the server with `SHOW server_version`. To move off 14 or 15,
 stop the controller first, back up with `pg_dump`, restore into a fresh 16 or
 18 cluster, compare the restored data, then point the controller at it.
 
@@ -3947,10 +3951,10 @@ unaffected by the prepared function and index.
 
 Run these statements only before migration 023. The index build runs without
 parallel workers, whatever `max_parallel_maintenance_workers` says.
-[Migration 043](#address-lookups-and-migration-043) later marks the function
-`PARALLEL UNSAFE`; creating it again as above on a newer database would undo
-that. Never mark it `PARALLEL SAFE`: PostgreSQL 16 refuses its exception handler
-in a parallel query.
+[Migration 043](#address-lookups-and-migration-043) later replaces the function;
+creating it again as above on a newer database would undo that. Never mark this
+version `PARALLEL SAFE`: PostgreSQL 16 refuses its exception handler in a parallel
+query.
 
 ### Live rows the migration leaves
 

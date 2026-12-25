@@ -1,10 +1,10 @@
-//! `prefixd_victim_inet` starts a subtransaction, which PostgreSQL 16 refuses in
-//! every process of a parallel query. Each lookup by address runs here with the
-//! costs of parallelism at zero, so the planner takes workers wherever it may.
+//! `prefixd_victim_inet` of migration 023 starts a subtransaction, which PostgreSQL 16
+//! refuses in every process of a parallel query. Each lookup by address runs here with
+//! the costs of parallelism at zero, so the planner takes workers wherever it may.
 use super::*;
 use crate::db::{AuditListParams, LiveRules, MitigationSort};
 use crate::domain::{AttackPolicy, RenewalWindows};
-use sqlx::postgres::PgPoolOptions;
+use sqlx::{Connection, postgres::PgPoolOptions};
 
 const REFUSED: &str = "cannot start subtransactions during a parallel operation";
 
@@ -162,6 +162,46 @@ async fn refused(pool: &PgPool, run: &str) -> Vec<&'static str> {
     refused
 }
 
+/// The statements by address that these sessions prepared and now plan with workers.
+async fn parallel_lookups(pool: &PgPool) -> Vec<String> {
+    let mut sessions = Vec::new();
+    // All of them, also one that is still on its way back to the pool.
+    for _ in 0..pool.size() {
+        sessions.push(pool.acquire().await.unwrap());
+    }
+    let mut found = Vec::new();
+    for session in &mut sessions {
+        let prepared: Vec<(String, String, i32)> = sqlx::query_as(
+            "SELECT name, statement, cardinality(parameter_types) FROM pg_prepared_statements
+             WHERE statement LIKE '%prefixd_victim_inet(%'",
+        )
+        .persistent(false)
+        .fetch_all(&mut **session)
+        .await
+        .unwrap();
+        for (name, statement, parameters) in prepared {
+            let nulls = vec!["NULL"; usize::try_from(parameters).unwrap()].join(", ");
+            // The generic plan does not depend on the values.
+            let mut tx = session.begin().await.unwrap();
+            sqlx::raw_sql("SET LOCAL plan_cache_mode = force_generic_plan")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let plan: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "EXPLAIN EXECUTE \"{name}\"({nulls})"
+            )))
+            .persistent(false)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            if plan.iter().any(|line| line.contains("Workers Planned")) {
+                found.push(statement);
+            }
+        }
+    }
+    found
+}
+
 fn everything_in_audit() -> AuditListParams {
     AuditListParams {
         pagination: ListParams {
@@ -200,54 +240,36 @@ async fn no_lookup_by_address_fails_for_a_parallel_plan() {
     // a full one and plans workers for it, which it does not for an empty table.
     assert_eq!(refused(&pool, "seed").await, [""; 0]);
 
+    let function = |version: usize| crate::db::migrate::MIGRATIONS[version - 1].2;
     for plan in ["force_custom_plan", "force_generic_plan"] {
         let eager = eager(&pool, plan).await;
         assert_eq!(refused(&eager, plan).await, [""; 0], "{plan}");
-        // With the label of migration 023 many of the same lookups do meet a parallel
-        // plan, so the check above is not empty. PostgreSQL 17 runs them all the same.
-        Db::sql(
-            &pool,
-            "ALTER FUNCTION prefixd_victim_inet(text) PARALLEL RESTRICTED",
-        )
-        .await;
+        let parallel = parallel_lookups(&eager).await;
+        println!("{plan}: {} lookups use workers", parallel.len());
+        // Without this the check above could pass on serial plans alone.
+        assert!(
+            parallel.iter().any(|sql| sql.contains("selected AS (")),
+            "{plan}: no unban lookup has a parallel plan: {parallel:?}"
+        );
+        // The function of migration 023: refused on 16, accepted from 17 on.
+        Db::sql(&pool, function(23)).await;
         let old = refused(&eager, &format!("{plan}-023")).await;
-        println!("{plan}, PARALLEL RESTRICTED: {old:?}");
+        println!("{plan}, migration 023: {old:?}");
         if version < 170_000 {
-            let custom = ["renewal inputs", "unban without open attacks"];
-            let custom: &[_] = if plan == "force_custom_plan" {
-                &custom
-            } else {
-                &[]
-            };
-            for name in [
-                "open attacks",
-                "open attacks of a source",
-                "attacks of events",
-                "lost rules",
-                "mitigations of an address",
-                "GET /v1/events",
-                "unban",
-            ]
-            .iter()
-            .chain(custom)
-            {
-                assert!(old.contains(name), "{plan}, {name}: {old:?}");
+            for name in ["open attacks", "GET /v1/events", "unban"] {
+                assert!(old.contains(&name), "{plan}, {name}: {old:?}");
             }
         } else {
             assert_eq!(old, [""; 0], "{plan}");
         }
-        Db::sql(
-            &pool,
-            "ALTER FUNCTION prefixd_victim_inet(text) PARALLEL UNSAFE",
-        )
-        .await;
+        Db::sql(&pool, function(43)).await;
     }
 }
 
-/// Compiling the unban decision took most of its deadline during a burst of attacks,
-/// and only that transaction may go without.
+/// Compiling these plans can take longer than running them. Only their transactions go
+/// without.
 #[tokio::test]
-async fn an_unban_is_decided_without_jit_and_leaves_the_session_as_it_was() {
+async fn attack_lookups_run_without_jit_and_leave_the_session_as_it_was() {
     let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
         .lock()
         .await;
@@ -279,4 +301,34 @@ async fn an_unban_is_decided_without_jit_and_leaves_the_session_as_it_was() {
         .map(|(action, jit)| (action.as_str(), jit.as_str()))
         .collect();
     assert_eq!(seen, [("ban", "on"), ("unban", "off"), ("ban", "on")]);
+
+    // The reads of the renewal turn, by a lookup function that refuses JIT.
+    Db::sql(
+        &pool,
+        "DELETE FROM attack_ends;
+         CREATE OR REPLACE FUNCTION prefixd_victim_inet(victim TEXT) RETURNS inet
+         LANGUAGE plpgsql IMMUTABLE STRICT AS $$ BEGIN
+             IF current_setting('jit')::bool THEN RAISE EXCEPTION 'jit is on'; END IF;
+             RETURN victim::inet; END $$",
+    )
+    .await;
+    let now = w.clock.now();
+    let since = now - SignedDuration::from_hours(1);
+    let settings = &w.state.settings;
+    let policy = AttackPolicy::new(settings, &settings.correlation);
+    let repo = &w.state.repo;
+    // Without a deadline there is no transaction, so both show that they call it.
+    let attacks = repo.attacks("iad1", AttackScope::OpenAfter(since), now);
+    assert!(attacks.await.is_err());
+    assert!(
+        repo.lost_rules("iad1", &policy, since, now, 10)
+            .await
+            .is_err()
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let bounded = repo.clone().for_bounded_reads(deadline).unwrap();
+    let attacks = bounded.attacks("iad1", AttackScope::OpenAfter(since), now);
+    attacks.await.unwrap();
+    let lost = bounded.lost_rules("iad1", &policy, since, now, 10);
+    lost.await.unwrap();
 }
