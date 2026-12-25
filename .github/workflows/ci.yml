@@ -64,22 +64,25 @@ jobs:
       - run: just check-leases
 
   # The two feature sets build different artifacts, so each runs in parallel
-  # with its own cache. Main pushes also run the all-features suite natively on
-  # arm64; pull requests stay amd64 only.
+  # with its own cache, split into library and binary tests (unit) and
+  # integration targets. The Lint job checks that no target is left out. Main
+  # pushes also run the all-features suite natively on arm64; pull requests stay
+  # amd64 only.
   test-suite:
-    name: Test (${{ matrix.suite.name }}, ${{ matrix.arch }})
+    name: Test (${{ matrix.suite.name }}, ${{ matrix.part }}, ${{ matrix.arch }})
     timeout-minutes: 45
     needs: scope
     if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
-      # Each feature set reports on its own; one failure must not hide the other.
+      # Every part reports on its own; one failure must not hide the others.
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(github.event_name == 'push' && '["amd64","arm64"]' || '["amd64"]') }}
         suite:
           - { name: GoBGP only, step: Test GoBGP fallback, recipe: test-gobgp, postgres: 16 }
           - { name: all features, step: Test all backend features, recipe: test-all, postgres: 18 }
+        part: [unit, integration]
         exclude:
           - arch: arm64
             suite: { recipe: test-gobgp }
@@ -102,33 +105,28 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Both parts build the same dependencies, so one of them saves.
           key: ${{ matrix.suite.recipe }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 'integration' }}
 
       - name: ${{ matrix.suite.step }} (PostgreSQL ${{ matrix.suite.postgres }})
         env:
           PREFIXD_TEST_POSTGRES_TAG: ${{ matrix.suite.postgres }}-alpine
-        run: just ${{ matrix.suite.recipe }}
+        run: just ${{ matrix.suite.recipe }}-${{ matrix.part }}
 
       - name: Install cosign for recorded release checks
-        if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
+        if: matrix.suite.recipe == 'test-all' && matrix.part == 'unit' && matrix.arch == 'amd64'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
 
-      # Fail if a rename leaves a filter matching nothing.
       - name: Verify recorded release, trust failures and report privacy
-        if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
-        run: |
-          set -o pipefail
-          cargo test --locked --all-features --bin prefixdctl --test integration_update_verify -- --ignored \
-            recorded_ unreachable_sigstore_trust_is_incomplete_not_invalid \
-            initialized_root_is_the_only_trust_source \
-            authenticated_health_and_rendered_env_stay_private \
-            rendered_secret_stays_private_on_both_profiles 2>&1 | tee "$RUNNER_TEMP/update-verify.log"
-          passed=$(awk '/^test result: ok\./ { n += $4 } END { print n + 0 }' "$RUNNER_TEMP/update-verify.log")
-          echo "passed=$passed"
-          [ "$passed" -eq 6 ]
+        if: matrix.suite.recipe == 'test-all' && matrix.part == 'unit' && matrix.arch == 'amd64'
+        run: just test-recorded-release
+
+      - name: Check a bump to the next version
+        if: matrix.suite.recipe == 'test-all' && matrix.part == 'unit' && matrix.arch == 'amd64'
+        run: just next-version
 
   # One stable check for every suite. Anything but success fails it,
   # except a docs-only change that skipped the suites on purpose.
@@ -267,6 +265,9 @@ jobs:
 
       - name: Check formatting
         run: just fmt
+
+      - name: Check that the test parts cover every target
+        run: just test-parts
 
       - name: Check pinned rustbgpd proto
         run: just proto
@@ -490,12 +491,13 @@ jobs:
         run: just audit-frontend
 
   # Pull requests build amd64 only. A main push builds each architecture on its
-  # own runner and pushes it by digest, without a tag; `publish` then moves the
-  # tags, only if every architecture of both images passed here.
+  # own runner and pushes it by digest, without a tag, while the other suites
+  # still run. `publish` moves the tags, only after both images and every suite
+  # it needs passed.
   docker:
     name: Docker (${{ matrix.image }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    needs: [scope, test, msrv, lint, frontend, security, gobgp, rustbgpd]
+    needs: scope
     if: needs.scope.outputs.docs_only != 'true'
     permissions:
       contents: read
@@ -562,16 +564,24 @@ jobs:
           scripts/test-nginx-logs.sh configs/nginx-https.conf
           scripts/check-nginx-locations.py configs/nginx.conf configs/nginx-https.conf
 
-      - name: Exercise PostgreSQL upgrades and the documented move
+      # The Compose defaults in this clone name images that no registry has, as
+      # in a release PR. A test that forgets the built image fails here.
+      - name: Clone this commit at the next, unpublished version
         if: matrix.image == 'prefixd' && matrix.arch == 'amd64'
-        env:
-          PREFIXD_IMAGE: prefixd:ci
         run: |
           git fetch --depth=1 origin tag v0.30.0
-          python3 scripts/test-postgres-compose.py
+          scripts/test-next-version.sh --checkout "$RUNNER_TEMP/next"
+
+      - name: Exercise PostgreSQL upgrades and the documented move
+        if: matrix.image == 'prefixd' && matrix.arch == 'amd64'
+        working-directory: ${{ runner.temp }}/next
+        env:
+          PREFIXD_IMAGE: prefixd:ci
+        run: python3 scripts/test-postgres-compose.py
 
       - name: Check Compose profiles, inventory mounts and configuration persistence
         if: matrix.image == 'prefixd'
+        working-directory: ${{ matrix.arch == 'amd64' && format('{0}/next', runner.temp) || github.workspace }}
         env:
           PREFIXD_IMAGE: prefixd:ci
           # Also peer with a directly connected router; under a minute, so one
@@ -649,7 +659,8 @@ jobs:
     name: Publish (${{ matrix.image }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: quickstart
+    # The only job that moves public tags, so it waits for every suite.
+    needs: [quickstart, test, msrv, lint, frontend, security, gobgp, rustbgpd]
     if: github.event_name == 'push'
     permissions:
       contents: read
