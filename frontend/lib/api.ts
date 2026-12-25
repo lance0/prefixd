@@ -1123,14 +1123,7 @@ export interface HealthResponse {
     status: "ok" | "degraded" | "unknown" | "not_evaluated"
     /** Why `status` is `unknown`: the read failed, no fresh clean evaluation yet, or only a detector has not checked in yet. */
     reason?: "read_failed" | "not_confirmed" | "detector_waiting"
-    incident: {
-      incident_id: string
-      pop: string
-      causes: string[]
-      opened_at: string
-      updated_at: string
-      resolved_at: string | null
-    } | null
+    incidents: OperationsIncident[]
   }
   /** Stable degraded causes; empty unless status is degraded. */
   reasons?: HealthReason[]
@@ -1154,6 +1147,18 @@ export interface HealthResponse {
   }
   // True only after successful observation of at least one peer, all established.
   bgp_session_up: boolean
+}
+
+export type OperationsIncidentKind = "controller" | "detector"
+
+export interface OperationsIncident {
+  incident_id: string
+  pop: string
+  kind: OperationsIncidentKind
+  causes: string[]
+  opened_at: string
+  updated_at: string
+  resolved_at: string | null
 }
 
 export interface SafelistEntry {

@@ -656,16 +656,23 @@ receives none, even with no filter at all.
 | `detector_traffic_stale` | detector traffic counters not advancing |
 
 The message reads `Operations degraded at pop-a: pending withdrawals, speaker
-session state unreadable`, or `Operations recovered at pop-a`. Every alert for
-one incident carries the same `incident_id`. PagerDuty uses it as the
-deduplication key and Opsgenie as the alert alias, so `operations.degraded`
-opens one provider incident and `operations.recovered` resolves it. A cause
-change is added to the same provider incident: PagerDuty deduplicates it into
-the open alert and Opsgenie increments the alert's count, and both keep the
-original summary. Read the current causes on the dashboard or in the latest
+session state unreadable`, or `Operations recovered at pop-a: pending
+withdrawals, speaker session state unreadable` (naming the causes that ended so
+one class recovering does not read like an all-clear while the other class is
+open). A POP can hold
+two open operational incidents at once: one `controller` incident
+(`withdrawal_pending`, `speaker_observation`, `reconciliation_failing`) and one
+`detector` incident (`detector_silent`, `detector_traffic_stale`). Every alert
+for one incident carries the same `incident_id` and `incident_kind`. PagerDuty
+uses `incident_id` as the deduplication key and Opsgenie as the alert alias, so
+controller and detector faults open and resolve separate provider pages. Within
+one class, a cause change updates that class's incident: PagerDuty deduplicates
+it into the open alert and Opsgenie increments the alert's count, and both keep
+the original summary. Read the current causes on the dashboard or in the latest
 chat or webhook alert. Mitigation incidents keep their mitigation ID, so the
-two never collide. The generic webhook adds `incident_id`, `causes`,
-`causes_text`, `opened_at` and, on recovery, `resolved_at` to the usual JSON:
+two never collide. The generic webhook adds `incident_id`, `incident_kind`,
+`causes`, `causes_text`, `opened_at` and, on recovery, `resolved_at` to the
+usual JSON:
 
 ```json
 {
@@ -677,6 +684,7 @@ two never collide. The generic webhook adds `incident_id`, `causes`,
   "timestamp": "2026-01-15T10:30:00Z",
   "pop": "pop-a",
   "incident_id": "6f1c2a7e-0d4b-4d8e-9a51-3c2b7f0e8d11",
+  "incident_kind": "controller",
   "causes": ["withdrawal_pending"],
   "causes_text": ["pending withdrawals"],
   "opened_at": "2026-01-15T10:29:30Z"
@@ -746,11 +754,11 @@ check was removed and the recovery of that detector is not confirmed. If the
 incident was open across a restart or takeover, it adds instead that the failed
 detector is not known, or both if a check was removed since.
 
-A location has one incident at a time, and PagerDuty and Opsgenie keep one page
-for it. While a silent detector holds that page open, a later fault such as
-`withdrawal_pending` or `reconciliation_failing` only joins it and does not page
-again. Send operational alerts also to a chat or webhook destination, which gets
-a message for each new cause, or remove the check of a detector that stays off.
+Detector incidents use the `detector` class (`incident_kind: "detector"`) and
+keep their own `incident_id` separate from `controller` faults
+(`withdrawal_pending`, `speaker_observation`, `reconciliation_failing`). While
+a silent detector holds its page open, a controller failure opens a second
+PagerDuty or Opsgenie page, and resolving one class closes only its own page.
 
 ## Send a test alert
 
@@ -816,7 +824,7 @@ details.
 | `attack.unprotected` | Attack Without a Rule | warning | `1 open attack at iad1 without a complete set of rules, for customer <id>.` Then one line per attack and what to do |
 | `attack.ending` | Mitigation Ending | warning | `Mitigation for 203.0.113.10 (udp_flood) at iad1: discard, automatic stop 2026-01-18 10:32:00 UTC.` Then any blocked reason and the action that works for the rule; see [rules close to automatic stop](#rules-close-to-automatic-stop) |
 | `operations.degraded` | Operations Degraded | warning | `Operations degraded at iad1: pending withdrawals` |
-| `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1` |
+| `operations.recovered` | Operations Recovered | info | `Operations recovered at iad1: pending withdrawals` |
 
 | Destination | Format |
 |-------------|--------|
@@ -830,8 +838,9 @@ details.
 
 Operational alerts carry the POP and incident ID instead of mitigation
 details; Slack, Discord, Teams and Telegram show the incident ID, and PagerDuty
-and Opsgenie add `incident_id`, `causes`, `opened_at` and `resolved_at` to their
-details. Customer and POP appear only when the mitigation has them.
+and Opsgenie add `incident_id`, `incident_kind`, `causes`, `opened_at` and
+`resolved_at` to their details. Customer and POP appear only when the
+mitigation has them.
 
 Platforms limit text length. Long alert text is cut on a UTF-8 character
 boundary to these documented limits: Opsgenie's message to 130 characters,

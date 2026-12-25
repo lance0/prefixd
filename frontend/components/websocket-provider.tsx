@@ -481,10 +481,13 @@ export function WebSocketProvider({ children, quiet = false }: { children: React
             else operationsCausesRef.current.set(incident.incident_id, incident.causes)
 
             if (raise && !quiet && shouldShowOperationsToast(incident.status, prefs, timeZone)) {
+              const subject = `operations:${incident.kind}`
+              const label = incident.kind === "detector" ? "Detector incident" : incident.kind === "controller" ? "Controller incident" : "Incident"
+
               if (incident.status === "resolved") {
-                toast.success("Incident resolved", { subject: "operations", description: `Location ${incident.pop}` })
+                toast.success(`${label} resolved`, { subject, description: `Location ${incident.pop}` })
               } else {
-                toast.warning("Incident open", { subject: "operations", brief: true, description: `${incident.pop}: ${operationsCauseText(incident.causes)}` })
+                toast.warning(`${label} open`, { subject, brief: true, description: `${incident.pop}: ${operationsCauseText(incident.causes)}` })
               }
             }
           }

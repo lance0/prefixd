@@ -35,6 +35,7 @@ pub enum OperationsIncidentCause {
 pub struct OperationsIncidentEvent {
     pub incident_id: Uuid,
     pub pop: String,
+    pub kind: crate::domain::OperationsIncidentKind,
     #[schema(value_type = OperationsIncidentStatus)]
     pub status: String,
     #[schema(value_type = Vec<OperationsIncidentCause>)]
@@ -186,6 +187,7 @@ mod tests {
         let incident = OperationsIncidentEvent {
             incident_id: Uuid::nil(),
             pop: "pop-a".into(),
+            kind: crate::domain::OperationsIncidentKind::Controller,
             status: "open".into(),
             causes: vec!["speaker_observation".into()],
             opened_at: Timestamp::now(),
@@ -270,6 +272,14 @@ mod tests {
 
         let schemas = &doc["components"]["schemas"];
         assert_eq!(
+            schemas["OperationsIncidentEvent"]["properties"]["kind"]["$ref"],
+            "#/components/schemas/OperationsIncidentKind"
+        );
+        assert_eq!(
+            schemas["OperationsIncidentKind"]["enum"],
+            serde_json::json!(["controller", "detector"])
+        );
+        assert_eq!(
             schemas["OperationsIncidentEvent"]["properties"]["status"]["$ref"],
             "#/components/schemas/OperationsIncidentStatus"
         );
@@ -317,6 +327,7 @@ mod tests {
             incident: OperationsIncidentEvent {
                 incident_id: id,
                 pop: "pop-a".into(),
+                kind: crate::domain::OperationsIncidentKind::Controller,
                 status: "open".into(),
                 causes: vec!["speaker_observation".into()],
                 opened_at: now,
@@ -327,6 +338,7 @@ mod tests {
         .unwrap();
         assert_eq!(value["type"], "operations_incident");
         assert_eq!(value["incident"]["incident_id"], id.to_string());
+        assert_eq!(value["incident"]["kind"], "controller");
         assert_eq!(value["incident"]["status"], "open");
         assert_eq!(value["incident"]["pop"], "pop-a");
         assert_eq!(

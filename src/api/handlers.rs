@@ -7571,7 +7571,8 @@ mod tests {
             seed_incident_evaluation(&state, true);
             let ok = operations(&state).await;
             assert_eq!(ok["status"], "ok", "{ok}");
-            assert!(ok["incident"].is_null());
+            assert_eq!(ok["incidents"], serde_json::json!([]));
+            assert!(ok.get("incident").is_none(), "{ok}");
             assert!(ok.get("reason").is_none(), "{ok}");
             // A wedged evaluator stops confirming `ok` after three missed ticks.
             tokio::time::advance(std::time::Duration::from_secs(15)).await;
@@ -7583,17 +7584,44 @@ mod tests {
             seed_incident_evaluation(&state, true);
 
             let pop = state.settings.pop.clone();
+            let det = repo
+                .record_operations_degraded(
+                    &pop,
+                    crate::domain::OperationsIncidentKind::Detector,
+                    &["detector_silent".into()],
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap()
+                .incident;
             let open = repo
-                .record_operations_degraded(&pop, &["speaker_observation".into()], None, None, None)
+                .record_operations_degraded(
+                    &pop,
+                    crate::domain::OperationsIncidentKind::Controller,
+                    &["speaker_observation".into()],
+                    None,
+                    None,
+                    None,
+                )
                 .await
                 .unwrap()
                 .incident;
             let degraded = operations(&state).await;
             assert_eq!(degraded["status"], "degraded", "{degraded}");
+            // Ordered controller, then detector, regardless of open order.
+            assert_eq!(degraded["incidents"].as_array().unwrap().len(), 2);
             assert_eq!(
-                degraded["incident"]["incident_id"],
+                degraded["incidents"][0]["incident_id"],
                 open.incident_id.to_string()
             );
+            assert_eq!(degraded["incidents"][0]["kind"], "controller");
+            assert_eq!(
+                degraded["incidents"][1]["incident_id"],
+                det.incident_id.to_string()
+            );
+            assert_eq!(degraded["incidents"][1]["kind"], "detector");
 
             repo.fail_operations_reads.store(true, Ordering::SeqCst);
             let failed = operations(&state).await;

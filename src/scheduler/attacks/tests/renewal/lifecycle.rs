@@ -351,9 +351,11 @@ async fn detector_silence_leaves_the_active_rule_alone() {
     let incident = async || {
         w.state
             .repo
-            .open_operations_incident(&w.state.settings.pop)
+            .open_operations_incidents(&w.state.settings.pop)
             .await
             .unwrap()
+            .into_iter()
+            .next()
     };
     assert!(futures_util::poll!(evaluator.as_mut()).is_pending());
     assert!(incident().await.is_none());

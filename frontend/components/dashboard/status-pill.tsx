@@ -24,6 +24,16 @@ const OPERATIONS_CAUSE_LABELS = new Map([
   ["detector_traffic_stale", "a detector's traffic counters are not advancing"],
 ])
 
+const OPERATIONS_KIND_LABELS = new Map([
+  ["controller", "Controller"],
+  ["detector", "Detector"],
+])
+
+/** Operator text for an operations incident class; an unknown kind shows its code. */
+export function operationsKindLabel(kind: string): string {
+  return OPERATIONS_KIND_LABELS.get(kind) ?? kind
+}
+
 /** Operator text for operations incident causes; an unknown cause shows its code. */
 export function operationsCauseText(causes: string[]): string {
   return causes.map(cause => OPERATIONS_CAUSE_LABELS.get(cause) ?? cause).join(", ")
