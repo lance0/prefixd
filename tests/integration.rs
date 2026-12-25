@@ -10419,7 +10419,7 @@ async fn native_port_rules_use_annotations_and_samples_not_destination_lists() {
     let (app, speaker) = port_rule_app();
     let payload = make_fastnetmon_payload("ban", "203.0.113.10", Some("sample-ports"));
     let mut payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
-    payload["packet_dump_detailed"] = serde_json::json!([{"protocol":"udp","source_port":123,"destination_port":53,"packets":10}]);
+    payload["packet_dump_detailed"] = serde_json::json!([{"protocol":"udp","destination_ip":"203.0.113.10","source_port":123,"destination_port":53,"packets":10}]);
     post_fastnetmon(&app, &payload.to_string()).await;
     let rules = speaker.list_active().await.unwrap();
     assert_eq!(rules.len(), 1);

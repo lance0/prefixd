@@ -722,9 +722,10 @@ pub struct FastNetMonPayload {
     /// Attack details with traffic metrics and classification
     #[serde(default)]
     pub attack_details: Option<FastNetMonAttackDetails>,
-    /// Sampled packets, one object each with `protocol`, `source_port` and
-    /// `packets` (FastNetMon's `serialize_simple_packet_to_json`). UDP samples
-    /// select reflector source ports; entries that do not parse are ignored.
+    /// Sampled packets, one object each with `protocol`, `destination_ip`,
+    /// `source_port` and `packets` (FastNetMon's
+    /// `serialize_simple_packet_to_json`). UDP samples to the victim select
+    /// reflector source ports; entries that do not parse are ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packet_dump_detailed: Option<serde_json::Value>,
 }
@@ -800,9 +801,65 @@ pub struct FastNetMonAttackDetails {
 
 /// Classify attack vector from FastNetMon attack details.
 ///
-/// Examines per-protocol traffic breakdown to determine the dominant vector.
-/// Falls back to "unknown" if no clear dominant protocol is found.
+/// The leading protocol of TCP, UDP and ICMP decides. An incoming attack is
+/// `unknown` when a rule for that protocol would miss most of the traffic.
 fn classify_fastnetmon_vector(details: &FastNetMonAttackDetails) -> AttackVector {
+    let vector = leading_fastnetmon_vector(details);
+    if fastnetmon_direction(Some(details)) == Some(Direction::Outgoing) {
+        return vector;
+    }
+    let (pps, bits) = match vector {
+        AttackVector::UdpFlood => (details.incoming_udp_pps, details.incoming_udp_traffic_bits),
+        AttackVector::IcmpFlood => (
+            details.incoming_icmp_pps,
+            details.incoming_icmp_traffic_bits,
+        ),
+        // SYN packets are TCP packets; a report may carry only the SYN counter.
+        _ => (
+            details.incoming_tcp_pps.max(details.incoming_syn_tcp_pps),
+            details.incoming_tcp_traffic_bits,
+        ),
+    };
+    if misses_most_traffic(
+        (pps.unwrap_or(0), details.total_incoming_pps),
+        (bits, details.total_incoming_traffic_bits),
+    ) {
+        AttackVector::Unknown
+    } else {
+        vector
+    }
+}
+
+/// Whether a rule for one protocol would miss most of the incoming traffic,
+/// given its share of the packets and bits. The notify script has the same rule.
+///
+/// FastNetMon counts GRE, ESP and every protocol but TCP, UDP and ICMP only in
+/// its total. The protocol needs half of the packets, and its shares of the
+/// packets and of the bits must add up to a whole: a flood of large packets can
+/// be few packets, and one of small packets few bits. The threshold that crossed
+/// does not decide: Community does not report it, and tests packets first, so a
+/// bandwidth flood often counts as packets per second.
+fn misses_most_traffic(
+    (pps, total_pps): (i64, Option<i64>),
+    (bits, total_bits): (Option<i64>, Option<i64>),
+) -> bool {
+    let known = |total: Option<i64>| total.filter(|total| *total > 0).map(i128::from);
+    let Some(total_pps) = known(total_pps) else {
+        return false;
+    };
+    let pps = i128::from(pps);
+    if pps * 2 < total_pps {
+        return true;
+    }
+    match (bits.map(i128::from), known(total_bits)) {
+        (Some(bits), Some(total_bits)) => {
+            pps * total_bits + bits * total_pps < total_pps * total_bits
+        }
+        _ => false,
+    }
+}
+
+fn leading_fastnetmon_vector(details: &FastNetMonAttackDetails) -> AttackVector {
     let udp_pps = details.incoming_udp_pps.unwrap_or(0);
     let tcp_pps = details.incoming_tcp_pps.unwrap_or(0);
     let syn_pps = details.incoming_syn_tcp_pps.unwrap_or(0);
@@ -812,7 +869,7 @@ fn classify_fastnetmon_vector(details: &FastNetMonAttackDetails) -> AttackVector
     // More than 60% exactly: cross-multiplied, so 60.1% is not truncated to 60%.
     if syn_pps > 0
         && (tcp_pps == 0 || i128::from(syn_pps) * 100 > i128::from(tcp_pps.max(1)) * 60)
-        && syn_pps > udp_pps
+        && syn_pps > udp_pps.max(icmp_pps)
     {
         return AttackVector::SynFlood;
     }
@@ -838,8 +895,10 @@ fn classify_fastnetmon_vector(details: &FastNetMonAttackDetails) -> AttackVector
 ///
 /// Only a UDP-dominant attack is upgraded. Each library port whose share of
 /// sampled UDP packets (weighted by `packets`) is at least `min_src_port_share`
-/// is kept, ranked by share. With no dump, no UDP sample or no qualifying port,
-/// the counter classification stands and no ports are reported.
+/// is kept, ranked by share. The sample holds both directions, so an incoming
+/// attack counts only packets to the victim: the answers of a flooded DNS
+/// server are not reflection. With no dump, no UDP sample or no qualifying
+/// port, the counter classification stands and no ports are reported.
 fn classify_fastnetmon(
     payload: &FastNetMonPayload,
     amplification: &crate::config::AmplificationConfig,
@@ -852,6 +911,10 @@ fn classify_fastnetmon(
     if vector != AttackVector::UdpFlood {
         return (vector, None);
     }
+    let address = |ip: &str| ip.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+    let victim = payload.ip.as_deref().and_then(address);
+    let outgoing =
+        fastnetmon_direction(payload.attack_details.as_ref()) == Some(Direction::Outgoing);
     let mut packets_by_port: HashMap<u16, u128> = HashMap::new();
     let mut total: u128 = 0;
     let samples = payload
@@ -861,6 +924,13 @@ fn classify_fastnetmon(
     for sample in samples.into_iter().flatten() {
         let field = |name| sample.get(name).and_then(serde_json::Value::as_u64);
         if sample.get("protocol").and_then(serde_json::Value::as_str) != Some("udp") {
+            continue;
+        }
+        let destination = sample
+            .get("destination_ip")
+            .and_then(serde_json::Value::as_str)
+            .and_then(address);
+        if !outgoing && (destination.is_none() || destination != victim) {
             continue;
         }
         let (Some(port), Some(packets)) = (
@@ -2304,6 +2374,113 @@ mod tests {
         assert_eq!(classify(&payload), (AttackVector::UdpFlood, None));
     }
 
+    /// Host bans from FastNetMon v1.2.9's own JSON functions, compiled from its
+    /// source: `gre-flood` and `dns-server-flood`, each for IPv4 and IPv6.
+    const GRE_FLOOD: [&str; 2] = [
+        include_str!("../../../tests/fixtures/fastnetmon/native-gre-flood.json"),
+        include_str!("../../../tests/fixtures/fastnetmon/native-gre-flood-ipv6.json"),
+    ];
+    const DNS_SERVER_FLOOD: [&str; 2] = [
+        include_str!("../../../tests/fixtures/fastnetmon/native-dns-server-flood.json"),
+        include_str!("../../../tests/fixtures/fastnetmon/native-dns-server-flood-ipv6.json"),
+    ];
+
+    /// 1,000,000 pps of GRE count only in the total, beside 300 pps of TCP.
+    #[test]
+    fn native_flood_outside_tcp_udp_and_icmp_is_unknown() {
+        for fixture in GRE_FLOOD {
+            let mut payload: FastNetMonPayload = serde_json::from_str(fixture).unwrap();
+            assert_eq!(classify(&payload), (AttackVector::Unknown, None));
+            let details = payload.attack_details.as_mut().unwrap();
+            assert_eq!(
+                classify_fastnetmon_hostgroup(Some(details)).unwrap(),
+                AttackVector::Unknown
+            );
+            details.attack_detection_threshold_direction = Some("outgoing".into());
+            assert_eq!(classify(&payload), (AttackVector::AckFlood, None));
+        }
+    }
+
+    /// The sample holds eight queries of a flood from random ports and the
+    /// server's eight answers from port 53.
+    #[test]
+    fn native_answers_of_a_flooded_dns_server_are_not_amplification() {
+        for fixture in DNS_SERVER_FLOOD {
+            let ban: FastNetMonPayload = serde_json::from_str(fixture).unwrap();
+            assert_eq!(classify(&ban), (AttackVector::UdpFlood, None));
+
+            // Real reflection toward the same server. Its answers count neither
+            // as port 53 nor in the total: 123 has 3 of 8 packets, not 3 of 16.
+            // The victim's address is compared, not its text.
+            let mut reflection = ban.clone();
+            let ip: std::net::IpAddr = ban.ip.as_deref().unwrap().parse().unwrap();
+            reflection.ip = Some(ip.to_string());
+            let dump = reflection.packet_dump_detailed.as_mut().unwrap();
+            for index in [0, 2, 4] {
+                dump[index]["source_port"] = json!(123);
+            }
+            assert_eq!(
+                classify(&reflection),
+                (AttackVector::UdpAmplification, Some(vec![123]))
+            );
+
+            // An outgoing attack still counts every sample.
+            let mut outgoing = ban;
+            outgoing
+                .attack_details
+                .as_mut()
+                .unwrap()
+                .attack_detection_threshold_direction = Some("outgoing".into());
+            assert_eq!(
+                classify(&outgoing),
+                (AttackVector::UdpAmplification, Some(vec![53]))
+            );
+        }
+    }
+
+    /// The same cases as `vector_needs_its_share_of_packets_and_bits` for the
+    /// notify script.
+    #[test]
+    fn native_vector_needs_its_share_of_packets_and_bits() {
+        use AttackVector::*;
+        for (name, protocol, pps, mbps, expected) in [
+            ("half of the packets", "udp", (500, 1000), None, UdpFlood),
+            ("less than half", "udp", (499, 1000), None, Unknown),
+            ("less than half, ICMP", "icmp", (499, 1000), None, Unknown),
+            (
+                "large UDP packets beside small TCP packets",
+                "tcp",
+                (150_000, 250_000),
+                Some((72, 1192)),
+                Unknown,
+            ),
+            (
+                "small UDP packets beside a TCP download",
+                "udp",
+                (200_000, 227_000),
+                Some((102, 402)),
+                UdpFlood,
+            ),
+            (
+                "most of the bits, few of the packets",
+                "udp",
+                (60_000, 1_060_000),
+                Some((672, 1184)),
+                Unknown,
+            ),
+            ("no total", "udp", (500, 0), None, UdpFlood),
+        ] {
+            let mut details = json!({"total_incoming_pps": pps.1});
+            details[format!("incoming_{protocol}_pps")] = json!(pps.0);
+            if let Some((part, total)) = mbps {
+                details["total_incoming_traffic_bits"] = json!(total * 1_000_000);
+                details[format!("incoming_{protocol}_traffic_bits")] = json!(part * 1_000_000);
+            }
+            let details = serde_json::from_value(details).unwrap();
+            assert_eq!(classify_fastnetmon_vector(&details), expected, "{name}");
+        }
+    }
+
     #[test]
     fn native_malformed_or_empty_dump_falls_back() {
         for dump in [
@@ -2637,6 +2814,7 @@ mod tests {
             ("UDP dominates SYN", 100, 90, 1000, 0, UdpFlood),
             ("ordinary TCP", 1000, 200, 100, 0, AckFlood),
             ("ordinary ICMP", 100, 0, 0, 1000, IcmpFlood),
+            ("ICMP dominates SYN", 60, 50, 0, 1000, IcmpFlood),
         ] {
             let details: FastNetMonAttackDetails = serde_json::from_value(serde_json::json!({
                 "incoming_tcp_pps": tcp_pps,

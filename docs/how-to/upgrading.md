@@ -43,6 +43,30 @@ status. A separate failure of either input still follows its usual thresholds.
 The recovery hold remains two reconciliation intervals or 60 seconds,
 whichever is longer.
 
+## FastNetMon vector selection after 0.31
+
+Upgrade the controller, then replace the notify script on every FastNetMon
+Community host; the native JSON endpoint needs only the controller. For the
+standard path:
+
+```bash
+sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
+```
+
+An installed old script keeps sending the old vectors. Two kinds of incoming
+report change:
+
+- A flood that FastNetMon counts only in its total, such as GRE or ESP, is now
+  `unknown` instead of the vector of whatever TCP, UDP or ICMP runs beside it.
+  The shipped `unknown_conservative` playbook polices all traffic to the victim
+  to 1 Mbit/s for 60 seconds. Check your own `unknown` playbook, or add one:
+  without it, such an attack gets no rule.
+- A direct flood on a DNS, NTP or other UDP server is now `udp_flood` instead of
+  `udp_amplification` on the server's own port.
+
+[When the vector is unknown](detectors/fastnetmon.md#when-the-vector-is-unknown)
+gives the exact rule.
+
 ## Upgrade checklist
 
 ### Every install

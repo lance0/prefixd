@@ -269,11 +269,22 @@ exit "$curl_status"
     }
 }
 
-/// The payload of a successful `ban` with `details` on stdin.
+/// The payload of a successful incoming `ban` with `details` on stdin.
 fn ban_payload(details: &str, envs: &[(&str, &str)]) -> serde_json::Value {
-    let run = run_script(
+    ban_payload_for("198.51.100.7", "incoming", details, envs)
+}
+
+fn ban_payload_for(
+    ip: &str,
+    direction: &str,
+    details: &str,
+    envs: &[(&str, &str)],
+) -> serde_json::Value {
+    let run = run_script_args(
         "ban",
-        "198.51.100.7",
+        ip,
+        direction,
+        "250000",
         details,
         &[&format!(
             r#"202|{{"status":"accepted","mitigation_id":"{MITIGATION_ID}"}}"#
@@ -522,9 +533,19 @@ fn community_fixture(name: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
 }
 
-/// The vector and `top_src_ports` the script sends for `details`.
+/// The vector and `top_src_ports` the script sends for `details` on an incoming
+/// attack on 203.0.113.10, the victim in the IPv4 fixtures.
 fn amplification(details: &str, envs: &[(&str, &str)]) -> (String, Option<Vec<u64>>) {
-    let payload = ban_payload(details, envs);
+    amplification_for("203.0.113.10", "incoming", details, envs)
+}
+
+fn amplification_for(
+    ip: &str,
+    direction: &str,
+    details: &str,
+    envs: &[(&str, &str)],
+) -> (String, Option<Vec<u64>>) {
+    let payload = ban_payload_for(ip, direction, details, envs);
     let ports = payload.get("top_src_ports").map(|ports| {
         ports
             .as_array()
@@ -680,9 +701,147 @@ fn mixed_dump_counts_only_udp_samples() {
 
 #[test]
 fn ipv6_dump_reads_the_port_after_the_last_colon() {
-    let (vector, ports) = amplification(&community_fixture("community-ipv6.txt"), &[]);
-    assert_eq!(vector, "udp_amplification");
-    assert_eq!(ports, Some(vec![11211]));
+    // The dump writes the victim as 2001:db8:a::10: the same address, other text.
+    for victim in ["2001:0db8:000a::0010", "2001:DB8:A:0:0:0:0:10"] {
+        let details = community_fixture("community-ipv6.txt");
+        let (vector, ports) = amplification_for(victim, "incoming", &details, &[]);
+        assert_eq!(vector, "udp_amplification", "{victim}");
+        assert_eq!(ports, Some(vec![11211]), "{victim}");
+    }
+}
+
+/// The `gre-flood` and `dns-server-flood` fixtures are the output of FastNetMon
+/// v1.2.9's own print and JSON functions, compiled from its source.
+const SOURCE_BUILT: [(&str, &str); 2] = [("203.0.113.10", ""), ("2001:0db8:0113::0010", "-ipv6")];
+
+/// 1,000,000 pps of GRE count only in FastNetMon's total. Its "Attack protocol"
+/// line names TCP for the 300 pps that remain.
+#[test]
+fn a_flood_outside_tcp_udp_and_icmp_is_unknown() {
+    for (victim, suffix) in SOURCE_BUILT {
+        let details = community_fixture(&format!("community-gre-flood{suffix}.txt"));
+        assert!(details.contains("\nAttack protocol: tcp\n"));
+        assert_eq!(
+            amplification_for(victim, "incoming", &details, &[]),
+            ("unknown".into(), None),
+            "{victim}"
+        );
+        // Without any TCP, UDP or ICMP the line still names TCP, and the tokens
+        // come from the sampled packets.
+        let details = details.replace("Incoming tcp pps: 300 ", "Incoming tcp pps: 0 ");
+        for protocol in ["tcp", "unknown"] {
+            let details = details.replace(
+                "\nAttack protocol: tcp\n",
+                &format!("\nAttack protocol: {protocol}\n"),
+            );
+            assert_eq!(
+                amplification_for(victim, "incoming", &details, &[]),
+                ("unknown".into(), None),
+                "{victim} {protocol}"
+            );
+        }
+    }
+}
+
+/// The sample holds both directions: eight queries of a flood from random ports
+/// and the server's eight answers from port 53.
+#[test]
+fn answers_of_a_flooded_dns_server_are_not_amplification() {
+    for (victim, suffix) in SOURCE_BUILT {
+        let details = community_fixture(&format!("community-dns-server-flood{suffix}.txt"));
+        assert_eq!(
+            amplification_for(victim, "incoming", &details, &[]),
+            ("udp_flood".into(), None),
+            "{victim}"
+        );
+        // Real reflection toward the same server. Its answers count neither
+        // as port 53 nor in the total: 123 has 3 of 8 packets, not 3 of 16.
+        let mut flood = 0;
+        let details: String = details
+            .lines()
+            .map(|line| {
+                let source = line.split_whitespace().nth(2).unwrap_or_default();
+                let remote =
+                    source.starts_with("198.51.100.") || source.starts_with("2001:0db8:0005:");
+                flood += usize::from(remote);
+                if remote && flood <= 3 {
+                    let (address, _) = source.rsplit_once(':').unwrap();
+                    line.replacen(source, &format!("{address}:123"), 1) + "\n"
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect();
+        assert_eq!(
+            amplification_for(victim, "incoming", &details, &[]),
+            ("udp_amplification".into(), Some(vec![123])),
+            "{victim}"
+        );
+    }
+}
+
+#[test]
+fn outgoing_attacks_keep_their_classification() {
+    for (victim, suffix) in SOURCE_BUILT {
+        let details = community_fixture(&format!("community-dns-server-flood{suffix}.txt"));
+        assert_eq!(
+            amplification_for(victim, "outgoing", &details, &[]),
+            ("udp_amplification".into(), Some(vec![53])),
+            "{victim}"
+        );
+        let details = community_fixture(&format!("community-gre-flood{suffix}.txt"));
+        assert_eq!(
+            amplification_for(victim, "outgoing", &details, &[]),
+            ("ack_flood".into(), None),
+            "{victim}"
+        );
+    }
+}
+
+/// The same cases as `native_vector_needs_its_share_of_packets_and_bits`.
+#[test]
+fn vector_needs_its_share_of_packets_and_bits() {
+    for (name, protocol, pps, mbps, expected) in [
+        ("half of the packets", "udp", (500, 1000), None, "udp_flood"),
+        ("less than half", "udp", (499, 1000), None, "unknown"),
+        ("less than half, ICMP", "icmp", (499, 1000), None, "unknown"),
+        (
+            "large UDP packets beside small TCP packets",
+            "tcp",
+            (150_000, 250_000),
+            Some((72, 1192)),
+            "unknown",
+        ),
+        (
+            "small UDP packets beside a TCP download",
+            "udp",
+            (200_000, 227_000),
+            Some((102, 402)),
+            "udp_flood",
+        ),
+        (
+            "most of the bits, few of the packets",
+            "udp",
+            (60_000, 1_060_000),
+            Some((672, 1184)),
+            "unknown",
+        ),
+        ("no total", "udp", (500, 0), None, "udp_flood"),
+    ] {
+        let flag = if protocol == "tcp" { "x ack y\n" } else { "" };
+        let bits = mbps.map_or(String::new(), |(part, total)| {
+            format!(
+                "Total incoming traffic: {total} mbps\nIncoming {protocol} traffic: {part} mbps\n"
+            )
+        });
+        let details = format!(
+            "Attack protocol: {protocol}\n{flag}{bits}\
+             Total incoming pps: {} packets per second\n\
+             Incoming {protocol} pps: {} packets per second\n",
+            pps.1, pps.0
+        );
+        assert_eq!(detected_vector(&details), expected, "{name}");
+    }
 }
 
 #[test]

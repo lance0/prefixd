@@ -64,10 +64,13 @@ refused with `400` rather than read as zero. If FastNetMon ever reports SYN
 above TCP, for example because it averages the two counters separately, that
 ban is refused rather than classified; check the controller log for
 `exceeds incoming_tcp_pps`. The host rule then applies:
-`syn_flood` when SYN is more than 60% of TCP and above UDP; otherwise the
-protocol with the most packets per second, ties going to UDP, then ICMP, then
-TCP (`ack_flood`); all zero is `unknown`. FastNetMon's published example
-(UDP 5,948, TCP 5,075 of which SYN 1,525, ICMP 1) is `udp_flood`.
+`syn_flood` when SYN is more than 60% of TCP and above UDP and ICMP; otherwise
+the protocol with the most packets per second, ties going to UDP, then ICMP,
+then TCP (`ack_flood`); all zero is `unknown`. FastNetMon's published example
+(UDP 5,948, TCP 5,075 of which SYN 1,525, ICMP 1) is `udp_flood`. When that
+protocol [does not carry most of the traffic](#when-the-vector-is-unknown), the
+vector is `unknown`, for which no prefix police rule exists: a GRE flood on a
+hostgroup gets no rule rather than a UDP rule that misses it.
 
 **Unban.** A total-hostgroup unban carries `attack_uuid` but no network.
 prefixd finds this source's ban with the same `attack_uuid` and withdraws the
@@ -1052,8 +1055,8 @@ report it again under a fresh event ID.
 
 ## Vector Detection
 
-On ban, the script first reads FastNetMon's own `Attack protocol:` line, the
-protocol with the most packets toward the victim:
+On ban, the script first reads FastNetMon's own `Attack protocol:` line, which
+names whichever of TCP, UDP and ICMP has the most packets toward the victim:
 
 | `Attack protocol:` | prefixd Vector |
 |--------------------|----------------|
@@ -1081,6 +1084,31 @@ Rules that keep the mapping honest:
   underscores: `tcp_ack` matches ACK, while `Attack_type` does not match `ack`.
   A value such as `Attack_type: udp_flood` still contains a separate `udp`
   token and selects `udp_flood`.
+
+### When the vector is unknown
+
+FastNetMon counts GRE, ESP and every other protocol only in its total, so
+`Attack protocol:` can name TCP for a few hundred packets beside a GRE flood.
+For an incoming attack, the script and the
+[native JSON endpoint](#native-json-endpoint) therefore compare that protocol
+with the total and send `unknown` when either is true:
+
+- It has less than half of the incoming packets.
+- FastNetMon also reports bit rates, and the protocol's share of the packets
+  plus its share of the bits is less than 100%. Small TCP packets with 60% of
+  the packets and 6% of the bits do not hide a flood of large UDP packets,
+  while a SYN flood with 90% of the packets and 30% of the bits stays
+  `syn_flood`.
+
+The rule is the same whichever threshold started the attack, because Community
+does not report the threshold, and flow counts have no protocol. A report
+without a total keeps its vector, and so does an outgoing attack.
+
+With the shipped playbooks, `unknown` selects `unknown_conservative`: one rule
+that polices **all** traffic to the victim to 1 Mbit/s for 60 seconds, renewed
+as in [long attacks](#long-attacks). It covers the flood whatever its protocol,
+and it also limits the victim's legitimate traffic. Set its rate for that
+effect, or remove the playbook to install nothing for such an attack.
 
 ### Destination ports
 
@@ -1118,7 +1146,11 @@ FastNetMon writes under `Attack traffic dump`, one line per packet:
 2026-10-19 14:02:00.000000 198.51.100.10:123 > 203.0.113.10:40000 protocol: udp frag: 0  packets: 1 size: 486 bytes ttl: 54 sample ratio: 1024
 ```
 
-It sums sampled UDP packets per source port, weighted by `packets`, and keeps
+The sample holds both directions. For an incoming attack the script counts only
+packets whose destination is the victim, so the answers of a flooded DNS or NTP
+server do not turn a direct flood into amplification from port 53 or 123.
+
+It sums those UDP packets per source port, weighted by `packets`, and keeps
 each port whose share of sampled UDP packets is at least
 `PREFIXD_SRC_PORT_MIN_SHARE` (default `0.2`), ranked by share, at most 64.
 If any port qualifies, the event is sent as `udp_amplification` with those
@@ -1145,9 +1177,10 @@ PREFIXD_SRC_PORT_MIN_SHARE="0.2"
 
 `POST /v1/signals/fastnetmon` takes FastNetMon's JSON callback directly. When
 the attack is UDP-dominant and the payload carries `packet_dump_detailed`,
-prefixd applies the same rule with `amplification.min_src_port_share` and keeps
-only library ports. A total-hostgroup alert (`alert_scope: "hostgroup"`)
-becomes a prefix event instead; see
+prefixd applies the same rule, comparing each entry's `destination_ip` with
+`ip`, with `amplification.min_src_port_share`, and keeps only library ports. A
+total-hostgroup alert (`alert_scope: "hostgroup"`) becomes a prefix event
+instead; see
 [carpet bombing and prefix events](#carpet-bombing-and-prefix-events). See the
 [API reference](../../reference/api.md#fastnetmon-webhook).
 
