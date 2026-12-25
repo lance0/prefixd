@@ -154,9 +154,10 @@ export function useNow(): NowView {
   // One list, because a call-off in one answer can end an attack in the other. Kept, so that it is gone through once a second.
   const known = useMemo(() => (refusals.data ? mergeRefusals(latest, refusals.data, seenAt) : latest), [latest, refusals.data])
   // A later report that settled the attack is not among the refusals, so all reports since then must be here.
-  // What the controller holds open is not settled, whatever came later.
+  // What the controller holds open is not settled, whatever came later. An old list does not say that it still does.
   const isHeld = new Set(held)
-  const isLatest = (report: Event) => isHeld.has(report) || (read !== undefined && reportsCover(read, Date.parse(report.ingested_at)))
+  const heldIsCurrent = open.data !== undefined && !open.error && !isLate(performance.now() - open.data.receivedAt)
+  const isLatest = (report: Event) => (heldIsCurrent && isHeld.has(report)) || (read !== undefined && reportsCover(read, Date.parse(report.ingested_at)))
   const refused = refusedAttacks(known, rows, now, held).map((report) => (isLatest(report) ? report : { ...report, outcome: undefined }))
 
   const healthIsCurrent = health.data !== undefined && !health.error && !health.isStale
@@ -166,7 +167,7 @@ export function useNow(): NowView {
   const isComplete = groups.data !== undefined && !groups.isOld && !groups.data.has_more && correlation.data !== undefined && !correlation.error
     && !(needsReports && reports.error) && refused.every((report) => report.outcome !== undefined) && refusals.data !== undefined && !refusals.error && !isLate(performance.now() - refusals.data.receivedAt) && reportsCover(refusals.data, now - RECENT_REPORT_MS)
     // A standby controller does not list the open attacks that have no known answer. Only current health tells that it is none.
-    && open.data?.isAll === true && !open.error && !isLate(performance.now() - open.data.receivedAt) && healthIsCurrent && health.data?.status !== "standby"
+    && heldIsCurrent && open.data?.isAll === true && healthIsCurrent && health.data?.status !== "standby"
 
   const freshness = { page, rowsAgeMs: list.data ? performance.now() - list.data.receivedAt : null, rowsFailed: list.error !== undefined }
 

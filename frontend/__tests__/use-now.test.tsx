@@ -118,6 +118,22 @@ describe("what is going on now", () => {
     }
   })
 
+  it("does not say that an old attack still has no rule once the open attacks cannot be read again", async () => {
+    const old: Event = {
+      ...report("198.51.100.40", "guardrail_rejected"), event_timestamp: at(-7200), ingested_at: at(-7200),
+      attack: { state: "open", coverage: "none", rules_refused: 0, rules_live: 0, rules: [], closes_at: at(3600) },
+    }
+    const answer = (found: Event[]) => json({ events: found, count: found.length, next_cursor: null, has_more: false })
+    controller.route("GET", "/v1/events", ({ query }) => answer(query.has("attack") ? [old] : []))
+    const { result, handles } = show()
+    await waitFor(() => expect(result.current.refused.map(({ outcome }) => outcome)).toEqual(["guardrail_rejected"]))
+    expect(result.current.attacks).toBe("known")
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("attack") ? failure(500) : answer([])))
+    await act(() => handles.mutate()((key) => Array.isArray(key) && key[1] === "held"))
+    await waitFor(() => expect(result.current.attacks).toBe("unknown"))
+    expect(result.current.refused.map(({ outcome }) => outcome)).toEqual([undefined])
+  })
+
   it("does not call the list complete when the latest reports or the settings cannot be read again", async () => {
     groups = [group("198.51.100.40")]
     events = [report("198.51.100.40", "awaiting_corroboration")]
