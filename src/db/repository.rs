@@ -624,6 +624,18 @@ impl ReadConnection {
         }
     }
 
+    /// PostgreSQL prices the correlated unban probe for every stored attack, and
+    /// compiling that plan can consume most of the statement budget. Never alter
+    /// the pool session: the setting ends with the bounded read transaction.
+    async fn without_jit(&mut self) -> Result<()> {
+        if matches!(self, Self::ReadOnly(..)) {
+            sqlx::query("SET LOCAL jit = off")
+                .execute(&mut **self)
+                .await?;
+        }
+        Ok(())
+    }
+
     fn statement_error(cutoff: Option<Instant>, error: sqlx::Error) -> PrefixdError {
         // An administrator can also cancel a query with 57014. A cancellation
         // before our limit could have fired is not a deadline cut.
@@ -2654,6 +2666,8 @@ impl RepositoryTrait for Repository {
         let pop = terms.ends.pop.as_str();
         let (mut tx, now, selection) = loop {
             let mut tx = db.write_transaction(5000, 5000).await?;
+            // As in `ReadConnection::without_jit`; it ends with the transaction.
+            sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
             Self::lock_unban_replay(
                 &mut tx,
                 pop,
@@ -3428,6 +3442,7 @@ impl RepositoryTrait for Repository {
         }
         self.read_phase("attacks", async |db| {
             let mut connection = db.bounded_read_connection().await?;
+            connection.without_jit().await?;
             let query = match scope {
                 AttackScope::OpenAfter(time) => sqlx::query_as(attacks!(
                     "NULL::timestamptz AS ended_at, NULL AS ended_by",
@@ -3551,6 +3566,7 @@ impl RepositoryTrait for Repository {
         }
         self.read_phase("lost_rules", async |db| {
             let mut connection = db.bounded_read_connection().await?;
+            connection.without_jit().await?;
             let rows: Vec<Row> = sqlx::query_as(concat!(
                 "SELECT e.event_id AS attack_event_id, e.source AS attack_source,
                         e.vector AS attack_vector, e.ingested_at AS opened_at,
