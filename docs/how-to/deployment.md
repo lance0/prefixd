@@ -480,7 +480,7 @@ through nginx at `http://localhost` (port 80).
 prefixd accepts signals five ways:
 
 1. **Generic API** (`POST /v1/events`, or `POST /v1/events/batch`) — any detector that can POST JSON
-2. **Alertmanager webhook** (`POST /v1/signals/alertmanager`) — native Alertmanager v4 or Grafana alerting v1 payload
+2. **Alertmanager webhook** (`POST /v1/signals/alertmanager`) — native Alertmanager v4 payload
 3. **FastNetMon webhook** (`POST /v1/signals/fastnetmon`) — native FastNetMon JSON payload
 4. **Named webhook adapters** (`POST /v1/signals/webhook/{name}`) — arbitrary JSON mapped by a `webhook_adapters` entry in `correlation.yaml`; see [generic webhooks](detectors/generic-webhook.md)
 5. **Corroborating signals** (`POST /v1/signals/corroborator`) — sources without a victim IP that only corroborate open signal groups; see [corroborating signals](detectors/corroborating-signals.md)
@@ -522,8 +522,10 @@ labels. Grouping by both attack labels with short `group_wait` and
 `group_interval` stops Alertmanager's defaults (30 seconds and 5 minutes) from
 holding back another victim's alert for up to five minutes.
 
-Grafana's webhook contact point sends the same alert fields with version `"1"`;
-the endpoint accepts version `"1"` as well as Alertmanager's `"4"`.
+The endpoint accepts Alertmanager's version `"4"` only. It refuses the payload
+of Grafana's webhook contact point, which has version `"1"`, with `400`: when a
+Grafana alert resolves, its start time usually changes, so the end would not
+match the attack.
 
 The adapter maps Alertmanager fields to prefixd events:
 

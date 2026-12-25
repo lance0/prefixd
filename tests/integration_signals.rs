@@ -462,38 +462,20 @@ async fn resolve_ends_stored_firing(kept: Option<(&str, &str)>) {
 }
 
 /// Grafana's webhook contact point sends Alertmanager's alert fields with
-/// version "1". The fields the adapter reads have the same meaning, so both
-/// versions are accepted.
+/// version "1", but its resolved alerts usually carry another `startsAt`. A
+/// firing that is accepted could then keep its rule after the end, so the
+/// payload is refused before anything is stored.
 #[tokio::test]
-async fn alertmanager_accepts_grafana_webhook_version_one() {
+async fn alertmanager_refuses_grafana_webhook_version_one() {
     let speaker = Arc::new(MockAnnouncer::new());
     let (app, repo) = router_for(Vec::new(), speaker, None).await;
     let mut payload = alertmanager_payload(&[alert("grafana-v1", "firing")]);
     payload["version"] = json!("1");
-    payload["groupKey"] = json!("grafana-group");
-    payload["title"] = json!("[FIRING:1]");
-    payload["state"] = json!("alerting");
-    payload["message"] = json!("firing");
-    payload["truncatedAlerts"] = json!(0);
-    payload["orgId"] = json!(1);
 
     let (status, json) = post_json(&app, "/v1/signals/alertmanager", &payload).await;
-    assert_eq!(status, StatusCode::OK, "{json}");
-    assert_eq!(json["processed"], 1, "{json}");
-    assert_eq!(json["failed"], 0, "{json}");
-    assert_eq!(json["results"][0]["status"], "accepted", "{json}");
-    let events = repo
-        .list_events(&ListParams {
-            limit: 100,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    assert_eq!(events.len(), 1);
-    assert_eq!(
-        events[0].external_event_id.as_deref(),
-        Some("grafana-v1:2026-01-16T14:00:00.000000000Z")
-    );
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    let events = repo.list_events(&ListParams::default()).await.unwrap();
+    assert!(events.is_empty());
 }
 
 /// Alertmanager keeps its 200 envelope: a validation failure carries

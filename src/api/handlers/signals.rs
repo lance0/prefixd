@@ -219,11 +219,11 @@ pub async fn get_signal_group(
 // Alertmanager webhook adapter
 // ==========================================================================
 
-/// Alertmanager v4 or Grafana alerting v1 webhook payload.
+/// Alertmanager v4 webhook payload.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertmanagerWebhookPayload {
-    /// Payload version: "4" from Alertmanager or "1" from Grafana alerting
+    /// Payload version (expected "4")
     pub version: String,
     /// Group status (firing, resolved)
     #[serde(default)]
@@ -347,7 +347,7 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     annotations.get(key).and_then(|v| v.parse::<i64>().ok())
 }
 
-/// Ingest alerts from an Alertmanager v4 or Grafana alerting v1 webhook
+/// Ingest alerts from Alertmanager v4 webhook
 #[utoipa::path(
     post,
     path = "/v1/signals/alertmanager",
@@ -356,7 +356,7 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     responses(
         (status = 200, description = "Alerts processed. An alert without labels.victim_ip or labels.vector is an error item with code validation_failed and creates no event or rule. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
         (status = 503, description = "At least one alert needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Before the handler runs, the answer is an `ErrorResponse`.", body = AlertmanagerWebhookResponse),
-        (status = 400, description = "Malformed payload or unsupported version (expected '4' or '1')"),
+        (status = 400, description = "Malformed payload or unsupported version (expected '4')"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `alertmanager`"),
     )
@@ -388,11 +388,12 @@ async fn ingest_alertmanager_inner(
     let payload: AlertmanagerWebhookPayload =
         crate::api::error::decode_value(&raw).map_err(malformed)?;
 
-    // Alertmanager sends version "4"; Grafana's webhook contact point sends
-    // the same alert fields with version "1".
-    if payload.version != "4" && payload.version != "1" {
+    // Grafana's webhook contact point sends the same fields with version "1",
+    // but its resolved alerts usually carry another `startsAt`, so the end
+    // would not match the attack it ends.
+    if payload.version != "4" {
         return Err(AppError(PrefixdError::InvalidRequest(
-            "unsupported Alertmanager webhook version, expected '4' or '1'".into(),
+            "unsupported Alertmanager webhook version, expected '4'".into(),
         )));
     }
 

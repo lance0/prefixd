@@ -3283,7 +3283,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 ```
 
-Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config) or a [Grafana alerting webhook payload](https://grafana.com/docs/grafana/latest/alerting/configure-notifications/manage-contact-points/integrations/webhook-notifier/) with version `"1"`. The fields read by the adapter have the same meaning in both formats. Each alert in the `alerts[]` array is processed independently.
+Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Any other version, including the `"1"` of Grafana's webhook contact point, is refused with `400`. Each alert in the `alerts[]` array is processed independently.
 
 **Request:**
 
