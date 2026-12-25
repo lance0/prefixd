@@ -24,8 +24,9 @@ the documented cleanup deletes all of it after seven days.
   needs it.
 - **The customer at the first report.** `events.customer_id` is set for every ban
   before the pause check and before any refusal. A resend or a later change of the
-  inventory does not move an old attack to a new customer. The audit entry of a
-  refused report names the customer too.
+  inventory does not move an old attack to a new customer. A report that first waits
+  for a withdrawal takes the customer from the inventory that decides it. The audit
+  entry of a refused report names the customer too.
 - **The kind of what was sent.** For a report that passes the test, the native
   FastNetMon endpoint reads the outgoing protocol counters. All other reports,
   including mixed outgoing ones that can get a rule, keep the incoming counters.

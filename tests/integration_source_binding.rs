@@ -3713,6 +3713,43 @@ async fn alertmanager_shares_one_withdrawal_wait() {
     shared_withdrawal_wait("/v1/signals/alertmanager").await;
 }
 
+/// A new report that waits for a withdrawal is decided under the inventory of
+/// its last look, so its customer comes from there too, also when it is gone.
+#[tokio::test(start_paused = true)]
+async fn customer_follows_the_inventory_that_decided_after_a_withdrawal_wait() {
+    let (f, _) = failing_fixture("customer-wait").await;
+    let token = bearer(&f.repo.mint_token_for_test(
+        "wait",
+        TokenScope::Ingest,
+        Some("alertmanager"),
+    ));
+    let auth = Some(("authorization", token.as_str()));
+    let victim = "203.0.113.84";
+    let ban = |id: &str| with_vector(event("alertmanager", victim, id), "syn_flood");
+    let (status, _) = send(&f.app, "/v1/events", auth, &ban("seed")).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let remove = with_vector(unban("alertmanager", victim, "remove"), "syn_flood");
+    let (status, _) = send(&f.app, "/v1/events", auth, &remove).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // The pause ends the wait and stores the report.
+    let report = ban("waiting");
+    let ((status, body), ()) = tokio::join!(send(&f.app, "/v1/events", auth, &report), async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        *f.state.inventory.write().await = Inventory::new(vec![]);
+        f.repo
+            .set_automation(&f.state.settings.pop, true, "admin", Some("test"), None)
+            .await
+            .unwrap();
+    });
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "paused", "{body}");
+    let stored = f
+        .repo
+        .find_ban_event_by_external_id("alertmanager", "waiting");
+    assert_eq!(stored.await.unwrap().unwrap().customer_id, None);
+}
+
 // A failed withdrawal keeps the next episode retryable across every ban adapter.
 async fn pending_ban_route_recovers(route: &str) {
     use std::sync::atomic::Ordering::SeqCst;

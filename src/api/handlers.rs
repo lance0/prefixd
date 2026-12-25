@@ -2812,8 +2812,12 @@ async fn admit_ban(
         &destination,
         &event.victim_ip,
     );
-    if !retry && let Ok((Some(context), _)) = &owner {
-        event.customer_id = Some(context.customer_id.clone());
+    if !retry {
+        // Overwrites an earlier look at this report before a withdrawal wait.
+        event.customer_id = match &owner {
+            Ok((Some(context), _)) => Some(context.customer_id.clone()),
+            _ => None,
+        };
         if let Some(refused) = &mut trace.event {
             refused.customer_id = event.customer_id.clone();
         }
