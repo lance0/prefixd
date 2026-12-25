@@ -72,6 +72,12 @@ class PostgresCompose(unittest.TestCase):
             )
         self.addCleanup(self.cleanup_project, self.root, self.env)
 
+    def use_tested_images(self):
+        # The Compose defaults of a release commit name images that are not published yet.
+        if image := os.environ.get("PREFIXD_IMAGE"):
+            self.env["PREFIXD_IMAGE"] = image
+            self.env["PREFIXD_DASHBOARD_IMAGE"] = "ghcr.io/lance0/prefixd-dashboard:0.30.0"
+
     def cleanup_project(self, root, env):
         project = env["COMPOSE_PROJECT_NAME"]
 
@@ -250,6 +256,7 @@ class PostgresCompose(unittest.TestCase):
                     timeout=60,
                 )
                 self.assertEqual(self.dotenv.read_bytes(), before)
+                self.use_tested_images()
                 self.compose("up", "-d")
                 self.healthy("postgres")
                 self.assertEqual(self.identity(16), old)
@@ -309,6 +316,7 @@ class PostgresCompose(unittest.TestCase):
                 old = self.seed(16)
                 previous = self.compose("ps", "-q", "postgres").stdout
                 shutil.copy(ROOT / base.name, base)
+                self.use_tested_images()
                 self.compose("up", "-d")
                 self.healthy(f"prefixd-{profile}")
                 self.assertNotEqual(self.compose("ps", "-q", "postgres").stdout, previous)
@@ -335,8 +343,7 @@ class PostgresCompose(unittest.TestCase):
     def controller_move(self, *, leased):
         self.project()
         controller = "prefixd-rustbgpd"
-        if image := os.environ.get("PREFIXD_IMAGE"):
-            self.env["PREFIXD_IMAGE"] = image
+        self.use_tested_images()
         # Keep the lease alive through the drill without changing shipped defaults.
         config = self.root / "test.yaml"
         settings = (
@@ -499,6 +506,7 @@ class PostgresCompose(unittest.TestCase):
 
     def test_move_then_go_back(self):
         self.project()
+        self.use_tested_images()
         self.compose("up", "-d", "--wait", "--no-build", "prefixd-rustbgpd")
         old = self.seed(16)
         guide(
@@ -519,6 +527,7 @@ class PostgresCompose(unittest.TestCase):
 
     def test_interrupted_restore(self):
         self.project()
+        self.use_tested_images()
         self.compose("up", "-d", "--wait", "--no-build", "prefixd-rustbgpd")
         old = self.seed(16)
         guide(self.root, self.env, "rustbgpd", BEFORE, SELECT)
