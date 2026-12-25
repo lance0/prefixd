@@ -364,6 +364,12 @@ pub(crate) struct TaggedKeys {
     keys: Vec<String>,
 }
 
+impl TaggedKeys {
+    pub(crate) fn has_key(&self, name: &str) -> bool {
+        self.keys.iter().any(|key| key == name)
+    }
+}
+
 impl<'de> serde::Deserialize<'de> for TaggedKeys {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visitor;
