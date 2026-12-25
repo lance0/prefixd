@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react"
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react"
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import OutgoingAttacksPage from "@/app/(dashboard)/outgoing-attacks/page"
 import { TimeZoneProvider, TIME_ZONE_STORAGE_KEY } from "@/components/time-zone-provider"
@@ -97,6 +97,19 @@ describe("the list of outgoing attacks", () => {
     await waitFor(() => expect(itemIds()).toEqual(["203.0.113.77 cust_second"]))
   })
 
+  it("names an entry with its customer and attacks, as one address can have two", async () => {
+    open()
+    expect(await screen.findByRole("button", { name: "203.0.113.10, Example Customer, 5 attacks on 3 days" })).toBe(itemButton("203.0.113.10 cust_example"))
+    expect(screen.getByRole("button", { name: "203.0.113.10, cust_gone, 1 attack" })).toBe(itemButton("203.0.113.10 cust_gone"))
+    expect(screen.getByRole("button", { name: "203.0.113.201, No customer recorded, 1 attack" })).toBe(itemButton("203.0.113.201"))
+  })
+
+  it("names both years of a period that crosses the new year", async () => {
+    serve(outgoing(senders, { start: "2026-12-05T08:00:00Z", end: "2027-01-04T08:00:00Z" }))
+    open()
+    expect(await screen.findByText(/^05 Dec 2026 to 04 Jan 2027 \(UTC\)\./)).toBeVisible()
+  })
+
   it("shows a long list in parts", async () => {
     serve(outgoing(Array.from({ length: 101 }, (_, index) => sender(`198.51.100.${index}`, [later]))))
     open()
@@ -128,6 +141,13 @@ describe("a list that could not be read", () => {
     serve(outgoing(senders))
     fireEvent.click(screen.getByRole("button", { name: "Retry" }))
     await waitFor(() => expect(itemIds()).toHaveLength(5))
+  })
+
+  it("does not advise a shorter period when there is none", async () => {
+    controller.route("GET", PATH, () => json({ code: "storage_unavailable", error: "storage unavailable" }, 503))
+    open("/outgoing-attacks?since=7d")
+    expect(await screen.findByRole("alert")).toHaveTextContent("The controller is busy, or this period takes too long to read. Try again.")
+    expect(screen.queryByText(/shorter/)).not.toBeInTheDocument()
   })
 
   it("keeps what was read, and says from when it is", async () => {
@@ -204,6 +224,38 @@ describe("what is passed on", () => {
     expect(text).not.toMatch(FOREIGN)
     expect(dialog.getByRole("button", { name: "Copy" })).toBeVisible()
     expect(dialog.getByRole("button", { name: "Download .txt" })).toBeVisible()
+  })
+
+  it.each([
+    ["drops the entry", () => outgoing([senders[1]]), "Close details"],
+    ["turns partial", () => outgoing(senders, { complete: false }), "Close details"],
+    ["still has the entry", () => outgoing(senders, { end: "2026-12-25T08:01:00Z" }), "Text for the customer"],
+  ])("keeps the text open when the list that is read again %s, and gives the focus to what is there", async (_name, next, target) => {
+    const { mutate } = open()
+    const button = (await openEntry("203.0.113.10 cust_example")).getByRole("button", { name: "Text for the customer" })
+    button.focus()
+    fireEvent.click(button)
+    const pre = () => screen.getByLabelText("Text for the customer", { selector: "pre" })
+    await screen.findByRole("dialog", { name: "Text for the customer" })
+    const before = pre().textContent
+    serve(next())
+    await act(() => mutate()((key) => Array.isArray(key) && key[0] === "outgoing-attacks"))
+    if (target === "Close details") await waitFor(() => expect(button.isConnected && !(button as HTMLButtonElement).disabled).toBe(false))
+    expect(pre().textContent).toBe(before)
+    fireEvent.keyDown(pre(), { key: "Escape" })
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    await waitFor(() => expect(within(details()).getByRole("button", { name: target })).toHaveFocus())
+  })
+
+  it.each(["/outgoing-attacks?since=7d&id=203.0.113.10+cust_example", "/outgoing-attacks?id=203.0.113.77+cust_second"])("does not keep the text at %s", async (url) => {
+    open()
+    fireEvent.click((await openEntry("203.0.113.10 cust_example")).getByRole("button", { name: "Text for the customer" }))
+    await screen.findByRole("dialog")
+    act(() => window.history.pushState(null, "", url))
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
+    act(() => window.history.pushState(null, "", "/outgoing-attacks?id=203.0.113.10+cust_example"))
+    await waitFor(() => expect(details()).toHaveTextContent("5 attacks on 3 days"))
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument()
   })
 
   it("gives a CSV about this address only", async () => {

@@ -1,8 +1,8 @@
 "use client"
 
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { Download, MessageSquareText } from "lucide-react"
-import { elementOf, Heading, PanelFrame, Several, Statement, UnloadedPanel, WithDetails, type PanelProps } from "@/components/dashboard/details"
+import { detailsOrTitle, elementOf, Heading, PanelFrame, Several, Statement, UnloadedPanel, WithDetails, type PanelProps } from "@/components/dashboard/details"
 import { AddressLinks } from "@/components/dashboard/event-detail-panel"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
 import { Filters, ItemRow, Name, Refusal, SelectFilter, type Option } from "@/components/dashboard/list"
@@ -37,12 +37,14 @@ const several = (count: number, one: string) => `${number(count)} ${count === 1 
 /** An address that moved has an entry for each customer. */
 const idOf = ({ address, customer_id: customer }: AttackSender) => (customer === null ? address : `${address} ${customer}`)
 const customerOf = ({ customer_name: name, customer_id: id }: AttackSender) => name ?? id ?? "No customer recorded"
+const attacksOf = ({ attack_count: count, day_count: days }: AttackSender) => `${several(count, "attack")}${count === 1 ? "" : ` on ${several(days, "day")}`}`
+const fileOf = ({ address }: AttackSender) => `outgoing-${address.replaceAll(/[/:]/g, "-")}`
 const isNetwork = ({ address }: AttackSender) => address.includes("/")
 
-function failure(error: Error): string {
+function failure(error: Error, canBeShorter: boolean): string {
   if (apiErrorStatus(error) === 404) return "This controller is older than the dashboard and does not have this list. Upgrade the controller to see it."
 
-  if (apiErrorCode(error) === "storage_unavailable") return "The controller is busy, or this period takes too long to read. Try again, or choose a shorter period."
+  if (apiErrorCode(error) === "storage_unavailable") return `The controller is busy, or this period takes too long to read. Try again${canBeShorter ? ", or choose a shorter period" : ""}.`
 
   return apiErrorMessage(error)
 }
@@ -53,15 +55,33 @@ export function OutgoingAttacks() {
   const { data, error, isOld, mutate } = useOutgoingReport(refusal === null ? Number.parseInt(since, 10) : null)
   const retry = () => { void mutate() }
   const sender = data?.senders.find((entry) => idOf(entry) === selected)
+  /** Of one entry, as it was when it was asked for. It stays when the list is read again, also without that entry. */
+  const [text, setText] = useState<{ of: string; words: string; file: string } | null>(null)
+  const opener = useRef<HTMLButtonElement>(null)
+  const place = `${since} ${selected}`
+
+  if (text !== null && text.of !== place) setText(null)
   const shorter = since === "7d" ? "The API can read a shorter period." : "Choose a shorter period."
 
   return (
     <WithDetails
       id={selected}
       onSelect={select}
-      panel={selected === null || refusal !== null ? null : (props) => (data && sender ? <SenderPanel key={selected} {...props} sender={sender} report={data} shorter={shorter} /> : (
-        <UnloadedPanel {...props} name="entry" id={selected} isMissing={data !== undefined} missing={data?.complete === false ? "The list is partial, so it can be missing here." : "No attack of it is stored for this period."} error={data ? undefined : error} onRetry={retry} />
-      ))}
+      panel={selected === null || refusal !== null ? null : (props) => (
+        <>
+          {data && sender ? (
+            <SenderPanel
+              key={selected} {...props} sender={sender} report={data} shorter={shorter}
+              onText={(button) => { opener.current = button; setText({ of: place, words: customerText(sender, data), file: `${fileOf(sender)}.txt` }) }}
+            />
+          ) : <UnloadedPanel {...props} name="entry" id={selected} isMissing={data !== undefined} missing={data?.complete === false ? "The list is partial, so it can be missing here." : "No attack of it is stored for this period."} error={data ? undefined : error} onRetry={retry} />}
+          <IncidentReportDialog
+            markdown={text?.words ?? null} filename={text?.file ?? ".txt"} open={text !== null} onOpenChange={(open) => { if (!open) setText(null) }}
+            title="Text for the customer" description="prefixd sends nothing. Copy the text, change what you like and send it yourself."
+            finalFocus={() => (opener.current?.isConnected && !opener.current.disabled ? opener.current : detailsOrTitle())}
+          />
+        </>
+      )}
     >
       <PageHeader title="Outgoing attacks" note="Addresses in your network that sent attacks. They got no rule." />
       <Filters onClear={null}>
@@ -86,18 +106,19 @@ export function OutgoingAttacks() {
               ) : <Senders key={since} senders={data.senders} selected={selected} onSelect={select} />}
               <p className="border-t px-4 py-3 text-pretty text-muted-foreground">{periodWords(data)} Counted from the reports that are still stored.</p>
             </>
-          ) : error ? <ErrorState title="The outgoing attacks could not be loaded" detail={failure(error)} onRetry={retry} />
+          ) : error ? <ErrorState title="The outgoing attacks could not be loaded" detail={failure(error, since !== "7d")} onRetry={retry} />
             : <LoadingRows label="Loading the outgoing attacks" rows={5} />}
       </Card>
     </WithDetails>
   )
 }
 
-/** "25 Nov to 25 Dec 2026 (UTC)." */
+/** "25 Nov to 25 Dec 2026 (UTC).", with both years when they differ. */
 function periodWords({ start, end }: Period): string {
   const day = (time: string) => formatTimestampTick(time, "UTC", true).slice(0, 6)
+  const [from, to] = [start, end].map((time) => new Date(time).getUTCFullYear())
 
-  return `${day(start)} to ${day(end)} ${new Date(end).getUTCFullYear()} (UTC).`
+  return `${day(start)}${from === to ? "" : ` ${from}`} to ${day(end)} ${to} (UTC).`
 }
 
 function Senders({ senders, selected, onSelect }: { senders: AttackSender[]; selected: string | null; onSelect: (id: string) => void }) {
@@ -118,7 +139,7 @@ function Senders({ senders, selected, onSelect }: { senders: AttackSender[]; sel
           return (
             <ItemRow
               key={idOf(sender)} id={idOf(sender)} columns={COLUMNS} isSelected={idOf(sender) === selected} onSelect={onSelect}
-              name={<Address className="wrap-anywhere">{sender.address}</Address>}
+              name={<><Address className="wrap-anywhere">{sender.address}</Address><span className="sr-only">, {customerOf(sender)}, {attacksOf(sender)}</span></>}
               below={<span className="min-w-0 @2xl:hidden">{customer}<Name>{customerOf(sender)}</Name></span>}
             >
               <span className={cn("min-w-0 @max-2xl:hidden", muted)}>{customer}<Name>{customerOf(sender)}</Name></span>
@@ -161,26 +182,19 @@ function Moved({ sender }: { sender: AttackSender }) {
   return <p className="text-pretty wrap-anywhere">{sender.customer_id === null ? "No customer was recorded." : `Recorded for ${customerOf(sender)}.`} Today this {isNetwork(sender) ? "network" : "address"} belongs to {today?.name ?? "no customer"}.</p>
 }
 
-function SenderPanel({ sender, report, shorter, ...props }: PanelProps & { sender: AttackSender; report: OutgoingReportResponse; shorter: string }) {
+function SenderPanel({ sender, report, shorter, onText, ...props }: PanelProps & { sender: AttackSender; report: OutgoingReportResponse; shorter: string; onText: (button: HTMLButtonElement) => void }) {
   const { formatTime } = useTimeFormat()
-  /** As it was when it was asked for, also when the list is read again. */
-  const [text, setText] = useState<string | null>(null)
-  const { address, attack_count: count, day_count: days, attacks } = sender
-  const file = `outgoing-${address.replaceAll(/[/:]/g, "-")}`
+  const { address, attacks } = sender
 
   return (
     <PanelFrame
       {...props}
       title={address}
-      note={`${customerOf(sender)} · ${several(count, "attack")}${count === 1 ? "" : ` on ${several(days, "day")}`}`}
+      note={`${customerOf(sender)} · ${attacksOf(sender)}`}
       actions={(
         <>
-          {isNetwork(sender) ? null : <Button variant="outline" size="sm" disabled={!report.complete} onClick={() => setText(customerText(sender, report))}><MessageSquareText aria-hidden="true" />Text for the customer</Button>}
-          <Button variant="outline" size="sm" disabled={!report.complete} onClick={() => downloadCsv(`${file}.csv`, SENT_CSV, sentCsvRows(sender, report))}><Download aria-hidden="true" />CSV</Button>
-          <IncidentReportDialog
-            markdown={text} filename={`${file}.txt`} open={text !== null} onOpenChange={(open) => { if (!open) setText(null) }}
-            title="Text for the customer" description="prefixd sends nothing. Copy the text, change what you like and send it yourself."
-          />
+          {isNetwork(sender) ? null : <Button variant="outline" size="sm" disabled={!report.complete} onClick={({ currentTarget }) => onText(currentTarget)} className="max-md:h-auto max-md:min-h-9 max-md:max-w-full max-md:py-1 max-md:text-left max-md:whitespace-normal"><MessageSquareText aria-hidden="true" />Text for the customer</Button>}
+          <Button variant="outline" size="sm" disabled={!report.complete} onClick={() => downloadCsv(`${fileOf(sender)}.csv`, SENT_CSV, sentCsvRows(sender, report))}><Download aria-hidden="true" />CSV</Button>
         </>
       )}
     >

@@ -101,6 +101,7 @@ describe("CSV export", () => {
 
   it.each([
     "=1+1", "\t1", "\r1", "\n1", "\t=1+1", "＝1+1", "＋1", "－1", "＠SUM(A1)", " ＝1+1", ";=1+1", "a;=1+1", "a; ＝1+1", "a\n=1+1", "a\r\n=1+1", '"";=1+1',
+    'a;"=1+1', 'a;"=1+1;b', 'a; " =1+1', 'a;"\t=1+1', 'a;"\t1', 'a\n"=1+1', 'a\r\n""=1+1', "a;\t1", "a;\t=1+1", "a\n\t1", "a\r\n\t=1+1", 'a;"＝1+1', "a;\n=1+1",
   ])("keeps %j text, also where a semicolon separates the cells", async (value) => {
     const getContent = mockCsvEnvironment()
     const { downloadCsv } = await import("@/lib/csv")
@@ -113,6 +114,33 @@ describe("CSV export", () => {
       expect(read.length).toBeGreaterThan(1)
       for (const cell of read) expect(cell).not.toMatch(/^(?:[\t\r\n]|\s*[=+\-@＝＋－＠])/)
     }
+  })
+
+  it.each(["a; b", "a;\n1", "a;\r\n1", "a;  1", 'a; "b"', "a = 1; b = 2", "2001:db8::1", "a-b;c+d"])("leaves %j as it is", async (value) => {
+    const getContent = mockCsvEnvironment()
+    const { downloadCsv } = await import("@/lib/csv")
+
+    downloadCsv("test.csv", ["name"], [[value]])
+
+    expect(await getContent()).toBe(`"name"\n"${value.replaceAll('"', '""')}"`)
+  })
+
+  it("puts the apostrophe right behind the separator", async () => {
+    const getContent = mockCsvEnvironment()
+    const { downloadCsv } = await import("@/lib/csv")
+
+    downloadCsv("test.csv", ["name"], [['a;"=1+1'], ["a;\t=1+1"]])
+
+    expect(await getContent()).toBe('"name"\n"a;\'""=1+1"\n"a;\'\t=1+1"')
+  })
+
+  // A pattern that goes back over the run for each of its characters needs minutes for this.
+  it.each([" ", "\n", ";", '"', "\t", "; "])("reads a long run of %j once", async (one) => {
+    mockCsvEnvironment()
+    const { downloadCsv } = await import("@/lib/csv")
+
+    downloadCsv("test.csv", ["name"], [[`a;${one.repeat(300_000)}b`]])
+    expect(URL.createObjectURL).toHaveBeenCalledOnce()
   })
 
   it("handles null/undefined fields gracefully", async () => {

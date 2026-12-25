@@ -8,7 +8,7 @@ import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { pagesFor, placeOf } from "@/lib/navigation"
 import { cn } from "@/lib/utils"
 
-/** Four tabs need more than a phone, and more of them a wide window. */
+/** Three tabs need more than a small phone, and more than four a wide window. */
 const AS_SELECT = {
   phone: { nav: "max-sm:border-0", tabs: "max-sm:hidden", select: "sm:hidden" },
   narrow: { nav: "max-lg:border-0", tabs: "max-lg:hidden", select: "lg:hidden" },
@@ -22,7 +22,7 @@ export function SectionNav() {
 
   if (section.pages.length === 1) return null
   const pages = pagesFor(section.pages, permissions)
-  const asSelect = pages.length > 4 ? AS_SELECT.narrow : pages.length > 3 ? AS_SELECT.phone : null
+  const asSelect = pages.length > 4 ? AS_SELECT.narrow : pages.length > 2 ? AS_SELECT.phone : null
 
   return (
     <nav aria-label={section.label} className={cn("border-b px-4 lg:px-6", asSelect?.nav)}>

@@ -37,7 +37,7 @@ try {
   await page.getByRole("heading", { level: 1, name: "Outgoing attacks" }).waitFor()
   await itemOf(page, ADDRESS).getByText("2 attacks on 2 days").waitFor()
   await itemOf(page, OTHER).getByText("No customer recorded").filter({ visible: true }).waitFor()
-  assert.deepEqual(await page.locator("[data-item]").allTextContents(), [ADDRESS, OTHER], "the order of the controller")
+  assert.deepEqual(await page.locator("[data-item]").allTextContents(), [`${ADDRESS}, Example Customer, 2 attacks on 2 days`, `${OTHER}, No customer recorded, 1 attack`], "the order of the controller")
 
   await page.keyboard.press("j")
   const details = page.getByRole("complementary", { name: "Details" })
@@ -74,6 +74,22 @@ try {
   await itemOf(phone, OTHER).getByRole("button").click()
   await phone.getByRole("dialog").getByText("Times in UTC").waitFor()
   assert(await fits(), "the details must not scroll sideways")
+
+  // The dialog stands above the sheet: Escape closes only the dialog.
+  const opener = phone.getByRole("button", { name: "Text for the customer" })
+  await opener.click()
+  const above = phone.getByRole("dialog", { name: "Text for the customer" })
+  await above.waitFor()
+  await phone.keyboard.press("Escape")
+  await above.waitFor({ state: "hidden" })
+  await opener.and(focused(phone)).waitFor()
+
+  await phone.setViewportSize({ width: 320, height: 844 })
+  await phone.evaluate(() => { document.documentElement.style.fontSize = "200%" })
+  const reach = await opener.evaluate((element) => element.getBoundingClientRect().right - (element.parentElement ?? element).getBoundingClientRect().right)
+  assert(reach <= 1, "the button must stay in the details with text at 200%")
+  await phone.goto(`${origin}/outgoing-attacks`)
+  await phone.getByRole("combobox", { name: "History" }).waitFor()
 } finally {
   await browser.close()
 }

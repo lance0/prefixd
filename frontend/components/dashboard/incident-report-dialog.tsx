@@ -22,6 +22,8 @@ interface IncidentReportDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   loading?: boolean
+  /** Where the focus goes back to. Without it, to what opened the dialog. */
+  finalFocus?: () => HTMLElement | null
 }
 
 /** A text to pass on: the incident report, or another one. */
@@ -33,6 +35,7 @@ export function IncidentReportDialog({
   open,
   onOpenChange,
   loading,
+  finalFocus,
 }: IncidentReportDialogProps) {
   const [copied, setCopied] = useState(false)
   const ending = filename.slice(filename.lastIndexOf("."))
@@ -65,7 +68,7 @@ export function IncidentReportDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-2xl">
+      <DialogContent className="max-w-2xl" finalFocus={finalFocus}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
