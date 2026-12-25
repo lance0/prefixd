@@ -7005,9 +7005,21 @@ The report includes a summary, chronological timeline, host events with peak
 traffic when applicable, mitigation matches/actions/expiry/durations, and audit
 trail. It identifies saved intent and leaves router enforcement unobserved.
 
-The report selects the newest 100 mitigations for the exact stored target. An undecodable mitigation
-within that selection returns `500` rather than a successful report missing that
-row. Mitigations for other targets or outside that limit do not affect the selection.
+The report selects the newest 100 mitigations and, for a host report, the newest
+1,000 events for the exact stored target. It selects up to the newest 1,000
+audit entries whose target is one of those mitigations or events, filtered in
+SQL before the limit is applied, so newer audit rows for other targets do not
+hide this incident's trail. When any of these limits cuts the selection short,
+the report states the limit and that older rows are omitted. An undecodable
+mitigation within the mitigation selection returns `500` rather than a
+successful report missing that row. Mitigations for other targets or outside
+that limit do not affect the selection.
+
+The report requires only authentication and stays available to every role.
+Operator and Admin reports include audit actors and withdrawal reasons. Below
+Operator, audit actors are omitted from the timeline and audit trail, and
+withdrawal reasons are omitted from the timeline; audit timestamps, actions and
+targets remain.
 
 **Response:** `200 OK` with `Content-Type: text/markdown`
 

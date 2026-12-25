@@ -222,6 +222,8 @@ pub struct AuditListParams {
     pub target_type: Option<String>,
     /// Exact case-sensitive target identifier.
     pub target_id: Option<String>,
+    /// Exact case-sensitive `(target_type, target_id)` pairs; empty matches every target.
+    pub targets: Vec<(String, String)>,
 }
 
 /// Stable continuation position for public mitigation listings.

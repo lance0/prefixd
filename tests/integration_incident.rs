@@ -4,13 +4,19 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
+use jiff::{SignedDuration, Timestamp};
 use prefixd::{
     AppState,
     api::create_test_router,
+    auth::create_auth_layer,
     bgp::MockAnnouncer,
     config::{Asset, AuthMode, Customer, Inventory, Service},
     db::{MockRepository, Repository, RepositoryTrait},
-    domain::{ActionParams, ActionType, AttackVector, MatchCriteria, Mitigation, MitigationIntent},
+    domain::{
+        ActionParams, ActionType, AttackVector, MatchCriteria, Mitigation, MitigationIntent,
+        MitigationStatus, OperatorRole,
+    },
+    observability::{ActorType, AuditEntry},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -86,10 +92,18 @@ fn owned_mitigation(
     )
 }
 
-async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Value, String) {
+async fn get_with_cookie(
+    app: &axum::Router,
+    uri: &str,
+    cookie: Option<&str>,
+) -> (StatusCode, Value, String) {
+    let mut builder = Request::get(uri);
+    if let Some(cookie) = cookie {
+        builder = builder.header("cookie", cookie);
+    }
     let response = app
         .clone()
-        .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+        .oneshot(builder.body(Body::empty()).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -99,6 +113,10 @@ async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Value, String) {
     let text = String::from_utf8_lossy(&bytes).into_owned();
     let json = serde_json::from_str(&text).unwrap_or(Value::Null);
     (status, json, text)
+}
+
+async fn get(app: &axum::Router, uri: &str) -> (StatusCode, Value, String) {
+    get_with_cookie(app, uri, None).await
 }
 
 fn source_only_mitigation() -> Mitigation {
@@ -397,4 +415,296 @@ async fn incident_report_storage_failure_is_redacted() {
     );
     assert!(!text.contains("incident-canary-secret"), "{text}");
     assert!(!text.contains("postgres"), "{text}");
+}
+
+fn dated_mitigation(victim: &str, created: Timestamp) -> Mitigation {
+    let mut mitigation = owned_mitigation(victim, None, None);
+    mitigation.activate();
+    mitigation.created_at = created;
+    mitigation.updated_at = created;
+    mitigation.expires_at = created + SignedDuration::from_secs(600);
+    mitigation
+}
+
+fn audit_entry(
+    actor: &str,
+    action: &str,
+    mitigation_id: Uuid,
+    timestamp: Timestamp,
+    reason: &str,
+) -> AuditEntry {
+    let mut entry = AuditEntry::new(
+        ActorType::Operator,
+        Some(actor.into()),
+        action,
+        Some("mitigation"),
+        Some(mitigation_id.to_string()),
+        json!({"victim_ip": "203.0.113.10", "reason": reason}),
+    );
+    entry.timestamp = timestamp;
+    entry
+}
+
+async fn insert_bulk_audit(
+    pool: &sqlx::PgPool,
+    start: Timestamp,
+    actor: &str,
+    target_id: Option<Uuid>,
+    rows: i32,
+) {
+    sqlx::query(
+        "INSERT INTO audit_log
+             (audit_id, timestamp, schema_version, actor_type, actor_id, action, target_type, target_id, details_json)
+         SELECT gen_random_uuid(), $1::timestamptz + (g || ' milliseconds')::interval, 1,
+                'operator', $2, 'create', 'mitigation',
+                COALESCE($3::text, gen_random_uuid()::text),
+                '{\"victim_ip\":\"198.51.100.1\"}'::text
+         FROM generate_series(0, $4) g",
+    )
+    .bind(start.to_string())
+    .bind(actor)
+    .bind(target_id.map(|id| id.to_string()))
+    .bind(rows)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn incident_report_keeps_matching_audit_after_newer_foreign_rows_on_postgres() {
+    let ctx = common::TestContext::new().await;
+    let app = ctx.router().await;
+    let created: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+    let mitigation = dated_mitigation("203.0.113.10", created);
+    ctx.repo.insert_mitigation(&mitigation).await.unwrap();
+    ctx.repo
+        .insert_audit(&audit_entry(
+            "alice",
+            "create",
+            mitigation.mitigation_id,
+            created + SignedDuration::from_secs(1),
+            "alice: incident create",
+        ))
+        .await
+        .unwrap();
+    insert_bulk_audit(
+        &ctx.pool,
+        created + SignedDuration::from_secs(2),
+        "foreign-actor",
+        None,
+        1000,
+    )
+    .await;
+
+    let (status, _, text) = get(
+        &app,
+        &format!(
+            "/v1/reports/incident?mitigation_id={}",
+            mitigation.mitigation_id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("## Audit Trail"), "{text}");
+    assert!(text.contains("alice"), "{text}");
+    assert!(!text.contains("foreign-actor"), "{text}");
+    assert!(!text.contains("- **Limit**:"), "{text}");
+}
+
+#[tokio::test]
+async fn incident_report_states_when_audit_limit_cuts_it_short_on_postgres() {
+    let ctx = common::TestContext::new().await;
+    let app = ctx.router().await;
+    let created: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+    let mitigation = dated_mitigation("203.0.113.10", created);
+    ctx.repo.insert_mitigation(&mitigation).await.unwrap();
+    for (actor, offset) in [("oldest-actor", 0), ("newest-actor", 1000)] {
+        ctx.repo
+            .insert_audit(&audit_entry(
+                actor,
+                "create",
+                mitigation.mitigation_id,
+                created + SignedDuration::from_secs(1 + offset),
+                &format!("{actor}: reason"),
+            ))
+            .await
+            .unwrap();
+    }
+    insert_bulk_audit(
+        &ctx.pool,
+        created + SignedDuration::from_secs(2),
+        "bulk-actor",
+        Some(mitigation.mitigation_id),
+        999,
+    )
+    .await;
+
+    let (status, _, text) = get(
+        &app,
+        &format!(
+            "/v1/reports/incident?mitigation_id={}",
+            mitigation.mitigation_id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        text.contains(
+            "- **Limit**: the audit trail shows the newest 1000 matching entries; older entries are omitted."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("newest-actor"), "{text}");
+    assert!(!text.contains("oldest-actor"), "{text}");
+}
+
+#[tokio::test]
+async fn incident_report_role_matrix_limits_actor_and_reason_details() {
+    use argon2::{Argon2, PasswordHasher};
+
+    let ctx = common::TestContext::new().await;
+    let created: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+    let mut mitigation = dated_mitigation("203.0.113.10", created);
+    mitigation.status = MitigationStatus::Withdrawn;
+    mitigation.withdrawn_at = Some(created + SignedDuration::from_secs(3));
+    mitigation.reason = "alice: attack over".into();
+    ctx.repo.insert_mitigation(&mitigation).await.unwrap();
+    ctx.repo
+        .insert_audit(&audit_entry(
+            "alice",
+            "create",
+            mitigation.mitigation_id,
+            created + SignedDuration::from_secs(1),
+            "alice: created",
+        ))
+        .await
+        .unwrap();
+    ctx.repo
+        .insert_audit(&audit_entry(
+            "alice",
+            "withdraw",
+            mitigation.mitigation_id,
+            created + SignedDuration::from_secs(2),
+            "alice: attack over",
+        ))
+        .await
+        .unwrap();
+
+    let hash = Argon2::default()
+        .hash_password_with_salt(b"report-role-password", b"report-role-salt")
+        .unwrap()
+        .to_string();
+    for (username, role) in [
+        ("report-viewer", OperatorRole::Viewer),
+        ("report-operator", OperatorRole::Operator),
+        ("report-admin", OperatorRole::Admin),
+    ] {
+        ctx.repo
+            .create_operator(
+                username,
+                &hash,
+                role,
+                None,
+                &prefixd::domain::AccessWriter::LocalCli,
+            )
+            .await
+            .unwrap();
+    }
+    let mut settings = common::test_settings();
+    settings.http.auth.mode = AuthMode::Credentials;
+    let state = AppState::new(
+        settings.clone(),
+        common::test_inventory(),
+        common::test_playbooks(),
+        ctx.repo.clone(),
+        Arc::new(MockAnnouncer::new()),
+        ".".into(),
+    )
+    .unwrap();
+    let auth = create_auth_layer(
+        ctx.pool.clone(),
+        ctx.repo.clone(),
+        settings.http.auth,
+        false,
+    )
+    .await;
+    let app = prefixd::api::create_router(state, auth);
+
+    let uri = format!(
+        "/v1/reports/incident?mitigation_id={}",
+        mitigation.mitigation_id
+    );
+    for (username, expect_details) in [
+        ("report-viewer", false),
+        ("report-operator", true),
+        ("report-admin", true),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({"username": username, "password": "report-role-password"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{username}");
+        let cookie = response.headers()[axum::http::header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let (status, _, text) = get_with_cookie(&app, &uri, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::OK, "{username}: {text}");
+        assert!(text.contains("## Audit Trail"), "{username}: {text}");
+        if expect_details {
+            assert!(text.contains("alice"), "{username}: {text}");
+            assert!(text.contains("alice: attack over"), "{username}: {text}");
+            assert!(
+                text.contains("| Timestamp | Action | Actor | Target |"),
+                "{username}: {text}"
+            );
+        } else {
+            assert!(!text.contains("alice"), "{username}: {text}");
+            assert!(!text.contains("alice: created"), "{username}: {text}");
+            assert!(!text.contains("attack over"), "{username}: {text}");
+            assert!(
+                text.contains("| Timestamp | Action | Target |"),
+                "{username}: {text}"
+            );
+            assert!(
+                text.contains("| Audit | `withdraw` on `"),
+                "{username}: {text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn incident_report_states_when_event_and_mitigation_limits_cut_it_short() {
+    let repo = Arc::new(MockRepository::new());
+    let app = create_test_router(state(repo.clone()));
+    let created: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+    for index in 0..1001 {
+        let mut mitigation = dated_mitigation("203.0.113.10", created);
+        mitigation.created_at = created + SignedDuration::from_secs(index);
+        repo.insert_mitigation(&mitigation).await.unwrap();
+    }
+    let (status, _, text) = get(&app, "/v1/reports/incident?ip=203.0.113.10").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        text.contains(
+            "- **Limit**: mitigations show the newest 100; older mitigations are omitted."
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("- **Limit**: host events"), "{text}");
 }
