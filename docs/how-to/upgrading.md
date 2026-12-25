@@ -1,5 +1,32 @@
 # Upgrade Guide
 
+## Inventory ownership by longest prefix
+
+Run the new controller's `prefixd --check` against the configuration directory
+before upgrading. It refuses an `inventory.yaml` in which two different customers
+list the same network (compared after ignoring host bits and IPv6 spelling) or
+the same asset address; the error names both customers and the network or
+address. Listing the same network or asset twice in one customer is accepted.
+
+An address now belongs to the customer with the longest containing prefix
+instead of the first customer in the file. A listed asset still wins and keeps
+its service. Only addresses in networks of two customers can change owner;
+addresses listed as assets do not. For those addresses, the customer shown in the
+API and dashboard, playbook `customer_id`/`service_id` selection, customer
+quotas, correlation dimensions and alerts can change to the other customer.
+Whole-network destinations still need one customer's prefix to cover the network
+without another customer's prefix or asset overlapping it, and remain refused or
+withdrawn under an overlap as before.
+
+Rules active during the upgrade keep the `customer_id` recorded at admission and
+are not renewed: the policy now selects another customer, so they end at their
+current deadline unless withdrawn or ended by an unban. A new ban with the same
+match can still extend a host rule within the usual limits and keeps its recorded
+customer; an operator extension is refused with `409 conflict_ownership_changed`.
+Unban and operator withdrawal continue to work. After the rule ends, the next
+report creates a rule under the new owner. See [Changing a customer
+ID](#changing-a-customer-id) for the same lifecycle when only the ID changes.
+
 ## Unban hold and migration 040
 
 This section matters for behavior only if `timers.unban_hold_seconds` or a
