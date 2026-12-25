@@ -823,3 +823,45 @@ async fn unclear_direction_and_outgoing_sizes_are_missing() {
         assert_eq!(report["policy"]["status"], expected, "{event}: {report}");
     }
 }
+
+#[tokio::test]
+async fn preview_uses_the_longest_prefix_owner_that_a_real_ban_records() {
+    let _guard = METRICS_TEST_LOCK.lock().await;
+    for (victim, broad_prefix, narrow_prefix) in [
+        ("203.0.113.200", "203.0.113.0/24", "203.0.113.128/25"),
+        ("2001:db8:8000::1", "2001:db8::/32", "2001:db8:8000::/48"),
+    ] {
+        for narrow_first in [false, true] {
+            let f = loaded(|_, _| {});
+            let customers = {
+                let mut customers = f.state.inventory.read().await.customers.clone();
+                let mut broad = customers.remove(0);
+                broad.prefixes = vec![broad_prefix.into()];
+                let narrow = crate::config::Customer {
+                    customer_id: "narrow".into(),
+                    name: "Narrow".into(),
+                    prefixes: vec![narrow_prefix.into()],
+                    services: vec![],
+                };
+                if narrow_first {
+                    vec![narrow, broad]
+                } else {
+                    vec![broad, narrow]
+                }
+            };
+            *f.state.inventory.write().await = Inventory::new(customers);
+            let report = parity(
+                &f,
+                json!({"source":"sample","vector":"udp_flood","victim_ip":victim}),
+            )
+            .await;
+            assert_eq!(
+                report["inventory"]["customer_id"], "narrow",
+                "{victim}: {report}"
+            );
+            let rules = rows(&f).await;
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].customer_id.as_deref(), Some("narrow"));
+        }
+    }
+}

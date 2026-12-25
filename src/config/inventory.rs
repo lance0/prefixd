@@ -581,6 +581,140 @@ mod prefix_tests {
         }
     }
 
+    fn add_asset_service(customer: &mut Customer, service_id: &str, assets: &[&str]) {
+        customer.services.push(Service {
+            service_id: service_id.into(),
+            name: service_id.into(),
+            assets: assets
+                .iter()
+                .map(|ip| Asset {
+                    ip: (*ip).into(),
+                    role: None,
+                    interface: None,
+                })
+                .collect(),
+            allowed_ports: AllowedPorts::default(),
+        });
+    }
+
+    #[test]
+    fn longest_containing_network_wins_for_ipv4_in_both_file_orders() {
+        let broad = customer("broad", &["203.0.113.0/24"]);
+        let narrow = customer("narrow", &["203.0.113.128/25"]);
+        for customers in [
+            vec![broad.clone(), narrow.clone()],
+            vec![narrow.clone(), broad.clone()],
+        ] {
+            let inv = Inventory::new(customers);
+            let inside_narrow = inv.lookup_ip("203.0.113.200").unwrap();
+            assert_eq!(inside_narrow.customer_id, "narrow");
+            assert!(inside_narrow.service_id.is_none());
+            assert_eq!(inv.lookup_ip("203.0.113.10").unwrap().customer_id, "broad");
+        }
+    }
+
+    #[test]
+    fn longest_containing_network_wins_for_ipv6_in_both_file_orders() {
+        let broad = customer("broad", &["2001:db8::/32"]);
+        let narrow = customer("narrow", &["2001:db8:8000::/48"]);
+        for customers in [
+            vec![broad.clone(), narrow.clone()],
+            vec![narrow.clone(), broad.clone()],
+        ] {
+            let inv = Inventory::new(customers);
+            let inside_narrow = inv.lookup_ip("2001:db8:8000::1").unwrap();
+            assert_eq!(inside_narrow.customer_id, "narrow");
+            assert!(inside_narrow.service_id.is_none());
+            assert_eq!(inv.lookup_ip("2001:db8::1").unwrap().customer_id, "broad");
+        }
+    }
+
+    #[test]
+    fn longest_containing_network_keeps_a_listed_asset_for_ipv4() {
+        let mut broad = customer("broad", &["203.0.113.0/24"]);
+        add_asset_service(&mut broad, "plain", &[]);
+        let mut narrow = customer("narrow", &["203.0.113.128/25"]);
+        add_asset_service(&mut narrow, "dns", &["203.0.113.200"]);
+        for customers in [
+            vec![broad.clone(), narrow.clone()],
+            vec![narrow.clone(), broad.clone()],
+        ] {
+            let inv = Inventory::new(customers);
+            let listed = inv.lookup_ip("203.0.113.200").unwrap();
+            assert_eq!(listed.customer_id, "narrow");
+            assert_eq!(listed.service_id.as_deref(), Some("dns"));
+            let unlisted = inv.lookup_ip("203.0.113.150").unwrap();
+            assert_eq!(unlisted.customer_id, "narrow");
+            assert!(unlisted.service_id.is_none());
+        }
+    }
+
+    #[test]
+    fn longest_containing_network_keeps_a_listed_asset_for_ipv6() {
+        let mut broad = customer("broad", &["2001:db8::/32"]);
+        add_asset_service(&mut broad, "plain", &[]);
+        let mut narrow = customer("narrow", &["2001:db8:8000::/48"]);
+        add_asset_service(&mut narrow, "dns", &["2001:db8:8000::1"]);
+        for customers in [
+            vec![broad.clone(), narrow.clone()],
+            vec![narrow.clone(), broad.clone()],
+        ] {
+            let inv = Inventory::new(customers);
+            let listed = inv.lookup_ip("2001:db8:8000::1").unwrap();
+            assert_eq!(listed.customer_id, "narrow");
+            assert_eq!(listed.service_id.as_deref(), Some("dns"));
+            let unlisted = inv.lookup_ip("2001:db8:8000::2").unwrap();
+            assert_eq!(unlisted.customer_id, "narrow");
+            assert!(unlisted.service_id.is_none());
+        }
+    }
+
+    #[test]
+    fn two_customers_with_the_same_network_are_refused_in_either_order() {
+        for (first, second) in [("a", "b"), ("b", "a")] {
+            let document = format!(
+                "customers:\n  - customer_id: {first}\n    name: {first}\n    prefixes: [203.0.113.0/24]\n  - customer_id: {second}\n    name: {second}\n    prefixes: [203.0.113.0/24]\n"
+            );
+            let error = Inventory::from_yaml(&document)
+                .expect_err("two customers listing one network must be refused")
+                .to_string();
+            assert!(error.contains("203.0.113.0/24"), "{error}");
+            assert!(error.contains(first) && error.contains(second), "{error}");
+        }
+    }
+
+    #[test]
+    fn two_customers_with_the_same_ipv6_network_spelling_are_refused() {
+        let document = "\
+customers:
+  - customer_id: a
+    name: A
+    prefixes: [\"2001:db8::/32\"]
+  - customer_id: b
+    name: B
+    prefixes: [\"2001:DB8:0:0:0:0:0:0/32\"]
+";
+        let error = Inventory::from_yaml(document)
+            .expect_err("ipv6 spellings of one network must be refused")
+            .to_string();
+        assert!(error.contains("2001:db8::/32"), "{error}");
+    }
+
+    #[test]
+    fn the_same_network_twice_in_one_customer_is_accepted() {
+        let document = "\
+customers:
+  - customer_id: a
+    name: A
+    prefixes: [203.0.113.0/24, 203.0.113.0/24]
+";
+        let (inventory, _) = Inventory::from_yaml(document).unwrap();
+        assert_eq!(
+            inventory.lookup_ip("203.0.113.10").unwrap().customer_id,
+            "a"
+        );
+    }
+
     #[test]
     fn invalid_prefix_or_asset_fails_load_and_lookup() {
         let owner = customer("owner", &["203.0.112.0/22"]);
