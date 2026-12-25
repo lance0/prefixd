@@ -823,6 +823,11 @@ impl AppConfig {
             config_dir,
         ));
         check.open_attacks = Self::open_attack_lines(settings);
+        if let Some(inventory) = &loaded.inventory {
+            check
+                .warnings
+                .extend(settings.blackhole.inventory_warnings(inventory));
+        }
         if let Some(inventory) = &loaded.inventory
             && let Some(networks) = settings
                 .safelist
@@ -1084,21 +1089,6 @@ impl AppConfig {
                 }
             }
         });
-        if let (Some(settings), Some(inventory)) = (&settings, &inventory) {
-            for upstream in &settings.blackhole.upstreams {
-                for prefix in &upstream.prefixes {
-                    if !inventory.covers(prefix) {
-                        check.fail(
-                            &path("prefixd.yaml"),
-                            format!(
-                                "blackhole.upstreams: provider {}: prefix {prefix} is not inside one inventory prefix",
-                                upstream.name
-                            ),
-                        );
-                    }
-                }
-            }
-        }
         let mut playbooks_bytes = None;
         let playbooks = read(&mut check, playbooks_file).and_then(|content| {
             playbooks_bytes = Some(content.as_bytes().to_vec());
@@ -1972,10 +1962,10 @@ mod tests {
         );
     }
 
-    /// Startup and `--check` refuse a provider prefix outside the inventory
-    /// and a backend without the lease, both without a database.
+    /// Startup and `--check` refuse a backend without the lease, and only warn
+    /// about a provider prefix that overlaps nothing in the inventory.
     #[test]
-    fn upstreams_need_inventory_prefixes_and_a_backend_with_the_lease() {
+    fn upstreams_need_a_backend_with_the_lease_and_warn_outside_the_inventory() {
         let directory = fixture();
         let mut settings: Settings = crate::config::parse_yaml(SHIPPED).unwrap();
         settings.blackhole = crate::config::parse_yaml(
@@ -2015,15 +2005,27 @@ mod tests {
         );
 
         settings.bgp.mode = BgpMode::Mock;
-        for outside in ["203.0.112.0/23", "198.51.100.76/31", "2001:db8::/48"] {
-            settings.blackhole.upstreams[0].prefixes = vec![outside.parse().unwrap()];
-            let error = errors(&settings);
-            assert!(
-                error.contains(&format!(
-                    "provider transit-a: prefix {outside} is not inside one inventory prefix"
-                )) && !error.contains("64500:900:1"),
-                "{error}"
+        let warnings = |settings: &Settings| {
+            assert_eq!(errors(settings), "");
+            let mut warnings = AppConfig::check(directory.path()).warnings;
+            warnings.retain(|warning| warning.contains("upstreams"));
+            warnings
+        };
+        // An aggregate of two customers, a part of one, and an asset pass.
+        for (prefix, outside) in [
+            ("203.0.112.0/22", false),
+            ("203.0.113.64/26", false),
+            ("198.51.100.0/24", false),
+            ("198.51.100.77/32", false),
+            ("198.51.100.76/32", true),
+            ("192.0.2.0/24", true),
+            ("2001:db8::/48", true),
+        ] {
+            settings.blackhole.upstreams[0].prefixes = vec![prefix.parse().unwrap()];
+            let expected = format!(
+                "blackhole.upstreams: provider transit-a: prefix {prefix} overlaps no inventory prefix or asset"
             );
+            assert_eq!(warnings(&settings), vec![expected; usize::from(outside)]);
         }
         assert!(
             CHECK_SKIPPED

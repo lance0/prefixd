@@ -379,21 +379,6 @@ impl Inventory {
     pub fn is_owned(&self, ip_str: &str) -> bool {
         self.lookup_ip(ip_str).is_some()
     }
-
-    /// Whether one customer prefix contains `network`, or it is one owned
-    /// address. Unlike [`Self::lookup_prefix`], nested customers are fine.
-    pub fn covers(&self, network: &IpNet) -> bool {
-        self.customers
-            .iter()
-            .flat_map(|customer| &customer.prefixes)
-            .any(|prefix| {
-                prefix
-                    .parse::<IpNet>()
-                    .is_ok_and(|prefix| prefix.contains(network))
-            })
-            || (network.prefix_len() == network.max_prefix_len()
-                && self.is_owned(&network.addr().to_string()))
-    }
 }
 
 fn parse_prefix(customer_id: &str, prefix: &str) -> crate::error::Result<IpNet> {

@@ -1620,7 +1620,7 @@ blackhole:
 | --- | --- | --- |
 | `name` | The provider's name in requests and answers | Empty, with surrounding spaces or control characters, or used twice |
 | `marker` | Internal large community (`global:local1:local2`) that the edge router matches to pass the route to this provider | Used twice, or also in `large_communities` |
-| `prefixes` | Networks for which the provider agreed to accept blackholes | An empty list, a network twice, an IPv4-mapped network, or one that is not inside one inventory prefix. A single address can also be an inventory asset |
+| `prefixes` | Networks for which the provider agreed to accept blackholes | An empty list, a network twice or an IPv4-mapped network |
 | `edge_routers` | Speaker peers that carry the route to this provider, not the provider's own addresses | An empty list or an address twice |
 | `tested_ipv4`, `tested_ipv6` | Date of the last practice test for each family. Leave it out if there was none | Not a `YYYY-MM-DD` date |
 
@@ -1629,11 +1629,18 @@ injection lease (rustbgpd). `large_communities` and all markers together can hav
 at most 32 entries. Startup and `prefixd --check` both refuse all of this. Errors
 name the provider, never its marker.
 
+A provider prefix can be an aggregate whose parts belong to several customers. If it
+overlaps no inventory prefix and no asset address, startup, reload and
+`prefixd --check` warn with the provider and the prefix. They do not refuse it, so a
+provider prefix left behind by a removed customer never blocks a reload or the next
+start.
+
 Startup also reads the active blackholes of its POP and those awaiting
 withdrawal. It refuses, naming the rows, when one of them carries a configured
 marker without having been made for this provider, for example after a value moved
-from `large_communities` to `marker`. `--check` cannot see this, because it does
-not open the database. Never reuse the marker of a removed provider: a router may
+from `large_communities` to `marker`. This check runs at startup only: it does not
+repeat when a standby takes over, and `--check` cannot do it, because it does not
+open the database. Never reuse the marker of a removed provider: a router may
 still have its policy.
 
 #### Blackhole steps
@@ -3150,7 +3157,8 @@ exits 0. It also prints one `open attacks:` line per source with the effective
 [setting and ages](#open-attacks). The playbook warnings startup logs are printed to stderr too: for
 unreachable `scope: prefix` playbooks, steps after the first that are not
 executed, `discard` or `blackhole` playbooks without any constraint or for
-`vector: unknown`, and customers or services missing from the inventory. They do
+`vector: unknown`, and customers or services missing from the inventory. So are
+[transit provider](#transit-providers) prefixes outside the inventory. They do
 not change the exit code. Errors use startup's redacted
 text, so a secret is never echoed. A
 command-line usage error, such as `--check` combined with

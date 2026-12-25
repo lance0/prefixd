@@ -979,9 +979,44 @@ impl BlackholeConfig {
         self.validate_upstreams(&large_communities)
     }
 
+    /// Provider prefixes that overlap nothing in the inventory, so no victim can
+    /// use them. A warning: the inventory reloads without a restart, and the next
+    /// start must not fail on a customer removed since (ADR 029).
+    pub fn inventory_warnings(&self, inventory: &crate::config::Inventory) -> Vec<String> {
+        let overlaps = |prefix: &ipnet::IpNet| {
+            inventory.customers.iter().any(|customer| {
+                customer.prefixes.iter().any(|owned| {
+                    owned
+                        .parse::<ipnet::IpNet>()
+                        .is_ok_and(|owned| owned.contains(prefix) || prefix.contains(&owned))
+                }) || customer
+                    .services
+                    .iter()
+                    .flat_map(|service| &service.assets)
+                    .any(|asset| {
+                        asset
+                            .ip
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| prefix.contains(&ip))
+                    })
+            })
+        };
+        self.upstreams
+            .iter()
+            .flat_map(|upstream| upstream.prefixes.iter().map(move |prefix| (upstream, prefix)))
+            .filter(|(_, prefix)| !overlaps(prefix))
+            .map(|(upstream, prefix)| {
+                format!(
+                    "blackhole.upstreams: provider {}: prefix {prefix} overlaps no inventory prefix or asset",
+                    upstream.name
+                )
+            })
+            .collect()
+    }
+
     /// Provider entries (ADR 029). Errors name a provider, never its marker.
-    /// The inventory and speaker lease checks need more than this section and
-    /// run in `AppConfig`.
+    /// The speaker lease check needs more than this section and runs in
+    /// `AppConfig`.
     fn validate_upstreams(&self, large_communities: &[[u32; 3]]) -> crate::error::Result<()> {
         if self.upstreams.is_empty() {
             return Ok(());
