@@ -154,10 +154,11 @@ export function useNow(): NowView {
   // One list, because a call-off in one answer can end an attack in the other. Kept, so that it is gone through once a second.
   const known = useMemo(() => (refusals.data ? mergeRefusals(latest, refusals.data, seenAt) : latest), [latest, refusals.data])
   // A later report that settled the attack is not among the refusals, so all reports since then must be here.
-  // What the controller holds open is not settled, whatever came later. An old list does not say that it still does.
+  // What the controller holds open is not settled, whatever came later. An old list does not say that it still does,
+  // and the reports do not either: a held one counts also after its call-off.
   const isHeld = new Set(held)
   const heldIsCurrent = open.data !== undefined && !open.error && !isLate(performance.now() - open.data.receivedAt)
-  const isLatest = (report: Event) => (heldIsCurrent && isHeld.has(report)) || (read !== undefined && reportsCover(read, Date.parse(report.ingested_at)))
+  const isLatest = (report: Event) => (isHeld.has(report) ? heldIsCurrent : read !== undefined && reportsCover(read, Date.parse(report.ingested_at)))
   const refused = refusedAttacks(known, rows, now, held).map((report) => (isLatest(report) ? report : { ...report, outcome: undefined }))
 
   const healthIsCurrent = health.data !== undefined && !health.error && !health.isStale

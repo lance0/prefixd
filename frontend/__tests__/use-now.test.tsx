@@ -134,6 +134,24 @@ describe("what is going on now", () => {
     expect(result.current.refused.map(({ outcome }) => outcome)).toEqual([undefined])
   })
 
+  it("does not confirm an attack from an old list by the latest reports, which can have its end", async () => {
+    const held: Event = {
+      ...report("198.51.100.40", "guardrail_rejected"),
+      attack: { state: "open", coverage: "none", rules_refused: 0, rules_live: 0, rules: [], closes_at: at(3600) },
+    }
+    const other = report("198.51.100.41", "guardrail_rejected")
+    const end: Event = { ...report("198.51.100.40", undefined), event_id: crypto.randomUUID(), action: "unban", ingested_at: at(-1) }
+    const answer = (found: Event[]) => json({ events: found, count: found.length, next_cursor: null, has_more: false })
+    controller.route("GET", "/v1/events", ({ query }) => answer(query.has("attack") ? [held] : [other]))
+    const { result, handles } = show()
+    const outcomeOf = (victim: string) => result.current.refused.find(({ victim_ip }) => victim_ip === victim)?.outcome
+    await waitFor(() => expect([outcomeOf("198.51.100.40"), outcomeOf("198.51.100.41")]).toEqual(["guardrail_rejected", "guardrail_rejected"]))
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("attack") ? failure(500) : answer([end, other])))
+    await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
+    await waitFor(() => expect(result.current.attacks).toBe("unknown"))
+    await waitFor(() => expect([outcomeOf("198.51.100.40"), outcomeOf("198.51.100.41")]).toEqual([undefined, "guardrail_rejected"]))
+  })
+
   it("does not call the list complete when the latest reports or the settings cannot be read again", async () => {
     groups = [group("198.51.100.40")]
     events = [report("198.51.100.40", "awaiting_corroboration")]
