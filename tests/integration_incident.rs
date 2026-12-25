@@ -13,8 +13,8 @@ use prefixd::{
     config::{Asset, AuthMode, Customer, Inventory, Service},
     db::{MockRepository, Repository, RepositoryTrait},
     domain::{
-        ActionParams, ActionType, AttackVector, MatchCriteria, Mitigation, MitigationIntent,
-        MitigationStatus, OperatorRole,
+        ActionParams, ActionType, AttackEvent, AttackVector, MatchCriteria, Mitigation,
+        MitigationIntent, MitigationStatus, OperatorRole,
     },
     observability::{ActorType, AuditEntry},
 };
@@ -689,7 +689,7 @@ async fn incident_report_role_matrix_limits_actor_and_reason_details() {
 }
 
 #[tokio::test]
-async fn incident_report_states_when_event_and_mitigation_limits_cut_it_short() {
+async fn incident_report_states_when_the_mitigation_limit_cuts_it_short() {
     let repo = Arc::new(MockRepository::new());
     let app = create_test_router(state(repo.clone()));
     let created: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
@@ -707,4 +707,49 @@ async fn incident_report_states_when_event_and_mitigation_limits_cut_it_short() 
         "{text}"
     );
     assert!(!text.contains("- **Limit**: host events"), "{text}");
+}
+
+fn reported_event(victim: &str, timestamp: Timestamp) -> AttackEvent {
+    AttackEvent::from_input(
+        serde_json::from_value(json!({
+            "timestamp": timestamp.to_string(),
+            "source": "detector",
+            "victim_ip": victim,
+            "vector": "udp_flood",
+        }))
+        .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn incident_report_keeps_the_audit_of_a_detector_whose_clock_runs_ahead() {
+    let repo = Arc::new(MockRepository::new());
+    let app = create_test_router(state(repo.clone()));
+    let received: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+    let event = reported_event("203.0.113.10", received + SignedDuration::from_secs(30));
+    repo.insert_event(&event).await.unwrap();
+    let mut refusal = audit_entry("detector", "reject_rule", event.event_id, received, "quota");
+    refusal.target_type = Some("event".into());
+    repo.insert_audit(&refusal).await.unwrap();
+
+    let (status, _, text) = get(&app, "/v1/reports/incident?ip=203.0.113.10").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("reject_rule"), "{text}");
+}
+
+#[tokio::test]
+async fn incident_report_states_when_the_event_limit_cuts_it_short() {
+    let repo = Arc::new(MockRepository::new());
+    let app = create_test_router(state(repo.clone()));
+    let received: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+    for index in 0..1001 {
+        let event = reported_event("203.0.113.10", received + SignedDuration::from_secs(index));
+        repo.insert_event(&event).await.unwrap();
+    }
+    let (status, _, text) = get(&app, "/v1/reports/incident?ip=203.0.113.10").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        text.contains("- **Limit**: host events show the newest 1000; older events are omitted."),
+        "{text}"
+    );
 }

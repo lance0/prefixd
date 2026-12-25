@@ -657,18 +657,9 @@ pub async fn generate_incident_report(
         }
     };
 
-    // Determine earliest timestamp across all events/mitigations for audit range
-    let earliest: Option<Timestamp> = {
-        let event_min = events.iter().map(|e| e.event_timestamp).min();
-        let mit_min = mitigations.iter().map(|m| m.created_at).min();
-        match (event_min, mit_min) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    };
-
     // Filter by the incident's exact targets in SQL so the limit applies to
     // matching rows, not to newer unrelated rows of the whole controller.
+    // No time bound: an event's time comes from the detector's clock.
     let audit_targets: Vec<(String, String)> = mitigations
         .iter()
         .map(|m| ("mitigation".to_string(), m.mitigation_id.to_string()))
@@ -684,7 +675,7 @@ pub async fn generate_incident_report(
         let audit_params = crate::db::ListParams {
             limit: AUDIT_LIMIT + 1,
             cursor: None,
-            start: earliest,
+            start: None,
             end: None,
         };
         let rows = match state
