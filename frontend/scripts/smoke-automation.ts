@@ -69,7 +69,11 @@ try {
     assert.deepEqual(saved.map(({ actor_id: actor, details }) => [actor, details.reason]), [[admin, reason]], "one audit entry with the reason")
 
     if (state !== "paused") continue
-    await strip.getByRole("link", { name: "Settings > System" }).waitFor()
+    const toControl = strip.getByRole("link", { name: "Settings > System" })
+    assert.equal(await toControl.count(), 0, "the page with the button must not link to itself")
+    await page.goto(origin)
+    await toControl.click()
+    await line.getByRole("button", { name: `${other} automation` }).waitFor()
 
     const theirs = await open(operator)
     await theirs.line.getByText(says).waitFor()
