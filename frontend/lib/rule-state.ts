@@ -144,7 +144,7 @@ export function seenInSpeaker(mitigation: Mitigation, context: RuleStateContext)
   // A blackhole is in no list of the speaker, only in the export read, which is from before then.
   // Which location answers is not known after a failed health read, and that makes the export read no newer.
   return mitigation.action_type === "blackhole" && (!controllerPop || mitigation.pop === controllerPop) && !isUnsupported
-    && (speakerIsSilent(context) || exportReadFailed(context.health?.speaker?.blackhole_exports)) ? "unknown" : seen
+    && exportIsEarlier(mitigation, context) ? "unknown" : seen
 }
 
 type NotChecked = { id: "unsupported" | "other_location" | "blackhole"; why: string }
@@ -165,12 +165,7 @@ export function notChecked(mitigation: Mitigation, { speakerEvidence: { speaker,
 
 /** When the read behind it was made. A blackhole has its own, on the rule page only. */
 export function evidenceReadAt(mitigation: Mitigation, { speakerEvidence: { speaker, lastReadAt } }: RuleStateContext): string | null {
-  if (mitigation.action_type === "blackhole") {
-    const own = mitigation.export_evidence
-
-    // For a blackhole that could not be read, this is the time of the failure.
-    return own && own.status !== "error" ? own.observed_at : null
-  }
+  if (mitigation.action_type === "blackhole") return mitigation.export_evidence?.observed_at ?? null
 
   return speaker.state === "ready" ? speaker.read_at : lastReadAt ?? null
 }
@@ -179,37 +174,33 @@ function exportSummary(mitigation: Mitigation, health: HealthResponse | undefine
   return mitigation.action_type === "blackhole" ? health?.speaker?.blackhole_exports : health?.speaker?.flowspec_exports
 }
 
-/** Whether the last pass could read no export at all. The controller then still lists what an earlier one found. */
+/** Complete failure also invalidates cached successes, which have no entry in unexported. */
 export function exportReadFailed(summary: { errors: number; rules?: number; blackholes?: number } | undefined): boolean {
   return summary !== undefined && summary.errors > 0 && summary.errors >= (summary.rules ?? summary.blackholes ?? 0)
 }
 
-/**
- * Whether the last export read says nothing about now: a peer session changed
- * since then, or the speaker does not answer. A rule's own evidence does not
- * notice that; health does, but only for the whole family, so no rule of the
- * family can use the read then, for good news or for bad.
- */
+/** Health and rule detail refresh separately. Per-row `retained` governs listed warnings; family `historical` covers unlisted rules. */
 export function exportIsEarlier(mitigation: Mitigation, context: Pick<RuleStateContext, "speakerEvidence" | "health">): boolean {
   const summary = exportSummary(mitigation, context.health)
-
-  return summary?.historical === true || exportReadFailed(summary) || speakerIsSilent(context)
+  if (speakerIsSilent(context) || exportReadFailed(summary)) return true
+  const listed = summary?.unexported.find((rule) => rule.mitigation_id === mitigation.mitigation_id)
+  if (listed) return listed.retained !== false
+  return summary?.historical === true
 }
 
 function isUnexported(mitigation: Mitigation, context: RuleStateContext): boolean {
   if (exportIsEarlier(mitigation, context)) return false
+
+  const listed = exportSummary(mitigation, context.health)?.unexported.find((rule) => rule.mitigation_id === mitigation.mitigation_id)
+  if (listed) return listed.retained === false
+
   const own = mitigation.export_evidence
-
-  // The rule page also has the rule's own evidence, from the same reconciliation pass.
-  if (own?.status === "observed" && !own.historical && own.warning) return true
-
-  // The list of health keeps a rule whose own read failed. The details then say that it can be from an earlier read.
-  return Boolean(exportSummary(mitigation, context.health)?.unexported.some((rule) => rule.mitigation_id === mitigation.mitigation_id))
+  return own?.status === "observed" && !own.historical && Boolean(own.warning)
 }
 
 /** States from the speaker and export reads, for a live enforced rule that should be in the speaker now. */
 function evidenceStates(mitigation: Mitigation, context: RuleStateContext): RuleState[] {
-  const { health, now, formatTime } = context
+  const { now, formatTime } = context
   const seen = seenInSpeaker(mitigation, context)
   const readAt = evidenceReadAt(mitigation, context)
   const found: RuleState[] = []
@@ -232,8 +223,7 @@ function evidenceStates(mitigation: Mitigation, context: RuleStateContext): Rule
       problem: "Not exported to any peer.",
       detail: sentences(
         seen === "confirmed" ? "The speaker holds it." : null,
-        context.healthIsOld ? "This is from an earlier read; the export state could not be read again."
-          : mitigation.export_evidence?.status !== "observed" && (exportSummary(mitigation, health)?.errors ?? 0) > 0 ? "Not every export could be read again, so this can be from an earlier read." : null,
+        context.healthIsOld ? "This is from an earlier read; the export state could not be read again." : null,
         ASSUME_ARRIVING,
       ),
     })

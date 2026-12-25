@@ -2,10 +2,7 @@
 use super::{EXPORT_OBSERVATION_BUDGET, ReconciliationLoop};
 use crate::{
     bgp::{EXPORT_PAGE_ROWS, ExportObserver, ExportRead, MAX_EXPORT_KEYS, PeerStatus},
-    domain::{
-        BlackholeExportEvidence, ExportEvidenceStore, ExportObservation, ExportReadCause,
-        FlowSpecNlri,
-    },
+    domain::{BlackholeExportEvidence, ExportEvidenceStore, ExportReadCause, FlowSpecNlri},
     error::{PrefixdError, Result},
 };
 use ipnet::IpNet;
@@ -270,25 +267,21 @@ impl Pass<'_> {
                 Err(failed) => failed,
             };
             let mut evidence = BlackholeExportEvidence::from_read(read, self.sessions, self.at);
-            if let Some(error) = evidence.error.take() {
+            if evidence.error.is_some() {
                 snapshot.errors += 1;
-                if let Some(previous) = store.get(id, Some(self.epoch)) {
-                    if flowspec {
-                        evidence = previous;
-                        evidence.status = ExportObservation::Error;
-                        evidence.counts = Default::default();
-                    } else {
-                        evidence.warning = previous.warning;
+                // The diagnostic log counts retained reasons as well as errors.
+                // Publication below carries the observation forward, not the log.
+                store.with_route(id, Some(self.epoch), |previous, _, _| {
+                    if let Some(warning) = previous.and_then(|row| row.warning.as_ref()) {
+                        *snapshot.reasons.entry(warning.reason).or_default() += 1;
                     }
-                }
-                evidence.error = Some(error);
+                });
                 evidence.set_read_cause(if self.cutoff.is_some() {
                     ExportReadCause::BudgetExhausted
                 } else {
                     ExportReadCause::Failed
                 });
             }
-            // Count what health shows, including a warning kept across a failed read.
             if let Some(warning) = &evidence.warning {
                 *snapshot.reasons.entry(warning.reason).or_default() += 1;
             }

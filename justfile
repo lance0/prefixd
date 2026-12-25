@@ -51,9 +51,10 @@ gate:
 fmt:
     cargo fmt --all -- --check
 
-# Test the Compose bootstrap and release checks, then lint and format-check Python against
+# Test the changelog, Compose bootstrap and release checks, then lint and format-check Python against
 # ruff.toml; uvx fetches the pinned ruff.
 python:
+    python3 scripts/test-assemble-changelog.py
     python3 scripts/test-compose-bootstrap.py
     python3 scripts/test-fastnetmon-heartbeat.py
     python3 scripts/test-release-check.py

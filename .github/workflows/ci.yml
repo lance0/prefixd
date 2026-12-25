@@ -47,6 +47,7 @@ jobs:
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           if [ "$docs_only" = true ]; then
             git diff --check "$BASE_SHA...$HEAD_SHA"
+            scripts/assemble-changelog.py --check --base HEAD^1
           fi
 
   formal-leases:
@@ -290,6 +291,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/release-manifest.py check-policy --base HEAD^1
+
+      # A squash merge can drop the trailer that allows an edit of released notes,
+      # so only pull requests refuse one.
+      - name: Check changelog fragments
+        run: >-
+          scripts/assemble-changelog.py --check --base HEAD^1
+          ${{ github.event_name == 'push' && '--allow-released-edits' || '' }}
 
       - name: Lint GoBGP fallback
         run: just clippy-gobgp
