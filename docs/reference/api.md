@@ -3441,7 +3441,8 @@ receivers:
             credentials_file: /etc/alertmanager/prefixd-token
         send_resolved: true
 
-# Merge into the existing route tree; the root keeps its own receiver.
+# Merge into the existing route tree and put it before broader routes. An alert
+# that matches goes only here; add `continue: true` to notify others as well.
 route:
   routes:
     - matchers:

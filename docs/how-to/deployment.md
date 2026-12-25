@@ -505,7 +505,8 @@ receivers:
             # An ingest token bound to `alertmanager`, mode 0400
             credentials_file: /etc/alertmanager/prefixd.token
 
-# Merge into the existing route tree; the root keeps its own receiver.
+# Merge into the existing route tree and put it before broader routes. An alert
+# that matches goes only here; add `continue: true` to notify others as well.
 route:
   routes:
     - matchers:

@@ -149,7 +149,9 @@ receivers:
 
 route:
   receiver: prefixd-attacks
-  group_by: ['alertname']
+  group_by: ['victim_ip', 'vector']
+  group_wait: 1s
+  group_interval: 15s
   routes:
     - receiver: prefixd-watchdog
       matchers:

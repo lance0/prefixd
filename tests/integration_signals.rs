@@ -392,6 +392,17 @@ async fn alertmanager_mixed_batch_still_handles_attack_alert() {
 /// resolved alert. The resolve still ends the stored firing's rule.
 #[tokio::test]
 async fn alertmanager_resolve_without_attack_labels_ends_stored_firing() {
+    for kept in [
+        None,
+        Some(("victim_ip", "203.0.113.10")),
+        Some(("vector", "udp_flood")),
+    ] {
+        resolve_ends_stored_firing(kept).await;
+    }
+}
+
+/// `kept` is the one attack label the resolve still carries.
+async fn resolve_ends_stored_firing(kept: Option<(&str, &str)>) {
     let speaker = Arc::new(MockAnnouncer::new());
     let (app, repo) = router_for(Vec::new(), speaker.clone(), None).await;
     let firing = alert("legacy-firing", "firing");
@@ -407,7 +418,7 @@ async fn alertmanager_resolve_without_attack_labels_ends_stored_firing() {
     assert!(mitigation_id.is_string(), "{seeded}");
     assert_eq!(speaker.announced_count().await, 1);
 
-    let resolved = json!({
+    let mut resolved = json!({
         "status": "resolved",
         "labels": {
             "instance": "203.0.113.10:9090",
@@ -419,6 +430,9 @@ async fn alertmanager_resolve_without_attack_labels_ends_stored_firing() {
         "endsAt": "2026-01-16T14:05:00Z",
         "fingerprint": "legacy-firing"
     });
+    if let Some((label, value)) = kept {
+        resolved["labels"][label] = json!(value);
+    }
     let (status, json) = post_json(
         &app,
         "/v1/signals/alertmanager",
