@@ -2481,12 +2481,13 @@ reconnected, and tries to send outstanding FlowSpec withdrawals at shutdown. It
 sets no deadline for removal. A removed blackhole can still stay at a router
 until End-of-RIB if its prefix has another route that is not advertised to that
 router, and a shutdown can still miss a withdrawal: it tries for up to five
-seconds to queue withdrawals. It also fixes the remaining cases where a client
-with both IPv4 and IPv6 and very large tables could keep a withdrawn route after
-a planned restart, delivers a deleted blackhole or lapsed lease after a policy
-reload before the restart wait ends, and with `[flowspec] validation = "rfc9117"`
-waits for pending validation before End-of-RIB so a restart helper keeps
-FlowSpec rules until they are sent again. Check the router's stale routes after
+seconds to queue withdrawals. 0.90.1 also fixes three
+cases after a planned restart: a client with both IPv4 and IPv6 and very large
+tables could keep a withdrawn route; the withdrawal of a blackhole that was
+deleted, or whose lease expired, could fail to reach a router until the wait
+ended if a policy reload ran first; and with `[flowspec] validation = "rfc9117"`
+a restart helper could drop FlowSpec rules before they were sent again.
+Check the router's stale routes after
 a withdrawal and after a restart. With Graceful Restart off everywhere, move when
 it suits you.
 
