@@ -26,12 +26,13 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      run_formal: ${{ steps.scope.outputs.run_formal }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Test documentation classifier
+      - name: Test scope classifier
         run: python3 scripts/ci-docs-scope.py --self-test
       - name: Classify pull request and check documentation patch
         id: scope
@@ -41,27 +42,45 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           docs_only=false
+          run_formal=true
           if [ "$EVENT_NAME" = pull_request ]; then
             docs_only=$(python3 scripts/ci-docs-scope.py "$BASE_SHA" "$HEAD_SHA")
+            run_formal=$(python3 scripts/ci-docs-scope.py --formal "$BASE_SHA" "$HEAD_SHA")
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          echo "run_formal=$run_formal" >> "$GITHUB_OUTPUT"
           if [ "$docs_only" = true ]; then
             git diff --check "$BASE_SHA...$HEAD_SHA"
             scripts/assemble-changelog.py --check --base HEAD^1
           fi
 
-  formal-leases:
-    needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
-    name: Lease bounds
-    runs-on: ubuntu-latest
+  # The three TLA+ models read only formal/. Pull requests run them when
+  # formal/**, the justfile, the scope classifier or ci.yml changed; main
+  # pushes always run all three.
+  formal:
+    name: Formal (${{ matrix.model.name }})
     timeout-minutes: 10
+    needs: scope
+    if: needs.scope.outputs.run_formal == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        model:
+          - { name: rule ownership, recipe: check-rule-ownership }
+          - { name: open attacks, recipe: check-open-attacks }
+          - { name: lease bounds, recipe: check-leases }
     steps:
       - uses: actions/checkout@v7
-      - uses: extractions/setup-just@v4
+
+      - name: Install just
+        uses: extractions/setup-just@v4
         with:
           just-version: "1"
-      - run: just check-leases
+
+      # The runner image has a JDK; formal/tlc.sh pins the TLA+ tools.
+      - name: Check ${{ matrix.model.name }}
+        run: just ${{ matrix.model.recipe }}
 
   # The two feature sets build different artifacts, so each runs in parallel
   # with its own cache, split into library and binary tests (unit) and
@@ -128,25 +147,34 @@ jobs:
         if: matrix.suite.recipe == 'test-all' && matrix.part == 'unit' && matrix.arch == 'amd64'
         run: just next-version
 
-  # One stable check for every suite. Anything but success fails it,
-  # except a docs-only change that skipped the suites on purpose.
+  # One stable check for every suite and formal model. Anything but success
+  # fails it, except a change that skipped a job on purpose.
   test:
     name: Test
-    needs: [scope, test-suite]
+    needs: [scope, test-suite, formal]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      - name: Require every suite
+      - name: Require every suite and formal model
         env:
           SCOPE: ${{ needs.scope.result }}
           DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
+          RUN_FORMAL: ${{ needs.scope.outputs.run_formal }}
           SUITES: ${{ needs.test-suite.result }}
+          FORMAL: ${{ needs.formal.result }}
         run: |
-          echo "scope=$SCOPE docs_only=$DOCS_ONLY suites=$SUITES"
-          if [ "$SCOPE" = success ] && [ "$DOCS_ONLY" = true ] && [ "$SUITES" = skipped ]; then
-            exit 0
-          fi
-          [ "$SUITES" = success ]
+          echo "scope=$SCOPE docs_only=$DOCS_ONLY run_formal=$RUN_FORMAL suites=$SUITES formal=$FORMAL"
+          [ "$SCOPE" = success ]
+          case "$DOCS_ONLY" in
+            true) [ "$SUITES" = skipped ] || [ "$SUITES" = success ] ;;
+            false) [ "$SUITES" = success ] ;;
+            *) exit 1 ;;
+          esac
+          case "$RUN_FORMAL" in
+            true) [ "$FORMAL" = success ] ;;
+            false) [ "$FORMAL" = skipped ] || [ "$FORMAL" = success ] ;;
+            *) exit 1 ;;
+          esac
 
   msrv:
     needs: scope
@@ -320,24 +348,6 @@ jobs:
 
       - name: Check and test Prometheus alert rules
         run: just alerts
-
-  formal:
-    needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
-    name: Open attack model
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install just
-        uses: extractions/setup-just@v4
-        with:
-          just-version: "1"
-
-      # The runner image has a JDK; formal/tlc.sh pins the TLA+ tools.
-      - name: Check how long an attack keeps its rule
-        run: just check-open-attacks
 
   build:
     needs: scope

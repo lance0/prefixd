@@ -1122,7 +1122,7 @@ class DashboardProxyReconnect(unittest.TestCase):
                 time.sleep(1)
 
         run("scripts/compose-bootstrap.sh", "env", "gobgp")
-        holder = f"{env['COMPOSE_PROJECT_NAME']}-ip-holder"
+        holders = [f"{env['COMPOSE_PROJECT_NAME']}-ip-holder-{n}" for n in range(4)]
         try:
             compose("up", "-d", "--no-build", "--wait", "prefixd-gobgp")
             compose("up", "-d", "--no-build", "dashboard", "nginx")
@@ -1146,17 +1146,23 @@ class DashboardProxyReconnect(unittest.TestCase):
             dashboard_before = started_of("dashboard")
             self.assertTrue(ip_before)
 
-            # Recreate gobgp-net and temporarily hold its old address so the replacement
-            # receives a new IP, then remove the holder so the old address is dead.
+            # Recreate gobgp-net while other containers hold its old address, so the replacement
+            # receives a new one. Older Docker refuses --ip on this network, so take what it
+            # gives until the old address is held. An allocator that never gives it here does
+            # not give it to the replacement either; the check below proves the change.
             compose("rm", "-f", "-s", "prefixd-gobgp", "gobgp", "gobgp-net")
-            run(
-                *("docker", "run", "-d", "--name", holder, "--network", network),
-                *("--ip", ip_before, "--entrypoint", "sleep", gobgp_net_image, "infinity"),
-            )
+            template = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"
+            for name in holders:
+                run(
+                    *("docker", "run", "-d", "--name", name, "--network", network),
+                    *("--entrypoint", "sleep", gobgp_net_image, "infinity"),
+                )
+                if run("docker", "inspect", "--format", template, name).stdout.strip() == ip_before:
+                    break
             try:
                 compose("up", "-d", "--no-build", "--wait", "prefixd-gobgp")
             finally:
-                run("docker", "rm", "-f", holder, check=False)
+                run("docker", "rm", "-fv", *holders, check=False)
             wait_ready()
 
             _, ip_after = address_and_network("gobgp-net")
@@ -1174,7 +1180,7 @@ class DashboardProxyReconnect(unittest.TestCase):
             print(compose("logs", "--tail", "50", check=False).stdout)
             raise
         finally:
-            run("docker", "rm", "-f", holder, check=False)
+            run("docker", "rm", "-fv", *holders, check=False)
             compose("down", "--volumes", check=False)
 
 
