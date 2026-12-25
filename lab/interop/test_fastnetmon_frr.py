@@ -199,7 +199,7 @@ class PackageReceiptTests(unittest.TestCase):
     def test_records_every_required_fastnetmon_package(self):
         lab = FastNetMonLab.__new__(FastNetMonLab)
         lab.args = SimpleNamespace(fastnetmon="fixture")
-        packages = "fastnetmon\t1.2.9\ncurl\tfixture\njq\tfixture\n"
+        packages = "fastnetmon\tfixture\ncurl\tfixture\njq\tfixture\n"
         calls = []
 
         def execute(command, **kwargs):

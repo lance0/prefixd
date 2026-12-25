@@ -119,7 +119,8 @@ Inspect the receipts behind a claim, with their dates and limits.
 | Page | Scope |
 |------|-------|
 | [Speaker profile qualification](reference/qualification/speaker-profiles-2026-10-18.md) | Dated shared-image rustbgpd/GoBGP runtime, security, persistence and local-rule evidence. |
-| [FastNetMon Community interop](reference/qualification/fastnetmon-community-2026-11-16.md) | Dated FastNetMon Community notify path through prefixd and rustbgpd to FRR, the Community lab checks, and what is unqualified for Advanced. |
+| [FastNetMon Community 1.2.10](reference/qualification/fastnetmon-community-2026-12-25.md) | Dated run of the notify path to FRR, the starter kit and the heartbeat counters, with the differences from 1.2.9; no router enforcement. |
+| [FastNetMon Community 1.2.9](reference/qualification/fastnetmon-community-2026-11-16.md) | Dated FastNetMon Community notify path through prefixd and rustbgpd to FRR, the Community lab checks, and what is unqualified for Advanced. |
 | [FastNetMon starter kit](reference/qualification/fastnetmon-starter-2026-12-22.md) | Dated dry-run of the starter tutorial from a clean machine, its timing and its failure controls; no router. |
 | [Attack walkthrough](reference/qualification/attack-to-review-2026-12-23.md) | Dated report-to-review run on the rustbgpd profile with an FRR lab peer: export evidence, extension, withdrawal, audit and speaker-down recovery; no router enforcement. |
 | [Cold start](reference/qualification/cold-start-2026-12-23.md) | Dated clean-machine quickstart on both speaker profiles: literal commands, timing to the first rule accepted at the speaker, the failures found and fixed, and what the run does not prove; no router. |
