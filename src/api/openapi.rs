@@ -90,6 +90,7 @@ use crate::error::ApiErrorCode;
         super::handlers::get_notification_preferences,
         super::handlers::update_notification_preferences,
         super::handlers::generate_incident_report,
+        super::handlers::outgoing_report,
         super::handlers::list_signal_groups,
         super::handlers::get_signal_group,
         super::handlers::ingest_alertmanager,
@@ -826,6 +827,7 @@ mod tests {
             "/v1/stats/timeseries",
             "/v1/ip/{ip}/history",
             "/v1/reports/incident",
+            "/v1/reports/outgoing",
         ] {
             assert!(
                 doc["paths"][path]["get"]["responses"]["401"].is_object(),
@@ -1462,7 +1464,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((checked, exceptional), (382, 44));
+        assert_eq!((checked, exceptional), (386, 44));
 
         let mut dual = vec![
             ("get", "/v1/automation", "503"),

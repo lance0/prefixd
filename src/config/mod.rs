@@ -2167,6 +2167,43 @@ mod tests {
         assert!(!error.contains(marker), "{error}");
     }
 
+    #[test]
+    fn load_and_check_refuse_names_that_an_index_cannot_hold() {
+        for (file, field) in [
+            ("inventory.yaml", "inventory customer[1].customer_id"),
+            ("prefixd.yaml", "pop"),
+        ] {
+            // Bytes count, not characters.
+            for (name, fits) in [("é".repeat(127) + "x", true), ("é".repeat(128), false)] {
+                let directory = fixture();
+                let path = directory.path().join(file);
+                let text = if field == "pop" {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    let pop = text.lines().find(|line| line.starts_with("pop:")).unwrap();
+                    text.replacen(pop, &format!("pop: {name}"), 1)
+                } else {
+                    format!(
+                        "customers:\n  - {{customer_id: a, name: A, prefixes: []}}\n  - {{customer_id: {name}, name: B, prefixes: []}}\n"
+                    )
+                };
+                std::fs::write(&path, text).unwrap();
+                let check = AppConfig::check(directory.path()).errors;
+                let load = AppConfig::load(directory.path());
+                if fits {
+                    assert!(check.is_empty(), "{check:?}");
+                    load.unwrap();
+                    continue;
+                }
+                let expected = format!("{field} exceeds maximum length of 255 bytes");
+                for error in [check.join("\n"), format!("{:#}", load.unwrap_err())] {
+                    assert!(error.contains(file), "{error}");
+                    assert!(error.contains(&expected), "{error}");
+                    assert!(!error.contains("éé"), "{error}");
+                }
+            }
+        }
+    }
+
     /// A startup error names the file and the unknown key.
     #[test]
     fn startup_error_names_file_and_unknown_key() {

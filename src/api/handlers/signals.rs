@@ -20,8 +20,9 @@ use crate::api::auth::{
 use crate::auth::AuthSession;
 use crate::db::ListParams;
 use crate::domain::{
-    AttackEventInput, AttackVector, Direction, MAX_STRING_LEN, deserialize_outgoing_size,
-    refuse_nul, validate_confidence, validate_raw_details, validate_source, validate_string_len,
+    AttackEventInput, AttackVector, Direction, MAX_NAME_LEN, MAX_STRING_LEN,
+    deserialize_outgoing_size, refuse_nul, validate_confidence, validate_raw_details,
+    validate_source, validate_string_len,
 };
 use crate::error::{ApiErrorCode, PrefixdError};
 
@@ -1948,12 +1949,7 @@ pub async fn ingest_corroborator(
     crate::api::error::UniqueJson(input): crate::api::error::UniqueJson<CorroboratorInput>,
 ) -> impl IntoResponse {
     require_ingest(&principal).map_err(AppError)?;
-    refuse_nul("source", Some(&input.source)).map_err(AppError)?;
-    if input.source.len() > super::MAX_STRING_LEN {
-        return Err(AppError(PrefixdError::InvalidRequest(
-            "source exceeds maximum length".into(),
-        )));
-    }
+    validate_string_len(&input.source, "source", MAX_STRING_LEN).map_err(AppError)?;
     let grant = authorize_ingest(&principal, &input.source).map_err(AppError)?;
     ingest_corroborator_inner(state, grant, input).await
 }
@@ -1973,7 +1969,8 @@ async fn ingest_corroborator_inner(
         ("service_id", &input.service_id),
         ("interface", &input.interface),
     ] {
-        refuse_nul(field, value.as_deref()).map_err(AppError)?;
+        let value = value.as_deref().unwrap_or_default();
+        validate_string_len(value, field, MAX_NAME_LEN).map_err(AppError)?;
     }
     validate_raw_details(input.raw_details.as_ref()).map_err(AppError)?;
     validate_confidence(input.confidence).map_err(AppError)?;

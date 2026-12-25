@@ -238,6 +238,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         include_str!("../../migrations/043_victim_lookup_parallel_safe.sql"),
     ),
     (
+        44,
+        "outgoing_report_index",
+        include_str!("../../migrations/044_outgoing_report_index.sql"),
+    ),
+    (
         45,
         "provider_blackholes",
         include_str!("../../migrations/045_provider_blackholes.sql"),

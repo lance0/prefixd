@@ -759,6 +759,15 @@ enum CommitContext<'a> {
     },
 }
 
+/// `sent_pps IS NOT NULL` stays fixed text: the partial index needs it. That index
+/// (migration 044) holds every column named here, so no table row is read.
+const SENT_REPORTS_SQL: &str =
+    "SELECT victim_ip, customer_id, ingested_at, vector, source, ban_admission_pop,
+            sent_bps, sent_pps
+     FROM events
+     WHERE sent_pps IS NOT NULL AND ingested_at >= $1 AND ingested_at < $2
+     ORDER BY ingested_at DESC, event_id DESC";
+
 macro_rules! automation_control_sql {
     ($lock:literal) => {
         concat!(
@@ -3932,6 +3941,19 @@ impl RepositoryTrait for Repository {
             .fetch_one(&mut *connection)
             .await?;
         Ok(totals.0)
+    }
+
+    async fn attack_senders(
+        &self,
+        start: jiff::Timestamp,
+        end: jiff::Timestamp,
+    ) -> Result<crate::domain::AttackSenders> {
+        let mut connection = self.bounded_read_connection().await?;
+        let reports = sqlx::query_as(SENT_REPORTS_SQL)
+            .bind(start.to_sqlx())
+            .bind(end.to_sqlx())
+            .fetch(&mut *connection);
+        Ok(crate::domain::attack_senders(reports).await?)
     }
 
     async fn list_observed_rules(
@@ -7652,6 +7674,58 @@ mod checked_timestamp_rows {
 #[cfg(all(test, feature = "test-utils"))]
 #[path = "idle_transaction_tests.rs"]
 mod idle_transaction_tests;
+
+#[cfg(all(test, feature = "test-utils"))]
+mod sent_reports_plan {
+    /// The list needs no table row, so it never opens the detector text.
+    #[tokio::test]
+    async fn sent_reports_come_from_the_index_alone() {
+        let (_database, pool) = crate::db::turn_tests::postgres().await;
+        sqlx::raw_sql(
+            "INSERT INTO events (event_id, source, event_timestamp, ingested_at, victim_ip,
+                 vector, top_dst_ports_json, raw_details, sent_bps, sent_pps)
+             SELECT gen_random_uuid(), 'test', now(), now() - n * interval '1 minute',
+                 '203.0.113.10', 'udp_flood', '[]', '{}', sent, sent
+             FROM generate_series(1, 20000) n, LATERAL (SELECT CASE n % 20 WHEN 0 THEN n END) s(sent)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql("VACUUM ANALYZE events")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for plans in ["force_custom_plan", "force_generic_plan"] {
+            let mut connection = pool.acquire().await.unwrap();
+            let lines: Vec<String> = {
+                sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                    "SET plan_cache_mode = {plans};
+                     PREPARE sent (timestamptz, timestamptz) AS {}",
+                    super::SENT_REPORTS_SQL
+                )))
+                .execute(&mut *connection)
+                .await
+                .unwrap();
+                sqlx::query_scalar(
+                    "EXPLAIN (VERBOSE) EXECUTE sent (now() - interval '90 days', now())",
+                )
+                .fetch_all(&mut *connection)
+                .await
+                .unwrap()
+            };
+            let plan = lines.join("\n");
+            assert!(
+                plan.contains("Index Only Scan Backward using idx_events_sent_attacks"),
+                "{plans}: {plan}"
+            );
+            for absent in ["Seq Scan", "raw_details", "prefixd_victim_inet"] {
+                assert!(!plan.contains(absent), "{plans}, {absent}: {plan}");
+            }
+            // The setting must not reach the next user of this connection.
+            connection.close().await.unwrap();
+        }
+    }
+}
 
 #[cfg(all(test, feature = "test-utils"))]
 mod unban_plan_under_lock {

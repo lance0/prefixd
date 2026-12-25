@@ -2744,6 +2744,29 @@ impl RepositoryTrait for MockRepository {
         Ok(self.observed_totals.lock().unwrap().clone())
     }
 
+    async fn attack_senders(
+        &self,
+        start: jiff::Timestamp,
+        end: jiff::Timestamp,
+    ) -> Result<crate::domain::AttackSenders> {
+        let mut events = self.events.lock().unwrap().clone();
+        events.retain(|event| (start..end).contains(&event.ingested_at));
+        events.sort_by_key(|event| std::cmp::Reverse((event.ingested_at, event.event_id)));
+        let reports = events.into_iter().filter_map(|event| {
+            Some(Ok(crate::domain::SentReport {
+                sent_bps: event.sent_bps?,
+                sent_pps: event.sent_pps?,
+                victim_ip: event.victim_ip,
+                customer_id: event.customer_id,
+                ingested_at: event.ingested_at,
+                vector: event.vector,
+                source: event.source,
+                ban_admission_pop: event.ban_admission_pop,
+            }))
+        });
+        crate::domain::attack_senders(futures_util::stream::iter(reports)).await
+    }
+
     async fn list_observed_rules(
         &self,
         filters: &super::ObservedListParams,

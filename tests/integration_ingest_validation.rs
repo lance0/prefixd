@@ -241,6 +241,7 @@ fn long_id() -> String {
     (0..600).map(|_| uuid::Uuid::new_v4().to_string()).collect()
 }
 
+const LONG_SOURCE: &str = "source exceeds maximum length of 1024 bytes";
 const LONG_ID: &str = "event_id exceeds maximum length of 1024 bytes";
 const CONFIDENCE: &str = "confidence must be finite and between 0 and 1 inclusive";
 const PORTS: &str = "top_src_ports accepts at most 64 entries";
@@ -259,6 +260,7 @@ async fn bans_are_refused_on_every_route() {
         ("/source", json!(""), BLANK),
         ("/source", json!(" \t"), BLANK),
         ("/source", json!("a\0b"), NUL_SOURCE),
+        ("/source", json!("s".repeat(1025)), LONG_SOURCE),
         ("/bps", json!(-1), BPS),
         ("/pps", json!(i64::MIN), PPS),
         ("/event_id", json!("a\0b"), NUL_ID),
@@ -352,6 +354,20 @@ async fn bans_are_refused_on_every_route() {
         let bad = with(signal.clone(), &format!("/{field}"), value);
         f.refused(CORROBORATOR, bad, None, &reason).await;
     }
+    let bad = with(signal.clone(), "/source", json!("s".repeat(1025)));
+    f.refused(CORROBORATOR, bad, None, LONG_SOURCE).await;
+    // One index entry holds all four names.
+    let mut longest = signal.clone();
+    for field in ["customer_id", "pop", "service_id", "interface"] {
+        longest[field] = json!(common::noise(field, 255));
+        for value in [common::noise(field, 256), common::noise(field, 4000)] {
+            let reason = format!("{field} exceeds maximum length of 255 bytes");
+            let bad = with(signal.clone(), &format!("/{field}"), json!(value));
+            f.refused(CORROBORATOR, bad, None, &reason).await;
+        }
+    }
+    let (status, answer) = f.post(CORROBORATOR, &longest).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
     f.finish();
 }
 
@@ -487,6 +503,7 @@ async fn preview_and_ingest_give_the_same_answer() {
         ("/source", json!(""), false),
         ("/source", json!(" "), false),
         ("/source", json!("a\0b"), false),
+        ("/source", json!("s".repeat(1025)), false),
         // Kept as sent: a padded source is another source.
         ("/source", json!(" sample "), true),
         ("/bps", json!(-1), false),

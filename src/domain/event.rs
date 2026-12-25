@@ -203,6 +203,10 @@ fn validate_top_src_ports(ports: Option<&[u16]>) -> crate::error::Result<()> {
 /// also refuse NUL, so a resend would fail the same way.
 pub(crate) const MAX_STRING_LEN: usize = 1024;
 
+/// Longest customer ID, POP, service ID or interface. One index entry can hold all
+/// four, or two of them and a source.
+pub(crate) const MAX_NAME_LEN: usize = 255;
+
 pub(crate) fn validate_string_len(
     value: &str,
     field: &str,

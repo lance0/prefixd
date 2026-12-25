@@ -6,6 +6,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 use std::str::FromStr;
 
+use crate::domain::MAX_NAME_LEN;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Inventory {
     pub customers: Vec<Customer>,
@@ -140,6 +142,11 @@ impl Inventory {
         for (ci, customer) in self.customers.iter().enumerate() {
             if customer.customer_id.contains('\0') {
                 return Err(nul(format!("inventory customer[{ci}].customer_id")));
+            }
+            if customer.customer_id.len() > MAX_NAME_LEN {
+                return Err(crate::error::PrefixdError::Config(format!(
+                    "inventory customer[{ci}].customer_id exceeds maximum length of {MAX_NAME_LEN} bytes"
+                )));
             }
             for prefix in &customer.prefixes {
                 parse_prefix(&customer.customer_id, prefix)?;
