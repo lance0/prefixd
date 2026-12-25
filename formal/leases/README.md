@@ -1,8 +1,10 @@
 # When does a leased rule disappear during an outage?
 
-Run `just check-leases` from the repository root. CI and `just check-formal`
-include it. `just check-leases-deep` explores a longer clock without the
-controls. Both use the [pinned TLC launcher](../tlc.sh) and the same
+Run `just check-leases` from the repository root. `just check-formal` includes
+it, and CI runs it in the `Formal (lease bounds)` matrix job on `main` and on
+pull requests that change `formal/**`, `justfile`, `scripts/ci-docs-scope.py`
+or `.github/workflows/ci.yml`. `just check-leases-deep` explores a longer clock
+without the controls. Both use the [pinned TLC launcher](../tlc.sh) and the same
 [requirements](../rule-ownership/README.md) as the ownership check. Set
 `TMPDIR` for state files or `SHOW_TRACES=1` to print expected failures.
 
@@ -73,9 +75,32 @@ The [settings](Leases.cfg) select the outage case by default. The
 | `Withdraw`, `Delete`, `Finish` | `begin_withdrawal`, `complete_withdrawal`, `finish_withdrawal`. A pending request alone does not remove a route. |
 | `Outage`, `Reconnect` | Loss and return of database access around inventory reads. An outstanding snapshot or COMMIT can still finish. |
 | `LoseFence`, `Takeover` | [Fence](../../src/fence.rs) `maintain`, `try_acquire`. Both processes can renew, including the previous holder ([ADR 042](../../docs/adr/042-controller-fence.md)). |
-| `Crash`, `Adopt`, `SeedRead`, `Start` | Process loss, `recover`, [startup](../../src/main.rs) `check_lease_startup_snapshot`, `start_lease_renewals_from_rows` and `seed_from_active_rows`. An RPC can outlive the process. |
+| `Crash`, `Adopt`, `SeedRead`, `Start` | Process loss, [keeper](../../src/domain/lease.rs) `recover`, `start_lease_renewals_from_rows` and `seed_from_active_rows`, and [startup validation](../../src/guardrails/blackhole.rs) `check_lease_startup_snapshot` (called from [src/main.rs](../../src/main.rs)). An RPC can outlive the process. |
 | `Try`, `Deliver`, `Drop`, `Tick` | `run_lease_renewals`, `renew_once`, `stopped_at_bound`, unfenced `renew_lease` and speaker time. A request can land now or one tick later, or fail. |
 | `SpeakerRestart`, `Repair` | Incarnation change observed by `probe_restart`, then successful `sync_announcements_with` or `sync_blackholes_with` and `observe_add_at`. |
+
+## Deciding functions, rule provenance and assumptions
+
+Fourteen Rust functions decide the rules checked by this model:
+
+- [src/domain/lease.rs](../../src/domain/lease.rs): `LeaseKeeper::stopped_at_bound`, `LeaseKeeper::renew_once`, `LeaseKeeper::publish_read`, `LeaseKeeper::observe_intent_expiry_if`, `LeaseKeeper::observe_leased_write`, `LeaseKeeper::observe_deferred_expiry`, `LeaseKeeper::seed_from_active_rows`, `LeaseKeeper::recover`, `LeaseKeeper::probe_restart`, `LeaseKeeper::observe_add_at`
+- [src/scheduler/reconcile.rs](../../src/scheduler/reconcile.rs): `ReconciliationLoop::observe_leased_intent`
+- [src/api/handlers.rs](../../src/api/handlers.rs): `commit_unban_plan`
+- [src/scheduler/renewal.rs](../../src/scheduler/renewal.rs): `publish`
+- [src/fence.rs](../../src/fence.rs): `FencedAnnouncer::renew_lease`
+
+Rule provenance by ADR section:
+
+- `Gone`, `OutageBound`, `LoopBound`, `StartupStop`, `Published`, `BatchBound`, `Continuous`: [ADR 003 — Amendment: the lease is bounded by leased TTLs](../../docs/adr/003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls) and [Amendment: the renewal bound comes from stored state](../../docs/adr/003-fail-open-ttl.md#amendment-the-renewal-bound-comes-from-stored-state)
+- `CurrentPair`, `NoRevival`: [ADR 027 — Owner and lease](../../docs/adr/027-blackhole-mitigations.md#owner-and-lease) and [Amendment: leased FlowSpec](../../docs/adr/027-blackhole-mitigations.md#amendment-leased-flowspec)
+- `Fresh`, `Local`, `Restored`, `StandbyLimit`, `LateLimit`: [ADR 036 — §5 Bounds](../../docs/adr/036-unban-hold.md#5-bounds)
+- Unfenced renewal across standby and handoff (`NoFormer`, `NoTakeover`, `NoBatchHandoff`, `NoLostBatch`): [ADR 042 — Standby and lease renewal](../../docs/adr/042-controller-fence.md#standby-and-lease-renewal)
+
+Assumptions about other systems:
+
+- **PostgreSQL:** `active_mitigation_inventory` reads one MVCC snapshot; multi-row renewal batches commit atomically; the session advisory lock serializes intent writers on one database; a timed-out COMMIT either commits atomically or rolls back.
+- **rustbgpd:** One owner-wide lease timer covers all leased routes of that owner; `RenewLease` rejects a mismatched `(incarnation, sequence)` generation or an expired lease and never resurrects dropped routes; daemon restart creates a new incarnation and drops prior leased routes; an accepted `RenewLease` takes effect within the client's `L/3` RPC budget.
+- **Clock and scheduler:** Monotonic clocks advance at a bounded, uniform rate with no clock skew modeled; a renewal RPC does not land after its `L/3` budget expires.
 
 ## Controls and witnesses
 
