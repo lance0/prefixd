@@ -5993,6 +5993,8 @@ adds `observe_switches`, one entry per playbook:
   and checks return `warnings` for limit issues that only warn under the
   running or next-start limits, and when `prefixd.yaml` cannot be read or
   parsed for that check, without quoting the file; the save still succeeds.
+  They also hold one warning per enforced `vector: unknown` playbook that
+  [drops all traffic to an address](configuration.md#playbooks-that-can-never-be-selected).
   A draft preview refuses the same errors but returns no warnings.
 - With `"check_only": true`, the request runs the same checks and returns
   `observe_switches`, but saves and audits nothing. `playbooks`, `revision`
@@ -6043,8 +6045,9 @@ A playbook may carry more than one step. These rules accept that shape, but the
 controller executes only the first step. After a successful update it logs the
 same warnings as startup and reload: for a playbook with more than one step, a
 `scope: prefix` playbook that is unreachable under the current guardrails, a
-`discard` or `blackhole` playbook without any constraint, and a customer or
-service missing from the running inventory. Warnings do not change the response; see
+`discard` or `blackhole` playbook without any constraint or for
+`vector: unknown`, and a customer or service missing from the running inventory.
+Warnings do not change the status; see
 [step selection](configuration.md#step-selection).
 
 **Error response (400):**
@@ -6446,9 +6449,10 @@ restart the controller, to recover.
 would only warn about, such as a FlowSpec playbook TTL outside the running or
 `prefixd.yaml` limits; a next-start issue whose text the running limits already
 report is not repeated, and a next-start refusal that the running playbooks
-already have under those limits is reported as a warning. It is omitted when
-empty. A playbook that the next start would refuse fails the reload with `422`
-unless that refusal is such an existing issue.
+already have under those limits is reported as a warning. It also holds one
+warning per enforced `vector: unknown` playbook that drops all traffic to an
+address. It is omitted when empty. A playbook that the next start would refuse
+fails the reload with `422` unless that refusal is such an existing issue.
 
 `observe_switches` lists the playbooks this reload moved from enforce to
 observe, in the shape described under [Update Playbooks](#update-playbooks). A
