@@ -203,7 +203,7 @@ export function useAutomationSwitch(health: HealthResponse | undefined) {
       description={isResume ? <Review of={target.seen} data={review.data} isUnread={review.error !== undefined} /> : (
         <>
           <p className="text-pretty text-foreground">Detectors add and extend no rules until an admin resumes. A pause does not end by itself.</p>
-          <p className="text-pretty">Everything else goes on. The rules that are active now still end on time, also during an attack. Adding, extending and withdrawing by hand still works.</p>
+          <p className="text-pretty">Everything else goes on. The rules that are active now still end on time, also during an attack. Adding, extending and withdrawing by hand still work.</p>
         </>
       )}
       reasonLabel={isResume ? "Reason to resume" : "Reason to pause"}
