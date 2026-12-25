@@ -31,7 +31,9 @@ Migration 040 renames the column `mitigations.unban_hold_until` to
 - **Check API clients.** `unban_hold_until` keeps its name and is never later than
   `expires_at`. It can now rise together with `expires_at`, so do not store it as
   a fixed deadline. SQL reports that read the old column must use
-  `LEAST(unban_hold_requested_until, expires_at)`.
+  `CASE WHEN unban_hold_requested_until IS NOT NULL THEN
+  LEAST(unban_hold_requested_until, expires_at) END`. `LEAST` alone ignores
+  `NULL` and shows a hold for a rule without one.
 - **Go back only by restore.** There is no down migration. Stop every writer,
   compare the restored rules and withdrawals with the live rules on the speaker,
   and follow the
