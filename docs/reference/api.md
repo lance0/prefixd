@@ -507,8 +507,8 @@ An unban drops these bad values because none of them selects the rules it
 withdraws. Its `vector` does, so that still counts. A value of the wrong JSON
 type, such as `"bps": "high"`, is different: the body can't be decoded, so
 `/v1/events`, the batch item and the FastNetMon adapter refuse an unban too.
-Generic webhook mappings instead drop a bad time, size, confidence or port list
-from an unban. PostgreSQL can't store NUL and can't index a very long event ID,
+Generic webhook mappings instead drop a bad or several-match time, size,
+confidence or port list from an unban. PostgreSQL can't store NUL and can't index a very long event ID,
 so a resend would fail the same way. A batch, Alertmanager or generic webhook
 request refuses only the bad item, with code `validation_failed`, and keeps its
 usual status. An adapter's event ID comes from the
@@ -3650,10 +3650,10 @@ Every `fields.*` JSONPath must select at most one value. Missing or `null` keeps
 the field's default; selecting several values rejects that event with a
 `validation_failed` mapping error naming the field. Each path of a `computed`
 transform follows the same rule. An unban still reaches its rules when
-`timestamp`, `bps`, `pps`, `top_dst_ports` or `top_src_ports` selects several
-values or a bad value: those fields are dropped. Several matches on `action`,
-`vector`, `victim_ip`, `source_id` or `confidence` refuse the event instead of
-guessing a rule selector.
+`timestamp`, `bps`, `pps`, `confidence`, `top_dst_ports` or `top_src_ports`
+selects several values or a bad value: those fields are dropped. Several
+matches on `action`, `vector`, `victim_ip` or `source_id` refuse the event
+instead of guessing a rule selector.
 
 An adapter named in `blackhole.detector_sources` or
 `guardrails.detector_prefix_sources` refuses a payload with `400` before

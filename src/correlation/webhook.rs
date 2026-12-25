@@ -536,13 +536,35 @@ fn map_one(
         resolve_vector(adapter, transformed.as_deref())
     };
 
-    let confidence_raw = compiled.confidence_value(node)?.and_then(Value::as_f64);
-    let confidence_after_transform = apply_numeric_transform(
+    let action_val = match compiled.action.as_ref() {
+        Some(path) => one_value("action", path, node)?,
+        None => None,
+    };
+    let action = match action_val {
+        None | Some(Value::Null) => "ban".to_string(),
+        Some(Value::String(s)) if s == "ban" || s == "unban" => s.clone(),
+        Some(_) => {
+            return Err(MapError::InvalidValue {
+                field: "action",
+                expected: "\"ban\" or \"unban\"",
+            });
+        }
+    };
+
+    let confidence_raw = match compiled.confidence_value(node) {
+        Ok(value) => value.and_then(Value::as_f64),
+        Err(_) if action == "unban" => None,
+        Err(error) => return Err(error),
+    };
+    let confidence_after_transform = match apply_numeric_transform(
         "confidence",
         confidence_raw,
         node,
         compiled.transforms.get("confidence"),
-    )?;
+    ) {
+        Err(_) if action == "unban" => None,
+        result => result?,
+    };
     let confidence = confidence_after_transform.map(|c| {
         let scaled = adapter.confidence_scale.map(|s| c / s as f64).unwrap_or(c);
         (scaled as f32).clamp(0.0, 1.0)
@@ -564,23 +586,9 @@ fn map_one(
             None => s,
         });
 
-    let action_val = match compiled.action.as_ref() {
-        Some(path) => one_value("action", path, node)?,
-        None => None,
-    };
-    let action = match action_val {
-        None | Some(Value::Null) => "ban".to_string(),
-        Some(Value::String(s)) if s == "ban" || s == "unban" => s.clone(),
-        Some(_) => {
-            return Err(MapError::InvalidValue {
-                field: "action",
-                expected: "\"ban\" or \"unban\"",
-            });
-        }
-    };
-
-    // An unban must still reach the original rules even with a bad time, size or
-    // port. Its time is only recorded, so a bad one becomes the receipt time.
+    // An unban must still reach the original rules even with a bad or
+    // several-match time, size, confidence or port. Its time is only recorded,
+    // so a bad one becomes the receipt time.
     let timestamp = || -> Result<Timestamp, MapError> {
         match compiled.timestamp.as_ref() {
             Some(path) => match one_value("timestamp", path, node)? {
@@ -1235,7 +1243,14 @@ mod tests {
 
     #[test]
     fn unban_drops_several_timestamp_size_or_port_matches() {
-        let fields = ["timestamp", "bps", "pps", "top_dst_ports", "top_src_ports"];
+        let fields = [
+            "timestamp",
+            "bps",
+            "pps",
+            "confidence",
+            "top_dst_ports",
+            "top_src_ports",
+        ];
         for field in fields {
             let mut adapter = basic_adapter();
             let path = Some("$.values[*]".to_string());
@@ -1243,6 +1258,7 @@ mod tests {
                 "timestamp" => adapter.fields.timestamp = path,
                 "bps" => adapter.fields.bps = path,
                 "pps" => adapter.fields.pps = path,
+                "confidence" => adapter.fields.confidence = path,
                 "top_dst_ports" => adapter.fields.top_dst_ports = path,
                 "top_src_ports" => adapter.fields.top_src_ports = path,
                 _ => unreachable!(),
@@ -1251,6 +1267,7 @@ mod tests {
                 "timestamp" => json!("2026-01-02T03:04:05Z"),
                 "bps" => json!(123),
                 "pps" => json!(456),
+                "confidence" => json!(0.75),
                 "top_dst_ports" => json!([53]),
                 "top_src_ports" => json!([123]),
                 _ => unreachable!(),
@@ -1282,6 +1299,7 @@ mod tests {
                 ),
                 "bps" => assert_eq!(event.bps, None, "{field}"),
                 "pps" => assert_eq!(event.pps, None, "{field}"),
+                "confidence" => assert_eq!(event.confidence, None, "{field}"),
                 "top_dst_ports" | "top_src_ports" => {
                     assert_eq!(event.top_dst_ports, None, "{field}");
                     assert_eq!(event.top_src_ports, None, "{field}");
@@ -1289,6 +1307,33 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+
+        let mut adapter = basic_adapter();
+        adapter.transforms.insert(
+            "confidence".into(),
+            WebhookTransform::Computed {
+                paths: vec!["$.values[*]".into()],
+                scale: 2.0,
+            },
+        );
+        let compiled = CompiledAdapter::compile(&adapter).unwrap();
+        let body = json!({
+            "target": { "ip": "203.0.113.5" },
+            "alert_type": "udp_flood",
+            "time": "2026-01-01T00:00:00Z",
+            "metrics": { "bps": 100, "pps": 200 },
+            "score": 0.5,
+            "id": "base-id",
+            "ports": [53],
+            "src_ports": [123],
+            "action": "unban",
+            "values": [10, 20],
+        });
+        let event = map_payload(&adapter, &compiled, &body)
+            .remove(0)
+            .expect("an unban drops several computed confidence matches");
+        assert_eq!(event.action, "unban");
+        assert_eq!(event.confidence, None);
     }
 
     #[test]

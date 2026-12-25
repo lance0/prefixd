@@ -405,6 +405,68 @@ async fn webhook_refuses_several_action_matches_without_creating_a_rule() {
     );
 }
 
+/// An unban with several confidence values drops confidence and still reaches
+/// its rules; a ban with several confidence values stays refused.
+#[tokio::test]
+async fn webhook_unban_drops_several_confidence_matches_and_withdraws_the_rule() {
+    let mut adapter = webhook_adapter("confidence");
+    adapter.fields.confidence = Some("$.scores[*]".into());
+    let speaker: Arc<dyn FlowSpecAnnouncer> = Arc::new(MockAnnouncer::new());
+    let (app, _) = router_for(vec![adapter], speaker, None).await;
+    let ban = json!({
+        "id": "confidence-ban",
+        "ip": "203.0.113.10",
+        "vector": "udp_flood",
+        "bps": 100000,
+        "pps": 500,
+        "scores": [0.9],
+        "action": "ban"
+    });
+    let (status, answer) = post_json(&app, "/v1/signals/webhook/confidence", &ban).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["processed"], 1, "{answer}");
+    assert_eq!(answer["failed"], 0, "{answer}");
+    assert_eq!(answer["results"][0]["status"], "accepted", "{answer}");
+    let mitigation_id = answer["results"][0]["mitigation_id"].clone();
+    assert!(mitigation_id.is_string(), "{answer}");
+
+    let ban_several = json!({
+        "id": "confidence-ban-several",
+        "ip": "203.0.113.10",
+        "vector": "udp_flood",
+        "bps": 100000,
+        "pps": 500,
+        "scores": [0.9, 0.8],
+        "action": "ban"
+    });
+    let (status, answer) = post_json(&app, "/v1/signals/webhook/confidence", &ban_several).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["processed"], 0, "{answer}");
+    assert_eq!(answer["failed"], 1, "{answer}");
+    assert_eq!(answer["results"][0]["status"], "error", "{answer}");
+    assert_eq!(
+        answer["results"][0]["code"], "validation_failed",
+        "{answer}"
+    );
+
+    let unban = json!({
+        "id": "confidence-unban",
+        "ip": "203.0.113.10",
+        "vector": "udp_flood",
+        "scores": [0.9, 0.8],
+        "action": "unban"
+    });
+    let (status, answer) = post_json(&app, "/v1/signals/webhook/confidence", &unban).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["processed"], 1, "{answer}");
+    assert_eq!(answer["failed"], 0, "{answer}");
+    assert_eq!(answer["results"][0]["status"], "withdrawn", "{answer}");
+    assert_eq!(
+        answer["results"][0]["mitigation_id"], mitigation_id,
+        "{answer}"
+    );
+}
+
 /// A webhook admission refusal keeps its typed cause code in the 200 envelope.
 #[tokio::test]
 async fn webhook_admission_refusal_reports_typed_code() {

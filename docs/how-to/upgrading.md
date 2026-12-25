@@ -350,19 +350,21 @@ instead of losing the port restriction. Check `results[].error` even on HTTP
 
 Every `fields.*` JSONPath in a generic webhook adapter must now select at most
 one value. Missing or `null` keeps the field's existing default; selecting
-several values rejects that event with a `validation_failed` mapping error.
-Previously several matches were silently dropped, so a webhook that worked by
-accident now gets an error. Check every field path and every `computed`
-transform path against a real payload, and inspect `results[].error` even on
-HTTP 200. An `action` path selecting two `"unban"` values used to default to
-`ban`, which could create or extend a rule; it is now refused.
+several values rejects that event with a `validation_failed` mapping error,
+except that an unban drops several matches for `timestamp`, `bps`, `pps`,
+`confidence` or either port path as it does a bad value. Previously several
+matches were silently dropped, so a webhook that worked by accident now gets an
+error. Check every field path and every `computed` transform path against a
+real payload, and inspect `results[].error` even on HTTP 200. An `action` path
+selecting two `"unban"` values used to default to `ban`, which could create or
+extend a rule; it is now refused.
 
-An unban still reaches its rules when `timestamp`, `bps`, `pps`,
+An unban still reaches its rules when `timestamp`, `bps`, `pps`, `confidence`,
 `top_dst_ports` or `top_src_ports` selects several values or a bad value: those
 fields are dropped as before. Several matches on `action`, `vector`,
-`victim_ip`, `source_id` or `confidence` refuse the event. A signed allowlist
-ban whose `source_id` path selects several values is a per-item mapping error
-instead of the previous `400` refusal. See
+`victim_ip` or `source_id` refuse the event. A signed allowlist ban whose
+`source_id` path selects several values is a per-item mapping error instead of
+the previous `400` refusal. See
 [each field path selects one value](detectors/generic-webhook.md#each-field-path-selects-one-value).
 
 ## Uncovered address warnings

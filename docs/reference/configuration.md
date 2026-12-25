@@ -1349,10 +1349,10 @@ correlation:
 Every `fields.*` JSONPath must select at most one value. Missing or `null` keeps
 the field's default; selecting several values rejects the event with a mapping
 error (`validation_failed`), including each path of a `computed` transform. An
-unban still reaches its rules when `timestamp`, `bps`, `pps` or either port
-path selects several values: those fields are dropped as they are for a bad
-value. Several matches on `action`, `vector`, `victim_ip`, `source_id` or
-`confidence` refuse the event.
+unban still reaches its rules when `timestamp`, `bps`, `pps`, `confidence` or
+either port path selects several values: those fields are dropped as they are
+for a bad value. Several matches on `action`, `vector`, `victim_ip` or
+`source_id` refuse the event.
 
 Untransformed `bps` and `pps` JSON integers retain their exact signed 64-bit
 values, including both endpoints. Fractional sizes round down, so a ban with

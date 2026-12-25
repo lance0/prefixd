@@ -250,11 +250,11 @@ wrong type in payload (expected one value)`. Each path in a `computed` transform
 is also limited to one value. Use `[*]` only in `root_path`; select one value in
 every field path, for example `$.alert_type`, not `$.alert_types[*]`.
 
-An unban still reaches its rules when `timestamp`, `bps`, `pps`,
+An unban still reaches its rules when `timestamp`, `bps`, `pps`, `confidence`,
 `top_dst_ports` or `top_src_ports` selects several values or a bad value: those
 fields are dropped as with a bad value. Several matches on `action`, `vector`,
-`victim_ip`, `source_id` or `confidence` reject the event. An action path that
-selects two `"unban"` values is an error, never a defaulted ban.
+`victim_ip` or `source_id` reject the event. An action path that selects two
+`"unban"` values is an error, never a defaulted ban.
 
 The adapter then calls the standard `handle_ban` path, which runs guardrails, correlation, and FlowSpec announcement exactly as if the event had come from the native API. If a ban's confidence is missing or null, or the mapped `score` is absent, it counts as 0.0; when that leaves the signal group below its effective thresholds, the item is processed with `status: "awaiting_corroboration"` and a `reason`, not `status: "error"`. A mapped `score` that is present but not a number, such as the string `"0.9"`, also counts as 0.0; its `reason` says `mapped webhook score was unusable` instead of `confidence not sent`.
 
