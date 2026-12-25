@@ -2,6 +2,7 @@
 //! refuses in every process of a parallel query. Each lookup by address runs here with
 //! the costs of parallelism at zero, so the planner takes workers wherever it may.
 use super::*;
+use crate::db::postgres_server::EVENT_WAIT;
 use crate::db::{AuditListParams, LiveRules, MitigationSort};
 use crate::domain::{AttackPolicy, RenewalWindows};
 use sqlx::{Connection, postgres::PgPoolOptions};
@@ -164,10 +165,18 @@ async fn refused(pool: &PgPool, run: &str) -> Vec<&'static str> {
 
 /// The statements by address that these sessions prepared and now plan with workers.
 async fn parallel_lookups(pool: &PgPool) -> Vec<String> {
+    // A released session returns in a task of its own, and sqlx has no signal for that,
+    // so this polls. Before then `acquire` could open a new session that prepared nothing.
+    tokio::time::timeout(EVENT_WAIT, async {
+        while pool.num_idle() != pool.size() as usize {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("every session is back in the pool");
     let mut sessions = Vec::new();
-    // All of them, also one that is still on its way back to the pool.
-    for _ in 0..pool.size() {
-        sessions.push(pool.acquire().await.unwrap());
+    while let Some(session) = pool.try_acquire() {
+        sessions.push(session);
     }
     let mut found = Vec::new();
     for session in &mut sessions {
@@ -247,10 +256,15 @@ async fn no_lookup_by_address_fails_for_a_parallel_plan() {
         let parallel = parallel_lookups(&eager).await;
         println!("{plan}: {} lookups use workers", parallel.len());
         // Without this the check above could pass on serial plans alone.
-        assert!(
-            parallel.iter().any(|sql| sql.contains("selected AS (")),
-            "{plan}: no unban lookup has a parallel plan: {parallel:?}"
-        );
+        let serial: Vec<_> = [
+            ("unban", "listing AS MATERIALIZED"),
+            ("unban without open attacks", "NULL::uuid[] AS kept"),
+        ]
+        .into_iter()
+        .filter(|(_, part)| !parallel.iter().any(|sql| sql.contains(part)))
+        .map(|(name, _)| name)
+        .collect();
+        assert_eq!(serial, [""; 0], "{plan}: no parallel plan");
         // The function of migration 023: refused on 16, accepted from 17 on.
         Db::sql(&pool, function(23)).await;
         let old = refused(&eager, &format!("{plan}-023")).await;
