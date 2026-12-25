@@ -27,7 +27,7 @@ A failed table check reports `unknown` instead of counts. No other router
 addresses appear in the summary. `--json` keeps the result array on stdout.
 
 To check current intent without a rule file, use matching builds and a
-controller newer than 0.30.0. The reader has no controller client.
+controller from 0.31.0 on. The reader has no controller client.
 
 ```bash
 set -o pipefail
@@ -72,7 +72,7 @@ cargo build --release
 Or use the Docker image:
 
 ```bash
-docker run --rm --entrypoint prefixdctl ghcr.io/lance0/prefixd:0.30.0 --help
+docker run --rm --entrypoint prefixdctl ghcr.io/lance0/prefixd:0.31.0 --help
 ```
 
 Use the release tag that matches your controller. `latest` and `main` follow
@@ -234,7 +234,7 @@ that exits 2. See
 [configuration validation](configuration.md#validation) for the Compose
 one-liner and the full list of checks.
 
-`prefixd --version` prints the daemon version, such as `prefixd 0.30.0`, and
+`prefixd --version` prints the daemon version, such as `prefixd 0.31.0`, and
 exits.
 
 ## Commands
@@ -247,7 +247,7 @@ exits.
 name and package version.
 
 ```text
-prefixdctl 0.30.0 (local binary)
+prefixdctl 0.31.0 (local binary)
 Local build: release 4c9faffd280b clean
 ```
 
@@ -267,7 +267,7 @@ prefixdctl status
 # Illustrative output with rustbgpd:
 # Status: healthy
 # Mode: enforced
-# Controller version: 0.30.0
+# Controller version: 0.31.0
 # Controller build: main faa8f701847f clean
 # Active Mitigations: 12 (active intent; not confirmed by the router)
 # Speaker: rustbgpd
@@ -529,15 +529,15 @@ version with a local copy of the guide instead.
 ```json
 {
   "status": "update_available",
-  "current_version": "0.29.1",
-  "latest_version": "0.30.0",
-  "release_notes_url": "https://github.com/lance0/prefixd/releases/tag/v0.30.0",
+  "current_version": "0.30.0",
+  "latest_version": "0.31.0",
+  "release_notes_url": "https://github.com/lance0/prefixd/releases/tag/v0.31.0",
   "upgrade": {
-    "guide_url": "https://github.com/lance0/prefixd/blob/main/docs/how-to/upgrading.md#v0291--0300",
+    "guide_url": "https://github.com/lance0/prefixd/blob/main/docs/how-to/upgrading.md#v0300--0310",
     "manual_review": false,
     "step": {
-      "from": "0.29.1",
-      "to": "0.30.0",
+      "from": "0.30.0",
+      "to": "0.31.0",
       "more_steps": false
     }
   }
@@ -561,7 +561,7 @@ independently on `PATH`. Other versions are refused. For example:
 
 ```bash
 prefixdctl --token-file .prefixd/cli.token update verify \
-  --to v0.30.0 --from-version 0.29.1
+  --to v0.31.0 --from-version 0.30.0
 ```
 
 `--to` takes a stable tag. `--from-version` takes the installed version without
@@ -639,7 +639,7 @@ rm -rf "$scratch"
 Resolve each tag independently, for example:
 
 ```bash
-gh api repos/lance0/prefixd/commits/refs/tags/v0.30.0 --jq '{"v0.30.0": .sha}' > tags.json
+gh api repos/lance0/prefixd/commits/refs/tags/v0.31.0 --jq '{"v0.31.0": .sha}' > tags.json
 ```
 
 Transfer that JSON object and the trusted root through a trusted channel,
@@ -648,8 +648,8 @@ the release being checked. Refresh both independently: an offline snapshot
 cannot detect later key removals or a moved tag. For example:
 
 ```bash
-prefixdctl -f json update verify --to v0.30.0 --from-version 0.29.1 \
-  --bundle-dir /media/releases/v0.30.0 \
+prefixdctl -f json update verify --to v0.31.0 --from-version 0.30.0 \
+  --bundle-dir /media/releases/v0.31.0 \
   --trusted-root /etc/prefixd/update/trusted_root.json \
   --tags /etc/prefixd/update/tags.json
 ```
@@ -776,7 +776,7 @@ Use [paging](#read-more-than-one-page) when you need the complete list.
 match stored rows, but this version produces none of them. `rejected` is no
 longer produced since 0.20.0; rows stored by 0.19 and earlier remain.
 
-`--status withdrawing` requires a controller newer than 0.30.0.
+`--status withdrawing` requires a controller from 0.31.0 on.
 It selects rows with a durable withdrawal request that has
 not completed, whatever their stored status. It is a union with stored statuses:
 `--status withdrawing` alone selects only rows with a pending request, and

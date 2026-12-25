@@ -1782,7 +1782,7 @@ the old keys:
 
 | Key | Removed in | Notes |
 | --- | --- | --- |
-| `guardrails.min_ttl_seconds`, `guardrails.max_ttl_seconds` | After 0.30.0 | [Move each override to `timers`](../how-to/upgrading.md#flowspec-ttl-bounds) |
+| `guardrails.min_ttl_seconds`, `guardrails.max_ttl_seconds` | 0.31.0 | [Move each override to `timers`](../how-to/upgrading.md#flowspec-ttl-bounds) |
 | `timers.quiet_period_after_withdraw_seconds` | 0.30.0 | Parsed but never read; remove it from `prefixd.yaml` |
 | `http.auth.bearer_token_env` | 0.28.0 | The shared bearer token was removed; use [API tokens](api.md#api-tokens) |
 | `escalation` | 0.20.0 | Playbooks select their first step |
@@ -3077,17 +3077,16 @@ check the image against the deployment's config volume. The parentheses keep
 
 ```bash
 (
-  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.30.0
+  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.31.0
   docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check
 )
 ```
 
 The check changes nothing. To upgrade, continue with the steps for your target
-release in the [upgrade guide](../how-to/upgrading.md#v0291--0300).
+release in the [upgrade guide](../how-to/upgrading.md#v0300--0310).
 Do not start the new image early. Startup applies database migrations.
-For 0.30.0, upgrade rustbgpd to v0.88.0 first if you use it. Then stop every
-controller that shares the database and take a final backup. Migration 028
-is one-way.
+For 0.31.0, stop every controller that shares the database and take a final
+backup first. Migrations 029 to 039 are one-way.
 
 For a configuration change on the **running release only**, keep
 `PREFIXD_IMAGE` set to that release. Use the same Compose files and image

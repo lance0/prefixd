@@ -1085,21 +1085,24 @@ mod tests {
                 expected_mounts(&config, db).unwrap(),
                 observed_mounts(&Value::Array(inspect_mounts(&config, "postgres"))).unwrap()
             );
-            validate(&config, &p, "0.30.0").unwrap();
+            validate(&config, &p, env!("CARGO_PKG_VERSION")).unwrap();
             let ctrl = format!("prefixd-{profile}");
             config["services"][&ctrl]["entrypoint"] = serde_json::json!(["prefixd"]);
-            validate(&config, &p, "0.30.0").unwrap();
+            validate(&config, &p, env!("CARGO_PKG_VERSION")).unwrap();
             for entrypoint in [
                 serde_json::json!(["/bin/sh", "-c", "prefixd"]),
                 serde_json::json!(["prefixd", "--config", "/etc/prefixd"]),
                 serde_json::json!([]),
             ] {
                 config["services"][&ctrl]["entrypoint"] = entrypoint;
-                assert_eq!(validate(&config, &p, "0.30.0"), Err(LAYOUT));
+                assert_eq!(
+                    validate(&config, &p, env!("CARGO_PKG_VERSION")),
+                    Err(LAYOUT)
+                );
             }
             config["services"][&ctrl]["entrypoint"] = Value::Null;
             config["services"]["init"]["image"] = secret.into();
-            let error = validate(&config, &p, "0.30.0").unwrap_err();
+            let error = validate(&config, &p, env!("CARGO_PKG_VERSION")).unwrap_err();
             assert_eq!(error, LAYOUT);
             assert!(!error.contains(secret));
         }
@@ -1112,7 +1115,7 @@ mod tests {
         let p = project(&env).unwrap();
         let config = render(&checkout, &p).await.unwrap();
         assert_eq!(project_name(&config), Ok("prefixd-0291"));
-        validate(&config, &p, "0.30.0").unwrap();
+        validate(&config, &p, env!("CARGO_PKG_VERSION")).unwrap();
         for name in ["PrefixD", "prefixd-0.29.1", "", "-prefixd"] {
             assert_eq!(
                 project_name(&serde_json::json!({ "name": name })),
