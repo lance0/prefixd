@@ -25,6 +25,8 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
+# Re-resolve PREFIXD_API promptly when the controller container gets a new address.
+ENV BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0
 
 # Create non-root user (bun image is distroless-like, use numeric IDs)
 RUN echo "nextjs:x:1001:1001::/app:/sbin/nologin" >> /etc/passwd && \
