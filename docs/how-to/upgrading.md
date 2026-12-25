@@ -1,5 +1,48 @@
 # Upgrade Guide
 
+## Export evidence after 0.31
+
+Upgrade `prefixdctl`, the dashboard and the controller together. There is no
+fallback for older controllers:
+
+- Newer `prefixdctl status` treats `speaker.*_exports` entries without
+  `retained` as unreadable and omits per-prefix `unexported` detail lines
+  under `*_export_unexported` (the top-level health status and reason still
+  display).
+- The newer dashboard requires `retained: false` before a listed health entry
+  gives the current `"Not exported to any peer."` label, so it hides that label
+  against an older controller. A rule's own page can still show it from the
+  rule's own export evidence when that evidence is `observed` and not
+  `historical`; both controllers report that.
+- Older clients ignore `retained` and treat retained warnings as current export
+  failures.
+
+Update other health clients to check `retained` on each `unexported` entry and
+`historical` on each export summary. An entry is `retained: true` when its own
+read failed, its ownership tenure ended, the candidate inventory failed in this
+tenure, or one of its listed Established peers changed state or restarted; a
+retained warning is not a current export failure. `observed_at` now dates
+successful reads only and stays historical across ownership loss until a read
+succeeds in the new tenure. Blackhole read failures degrade health with
+`blackhole_export_error` even after a committed read.
+
+Reload the [alert rules](grafana.md#export-alerts) and route
+`PrefixdBlackholeExportUnknown` alongside `PrefixdBlackholeNotExported`.
+The new warning fires after 1 minute of read errors on the active controller
+and clears as soon as Prometheus evaluates a clean sample. The five-minute
+warning now aggregates by `(job, fence_domain, reason)` using the peak count
+over the last 2 minutes and drops the `instance` label. This bridges a failed
+pass and a failover inside one `fence_domain`, while delaying clearing until
+2 minutes after the last positive sample (including after a standby step-down).
+A cleared warning alone does not prove recovery.
+
+An isolated export read failure does not open an operations incident or
+interrupt a recovery hold. The evaluator uses peer-session reads and the
+reconciliation result, not the [health detail](../reference/api.md#health-detail-authenticated)
+status. A separate failure of either input still follows its usual thresholds.
+The recovery hold remains two reconciliation intervals or 60 seconds,
+whichever is longer.
+
 ## Upgrade checklist
 
 ### Every install
@@ -954,7 +997,7 @@ exceptions first. For [bare metal](#bare-metal-upgrade), use the service manager
 
 ### Stage the images
 
-Read the [changes since 0.30.0](#after-0300) first. Use Bash in the deployment
+Read the [changes since 0.30.0](#changes-in-0310) first. Use Bash in the deployment
 directory. Run one block at a time in the same shell. **Stop on any error.**
 Keep the old controller running through preflight. For a release,
 [verify the upgrade](#verify-before-upgrading) and
@@ -1045,7 +1088,8 @@ actions and owners, not just counts. The local list covers FlowSpec only.
 Check blackholes and diversions separately if used.
 
 **Will the rules last?** Time a rehearsal on a comparable database. Allow
-for shutdown (30 seconds of drain plus up to 30 seconds for open connections),
+for shutdown (30 seconds of drain, plus up to 30 seconds for a request still in
+progress; open dashboards and idle connections do not extend it),
 backup, verification, migration lock waits, startup and successful renewal.
 Add a margin. Fit that total inside **both** the shortest rule lifetime and
 the remaining lease. `remaining_seconds` is an estimate, not a guarantee;
@@ -1267,7 +1311,7 @@ Check [Customer policy profiles](#customer-policy-profiles),
 and [Review router session health](#review-router-session-health) for the
 dashboard behavior that changed.
 
-## After 0.30.0
+## Changes in 0.31.0
 
 ### Customer policy profiles
 
@@ -1284,7 +1328,7 @@ the field to be present.
 
 ### Systemd units in the release tarball
 
-Releases after 0.30.0 carry the systemd units under `systemd/` in
+Releases from 0.31.0 on carry the systemd units under `systemd/` in
 `prefixd-linux-*.tar.gz`: `prefixd.service`, the GoBGP drop-in under
 `prefixd.service.d/` and the rustbgpd drop-in under `rustbgpd.service.d/`.
 Releases through v0.30.0 have no units in the tarball; keep using the copy in
@@ -1966,6 +2010,17 @@ End-of-RIB, the wait lasts to the end of the restart-marker window. Meanwhile
 helpers can keep routes that were withdrawn during the restart, and traffic for
 them can be lost. Before you restart, set `admin_down = true` or
 `graceful_restart = false` on neighbors you know are away, or delete them.
+During this wait, do not reload an export policy that newly permits blackholes
+for a neighbor: a blackhole that reached it only through that reload can stay
+there after its withdrawal until the wait ends, or in rare cases until the
+session resets. Blackholes that prefixd adds or
+withdraws under an unchanged policy are not affected.
+
+**Speakers with 10,000 or more unicast routes:** neighbors that take IPv4 and
+IPv6 unicast can get their first table in one long step after a planned restart
+if prefixd adds a blackhole early. `rbgp health` can fail meanwhile. It ends by
+itself; do not restart the daemon again. The [speaker
+reference](../reference/speaker-backends.md#rustbgpd-configuration) has the measured times.
 
 **Kernel blackhole routes:** if your config sets or ever set
 `install_blackhole_discard = true` (not in the shipped files; default false),
@@ -2007,8 +2062,10 @@ and plaintext HTTP is loopback-only, so no change is needed.
 - Upgrade prefixd first and check it. 0.90.0 is tested with this release, not
   with 0.30.0.
 - Choose a quiet window. A speaker restart drops the BGP sessions and every
-  injected rule. The running controller adds them again on its next poll
-  (`timers.reconciliation_interval_seconds`, 30 by default).
+  injected rule. The running controller adds its own rules again: with injection
+  leases on, as shipped, within a few seconds after the speaker is back;
+  otherwise on its next poll (`timers.reconciliation_interval_seconds`, 30 by
+  default). Rules that another tool added do not come back.
 - Withdraw active [scrubber diversions](#scrubber-diversion-and-downgrade). A
   speaker restart ends them.
 - Read the
@@ -2048,7 +2105,17 @@ and plaintext HTTP is loopback-only, so no change is needed.
    dc run --rm --no-deps -T rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml
    ```
 
-   Expect `config OK`. Fix what it names before you go on.
+   Expect `config OK`. Fix what it names before you go on. If an override file
+   gives the speaker a fixed address, as `docker-compose.lab.yml` does, this
+   stops with `Address already in use`. Then check without a network, with
+   `IMAGE` as step 1 printed it:
+
+   ```bash
+   docker run --rm --network none \
+     -v "$PWD/configs/rustbgpd.toml:/etc/rustbgpd/config.toml:ro" \
+     IMAGE rustbgpd --check --strict /etc/rustbgpd/config.toml
+   ```
+
 3. Replace only the speaker and leave the controller running:
 
    ```bash
@@ -2058,7 +2125,8 @@ and plaintext HTTP is loopback-only, so no change is needed.
 
    Expect `Version: 0.90.0`.
 4. After one reconciliation interval, compare `ctl speaker list-routes` and the
-   rules on each router with what you had before.
+   rules on each router with what you had before. That list covers FlowSpec only;
+   check blackholes on the routers separately.
 
 **Bare metal:** run `rustbgpd --check` from 0.90.0 as the daemon's user, install
 the new version, restart `rustbgpd`, and after one reconciliation interval
@@ -2097,15 +2165,16 @@ live in the `rustbgpd-runtime` volume, mounted at `/run/rustbgpd`.
 
    On bare metal, delete both files from `runtime_state_dir`.
 5. **Compose:** with the speaker stopped, set `PREFIXD_RUSTBGPD_IMAGE` in
-   `.env` to the 0.88.0 image below, check it, and repeat steps 2 to 4 of
-   Compose above:
+   `.env` to the 0.88.0 image below and check it with this command. Then repeat
+   steps 2 to 4 of Compose above:
 
    ```bash
    dc config --images | grep rustbgpd:
    ```
 
-   Expect `rustbgpd:0.88.0` with its digest, then `Version: 0.88.0`; prefixd
-   still starts. **Bare metal:** run `rustbgpd --check` from 0.88.0 as the
+   Expect `rustbgpd:0.88.0` with its digest, then `Version: 0.88.0`. prefixd
+   keeps running, reports failed reconciliations while the speaker is stopped,
+   and reconnects by itself. **Bare metal:** run `rustbgpd --check` from 0.88.0 as the
    daemon's user, install 0.88.0, start `rustbgpd`, expect `Version: 0.88.0`
    from `rbgp health`, and compare `prefixdctl speaker list-routes` and the
    rules on each router.
@@ -2120,7 +2189,10 @@ refused. The 0.88.0 Graceful Restart defect above applies again.
 ghcr.io/lance0/rustbgpd:0.88.0@sha256:2b89d0e71678d4d951f3aeca89b5de1ade7b6eba7b631a6d257dcf8121376231
 ```
 
-**FRR and blackholes:** with `soft-reconfiguration inbound` on the session, FRR
+**FRR and blackholes:** with Graceful Restart on the session, FRR 10.7.1 kept a
+blackhole while the speaker was away and dropped FlowSpec rules at once. It
+removed the blackhole at End-of-RIB, until prefixd added it again. With
+`soft-reconfiguration inbound` on the session, FRR
 ignores the withdrawal of a stale unicast route after a restart and keeps the
 route until End-of-RIB. rustbgpd's tests saw this with FRR 10.7.1. 0.90.0 does
 not change it. Leave that setting off if a removed blackhole must leave the
@@ -2129,7 +2201,8 @@ router promptly across a speaker restart. FlowSpec rules are not affected.
 ### Check speaker support and blackhole playbooks
 
 Keep rustbgpd at 0.88.0 or later throughout the controller's lifetime, including
-on reconnect. Stop prefixd before changing speakers. The controller checks the
+on reconnect. Stop prefixd before pointing it at another speaker or changing to a
+version that this guide does not name. The controller checks the
 minimum at startup and no longer probes VPN support on each operation.
 
 If you monitor `speaker.vpn_families` or the `blackhole_lease` capability,
@@ -2621,7 +2694,7 @@ rules could lapse while the controller is down.
 
 ## Verify before upgrading
 
-`update verify` first ships in the release after 0.30.0. Use the host
+`update verify` first ships in 0.31.0. Use the host
 `prefixdctl` from that release's `prefixd-linux-*.tar.gz` for your
 architecture, checked as described in [Verify a signed release](#verify-a-signed-release).
 Install cosign 3.1.6 separately.
@@ -2978,7 +3051,7 @@ controlled deployment.
 
 ## Compose container log limits
 
-After 0.30.0, `docker-compose.yml` sets Docker's `json-file` logging driver
+Since 0.31.0, `docker-compose.yml` sets Docker's `json-file` logging driver
 with `max-size: "50m"` and `max-file: "4"` on every service (at most about
 200 MB per service, or about 1.6 GB across all 8 services in a profile).
 
@@ -4779,6 +4852,16 @@ prefixdctl migrations
 ---
 
 ## Version-Specific Notes
+
+### v0.30.0 → 0.31.0
+
+Follow the [upgrade checklist](#upgrade-checklist) in order; it links to every
+step. Keep the speaker running and stop every controller that shares the
+database: migrations 029 to 039 are [one-way](#schema-029-is-one-way), and going
+back needs the final backup. rustbgpd v0.88.0 remains the minimum. Compose now
+pins v0.90.0: [move the speaker](#move-rustbgpd-to-0900) afterward, as a
+separate step.
+See [changes in 0.31.0](#changes-in-0310) for the details by topic.
 
 ### v0.29.1 → 0.30.0
 
