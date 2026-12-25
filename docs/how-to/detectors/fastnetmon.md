@@ -501,7 +501,8 @@ set -u
 umask 077
 payload=$(mktemp) || exit 1
 trap 'rm -f "$payload"' EXIT
-cat > "$payload"
+# FastNetMon sends details only with a ban. On an unban, do not wait for them.
+if [[ "${4:-}" == ban && ! -t 0 ]]; then cat > "$payload"; fi
 
 /usr/local/bin/existing-notify.sh "$@" < "$payload" &
 existing_pid=$!
