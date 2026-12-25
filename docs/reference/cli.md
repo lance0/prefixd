@@ -333,7 +333,7 @@ for each entry in the health response's stable `reasons` list (for example
 `router_session_down` when active rules reach no Established enabled router, or
 `flowspec_export_unexported`). For `flowspec_export_unexported` and
 `blackhole_export_unexported`, status also prints one indented line for each
-entry in the existing `speaker.flowspec_exports.unexported` or
+fresh entry (`retained: false`) in the `speaker.flowspec_exports.unexported` or
 `speaker.blackhole_exports.unexported` list, with its prefix, bounded export
 reason and message (for example `no_established_peer`). It prints at most 32
 of these lines per list, then `and N more` for the rest; the full list stays
@@ -463,6 +463,10 @@ in displayed report fields. JSON prints the versioned report on stdout,
 including the additive `admin_state` on peer checks when present. The CLI
 waits up to ten seconds for the request and body. It never falls back to a
 weaker check.
+
+On an `export` row with `read_failed` or `export_budget_exhausted`,
+`last_complete_read` gives the last successful read time or `none`. In JSON
+this is `observed_at` or `null`. It does not date the failure.
 
 Repeat `--expect-peer ADDR=FAMILY` to check the speaker's configured scope
 locally. Use `ipv4_flowspec`, `ipv6_flowspec`, `l3vpn_ipv4_flowspec` or
@@ -823,14 +827,12 @@ evidence yet; `historical` says the retained evidence is not current until a
 fresh complete read; `unsupported` says this speaker does not report per-peer
 export (rustbgpd does, GoBGP does not); `error` says export is unknown; and
 `no_local_route` says the speaker holds no local route, which reconciliation
-re-adds. When a failed FlowSpec refresh retains the last complete read's peer
+re-adds. When a failed refresh retains the last complete read's peer
 rows, `get` prints `At the last complete read, <time>, the rule was in the
 outgoing table (Adj-RIB-Out) of X of Y Established peers`, counting `X` from
 the committed rows rather than the API's zeroed `counts`, before the peers
-that did not have the rule. A failed blackhole read with no retained rows
-names the attempted read time instead and prints no last-complete-read line.
-Configured peers without an Established session are omitted in the
-non-historical error state because they come from a separate session read.
+that did not have the rule. Without retained peer rows, `get` reports the
+last successful read time or says that no read has succeeded yet.
 Historical evidence that also failed keeps the historical heading and the
 last-complete-read count from its retained rows. An unrecognized status from a
 newer controller is printed as unrecognized without failing the command.
