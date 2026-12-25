@@ -364,7 +364,8 @@ that namespace and disconnects `prefixd-gobgp`), and plain `up -d` does not
 notice edits to `configs/gobgp.conf`. Recreate both together whenever restarting
 GoBGP or applying `configs/gobgp.conf` changes:
 `docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp`.
-Do not select both profiles. Profile selection does not transfer an existing
+The new controller takes over about 20 seconds later and then adds the active
+rules to GoBGP again. Do not select both profiles. Profile selection does not transfer an existing
 database's speaker ownership binding, and the bootstrap refuses to change the
 profile `.env` records.
 

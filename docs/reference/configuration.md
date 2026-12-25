@@ -3101,16 +3101,16 @@ check the image against the deployment's config volume. The parentheses keep
 
 ```bash
 (
-  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.31.0
+  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.31.1
   docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check
 )
 ```
 
 The check changes nothing. To upgrade, continue with the steps for your target
-release in the [upgrade guide](../how-to/upgrading.md#v0300--0310).
-Do not start the new image early. Startup applies database migrations.
-For 0.31.0, stop every controller that shares the database and take a final
-backup first. Migrations 029 to 039 are one-way.
+release in the [upgrade guide](../how-to/upgrading.md#v0310--0311).
+Do not start the new image early. Startup applies database migrations. From
+0.31.0 to 0.31.1 there are none. From 0.30.0, stop every controller that shares
+the database and take a final backup first: migrations 029 to 039 are one-way.
 
 For a configuration change on the **running release only**, keep
 `PREFIXD_IMAGE` set to that release. Use the same Compose files and image

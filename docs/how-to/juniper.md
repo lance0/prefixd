@@ -158,7 +158,7 @@ add `--from-version <installed>` when verifying an upgrade), as in
 [Verify a signed release](upgrading.md#verify-a-signed-release):
 
 ```bash
-tag=v0.31.0
+tag=v0.31.1
 work=$(mktemp -d)
 gh release download "$tag" --repo lance0/prefixd --dir "$work"
 commit=$(gh api "repos/lance0/prefixd/commits/refs/tags/$tag" --jq .sha)
