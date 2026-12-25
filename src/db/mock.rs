@@ -516,6 +516,12 @@ impl MockRepository {
                                 .is_none_or(|id| self.stored_unban(pop, source, id).is_none())
                     })
             });
+            let attacks = self.attacks.lock().unwrap();
+            found.retain(|m| {
+                attacks
+                    .get(&m.last_event_id)
+                    .is_none_or(|attack| attack.ended.is_none())
+            });
         }
         found.sort_by_key(|m| (m.created_at, m.mitigation_id));
         found
@@ -551,9 +557,30 @@ impl MockRepository {
         let mut rules =
             self.live_rules_of_source(&unban.victim_ip, &unban.pop, &unban.source, filter);
         rules.retain(|rule| unban.vector.unban_selects(rule.vector));
-        if let Some(id) = &unban.episode {
-            let ban = self.latest_ban(&unban.source, id).map(|ban| ban.event_id);
-            rules.retain(|rule| Some(rule.last_event_id) == ban);
+        let episode_ban = unban
+            .episode
+            .as_deref()
+            .and_then(|id| self.latest_ban(&unban.source, id))
+            .map(|ban| ban.event_id);
+        let matches_fingerprint = |ban: &AttackEvent| {
+            unban
+                .fingerprint_end
+                .as_ref()
+                .is_some_and(|fp| fp.matches(ban.external_event_id.as_deref()))
+        };
+        if unban.episode.is_some() {
+            let events = self.events.lock().unwrap();
+            rules.retain(|rule| {
+                Some(rule.last_event_id) == episode_ban
+                    || events.iter().any(|ban| {
+                        ban.event_id == rule.last_event_id
+                            && ban.action == "ban"
+                            && ban.source == unban.source
+                            && (ban.ban_admission_pop.as_deref() == Some(&unban.pop)
+                                || ban.ban_admission_pop.is_none())
+                            && matches_fingerprint(ban)
+                    })
+            });
         }
         let mut rules: Vec<_> = rules.into_iter().map(|rule| rule.mitigation_id).collect();
         let vectors = unban.vectors(true);
@@ -562,7 +589,9 @@ impl MockRepository {
                 && ban.source == unban.source
                 && ban.victim_ip == unban.victim_ip
                 && match &unban.episode {
-                    Some(id) => ban.external_event_id.as_ref() == Some(id),
+                    Some(id) => {
+                        ban.external_event_id.as_ref() == Some(id) || matches_fingerprint(ban)
+                    }
                     None => {
                         vectors.contains(&ban.vector.as_str())
                             && !(unban.outgoing && is_incoming(ban))

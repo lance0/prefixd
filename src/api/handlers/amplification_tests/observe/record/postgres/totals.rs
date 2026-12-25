@@ -55,6 +55,7 @@ async fn runs_merge_per_match_and_only_marked_reports_end() {
             victim_ip: base.victim_ip.clone(),
             vector: base.vector,
             episode: None,
+            fingerprint_end: None,
             outgoing: false,
             at: at(seconds),
         };

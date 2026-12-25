@@ -1471,8 +1471,9 @@ pub(crate) async fn handle_unban(
 
 pub(crate) enum UnbanSelection {
     Victim,
-    /// Resolve only the exact episode that last changed a rule.
-    Episode,
+    /// Resolve only the exact episode that last changed a rule, optionally
+    /// closing earlier firings of the same Alertmanager/Grafana fingerprint.
+    Episode(Option<crate::domain::AlertFingerprintEnd>),
 }
 
 /// `turn` began before the caller's first read for this unban. Losing the fence
@@ -1501,7 +1502,10 @@ pub(crate) async fn handle_unban_with_selection(
     let victim = crate::domain::canonical_destination(&input.victim_ip)
         .map_err(|error| AppError(PrefixdError::InvalidPrefix(error.to_string())))?;
 
-    let episode = matches!(selection, UnbanSelection::Episode);
+    let (episode, fingerprint_end) = match selection {
+        UnbanSelection::Victim => (false, None),
+        UnbanSelection::Episode(fingerprint_end) => (true, fingerprint_end),
+    };
     // A controller that lost the fence decides nothing, not even a refusal.
     let failed = |error| {
         let error = turn.ensure().err().unwrap_or(error);
@@ -1565,6 +1569,7 @@ pub(crate) async fn handle_unban_with_selection(
             victim_ip: event.victim_ip.clone(),
             vector,
             episode: event.external_event_id.clone().filter(|_| episode),
+            fingerprint_end,
             outgoing,
             at: event.ingested_at,
         };

@@ -27,6 +27,7 @@ covers the daemon.
 | See what policy would do before it announces | [Dry-run rollout](cookbook/dry-run-rollout.md) |
 | Set up a Juniper MX router and block a first test address | [Juniper](how-to/juniper.md) |
 | Try prefixd with FastNetMon Community, with no router | [FastNetMon starter kit](tutorials/fastnetmon-starter.md) |
+| Connect Grafana Alerting | [Grafana Alerting webhook](how-to/detectors/grafana.md) |
 | Connect FastNetMon | [FastNetMon](how-to/detectors/fastnetmon.md) |
 | Connect a detector without a native adapter | [Generic webhooks](how-to/detectors/generic-webhook.md) · [Wanguard 9](how-to/detectors/wanguard.md) |
 | Connect Kentik with a Custom Webhook | [Kentik](how-to/detectors/kentik.md) |
@@ -84,6 +85,7 @@ Follow a procedure for a specific task.
 | [FRR lab overlay](how-to/frr-lab.md) | Add one FRR peer to the Compose stack and watch a FlowSpec rule arrive and leave. |
 | [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the notify script and monitor Community with a [heartbeat timer](how-to/detectors/fastnetmon.md#community-heartbeats). |
 | [Alertmanager Watchdog](how-to/detectors/alertmanager.md) | Check the notification path independently of attack alerts. |
+| [Grafana Alerting webhook](how-to/detectors/grafana.md) | Connect Grafana Alerting's webhook contact point to `/v1/signals/alertmanager`. |
 | [Generic webhooks](how-to/detectors/generic-webhook.md) | Map detector payloads into attack events. |
 | [Kentik](how-to/detectors/kentik.md) | Connect one incoming host alarm through a custom webhook, starting in dry-run. |
 | [Wanguard 9](how-to/detectors/wanguard.md) | Connect one incoming host anomaly through a signed webhook, starting in dry-run. |

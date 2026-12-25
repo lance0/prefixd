@@ -20,8 +20,8 @@ use crate::api::auth::{
 use crate::auth::AuthSession;
 use crate::db::ListParams;
 use crate::domain::{
-    AttackEventInput, AttackVector, Direction, deserialize_outgoing_size, refuse_nul,
-    validate_confidence, validate_raw_details, validate_source,
+    AttackEventInput, AttackVector, Direction, MAX_STRING_LEN, deserialize_outgoing_size,
+    refuse_nul, validate_confidence, validate_raw_details, validate_source, validate_string_len,
 };
 use crate::error::{ApiErrorCode, PrefixdError};
 
@@ -219,11 +219,11 @@ pub async fn get_signal_group(
 // Alertmanager webhook adapter
 // ==========================================================================
 
-/// Alertmanager v4 webhook payload.
+/// Alertmanager v4 or Grafana v1 webhook payload.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertmanagerWebhookPayload {
-    /// Payload version (expected "4")
+    /// Payload version ("4" for Alertmanager, "1" for Grafana webhook contact points)
     pub version: String,
     /// Group status (firing, resolved)
     #[serde(default)]
@@ -347,16 +347,16 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     annotations.get(key).and_then(|v| v.parse::<i64>().ok())
 }
 
-/// Ingest alerts from Alertmanager v4 webhook
+/// Ingest alerts from Alertmanager v4 or Grafana v1 webhook
 #[utoipa::path(
     post,
     path = "/v1/signals/alertmanager",
     tag = "signals",
     request_body = AlertmanagerWebhookPayload,
     responses(
-        (status = 200, description = "Alerts processed. An alert without labels.victim_ip or labels.vector is an error item with code validation_failed and creates no event or rule. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
-        (status = 503, description = "At least one alert needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Before the handler runs, the answer is an `ErrorResponse`.", body = AlertmanagerWebhookResponse),
-        (status = 400, description = "Malformed payload or unsupported version (expected '4')"),
+        (status = 200, description = "Alerts processed. An alert without labels.victim_ip or labels.vector, a Grafana DatasourceNoData/DatasourceError alert with labels.rulename, or a skipped Grafana outage/edit state reason is an error item with code validation_failed and creates or ends no event or rule. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
+        (status = 503, description = "At least one alert needs a resend, including ban_admission_changed, lookup_unavailable or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Before the handler runs, the answer is an `ErrorResponse`.", body = AlertmanagerWebhookResponse),
+        (status = 400, description = "Malformed payload or unsupported version (expected '4' or '1')"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `alertmanager`"),
     )
@@ -388,14 +388,15 @@ async fn ingest_alertmanager_inner(
     let payload: AlertmanagerWebhookPayload =
         crate::api::error::decode_value(&raw).map_err(malformed)?;
 
-    // Grafana's webhook contact point sends the same fields with version "1",
-    // but its resolved alerts usually carry another `startsAt`, so the end
-    // would not match the attack it ends.
-    if payload.version != "4" {
-        return Err(AppError(PrefixdError::InvalidRequest(
-            "unsupported Alertmanager webhook version, expected '4'".into(),
-        )));
-    }
+    let grafana_v1 = match payload.version.as_str() {
+        "4" => false,
+        "1" => true,
+        _ => {
+            return Err(AppError(PrefixdError::InvalidRequest(
+                "unsupported Alertmanager webhook version, expected '4' or '1'".into(),
+            )));
+        }
+    };
 
     // Validate alerts array is not empty
     if payload.alerts.is_empty() {
@@ -411,7 +412,9 @@ async fn ingest_alertmanager_inner(
 
     let mut wait_until = None;
     for (index, alert) in payload.alerts.into_iter().enumerate() {
-        match process_alertmanager_alert(&state, &grant, &alert, index, &mut wait_until).await {
+        match process_alertmanager_alert(&state, &grant, &alert, index, grafana_v1, &mut wait_until)
+            .await
+        {
             Ok(result) => {
                 processed += 1;
                 results.push(result);
@@ -492,8 +495,68 @@ async fn process_alertmanager_alert(
     grant: &SourceGrant,
     alert: &AlertmanagerAlert,
     index: usize,
+    grafana_v1: bool,
     wait_until: &mut Option<tokio::time::Instant>,
 ) -> Result<AlertmanagerAlertResult, AlertError> {
+    let action = if alert.status == "resolved" {
+        "unban"
+    } else {
+        "ban"
+    };
+
+    // Grafana sends synthetic DatasourceNoData and DatasourceError alerts
+    // (both directly in version "1" and through an external Alertmanager in
+    // version "4") that inherit the rule's static labels and move the original
+    // alert name to `rulename`. Never treat those data source health
+    // notifications as attacks, and return 200 with validation_failed so
+    // Grafana does not retry forever. Require `rulename` so a plain
+    // Alertmanager rule with one of those names is still processed.
+    if let Some(alertname @ ("DatasourceNoData" | "DatasourceError")) =
+        alert.labels.get("alertname").map(String::as_str)
+        && alert
+            .labels
+            .get("rulename")
+            .is_some_and(|value| !value.is_empty())
+    {
+        return Err(AlertError::validation(format!(
+            "ignored Grafana {alertname} alert: data source health notifications are not attack reports"
+        )));
+    }
+    // Skip Grafana state reasons that represent a data source failure or rule
+    // edit rather than an attack start or real recovery (versions "1" and "4").
+    // Firings with "Error, KeepLast" or "NoData, KeepLast" stay attacks;
+    // resolves with "Paused" or "RuleDeleted" still withdraw because no later
+    // resolve will follow.
+    if let Some(reason) = alert
+        .annotations
+        .get("grafana_state_reason")
+        .map(String::as_str)
+    {
+        let skip = if action == "unban" {
+            matches!(
+                reason,
+                "Updated" | "Error" | "NoData" | "Error, KeepLast" | "NoData, KeepLast"
+            )
+        } else {
+            matches!(reason, "NoData" | "Error")
+        };
+        if skip {
+            let kind = if action == "unban" {
+                "resolved alert"
+            } else {
+                "firing alert"
+            };
+            let detail = if action == "unban" {
+                "does not end an attack"
+            } else {
+                "data source health notifications are not attack reports"
+            };
+            return Err(AlertError::validation(format!(
+                "ignored Grafana {kind} with grafana_state_reason={reason}: {detail}"
+            )));
+        }
+    }
+
     // One identity for firing and resolved alerts, independent of timestamp
     // spelling.
     let fingerprint = alert
@@ -508,13 +571,21 @@ async fn process_alertmanager_alert(
         .ok_or_else(|| {
             AlertError::validation("startsAt is required and must be an RFC3339 timestamp")
         })?;
-    let external_event_id = format!("{fingerprint}:{timestamp:.9}");
-
-    let action = if alert.status == "resolved" {
-        "unban"
+    // Alertmanager keeps startsAt, and its endsAt (resolve_timeout, a second
+    // Prometheus) can lie after a newer firing. Grafana can shift startsAt, or
+    // it differs between instances.
+    let end_at = if grafana_v1 {
+        let ends_at = alert
+            .ends_at
+            .as_deref()
+            .and_then(|value| crate::time::parse_report(value).ok());
+        ends_at.map_or(timestamp, |end| end.min(state.clock.now()).max(timestamp))
     } else {
-        "ban"
+        timestamp
     };
+    let external_event_id = format!("{fingerprint}:{timestamp:.9}");
+    validate_string_len(&external_event_id, "event_id", MAX_STRING_LEN)
+        .map_err(AlertError::from_error)?;
 
     // Only these two labels make an attack report. `instance` and `alertname`
     // are ordinary labels, and annotations are not attack fields.
@@ -552,6 +623,8 @@ async fn process_alertmanager_alert(
             super::log_database_error(&error, "alertmanager alert");
             AlertError::from_error(PrefixdError::UnbanStorageUnavailable)
         })?;
+        unban_turn = Some(turn);
+        unban_start = Some(start);
         match ban {
             Some(ban) => {
                 if victim_label.is_none() {
@@ -560,8 +633,6 @@ async fn process_alertmanager_alert(
                 if vector_label.is_none() {
                     vector_label = Some(ban.vector);
                 }
-                unban_turn = Some(turn);
-                unban_start = Some(start);
             }
             None => {
                 let missing = match (victim_label.is_none(), vector_label.is_none()) {
@@ -649,7 +720,9 @@ async fn process_alertmanager_alert(
                         tokio::time::Instant::now(),
                     ),
                 };
-                let episode = UnbanSelection::Episode;
+                let episode = UnbanSelection::Episode(Some(
+                    crate::domain::AlertFingerprintEnd::new(fingerprint, end_at),
+                ));
                 handle_unban_with_selection(state.clone(), grant, input, episode, turn, start).await
             };
             match unban.await {
@@ -1350,8 +1423,15 @@ async fn ingest_fastnetmon_hostgroup(
                 ));
             };
             input.victim_ip = ban.victim_ip;
-            handle_unban_with_selection(state, grant, input, UnbanSelection::Episode, turn, start)
-                .await
+            handle_unban_with_selection(
+                state,
+                grant,
+                input,
+                UnbanSelection::Episode(None),
+                turn,
+                start,
+            )
+            .await
         }
         _ => Err(invalid(
             "a total-hostgroup alert's action must be \"ban\" or \"unban\"",
