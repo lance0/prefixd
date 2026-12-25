@@ -589,8 +589,8 @@ lengths with a leading zero, host bits and uppercase IPv6 remain accepted.
 
 Delete any stored bad row before upgrading. The old release still deletes the
 exact stored spelling through the dashboard, the API or
-`prefixdctl safelist remove '<prefix>'`, and records the audit entry. Find
-every stored row PostgreSQL cannot cast:
+`prefixdctl safelist remove '<prefix>'`; 0.31.0 also records the audit entry.
+Find every stored row PostgreSQL cannot cast:
 
 ```sql
 SELECT prefix FROM safelist WHERE NOT pg_input_is_valid(prefix, 'inet');
@@ -5161,10 +5161,11 @@ migrations 029 to 039 once and requires the coordinated stop and verified backup
 #### Install 0.31.1 with Compose
 
 Run these in the deployment directory, keeping your configuration, `.env` and
-overrides. Stage the updated `grafana/prometheus-alerts.yml`, verify the
-release and export the `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` digests
-as in [Stage the images](#stage-the-images). For GoBGP, use `--profile gobgp`
-and `prefixd-gobgp` instead of `prefixd-rustbgpd` and skip the lease check.
+overrides. Verify the release and export the `PREFIXD_IMAGE` and
+`PREFIXD_DASHBOARD_IMAGE` digests as in [Stage the images](#stage-the-images).
+Only then stage the `grafana/prometheus-alerts.yml` of the verified release.
+For GoBGP, use `--profile gobgp` and `prefixd-gobgp` instead of
+`prefixd-rustbgpd` and skip the lease check.
 
 Check the mounted configuration with the **new** image while 0.31.0 still
 runs:
@@ -5199,10 +5200,13 @@ dc exec -T postgres dropdb -U prefixd "$probe"
 Expect schema **39** and the original row count. Keep the dump off the
 database volume.
 
-Replace the controller alone (on a standby, omit `--wait` and confirm
-`standby` instead of `ready`), then verify schema 39/39 with no new migration,
+Replace the controller alone, then verify schema 39/39 with no new migration,
 status, active routes, lease renewal and reconciliation counters as in
-[Controller restart](#controller-restart):
+[Controller restart](#controller-restart). **When another controller shares the
+database**, omit `--wait --wait-timeout 90` on every host, the active one too:
+the other controller can take over during the restart. The replaced one is then
+a standby, which never becomes `ready`, so `--wait` would fail. Confirm `ready`
+on one controller and `standby` on the others before you replace the next:
 
 ```bash
 dc up -d --no-deps --no-build --wait --wait-timeout 90 prefixd-rustbgpd &&
@@ -5259,10 +5263,15 @@ omits `retained` from health export summaries.
 Pause inputs, let pending withdrawals finish, set `PREFIXD_IMAGE` and
 `PREFIXD_DASHBOARD_IMAGE` to the 0.31.0 digests and replace the controller,
 then the dashboard (do not leave the 0.31.1 dashboard against a 0.31.0
-controller; see [Export evidence after 0.31](#export-evidence-after-031)):
+controller; see [Export evidence after 0.31](#export-evidence-after-031)). When
+another controller shares the database, omit `--wait --wait-timeout 90`, as in
+the upgrade, and confirm `ready` or `standby` before the second command:
 
 ```bash
-dc up -d --no-deps --no-build --wait --wait-timeout 90 prefixd-rustbgpd &&
+dc up -d --no-deps --no-build --wait --wait-timeout 90 prefixd-rustbgpd
+```
+
+```bash
 dc up -d --no-deps --no-build dashboard
 ```
 
@@ -5277,7 +5286,9 @@ Go directly to 0.31.1; there is no need to install 0.31.0 first. Follow
 [v0.30.0 → 0.31.0](#v0300--0310) with the 0.31.1 images and binaries. Also do
 what is listed [before](#before-the-0311-upgrade) and
 [after](#after-the-0311-upgrade) the 0.31.1 upgrade, with 0.30.0 as the running
-release. Migrations 029 to 039 are one-way: going back to 0.30.0 needs the final
+release. With Compose, recreate Prometheus once after the controller, so that it
+reads the staged alert rules:
+`docker compose up -d --no-deps --force-recreate prometheus`. Migrations 029 to 039 are one-way: going back to 0.30.0 needs the final
 backup.
 
 ### v0.30.0 → 0.31.0

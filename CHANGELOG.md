@@ -109,9 +109,10 @@ backup.
 
 - **Old export evidence is no longer shown as current.** After a failed read or a
   change of the active controller, health kept the last list of routes that no
-  peer receives and called it current. It now marks each entry with `retained`
-  and each summary with `historical`, and a new alert reports when the export of
-  blackhole routes can't be read. See [export
+  peer receives and called it current. It now marks each entry with `retained`,
+  and `historical` on a summary also covers a changed or restarted peer. A failed
+  read of the blackhole exports always degrades health with
+  `blackhole_export_error`, and a new alert reports it. See [export
   evidence](docs/how-to/upgrading.md#export-evidence-after-031).
 - Alert deliveries follow no redirects and report a 3xx response as a failed
   delivery instead of counting a redirected page as sent. The error says the
@@ -119,7 +120,7 @@ backup.
   configured, without naming the configured URL or the `Location` header. See
   the [alerting guide](docs/how-to/alerting.md#rules-prefixd-enforces).
 - **Resolve kept alert secrets by saved position instead of guessing.** Editing
-  a Slack channel or changing an OpsGenie region, PagerDuty events URL,
+  a Slack channel or changing an Opsgenie region, PagerDuty events URL,
   Telegram chat ID or Generic URL while keeping `"***"` could match another
   saved destination, blame an untouched card or overwrite a saved secret.
   `GET /v1/config/alerting` now returns each destination's 0-based
