@@ -188,6 +188,8 @@ export function validateRule(form: RuleForm, guardrails: RuleGuardrails): RuleEr
 
   if (dstPorts === null) {
     errors.dstPorts = "Comma-separated ports, 0-65535."
+  } else if (dstPorts.length > 0 && (form.protocol === "icmp" || form.protocol === "icmpv6")) {
+    errors.dstPorts = `Protocol ${form.protocol} has no ports. Clear them or choose another protocol.`
   } else if (new Set(dstPorts).size > guardrails.maxPorts) {
     errors.dstPorts = `Too many ports: ${new Set(dstPorts).size} (guardrails.max_ports=${guardrails.maxPorts}).`
   }

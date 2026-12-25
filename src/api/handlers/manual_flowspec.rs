@@ -278,6 +278,12 @@ pub(super) async fn prepare_manual_flowspec(
                 ));
             }
         };
+        if !req.dst_ports.is_empty() && !crate::domain::protocol_has_ports(protocol) {
+            return Err(PrefixdError::InvalidRequest(format!(
+                "protocol {} cannot be combined with dst_ports: only TCP and UDP have ports",
+                req.protocol.as_deref().unwrap_or_default()
+            )));
+        }
         let action_type = match req.action.as_str() {
             "discard" => ActionType::Discard,
             "police" => ActionType::Police,
