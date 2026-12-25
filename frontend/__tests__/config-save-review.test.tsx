@@ -283,7 +283,7 @@ describe("stable destination and adapter pairing", () => {
 
     confirmSaveReview()
     await waitFor(() => expect(puts).toHaveLength(1))
-    expect(puts[0].destinations).toStrictEqual([second])
+    expect(puts[0].destinations).toStrictEqual([{ ...second, saved_index: 1 }])
   })
 
   it("does not call a channel edit an addition and removal or mark secrets changed", async () => {

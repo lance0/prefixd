@@ -70,6 +70,14 @@ it("draws a gap, and not a rate of zero, where an attack was reported without a 
   }
 })
 
+it("leaves out words of the time scale on a narrow chart, but never the first one", () => {
+  const ticks = (container: HTMLElement) => [...container.querySelectorAll<HTMLElement>(".top-full")].map(({ textContent, className }) => [textContent?.slice(0, 5), /@max-\[(\d+)em\]:hidden/.exec(className)?.[1]])
+  const { container: own } = render(<AttackChart attack={rates.attacks[0]} color="red" />)
+  expect(ticks(own)).toEqual([["11:20", undefined], ["11:40", "16"]])
+  const { container: all } = render(<RatesChart rates={rates} slotOf={() => 0} />)
+  expect(ticks(all)).toEqual([["11:10", undefined], ["11:20", "26"], ["11:30", "16"], ["11:40", "26"], ["11:50", undefined]])
+})
+
 it("draws no broken path when there is one point in time or no traffic", () => {
   const { container } = render(<AttackChart attack={{ ...rates.attacks[0], times: [end], bps: [0] }} color="red" />)
   expect(container.innerHTML).not.toMatch(/NaN|Infinity/)

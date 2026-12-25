@@ -239,7 +239,7 @@ export function Fact({ icon: Icon, label, children }: { icon: LucideIcon; label:
 }
 
 export function Heading({ children, aside, level: Level = "h3" }: { children: ReactNode; aside?: ReactNode; level?: "h2" | "h3" }) {
-  return <div className="mb-2 flex items-baseline justify-between gap-3"><Level className="font-medium">{children}</Level>{aside ? <span className="text-xs text-muted-foreground tabular-nums">{aside}</span> : null}</div>
+  return <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-3"><Level className="font-medium">{children}</Level>{aside ? <span className="text-xs text-muted-foreground tabular-nums">{aside}</span> : null}</div>
 }
 
 /** A quiet link at the end of the details, to what belongs to the item. */

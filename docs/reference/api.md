@@ -1964,7 +1964,8 @@ Authorization: Bearer <token>
 | `pop` | string | Exact case-sensitive POP identifier; omitted or literal `all` lists every POP |
 | `acknowledged` | boolean | Filter by acknowledged status (`true`/`false`) |
 | `limit` | integer | Max results (default 100, max 1000) |
-| `cursor` | string | Opaque `m1` continuation from the previous `next_cursor` (maximum 128 bytes) |
+| `sort` | string | `created_at` (default) lists the newest first, `expires_at` the next to expire first. Any other value returns `400` |
+| `cursor` | string | Opaque `m1` (`sort=created_at`) or `mx1` (`sort=expires_at`) continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
 | `end` | string | RFC3339 end (exclusive); see [list filters](#list-filters) |
 
@@ -1981,8 +1982,16 @@ NUL return `400`. Omission and literal `all` both preserve the global listing sc
 
 Pages use descending `(created_at, mitigation_id)` order, so equal creation timestamps
 remain complete across page boundaries. Copy `next_cursor` unchanged and keep the
-same filters while paging; omit `cursor` to start a fresh listing. The cursor is
+same filters and `sort` while paging; omit `cursor` to start a fresh listing. The cursor is
 opaque: clients must not construct or interpret its contents.
+
+`sort=expires_at` uses ascending `(expires_at, mitigation_id)` order, so rules past
+their expiry come first. Combine it with live statuses, such as
+`status=active,escalated,withdrawing`: ended rules keep their old `expires_at` and
+would fill the first pages. An extension or a deferred unban changes `expires_at`,
+so a rule that changes between two pages can appear twice or be missed. Read the
+first page again for the current order. A cursor from one order returns `400` with
+the other.
 
 Malformed, oversized and superseded timestamp-only mitigation cursors return
 `400` with a JSON `error`; restart from the first page to obtain a current cursor.
@@ -1991,9 +2000,9 @@ A persisted row that cannot be decoded fails the entire page with `500`, includi
 a corrupt lookahead row; it is never silently omitted or reported as end of history.
 
 `count` is this page's row count, not a global total. The dashboard loads the
-newest rows in this order, sends search and filters to the server, and adds older
-rows to the same list on demand, up to the newest 1,000. It says when there are
-older ones.
+first rows of the chosen order, sends search, filters and order to the server, and
+adds the following rows to the same list on demand, up to the first 1,000. It says
+when there are more.
 
 `withdrawal_pending` has three states. It is absent from responses that did not
 read the withdrawal ledger, including mitigation create, extend and withdraw
@@ -2037,14 +2046,15 @@ POP choices come from `/v1/pops`. Empty choices and the reserved lowercase POP
 identifier `all` are omitted; the API treats `pop=all` as the global listing scope.
 An identifier named `All` remains an exact filter. Search can still find historical
 customer IDs.
-Selection and select-all apply to the loaded rows, up to the 100 targets that one
-request takes. The bulk action reads
-`Withdraw selected (N)`, and its confirmation lists the selected targets with
-their scope, action and expiry from the snapshot taken when it opened. A
-background refresh does not rewrite that snapshot; a row whose target ended or
-changed is marked on that row. Results name the targets and show each failure's
-reason. The target list scrolls by keyboard while the count and confirm action
-stay visible.
+Selection and select-all apply to the loaded rows, up to the 100 targets that
+one request takes. The bulk action reads `Withdraw selected (N)`, and its
+confirmation lists the selected targets with their scope, action and expiry from
+the snapshot taken when it opened. A background refresh does not rewrite that
+snapshot; a row whose target ended or changed is marked on that row. When a
+filter, the search or the order changes, the selection is cleared and the
+confirmation closes. After a request was sent it stays open for the results and
+the retry. Results name the targets and show each failure's reason. The target
+list scrolls by keyboard while the count and confirm action stay visible.
 
 `Retry failed (N)` resends only failed targets. `Retry unknown (N)` resends
 targets whose outcome is unknown. A missing response affects only the targets
@@ -3283,7 +3293,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 ```
 
-Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Each alert in the `alerts[]` array is processed independently.
+Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Any other version, including the `"1"` of Grafana's webhook contact point, is refused with `400`. Each alert in the `alerts[]` array is processed independently.
 
 **Request:**
 
@@ -3321,8 +3331,8 @@ Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting
 
 | AttackEventInput field | Alertmanager source | Fallback |
 |---|---|---|
-| `vector` | `labels.vector` | `labels.alertname` |
-| `victim_ip` | `labels.victim_ip` | `labels.instance` (port stripped) |
+| `vector` | `labels.vector` | Required; `labels.alertname` is not read |
+| `victim_ip` | `labels.victim_ip` | Required; `labels.instance` and annotations are not read |
 | `bps` | `annotations.bps` (parsed as i64) | None |
 | `pps` | `annotations.pps` (parsed as i64) | None |
 | `top_src_ports` | `annotations.top_src_ports`, comma-separated ports such as `"123, 11211"`; read for firing alerts only | None |
@@ -3331,6 +3341,12 @@ Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting
 | `timestamp` | `alerts[].startsAt`, parsed as RFC3339 | Required |
 | `event_id` (dedup) | `alerts[].fingerprint` plus canonical UTC `startsAt` with nanosecond precision | Both required |
 | `source` | hardcoded `"alertmanager"` | — |
+
+Only `labels.victim_ip` and `labels.vector` make a firing attack report. A
+firing alert without either label fails as its own result with
+`status: "error"`, `code: "validation_failed"`, and a message naming the
+missing label. It creates no event or rule, does not affect other alerts in the
+batch, and leaves the response at HTTP 200, so Alertmanager does not resend it.
 
 `annotations.bps` and `annotations.pps` must be plain integers. Any other value,
 such as `5G`, `1.5e9` or `100.0`, counts as missing, so the event never reaches a
@@ -3345,9 +3361,14 @@ fingerprints and missing or invalid `startsAt` values fail that alert with
 
 A resolved notification selects only live mitigations owned by `alertmanager`
 for its victim and vector whose last creating or extending event is that
-firing. A later firing or another source's extension supersedes it, so a delayed
-resolve cannot withdraw the extended rule. With `reports_end` on for
-`alertmanager`, a resolve also decides on the other rules of its firing: see
+firing. It finds the firing by `fingerprint` and `startsAt`. A resolve that
+carries neither `labels.victim_ip` nor `labels.vector` reads the missing values
+from that stored firing, so a mitigation opened by an earlier release from
+`labels.instance` or `labels.alertname` still ends. A resolve with missing
+labels and no stored firing fails with `validation_failed`. A later firing or
+another source's extension supersedes the firing, so a delayed resolve cannot
+withdraw the extended rule. With `reports_end` on for `alertmanager`, a resolve
+also decides on the other rules of its firing: see
 [other open attacks](#ingest-attack-event). A resolve without a matching firing
 selects nothing. Retries reuse the resolve's original target set, including
 when that set was empty.
@@ -3405,7 +3426,7 @@ produces `503`.
 
 | Status | Reason |
 |--------|--------|
-| 400 | Malformed payload (invalid JSON, wrong version, empty alerts) |
+| 400 | Malformed payload (invalid JSON, version other than `"4"` or `"1"`, empty alerts) |
 | 401 | Authentication required |
 | 403 | The credential is not bound to `alertmanager` |
 | 503 | At least one item needs a retry, for example a pending withdrawal or unavailable storage. The body lists every alert. `internal_error` alone leaves the response at `200` |
@@ -3414,7 +3435,8 @@ produces `503`.
 
 **Alertmanager Configuration Snippet:**
 
-To point Alertmanager at prefixd, add a webhook receiver to your `alertmanager.yml`:
+To point Alertmanager at prefixd, add a webhook receiver and an attack alert
+route to your `alertmanager.yml`:
 
 ```yaml
 receivers:
@@ -3428,7 +3450,23 @@ receivers:
             # readable by the Alertmanager user only (owned by it, mode 0400)
             credentials_file: /etc/alertmanager/prefixd-token
         send_resolved: true
+
+# Merge into the existing route tree and put it before broader routes. An alert
+# that matches goes only here; add `continue: true` to notify others as well.
+route:
+  routes:
+    - matchers:
+        - prefixd_attack="true"
+      receiver: 'prefixd'
+      group_by: ['victim_ip', 'vector']
+      group_wait: 1s
+      group_interval: 15s
 ```
+
+Attack alert rules set the `prefixd_attack: "true"`, `victim_ip` and `vector`
+labels; the route selects that label rather than `severity`, and the
+short waits and grouping keep Alertmanager's defaults from holding back a
+second victim's alert for up to five minutes.
 
 ### FastNetMon Webhook
 
@@ -5978,11 +6016,13 @@ Returns configured alert destinations with secrets redacted.
 {
   "destinations": [
     {
+      "saved_index": 0,
       "type": "slack",
       "webhook_url": "***",
       "channel": "#ddos-alerts"
     },
     {
+      "saved_index": 1,
       "type": "pagerduty",
       "routing_key": "***",
       "routing_key_env": "PAGERDUTY_ROUTING_KEY",
@@ -5996,12 +6036,16 @@ Returns configured alert destinations with secrets redacted.
 }
 ```
 
-A secret read from the environment keeps its `***` value and adds the
-variable name in its `*_env` key, such as `routing_key_env`. Variable names are
-not secret; their values are never returned. See
+Each destination carries `saved_index`, its 0-based position in the saved list
+at that `revision` (the same position `POST /v1/config/alerting/test` reports
+in `index`). `saved_index` is an API-only field: it is never written to
+`alerting.yaml` and is refused if present in `alerting.yaml` or inline
+`alerting` in `prefixd.yaml`. A secret read from the environment keeps its `***`
+value and adds the variable name in its `*_env` key, such as `routing_key_env`.
+Variable names are not secret; their values are never returned. See
 [alert destination secrets](configuration.md#alert-destination-secrets).
 
-**Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. See ADR 017.
+**Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. Alert deliveries follow no redirects; a 3xx response fails the delivery. Set each destination to its final URL. See ADR 017.
 
 **Operational incidents:** `operations` is a per-destination boolean, default `false`, returned only when `true`. A destination with `operations: true` receives `operations.degraded` and `operations.recovered`; filters never select them. Startup, reload and `PUT /v1/config/alerting` reject either name in the global or a destination's `events` list with `400` and `validation_failed` and `details.errors`, each error naming the key path and telling the operator to set `operations: true` instead. The editor's `PUT` keeps the flag as sent. See [operational incidents](../how-to/alerting.md#send-operational-incidents).
 
@@ -6035,7 +6079,12 @@ serialized result over 4 MiB returns `400 validation_failed`. The revision
 covers the file bytes including real secrets, so a GET response's redacted JSON
 is not hashed; never derive a revision from it.
 
-**Secret merge:** If a secret field (e.g. `webhook_url`, `bot_token`, `routing_key`, `api_key`, `secret`) equals `"***"`, the server carries forward the real secret from the matching existing destination. New destinations must provide actual secrets. A destination may keep an existing `*_env` key, with `"***"` beside it, only when its type, variable name and `events_url`, `url`, `chat_id` or `region` match a running destination. A new or changed `*_env` key returns 400 before any variable is read; set `*_env` keys in `alerting.yaml` on the controller host. Setting both a literal secret and its `*_env` key is rejected. Inherited `"***"` secrets come only from destinations with inline secrets. A generic destination's redacted `url`, `secret` and header values all come from one uniquely matching running generic destination, matched by `url_env`, by `url`, or, when the URL is also redacted, by being the only inline-URL generic destination. An unresolved or ambiguous match returns 400, so `"***"` is never saved.
+**Secret merge:** If a secret field (e.g. `webhook_url`, `bot_token`, `routing_key`, `api_key`, `url`, `secret`) or a generic header value equals `"***"`, the server carries forward the real secret solely from `saved_index`, the destination's 0-based position in the saved list pinned by `revision`. Nothing is guessed by channel, region, URL or uniqueness. A client that reads `GET /v1/config/alerting`, edits the returned objects and sends them back in `PUT` keeps working because `GET` populates `saved_index` on every entry. New destinations omit `saved_index` and must provide literal secrets.
+
+- Each `saved_index` must be in range, have the same destination `type`, and be used at most once across the request. Omitting `saved_index` on a `"***"` secret, passing an out-of-range or mismatched index, or reusing one `saved_index` twice returns `400` naming the destination (`destination[i] (<type>)`) and telling the operator to enter the secret again.
+- A saved secret is never redirected to a new target: changing `chat_id` (Telegram), `events_url` (PagerDuty), `region` (OpsGenie) or `url` (Generic) while keeping a `"***"` secret or header returns `400` naming that destination. Only Slack's legacy `channel` field may change with a kept secret.
+- A destination may keep an existing `*_env` key (with `"***"` beside it) only when its `saved_index` points to the same unused saved destination and its type, variable name and `events_url`, `url`, `chat_id` or `region` are unchanged. A new, duplicated, repositioned-without-`saved_index` or retargeted `*_env` key returns `400` before any variable is read; set `*_env` keys in `alerting.yaml` on the controller host. Setting both a literal secret and its `*_env` key is rejected. Inherited `"***"` secrets come only from destinations with inline secrets.
+- `saved_index` is never written to `alerting.yaml` and is refused by startup, `prefixd --check` and reload if placed in a configuration file.
 
 **Validation rules:**
 - Slack/Discord/Teams: `webhook_url` required, max 1024 UTF-8 bytes, must be valid `https://` URL
@@ -6072,7 +6121,11 @@ from 0; clients key results by it rather than by array position. Requires admin
 role. PagerDuty and Opsgenie incidents the test opens are resolved or closed
 using a unique `prefixd-test-<UUID>` ID. Opsgenie confirms asynchronous
 creation before cleanup and confirms closure; failed cleanup is a test error.
-HTTP error bodies are omitted; errors contain only the destination and status. See
+HTTP error bodies are omitted; errors contain only the destination and status.
+A 3xx response is a failed delivery because prefixd follows no redirects; its
+error is `<type> answered with a redirect (HTTP <status>); configure the final
+URL for this destination`. Redirect errors contain neither the configured URL
+nor the `Location` header. See
 [send a test alert](../how-to/alerting.md#send-a-test-alert).
 
 **Response:**
@@ -6698,6 +6751,20 @@ prefixd_http_requests_total{method="POST",route="/v1/events",status_class="2xx"}
 prefixd_http_rate_limited_total{class="ingest"} 12
 ```
 
+### HTTP request series
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `prefixd_http_in_flight_requests` | `method`, `route` | Requests currently executing in the HTTP middleware. Decremented on normal completion and when a client disconnects before a response is sent. |
+| `prefixd_http_requests_total` | `method`, `route`, `status_class` | Completed and canceled HTTP requests. `status_class` is one of `1xx`, `2xx`, `3xx`, `4xx`, `5xx`, or `canceled`. |
+| `prefixd_http_request_duration_seconds` | `method`, `route`, `status_class` | Request latency in seconds (or time waited before disconnect when `status_class="canceled"`). |
+
+Scrapes of `/metrics` are excluded from these three series. When a client
+disconnects while a request is still running, the middleware's drop guard
+lowers `prefixd_http_in_flight_requests` and records the canceled request under
+`status_class="canceled"` so client timeouts remain visible in total request
+rate and duration histograms without triggering `status_class="5xx"` alerts.
+
 ### Alerting series
 
 | Metric | Labels | Meaning |
@@ -7031,9 +7098,21 @@ The report includes a summary, chronological timeline, host events with peak
 traffic when applicable, mitigation matches/actions/expiry/durations, and audit
 trail. It identifies saved intent and leaves router enforcement unobserved.
 
-The report selects the newest 100 mitigations for the exact stored target. An undecodable mitigation
-within that selection returns `500` rather than a successful report missing that
-row. Mitigations for other targets or outside that limit do not affect the selection.
+The report selects the newest 100 mitigations and, for a host report, the newest
+1,000 events for the exact stored target. It selects up to the newest 1,000
+audit entries whose target is one of those mitigations or events, filtered in
+SQL before the limit is applied, so newer audit rows for other targets do not
+hide this incident's trail. When any of these limits cuts the selection short,
+the report states the limit and that older rows are omitted. An undecodable
+mitigation within the mitigation selection returns `500` rather than a
+successful report missing that row. Mitigations for other targets or outside
+that limit do not affect the selection.
+
+The report requires only authentication and stays available to every role.
+Operator and Admin reports include audit actors and withdrawal reasons. Below
+Operator, audit actors are omitted from the timeline and audit trail, and
+withdrawal reasons are omitted from the timeline; audit timestamps, actions and
+targets remain.
 
 **Response:** `200 OK` with `Content-Type: text/markdown`
 

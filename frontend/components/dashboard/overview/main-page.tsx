@@ -110,7 +110,10 @@ function Content() {
       isWide={view === "live"}
       className="pt-5"
     >
-      <h1 tabIndex={-1} className="min-h-7 text-xl font-semibold tracking-tight text-balance">{data.title}</h1>
+      <div>
+        <h1 tabIndex={-1} className="min-h-7 text-xl font-semibold tracking-tight text-balance">{data.title}</h1>
+        {data.titleNote ? <p className="mt-1 text-pretty text-muted-foreground">{data.titleNote}</p> : null}
+      </div>
       {data.isSettled ? (
         <>
           <Needs data={data} selection={selection} />

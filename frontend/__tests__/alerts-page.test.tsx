@@ -158,7 +158,11 @@ describe("changing a destination", () => {
     fireEvent.change(url, { target: { value: "" } })
     expect(screen.queryByRole("region", { name: "Unsaved changes" })).not.toBeInTheDocument()
     fireEvent.change(screen.getByLabelText("HMAC Secret (optional)"), { target: { value: "typed" } })
-    expect((await save()).destinations).toEqual([slack, pager, { ...hook, secret: "typed" }])
+    expect((await save()).destinations).toEqual([
+      { ...slack, saved_index: 0 },
+      { ...pager, saved_index: 1 },
+      { ...hook, secret: "typed", saved_index: 2 },
+    ])
   })
 
   it("removes the signing secret only on purpose, and takes that back", async () => {
@@ -169,7 +173,7 @@ describe("changing a destination", () => {
     fireEvent.click(screen.getByRole("button", { name: "Keep the secret" }))
     expect(screen.queryByRole("region", { name: "Unsaved changes" })).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole("button", { name: "Remove the secret" }))
-    expect((await save()).destinations[2]).toEqual({ ...hook, secret: "" })
+    expect((await save()).destinations[2]).toEqual({ ...hook, secret: "", saved_index: 2 })
   })
 
   it("lets a stored event go that prefixd never sends or does not know", async () => {
