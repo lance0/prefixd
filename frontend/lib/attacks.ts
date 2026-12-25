@@ -18,7 +18,7 @@ export function reportOf(rule: Pick<Mitigation, "last_event_id">, events: Event[
 }
 
 /** Storing a report and what follows from it take one request, which is no longer than this. */
-const ONE_REQUEST_MS = 5_000
+export const ONE_REQUEST_MS = 5_000
 
 /**
  * Who made a rule. The controller names only a detector's decision, so a rule
@@ -52,7 +52,7 @@ function sameAttack(a: Place, b: Place): boolean {
 }
 
 /** All locations that share a database add to one group. */
-function isOfGroup({ victim_ip, vector, primary_dimensions }: SignalGroup, place: Place): boolean {
+export function isOfGroup({ victim_ip, vector, primary_dimensions }: SignalGroup, place: Place): boolean {
   return victim_ip === place.victim_ip && vector === place.vector && (place.pop !== null && primary_dimensions?.pops?.includes(place.pop) === true)
 }
 

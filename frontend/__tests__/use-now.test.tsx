@@ -179,6 +179,17 @@ describe("what is going on now", () => {
     expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: false })
   })
 
+  it("counts an attack that waits only when a report that settled it would be here", async () => {
+    groups = [group("198.51.100.40"), group("198.51.100.41")]
+    // The newest reports do not reach back to when the attacks began, and one of the two is not among them.
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") || query.has("attack")
+      ? json({ events: [], count: 0, next_cursor: null, has_more: false })
+      : json({ events: [report("198.51.100.40", "awaiting_corroboration")], count: 1, next_cursor: null, has_more: true })))
+    const { result } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["198.51.100.40", "203.0.113.2"], isComplete: false }))
+    expect(result.current.waiting).toHaveLength(2)
+  })
+
   it("counts an address once in every spelling, and each rule that matches only a source", async () => {
     const sourceOnly = (id: string, src_prefix: string) => rule(id, "any", { dst_prefix: "0.0.0.0/0", src_prefix })
     mitigations = [rule("v6", "2001:db8::10"), rule("mapped", "::ffff:203.0.113.10"), sourceOnly("one", "198.51.100.0/25"), sourceOnly("two", "198.51.100.128/25")]
