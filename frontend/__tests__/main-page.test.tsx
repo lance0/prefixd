@@ -24,11 +24,11 @@ const route = (victim_ip: string): LocalFlowSpecRule => ({ nlri: { dst_prefix: `
 
 const group = (victim_ip: string): SignalGroup => ({
   group_id: `group-${victim_ip}`, victim_ip, vector: "udp_flood", created_at: at(-60), window_expires_at: at(240), derived_confidence: 0.8,
-  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large",
+  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large", primary_dimensions: { pops: ["iad1"] },
 })
 
 const report = (victim_ip: string, overrides: Partial<Event> = {}): Event => ({
-  event_id: `event-${victim_ip}`, external_event_id: null, source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
+  event_id: `event-${victim_ip}`, external_event_id: null, pop: "iad1", source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
   action: "ban", protocol: 17, bps: 5e9, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome: "mitigated", ...overrides,
 })
 

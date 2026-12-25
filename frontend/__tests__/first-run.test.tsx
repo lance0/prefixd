@@ -18,7 +18,7 @@ const rule = (id: string, victim_ip: string): Mitigation => ({
   acknowledged_by: null, origin_mode: "enforced",
 })
 const report = (victim_ip: string): Event => ({
-  event_id: `event-${victim_ip}`, external_event_id: null, source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
+  event_id: `event-${victim_ip}`, external_event_id: null, pop: "iad1", source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
   action: "ban", protocol: 17, bps: 5e9, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome: "mitigated",
 })
 

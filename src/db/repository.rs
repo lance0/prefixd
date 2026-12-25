@@ -3164,7 +3164,8 @@ impl RepositoryTrait for Repository {
                 event_time_sql!(),
                 r#" AS event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop,
+                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage,
+                   COALESCE(ban_admission_pop, unban_pop) AS ban_admission_pop,
                    COALESCE(unban_kept_ids, '{{}}') AS kept_mitigation_ids
             FROM {}
             WHERE ($2::timestamptz IS NULL OR (ingested_at, event_id) < ($2, $5))

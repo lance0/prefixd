@@ -238,7 +238,7 @@ describe("what needs a person", () => {
     vi.useFakeTimers()
 
     try {
-      const group = { group_id: "g", victim_ip: "198.51.100.40", vector: "udp_flood", created_at: at(-60), window_expires_at: at(900), derived_confidence: 0.8, source_count: 1, status: "open", corroboration_met: false, playbook_name: null }
+      const group = { group_id: "g", victim_ip: "198.51.100.40", vector: "udp_flood", created_at: at(-60), window_expires_at: at(900), derived_confidence: 0.8, source_count: 1, status: "open", corroboration_met: false, playbook_name: null, primary_dimensions: { pops: ["iad1"] } }
       controller.route("GET", "/v1/signal-groups", () => failure(500))
       mitigations = [missing("203.0.113.1")]
       signIn(controller, "credentials", operatorResponse("viewer"))
@@ -269,7 +269,7 @@ describe("what needs a person", () => {
     vi.useFakeTimers()
 
     try {
-      const group = { group_id: "g", victim_ip: "198.51.100.40", vector: "udp_flood", created_at: at(-60), window_expires_at: at(900), derived_confidence: 0.8, source_count: 1, status: "open", corroboration_met: false, playbook_name: null }
+      const group = { group_id: "g", victim_ip: "198.51.100.40", vector: "udp_flood", created_at: at(-60), window_expires_at: at(900), derived_confidence: 0.8, source_count: 1, status: "open", corroboration_met: false, playbook_name: null, primary_dimensions: { pops: ["iad1"] } }
       controller.route("GET", "/v1/signal-groups", () => failure(500))
       mitigations = [missing("203.0.113.1")]
       signIn(controller, "credentials", operatorResponse("viewer"))

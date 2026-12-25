@@ -22,11 +22,11 @@ const route = (victim_ip: string): LocalFlowSpecRule => ({ nlri: { dst_prefix: `
 
 const group = (victim_ip: string, overrides: Partial<SignalGroup> = {}): SignalGroup => ({
   group_id: `group-${victim_ip}`, victim_ip, vector: "udp_flood", created_at: at(-60), window_expires_at: at(240), derived_confidence: 0.8,
-  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large", ...overrides,
+  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large", primary_dimensions: { pops: ["iad1"] }, ...overrides,
 })
 
 const report = (victim_ip: string, outcome: Event["outcome"]): Event => ({
-  event_id: `event-${victim_ip}`, external_event_id: null, source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
+  event_id: `event-${victim_ip}`, external_event_id: null, pop: "iad1", source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
   action: "ban", protocol: 17, bps: 1, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome,
 })
 
@@ -71,7 +71,7 @@ describe("what is going on now", () => {
   it("reads the latest reports only when an attack may have no rule", async () => {
     const { result } = show()
     await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: true }))
-    expect(controller.calls("GET", "/v1/events").filter(({ query }) => !query.has("outcome"))).toHaveLength(0)
+    expect(controller.calls("GET", "/v1/events").filter(({ query }) => !query.has("outcome") && !query.has("attack"))).toHaveLength(0)
   })
 
   it.each(["failed", "guardrail_rejected", "conflict", "paused"] as const)("counts an attack without a rule whose report was %s", async (outcome) => {
@@ -123,7 +123,7 @@ describe("what is going on now", () => {
     events = [report("198.51.100.40", "awaiting_corroboration")]
     const { result, handles } = show()
     await waitFor(() => expect(result.current.attacks).toBe("known"))
-    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") ? json({ events: [], count: 0, next_cursor: null, has_more: false }) : failure(500)))
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") || query.has("attack") ? json({ events: [], count: 0, next_cursor: null, has_more: false }) : failure(500)))
     await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
     await waitFor(() => expect(result.current.attacks).toBe("unknown"))
 
@@ -173,7 +173,7 @@ describe("what is going on now", () => {
 
   it("does not count an attack that waits while the reports that can have settled it cannot be read", async () => {
     groups = [group("198.51.100.40")]
-    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") ? json({ events: [], count: 0, next_cursor: null, has_more: false }) : failure(500)))
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") || query.has("attack") ? json({ events: [], count: 0, next_cursor: null, has_more: false }) : failure(500)))
     const { result } = show()
     await waitFor(() => expect(result.current).toMatchObject({ attacks: "unknown", waiting: [{ isConfirmed: false }] }))
     expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: false })

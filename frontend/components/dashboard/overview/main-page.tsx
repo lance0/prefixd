@@ -30,11 +30,11 @@ function subjectOf(id: string, { rules, ended, needs, attacks, attackOf, ruleOf 
   const need = needs.find((one) => one.id === id) ?? null
   const rule = need ? need.rule : rules.find((row) => row.id === id) ?? ended.find((row) => row.id === id) ?? null
   const attack = attacks.find(({ key }) => key === id)
-  const found = rule ? { address: rule.mitigation.victim_ip, vector: rule.mitigation.vector } : need ?? attack
+  const found = rule ? { address: rule.mitigation.victim_ip, vector: rule.mitigation.vector, pop: rule.mitigation.pop } : need ?? attack
 
   if (!found) return null
-  const { address, vector } = found
-  const place = { victim_ip: address, vector }
+  const { address, vector, pop } = found
+  const place = { victim_ip: address, vector, pop }
   const key = attackKey(place)
 
   return { id, key, address, vector, need, attack: attack ?? attackOf(place), rule: rule ?? (need ? null : ruleOf({ key })) }

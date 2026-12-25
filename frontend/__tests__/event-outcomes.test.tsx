@@ -10,7 +10,7 @@ import { itemButton, itemIds, windowWidth } from "./support/list-page"
 const controller = useFakeController()
 
 const base = {
-  external_event_id: null, action: "ban" as const, source: "fastnetmon", vector: "udp_flood",
+  external_event_id: null, pop: "iad1", action: "ban" as const, source: "fastnetmon", vector: "udp_flood",
   event_timestamp: "2026-11-14T00:00:00Z", ingested_at: "2026-11-14T00:00:00Z",
   protocol: 17, bps: 1000, pps: 10, top_dst_ports_json: "[]", confidence: 0.9,
 }

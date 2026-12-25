@@ -1449,6 +1449,7 @@ also retains loaded rows for the app lifetime. Large-history memory and
       "source": "fastnetmon",
       "event_timestamp": "2026-01-18T10:29:58Z",
       "ingested_at": "2026-01-18T10:30:00Z",
+      "pop": "iad1",
       "victim_ip": "203.0.113.10",
       "vector": "udp_flood",
       "protocol": 17,
@@ -1483,6 +1484,10 @@ also retains loaded rows for the app lifetime. Large-history memory and
   "has_more": false
 }
 ```
+
+`pop` is the POP whose controller received the event. POPs that share a database
+list each other's events. It is `null` for events stored before prefixd recorded
+it.
 
 `top_dst_ports_json` is the list as the detector sent it, in its order and with
 any repeats; `"[]"` means no ports were reported.
@@ -1608,6 +1613,7 @@ unchanged; only this detail adds `automatic_stop_at` and optional
   "source": "fastnetmon",
   "event_timestamp": "2026-01-18T10:29:58Z",
   "ingested_at": "2026-01-18T10:30:00Z",
+  "pop": "iad1",
   "victim_ip": "203.0.113.10",
   "vector": "udp_flood",
   "protocol": 17,

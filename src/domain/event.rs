@@ -330,6 +330,7 @@ pub struct AttackEvent {
     #[serde(flatten)]
     pub outcome: EventOutcomeRecord,
     /// Immutable owner of a current ban; historical admission ownership is unknown.
+    /// Event history queries also give the POP that received an unban here.
     #[serde(skip)]
     pub ban_admission_pop: Option<String>,
     /// The original opt-in, read back under the ban admission lock (ADR 045).

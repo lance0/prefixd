@@ -1520,6 +1520,40 @@ async fn another_pop_neither_ends_counts_nor_alerts(db: Db) {
     assert_eq!(w.ended_by("same").await.as_deref(), Some("safelist"));
 }
 
+/// POPs that share a database list each other's reports, so each one names the POP
+/// that received it, also for an unban.
+async fn every_report_names_its_pop(db: Db) {
+    let w = World::new(&db, |settings| settings.pop = "iad1".into());
+    let other = World::at(&db, w.clock.clone(), |s| s.pop = "ams1".into());
+    let sent = [
+        (&w, ban("here")),
+        (&other, ban("there")),
+        (&other, report("there", "unban")),
+    ];
+    for (receiver, body) in sent {
+        let (status, answer) = receiver.event(body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        w.advance(1);
+    }
+    for reader in [&w, &other] {
+        let (_, body) = reader.call("GET", "/v1/events", Value::Null).await;
+        let events = body["events"].as_array().unwrap();
+        let said: Vec<_> = (events.iter())
+            .map(|event| (event["action"].as_str(), event["pop"].as_str()))
+            .collect();
+        let expected = [("unban", "ams1"), ("ban", "ams1"), ("ban", "iad1")];
+        assert_eq!(
+            said,
+            expected.map(|(action, pop)| (Some(action), Some(pop)))
+        );
+        for event in events {
+            let path = format!("/v1/events/{}", event["event_id"].as_str().unwrap());
+            let (_, detail) = reader.call("GET", &path, Value::Null).await;
+            assert_eq!(detail["pop"], event["pop"], "{detail}");
+        }
+    }
+}
+
 /// Configuration files for a reload, without `correlation.yaml`.
 fn config_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -1905,6 +1939,7 @@ on_both!(
     partial_refusal_and_ending_are_independent,
     an_expired_or_withdrawing_rule_is_not_live,
     another_pop_neither_ends_counts_nor_alerts,
+    every_report_names_its_pop,
     a_source_turned_on_ends_its_earlier_attacks_first,
     a_reload_that_stores_ends_delays_no_ban,
     a_page_shows_what_its_filter_saw,

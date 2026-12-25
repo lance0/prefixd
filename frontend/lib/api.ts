@@ -849,6 +849,8 @@ export interface Event {
   ingested_at: string
   victim_ip: string
   vector: string
+  /** The location whose controller received it. Locations that share a database list each other's reports. Null for old ones. */
+  pop: string | null
   /** An unban says that the attack is over; it is never an attack itself. */
   action: "ban" | "unban"
   protocol: number | null
@@ -3294,6 +3296,15 @@ export interface SignalGroup {
   corroboration_met: boolean
   /** Name of the playbook that matched the group's primary event, when one was recorded. */
   playbook_name?: string | null
+  /** Where the attack was reported. */
+  primary_dimensions?: PrimaryDimensions
+}
+
+export interface PrimaryDimensions {
+  customer_ids?: string[]
+  pops?: string[]
+  service_ids?: string[]
+  interfaces?: string[]
 }
 
 export interface SignalGroupEvent {
