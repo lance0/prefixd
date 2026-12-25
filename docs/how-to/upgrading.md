@@ -43,6 +43,57 @@ status. A separate failure of either input still follows its usual thresholds.
 The recovery hold remains two reconciliation intervals or 60 seconds,
 whichever is longer.
 
+## Alertmanager attack labels
+
+Alertmanager attack reports now read only `labels.victim_ip` and
+`labels.vector`. `labels.instance` and `labels.alertname` are ordinary alert
+labels, and annotations were never read. A firing alert without `labels.victim_ip`
+or `labels.vector` gets its own `validation_failed` result, creates no event or
+rule, leaves other alerts in the batch processed, and returns HTTP 200 so it is
+not retried forever.
+
+Setups that relied on the `labels.instance` or `labels.alertname` fallback stop
+creating rules. Set the two labels on the attack rules, or add them with
+Prometheus alert relabeling for attack alerts carrying the `prefixd_attack:
+"true"` route label used in [Alertmanager setup](deployment.md#alertmanager-setup):
+
+```yaml
+# prometheus.yml
+alerting:
+  alert_relabel_configs:
+    - source_labels: [prefixd_attack, victim_ip, instance]
+      separator: ';'
+      regex: 'true;;([0-9.]+)(?::[0-9]+)?'
+      target_label: victim_ip
+      replacement: '$1'
+    - source_labels: [prefixd_attack, vector, alertname]
+      separator: ';'
+      regex: 'true;;(.+)'
+      target_label: vector
+      replacement: '$1'
+```
+
+A label that an attack rule already sets stays as it is. For an IPv6
+`instance`, set `victim_ip` explicitly in the rule. Move the route off
+`severity` to an operator-owned label. On that route, group by `victim_ip` and
+`vector` with a short `group_wait` and `group_interval`; the defaults can hold a
+second victim's alert back for up to five minutes.
+
+**Keep the old route to prefixd beside the new one until every alert that fired
+before the change has resolved.** New labels make a new alert. The old one
+resolves with its old labels, so the new route alone never delivers its end, and
+its rule stays until it expires; with `reports_end` on, prefixd can also keep
+renewing it. Keeping the old route is safe: an ordinary alert on it gets only
+`validation_failed`.
+
+A resolved alert that lacks `labels.victim_ip` or `labels.vector` reads the
+missing values from its stored firing, found by `fingerprint` and `startsAt`, so
+an attack opened by 0.31.0 from `labels.instance` ends when its resolved
+notification arrives. A resolve with missing labels and no
+stored firing fails validation without a retry. Grafana's webhook contact point,
+which sends the same fields with version `"1"`, is also accepted; see the
+[API reference](../reference/api.md#alertmanager-webhook).
+
 ## Upgrade checklist
 
 ### Every install
@@ -64,6 +115,7 @@ whichever is longer.
 |---|---|---|
 | FastNetMon script | Remove `EVENT_POST_ATTEMPTS`; after controller upgrades, install the new script and check `min_bps`/`min_pps` playbooks. [FastNetMon restart retries](#fastnetmon-restart-retries), [FastNetMon outgoing reports](#fastnetmon-outgoing-reports) | Before, after |
 | webhook or Alertmanager senders | Check port arrays, source/size fields, event IDs, NULs and time formats; handle `paused`, `attack_already_ended`, `awaiting_corroboration` and retryable 503 responses; inspect `failed` on 200. [Check webhook port formats](#check-webhook-port-formats), [Late detector reports](#late-detector-reports), [Time text and input](#time-text-and-input) | Before, after |
+| Alertmanager attack alerts | Add `labels.victim_ip` and `labels.vector` (or relabel them) and add a route for an operator-owned label. Remove the old route to prefixd only after every alert from before the change has resolved. [Alertmanager attack labels](#alertmanager-attack-labels) | Before, after |
 | own scripts that read exit codes, outcomes or times | Parse times instead of comparing their text; handle exit 4, 9 and 12, withdrawal `not_saved`/`unknown`/`pending`, `paused`, `attack_already_ended` and bulk `failed`/`pending`/`unknown` counts. [Time text and input](#time-text-and-input), [Withdrawal answers](#withdrawal-answers), [Review protection loss](#review-protection-loss) | Before, after |
 | API or configuration clients | Send configuration `revision` on every `PUT`; handle playbook `mode`, missing `policy_profile`, audit filters, account columns, typed errors and missing policy decisions. [Update configuration writers](#update-configuration-writers), [Update the API clients](#update-the-api-clients) | Before, after |
 | alert destinations with event filters | Add `event.not_owned`, `event.outgoing_only`, `attack.unprotected` and `attack.ending`; remove `mitigation.escalated` and review lists that become empty. [Uncovered address warnings](#uncovered-address-warnings), [Remove escalation filters](#remove-escalation-filters) | Before |

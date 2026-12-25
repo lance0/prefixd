@@ -3299,7 +3299,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 ```
 
-Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Each alert in the `alerts[]` array is processed independently.
+Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config) or a [Grafana alerting webhook payload](https://grafana.com/docs/grafana/latest/alerting/configure-notifications/manage-contact-points/integrations/webhook-notifier/) with version `"1"`. The fields read by the adapter have the same meaning in both formats. Each alert in the `alerts[]` array is processed independently.
 
 **Request:**
 
@@ -3337,8 +3337,8 @@ Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting
 
 | AttackEventInput field | Alertmanager source | Fallback |
 |---|---|---|
-| `vector` | `labels.vector` | `labels.alertname` |
-| `victim_ip` | `labels.victim_ip` | `labels.instance` (port stripped) |
+| `vector` | `labels.vector` | Required; `labels.alertname` is not read |
+| `victim_ip` | `labels.victim_ip` | Required; `labels.instance` and annotations are not read |
 | `bps` | `annotations.bps` (parsed as i64) | None |
 | `pps` | `annotations.pps` (parsed as i64) | None |
 | `top_src_ports` | `annotations.top_src_ports`, comma-separated ports such as `"123, 11211"`; read for firing alerts only | None |
@@ -3347,6 +3347,12 @@ Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting
 | `timestamp` | `alerts[].startsAt`, parsed as RFC3339 | Required |
 | `event_id` (dedup) | `alerts[].fingerprint` plus canonical UTC `startsAt` with nanosecond precision | Both required |
 | `source` | hardcoded `"alertmanager"` | — |
+
+Only `labels.victim_ip` and `labels.vector` make a firing attack report. A
+firing alert without either label fails as its own result with
+`status: "error"`, `code: "validation_failed"`, and a message naming the
+missing label. It creates no event or rule, does not affect other alerts in the
+batch, and leaves the response at HTTP 200, so Alertmanager does not resend it.
 
 `annotations.bps` and `annotations.pps` must be plain integers. Any other value,
 such as `5G`, `1.5e9` or `100.0`, counts as missing, so the event never reaches a
@@ -3361,9 +3367,14 @@ fingerprints and missing or invalid `startsAt` values fail that alert with
 
 A resolved notification selects only live mitigations owned by `alertmanager`
 for its victim and vector whose last creating or extending event is that
-firing. A later firing or another source's extension supersedes it, so a delayed
-resolve cannot withdraw the extended rule. With `reports_end` on for
-`alertmanager`, a resolve also decides on the other rules of its firing: see
+firing. It finds the firing by `fingerprint` and `startsAt`. A resolve that
+carries neither `labels.victim_ip` nor `labels.vector` reads the missing values
+from that stored firing, so a mitigation opened by an earlier release from
+`labels.instance` or `labels.alertname` still ends. A resolve with missing
+labels and no stored firing fails with `validation_failed`. A later firing or
+another source's extension supersedes the firing, so a delayed resolve cannot
+withdraw the extended rule. With `reports_end` on for `alertmanager`, a resolve
+also decides on the other rules of its firing: see
 [other open attacks](#ingest-attack-event). A resolve without a matching firing
 selects nothing. Retries reuse the resolve's original target set, including
 when that set was empty.
@@ -3421,7 +3432,7 @@ produces `503`.
 
 | Status | Reason |
 |--------|--------|
-| 400 | Malformed payload (invalid JSON, wrong version, empty alerts) |
+| 400 | Malformed payload (invalid JSON, version other than `"4"` or `"1"`, empty alerts) |
 | 401 | Authentication required |
 | 403 | The credential is not bound to `alertmanager` |
 | 503 | At least one item needs a retry, for example a pending withdrawal or unavailable storage. The body lists every alert. `internal_error` alone leaves the response at `200` |
@@ -3430,7 +3441,8 @@ produces `503`.
 
 **Alertmanager Configuration Snippet:**
 
-To point Alertmanager at prefixd, add a webhook receiver to your `alertmanager.yml`:
+To point Alertmanager at prefixd, add a webhook receiver and an attack alert
+route to your `alertmanager.yml`:
 
 ```yaml
 receivers:
@@ -3444,7 +3456,23 @@ receivers:
             # readable by the Alertmanager user only (owned by it, mode 0400)
             credentials_file: /etc/alertmanager/prefixd-token
         send_resolved: true
+
+# Merge into the existing route tree and put it before broader routes. An alert
+# that matches goes only here; add `continue: true` to notify others as well.
+route:
+  routes:
+    - matchers:
+        - prefixd_attack="true"
+      receiver: 'prefixd'
+      group_by: ['victim_ip', 'vector']
+      group_wait: 1s
+      group_interval: 15s
 ```
+
+Attack alert rules set the `prefixd_attack: "true"`, `victim_ip` and `vector`
+labels; the route selects that label rather than `severity`, and the
+short waits and grouping keep Alertmanager's defaults from holding back a
+second victim's alert for up to five minutes.
 
 ### FastNetMon Webhook
 
