@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise the upgrade guide against private Compose projects. Requires tag v0.30.0."""
+"""Exercise the upgrade guide against private Compose projects. Requires tag v0.30.0.
+
+Runs two tests at a time and prints each one's output when it ends. Test names as
+arguments run just those, one after the other.
+"""
 
 import http.client
 import json
@@ -9,9 +13,11 @@ import runpy
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -898,5 +904,30 @@ test ! -e "$backup/final.dump" && touch "$HOME/survived"
                 self.refused(reason)
 
 
+def run_alone(name):
+    started = time.monotonic()
+    result = subprocess.run(
+        [sys.executable, __file__, f"PostgresCompose.{name}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    verdict = "ok" if result.returncode == 0 else "FAILED"
+    print(f"{result.stdout}== {name}: {verdict} in {time.monotonic() - started:.1f}s", flush=True)
+    return result.returncode == 0
+
+
+def run_all():
+    """Every project has its own name, volumes, networks and ports, so two can run at once."""
+    names = unittest.defaultTestLoader.getTestCaseNames(PostgresCompose)
+    with ThreadPoolExecutor(2) as pool:
+        passed = list(pool.map(run_alone, names))
+    failed = [name for name, ok in zip(names, passed, strict=True) if not ok]
+    print(f"Ran {len(names)} tests, {len(failed)} failed: {' '.join(failed)}".rstrip(": "))
+    return bool(failed) or not names
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) > 1:
+        unittest.main()
+    sys.exit(run_all())
