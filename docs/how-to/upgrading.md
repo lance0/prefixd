@@ -98,8 +98,9 @@ recreated it.
    then none.
 
 If `networks` or a port mapping stays on `gobgp`, or if you start only the
-controller with `--no-deps`, `up -d` stops with an error and the old containers
-keep running. After the change, `docker network connect` commands need
+controller with `--no-deps`, `up -d` stops with an error. GoBGP and its rules stay
+up, but the controller is already stopped: correct the override and run `up -d`
+again, because no rule expires on time without it. After the change, `docker network connect` commands need
 `prefixd-gobgp-net`. Everything else keeps its name.
 
 To go back, restore the old `docker-compose.yml`, override files and image
