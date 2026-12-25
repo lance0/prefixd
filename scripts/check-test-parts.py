@@ -32,7 +32,8 @@ def selected(command):
     """The target kinds one `cargo test` command runs."""
     args = shlex.split(command)
     kinds = [kind for kind in ("lib", "doc") if f"--{kind}" in args]
-    kinds += [kind for kind in ("bin", "bench", "example") if f"--{kind}s" in args]
+    plurals = {"bin": "--bins", "bench": "--benches", "example": "--examples"}
+    kinds += [kind for kind, flag in plurals.items() if flag in args]
     if "--test" in args:
         if args[args.index("--test") + 1] != "*":
             raise SystemExit(f"error: {command!r} names one test file; use --test '*'")
@@ -64,6 +65,7 @@ def self_test():
     ]
     metadata["packages"][0]["targets"].append(target("example", "e"))
     assert list(problems(metadata, [unit, integration, doc])) == ["example target e runs 0 times"]
+    assert selected("cargo test --benches --examples") == ["bench", "example"]
 
 
 def main():
