@@ -5,9 +5,9 @@ use std::sync::Mutex;
 use uuid::Uuid;
 
 use super::{
-    GlobalStats, ListParams, MitigationListParams, MitigationListRow, NotificationPreferences,
-    PendingWithdrawal, PopInfo, PopStats, QuotaUsage, RepositoryTrait, SafelistEntry,
-    TimeseriesBucket, WithdrawalBacklog,
+    GlobalStats, ListParams, MitigationListParams, MitigationListRow, MitigationSort,
+    NotificationPreferences, PendingWithdrawal, PopInfo, PopStats, QuotaUsage, RepositoryTrait,
+    SafelistEntry, TimeseriesBucket, WithdrawalBacklog,
 };
 use crate::correlation::engine::{
     CorroboratingSignal, EventDimensions, SignalGroup, SignalGroupEvent, SignalGroupFilter,
@@ -3915,7 +3915,11 @@ impl RepositoryTrait for MockRepository {
                         || m.mitigation_id.to_string().contains(&query)
                 });
                 let cursor_ok = params.cursor.is_none_or(|cursor| {
-                    (m.created_at, m.mitigation_id) < (cursor.created_at, cursor.mitigation_id)
+                    let position = (cursor.timestamp, cursor.id);
+                    match params.sort {
+                        MitigationSort::CreatedAt => (m.created_at, m.mitigation_id) < position,
+                        MitigationSort::ExpiresAt => (m.expires_at, m.mitigation_id) > position,
+                    }
                 });
                 let start_ok = params.start.is_none_or(|s| m.created_at >= s);
                 let end_ok = params.end.is_none_or(|e| m.created_at < e);
@@ -3930,7 +3934,13 @@ impl RepositoryTrait for MockRepository {
                     && end_ok
             })
             .collect();
-        matching.sort_unstable_by_key(|m| std::cmp::Reverse((m.created_at, m.mitigation_id)));
+        match params.sort {
+            MitigationSort::CreatedAt => matching
+                .sort_unstable_by_key(|m| std::cmp::Reverse((m.created_at, m.mitigation_id))),
+            MitigationSort::ExpiresAt => {
+                matching.sort_unstable_by_key(|m| (m.expires_at, m.mitigation_id));
+            }
+        }
         Ok(matching
             .into_iter()
             .take(params.limit as usize)

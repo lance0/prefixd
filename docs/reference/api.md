@@ -1964,7 +1964,8 @@ Authorization: Bearer <token>
 | `pop` | string | Exact case-sensitive POP identifier; omitted or literal `all` lists every POP |
 | `acknowledged` | boolean | Filter by acknowledged status (`true`/`false`) |
 | `limit` | integer | Max results (default 100, max 1000) |
-| `cursor` | string | Opaque `m1` continuation from the previous `next_cursor` (maximum 128 bytes) |
+| `sort` | string | `created_at` (default) lists the newest first, `expires_at` the next to expire first. Any other value returns `400` |
+| `cursor` | string | Opaque `m1` (`sort=created_at`) or `mx1` (`sort=expires_at`) continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
 | `end` | string | RFC3339 end (exclusive); see [list filters](#list-filters) |
 
@@ -1981,8 +1982,16 @@ NUL return `400`. Omission and literal `all` both preserve the global listing sc
 
 Pages use descending `(created_at, mitigation_id)` order, so equal creation timestamps
 remain complete across page boundaries. Copy `next_cursor` unchanged and keep the
-same filters while paging; omit `cursor` to start a fresh listing. The cursor is
+same filters and `sort` while paging; omit `cursor` to start a fresh listing. The cursor is
 opaque: clients must not construct or interpret its contents.
+
+`sort=expires_at` uses ascending `(expires_at, mitigation_id)` order, so rules past
+their expiry come first. Combine it with live statuses, such as
+`status=active,escalated,withdrawing`: ended rules keep their old `expires_at` and
+would fill the first pages. An extension or a deferred unban changes `expires_at`,
+so a rule that changes between two pages can appear twice or be missed. Read the
+first page again for the current order. A cursor from one order returns `400` with
+the other.
 
 Malformed, oversized and superseded timestamp-only mitigation cursors return
 `400` with a JSON `error`; restart from the first page to obtain a current cursor.
@@ -1991,9 +2000,9 @@ A persisted row that cannot be decoded fails the entire page with `500`, includi
 a corrupt lookahead row; it is never silently omitted or reported as end of history.
 
 `count` is this page's row count, not a global total. The dashboard loads the
-newest rows in this order, sends search and filters to the server, and adds older
-rows to the same list on demand, up to the newest 1,000. It says when there are
-older ones.
+first rows of the chosen order, sends search, filters and order to the server, and
+adds the following rows to the same list on demand, up to the first 1,000. It says
+when there are more.
 
 `withdrawal_pending` has three states. It is absent from responses that did not
 read the withdrawal ledger, including mitigation create, extend and withdraw
@@ -2037,14 +2046,15 @@ POP choices come from `/v1/pops`. Empty choices and the reserved lowercase POP
 identifier `all` are omitted; the API treats `pop=all` as the global listing scope.
 An identifier named `All` remains an exact filter. Search can still find historical
 customer IDs.
-Selection and select-all apply to the loaded rows, up to the 100 targets that one
-request takes. The bulk action reads
-`Withdraw selected (N)`, and its confirmation lists the selected targets with
-their scope, action and expiry from the snapshot taken when it opened. A
-background refresh does not rewrite that snapshot; a row whose target ended or
-changed is marked on that row. Results name the targets and show each failure's
-reason. The target list scrolls by keyboard while the count and confirm action
-stay visible.
+Selection and select-all apply to the loaded rows, up to the 100 targets that
+one request takes. The bulk action reads `Withdraw selected (N)`, and its
+confirmation lists the selected targets with their scope, action and expiry from
+the snapshot taken when it opened. A background refresh does not rewrite that
+snapshot; a row whose target ended or changed is marked on that row. When a
+filter, the search or the order changes, the selection is cleared and the
+confirmation closes. After a request was sent it stays open for the results and
+the retry. Results name the targets and show each failure's reason. The target
+list scrolls by keyboard while the count and confirm action stay visible.
 
 `Retry failed (N)` resends only failed targets. `Retry unknown (N)` resends
 targets whose outcome is unknown. A missing response affects only the targets
