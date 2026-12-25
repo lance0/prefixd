@@ -1,9 +1,6 @@
 //! Timestamp text that the API writes and accepts. Times come from JSON, so these
 //! tests name no date library and hold for any other one.
-use super::{
-    DateRange, MitigationResponse, URL_SAFE_NO_PAD, decode_list_cursor, decode_mitigation_cursor,
-    parse_date_range,
-};
+use super::{DateRange, MitigationResponse, URL_SAFE_NO_PAD, decode_list_cursor, parse_date_range};
 use crate::correlation::webhook::{CompiledAdapter, WebhookAdapter, map_payload};
 use crate::domain::{AttackEvent, AttackEventInput, AttackVector, Mitigation, MitigationIntent};
 use base64::Engine as _;
@@ -105,8 +102,6 @@ fn cursors_keep_their_exact_instant() {
             let position = URL_SAFE_NO_PAD.encode(format!("{text}{offset}\n{id}"));
             let cursor = decode_list_cursor(&format!("a1.{position}"), "a1.").unwrap();
             assert_eq!((cursor.timestamp, cursor.id), (at(time), id));
-            let cursor = decode_mitigation_cursor(&format!("m1.{position}")).unwrap();
-            assert_eq!((cursor.created_at, cursor.mitigation_id), (at(time), id));
         }
     }
 }

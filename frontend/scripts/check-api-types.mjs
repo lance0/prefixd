@@ -20,7 +20,7 @@ const aliases = {
   Attack: "AttackView_AttackRule", MitigationsResponse: "MitigationsListResponse", EventsResponse: "EventsListResponse",
   ObservedTotals: "TotalsResponse", ObservedVersion: "PlaybookTotals", AuditEntry: "AuditListEntry",
   AuditResponse: "AuditListResponse", ConfigPlaybook: "Playbook", ConfigCustomer: "Customer",
-  ConfigService: "Service", ConfigAsset: "Asset", AlertingDestination: "DestinationConfig",
+  ConfigService: "Service", ConfigAsset: "Asset", AlertingDestination: "ApiAlertDestination",
   AlertingConfigResponse: "ConfigAlertingResponse", CorrelationConfigResponse: "ConfigCorrelationResponse",
   CreatedApiToken: "CreatedToken", NewApiToken: "NewToken", SignalGroupsResponse: "SignalGroupsListResponse",
   DetectorWatch: "WatchDetail", HeartbeatLiveness: "WatchLiveness", HeartbeatTraffic: "WatchTraffic",
@@ -45,7 +45,7 @@ const transformed = new Set(["BulkWithdrawResult", "BulkWithdrawResponse"]);
 const fieldExceptions = {
   "dashboard computes it": ["HealthResponse.bgp_session_up"],
   "accepts later values": [
-    "AlertingDestination.events", "AlertingConfigResponse.events",
+    "DestinationConfig.events", "AlertingConfigResponse.events",
     "UpdateAlertingRequest.events", "RouterSessionsHealth.admin_state",
     "AttackEvent.action", "DetectorWatch.reset_reason",
     "FlowSpecAdmissionPreview.code", "ObservedRule.code", "PreviewRule.code",

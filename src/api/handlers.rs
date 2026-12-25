@@ -138,7 +138,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::config::EventScope;
-use crate::db::{ListCursor, ListParams, MitigationCursor, MitigationListParams};
+use crate::db::{ListCursor, ListParams, MitigationListParams, MitigationSort};
 use crate::domain::{
     ActionParams, ActionType, AdmissionCorrelation, AttackCoverage, AttackEvent, AttackEventInput,
     AttackView, DecisionVersion, EventOutcome, EventOutcomeRecord, FlowSpecAction, FragmentMatch,
@@ -175,33 +175,12 @@ fn decode_list_cursor(value: &str, prefix: &str) -> Option<ListCursor> {
     })
 }
 
-const MAX_MITIGATION_CURSOR_LEN: usize = 128;
-const MITIGATION_CURSOR_PREFIX: &str = "m1.";
-
-fn encode_mitigation_cursor(mitigation: &Mitigation) -> String {
-    let position = format!(
-        "{}\n{}",
-        crate::time::rfc3339(mitigation.created_at),
-        mitigation.mitigation_id
-    );
-    format!(
-        "{MITIGATION_CURSOR_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(position.as_bytes())
-    )
-}
-
-fn decode_mitigation_cursor(value: &str) -> Option<MitigationCursor> {
-    if value.len() > MAX_MITIGATION_CURSOR_LEN || !value.is_ascii() {
-        return None;
+/// A cursor continues only the order it came from.
+fn mitigation_cursor_prefix(sort: MitigationSort) -> &'static str {
+    match sort {
+        MitigationSort::CreatedAt => "m1.",
+        MitigationSort::ExpiresAt => "mx1.",
     }
-    let encoded = value.strip_prefix(MITIGATION_CURSOR_PREFIX)?;
-    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
-    let decoded = std::str::from_utf8(&bytes).ok()?;
-    let (created_at, mitigation_id) = decoded.split_once('\n')?;
-    Some(MitigationCursor {
-        created_at: crate::time::parse_rfc3339(created_at)?,
-        mitigation_id: mitigation_id.parse().ok()?,
-    })
 }
 
 // Response types
@@ -672,6 +651,10 @@ pub struct MitigationsListResponse {
 pub struct ListedEvent {
     #[serde(flatten)]
     event: AttackEvent,
+    /// The POP whose controller received the event. Null for events stored
+    /// before prefixd recorded it.
+    #[schema(required = true)]
+    pop: Option<String>,
     /// Null for an event that opened no attack at this controller's POP, and
     /// for a ban that is still being answered.
     #[schema(required = true)]
@@ -682,6 +665,10 @@ pub struct ListedEvent {
 pub struct DetailedEvent {
     #[serde(flatten)]
     event: AttackEvent,
+    /// The POP whose controller received the event. Null for events stored
+    /// before prefixd recorded it.
+    #[schema(required = true)]
+    pop: Option<String>,
     #[schema(required = true)]
     attack: Option<AttackView<DetailedRule>>,
 }
@@ -800,6 +787,8 @@ pub struct ListMitigationsQuery {
     pop: Option<String>,
     /// Filter by acknowledged status (true/false)
     acknowledged: Option<bool>,
+    /// `created_at` (newest first, the default) or `expires_at` (next to expire first).
+    sort: Option<String>,
     #[serde(default = "default_limit")]
     limit: u32,
     cursor: Option<String>,
@@ -1021,7 +1010,8 @@ pub struct CreateMitigationRequest {
     #[schema(example = "icmpv6")]
     #[serde(default)]
     protocol: Option<String>,
-    /// Sorted and deduplicated before applying `guardrails.max_ports`.
+    /// Sorted and deduplicated before applying `guardrails.max_ports`. Refused with
+    /// protocol `icmp` or `icmpv6`, which have no ports.
     #[serde(default)]
     dst_ports: Vec<u16>,
     /// Source CIDR in the victim's address family. Requires
@@ -3335,7 +3325,7 @@ async fn admit_ban(
                 && event
                     .raw_details
                     .as_ref()
-                    .and_then(|node| mapping.confidence_value(node))
+                    .and_then(|node| mapping.confidence_value(node).ok().flatten())
                     .is_some_and(|value| !value.is_null())
             {
                 ConfidenceInput::Unusable
@@ -4559,7 +4549,7 @@ async fn rule_owner(
 
 /// Whether a detector may extend this live rule.
 fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Result<()> {
-    crate::guardrails::check_detector_discard_scope(owner.action_type, &owner.match_criteria)?;
+    crate::guardrails::check_detector_extension_scope(owner)?;
     // Extending a simulation in enforced mode would leave the attack unmitigated.
     if owner.is_dry_run_origin() && !state.is_dry_run() {
         return Err(PrefixdError::conflict(
@@ -4764,6 +4754,7 @@ pub async fn list_events(
         .into_iter()
         .map(|event| ListedEvent {
             attack: attacks.remove(&event.event_id),
+            pop: event.ban_admission_pop.clone(),
             event,
         })
         .collect();
@@ -4808,6 +4799,7 @@ pub async fn get_event(
     for _ in 0..2 {
         let Some(view) = attack_views(&state, Some(&[id])).await?.remove(&id) else {
             return Ok(Json(DetailedEvent {
+                pop: event.ban_admission_pop.clone(),
                 event,
                 attack: None,
             }));
@@ -4839,7 +4831,11 @@ pub async fn get_event(
             ended_at: view.ended_at,
             ended_by: view.ended_by,
         });
-        return Ok(Json(DetailedEvent { event, attack }));
+        return Ok(Json(DetailedEvent {
+            pop: event.ban_admission_pop.clone(),
+            event,
+            attack,
+        }));
     }
     Err(AppError(PrefixdError::StorageUnavailable))
 }
@@ -4880,13 +4876,14 @@ async fn attack_views(
         ("pop" = Option<String>, Query, description = "Exact case-sensitive POP; omitted or literal 'all' lists every POP. Empty/NUL identifiers are invalid."),
         ("acknowledged" = Option<bool>, Query, description = "Filter by acknowledged status"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100)"),
-        ("cursor" = Option<String>, Query, description = "Opaque m1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
+        ("sort" = Option<String>, Query, description = "created_at (default): newest first. expires_at: the next to expire first, with rules past their expiry before the others. Use it with a status filter for live rules, because ended rules keep their old expiry"),
+        ("cursor" = Option<String>, Query, description = "Opaque m1 (sort=created_at) or mx1 (sort=expires_at) continuation from next_cursor (max 128 bytes); a cursor of the other order and superseded timestamp-only cursors are rejected"),
         ("start" = Option<String>, Query, description = "Inclusive RFC3339 start; empty or malformed supplied values are invalid"),
         ("end" = Option<String>, Query, description = "Exclusive RFC3339 end; empty or malformed supplied values are invalid"),
     ),
     responses(
         (status = 200, description = "List of mitigations", body = MitigationsListResponse),
-        (status = 400, description = "Invalid customer/victim/date/status/POP/search filter or invalid/superseded mitigation cursor", body = ErrorResponse)
+        (status = 400, description = "Invalid customer/victim/date/status/POP/search filter, invalid sort or invalid/superseded mitigation cursor", body = ErrorResponse)
     )
 )]
 pub async fn list_mitigations(
@@ -4927,13 +4924,24 @@ pub async fn list_mitigations(
         )).into_response()),
     };
 
+    let sort = match query.sort.as_deref() {
+        None | Some("created_at") => MitigationSort::CreatedAt,
+        Some("expires_at") => MitigationSort::ExpiresAt,
+        Some(_) => {
+            return Ok(AppError(PrefixdError::InvalidRequest(
+                "invalid sort; expected created_at or expires_at".into(),
+            ))
+            .into_response());
+        }
+    };
+    let cursor_prefix = mitigation_cursor_prefix(sort);
     let limit = clamp_limit(query.limit);
     let cursor = match query.cursor.as_deref() {
         None => None,
-        Some(value) => match decode_mitigation_cursor(value) {
+        Some(value) => match decode_list_cursor(value, cursor_prefix) {
             Some(cursor) => Some(cursor),
             None => return Ok(AppError(PrefixdError::InvalidRequest(
-                "invalid mitigation cursor; use next_cursor from a fresh mitigation listing (m1, at most 128 bytes)".into(),
+                "invalid mitigation cursor; use next_cursor from a fresh mitigation listing with the same sort (m1 or mx1, at most 128 bytes)".into(),
             )).into_response()),
         },
     };
@@ -4969,6 +4977,7 @@ pub async fn list_mitigations(
         pop,
         query: query.q,
         limit: limit + 1,
+        sort,
         cursor,
         start,
         end,
@@ -4992,9 +5001,14 @@ pub async fn list_mitigations(
         mitigations.truncate(limit as usize);
     }
     let next_cursor = if has_more {
-        mitigations
-            .last()
-            .map(|row| encode_mitigation_cursor(&row.mitigation))
+        mitigations.last().map(|row| {
+            let mitigation = &row.mitigation;
+            let position = match sort {
+                MitigationSort::CreatedAt => mitigation.created_at,
+                MitigationSort::ExpiresAt => mitigation.expires_at,
+            };
+            encode_list_cursor(position, mitigation.mitigation_id, cursor_prefix)
+        })
     } else {
         None
     };
@@ -7073,8 +7087,7 @@ mod tests {
                 "Export policy denies it toward every Established peer; check the speaker's export policy."
             );
 
-            // A failed read is unknown export, not an empty list; it keeps the
-            // last complete read's warning, so health and the alert do not flap.
+            // A failed read keeps the evidence but cannot sustain the alert.
             let failed = || {
                 speaker.set_exports(
                     "203.0.113.10/32".parse().unwrap(),
@@ -7085,7 +7098,12 @@ mod tests {
             reconciler.reconcile().await.unwrap();
             let (_, detail) = get(&app, &path).await;
             assert_eq!(detail["export_evidence"]["status"], "error");
-            assert_eq!(detail["export_evidence"]["peers"], json!([]));
+            assert_eq!(detail["export_evidence"]["peers"], evidence["peers"]);
+            assert_eq!(
+                detail["export_evidence"]["observed_at"],
+                evidence["observed_at"]
+            );
+            assert_eq!(detail["export_evidence"]["counts"]["withheld"], 0);
             assert_eq!(
                 detail["export_evidence"]["warning"]["reason"],
                 "export_policy"
@@ -7097,10 +7115,10 @@ mod tests {
                 crate::observability::metrics::BLACKHOLE_UNEXPORTED
                     .with_label_values(&["export_policy"])
                     .get(),
-                1.0
+                0.0
             );
 
-            // A failed read after a committed one stays healthy.
+            // Failure after a committed read also leaves export unknown.
             speaker.set_exports(
                 "203.0.113.10/32".parse().unwrap(),
                 Ok(vec![PeerExport {
@@ -7116,7 +7134,7 @@ mod tests {
             failed();
             reconciler.reconcile().await.unwrap();
             let (_, health) = get(&app, "/v1/health/detail").await;
-            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["status"], "degraded", "{health}");
             assert_eq!(health["speaker"]["blackhole_exports"]["errors"], 1);
 
             // GoBGP cannot report export: unsupported, and health omits the summary.
@@ -8257,6 +8275,16 @@ mod tests {
             assert_eq!(evidence["peers"][0]["reason"], "family_not_negotiated");
             assert_eq!(evidence["counts"]["committed"], 0);
             assert_eq!(
+                evidence["observed_at"],
+                health["speaker"]["flowspec_exports"]["observed_at"]
+            );
+            assert_eq!(
+                crate::observability::metrics::FLOWSPEC_UNEXPORTED
+                    .with_label_values(&["family_not_negotiated"])
+                    .get(),
+                0.0
+            );
+            assert_eq!(
                 crate::observability::metrics::FLOWSPEC_EXPORT_READ_ERRORS.get(),
                 1.0
             );
@@ -8278,6 +8306,200 @@ mod tests {
             let unsupported = crate::api::create_test_router(unsupported_state);
             let (_, detail) = get(&unsupported, &path).await;
             assert_eq!(detail["export_evidence"]["status"], "unsupported");
+        }
+
+        // Equal warning reasons must not make a retained row look fresh.
+        async fn export_age(kind: &str, scenario: &str) {
+            use crate::domain::BlackholeExportEvidence;
+
+            let state = state(
+                OperationMode::Enforced,
+                Arc::new(MockRepository::new()),
+                Arc::new(crate::bgp::MockAnnouncer::new()),
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(state.clone());
+            let store = if kind == "flowspec" {
+                &state.flowspec_export_evidence
+            } else {
+                &state.export_evidence
+            };
+            let epoch = state.fence.with_observation_epoch(|e| e).unwrap();
+            let old = jiff::Timestamp::UNIX_EPOCH;
+            let now = old + jiff::SignedDuration::from_secs(30);
+            let ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+            let warning = |at| BlackholeExportEvidence::from_read(&Ok(Some(vec![])), None, at);
+            let failed = || {
+                BlackholeExportEvidence::from_read(
+                    &Err(crate::error::PrefixdError::Internal("unavailable".into())),
+                    None,
+                    now,
+                )
+            };
+            let publish = |at, rows: Vec<BlackholeExportEvidence>| {
+                store.replace(
+                    at,
+                    epoch,
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(i, row)| (ids[i], (format!("192.0.2.{i}/32"), row)))
+                        .collect(),
+                );
+            };
+            publish(old, vec![warning(old), warning(old)]);
+            let (errors, current, retained) = match scenario {
+                "all" => {
+                    publish(now, vec![failed(), failed()]);
+                    (2, 0, 2)
+                }
+                "partial" => {
+                    publish(now, vec![failed(), warning(now)]);
+                    (1, 1, 1)
+                }
+                "recovery" => {
+                    publish(now, vec![failed(), failed()]);
+                    publish(
+                        now,
+                        vec![
+                            warning(now),
+                            BlackholeExportEvidence::from_read(&Ok(None), None, now),
+                        ],
+                    );
+                    (0, 1, 0)
+                }
+                "ended" => {
+                    publish(now, vec![failed()]);
+                    assert!(store.get(ids[1], Some(epoch)).is_none());
+                    (1, 0, 1)
+                }
+                _ => unreachable!(),
+            };
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            let summary = &health["speaker"][format!("{kind}_exports")];
+            assert_eq!(summary["historical"], false);
+            assert_eq!(summary["errors"], errors);
+            assert_eq!(
+                summary["observed_at"],
+                json!(if current > 0 { now } else { old })
+            );
+            let rows = summary["unexported"].as_array().unwrap();
+            assert_eq!(rows.len(), current + retained);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row["mitigation_id"], json!(ids[i]));
+                assert_eq!(row["retained"], i < retained);
+                assert_eq!(
+                    row["observed_at"],
+                    json!(if i < retained { old } else { now })
+                );
+            }
+            let reason = |suffix| {
+                health["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["code"] == format!("{kind}_export_{suffix}"))
+            };
+            assert_eq!(reason("error"), errors > 0);
+            assert_eq!(reason("unexported"), current > 0);
+            assert_eq!(store.current_summary(Some(epoch)).unexported.len(), current);
+        }
+
+        macro_rules! export_age_cases {
+            ($($name:ident: $kind:literal, $scenario:literal;)*) => {$(
+                #[tokio::test]
+                async fn $name() {
+                    export_age($kind, $scenario).await;
+                }
+            )*};
+        }
+
+        export_age_cases! {
+            flowspec_export_age_all: "flowspec", "all";
+            flowspec_export_age_partial: "flowspec", "partial";
+            flowspec_export_age_recovery: "flowspec", "recovery";
+            flowspec_export_age_ended: "flowspec", "ended";
+            blackhole_export_age_all: "blackhole", "all";
+            blackhole_export_age_partial: "blackhole", "partial";
+            blackhole_export_age_recovery: "blackhole", "recovery";
+            blackhole_export_age_ended: "blackhole", "ended";
+        }
+
+        #[tokio::test]
+        async fn health_detail_keeps_fresh_reasons_when_another_rule_is_historical() {
+            use crate::domain::BlackholeExportEvidence;
+
+            for kind in ["blackhole", "flowspec"] {
+                let state = state(
+                    OperationMode::Enforced,
+                    Arc::new(MockRepository::new()),
+                    Arc::new(crate::bgp::MockAnnouncer::new()),
+                    AuthMode::None,
+                );
+                let app = crate::api::create_test_router(state.clone());
+                let store = if kind == "flowspec" {
+                    &state.flowspec_export_evidence
+                } else {
+                    &state.export_evidence
+                };
+                let old_epoch = state.fence.with_observation_epoch(|e| e).unwrap();
+                let old = jiff::Timestamp::UNIX_EPOCH;
+                let now = old + jiff::SignedDuration::from_secs(30);
+                let ids = [
+                    uuid::Uuid::new_v4(),
+                    uuid::Uuid::new_v4(),
+                    uuid::Uuid::new_v4(),
+                ];
+                let warning = |at| BlackholeExportEvidence::from_read(&Ok(Some(vec![])), None, at);
+                let failed = BlackholeExportEvidence::from_read(
+                    &Err(crate::error::PrefixdError::Internal("unavailable".into())),
+                    None,
+                    now,
+                );
+                let missing = BlackholeExportEvidence::from_read(&Ok(None), None, now);
+
+                // Seed Rule A in old_epoch, then lose and regain ownership for a new epoch.
+                store.replace(
+                    old,
+                    old_epoch,
+                    [(ids[0], ("192.0.2.0/32".into(), warning(old)))].into(),
+                );
+                state.fence.set(false);
+                state.fence.set(true);
+                let epoch = state.fence.with_observation_epoch(|e| e).unwrap();
+                assert_ne!(epoch, old_epoch);
+
+                let mut next = std::collections::HashMap::from([
+                    (ids[0], ("192.0.2.0/32".into(), failed)),
+                    (ids[1], ("192.0.2.1/32".into(), warning(now))),
+                ]);
+                if kind == "flowspec" {
+                    next.insert(ids[2], ("192.0.2.2/32".into(), missing));
+                }
+                store.replace(now, epoch, next);
+
+                let (_, health) = get(&app, "/v1/health/detail").await;
+                let summary = &health["speaker"][format!("{kind}_exports")];
+                assert_eq!(summary["historical"], true, "{kind}: {health}");
+                let rows = summary["unexported"].as_array().unwrap();
+                assert_eq!(rows.len(), 2, "{kind}: {health}");
+                assert_eq!(rows[0]["mitigation_id"], json!(ids[0]));
+                assert_eq!(rows[0]["retained"], true);
+                assert_eq!(rows[1]["mitigation_id"], json!(ids[1]));
+                assert_eq!(rows[1]["retained"], false);
+                let has_reason = |suffix| {
+                    health["reasons"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["code"] == format!("{kind}_export_{suffix}"))
+                };
+                assert!(has_reason("historical"), "{kind}: {health}");
+                assert!(has_reason("error"), "{kind}: {health}");
+                assert!(has_reason("unexported"), "{kind}: {health}");
+                if kind == "flowspec" {
+                    assert!(has_reason("no_local_route"), "{kind}: {health}");
+                }
+            }
         }
 
         #[tokio::test]
@@ -8309,6 +8531,14 @@ mod tests {
                     "/v1/mitigations/{}",
                     created["mitigation_id"].as_str().unwrap()
                 );
+                let (status, _) = send(
+                    &app,
+                    "/v1/mitigations",
+                    None,
+                    create("203.0.113.11", Some("203.0.113.11")),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED);
                 if seeded {
                     reconciler.reconcile().await.unwrap();
                 }
@@ -8332,6 +8562,7 @@ mod tests {
                 );
                 let (_, health) = get(&app, "/v1/health/detail").await;
                 assert_eq!(health["status"], "degraded", "{health}");
+                assert_eq!(health["speaker"]["blackhole_exports"]["errors"], 1);
                 assert!(
                     health["speaker"]["flowspec_exports"]["errors"]
                         .as_u64()
@@ -8351,6 +8582,7 @@ mod tests {
                 assert_eq!(detail["export_evidence"]["counts"]["committed"], 1);
                 let (_, health) = get(&app, "/v1/health/detail").await;
                 assert_eq!(health["speaker"]["flowspec_exports"]["errors"], 0);
+                assert_eq!(health["speaker"]["blackhole_exports"]["errors"], 0);
             }
         }
 

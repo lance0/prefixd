@@ -14,7 +14,7 @@ const config: CorrelationConfig = { enabled: true, window_seconds: 300, min_sour
 const one = (own: Partial<Detector> = {}): Detector => ({ name: "zeta", settings, webhook: null, ...own })
 
 const report = (source: string, hoursAgo: number, raw: Event["raw_details"] = null): Event => ({
-  event_id: `${source}-${hoursAgo}`, external_event_id: null, action: "ban", source, raw_details: raw,
+  event_id: `${source}-${hoursAgo}`, external_event_id: null, pop: "iad1", action: "ban", source, raw_details: raw,
   event_timestamp: "2026-12-23T00:00:00Z", ingested_at: new Date(NOW - hoursAgo * 3_600_000).toISOString(),
   victim_ip: "203.0.113.10", vector: "udp_flood", protocol: 17, bps: null, pps: null, top_dst_ports_json: "[]", confidence: null,
 })

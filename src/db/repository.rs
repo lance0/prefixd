@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::{
-    ListParams, MitigationListParams, MitigationListRow, NotificationPreferences,
+    ListParams, MitigationListParams, MitigationListRow, MitigationSort, NotificationPreferences,
     PendingWithdrawal, QuotaUsage, RepositoryTrait, UnbanReplay, WithdrawalBacklog,
 };
 use crate::config::{BlackholeConfig, QuotasConfig};
@@ -192,6 +192,54 @@ pub(super) fn check_room(quota_type: &str, current: u32, rules: u32, max: u32) -
         ));
     }
     Ok(())
+}
+
+/// One page of rules. `$after` and `$order` belong together: which rows come after the cursor, and
+/// the order that says so.
+macro_rules! mitigation_page_sql {
+    ($after:literal, $order:literal) => {
+        concat!(
+            r#"
+            SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id, m.victim_ip,
+                   m.vector, m.match_json, m.action_type, m.action_params_json, m.status,
+                   m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
+                   m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
+                   m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
+                   m.origin_mode, m.unban_hold_requested_until, m.deferred_unban_operation_id,
+                   m.deferred_unban_event_id, m.deferred_unban_source,
+                   m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
+                   m.deferred_unban_at, m.policy_decision,
+                   w.requested_at AS pending_requested_at,
+                   w.operation_id AS pending_operation_id,
+                   w.actor AS pending_actor,
+                   w.reason AS pending_reason
+            FROM mitigations m
+            LEFT JOIN withdrawal_requests w
+              ON w.mitigation_id = m.mitigation_id AND w.completed_at IS NULL
+            WHERE ((NOT $13::bool AND $1::text[] IS NULL)
+                   OR ($1::text[] IS NOT NULL AND m.status = ANY($1))
+                   OR ($13::bool AND w.mitigation_id IS NOT NULL))
+              AND ($2::text IS NULL OR m.customer_id = $2)
+              AND ($3::text IS NULL OR m.victim_ip = $3
+                   OR prefixd_victim_inet(m.victim_ip) = ANY($12::inet[]))
+              AND ($10::text IS NULL OR m.pop = $10)
+              AND ($11::text IS NULL OR strpos(lower(m.victim_ip), lower($11)) > 0
+                   OR strpos(lower(m.vector), lower($11)) > 0
+                   OR strpos(lower(m.customer_id), lower($11)) > 0
+                   OR strpos(m.mitigation_id::text, lower($11)) > 0)
+              AND ($4::timestamptz IS NULL OR "#,
+            $after,
+            r#")
+              AND ($5::timestamptz IS NULL OR m.created_at >= $5)
+              AND ($6::timestamptz IS NULL OR m.created_at < $6)
+              AND ($7::bool IS NULL OR ($7 = true AND m.acknowledged_at IS NOT NULL) OR ($7 = false AND m.acknowledged_at IS NULL))
+            ORDER BY "#,
+            $order,
+            r#"
+            LIMIT $8
+            "#
+        )
+    };
 }
 
 /// Router rules held by scrubber diversions: a return-leg pair counts as two
@@ -3115,7 +3163,8 @@ impl RepositoryTrait for Repository {
                 event_time_sql!(),
                 r#" AS event_timestamp, ingested_at,
                    victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
-                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop,
+                   action, raw_details, outcome, outcome_reason, outcome_mitigation_ids, port_coverage,
+                   COALESCE(ban_admission_pop, unban_pop) AS ban_admission_pop,
                    COALESCE(unban_kept_ids, '{{}}') AS kept_mitigation_ids
             FROM {}
             WHERE ($2::timestamptz IS NULL OR (ingested_at, event_id) < ($2, $5))
@@ -3838,6 +3887,20 @@ impl RepositoryTrait for Repository {
         if let Some(target_id) = filters.target_id.as_deref() {
             condition(&mut query, "target_id = ");
             query.push_bind(target_id);
+        }
+        if !filters.targets.is_empty() {
+            condition(&mut query, "(target_type, target_id) IN (");
+            for (index, (target_type, target_id)) in filters.targets.iter().enumerate() {
+                if index > 0 {
+                    query.push(", ");
+                }
+                query.push("(");
+                query.push_bind(target_type);
+                query.push(", ");
+                query.push_bind(target_id);
+                query.push(")");
+            }
+            query.push(")");
         }
         if let Some(action) = filters.action.as_deref() {
             condition(&mut query, "action = ");
@@ -4904,56 +4967,33 @@ impl RepositoryTrait for Repository {
         let status_strings: Option<Vec<String>> =
             status_filter.map(|statuses| statuses.iter().map(|s| s.as_str().to_string()).collect());
 
-        let rows = sqlx::query_as::<_, MitigationWithPendingRow>(
-            r#"
-            SELECT m.mitigation_id, m.scope_hash, m.pop, m.customer_id, m.service_id, m.victim_ip,
-                   m.vector, m.match_json, m.action_type, m.action_params_json, m.status,
-                   m.created_at, m.updated_at, m.expires_at, m.withdrawn_at,
-                   m.triggering_event_id, m.last_event_id, m.escalated_from_id, m.reason,
-                   m.rejection_reason, m.acknowledged_at, m.acknowledged_by, m.signal_group_id,
-                   m.origin_mode, m.unban_hold_requested_until, m.deferred_unban_operation_id,
-                   m.deferred_unban_event_id, m.deferred_unban_source,
-                   m.deferred_unban_actor_type, m.deferred_unban_actor, m.deferred_unban_reason,
-                   m.deferred_unban_at, m.policy_decision,
-                   w.requested_at AS pending_requested_at,
-                   w.operation_id AS pending_operation_id,
-                   w.actor AS pending_actor,
-                   w.reason AS pending_reason
-            FROM mitigations m
-            LEFT JOIN withdrawal_requests w
-              ON w.mitigation_id = m.mitigation_id AND w.completed_at IS NULL
-            WHERE ((NOT $13::bool AND $1::text[] IS NULL)
-                   OR ($1::text[] IS NOT NULL AND m.status = ANY($1))
-                   OR ($13::bool AND w.mitigation_id IS NOT NULL))
-              AND ($2::text IS NULL OR m.customer_id = $2)
-              AND ($3::text IS NULL OR m.victim_ip = $3
-                   OR prefixd_victim_inet(m.victim_ip) = ANY($12::inet[]))
-              AND ($10::text IS NULL OR m.pop = $10)
-              AND ($11::text IS NULL OR strpos(lower(m.victim_ip), lower($11)) > 0
-                   OR strpos(lower(m.vector), lower($11)) > 0
-                   OR strpos(lower(m.customer_id), lower($11)) > 0
-                   OR strpos(m.mitigation_id::text, lower($11)) > 0)
-              AND ($4::timestamptz IS NULL OR (m.created_at, m.mitigation_id) < ($4, $9::uuid))
-              AND ($5::timestamptz IS NULL OR m.created_at >= $5)
-              AND ($6::timestamptz IS NULL OR m.created_at < $6)
-              AND ($7::bool IS NULL OR ($7 = true AND m.acknowledged_at IS NOT NULL) OR ($7 = false AND m.acknowledged_at IS NULL))
-            ORDER BY m.created_at DESC, m.mitigation_id DESC
-            LIMIT $8
-            "#,
-        )
-        .bind(status_strings.as_deref())  // $1
-        .bind(customer_id)                 // $2
-        .bind(victim_ip)                   // $3
-        .bind(params.cursor.map(|cursor| cursor.created_at.to_sqlx())) // $4
-        .bind(params.start.map(ToSqlx::to_sqlx))                // $5
-        .bind(params.end.map(ToSqlx::to_sqlx))                  // $6
-        .bind(acknowledged)                // $7
-        .bind(params.limit as i64)         // $8
-        .bind(params.cursor.map(|cursor| cursor.mitigation_id)) // $9
-        .bind(params.pop.as_deref())       // $10
-        .bind(params.query.as_deref())     // $11
-        .bind(victim_ip.map(crate::domain::victim_lookup_keys).unwrap_or_default()) // $12
-        .bind(params.withdrawing)          // $13
+        let rows = sqlx::query_as::<_, MitigationWithPendingRow>(match params.sort {
+            MitigationSort::CreatedAt => mitigation_page_sql!(
+                "(m.created_at, m.mitigation_id) < ($4, $9::uuid)",
+                "m.created_at DESC, m.mitigation_id DESC"
+            ),
+            MitigationSort::ExpiresAt => mitigation_page_sql!(
+                "(m.expires_at, m.mitigation_id) > ($4, $9::uuid)",
+                "m.expires_at, m.mitigation_id"
+            ),
+        })
+        .bind(status_strings.as_deref()) // $1
+        .bind(customer_id) // $2
+        .bind(victim_ip) // $3
+        .bind(params.cursor.map(|cursor| cursor.timestamp.to_sqlx())) // $4
+        .bind(params.start.map(ToSqlx::to_sqlx)) // $5
+        .bind(params.end.map(ToSqlx::to_sqlx)) // $6
+        .bind(acknowledged) // $7
+        .bind(params.limit as i64) // $8
+        .bind(params.cursor.map(|cursor| cursor.id)) // $9
+        .bind(params.pop.as_deref()) // $10
+        .bind(params.query.as_deref()) // $11
+        .bind(
+            victim_ip
+                .map(crate::domain::victim_lookup_keys)
+                .unwrap_or_default(),
+        ) // $12
+        .bind(params.withdrawing) // $13
         .fetch_all(&self.pool)
         .await?;
 
@@ -5485,6 +5525,22 @@ impl RepositoryTrait for Repository {
                 })
                 .collect()
         }).await
+    }
+
+    async fn has_more_mitigations_by_ip(&self, ip: &str, count: u32) -> Result<bool> {
+        self.read_phase("has_more_mitigations_by_ip", async |db| {
+            Ok(sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM mitigations
+                 WHERE victim_ip = $1 OR prefixd_victim_inet(victim_ip) = ANY($3::inet[])
+                 OFFSET $2)",
+            )
+            .bind(ip)
+            .bind(count as i64)
+            .bind(crate::domain::victim_lookup_keys(ip))
+            .fetch_one(&mut *db.bounded_read_connection().await?)
+            .await?)
+        })
+        .await
     }
 
     // Operator methods

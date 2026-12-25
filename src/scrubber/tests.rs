@@ -588,6 +588,166 @@ async fn diversion_scope_refuses_tcp_flags_without_speaker_calls() {
     }
 }
 
+/// A port matches only TCP and UDP packets (RFC 8955), so a diversion that adds
+/// one to another protocol would divert nothing.
+#[tokio::test]
+async fn diversions_refuse_ports_beside_a_protocol_without_them() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    for (vpn, prefix, protocols) in [
+        (None, "203.0.113.20/32", [1, 47]),
+        (Some("ipv4"), "203.0.113.20/32", [1, 47]),
+        (Some("ipv6"), "2001:db8:100::20/128", [58, 47]),
+    ] {
+        let (mut state, repo, fake) = fixture(OperationMode::Enforced).await;
+        let settings = &mut Arc::get_mut(&mut state).unwrap().settings;
+        if let Some(family) = vpn {
+            let scope = format!("family: {family}\nrd: '64500:40'\nroute_targets: ['64500:777']");
+            settings
+                .bgp
+                .vpn_scopes
+                .insert("TRANSIT".into(), crate::config::parse_yaml(&scope).unwrap());
+            let profile = &mut settings.scrubber.profiles[0];
+            profile.scope = "TRANSIT".into();
+            profile.ipv6_target = Some("2001:db8::99".parse().unwrap());
+            profile
+                .destinations
+                .push("2001:db8:100::/48".parse().unwrap());
+            state.inventory.write().await.customers[0]
+                .prefixes
+                .push("2001:db8:100::/48".into());
+            let customers = state.inventory.read().await.customers.clone();
+            *state.inventory.write().await = crate::config::Inventory::new(customers);
+        }
+        ready(&state).await;
+        let router = crate::api::create_test_router(state.clone());
+        let call = async |route: &str, scope: serde_json::Value| {
+            let mut body = serde_json::json!({
+                "profile": "a", "scope": scope, "ttl_seconds": 60, "reason": "fixture"
+            });
+            let mut path = format!("/v1/{route}");
+            if vpn.is_some() {
+                body = serde_json::json!({"scope": "TRANSIT", "diversion": body});
+                path = format!("/v1/vpn/{route}");
+            }
+            let request = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            (status, answer)
+        };
+        let scope = |protocol: u8, field: &str, ports: &[u16]| {
+            let mut scope = serde_json::json!({"dst_prefix": prefix, "protocol": protocol});
+            scope["dst_ports"] = serde_json::json!([]);
+            scope[field] = serde_json::json!(ports);
+            scope
+        };
+        for protocol in protocols {
+            for route in ["diversions/preview", "diversions"] {
+                for ports in [&[2048][..], &[0]] {
+                    let (status, answer) = call(route, scope(protocol, "dst_ports", ports)).await;
+                    let case = format!("{vpn:?} {route} {protocol} {ports:?}: {answer}");
+                    assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+                    assert_eq!(
+                        answer["error"],
+                        format!(
+                            "invalid request: protocol {protocol} cannot be combined with dst_ports: only TCP and UDP have ports"
+                        ),
+                        "{case}"
+                    );
+                }
+                // Source ports need UDP, which the match rules already check.
+                let (status, answer) = call(route, scope(protocol, "src_ports", &[53])).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+                assert_eq!(answer["code"], "invalid_match", "{answer}");
+            }
+            let (status, answer) =
+                call("diversions/preview", scope(protocol, "dst_ports", &[])).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        for protocol in [6, 17] {
+            let (status, answer) =
+                call("diversions/preview", scope(protocol, "dst_ports", &[443])).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        assert_eq!(fake.writes.load(SeqCst), 0);
+        assert!(repo.list_diversions(POP).await.unwrap().is_empty());
+        assert!(state.scrubber.profiles().await["a"].armed);
+    }
+}
+
+/// The refusal is for new requests only: a diversion that 0.31.0 stored with ICMP
+/// and a port stays readable, and the restarted controller removes exactly that rule.
+#[tokio::test(start_paused = true)]
+async fn a_stored_icmp_diversion_with_ports_is_read_and_removed_exactly() {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let (state, repo, fake) = fixture(OperationMode::Enforced).await;
+    ready(&state).await;
+    let mut request = request("a", 20);
+    request.scope.protocol = Some(1);
+    request.scope.dst_ports = vec![];
+    let mut stored = state
+        .scrubber
+        .prepare(
+            &state,
+            &request,
+            "admin",
+            &state.fence.begin_turn().unwrap(),
+        )
+        .await
+        .unwrap();
+    // The same match without the port, held by another owner.
+    let mut other = stored.rule.clone();
+    other.owner = "other-owner".into();
+    stored.rule.nlri.dst_ports = vec![2048];
+    stored.controller_incarnation = Uuid::new_v4();
+    let stored = repo
+        .admit_diversion(&stored, &profile("a"), &state.settings.quotas, None)
+        .await
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(3600);
+    for rule in [&stored.rule, &other] {
+        let key = rule.nlri.compute_hash();
+        fake.rows.lock().unwrap().insert(key, (rule.clone(), until));
+    }
+
+    let response = crate::api::create_test_router(state.clone())
+        .oneshot(
+            Request::get(format!("/v1/diversions/{}", stored.id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let read: Diversion = serde_json::from_slice(&body).unwrap();
+    assert_eq!(read.rule.nlri.dst_ports, [2048]);
+
+    let mut rows = [stored.clone()];
+    renew_pass(&state, &mut rows).await;
+    assert_eq!(rows[0].status, DiversionStatus::Withdrawing);
+    tokio::time::advance(SERVER_WINDOW_CAP).await;
+    renew_pass(&state, &mut rows).await;
+    assert_eq!(rows[0].status, DiversionStatus::Withdrawn);
+    assert!(rows[0].rule.same_admission(&stored.rule));
+    let key = stored.rule.nlri.compute_hash();
+    assert!(fake.deleted.lock().unwrap().iter().all(|k| *k == key));
+    assert!(fake.added.lock().unwrap().is_empty());
+    let left: Vec<_> = fake.rows.lock().unwrap().keys().cloned().collect();
+    assert_eq!(left, [other.nlri.compute_hash()]);
+}
+
 #[tokio::test]
 async fn startup_is_unarmed_and_confirmation_is_exact() {
     let (state, repo, fake) = fixture(OperationMode::Enforced).await;

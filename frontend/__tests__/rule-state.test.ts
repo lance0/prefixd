@@ -39,7 +39,7 @@ const cleanExports: Exports = {
   errors: 0, no_local_route: 0, unexported: [],
 }
 
-const unexported = [{ mitigation_id: "rule-1", prefix: "203.0.113.10/32", reason: "export_policy", message: "Export policy denies it." }]
+const unexported = [{ mitigation_id: "rule-1", prefix: "203.0.113.10/32", reason: "export_policy", message: "Export policy denies it.", observed_at: at(-10), retained: false }]
 
 function health(exports: Partial<Exports> = {}, overrides: Partial<HealthResponse> = {}): HealthResponse {
   return {
@@ -276,14 +276,48 @@ describe("what the state never claims", () => {
   })
 
   it("does not trust a historical unexported list", () => {
-    expect(state({}, { health: health({ unexported, historical: true }) }).id).toBe("held")
+    expect(state({}, { health: health({ unexported: [{ ...unexported[0], retained: true }], historical: true }) }).id).toBe("held")
     expect(state({ export_evidence: ownEvidence({ historical: true, warning }) }).id).toBe("held")
   })
 
   it("still reports an unexported rule when some other export read failed", () => {
     const found = state({}, { health: health({ unexported, errors: 1, rules: 2 }) })
     expect(found.id).toBe("not_exported")
-    expect(words(found)).toContain("Not every export could be read again, so this can be from an earlier read.")
+    expect(words(found)).not.toContain("earlier read")
+  })
+
+  it("keeps a rule that no peer had when only some exports could be read again, and says from when that is", () => {
+    const earlier = { ...unexported[0], retained: true }
+    const mixed = health({ rules: 2, errors: 1, unexported: [earlier, { ...unexported[0], mitigation_id: "other" }] })
+    for (const evidence of [{}, { export_evidence: ownEvidence({ warning }) }, { export_evidence: ownEvidence({ status: "error", warning }) }]) {
+      const found = state(evidence, { health: mixed })
+      expect(found).toMatchObject({ id: "not_exported", group: "needs_you" })
+      expect(found.detail).toContain("Not every export could be read again, so this can be from an earlier read.")
+    }
+    expect(state({ export_evidence: ownEvidence({ warning }) }, { health: health({ errors: 1 }) }).id).toBe("held")
+    const detail = health({}, { speaker: { ...mixed.speaker!, blackhole_exports: { ...mixed.speaker!.flowspec_exports!, blackholes: 2 } } })
+    expect(state({ ...blackhole, export_evidence: ownEvidence() }, { health: detail }).id).toBe("not_exported")
+  })
+
+  it("does not call the speaker silent for a blackhole because the read of another one is old", () => {
+    for (const errors of [0, 1]) {
+      const others = health({}, { speaker: { ...health().speaker!, blackhole_exports: { historical: true, observed_at: at(-10), blackholes: 2, counts: cleanExports.counts, errors, no_local_route: 0, unexported: [] } } })
+      expect(state({ ...blackhole, export_evidence: ownEvidence() }, { health: others }).id).toBe("held")
+      expect(state(blackhole, { health: others }).id).toBe("blackhole")
+    }
+  })
+
+  it("keeps a fresh unexported rule visible when another rule makes the family historical", () => {
+    const stale = { ...unexported[0], mitigation_id: "rule-1", retained: true }
+    const fresh = { ...unexported[0], mitigation_id: "fresh-rule", retained: false }
+    for (const errors of [0, 1]) {
+      const mixed = health({ historical: true, rules: 2, errors, unexported: [stale, fresh] })
+      expect(state({ mitigation_id: "rule-1" }, { health: mixed }).id).toBe("held")
+      expect(state({ mitigation_id: "fresh-rule" }, { health: mixed }).id).toBe("not_exported")
+      const bhHealth = health({}, { speaker: { ...mixed.speaker!, blackhole_exports: { ...mixed.speaker!.flowspec_exports!, blackholes: 2 } } })
+      expect(state({ ...blackhole, mitigation_id: "rule-1", export_evidence: ownEvidence() }, { health: bhHealth }).id).toBe("speaker_unreadable")
+      expect(state({ ...blackhole, mitigation_id: "fresh-rule", export_evidence: ownEvidence({ warning }) }, { health: bhHealth }).id).toBe("not_exported")
+    }
   })
 
   it.each<[string, Partial<Mitigation>, HealthResponse, string]>([
@@ -297,9 +331,13 @@ describe("what the state never claims", () => {
     expect(found?.detail).toContain(`Whether it ${what} this rule is not known.`)
   })
 
-  it("does not take the time of a failed read for the last good one", () => {
-    const failed = { ...blackhole, export_evidence: ownEvidence({ status: "error", observed_at: at(-1) }) }
-    expect(words(state(failed, { speaker: { state: "error" }, health: silent() }))).not.toContain("11:59:59")
+  it("shows only the last successful blackhole read on error, never a confirmation", () => {
+    for (const observed_at of [at(-20), null]) {
+      const failed = { ...blackhole, export_evidence: ownEvidence({ status: "error", observed_at }) }
+      const found = state(failed)
+      expect(found.id).toBe("speaker_unreadable")
+      expect(words(found)).toContain(observed_at ? "Last read 11:59:40" : "No earlier read is known.")
+    }
   })
 
   it("keeps rows for up to 15 seconds after a failed refresh", () => {

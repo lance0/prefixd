@@ -1633,6 +1633,200 @@ async fn correlation_refusals_hold_at_startup_reload_and_the_editor() {
     }
 }
 
+/// `PUT /v1/config/correlation` refuses adapters that the on-disk
+/// `prefixd.yaml` will refuse on the next restart (as `POST /v1/config/reload`
+/// does), while keeping the warning-only behavior when `prefixd.yaml` cannot be
+/// read.
+#[tokio::test]
+async fn correlation_put_refuses_adapter_incompatible_with_on_disk_prefixd_yaml() {
+    if !rerun_with(
+        "correlation_put_refuses_adapter_incompatible_with_on_disk_prefixd_yaml",
+        &[("PREFIXD_WEBHOOK_GOOD", LONG_SECRET)],
+    ) {
+        return;
+    }
+
+    let ok_hmac = "    auth:\n      type: hmac\n      secret_env: PREFIXD_WEBHOOK_GOOD\n      header: X-Signature-SHA256\n";
+    let none_auth = "    auth:\n      type: none\n";
+
+    // Case 1: running settings have auth.mode=none, while on-disk prefixd.yaml
+    // switches to auth.mode=credentials -> auth.type: none must be refused.
+    // Case 2: running settings have empty allowlists, while on-disk prefixd.yaml
+    // adds "radware" to blackhole.detector_sources -> HMAC without source_id refused.
+    // Case 3: running settings have empty allowlists, while on-disk prefixd.yaml
+    // adds "radware" to guardrails.detector_prefix_sources -> HMAC without source_id refused.
+    for (label, running_mode, on_disk_change, document, wanted) in [
+        (
+            "on-disk credentials mode refuses auth.type none",
+            AuthMode::None,
+            Box::new(|s: &mut prefixd::config::Settings| {
+                s.http.auth.mode = AuthMode::Credentials;
+            }) as Box<dyn FnOnce(&mut prefixd::config::Settings)>,
+            adapter_yaml(none_auth),
+            "http.auth.mode none",
+        ),
+        (
+            "on-disk blackhole.detector_sources refuses HMAC without source_id",
+            AuthMode::Credentials,
+            Box::new(|s: &mut prefixd::config::Settings| {
+                s.blackhole.detector_sources = vec!["radware".into()];
+            }),
+            adapter_yaml(ok_hmac),
+            "fields.source_id",
+        ),
+        (
+            "on-disk guardrails.detector_prefix_sources refuses HMAC without source_id",
+            AuthMode::Credentials,
+            Box::new(|s: &mut prefixd::config::Settings| {
+                s.guardrails.allow_detector_prefix = true;
+                s.guardrails.detector_prefix_sources = vec!["radware".into()];
+            }),
+            adapter_yaml(ok_hmac),
+            "fields.source_id",
+        ),
+    ] {
+        let mut running = settings(running_mode, "test-pop", 1);
+        running.correlation = CorrelationConfig::default();
+        let mut on_disk = running.clone();
+        on_disk_change(&mut on_disk);
+
+        let dir = tempfile::tempdir().unwrap();
+        let original_corr = "enabled: false\n";
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_json::to_string(&running).unwrap(),
+        )
+        .unwrap();
+        common::reload::complete(dir.path(), &running);
+        std::fs::write(dir.path().join("correlation.yaml"), original_corr).unwrap();
+
+        let repo = Arc::new(MockRepository::new());
+        let state = prefixd::AppState::new(
+            running.clone(),
+            prefixd::config::Inventory::new(vec![]),
+            prefixd::config::Playbooks { playbooks: vec![] },
+            repo.clone(),
+            Arc::new(prefixd::bgp::MockAnnouncer::new()),
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        // Record the on-disk correlation.yaml revision as loaded, then edit
+        // prefixd.yaml on disk to represent a pending restart change.
+        state.reload_config().await.unwrap();
+        std::fs::write(
+            dir.path().join("prefixd.yaml"),
+            serde_json::to_string(&on_disk).unwrap(),
+        )
+        .unwrap();
+        let app = prefixd::api::create_test_router(state);
+        let admin = match running_mode {
+            AuthMode::Credentials => Some(login(&app, &repo, "admin", OperatorRole::Admin).await),
+            _ => None,
+        };
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/config/correlation")
+                    .header("cookie", admin.clone().unwrap_or_default())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let (config, _) = CorrelationConfig::from_yaml(&document).unwrap();
+        let request_body = serde_json::json!({
+            "config": config,
+            "revision": current["revision"],
+        });
+
+        let response = app
+            .oneshot(
+                Request::put("/v1/config/correlation")
+                    .header("content-type", "application/json")
+                    .header("cookie", admin.unwrap_or_default())
+                    .body(Body::from(serde_json::to_string(&request_body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {body}");
+        assert!(body.contains(wanted), "{label}: {body}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("correlation.yaml")).unwrap(),
+            original_corr,
+            "{label}: refused PUT must not overwrite correlation.yaml"
+        );
+    }
+
+    // Control: when prefixd.yaml is unreadable, PUT keeps the warning behavior
+    // and still accepts a configuration valid against the running settings.
+    let mut running = settings(AuthMode::Credentials, "test-pop", 1);
+    running.correlation = CorrelationConfig::default();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("prefixd.yaml"),
+        serde_json::to_string(&running).unwrap(),
+    )
+    .unwrap();
+    common::reload::complete(dir.path(), &running);
+    std::fs::write(dir.path().join("correlation.yaml"), "enabled: false\n").unwrap();
+
+    let repo = Arc::new(MockRepository::new());
+    let state = prefixd::AppState::new(
+        running.clone(),
+        prefixd::config::Inventory::new(vec![]),
+        prefixd::config::Playbooks { playbooks: vec![] },
+        repo.clone(),
+        Arc::new(prefixd::bgp::MockAnnouncer::new()),
+        dir.path().to_path_buf(),
+    )
+    .unwrap();
+    state.reload_config().await.unwrap();
+    std::fs::write(dir.path().join("prefixd.yaml"), "not: [valid: yaml").unwrap();
+    let app = prefixd::api::create_test_router(state);
+    let admin = login(&app, &repo, "admin", OperatorRole::Admin).await;
+    let response = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/config/correlation")
+                .header("cookie", admin.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let current: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let (config, _) = CorrelationConfig::from_yaml(&adapter_yaml(ok_hmac)).unwrap();
+    let request_body = serde_json::json!({
+        "config": config,
+        "revision": current["revision"],
+    });
+    let response = app
+        .oneshot(
+            Request::put("/v1/config/correlation")
+                .header("content-type", "application/json")
+                .header("cookie", admin)
+                .body(Body::from(serde_json::to_string(&request_body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 /// Allowlist entries a token cannot carry are refused at load.
 #[test]
 fn allowlist_names_outside_the_token_source_pattern_are_refused() {
@@ -2379,6 +2573,78 @@ async fn an_allowlisted_adapter_refuses_bans_without_an_event_id() {
         1,
         "the replay made no second mitigation"
     );
+}
+
+/// Several `fields.source_id` matches on a signed allowlisted adapter are a
+/// per-item mapping error inside HTTP 200, not a whole-payload 400, and no
+/// unidentified ban is admitted.
+#[tokio::test]
+async fn a_signed_allowlisted_adapter_refuses_several_source_id_matches_per_item() {
+    const SECRET: &str = "0123456789abcdef0123456789abcdef-source-id";
+    if !rerun_with(
+        "a_signed_allowlisted_adapter_refuses_several_source_id_matches_per_item",
+        &[("PREFIXD_WEBHOOK_TEST_SIGNED", SECRET)],
+    ) {
+        return;
+    }
+    let mut settings = settings(AuthMode::Credentials, "test-pop", 1);
+    settings.blackhole.detector_sources = vec!["signed".into()];
+    let f = fixture_with(settings, Arc::new(MockRepository::new())).await;
+    let mut signed = webhook_adapter(
+        "signed",
+        WebhookAuth::Hmac {
+            secret_env: "PREFIXD_WEBHOOK_TEST_SIGNED".into(),
+            header: "X-Signature-SHA256".into(),
+            algorithm: "sha256".into(),
+        },
+    );
+    signed.fields.source_id = Some("$.ids[*]".into());
+    f.state.correlation_config.write().await.webhook_adapters = vec![signed];
+    let body = json!({
+        "ids": ["first", "second"],
+        "ip": "203.0.113.75",
+        "vector": "udp_flood",
+        "score": 0.9
+    });
+    let response = {
+        use hmac::{KeyInit, Mac};
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+        mac.update(body.to_string().as_bytes());
+        f.app
+            .clone()
+            .oneshot(
+                Request::post("/v1/signals/webhook/signed")
+                    .header("content-type", "application/json")
+                    .header(
+                        "x-signature-sha256",
+                        hex::encode(mac.finalize().into_bytes()),
+                    )
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let answer: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(answer["processed"], 0, "{answer}");
+    assert_eq!(answer["failed"], 1, "{answer}");
+    assert_eq!(answer["results"][0]["status"], "error", "{answer}");
+    assert_eq!(
+        answer["results"][0]["code"], "validation_failed",
+        "{answer}"
+    );
+    assert!(
+        answer["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("source_id"),
+        "{answer}"
+    );
+    assert_eq!(written(&f.repo).await, (0, 0, 0));
 }
 
 /// A detector unban is counted as `detector_unban` whoever claims the source:

@@ -17,11 +17,48 @@ pub(crate) use revision::{
 pub use settings::*;
 pub use vpn_scope::*;
 
-pub(crate) fn safelist_network(prefix: &str) -> Option<ipnet::IpNet> {
+/// Error from [`parse_safelist_prefix`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SafelistPrefixError {
+    #[error("invalid prefix")]
+    Invalid,
+    #[error("IPv6 prefix length must not have a leading zero")]
+    LeadingZero,
+}
+
+fn parse_safelist_network(prefix: &str) -> Option<ipnet::IpNet> {
     prefix
-        .parse()
+        .parse::<ipnet::IpNet>()
         .ok()
         .or_else(|| prefix.parse::<std::net::IpAddr>().ok().map(Into::into))
+}
+
+/// PostgreSQL's `inet` parser rejects a multi-digit IPv6 prefix length that
+/// starts with zero while `ipnet` accepts it. The safelist stores text and
+/// casts it in every overlap query, so one such row breaks every check.
+fn ipv6_length_has_leading_zero(prefix: &str, network: &ipnet::IpNet) -> bool {
+    matches!(network, ipnet::IpNet::V6(_))
+        && prefix
+            .rsplit_once('/')
+            .is_some_and(|(_, length)| length.len() > 1 && length.starts_with('0'))
+}
+
+pub(crate) fn safelist_network(prefix: &str) -> Option<ipnet::IpNet> {
+    let network = parse_safelist_network(prefix)?;
+    (!ipv6_length_has_leading_zero(prefix, &network)).then_some(network)
+}
+
+/// One parser for every accepted `safelist.prefixes` entry and safelist API
+/// prefix. Callers still apply [`crate::domain::refuse_ipv4_mapped`] where a
+/// mapped entry must be refused; stored rows are read through
+/// [`safelist_network`] so an older mapped row keeps working and a stale row
+/// stays listable and deletable.
+pub fn parse_safelist_prefix(prefix: &str) -> Result<ipnet::IpNet, SafelistPrefixError> {
+    let network = parse_safelist_network(prefix).ok_or(SafelistPrefixError::Invalid)?;
+    if ipv6_length_has_leading_zero(prefix, &network) {
+        return Err(SafelistPrefixError::LeadingZero);
+    }
+    Ok(network)
 }
 
 pub(crate) fn protection_warnings(coverage: &protection::Coverage) -> Vec<String> {
@@ -362,6 +399,12 @@ pub(crate) fn redacted_key(key: &str) -> &str {
 pub(crate) struct TaggedKeys {
     kind: Option<String>,
     keys: Vec<String>,
+}
+
+impl TaggedKeys {
+    pub(crate) fn has_key(&self, name: &str) -> bool {
+        self.keys.iter().any(|key| key == name)
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for TaggedKeys {
@@ -2511,6 +2554,51 @@ customers:
                 .map(|entry| entry.unwrap().file_name())
                 .collect();
             assert!(left.is_empty(), "left temporary files: {left:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod safelist_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn shared_safelist_parser_accepts_castable_spellings() {
+        for accepted in [
+            "203.0.113.0/08",
+            "203.0.113.5/24",
+            "203.0.113.10",
+            "2001:DB8::/32",
+            "2001:db8::/0",
+            "2001:0db8::1/64",
+            "::ffff:203.0.113.0/120",
+            "10.0.0.0/8",
+        ] {
+            assert!(
+                parse_safelist_prefix(accepted).is_ok(),
+                "{accepted:?} must be accepted"
+            );
+        }
+        for invalid in [
+            "fe80::1%eth0/64",
+            " 2001:db8::/32",
+            "2001:db8::/32 ",
+            "203.0.113.0/33",
+            "2001:db8::/129",
+            "not-a-prefix",
+        ] {
+            assert_eq!(
+                parse_safelist_prefix(invalid),
+                Err(SafelistPrefixError::Invalid),
+                "{invalid:?}"
+            );
+        }
+        for leading_zero in ["2001:db8::/032", "2001:db8::/03", "2001:db8::/00"] {
+            assert_eq!(
+                parse_safelist_prefix(leading_zero),
+                Err(SafelistPrefixError::LeadingZero),
+                "{leading_zero:?}"
+            );
         }
     }
 }

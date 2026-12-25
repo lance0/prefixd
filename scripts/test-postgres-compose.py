@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Exercise the upgrade guide against private Compose projects. Requires tag v0.30.0."""
+"""Exercise the upgrade guide against private Compose projects. Requires tag v0.30.0.
+
+Runs two tests at a time and prints each one's output when it ends. Test names as
+arguments run just those, one after the other.
+"""
 
 import http.client
 import json
@@ -9,9 +13,11 @@ import runpy
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 import unittest
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +77,12 @@ class PostgresCompose(unittest.TestCase):
                 f"POSTGRES_PASSWORD={uuid.uuid4().hex}\nCOMPOSE_PROFILES={profile}\n"
             )
         self.addCleanup(self.cleanup_project, self.root, self.env)
+
+    def use_tested_images(self):
+        # The Compose defaults of a release commit name images that are not published yet.
+        if image := os.environ.get("PREFIXD_IMAGE"):
+            self.env["PREFIXD_IMAGE"] = image
+            self.env["PREFIXD_DASHBOARD_IMAGE"] = "ghcr.io/lance0/prefixd-dashboard:0.30.0"
 
     def cleanup_project(self, root, env):
         project = env["COMPOSE_PROJECT_NAME"]
@@ -250,6 +262,7 @@ class PostgresCompose(unittest.TestCase):
                     timeout=60,
                 )
                 self.assertEqual(self.dotenv.read_bytes(), before)
+                self.use_tested_images()
                 self.compose("up", "-d")
                 self.healthy("postgres")
                 self.assertEqual(self.identity(16), old)
@@ -309,6 +322,7 @@ class PostgresCompose(unittest.TestCase):
                 old = self.seed(16)
                 previous = self.compose("ps", "-q", "postgres").stdout
                 shutil.copy(ROOT / base.name, base)
+                self.use_tested_images()
                 self.compose("up", "-d")
                 self.healthy(f"prefixd-{profile}")
                 self.assertNotEqual(self.compose("ps", "-q", "postgres").stdout, previous)
@@ -335,8 +349,7 @@ class PostgresCompose(unittest.TestCase):
     def controller_move(self, *, leased):
         self.project()
         controller = "prefixd-rustbgpd"
-        if image := os.environ.get("PREFIXD_IMAGE"):
-            self.env["PREFIXD_IMAGE"] = image
+        self.use_tested_images()
         # Keep the lease alive through the drill without changing shipped defaults.
         config = self.root / "test.yaml"
         settings = (
@@ -499,6 +512,7 @@ class PostgresCompose(unittest.TestCase):
 
     def test_move_then_go_back(self):
         self.project()
+        self.use_tested_images()
         self.compose("up", "-d", "--wait", "--no-build", "prefixd-rustbgpd")
         old = self.seed(16)
         guide(
@@ -519,6 +533,7 @@ class PostgresCompose(unittest.TestCase):
 
     def test_interrupted_restore(self):
         self.project()
+        self.use_tested_images()
         self.compose("up", "-d", "--wait", "--no-build", "prefixd-rustbgpd")
         old = self.seed(16)
         guide(self.root, self.env, "rustbgpd", BEFORE, SELECT)
@@ -889,5 +904,30 @@ test ! -e "$backup/final.dump" && touch "$HOME/survived"
                 self.refused(reason)
 
 
+def run_alone(name):
+    started = time.monotonic()
+    result = subprocess.run(
+        [sys.executable, __file__, f"PostgresCompose.{name}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    verdict = "ok" if result.returncode == 0 else "FAILED"
+    print(f"{result.stdout}== {name}: {verdict} in {time.monotonic() - started:.1f}s", flush=True)
+    return result.returncode == 0
+
+
+def run_all():
+    """Every project has its own name, volumes, networks and ports, so two can run at once."""
+    names = unittest.defaultTestLoader.getTestCaseNames(PostgresCompose)
+    with ThreadPoolExecutor(2) as pool:
+        passed = list(pool.map(run_alone, names))
+    failed = [name for name, ok in zip(names, passed, strict=True) if not ok]
+    print(f"Ran {len(names)} tests, {len(failed)} failed: {' '.join(failed)}".rstrip(": "))
+    return bool(failed) or not names
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) > 1:
+        unittest.main()
+    sys.exit(run_all())

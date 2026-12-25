@@ -233,18 +233,29 @@ pub fn build_payload(alert: &Alert) -> serde_json::Value {
         details.insert(key.into(), value);
     });
 
+    // The message is limited to 130 characters. Keep the full report in description.
+    let message = if matches!(
+        alert.event_type,
+        AlertEventType::OutgoingOnly | AlertEventType::NotOwned | AlertEventType::AttackEnding
+    ) {
+        format!(
+            "{}: {}",
+            alert.title,
+            alert.victim_ip.as_deref().unwrap_or_default()
+        )
+    } else if alert.event_type == AlertEventType::AttackUnprotected {
+        format!(
+            "{}: {}",
+            alert.title,
+            alert.customer_id.as_deref().unwrap_or("outside inventory")
+        )
+    } else {
+        format!("{}: {}", alert.title, alert.message)
+    };
+    let message = super::clip_to_limit(&message, 130);
+
     serde_json::json!({
-        // The message is limited to 130 characters. Keep the full report in description.
-        "message": if matches!(alert.event_type, AlertEventType::OutgoingOnly | AlertEventType::NotOwned | AlertEventType::AttackEnding) {
-            format!("{}: {}", alert.title, alert.victim_ip.as_deref().unwrap_or_default())
-        } else if alert.event_type == AlertEventType::AttackUnprotected {
-            // The inventory does not limit the length of an ID.
-            let mut message = format!("{}: {}", alert.title, alert.customer_id.as_deref().unwrap_or("outside inventory"));
-            message.truncate(message.floor_char_boundary(130));
-            message
-        } else {
-            format!("{}: {}", alert.title, alert.message)
-        },
+        "message": message,
         "alias": alias(alert),
         "description": alert.message,
         "source": alert.source,
@@ -482,14 +493,28 @@ mod tests {
     #[tokio::test]
     async fn pending_request_times_out_without_attempting_close() {
         let (base, calls, server) = mock(vec![accepted("pending")]).await;
-        let failure = send_to(
-            &reqwest::Client::new(),
-            "secret",
-            &base,
-            &Alert::test_alert(),
-        )
-        .await
-        .unwrap_err();
+        let client = reqwest::Client::new();
+        let alert = Alert::test_alert();
+        let started = tokio::time::Instant::now();
+        let mut sent = std::pin::pin!(send_to(&client, "secret", &base, &alert));
+        let polled = async {
+            while !calls
+                .lock()
+                .await
+                .iter()
+                .any(|(path, _)| path.contains("/requests/"))
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut sent => panic!("finished without a status poll"),
+            () = polled => (),
+        }
+        // Only the confirmation is left, so a paused clock runs to its deadline.
+        tokio::time::pause();
+        let failure = sent.await.unwrap_err();
+        assert_eq!(started.elapsed().as_secs(), 10);
         assert_eq!(failure.error, "opsgenie create confirmation timed out");
         assert!(failure.retry);
         assert!(

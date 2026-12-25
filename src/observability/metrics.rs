@@ -443,7 +443,7 @@ pub static BLACKHOLE_UNEXPORTED: Lazy<GaugeVec> = Lazy::new(|| {
 pub static BLACKHOLE_EXPORT_READ_ERRORS: Lazy<Gauge> = Lazy::new(|| {
     register_gauge!(
         "prefixd_blackhole_export_read_errors",
-        "Active blackholes whose export disposition read failed at the last reconciliation pass; their export is unknown"
+        "Blackhole export read failures; unknown inventory counts retained rules or one inventory-level failure before any keys are known"
     )
     .unwrap()
 });

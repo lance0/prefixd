@@ -27,7 +27,7 @@ A failed table check reports `unknown` instead of counts. No other router
 addresses appear in the summary. `--json` keeps the result array on stdout.
 
 To check current intent without a rule file, use matching builds and a
-controller newer than 0.30.0. The reader has no controller client.
+controller from 0.31.0 on. The reader has no controller client.
 
 ```bash
 set -o pipefail
@@ -72,7 +72,7 @@ cargo build --release
 Or use the Docker image:
 
 ```bash
-docker run --rm --entrypoint prefixdctl ghcr.io/lance0/prefixd:0.30.0 --help
+docker run --rm --entrypoint prefixdctl ghcr.io/lance0/prefixd:0.31.1 --help
 ```
 
 Use the release tag that matches your controller. `latest` and `main` follow
@@ -234,7 +234,7 @@ that exits 2. See
 [configuration validation](configuration.md#validation) for the Compose
 one-liner and the full list of checks.
 
-`prefixd --version` prints the daemon version, such as `prefixd 0.30.0`, and
+`prefixd --version` prints the daemon version, such as `prefixd 0.31.1`, and
 exits.
 
 ## Commands
@@ -247,7 +247,7 @@ exits.
 name and package version.
 
 ```text
-prefixdctl 0.30.0 (local binary)
+prefixdctl 0.31.1 (local binary)
 Local build: release 4c9faffd280b clean
 ```
 
@@ -267,7 +267,7 @@ prefixdctl status
 # Illustrative output with rustbgpd:
 # Status: healthy
 # Mode: enforced
-# Controller version: 0.30.0
+# Controller version: 0.31.1
 # Controller build: main faa8f701847f clean
 # Active Mitigations: 12 (active intent; not confirmed by the router)
 # Speaker: rustbgpd
@@ -333,7 +333,7 @@ for each entry in the health response's stable `reasons` list (for example
 `router_session_down` when active rules reach no Established enabled router, or
 `flowspec_export_unexported`). For `flowspec_export_unexported` and
 `blackhole_export_unexported`, status also prints one indented line for each
-entry in the existing `speaker.flowspec_exports.unexported` or
+fresh entry (`retained: false`) in the `speaker.flowspec_exports.unexported` or
 `speaker.blackhole_exports.unexported` list, with its prefix, bounded export
 reason and message (for example `no_established_peer`). It prints at most 32
 of these lines per list, then `and N more` for the rest; the full list stays
@@ -464,6 +464,10 @@ including the additive `admin_state` on peer checks when present. The CLI
 waits up to ten seconds for the request and body. It never falls back to a
 weaker check.
 
+On an `export` row with `read_failed` or `export_budget_exhausted`,
+`last_complete_read` gives the last successful read time or `none`. In JSON
+this is `observed_at` or `null`. It does not date the failure.
+
 Repeat `--expect-peer ADDR=FAMILY` to check the speaker's configured scope
 locally. Use `ipv4_flowspec`, `ipv6_flowspec`, `l3vpn_ipv4_flowspec` or
 `l3vpn_ipv6_flowspec`. A missing, disabled or out-of-scope peer fails
@@ -525,15 +529,15 @@ version with a local copy of the guide instead.
 ```json
 {
   "status": "update_available",
-  "current_version": "0.29.1",
-  "latest_version": "0.30.0",
-  "release_notes_url": "https://github.com/lance0/prefixd/releases/tag/v0.30.0",
+  "current_version": "0.31.0",
+  "latest_version": "0.31.1",
+  "release_notes_url": "https://github.com/lance0/prefixd/releases/tag/v0.31.1",
   "upgrade": {
-    "guide_url": "https://github.com/lance0/prefixd/blob/main/docs/how-to/upgrading.md#v0291--0300",
+    "guide_url": "https://github.com/lance0/prefixd/blob/main/docs/how-to/upgrading.md#v0310--0311",
     "manual_review": false,
     "step": {
-      "from": "0.29.1",
-      "to": "0.30.0",
+      "from": "0.31.0",
+      "to": "0.31.1",
       "more_steps": false
     }
   }
@@ -557,7 +561,7 @@ independently on `PATH`. Other versions are refused. For example:
 
 ```bash
 prefixdctl --token-file .prefixd/cli.token update verify \
-  --to v0.30.0 --from-version 0.29.1
+  --to v0.31.1 --from-version 0.31.0
 ```
 
 `--to` takes a stable tag. `--from-version` takes the installed version without
@@ -635,7 +639,7 @@ rm -rf "$scratch"
 Resolve each tag independently, for example:
 
 ```bash
-gh api repos/lance0/prefixd/commits/refs/tags/v0.30.0 --jq '{"v0.30.0": .sha}' > tags.json
+gh api repos/lance0/prefixd/commits/refs/tags/v0.31.1 --jq '{"v0.31.1": .sha}' > tags.json
 ```
 
 Transfer that JSON object and the trusted root through a trusted channel,
@@ -644,8 +648,8 @@ the release being checked. Refresh both independently: an offline snapshot
 cannot detect later key removals or a moved tag. For example:
 
 ```bash
-prefixdctl -f json update verify --to v0.30.0 --from-version 0.29.1 \
-  --bundle-dir /media/releases/v0.30.0 \
+prefixdctl -f json update verify --to v0.31.1 --from-version 0.31.0 \
+  --bundle-dir /media/releases/v0.31.1 \
   --trusted-root /etc/prefixd/update/trusted_root.json \
   --tags /etc/prefixd/update/tags.json
 ```
@@ -772,7 +776,7 @@ Use [paging](#read-more-than-one-page) when you need the complete list.
 match stored rows, but this version produces none of them. `rejected` is no
 longer produced since 0.20.0; rows stored by 0.19 and earlier remain.
 
-`--status withdrawing` requires a controller newer than 0.30.0.
+`--status withdrawing` requires a controller from 0.31.0 on.
 It selects rows with a durable withdrawal request that has
 not completed, whatever their stored status. It is a union with stored statuses:
 `--status withdrawing` alone selects only rows with a pending request, and
@@ -823,14 +827,12 @@ evidence yet; `historical` says the retained evidence is not current until a
 fresh complete read; `unsupported` says this speaker does not report per-peer
 export (rustbgpd does, GoBGP does not); `error` says export is unknown; and
 `no_local_route` says the speaker holds no local route, which reconciliation
-re-adds. When a failed FlowSpec refresh retains the last complete read's peer
+re-adds. When a failed refresh retains the last complete read's peer
 rows, `get` prints `At the last complete read, <time>, the rule was in the
 outgoing table (Adj-RIB-Out) of X of Y Established peers`, counting `X` from
 the committed rows rather than the API's zeroed `counts`, before the peers
-that did not have the rule. A failed blackhole read with no retained rows
-names the attempted read time instead and prints no last-complete-read line.
-Configured peers without an Established session are omitted in the
-non-historical error state because they come from a separate session read.
+that did not have the rule. Without retained peer rows, `get` reports the
+last successful read time or says that no read has succeeded yet.
 Historical evidence that also failed keeps the historical heading and the
 last-complete-read count from its retained rows. An unrecognized status from a
 newer controller is printed as unrecognized without failing the command.
@@ -1324,6 +1326,9 @@ Usernames must match `^[A-Za-z0-9_-]{1,64}$` and must not be `prefixdctl`,
 `anonymous` or `mtls-client` in any case, the rule the API and the `operators`
 table enforce, so a username cannot look like a `token:` actor or the actor
 prefixd records for the CLI, `none` mode or an mTLS client.
+
+Passwords must be 8 to 256 bytes, the same rule the API enforces. Prompted
+passwords are hashed exactly as typed (leading and trailing spaces are kept).
 
 Creating an operator writes an `operator.create` audit row in the same
 transaction, with actor `prefixdctl`, target type `operator`, the new operator's

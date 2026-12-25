@@ -387,6 +387,10 @@ pub async fn start_controller(
     poll: Duration,
     check: Duration,
 ) -> Result<(Arc<ControllerFence>, tokio::task::JoinHandle<()>)> {
+    for prefix in prefixes {
+        crate::config::parse_safelist_prefix(prefix)
+            .map_err(|error| PrefixdError::Config(format!("configured safelist: {error}")))?;
+    }
     let mut connection = fence_session(&options).await?;
     // Snapshot committed removals at the lock attempt, not at a later poll.
     // Audit timestamps use the deleting controller's clock before COMMIT.

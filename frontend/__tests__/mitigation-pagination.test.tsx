@@ -34,7 +34,9 @@ beforeEach(() => {
     if (fails) return failure(502)
     const q = query.get("q")?.toLowerCase() ?? ""
 
-    const matching = served.filter((row) =>
+    const sorted = query.get("sort") === "expires_at" ? served.toSorted((a, b) => a.expires_at.localeCompare(b.expires_at)) : served
+
+    const matching = sorted.filter((row) =>
       (!query.get("customer_id") || row.customer_id === query.get("customer_id")) &&
       (!query.get("pop") || row.pop === query.get("pop")) &&
       [row.victim_ip, row.vector, row.customer_id ?? "", row.mitigation_id].some((value) => value.toLowerCase().includes(q)))
@@ -94,6 +96,142 @@ describe("complete mitigation navigation", () => {
     expect(window.location.search).toBe("")
     expect(search()).toHaveValue("")
     expect(router.push).not.toHaveBeenCalled()
+  })
+
+  it("asks the controller for the next to end, since the loaded rules may not have it", async () => {
+    // The oldest rule ends first, and it is not among the newest 100.
+    served = rows.map((row, index) => ({ ...row, expires_at: new Date(Date.parse("2026-10-28T11:00:00Z") - index * 60_000).toISOString() }))
+    renderApp(<RulesView />)
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    expect(lastRead().has("sort")).toBe(false)
+    expect(itemIds()[0]).toBe("mitigation-1")
+    await choose(screen.getByRole("combobox", { name: "Order" }), "Ending first")
+    expect(window.location.search).toBe("?sort=end")
+    await waitFor(() => expect(itemIds().slice(0, 2)).toEqual(["mitigation-121", "mitigation-120"]))
+    expect(lastRead().get("sort")).toBe("expires_at")
+    expect(card()).toHaveTextContent("The next 100 active rules to end. There are later ones.")
+    expect(screen.getByRole("columnheader", { name: /^Ends/ })).toHaveAttribute("aria-sort", "ascending")
+    expect(itemButton("mitigation-121")).toHaveAccessibleName(/, ends /)
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(itemIds()).toHaveLength(121))
+    expect(itemIds().at(-1)).toBe("mitigation-1")
+    // The order is no filter.
+    expect(screen.queryByRole("button", { name: "Clear filters" })).not.toBeInTheDocument()
+    await choose(screen.getByRole("combobox", { name: "Order" }), "Newest first")
+    expect(window.location.search).toBe("")
+  })
+
+  it.each([
+    ["the order", async () => { await choose(screen.getByRole("combobox", { name: "Order" }), "Ending first") }, "mitigation-121"],
+    ["a filter", async () => { await choose(screen.getByRole("combobox", { name: "Customer" }), "acme") }, "mitigation-1"],
+    ["the search", async () => { typeAndEnter("Search rules", "203.0.113") }, "mitigation-1"],
+  ])("picks nothing any more after %s changed, so that a withdrawal is about the list on screen", async (_, change, first) => {
+    served = rows.map((row, index) => ({ ...row, expires_at: new Date(Date.parse("2026-10-28T11:00:00Z") - index * 60_000).toISOString() }))
+    controller.route("POST", "/v1/mitigations/withdraw", () => failure(500))
+    renderApp(<RulesView />)
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }))
+    await waitFor(() => expect(itemIds()).toHaveLength(121))
+    const all = () => screen.getByRole("checkbox", { name: "Select all active rules in the list" })
+    fireEvent.click(all())
+    expect(screen.getByText("100 selected")).toBeInTheDocument()
+    await change()
+    await waitFor(() => expect(card()).not.toHaveAttribute("aria-busy"))
+    expect(itemIds()[0]).toBe(first)
+    expect(screen.queryByText(/selected/)).not.toBeInTheDocument()
+    fireEvent.click(all())
+    const listed = itemIds().slice(0, 100)
+    fireEvent.click(screen.getByRole("button", { name: "Withdraw selected (100)" }))
+    fireEvent.change(screen.getByLabelText("Withdrawal reason"), { target: { value: "incident resolved" } })
+    fireEvent.click(screen.getByRole("button", { name: "Withdraw 100" }))
+    await waitFor(() => expect(controller.calls("POST", "/v1/mitigations/withdraw")).toHaveLength(1))
+    expect(JSON.parse(controller.calls("POST", "/v1/mitigations/withdraw")[0].body!)).toMatchObject({ mitigation_ids: listed })
+  })
+
+  const go = async (move: () => void, search: string) => {
+    act(move)
+    await waitFor(() => expect(window.location.search).toBe(search))
+    await waitFor(() => expect(document.querySelector("[aria-busy=true]")).not.toBeInTheDocument())
+  }
+
+  const confirmTwo = () => {
+    fireEvent.click(box("203.0.113.1"))
+    fireEvent.click(box("203.0.113.2"))
+    fireEvent.click(screen.getByRole("button", { name: "Withdraw selected (2)" }))
+    fireEvent.change(screen.getByLabelText("Withdrawal reason"), { target: { value: "incident resolved" } })
+
+    return screen.getByRole("button", { name: "Withdraw 2" })
+  }
+
+  const barButton = () => screen.queryByRole("button", { name: /^Withdraw selected/, hidden: true })
+
+  it.each([
+    ["the order", "?sort=end"], ["a filter", "?customer=acme"], ["the search", "?q=203.0.113"], ["Back", "back"], ["Forward", "forward"],
+  ])("closes the open confirmation when %s changes the list, and sends nothing for it", async (_, change) => {
+    controller.route("POST", "/v1/mitigations/withdraw", () => failure(500))
+    renderApp(<RulesView />, { url: "/mitigations" })
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+
+    if (change === "back" || change === "forward") await go(() => window.history.pushState(null, "", "/mitigations?pop=iad1"), "?pop=iad1")
+
+    if (change === "forward") await go(() => window.history.back(), "")
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    const submit = confirmTwo()
+    expect(submit).toBeEnabled()
+
+    if (change === "back") await go(() => window.history.back(), "")
+    else if (change === "forward") await go(() => window.history.forward(), "?pop=iad1")
+    else await go(() => window.history.pushState(null, "", `/mitigations${change}`), change)
+    // Sends the old rules when the dialog is still there.
+    fireEvent.click(submit)
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(barButton()).not.toBeInTheDocument()
+    await settle()
+    expect(controller.calls("POST", "/v1/mitigations/withdraw")).toHaveLength(0)
+  })
+
+  it.each([["without them", "?pop=old-pop"], ["with them in another order", "?sort=end"]])("keeps the results of a sent withdrawal over a list %s, and does not pick its rules again", async (_, other) => {
+    const ids = ["mitigation-1", "mitigation-2"]
+    const notSaved = () => json({ results: ids.map((mitigation_id) => ({ mitigation_id, status: "not_saved", code: "storage_unavailable", error: "speaker down" })), withdrawn: 0, pending: 0, failed: 2, unknown: 0 })
+    const first = deferred<Response>()
+    let sent = 0
+    controller.route("POST", "/v1/mitigations/withdraw", () => (++sent === 1 ? first.promise : notSaved()))
+    renderApp(<RulesView />, { url: `/mitigations${other}` })
+    await waitFor(() => expect(itemIds().length).toBeGreaterThan(0))
+    await go(() => window.history.pushState(null, "", "/mitigations"), "")
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    fireEvent.click(confirmTwo())
+    await waitFor(() => expect(sent).toBe(1))
+    await go(() => window.history.back(), other)
+    await act(async () => { first.resolve(notSaved()) })
+    const dialog = screen.getByRole("alertdialog")
+    expect(await within(dialog).findByRole("list", { name: "Withdrawal results" })).toHaveTextContent(/203\.0\.113\.1.*Not saved.*203\.0\.113\.2.*Not saved/)
+    expect(barButton()).not.toBeInTheDocument()
+    // The retry is about the rules that the dialog lists.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry failed (2)" }))
+    await waitFor(() => expect(sent).toBe(2))
+    expect(controller.calls("POST", "/v1/mitigations/withdraw").map(({ body }) => JSON.parse(body!).mitigation_ids)).toEqual([ids, ids])
+    await waitFor(() => expect(within(dialog).getByRole("button", { name: "Retry failed (2)" })).toBeEnabled())
+    expect(barButton()).not.toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }))
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument())
+    expect(barButton()).not.toBeInTheDocument()
+  })
+
+  it("puts the rules under the day that they end on, also after overdue ones", async () => {
+    const day = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString()
+    served = [1, 0, -1].map((days, index) => ({ ...rows[index], expires_at: day(days) }))
+    renderApp(<RulesView />, { url: "/mitigations?sort=end" })
+    await waitFor(() => expect(itemIds()).toEqual(["mitigation-3", "mitigation-2", "mitigation-1"]))
+    expect(screen.getAllByRole("rowheader").map((heading) => heading.textContent)).toEqual(["Yesterday", "Today", expect.stringMatching(/^\d+ \w+/)])
+  })
+
+  it("keeps ended rules the newest first, because they have no time left", async () => {
+    renderApp(<RulesView />, { url: "/mitigations?sort=end&status=ended" })
+    await waitFor(() => expect(itemIds()).toHaveLength(100))
+    expect(lastRead().has("sort")).toBe(false)
+    expect(screen.queryByRole("combobox", { name: "Order" })).not.toBeInTheDocument()
+    expect(screen.getByRole("columnheader", { name: /^Time \(/ })).toHaveAttribute("aria-sort", "descending")
   })
 
   it("keeps the rules when older ones cannot be loaded, and tries again", async () => {

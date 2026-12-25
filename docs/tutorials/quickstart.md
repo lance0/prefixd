@@ -359,9 +359,13 @@ Use `--profile gobgp` and `prefixd-gobgp` wherever the rustbgpd commands above
 name `--profile rustbgpd` and `prefixd-rustbgpd`.
 
 The controller shares GoBGP's network namespace; management listens only on
-`127.0.0.1:50051`. Recreate both together if that namespace owner is recreated:
-`docker compose --profile gobgp up -d --force-recreate gobgp prefixd-gobgp`.
-Do not select both profiles. Profile selection does not transfer an existing
+`127.0.0.1:50051`. Do not restart or recreate `gobgp` alone (either replaces
+that namespace and disconnects `prefixd-gobgp`), and plain `up -d` does not
+notice edits to `configs/gobgp.conf`. Recreate both together whenever restarting
+GoBGP or applying `configs/gobgp.conf` changes:
+`docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp`.
+The new controller takes over about 20 seconds later and then adds the active
+rules to GoBGP again. Do not select both profiles. Profile selection does not transfer an existing
 database's speaker ownership binding, and the bootstrap refuses to change the
 profile `.env` records.
 
@@ -523,6 +527,12 @@ With the overlay:
 The overlay needs Docker Compose 2.24.4 or later and covers the rustbgpd
 profile. For GoBGP, see
 [GoBGP next to the router](../how-to/deployment.md#gobgp-next-to-the-router).
+
+Adding `docker-compose.router.yml` to `COMPOSE_FILE` causes
+`prefixdctl update verify` to report `drift: unsupported Compose layout or override`;
+verify signed releases with
+[`scripts/release-manifest.py verify-release`](../how-to/upgrading.md#verify-a-signed-release)
+instead.
 
 To watch a FlowSpec rule arrive at a receiving FRR router without containerlab
 or a separate router, use the [FRR lab overlay](../how-to/frr-lab.md).

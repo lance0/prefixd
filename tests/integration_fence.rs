@@ -613,6 +613,31 @@ async fn promotion_warns_but_still_activates_on_invalid_stored_prefix() {
 }
 
 #[tokio::test]
+async fn configured_import_refuses_ipv6_prefix_length_with_leading_zero() {
+    let ctx = TestContext::new().await;
+    let binding = binding(&ctx).await;
+    let options =
+        PgConnectOptions::from_str(&ctx.state.settings.storage.connection_string).unwrap();
+    let error = match start_controller(
+        options,
+        fence_lock_key(&binding.owner()),
+        &["2001:db8::/032".into()],
+        ctx.repo.clone(),
+        Arc::new(test_inventory()),
+        SLOW,
+        SLOW,
+    )
+    .await
+    {
+        Ok(_) => panic!("the configured import must refuse the spelling"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("leading zero"), "{error}");
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    assert!(!ctx.repo.is_safelisted("198.51.100.1").await.unwrap());
+}
+
+#[tokio::test]
 async fn failed_initial_import_never_serves_a_partial_safelist() {
     let ctx = TestContext::new().await;
     let key = fence_lock_key(&binding(&ctx).await.owner());

@@ -38,7 +38,8 @@ release. If a tag can't release, fix forward with the next patch version.
    Cargo.toml version, points both Compose application image defaults at
    `X.Y.Z`, runs `cargo update --workspace` for the controller and fuzz
    manifests, and checks that both Cargo.lock files changed only the
-   `prefixd` entry. It rolls `## [Unreleased]` into
+   `prefixd` entry. It merges the [changelog fragments](../../changelog.d/README.md)
+   into `## [Unreleased]` and deletes them, then rolls that section into
    `## [X.Y.Z] - <today, UTC>` under a fresh empty `## [Unreleased]`, moves the
    compare links at the end of the CHANGELOG and previews the release body. It
    refuses a dirty tree, a version that isn't greater than the current one,
@@ -47,9 +48,9 @@ release. If a tag can't release, fix forward with the next patch version.
    the manual items it prints; see [Version bump points](#version-bump-points).
 
 2. **Release PR.** Open a PR titled `chore(release): prepare vX.Y.Z`. Its body
-   records the [preconditions](#preconditions): `just gate`, the rustbgpd
-   fixture pins and the upgrade proof, plus the release-notes preview. Review
-   it like any other PR.
+   records the [preconditions](#preconditions): `just gate`, the
+   recorded-release tests, the rustbgpd fixture pins and the upgrade proof, plus
+   the release-notes preview. Review it like any other PR.
 
    Changes to `release.yml`, `release-install-contract.yml` or the
    `scripts/release-*` files land in their own PR first, never in the release
@@ -382,6 +383,12 @@ Check these on the release candidate before opening the release PR:
       and test feature sets, MSRV, the release build, the dashboard checks,
       advisories, cargo-deny and the speaker fixtures. Record the command and
       its result in the release PR.
+- [ ] `just test-recorded-release` passes with cosign 3.1.6 on `PATH`. These six
+      `prefixdctl update verify` tests are ignored by default, so `just gate`
+      does not run them; CI runs them in the all-features `unit` job.
+- [ ] `just next-version` passed on the last pull request before the release PR.
+      CI runs it on every code change, so version-dependent tests fail there and
+      not in the release PR.
 - [ ] All rustbgpd fixture pins pass. `just gate` runs them through
       `just speakers`. To rerun them alone:
 
@@ -391,10 +398,10 @@ Check these on the release candidate before opening the release PR:
       ```
 
       Use the pins in ci.yml's `rustbgpd` matrix if they have moved.
-- [ ] The arm64 legs of `ci.yml` pass on `main`: the all-features Rust suite and
-      one Compose quickstart on the `rustbgpd` profile. Pull requests don't run
-      them, and `just gate` covers only the host's architecture. A failure there
-      blocks the release.
+- [ ] The arm64 legs of `ci.yml` pass on `main`: both parts of the all-features
+      Rust suite and one Compose quickstart on the `rustbgpd` profile. Pull
+      requests don't run them, and `just gate` covers only the host's
+      architecture. A failure there blocks the release.
 - [ ] Online `prefixdctl update verify` passes against a published release,
       including a live `cosign initialize`. PR CI checks verification only
       against a recorded trusted root. With cosign 3.1.6 on `PATH` and direct
@@ -471,7 +478,10 @@ Check these on the release candidate before opening the release PR:
 
 ## CHANGELOG section
 
-`just release-prepare` rolls the section;
+Notes collect as [fragments](../../changelog.d/README.md) in `changelog.d/`.
+`just release-prepare` merges them into the section and rolls it; CI refuses a
+release PR that leaves one behind. Edit the merged section in the release PR:
+write the summary and group the upgrade notes.
 [`scripts/release-notes.py`](../../scripts/release-notes.py) extracts it as
 the release body. The workflow fails closed, or doesn't tag, when the section
 is missing, undated or empty.

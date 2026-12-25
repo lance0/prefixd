@@ -9,7 +9,7 @@ const controller = useFakeController()
 
 const rows: Event[] = Array.from({ length: 225 }, (_, index) => ({
   event_id: `00000000-0000-0000-0000-${(225 - index).toString(16).padStart(12, "0")}`,
-  external_event_id: null, action: "ban", source: index === 224 ? "All" : "all",
+  external_event_id: null, pop: "iad1", action: "ban", source: index === 224 ? "All" : "all",
   vector: index === 224 ? "Β_%\\" : "udp_flood", victim_ip: `2001:db8::${index + 1}`,
   event_timestamp: "2026-10-28T00:00:00Z", ingested_at: "2026-10-27T10:00:00Z",
   protocol: 17, bps: 1000, pps: 10, top_dst_ports_json: "[]", confidence: 0.9,

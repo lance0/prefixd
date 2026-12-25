@@ -241,7 +241,7 @@ describe("what a withdrawal does", () => {
   const now = Date.now()
 
   const report: Event = {
-    event_id: "event-1", external_event_id: null, action: "ban", source: "fastnetmon",
+    event_id: "event-1", external_event_id: null, pop: "iad1", action: "ban", source: "fastnetmon",
     event_timestamp: new Date(now - 60_500).toISOString(), ingested_at: new Date(now - 60_500).toISOString(),
     victim_ip: "203.0.113.10", vector: "udp_flood", protocol: 17, bps: 2_400_000_000, pps: null, top_dst_ports_json: "[53]", confidence: 0.9,
   }
