@@ -3,6 +3,7 @@
 import { Fragment, useId, useState, type ReactNode } from "react"
 import Link from "next/link"
 import { CalendarClock, EyeOff, Eye, GitCommitHorizontal, Hash, KeyRound, MapPin, Power, RadioTower, Timer, ToggleRight, Waypoints, Zap } from "lucide-react"
+import { useAutomationSwitch } from "@/components/dashboard/automation-switch"
 import { Block } from "@/components/dashboard/block"
 import { useWarnings, WarningText } from "@/components/dashboard/controller-strip"
 import { Fact, Id, Several, Statement } from "@/components/dashboard/details"
@@ -42,10 +43,12 @@ export function SystemView() {
   const { data, error, isStale, mutate } = useHealthDetail()
   // What an old answer says may be wrong by now, so nothing of it stays.
   const health = error || isStale ? undefined : data
+  const automation = useAutomationSwitch(health)
 
   return (
     <div className="grid gap-4">
       {reload.dialog}
+      {automation.dialog}
       <div className="space-y-2">
         <PageHeader {...TITLE} actions={reload.button} />
         {reload.result}
@@ -55,7 +58,7 @@ export function SystemView() {
           <Health health={health} />
           <div className="grid items-start gap-4 lg:grid-cols-2">
             <div className="space-y-4">
-              <Controller health={health} />
+              <Controller health={health} automationSwitch={automation} />
               <Locations own={health.pop} />
             </div>
             <div className="space-y-4">
@@ -146,7 +149,7 @@ const SIGN_IN = new Map([
 ])
 
 /** Which one it is, and what it is allowed to do. */
-function Controller({ health }: { health: HealthResponse }) {
+function Controller({ health, automationSwitch }: { health: HealthResponse; automationSwitch: { button: ReactNode; result: ReactNode } }) {
   const { version, build, pop, uptime_seconds: uptime, automation, observing_playbooks: observing = [] } = health
   const [mode, modeRest] = modeOf(health)
   const [signIn, signInRest] = SIGN_IN.get(health.auth_mode) ?? ["Not known", ""]
@@ -158,6 +161,8 @@ function Controller({ health }: { health: HealthResponse }) {
         <Fact icon={Zap} label="Automation">
           {automation?.state === "active" ? "On" : automation?.state === "paused" ? "Paused" : "Not known"}
           <More>{automation?.state === "active" ? "Reports of the detectors can make rules." : automation?.state === "paused" ? "Only people make rules now." : automation ? "The controller could not read it. Detectors may be adding nothing." : "The controller did not say."}</More>
+          <span role="status" className="mt-1 block text-pretty text-warning empty:hidden">{automationSwitch.result}</span>
+          {automationSwitch.button ? <span className="mt-2 block">{automationSwitch.button}</span> : null}
         </Fact>
         <Fact icon={MapPin} label="Location"><span className={MONO}>{pop}</span></Fact>
         <Fact icon={KeyRound} label="Sign-in">{signIn}{signInRest ? <More>{signInRest}</More> : null}</Fact>
