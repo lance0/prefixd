@@ -1,5 +1,38 @@
 # Upgrade Guide
 
+## Inventory ownership by longest prefix
+
+Before upgrading, run the new controller's `prefixd --check`. It refuses an
+`inventory.yaml` where two different customers list the same network (compared
+after ignoring host bits and IPv6 spelling) or the same asset address; the error
+names both customers and the network or address. The same network or asset twice
+in one customer is accepted. `--check` stops at the first conflict, so repeat it
+until it passes. A network or asset listed for two customers makes the new
+controller refuse to start; leased rules then leave rustbgpd when the lease ends.
+Keep each conflicting network under one customer and list the other customer's
+hosts as assets or as a longer prefix.
+
+A network of one customer inside another customer's network is allowed and passes
+`--check` silently. Addresses in those networks can change owner, along with the
+displayed name, playbook `customer_id` selection, customer quota and correlation
+dimensions; compare them by hand before the upgrade. Unlisted addresses have no
+service, so `service_id` does not change. Whole-network destinations still need
+one customer's prefix to cover the network without another customer's prefix or
+asset overlapping it, and remain refused or withdrawn under an overlap as before.
+
+Only a live host rule whose address changes owner stops renewing; all other rules
+renew as before. Such a rule keeps its recorded customer and ends at its deadline.
+`attack.ending` and `attack.unprotected` tell the operator; destinations with an
+explicit `events` list need both names. FastNetMon reports an attack once, so no
+next report comes: the address has no rule until FastNetMon ends the ban and bans
+again, or someone adds a rule by hand after the old one ended or was withdrawn.
+Extending the rule is refused with `409 conflict_ownership_changed`. Change
+overlapping networks while those addresses have no live rule.
+
+Unban and operator withdrawal continue to work. See [Changing a customer
+ID](../reference/configuration.md#changing-a-customer-id) for the same lifecycle
+for single addresses.
+
 ## Separate detector incidents and migration 041
 
 After 0.31.1, controller faults (`withdrawal_pending`, `speaker_observation`,

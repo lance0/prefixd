@@ -4845,7 +4845,8 @@ it returns `200` for standby and draining controllers too.
 
 Pause stops automatic mitigations at this controller's POP without a restart
 ([ADR 039](../adr/039-pause-automated-mitigations.md)). Use it when a detector
-sends bad data.
+sends bad data. In the dashboard, an Admin pauses and resumes under
+**Settings → System**, which always asks for a reason.
 
 | Endpoint | Role | Purpose |
 |----------|------|---------|
@@ -7308,7 +7309,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `login_disabled_mtls` | 403 | Password login is disabled in auth mode `mtls`; use a client certificate |
 | `speaker_observation_unsupported` | 501 | Speaker has no local FlowSpec observer |
 | `speaker_observation_failed` | 502 | Local FlowSpec observation failed or timed out |
-| `upstream_unreachable` | 502 | Sent only by the dashboard proxy when it cannot reach the controller; the controller never emits it |
+| `upstream_unreachable` | 502 | Sent only by the dashboard proxy on upstream connection errors; the controller never emits it. Proxy timeouts answer `504` without this code, and write errors report an unknown outcome |
 | `internal_error` | 500 | Unexpected internal error or unreadable stored row; also the fallback for a status-only `5xx` route other than `503`, which keeps its own status |
 | `mutation_outcome_unknown` | 500 | Mutation may have committed; refresh before retrying |
 | `storage_unavailable` | 503 | Database work failed, or the speaker's local blackhole inventory was unavailable before detector admission. Retry with the same event ID |

@@ -28,7 +28,8 @@ The numbers are in the [test receipt](../reference/qualification/junos-end-to-en
 
 **prefixd cannot see whether the router kept a rule.** If the router drops or refuses
 one, prefixd still shows it as `active`. Always
-[check on the router](#6-look-in-all-three-places).
+[check on the router](#6-look-in-all-three-places). To check a live rule during an
+attack, see [Is my rule working?](is-my-rule-working.md).
 
 ## 1. Check your router first
 

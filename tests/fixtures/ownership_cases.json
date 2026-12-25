@@ -1,0 +1,131 @@
+[
+  {
+    "name": "longest IPv4 prefix wins with the broad customer first",
+    "customers": [
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["203.0.113.0/24"], "services": [] },
+      { "customer_id": "narrow", "name": "Narrow", "prefixes": ["203.0.113.128/25"], "services": [] }
+    ],
+    "query": "203.0.113.200",
+    "kind": "one",
+    "customer_id": "narrow",
+    "service_id": null
+  },
+  {
+    "name": "longest IPv4 prefix wins with the narrow customer first",
+    "customers": [
+      { "customer_id": "narrow", "name": "Narrow", "prefixes": ["203.0.113.128/25"], "services": [] },
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["203.0.113.0/24"], "services": [] }
+    ],
+    "query": "203.0.113.200",
+    "kind": "one",
+    "customer_id": "narrow",
+    "service_id": null
+  },
+  {
+    "name": "an address outside the narrow prefix stays with the broad customer",
+    "customers": [
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["203.0.113.0/24"], "services": [] },
+      { "customer_id": "narrow", "name": "Narrow", "prefixes": ["203.0.113.128/25"], "services": [] }
+    ],
+    "query": "203.0.113.10",
+    "kind": "one",
+    "customer_id": "broad",
+    "service_id": null
+  },
+  {
+    "name": "longest IPv6 prefix wins with the broad customer first",
+    "customers": [
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["2001:db8::/32"], "services": [] },
+      { "customer_id": "narrow", "name": "Narrow", "prefixes": ["2001:db8:8000::/48"], "services": [] }
+    ],
+    "query": "2001:db8:8000::1",
+    "kind": "one",
+    "customer_id": "narrow",
+    "service_id": null
+  },
+  {
+    "name": "longest IPv6 prefix wins with the narrow customer first",
+    "customers": [
+      { "customer_id": "narrow", "name": "Narrow", "prefixes": ["2001:db8:8000::/48"], "services": [] },
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["2001:db8::/32"], "services": [] }
+    ],
+    "query": "2001:db8:8000::1",
+    "kind": "one",
+    "customer_id": "narrow",
+    "service_id": null
+  },
+  {
+    "name": "a listed asset keeps its customer and service inside a covering prefix",
+    "customers": [
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["203.0.113.0/24"], "services": [] },
+      {
+        "customer_id": "narrow",
+        "name": "Narrow",
+        "prefixes": ["203.0.113.128/25"],
+        "services": [
+          { "service_id": "dns", "name": "DNS", "assets": [{ "ip": "203.0.113.200" }], "allowed_ports": {} }
+        ]
+      }
+    ],
+    "query": "203.0.113.200",
+    "kind": "one",
+    "customer_id": "narrow",
+    "service_id": "dns"
+  },
+  {
+    "name": "a listed asset wins over another customer's prefix and keeps its service",
+    "customers": [
+      { "customer_id": "borealis", "name": "Borealis", "prefixes": ["198.51.100.0/24"], "services": [] },
+      {
+        "customer_id": "acme",
+        "name": "Acme",
+        "prefixes": ["203.0.113.0/24"],
+        "services": [
+          { "service_id": "web", "name": "Web", "assets": [{ "ip": "198.51.100.200" }], "allowed_ports": {} }
+        ]
+      }
+    ],
+    "query": "198.51.100.200",
+    "kind": "one",
+    "customer_id": "acme",
+    "service_id": "web"
+  },
+  {
+    "name": "host bits in a configured prefix compare as the truncated network",
+    "customers": [
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["203.0.113.5/24"], "services": [] }
+    ],
+    "query": "203.0.113.10",
+    "kind": "one",
+    "customer_id": "broad",
+    "service_id": null
+  },
+  {
+    "name": "an address outside every prefix has no owner",
+    "customers": [
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["203.0.113.0/24"], "services": [] }
+    ],
+    "query": "192.0.2.1",
+    "kind": "none"
+  },
+  {
+    "name": "a network covered by two customers has no single owner",
+    "customers": [
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["203.0.113.0/24"], "services": [] },
+      { "customer_id": "narrow", "name": "Narrow", "prefixes": ["203.0.113.128/25"], "services": [] }
+    ],
+    "query": "203.0.113.0/24",
+    "kind": "parts",
+    "owner_ids": ["broad", "narrow"]
+  },
+  {
+    "name": "a network inside one customer prefix has that owner",
+    "customers": [
+      { "customer_id": "broad", "name": "Broad", "prefixes": ["203.0.113.0/24"], "services": [] }
+    ],
+    "query": "203.0.113.0/25",
+    "kind": "one",
+    "customer_id": "broad",
+    "service_id": null
+  }
+]

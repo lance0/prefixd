@@ -3,6 +3,7 @@
 
 PREFIXD_TEST_QUICKSTART=1 also starts the rustbgpd stack in a disposable project.
 PREFIXD_TEST_SPEAKER_RESTART=1 also restarts and crashes each profile's speaker.
+PREFIXD_TEST_DASHBOARD_PROXY=1 also recreates the GoBGP network and checks the dashboard proxy.
 PREFIXD_TEST_FASTNETMON=1 also runs the FastNetMon starter kit's demo in another.
 PREFIXD_TEST_ROUTER=1 also peers that stack with a directly connected FRR router,
 inside a disposable Docker host (privileged Docker-in-Docker).
@@ -1059,6 +1060,127 @@ class SpeakerRestart(unittest.TestCase):
             print(compose("logs", "--tail", "50", check=False).stdout)
             raise
         finally:
+            compose("down", "--volumes", check=False)
+
+
+@unittest.skipUnless(
+    os.environ.get("PREFIXD_TEST_DASHBOARD_PROXY") == "1",
+    "starts a GoBGP Compose stack with the dashboard",
+)
+class DashboardProxyReconnect(unittest.TestCase):
+    """The dashboard proxy recovers promptly when the controller gets a new address."""
+
+    # Well below Bun's old 30-second DNS cache and Linux SYN retry timeouts.
+    PROXY_LIMIT = 5
+    READY_LIMIT = 60
+
+    def test_dashboard_proxy_recovers_after_gobgp_network_recreate(self):
+        root, env = disposable_checkout(self)
+
+        def run(*command, check=True, stdin=None):
+            result = subprocess.run(
+                command, cwd=root, env=env, input=stdin, text=True, capture_output=True, timeout=180
+            )
+            if check and result.returncode:
+                self.fail(f"{command}: {result.stdout}\n{result.stderr}")
+            return result
+
+        def compose(*args, **options):
+            return run("docker", "compose", *args, **options)
+
+        def inspect(service, template):
+            container = compose("ps", "-aq", service).stdout.strip()
+            self.assertTrue(container, f"missing container for {service}")
+            return container, run(
+                "docker", "inspect", "--format", template, container
+            ).stdout.strip()
+
+        def address_and_network(service):
+            template = "{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{$v.IPAddress}}{{end}}"
+            return inspect(service, template)[1].split()
+
+        def started_of(service):
+            return inspect(service, "{{.State.StartedAt}}")
+
+        def proxy_auth_me(url):
+            # Unauthenticated /v1/auth/me answers 401 with authentication_required once the
+            # request reaches the controller; a proxy failure answers 502 or 504 or hangs.
+            try:
+                with urllib.request.urlopen(
+                    f"{url}/api/prefixd/v1/auth/me", timeout=self.PROXY_LIMIT
+                ) as response:
+                    return response.status, response.read().decode()
+            except urllib.error.HTTPError as error:
+                return error.code, error.read().decode()
+
+        def wait_ready():
+            deadline = time.monotonic() + self.READY_LIMIT
+            probe = ("wget", "-q", "-T", "3", "-O", "/dev/null", "http://prefixd:8080/v1/ready")
+            while compose("exec", "-T", "postgres", *probe, check=False).returncode:
+                if time.monotonic() > deadline:
+                    self.fail("prefixd-gobgp did not become ready after recreate")
+                time.sleep(1)
+
+        run("scripts/compose-bootstrap.sh", "env", "gobgp")
+        holders = [f"{env['COMPOSE_PROJECT_NAME']}-ip-holder-{n}" for n in range(4)]
+        try:
+            compose("up", "-d", "--no-build", "--wait", "prefixd-gobgp")
+            compose("up", "-d", "--no-build", "dashboard", "nginx")
+            url = "http://" + compose("port", "nginx", "80").stdout.strip()
+
+            # Prime the dashboard proxy so it resolves and talks to the first controller address.
+            deadline = time.monotonic() + self.READY_LIMIT
+            while True:
+                try:
+                    status, body = proxy_auth_me(url)
+                    if status == 401 and json.loads(body).get("code") == "authentication_required":
+                        break
+                except (urllib.error.URLError, OSError, json.JSONDecodeError):
+                    pass
+                if time.monotonic() > deadline:
+                    self.fail("dashboard proxy did not reach prefixd-gobgp before recreate")
+                time.sleep(1)
+
+            network, ip_before = address_and_network("gobgp-net")
+            gobgp_net_image = inspect("gobgp-net", "{{.Config.Image}}")[1]
+            dashboard_before = started_of("dashboard")
+            self.assertTrue(ip_before)
+
+            # Recreate gobgp-net while other containers hold its old address, so the replacement
+            # receives a new one. Older Docker refuses --ip on this network, so take what it
+            # gives until the old address is held. An allocator that never gives it here does
+            # not give it to the replacement either; the check below proves the change.
+            compose("rm", "-f", "-s", "prefixd-gobgp", "gobgp", "gobgp-net")
+            template = "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}"
+            for name in holders:
+                run(
+                    *("docker", "run", "-d", "--name", name, "--network", network),
+                    *("--entrypoint", "sleep", gobgp_net_image, "infinity"),
+                )
+                if run("docker", "inspect", "--format", template, name).stdout.strip() == ip_before:
+                    break
+            try:
+                compose("up", "-d", "--no-build", "--wait", "prefixd-gobgp")
+            finally:
+                run("docker", "rm", "-fv", *holders, check=False)
+            wait_ready()
+
+            _, ip_after = address_and_network("gobgp-net")
+            self.assertNotEqual(ip_after, ip_before, "gobgp-net kept its old address")
+            self.assertEqual(started_of("dashboard"), dashboard_before)
+
+            # The very first proxied request after recreate must reach the new controller promptly.
+            started = time.monotonic()
+            status, body = proxy_auth_me(url)
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, self.PROXY_LIMIT)
+            self.assertEqual(status, 401, f"expected controller 401, got {status}: {body}")
+            self.assertEqual(json.loads(body).get("code"), "authentication_required", body)
+        except BaseException:
+            print(compose("logs", "--tail", "50", check=False).stdout)
+            raise
+        finally:
+            run("docker", "rm", "-fv", *holders, check=False)
             compose("down", "--volumes", check=False)
 
 

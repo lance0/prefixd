@@ -91,8 +91,8 @@ export async function login(credentials: LoginRequest): Promise<Operator> {
       throw new Error("Couldn't confirm your session. Reload to see whether you're signed in, then try again.")
     }
 
-    // Set only by the dashboard proxy when the controller did not answer.
-    if (code === "upstream_unreachable") {
+    // Set by the dashboard proxy when the controller did not answer.
+    if (code === "upstream_unreachable" || res.status === 504) {
       throw new Error(UNREACHABLE)
     }
 
