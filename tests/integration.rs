@@ -7072,12 +7072,12 @@ async fn test_alertmanager_batched_alerts() {
     }
 }
 
-/// VAL-ADAPT-003: Vector from labels mapping (labels.vector takes priority over alertname)
+/// VAL-ADAPT-003: Vector comes only from labels.vector; alertname is not a fallback
 #[tokio::test]
 async fn test_alertmanager_vector_from_labels() {
     let app = setup_app_correlation(true, 1, 0.5).await;
 
-    // Test with labels.vector present
+    // labels.vector is read; alertname is an ordinary label
     let alert_with_vector = serde_json::json!({
         "status": "firing",
         "labels": {
@@ -7094,7 +7094,7 @@ async fn test_alertmanager_vector_from_labels() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["processed"], 1);
 
-    // Test with only alertname (fallback)
+    // alertname alone does not supply a vector
     let alert_with_alertname = serde_json::json!({
         "status": "firing",
         "labels": {
@@ -7108,7 +7108,14 @@ async fn test_alertmanager_vector_from_labels() {
     let payload = make_alertmanager_payload(&[alert_with_alertname]);
     let (status, json) = post_alertmanager(&app, &payload).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json["processed"], 1);
+    assert_eq!(json["processed"], 0);
+    assert_eq!(json["failed"], 1);
+    assert!(
+        json["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing vector")
+    );
 
     // Test with neither → per-alert error
     let alert_no_vector = serde_json::json!({
@@ -7133,12 +7140,12 @@ async fn test_alertmanager_vector_from_labels() {
     );
 }
 
-/// VAL-ADAPT-004: Victim IP extraction with port stripping
+/// VAL-ADAPT-004: Victim IP comes only from labels.victim_ip; instance is not a fallback
 #[tokio::test]
-async fn test_alertmanager_victim_ip_port_stripping() {
+async fn test_alertmanager_victim_ip_label_only() {
     let app = setup_app_correlation(true, 1, 0.5).await;
 
-    // labels.victim_ip takes priority
+    // labels.victim_ip is read; instance is an ordinary label
     let alert_victim_ip = serde_json::json!({
         "status": "firing",
         "labels": {
@@ -7155,7 +7162,7 @@ async fn test_alertmanager_victim_ip_port_stripping() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["processed"], 1);
 
-    // Fallback to instance with port stripping
+    // instance alone does not supply a victim
     let alert_instance = serde_json::json!({
         "status": "firing",
         "labels": {
@@ -7169,7 +7176,14 @@ async fn test_alertmanager_victim_ip_port_stripping() {
     let payload = make_alertmanager_payload(&[alert_instance]);
     let (status, json) = post_alertmanager(&app, &payload).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json["processed"], 1);
+    assert_eq!(json["processed"], 0);
+    assert_eq!(json["failed"], 1);
+    assert!(
+        json["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing victim_ip")
+    );
 
     // Missing both → per-alert error
     let alert_no_ip = serde_json::json!({
@@ -7810,7 +7824,7 @@ async fn test_alertmanager_partial_batch_failure() {
         "critical",
         "partial_1",
     );
-    // Invalid: missing both victim_ip and instance
+    // Invalid: missing victim_ip
     let invalid_alert = serde_json::json!({
         "status": "firing",
         "labels": {
