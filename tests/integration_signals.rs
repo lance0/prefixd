@@ -104,12 +104,20 @@ async fn router_for(
     speaker: Arc<dyn FlowSpecAnnouncer>,
     safelist: Option<&str>,
 ) -> (Router, Arc<MockRepository>) {
+    router_with_settings(adapter_settings(webhook_adapters), speaker, safelist).await
+}
+
+async fn router_with_settings(
+    settings: Settings,
+    speaker: Arc<dyn FlowSpecAnnouncer>,
+    safelist: Option<&str>,
+) -> (Router, Arc<MockRepository>) {
     let repo = Arc::new(MockRepository::new());
     if let Some(prefix) = safelist {
         repo.insert_safelist(prefix, "test", None).await.unwrap();
     }
     let state = AppState::new(
-        adapter_settings(webhook_adapters),
+        settings,
         common::test_inventory(),
         common::test_playbooks(),
         repo.clone(),
@@ -118,6 +126,22 @@ async fn router_for(
     )
     .expect("create app state");
     (create_test_router(state), repo)
+}
+
+fn settings_with_reports_end(reports_end: bool, unban_hold_seconds: u32) -> Settings {
+    let mut settings = adapter_settings(Vec::new());
+    settings.timers.unban_hold_seconds = unban_hold_seconds;
+    settings.correlation.sources.insert(
+        "alertmanager".to_string(),
+        SourceConfig {
+            weight: 1.0,
+            r#type: "telemetry".to_string(),
+            confidence_mapping: HashMap::new(),
+            reports_end: Some(reports_end),
+            ..Default::default()
+        },
+    );
+    settings
 }
 
 fn webhook_adapter(name: &str) -> WebhookAdapter {
@@ -807,76 +831,265 @@ async fn grafana_v1_lookup_failure_returns_503_retryable() {
 }
 
 #[tokio::test]
-async fn grafana_v1_skips_datasource_nodata_error_and_error_resolved_alerts() {
-    let speaker = Arc::new(MockAnnouncer::new());
-    let (app, repo) = router_for(Vec::new(), speaker.clone(), None).await;
-
+async fn grafana_v1_and_v4_skip_health_alerts_and_outage_reasons_but_keep_keeplast_firings() {
     let t0 = "2026-01-16T14:00:00Z";
     let t1 = "2026-01-16T14:05:00Z";
+    let t2 = "2026-01-16T14:10:00Z";
+    let t3 = "2026-01-16T14:15:00Z";
 
-    // Firing DatasourceNoData and DatasourceError with static victim_ip & vector labels
-    // must never create a ban or event, and must return HTTP 200 so Grafana does not retry.
-    for alertname in ["DatasourceNoData", "DatasourceError"] {
-        let mut health_alert = alert_at("ds-health-fp", "firing", t0, "0001-01-01T00:00:00Z");
-        health_alert["labels"]["alertname"] = json!(alertname);
-        health_alert["labels"]["rulename"] = json!("DDoS_Alert");
+    for reports_end in [false, true] {
+        for version in ["1", "4"] {
+            let speaker = Arc::new(MockAnnouncer::new());
+            let (app, repo) = router_with_settings(
+                settings_with_reports_end(reports_end, 0),
+                speaker.clone(),
+                None,
+            )
+            .await;
+            let wrap = |alerts: &[Value]| {
+                let mut p = grafana_v1_payload(alerts);
+                p["version"] = json!(version);
+                p
+            };
+
+            // 1. Firing and resolved DatasourceNoData / DatasourceError with static labels
+            // are skipped in BOTH v1 and v4 with HTTP 200 and validation_failed.
+            for alertname in ["DatasourceNoData", "DatasourceError"] {
+                for status_str in ["firing", "resolved"] {
+                    let mut health = alert_at("ds-health", status_str, t0, t1);
+                    health["labels"]["alertname"] = json!(alertname);
+                    health["labels"]["rulename"] = json!("DDoS_Alert");
+                    let (status, body) =
+                        post_json(&app, "/v1/signals/alertmanager", &wrap(&[health])).await;
+                    assert_eq!(
+                        status,
+                        StatusCode::OK,
+                        "{version} {alertname} {status_str}: {body}"
+                    );
+                    assert_eq!(body["processed"], 0, "{body}");
+                    assert_eq!(body["failed"], 1, "{body}");
+                    assert_eq!(body["results"][0]["code"], "validation_failed", "{body}");
+                }
+            }
+
+            // 2. Firing with exact reason Error or NoData (Grafana "Alerting" on error/no-data)
+            // never creates a ban or event.
+            for reason in ["NoData", "Error"] {
+                let mut outage_fire = alert_at("outage-fire", "firing", t0, "0001-01-01T00:00:00Z");
+                outage_fire["annotations"]["grafana_state_reason"] = json!(reason);
+                let (status, body) =
+                    post_json(&app, "/v1/signals/alertmanager", &wrap(&[outage_fire])).await;
+                assert_eq!(status, StatusCode::OK, "{version} {reason}: {body}");
+                assert_eq!(body["processed"], 0, "{body}");
+                assert_eq!(body["failed"], 1, "{body}");
+                assert_eq!(body["results"][0]["code"], "validation_failed", "{body}");
+            }
+            assert_eq!(speaker.announced_count().await, 0);
+            assert!(
+                repo.list_events(&ListParams::default())
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+
+            // 3. Firing with "Error, KeepLast" or "NoData, KeepLast" stays a real attack.
+            let mut kl_fire = alert_at("kl-attack", "firing", t0, "0001-01-01T00:00:00Z");
+            kl_fire["annotations"]["grafana_state_reason"] = json!("Error, KeepLast");
+            let (status, body) =
+                post_json(&app, "/v1/signals/alertmanager", &wrap(&[kl_fire])).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{version} reports_end={reports_end}: {body}"
+            );
+            assert_eq!(body["results"][0]["status"], "accepted", "{body}");
+            assert_eq!(speaker.announced_count().await, 1);
+
+            let mut kl_nodata = alert_at("kl-attack", "firing", t1, "0001-01-01T00:00:00Z");
+            kl_nodata["annotations"]["grafana_state_reason"] = json!("NoData, KeepLast");
+            let (status, body) =
+                post_json(&app, "/v1/signals/alertmanager", &wrap(&[kl_nodata])).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["results"][0]["status"], "extended", "{body}");
+
+            // 4. Resolves with Updated or any reason containing NoData/Error do NOT end the attack.
+            for reason in [
+                "Updated",
+                "NoData",
+                "Error",
+                "Error, KeepLast",
+                "NoData, KeepLast",
+            ] {
+                let mut bad_end = alert_at("kl-attack", "resolved", t1, t2);
+                bad_end["annotations"]["grafana_state_reason"] = json!(reason);
+                let (status, body) =
+                    post_json(&app, "/v1/signals/alertmanager", &wrap(&[bad_end])).await;
+                assert_eq!(status, StatusCode::OK, "{version} {reason}: {body}");
+                assert_eq!(body["processed"], 0, "{body}");
+                assert_eq!(body["failed"], 1, "{body}");
+                assert_eq!(body["results"][0]["code"], "validation_failed", "{body}");
+            }
+            assert_eq!(speaker.announced_count().await, 1);
+
+            // 5. After an Updated resolve, a new firing with later startsAt followed by a real
+            // resolve withdraws the rule (closing earlier firings of the same fingerprint too).
+            let new_fire = alert_at("kl-attack", "firing", t2, "0001-01-01T00:00:00Z");
+            let (status, body) =
+                post_json(&app, "/v1/signals/alertmanager", &wrap(&[new_fire])).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["results"][0]["status"], "extended", "{body}");
+
+            let real_end = alert_at("kl-attack", "resolved", t2, t3);
+            let (status, body) =
+                post_json(&app, "/v1/signals/alertmanager", &wrap(&[real_end])).await;
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{version} reports_end={reports_end}: {body}"
+            );
+            assert_eq!(body["results"][0]["status"], "withdrawn", "{body}");
+            assert_eq!(speaker.announced_count().await, 0);
+
+            // 6. Paused and RuleDeleted resolves DO withdraw an active mitigation.
+            for (fp, reason) in [("paused-fp", "Paused"), ("deleted-fp", "RuleDeleted")] {
+                let fire = alert_at(fp, "firing", t0, "0001-01-01T00:00:00Z");
+                let (status, _) = post_json(&app, "/v1/signals/alertmanager", &wrap(&[fire])).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(speaker.announced_count().await, 1);
+
+                let mut end = alert_at(fp, "resolved", t0, t1);
+                end["annotations"]["grafana_state_reason"] = json!(reason);
+                let (status, body) =
+                    post_json(&app, "/v1/signals/alertmanager", &wrap(&[end])).await;
+                assert_eq!(status, StatusCode::OK, "{version} {reason}: {body}");
+                assert_eq!(body["results"][0]["status"], "withdrawn", "{body}");
+                assert_eq!(speaker.announced_count().await, 0);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn grafana_v1_ha_ends_at_lookup_reports_end_other_fp_hold_and_pause() {
+    let t0 = "2026-01-16T14:00:10Z";
+    let t_before = "2026-01-16T14:00:00Z";
+    let t_end = "2026-01-16T14:05:00Z";
+
+    // HA peer resolve with startsAt < stored firing <= endsAt withdraws (both reports_end values).
+    for reports_end in [false, true] {
+        let speaker = Arc::new(MockAnnouncer::new());
+        let (app, _) = router_with_settings(
+            settings_with_reports_end(reports_end, 0),
+            speaker.clone(),
+            None,
+        )
+        .await;
+        let (status, fired) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &grafana_v1_payload(&[alert_at("ha-fp", "firing", t0, "0001-01-01T00:00:00Z")]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{fired}");
+        assert_eq!(speaker.announced_count().await, 1);
+
+        let (status, resolved) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &grafana_v1_payload(&[alert_at("ha-fp", "resolved", t_before, t_end)]),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "reports_end={reports_end}: {resolved}"
+        );
+        assert_eq!(resolved["results"][0]["status"], "withdrawn", "{resolved}");
+        assert_eq!(speaker.announced_count().await, 0);
+    }
+
+    // With reports_end: true, another open fingerprint on the same victim keeps holding the rule.
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, _) =
+        router_with_settings(settings_with_reports_end(true, 0), speaker.clone(), None).await;
+    for fp in ["fp-a", "fp-b"] {
         let (status, body) = post_json(
             &app,
             "/v1/signals/alertmanager",
-            &grafana_v1_payload(&[health_alert]),
+            &grafana_v1_payload(&[alert_at(fp, "firing", t0, "0001-01-01T00:00:00Z")]),
         )
         .await;
-        assert_eq!(status, StatusCode::OK, "{alertname}: {body}");
-        assert_eq!(body["processed"], 0, "{alertname}: {body}");
-        assert_eq!(body["failed"], 1, "{alertname}: {body}");
-        assert_eq!(body["results"][0]["status"], "error", "{alertname}: {body}");
-        assert_eq!(
-            body["results"][0]["code"], "validation_failed",
-            "{alertname}: {body}"
-        );
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
-    assert_eq!(speaker.announced_count().await, 0);
-    assert!(
-        repo.list_events(&ListParams::default())
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    let (status, kept) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &grafana_v1_payload(&[alert_at("fp-a", "resolved", t_end, t_end)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert_eq!(kept["results"][0]["status"], "rule_kept", "{kept}");
+    assert_eq!(speaker.announced_count().await, 1);
 
-    // A real firing attack is NOT withdrawn by a resolved alert whose grafana_state_reason
-    // reports NoData or Error (e.g. a rule mistakenly configured with OK on error/no-data).
+    let (status, withdrawn) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &grafana_v1_payload(&[alert_at("fp-b", "resolved", t_end, t_end)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{withdrawn}");
+    assert_eq!(
+        withdrawn["results"][0]["status"], "withdrawn",
+        "{withdrawn}"
+    );
+    assert_eq!(speaker.announced_count().await, 0);
+
+    // Held unban (unban_hold_seconds = 60) defers withdrawal on version "1".
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, _) =
+        router_with_settings(settings_with_reports_end(true, 60), speaker.clone(), None).await;
     let (status, fired) = post_json(
         &app,
         "/v1/signals/alertmanager",
+        &grafana_v1_payload(&[alert_at("hold-fp", "firing", t0, "0001-01-01T00:00:00Z")]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fired}");
+    let (status, deferred) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &grafana_v1_payload(&[alert_at("hold-fp", "resolved", t_end, t_end)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{deferred}");
+    assert_eq!(
+        deferred["results"][0]["status"], "unban_deferred",
+        "{deferred}"
+    );
+    assert_eq!(speaker.announced_count().await, 1);
+
+    // Paused POP refuses new version "1" firing with status "paused" and creates no rule.
+    let speaker = Arc::new(MockAnnouncer::new());
+    let settings = settings_with_reports_end(true, 0);
+    let pop = settings.pop.clone();
+    let (app, repo) = router_with_settings(settings, speaker.clone(), None).await;
+    repo.set_automation(&pop, true, "admin", Some("maintenance"), None)
+        .await
+        .unwrap();
+    let (status, paused) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
         &grafana_v1_payload(&[alert_at(
-            "real-attack",
+            "paused-pop-fp",
             "firing",
             t0,
             "0001-01-01T00:00:00Z",
         )]),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{fired}");
-    assert_eq!(speaker.announced_count().await, 1);
-
-    for reason in ["NoData", "Error"] {
-        let mut false_end = alert_at("real-attack", "resolved", t1, t1);
-        false_end["annotations"]["grafana_state_reason"] = json!(reason);
-        let (status, body) = post_json(
-            &app,
-            "/v1/signals/alertmanager",
-            &grafana_v1_payload(&[false_end]),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{reason}: {body}");
-        assert_eq!(body["processed"], 0, "{reason}: {body}");
-        assert_eq!(body["failed"], 1, "{reason}: {body}");
-        assert_eq!(
-            body["results"][0]["code"], "validation_failed",
-            "{reason}: {body}"
-        );
-    }
-    assert_eq!(speaker.announced_count().await, 1);
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    assert_eq!(paused["results"][0]["status"], "paused", "{paused}");
+    assert_eq!(speaker.announced_count().await, 0);
 }
 
 #[tokio::test]

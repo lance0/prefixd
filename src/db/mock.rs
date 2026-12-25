@@ -533,30 +533,7 @@ impl MockRepository {
             })
             .cloned()
     }
-}
 
-/// Match `YYYY-MM-DDTHH:MM:SS.NNNNNNNNNZ` (30 ASCII bytes), the canonical UTC
-/// timestamp suffix written by `/v1/signals/alertmanager`.
-fn is_canonical_utc_nanos(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() != 30 {
-        return false;
-    }
-    b[4] == b'-'
-        && b[7] == b'-'
-        && b[10] == b'T'
-        && b[13] == b':'
-        && b[16] == b':'
-        && b[19] == b'.'
-        && b[29] == b'Z'
-        && [
-            0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-        ]
-        .into_iter()
-        .all(|i| b[i].is_ascii_digit())
-}
-
-impl MockRepository {
     /// `unban_selection_on` of the PostgreSQL repository.
     fn unban_selection(
         &self,
@@ -574,9 +551,31 @@ impl MockRepository {
         let mut rules =
             self.live_rules_of_source(&unban.victim_ip, &unban.pop, &unban.source, filter);
         rules.retain(|rule| unban.vector.unban_selects(rule.vector));
-        if let Some(id) = &unban.episode {
-            let ban = self.latest_ban(&unban.source, id).map(|ban| ban.event_id);
-            rules.retain(|rule| Some(rule.last_event_id) == ban);
+        let episode_ban = unban
+            .episode
+            .as_deref()
+            .and_then(|id| self.latest_ban(&unban.source, id))
+            .map(|ban| ban.event_id);
+        let matches_fingerprint = |ban: &AttackEvent| {
+            episode_ban.is_some()
+                && unban
+                    .fingerprint_end
+                    .as_ref()
+                    .is_some_and(|fp| fp.matches(ban.external_event_id.as_deref()))
+        };
+        if unban.episode.is_some() {
+            let events = self.events.lock().unwrap();
+            rules.retain(|rule| {
+                Some(rule.last_event_id) == episode_ban
+                    || events.iter().any(|ban| {
+                        ban.event_id == rule.last_event_id
+                            && ban.action == "ban"
+                            && ban.source == unban.source
+                            && (ban.ban_admission_pop.as_deref() == Some(&unban.pop)
+                                || ban.ban_admission_pop.is_none())
+                            && matches_fingerprint(ban)
+                    })
+            });
         }
         let mut rules: Vec<_> = rules.into_iter().map(|rule| rule.mitigation_id).collect();
         let vectors = unban.vectors(true);
@@ -585,7 +584,9 @@ impl MockRepository {
                 && ban.source == unban.source
                 && ban.victim_ip == unban.victim_ip
                 && match &unban.episode {
-                    Some(id) => ban.external_event_id.as_ref() == Some(id),
+                    Some(id) => {
+                        ban.external_event_id.as_ref() == Some(id) || matches_fingerprint(ban)
+                    }
                     None => {
                         vectors.contains(&ban.vector.as_str())
                             && !(unban.outgoing && is_incoming(ban))
@@ -2300,8 +2301,7 @@ impl RepositoryTrait for MockRepository {
         }
         #[cfg(test)]
         run_once(&self.on_ban_lookup);
-        let prefix = format!("{fingerprint}:");
-        let upper = format!("{at_or_before:.9}");
+        let fp = crate::domain::AlertFingerprintEnd::new(fingerprint, at_or_before);
         let events = self.events.lock().unwrap();
         Ok(events
             .iter()
@@ -2310,18 +2310,10 @@ impl RepositoryTrait for MockRepository {
                     && e.action == "ban"
                     && (e.ban_admission_pop.as_deref() == Some(pop)
                         || e.ban_admission_pop.is_none())
+                    && fp.matches(e.external_event_id.as_deref())
             })
-            .filter_map(|e| {
-                let id = e.external_event_id.as_deref()?;
-                let suffix = id.strip_prefix(&prefix)?;
-                if is_canonical_utc_nanos(suffix) && suffix <= upper.as_str() {
-                    Some((suffix, e))
-                } else {
-                    None
-                }
-            })
-            .max_by(|(a, _), (b, _)| a.cmp(b))
-            .map(|(_, e)| e.clone()))
+            .max_by(|a, b| a.external_event_id.cmp(&b.external_event_id))
+            .cloned())
     }
 
     async fn begin_ban_admission(

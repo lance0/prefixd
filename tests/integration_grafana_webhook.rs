@@ -382,6 +382,12 @@ async fn postgres_fingerprint_lookup_orders_chronologically_and_filters_neighbor
         ),
         make_ban(
             "alertmanager",
+            "deadbeef01234567:1234",
+            "2026-12-25T10:09:45Z",
+            Some(&pop),
+        ),
+        make_ban(
+            "alertmanager",
             "deadbeef01234567:2026-12-25T10:20:00.000000000Z",
             "2026-12-25T10:20:00Z",
             Some(&pop),
@@ -453,4 +459,192 @@ async fn postgres_fingerprint_lookup_orders_chronologically_and_filters_neighbor
         .await
         .unwrap();
     assert!(before.is_none());
+}
+
+#[tokio::test]
+async fn postgres_reports_end_closes_all_earlier_firings_of_same_fingerprint_and_honors_guards() {
+    let t0 = "2026-01-16T14:00:00Z";
+    let t1 = "2026-01-16T14:05:00Z";
+    let t2 = "2026-01-16T14:10:00Z";
+    let t3 = "2026-01-16T14:15:00Z";
+
+    for reports_end in [false, true] {
+        for version in ["1", "4"] {
+            let ctx = TestContext::new().await;
+            {
+                let mut corr = ctx.state.correlation_config.write().await;
+                corr.sources.insert(
+                    "alertmanager".into(),
+                    prefixd::correlation::SourceConfig {
+                        weight: 1.0,
+                        r#type: "telemetry".into(),
+                        confidence_mapping: std::collections::HashMap::new(),
+                        reports_end: Some(reports_end),
+                        ..Default::default()
+                    },
+                );
+            }
+            let app = create_test_router(ctx.state.clone());
+
+            // 1. Firing T0 -> Updated resolve (skipped) -> Firing T2 -> real resolve T2/T3 withdraws.
+            let (status, f0) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(
+                    version,
+                    &[alert_at("pg-multi", "firing", t0, "0001-01-01T00:00:00Z")],
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{f0}");
+            assert_eq!(active_count(&ctx).await, 1);
+
+            let mut updated = alert_at("pg-multi", "resolved", t0, t1);
+            updated["annotations"]["grafana_state_reason"] = json!("Updated");
+            let (status, skip) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(version, &[updated]),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{skip}");
+            assert_eq!(skip["results"][0]["code"], "validation_failed", "{skip}");
+            assert_eq!(active_count(&ctx).await, 1);
+
+            let (status, f2) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(
+                    version,
+                    &[alert_at("pg-multi", "firing", t2, "0001-01-01T00:00:00Z")],
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{f2}");
+            assert_eq!(f2["results"][0]["status"], "extended", "{f2}");
+
+            // Late end T1 leaves T2 intact (rule_kept with reports_end, no_active_mitigation without).
+            let late_start = if version == "1" { t1 } else { t0 };
+            let (status, late) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(version, &[alert_at("pg-multi", "resolved", late_start, t1)]),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{late}");
+            let expected_late = if reports_end {
+                "rule_kept"
+            } else {
+                "no_active_mitigation"
+            };
+            assert_eq!(
+                late["results"][0]["status"], expected_late,
+                "v={version} reports_end={reports_end}: {late}"
+            );
+            assert_eq!(active_count(&ctx).await, 1);
+
+            // Real end for T2 closes T0 and T2 together and withdraws the rule.
+            let (status, end) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(version, &[alert_at("pg-multi", "resolved", t2, t3)]),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{end}");
+            assert_eq!(
+                end["results"][0]["status"], "withdrawn",
+                "v={version} reports_end={reports_end}: {end}"
+            );
+            assert_eq!(active_count(&ctx).await, 0);
+
+            // 2. Two distinct fingerprints with reports_end: true: ending fp-a keeps rule for fp-b.
+            if reports_end {
+                for fp in ["pg-fp-a", "pg-fp-b"] {
+                    let (status, body) = post_json(
+                        &app,
+                        "/v1/signals/alertmanager",
+                        &payload_v(
+                            version,
+                            &[alert_at(fp, "firing", t0, "0001-01-01T00:00:00Z")],
+                        ),
+                    )
+                    .await;
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                }
+                let (status, kept) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v(version, &[alert_at("pg-fp-a", "resolved", t0, t1)]),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{kept}");
+                assert_eq!(kept["results"][0]["status"], "rule_kept", "{kept}");
+                assert_eq!(active_count(&ctx).await, 1);
+
+                let (status, gone) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v(version, &[alert_at("pg-fp-b", "resolved", t0, t1)]),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{gone}");
+                assert_eq!(gone["results"][0]["status"], "withdrawn", "{gone}");
+                assert_eq!(active_count(&ctx).await, 0);
+            }
+
+            // 3. Version 4 with mismatched startsAt leaves T0 intact even with reports_end: true.
+            if version == "4" {
+                let (status, _) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v(
+                        "4",
+                        &[alert_at("pg-v4-miss", "firing", t0, "0001-01-01T00:00:00Z")],
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                let (status, miss) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v("4", &[alert_at("pg-v4-miss", "resolved", t1, t1)]),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{miss}");
+                assert_eq!(
+                    miss["results"][0]["status"], "no_active_mitigation",
+                    "{miss}"
+                );
+                assert_eq!(active_count(&ctx).await, 1);
+            }
+
+            // 4. Version 1 HA resolve with startsAt < firing <= endsAt withdraws.
+            if version == "1" {
+                let (status, _) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v(
+                        "1",
+                        &[alert_at(
+                            "pg-ha",
+                            "firing",
+                            "2026-01-16T14:00:10Z",
+                            "0001-01-01T00:00:00Z",
+                        )],
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                let (status, ha_end) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v("1", &[alert_at("pg-ha", "resolved", t0, t1)]),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{ha_end}");
+                assert_eq!(ha_end["results"][0]["status"], "withdrawn", "{ha_end}");
+                assert_eq!(active_count(&ctx).await, 0);
+            }
+        }
+    }
 }

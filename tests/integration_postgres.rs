@@ -12306,6 +12306,7 @@ async fn begin_atomic_unban(
             victim_ip: event.victim_ip.clone(),
             vector: event.attack_vector(),
             episode: None,
+            fingerprint_end: None,
             outgoing: false,
             at: jiff::Timestamp::now(),
         },

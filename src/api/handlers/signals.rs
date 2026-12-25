@@ -354,7 +354,7 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     tag = "signals",
     request_body = AlertmanagerWebhookPayload,
     responses(
-        (status = 200, description = "Alerts processed. An alert without labels.victim_ip or labels.vector, or a Grafana DatasourceNoData/DatasourceError alert, is an error item with code validation_failed and creates no event or rule. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
+        (status = 200, description = "Alerts processed. An alert without labels.victim_ip or labels.vector, a Grafana DatasourceNoData/DatasourceError alert, or a skipped Grafana outage/edit state reason is an error item with code validation_failed and creates or ends no event or rule. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
         (status = 503, description = "At least one alert needs a resend, including ban_admission_changed, lookup_unavailable or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Before the handler runs, the answer is an `ErrorResponse`.", body = AlertmanagerWebhookResponse),
         (status = 400, description = "Malformed payload or unsupported version (expected '4' or '1')"),
         (status = 401, description = "Authentication required"),
@@ -504,31 +504,48 @@ async fn process_alertmanager_alert(
         "ban"
     };
 
-    // Grafana sends synthetic DatasourceNoData and DatasourceError alerts that
-    // inherit the rule's static labels (including victim_ip and vector). Never
-    // treat data source health notifications as attacks, and return 200 with
+    // Grafana sends synthetic DatasourceNoData and DatasourceError alerts
+    // (both directly in version "1" and through an external Alertmanager in
+    // version "4") that inherit the rule's static labels. Never treat data
+    // source health notifications as attacks, and return 200 with
     // validation_failed so Grafana does not retry forever.
-    if grafana_v1
-        && let Some(alertname @ ("DatasourceNoData" | "DatasourceError")) =
-            alert.labels.get("alertname").map(String::as_str)
+    if let Some(alertname @ ("DatasourceNoData" | "DatasourceError")) =
+        alert.labels.get("alertname").map(String::as_str)
     {
         return Err(AlertError::validation(format!(
             "ignored Grafana {alertname} alert: data source health notifications are not attack reports"
         )));
     }
-    // A Grafana rule with noDataState=OK or execErrState=OK emits a resolved
-    // alert annotated with grafana_state_reason=NoData or Error when the data
-    // source fails; do not end an active mitigation on that transition.
-    if grafana_v1
-        && action == "unban"
-        && let Some(reason @ ("NoData" | "Error")) = alert
-            .annotations
-            .get("grafana_state_reason")
-            .map(String::as_str)
+    // Skip Grafana state reasons that represent a data source failure or rule
+    // edit rather than an attack start or real recovery (versions "1" and "4").
+    // Firings with "Error, KeepLast" or "NoData, KeepLast" stay attacks;
+    // resolves with "Paused" or "RuleDeleted" still withdraw because no later
+    // resolve will follow.
+    if let Some(reason) = alert
+        .annotations
+        .get("grafana_state_reason")
+        .map(String::as_str)
     {
-        return Err(AlertError::validation(format!(
-            "ignored Grafana resolved alert with grafana_state_reason={reason}: data source failure does not end an attack"
-        )));
+        let skip = if action == "unban" {
+            reason == "Updated" || reason.contains("NoData") || reason.contains("Error")
+        } else {
+            matches!(reason, "NoData" | "Error")
+        };
+        if skip {
+            let kind = if action == "unban" {
+                "resolved alert"
+            } else {
+                "firing alert"
+            };
+            let detail = if action == "unban" {
+                "does not end an attack"
+            } else {
+                "data source health notifications are not attack reports"
+            };
+            return Err(AlertError::validation(format!(
+                "ignored Grafana {kind} with grafana_state_reason={reason}: {detail}"
+            )));
+        }
     }
 
     // One identity for firing and resolved alerts, independent of timestamp
@@ -538,7 +555,6 @@ async fn process_alertmanager_alert(
         .as_deref()
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| AlertError::validation("fingerprint is required and must not be blank"))?;
-    refuse_nul("fingerprint", Some(fingerprint)).map_err(AlertError::from_error)?;
     let timestamp = alert
         .starts_at
         .as_deref()
@@ -546,6 +562,11 @@ async fn process_alertmanager_alert(
         .ok_or_else(|| {
             AlertError::validation("startsAt is required and must be an RFC3339 timestamp")
         })?;
+    let ends_at = alert
+        .ends_at
+        .as_deref()
+        .and_then(|value| crate::time::parse_report(value).ok());
+    let lookup_at = ends_at.map_or(timestamp, |end| end.max(timestamp));
     let mut external_event_id = format!("{fingerprint}:{timestamp:.9}");
     validate_string_len(&external_event_id, "event_id", MAX_STRING_LEN)
         .map_err(AlertError::from_error)?;
@@ -568,8 +589,9 @@ async fn process_alertmanager_alert(
     // For version "4", look up the stored firing only when attack labels are
     // missing (for rules opened by an earlier release from `labels.instance`).
     // For Grafana version "1", a resolved alert may carry the end time in
-    // `startsAt`, so look up the newest ban of the same source and POP with
-    // the same fingerprint at or before `startsAt` and adopt its event ID.
+    // `startsAt` or come from an HA peer with an earlier `startsAt`, so look
+    // up the newest ban of the same source and POP with the same fingerprint
+    // at or before the later of `startsAt` and `endsAt` and adopt its event ID.
     if action == "unban" && (grafana_v1 || victim_label.is_none() || vector_label.is_none()) {
         let start = tokio::time::Instant::now();
         let turn = state.fence.begin_turn().map_err(AlertError::from_error)?;
@@ -584,7 +606,7 @@ async fn process_alertmanager_alert(
                         &state.settings.pop,
                         grant.source(),
                         fingerprint,
-                        timestamp,
+                        lookup_at,
                     )
                     .await
             } else {
@@ -617,7 +639,7 @@ async fn process_alertmanager_alert(
             }
             None if victim_label.is_none() || vector_label.is_none() => {
                 let qualifier = if grafana_v1 {
-                    "matches this fingerprint at or before startsAt"
+                    "matches this fingerprint at or before startsAt or endsAt"
                 } else {
                     "matches this fingerprint and startsAt"
                 };
@@ -707,7 +729,10 @@ async fn process_alertmanager_alert(
                         tokio::time::Instant::now(),
                     ),
                 };
-                let episode = UnbanSelection::Episode;
+                let end_at = if grafana_v1 { lookup_at } else { timestamp };
+                let episode = UnbanSelection::Episode(Some(
+                    crate::domain::AlertFingerprintEnd::new(fingerprint, end_at),
+                ));
                 handle_unban_with_selection(state.clone(), grant, input, episode, turn, start).await
             };
             match unban.await {
@@ -1408,8 +1433,15 @@ async fn ingest_fastnetmon_hostgroup(
                 ));
             };
             input.victim_ip = ban.victim_ip;
-            handle_unban_with_selection(state, grant, input, UnbanSelection::Episode, turn, start)
-                .await
+            handle_unban_with_selection(
+                state,
+                grant,
+                input,
+                UnbanSelection::Episode(None),
+                turn,
+                start,
+            )
+            .await
         }
         _ => Err(invalid(
             "a total-hostgroup alert's action must be \"ban\" or \"unban\"",

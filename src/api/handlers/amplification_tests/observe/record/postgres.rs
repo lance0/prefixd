@@ -212,6 +212,7 @@ async fn postgres_marks_the_rows_the_rule_selects() {
             victim_ip: base.victim_ip.clone(),
             vector,
             episode: episode.map(Into::into),
+            fingerprint_end: None,
             outgoing,
             at: now,
         };
@@ -296,6 +297,7 @@ async fn a_mark_and_a_retry_wait_for_an_insert_whose_reply_is_lost() {
         victim_ip: row.victim_ip.clone(),
         vector: row.vector,
         episode: None,
+        fingerprint_end: None,
         outgoing: false,
         at: row.observed_at,
     };
