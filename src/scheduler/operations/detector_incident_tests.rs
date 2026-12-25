@@ -2338,3 +2338,192 @@ async fn both_writes_fail_in_one_step_marks_both_unconfirmed() {
     assert_eq!(rig.open_all().await.len(), 2);
     assert_eq!(rig.alerts().await.len(), 2);
 }
+
+/// Upgrading from schema 40 through migration 041 and starting the evaluator:
+/// - a pre-upgrade mixed open row resolves its controller incident with the
+///   original incident_id once controller inputs stay healthy through the hold;
+/// - the detector that remains silent on that POP opens a new detector incident
+///   after one heartbeat interval;
+/// - a pre-upgrade detector-only open row on another POP resolves with its
+///   original incident_id once its detector recovers through the hold.
+#[cfg(feature = "test-utils")]
+#[tokio::test]
+async fn migration_041_upgrade_resolves_original_ids_and_reopens_silent_detector() {
+    let (_container, url) = crate::db::postgres_server::own_container().await;
+    let setup = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect to unmigrated test database");
+
+    let history = &crate::db::migrate::MIGRATIONS[..40];
+    assert_eq!(history.last().unwrap().0, 40);
+    for (_, _, sql) in history {
+        sqlx::raw_sql(*sql)
+            .execute(&setup)
+            .await
+            .expect("apply pre-041 migration");
+    }
+    for (version, name, _) in history {
+        sqlx::query("INSERT INTO schema_migrations (version, name) VALUES ($1, $2)")
+            .bind(version)
+            .bind(name)
+            .execute(&setup)
+            .await
+            .expect("record pre-041 migration");
+    }
+
+    let mixed_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0041);
+    let det_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0042);
+    sqlx::query(
+        "INSERT INTO operations_incidents (incident_id, pop, causes, opened_at, updated_at, resolved_at)
+         VALUES
+           ($1, 'pop-mix', ARRAY['detector_silent', 'speaker_observation'],
+            now() - interval '20 minutes', now() - interval '10 minutes', NULL),
+           ($2, 'pop-det', ARRAY['detector_silent'],
+            now() - interval '20 minutes', now() - interval '10 minutes', NULL)",
+    )
+    .bind(mixed_id)
+    .bind(det_id)
+    .execute(&setup)
+    .await
+    .expect("seed schema 40 open rows");
+    setup.close().await;
+
+    let pool = crate::db::init_postgres_pool(&url)
+        .await
+        .expect("migrate schema 40 to 41");
+    let repo: Arc<dyn RepositoryTrait> = Arc::new(crate::db::Repository::new(pool));
+
+    let sources = [("fastnetmon", 90, false)];
+    let mut mix = Rig::new(controller(repo.clone(), "pop-mix", &sources));
+    let mut det = Rig::new(controller(repo.clone(), "pop-det", &sources));
+
+    // First steps adopt the migrated rows without alerting.
+    mix.step().await;
+    det.step().await;
+    assert!(mix.alerts().await.is_empty());
+    assert!(det.alerts().await.is_empty());
+
+    // pop-det's detector resumes beating while pop-mix's detector stays silent.
+    det.beat("fastnetmon", None);
+    det.step().await;
+
+    // Inside the 60 s recovery hold both adopted incidents remain open, and
+    // pop-mix has not yet reached its 90 s heartbeat interval.
+    pass(50 * SEC).await;
+    mix.step().await;
+    det.beat("fastnetmon", None);
+    det.step().await;
+    assert_eq!(
+        mix.open_kind(OperationsIncidentKind::Controller)
+            .await
+            .expect("mixed controller row still in hold")
+            .incident_id,
+        mixed_id
+    );
+    assert!(
+        mix.open_kind(OperationsIncidentKind::Detector)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        det.open_kind(OperationsIncidentKind::Detector)
+            .await
+            .expect("detector-only row still in hold")
+            .incident_id,
+        det_id
+    );
+
+    // At 60 s both adopted incidents resolve with their ORIGINAL incident IDs.
+    pass(10 * SEC).await;
+    mix.step().await;
+    det.beat("fastnetmon", None);
+    det.step().await;
+
+    assert!(
+        mix.open_kind(OperationsIncidentKind::Controller)
+            .await
+            .is_none(),
+        "narrowed controller incident must resolve after healthy hold"
+    );
+    assert!(
+        mix.open_kind(OperationsIncidentKind::Detector)
+            .await
+            .is_none(),
+        "silent detector must not open before one heartbeat interval"
+    );
+    let mix_alerts = mix.alerts().await;
+    assert_eq!(mix_alerts.len(), 1);
+    assert_eq!(
+        mix_alerts[0].event_type,
+        AlertEventType::OperationsRecovered
+    );
+    assert_eq!(
+        mix_alerts[0].incident_id.as_deref(),
+        Some(mixed_id.to_string().as_str())
+    );
+    assert_eq!(
+        mix_alerts[0].incident_kind,
+        Some(OperationsIncidentKind::Controller)
+    );
+    assert_eq!(mix_alerts[0].causes, [CAUSE_SPEAKER_OBSERVATION]);
+    assert_eq!(
+        mix_alerts[0].message,
+        "Operations recovered at pop-mix: speaker session state unreadable"
+    );
+
+    assert!(
+        det.open_all().await.is_empty(),
+        "detector-only row must resolve after healthy hold"
+    );
+    let det_alerts = det.alerts().await;
+    assert_eq!(det_alerts.len(), 1);
+    assert_eq!(
+        det_alerts[0].event_type,
+        AlertEventType::OperationsRecovered
+    );
+    assert_eq!(
+        det_alerts[0].incident_id.as_deref(),
+        Some(det_id.to_string().as_str())
+    );
+    assert_eq!(
+        det_alerts[0].incident_kind,
+        Some(OperationsIncidentKind::Detector)
+    );
+    assert_eq!(det_alerts[0].causes, [CAUSE_DETECTOR_SILENT]);
+    assert_eq!(
+        det_alerts[0].message,
+        "Operations recovered at pop-det: detector heartbeat missing. The failed detector is not known"
+    );
+
+    // Before one full 90 s heartbeat interval, pop-mix still has no detector incident.
+    pass(20 * SEC).await;
+    mix.step().await;
+    assert!(
+        mix.open_kind(OperationsIncidentKind::Detector)
+            .await
+            .is_none()
+    );
+
+    // After one full 90 s heartbeat interval with no beat, pop-mix opens a new
+    // detector incident with a distinct incident_id.
+    pass(10 * SEC).await;
+    mix.step().await;
+    let new_det = mix
+        .open_kind(OperationsIncidentKind::Detector)
+        .await
+        .expect("silent detector must open a new detector incident after one heartbeat interval");
+    assert_ne!(new_det.incident_id, mixed_id);
+    assert_eq!(new_det.causes, [CAUSE_DETECTOR_SILENT]);
+    let mix_alerts = mix.alerts().await;
+    assert_eq!(mix_alerts.len(), 2);
+    assert_eq!(mix_alerts[1].event_type, AlertEventType::OperationsDegraded);
+    assert_eq!(
+        mix_alerts[1].incident_id.as_deref(),
+        Some(new_det.incident_id.to_string().as_str())
+    );
+    assert_eq!(
+        mix_alerts[1].incident_kind,
+        Some(OperationsIncidentKind::Detector)
+    );
+    assert_eq!(mix_alerts[1].causes, [CAUSE_DETECTOR_SILENT]);
+}
