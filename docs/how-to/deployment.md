@@ -1138,16 +1138,24 @@ HTTPS-only directives; `scripts/check-nginx-locations.py` checks that they stay
 aligned. The dashboard ends API requests itself: 60 seconds by default, 60
 seconds plus 3 seconds per target, up to 290 seconds, for a bulk withdrawal, and
 70 seconds for an alert destination test. Its server-side `/api/prefixd/` proxy
-bounds upstream requests above those browser deadlines (25 seconds per `GET` or
-`HEAD` attempt with one retry on a new connection except for the single-use
-OIDC callback, 65 seconds for ordinary writes, 75 seconds for alert destination
-tests, and 300 seconds for bulk withdrawals), aborts the upstream request when
-the client disconnects, never retries writes, answers `504` on proxy timeouts
-with an unknown-outcome message for writes, and disables Bun's 30-second DNS
-cache in the shipped image (`BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0`) so a
-recreated controller address is picked up without stalling. The WebSocket route
-(`/v1/ws/feed`) goes directly to the controller through nginx and keeps the long
-read timeout for the live event feed. The `/api/prefixd/` and `/v1/` locations
+handles upstream timeouts and recovery as follows:
+
+- Response-header limits sit above the browser deadlines: 25 seconds per `GET`
+  or `HEAD` attempt, 65 seconds for ordinary writes, 75 seconds for alert
+  destination tests, and 300 seconds for bulk withdrawals.
+- Once response headers arrive, the proxy clears its timer so slow response
+  bodies can finish streaming; only the client's deadline or disconnect ends the
+  transfer and closes the upstream connection.
+- Idempotent `GET` and `HEAD` requests retry once on a new connection on
+  transport or header-timeout failures. Writes and the single-use OIDC callback
+  (`/v1/auth/oidc/callback`) are never retried; failed writes answer `504` or
+  `502` with an unknown-outcome message.
+- The shipped dashboard image sets `BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS=0` so a
+  recreated controller container with a new address is re-resolved promptly.
+
+The WebSocket route (`/v1/ws/feed`) goes directly to the controller through
+nginx and keeps the long read timeout for the live event feed. The
+`/api/prefixd/` and `/v1/` locations
 use a 600-second read timeout so nginx does not cut those requests off first and
 can still bound other clients. If you keep your own nginx configuration, add the
 `/api/prefixd/` location with the same read timeout; otherwise large bulk
