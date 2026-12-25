@@ -5283,6 +5283,11 @@ pins v0.90.0: [move the speaker](#move-rustbgpd-to-0900) afterward, as a
 separate step.
 See [changes in 0.31.0](#changes-in-0310) for the details by topic.
 
+You can go directly to 0.31.1 with the same steps and the 0.31.1 images. Then
+also do what is listed [before](#before-the-0311-upgrade) and
+[after](#after-the-0311-upgrade) the 0.31.1 upgrade, with 0.30.0 as the running
+release.
+
 ### v0.29.1 → 0.30.0
 
 This release requires rustbgpd v0.88.0. Migration 028 runs before the version

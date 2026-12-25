@@ -34,6 +34,20 @@
           "migration": {"kind": "one_way", "schema_before": 28}
         }
       ]
+    },
+    "0.31.1": {
+      "upgrades": [
+        {
+          "from": "0.31.0",
+          "guide": "docs/how-to/upgrading.md#v0310--0311",
+          "migration": {"kind": "none", "schema_before": 39}
+        },
+        {
+          "from": "0.30.0",
+          "guide": "docs/how-to/upgrading.md#v0300--0310",
+          "migration": {"kind": "one_way", "schema_before": 28}
+        }
+      ]
     }
   }
 }

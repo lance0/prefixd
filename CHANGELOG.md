@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-25
+
+This release fixes detector rules that missed their attack, open attacks that the
+dashboard took for over, and alerts that were lost without an error. It has no
+database migration, and going back to 0.31.0 needs no restore. Check the settings
+and detector reports named below before upgrading: follow the [0.31.0 → 0.31.1
+upgrade guide](docs/how-to/upgrading.md#v0310--0311). From 0.30.0, follow the
+[0.30.0 → 0.31.0 steps](docs/how-to/upgrading.md#v0300--0310) as well: that
+upgrade is one-way and needs a verified backup.
+
 ### Upgrade notes
 
 - **[Upgrade export clients and install export
@@ -19,6 +29,196 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `retained` and summary `historical`, install the updated
   `PrefixdBlackholeNotExported` alert rule (now grouped by `fence_domain`
   without `instance`) and route `PrefixdBlackholeExportUnknown`.
+- Alert deliveries no longer follow redirects. After upgrading, press **Send
+  test message** for every destination. If one reports a redirect, enter its
+  final URL. Some receivers, such as a Google Apps Script web app, accept the
+  POST and then answer 302 to a one-time URL. Do not configure that URL; put a
+  relay that answers 2xx in front of it. See the
+  [alerting guide](docs/how-to/alerting.md#send-a-test-alert).
+- **[Send `saved_index` when keeping alert secrets via `PUT /v1/config/alerting`](docs/how-to/upgrading.md#alerting-api-secret-merge-saved_index).**
+  `GET /v1/config/alerting` now returns a 0-based `saved_index` on every
+  destination, and `PUT /v1/config/alerting` refuses `"***"` secrets or kept
+  `*_env` keys without a valid unused `saved_index` instead of matching by
+  channel, region, URL or uniqueness. Upgrade the dashboard with the controller
+  and update any hand-built script that submits `"***"` without `saved_index`.
+  `saved_index` is API-only and is refused in `alerting.yaml`.
+- Alertmanager setups that relied on `labels.instance` for `victim_ip` or
+  `labels.alertname` for `vector` stop creating rules. Add `labels.victim_ip`
+  and `labels.vector` to attack alerts, route them by an operator-owned label,
+  and follow [Alertmanager attack labels](docs/how-to/upgrading.md#alertmanager-attack-labels)
+  for the relabeling.
+- **[Replace the FastNetMon notify
+  script](docs/how-to/upgrading.md#fastnetmon-vector-selection-after-031).**
+  After upgrading the controller, install the new script on every Community
+  host; an old one keeps sending the old vectors. More incoming floods are now
+  `unknown`: check that a playbook matches it. The shipped one polices all
+  traffic to the victim to 1 Mbit/s, and with `reports_end: true` that lasts for
+  as long as the attack stays open, up to 6 hours by default.
+- **[Check ICMP rules with ports](docs/how-to/upgrading.md#icmp-rules-and-destination-ports).**
+  Manual rules that combine `icmp` or `icmpv6` with `dst_ports` are refused with
+  `400`, as are diversions with ports for any protocol but TCP and UDP.
+  `require_top_ports: true` no longer selects an `icmp_flood` playbook. Live ICMP
+  rules with ports end at their deadline and use a quota slot until then.
+- **[Check scripts that create accounts](docs/how-to/upgrading.md#password-length-in-prefixdctl).**
+  `prefixdctl operators create` now refuses passwords outside 8 to 256 bytes.
+  Existing accounts keep signing in.
+- **[Check `http.rate_limit.burst`](docs/how-to/upgrading.md#rate-limit-burst-minimum).**
+  `http.rate_limit.burst: 0` is now refused at startup and by `prefixd --check`
+  instead of returning `429` to every rate-limited request. Raise `burst` to at
+  least `1` (default `500`) before upgrading.
+- **[Check `timers.reconciliation_interval_seconds`](docs/how-to/upgrading.md#reconciliation-interval-minimum).**
+  `timers.reconciliation_interval_seconds: 0` is now refused at startup, on
+  reload and by `prefixd --check` instead of panicking the reconciliation loop.
+  Raise it to at least `1` (default `30`) before upgrading.
+- **[Check stored safelist rows and configured prefixes](docs/how-to/upgrading.md#safelist-ipv6-prefix-lengths).**
+  An IPv6 length with a leading zero such as `2001:db8::/032` is now refused.
+  Before upgrading, run the query on the upgrade page and delete each stored
+  row by its exact text with the old release's dashboard, API or `prefixdctl
+  safelist remove`, then remove the spelling from every `prefixd.yaml`. Delete
+  the row before any reload: while it remains, configuration reloads and
+  non-host safelist additions fail with `503 storage_unavailable`, renewal and
+  ending passes for open attacks fail, protection coverage is unknown, and
+  safelist overlap checks fail.
+- **[Check generic webhook field paths](docs/how-to/upgrading.md#check-webhook-field-paths).**
+  Each `fields.*` JSONPath in a generic webhook adapter must select at most one
+  value; several matches now get a per-item error instead of silently dropping
+  the value. A path that selects two `"unban"` values for `action` used to
+  become a ban. An unban still drops several matches for time, size, confidence
+  and port paths. Keep `[*]` in `root_path`.
+
+### Added
+
+- **List the rules that end next.** Set the order on the Rules page to
+  "Ending first", or read [`GET
+  /v1/mitigations?sort=expires_at`](docs/reference/api.md#list-mitigations).
+  Newest first stays the default.
+
+### Changed
+
+- **One number says how many addresses need you.** The menu, Overview, Live and
+  the full-screen display count addresses, and say "at least" when not all could
+  be read. The line below the title counts the rules in trouble and, when one
+  needs you, the attacks without a rule. It also says when nobody knows whether
+  an address needs you.
+- **A new filter or order clears the picked rules.** "Withdraw selected" on the
+  Rules page only has what was picked in the list on screen. An open
+  confirmation closes with its list. After a request was sent it stays open and
+  shows the results.
+
+### Fixed
+
+- **Old export evidence is no longer shown as current.** After a failed read or a
+  change of the active controller, health kept the last list of routes that no
+  peer receives and called it current. It now marks each entry with `retained`
+  and each summary with `historical`, and a new alert reports when the export of
+  blackhole routes can't be read. See [export
+  evidence](docs/how-to/upgrading.md#export-evidence-after-031).
+- Alert deliveries follow no redirects and report a 3xx response as a failed
+  delivery instead of counting a redirected page as sent. The error says the
+  destination answered with a redirect and that the final URL must be
+  configured, without naming the configured URL or the `Location` header. See
+  the [alerting guide](docs/how-to/alerting.md#rules-prefixd-enforces).
+- **Resolve kept alert secrets by saved position instead of guessing.** Editing
+  a Slack channel or changing an OpsGenie region, PagerDuty events URL,
+  Telegram chat ID or Generic URL while keeping `"***"` could match another
+  saved destination, blame an untouched card or overwrite a saved secret.
+  `GET /v1/config/alerting` now returns each destination's 0-based
+  `saved_index` and `PUT /v1/config/alerting` resolves `"***"` secrets and kept
+  `*_env` bindings solely from that position (same type, used at most once,
+  target-change checks preserved; only Slack's legacy `channel` may change with
+  a kept secret). The dashboard sends `saved_index` back and marks cards that
+  need secret re-entry when saved alerts change under an open draft. See
+  [alerting configuration](docs/reference/api.md#update-alerting-config).
+- Alert text is cut on a character boundary to each destination's documented
+  limit. Opsgenie messages stay within 130 characters with the full message in
+  the description, PagerDuty summaries stay within 1,024 characters with the
+  full message in `custom_details.report` when shortened, and Slack, Discord
+  and Telegram text fit their limits. See the
+  [alerting guide](docs/how-to/alerting.md#what-alerts-look-like).
+- Alertmanager attack reports now read only `labels.victim_ip` and
+  `labels.vector`; `labels.instance` and `labels.alertname` are ordinary alert
+  labels. An alert without both labels is reported as a `validation_failed`
+  item with no event or rule, and other alerts in its batch are still
+  processed. A resolve without them reads the missing values from its stored
+  firing, so a firing opened by 0.31.0 from `labels.instance` still ends. See
+  the [API reference](docs/reference/api.md#alertmanager-webhook).
+- **Pages stay readable at 200% text on a small screen.** Chart times no longer
+  overlap, and the latest reports of a rule fit.
+- A FastNetMon report of a GRE, ESP or other flood outside TCP, UDP and ICMP no
+  longer gets a rule for the little TCP, UDP or ICMP beside it, and a flood of
+  large UDP packets no longer gets one for the small ACKs beside it. The notify
+  script and the native endpoint compare the leading protocol with all incoming
+  traffic and
+  [use `unknown`](docs/how-to/detectors/fastnetmon.md#when-the-vector-is-unknown)
+  when a rule for it would miss the flood.
+- A direct flood on a DNS or NTP server that FastNetMon reports is no longer
+  taken for amplification from the server's own port. Only sampled packets to
+  the victim count toward
+  [reflector ports](docs/how-to/detectors/fastnetmon.md#udp-amplification).
+- The native FastNetMon endpoint no longer classifies an ICMP flood as
+  `syn_flood` because of a few SYN packets beside it.
+- **ICMP rules no longer carry ports.** An `icmp_flood` ban with destination
+  ports created a rule that matches no packet and was reported as mitigated.
+  Policy now [drops the ports](docs/reference/api.md#destination-ports-and-splitting)
+  and matches ICMP to the victim.
+- **`prefixd_http_in_flight_requests` falls again when a client disconnects.**
+  A request that was canceled before its answer kept the gauge raised until the
+  next restart. Such requests now also count in `prefixd_http_requests_total`
+  and `prefixd_http_request_duration_seconds` with `status_class="canceled"`. See
+  [HTTP request series](docs/reference/api.md#http-request-series).
+- **Incident reports keep their audit trail and limit operator details.** The
+  incident report now selects audit entries by the incident's mitigation and
+  event IDs before applying its 1,000-row limit, states when the event,
+  mitigation or audit limit omits older rows, and hides audit actors and
+  withdrawal reasons below the Operator role. See
+  [incident reports](docs/reference/api.md#generate-incident-report).
+- **Saving correlation settings checks the next start.**
+  `PUT /v1/config/correlation` now validates webhook adapters against both the
+  running settings and the `prefixd.yaml` on disk, as a reload does, so a save
+  can't make the next restart fail.
+- **`prefixdctl operators create` applies the API's password rule.** It refuses
+  passwords outside 8 to 256 bytes and keeps spaces around a typed password,
+  which are then part of it. Earlier versions dropped them, so accounts created
+  that way still sign in without the spaces.
+- **A detector no longer prolongs an operator's discard of all traffic.** An
+  `unknown` ban without ports extended a manual discard with protocol `any` and
+  no ports. It is now
+  [refused](docs/reference/api.md#ingest-attack-event) with
+  `destination_ports_required`, and the manual rule keeps its deadline. Rules
+  that a playbook created still extend, except
+  [live rules from 0.30.0](docs/how-to/upgrading.md#live-discards-of-all-traffic).
+- **The dashboard no longer says "All quiet" during an open attack.** A detector
+  that reports the end of an attack can be silent until then. The dashboard now
+  counts [open attacks](docs/reference/api.md#open-attacks) without a rule
+  whatever the age of the last report, and a rule at another POP no longer hides
+  one. Events in the API name their POP in `pop`.
+- **Refuse an IPv6 safelist length with a leading zero.** The API,
+  `prefixd --check`, startup, reload and configured safelist imports now refuse
+  spellings such as `2001:db8::/032` that the `ipnet` parser accepted but
+  PostgreSQL cannot cast to `inet`, which made every safelist overlap check fail
+  until the row was deleted. Existing stored rows remain removable by their
+  exact text through the API, dashboard and `prefixdctl`.
+- **Supervise the reconciliation loop, controller fence, lease renewal and
+  scrubber controller.** Previously only the open-attack pass and open-attack
+  renewal tasks were supervised, so a panic or unexpected exit in the
+  reconciliation loop, controller fence, injection lease renewal (when active)
+  or scrubber controller (when enabled) left the HTTP server accepting bans
+  without expiring rules, renewing leases or repairing speaker state. An
+  unexpected exit or panic in any of those watched tasks now logs an error
+  naming the task and stops the process without delaying normal shutdown
+  (read-only observers and the incident evaluator remain unsupervised).
+- **Refuse `timers.reconciliation_interval_seconds: 0` before startup.** Setting
+  `timers.reconciliation_interval_seconds` to `0` previously passed
+  `prefixd --check` and startup and then panicked the reconciliation loop.
+  Startup, reload and `prefixd --check` now refuse `0` and name the key. See
+  [timers](docs/reference/configuration.md#timers).
+- **Refuse several values from a generic webhook field path.** Every
+  `fields.*` JSONPath and each `computed` path must select at most one value.
+  Several matches now produce a `validation_failed` mapping error instead of
+  being dropped; an `action` path selecting two `"unban"` values could default
+  to `ban` and create or extend a rule. Missing and null keep their existing
+  meanings, and an unban still reaches its rules when a time, size, confidence
+  or port path selects several values.
 
 ## [0.31.0] - 2026-12-25
 
@@ -5752,7 +5952,8 @@ Startup now refuses the configuration keys removed in 0.20.0, and requires
 - Safelist prevents mitigation of protected infrastructure
 - Guardrails block overly broad mitigations
 
-[Unreleased]: https://github.com/lance0/prefixd/compare/v0.31.0...HEAD
+[Unreleased]: https://github.com/lance0/prefixd/compare/v0.31.1...HEAD
+[0.31.1]: https://github.com/lance0/prefixd/compare/v0.31.0...v0.31.1
 [0.31.0]: https://github.com/lance0/prefixd/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/lance0/prefixd/compare/v0.29.1...v0.30.0
 [0.29.1]: https://github.com/lance0/prefixd/compare/v0.29.0...v0.29.1
