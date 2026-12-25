@@ -189,12 +189,11 @@ records the results.
 `just interop-fastnetmon` runs `interop/run-fastnetmon.sh`, and CI runs it as
 the Interop job `FastNetMon Community (rustbgpd/FRR)`. The topology,
 `interop/fastnetmon-rustbgpd.clab.yml`, is the rustbgpd FRR lab plus a
-FastNetMon Community 1.2.9 node. Its image, `interop/fastnetmon.Dockerfile`,
-pins the official image by digest and adds `curl`. FastNetMon runs the
+FastNetMon Community node. Its image, `interop/fastnetmon.Dockerfile`, pins the
+official image by digest and adds `curl` and `jq`. FastNetMon runs the
 bundled `scripts/prefixd-fastnetmon.sh` as its notify script and posts to
-prefixd on loopback. Containers are named `prefixd-fnm-*`. prefixd runs in
-`none` auth mode until source-bound ingest tokens land;
-`ingest_credential()` in the runner is the one place that changes.
+prefixd on loopback with a source-bound ingest token that the runner mints.
+Containers are named `prefixd-fnm-*`.
 
 `interop/fastnetmon_frr.py` waits for the script's outcome line after each
 trigger, then checks the mitigation and FRR's tables with the FlowSpec oracle.
@@ -211,9 +210,9 @@ The steps are:
 The receipt lands in `target/interop/fastnetmon-rustbgpd-<UTC stamp>/`. It
 holds the script log, FastNetMon's log and attack-details files, and prefixd's
 events. `interop/fastnetmon-probe.sh OUT_DIR` answers the FastNetMon lab checks
-in a single recording container. The dated
-[FastNetMon Community receipt](../docs/reference/qualification/fastnetmon-community-2026-11-16.md)
-records both.
+in a single recording container. The
+[tested versions](../docs/how-to/detectors/fastnetmon.md#tested-versions) link the
+dated records of both.
 
 ## Juniper lab (vJunos-router, rustbgpd)
 

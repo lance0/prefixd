@@ -51,7 +51,7 @@ def identity():
 
 
 def sample(lines, name):
-    # Community 1.2.9 publishes one unlabelled, unsigned integer per input.
+    # Community publishes one unlabelled, unsigned integer per input.
     values = [
         line.split() for line in lines if line.startswith((name + b" ", name + b"\t", name + b"{"))
     ]
