@@ -2,7 +2,7 @@
 """Drive FastNetMon Community bans through prefixd to FRR's FlowSpec tables.
 
 Invoked by run-fastnetmon.sh against a deployed fastnetmon-rustbgpd.clab.yml
-lab. FastNetMon Community 1.2.9 runs the bundled scripts/prefixd-fastnetmon.sh
+lab. FastNetMon Community runs the bundled scripts/prefixd-fastnetmon.sh
 as its notify script. Each ban or unban comes from FastNetMon itself
 (`fastnetmon_api_client`, detection of a NetFlow v5 flood, or its ban timer)
 except the extending re-ban, which runs the script directly with two bans and
