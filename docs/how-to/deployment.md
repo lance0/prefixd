@@ -769,10 +769,10 @@ you also change it in the database.
 ### External PostgreSQL
 
 ```sql
--- Create database
-CREATE DATABASE prefixd;
+-- Create user first, then database owned by it (required on PostgreSQL 15+
+-- so migrations can create tables in the public schema)
 CREATE USER prefixd WITH PASSWORD 'secure-password';
-GRANT ALL PRIVILEGES ON DATABASE prefixd TO prefixd;
+CREATE DATABASE prefixd OWNER prefixd;
 ```
 
 Configure in `prefixd.yaml`:

@@ -524,6 +524,12 @@ The overlay needs Docker Compose 2.24.4 or later and covers the rustbgpd
 profile. For GoBGP, see
 [GoBGP next to the router](../how-to/deployment.md#gobgp-next-to-the-router).
 
+Adding `docker-compose.router.yml` to `COMPOSE_FILE` causes
+`prefixdctl update verify` to report `drift: unsupported Compose layout or override`;
+verify signed releases with
+[`scripts/release-manifest.py verify-release`](../how-to/upgrading.md#verify-a-signed-release)
+instead.
+
 To watch a FlowSpec rule arrive at a receiving FRR router without containerlab
 or a separate router, use the [FRR lab overlay](../how-to/frr-lab.md).
 

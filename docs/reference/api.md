@@ -3603,7 +3603,7 @@ for the vector rule and setup.
 
 **FastNetMon Configuration Snippet:**
 
-To configure FastNetMon Community to use prefixd, set the notify script in `/etc/fastnetmon.conf`:
+To configure FastNetMon Community to use prefixd, set the notify script in `/etc/fastnetmon.conf` (this replaces any existing `notify_script_path`; see the FastNetMon guide below for a wrapper that runs both):
 
 ```
 notify_script_path = /opt/prefixd/scripts/prefixd-fastnetmon.sh

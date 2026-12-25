@@ -48,8 +48,9 @@ playbooks:
   # the step's TTL applies to each. The fragment rule needs
   # guardrails.allow_fragment_match: true; it polices rather than discards
   # because large DNS responses and UDP VPNs fragment too. Releases without
-  # multi-rule steps refuse this playbook, and the dashboard playbook editor
-  # cannot edit it yet: edit this file instead.
+  # multi-rule steps refuse this playbook. In the dashboard playbook editor,
+  # edit multi-rule steps in the YAML view (the form view shows them read-only
+  # and keeps them unchanged), or edit this file and reload.
   # - name: udp_amplification
   #   match:
   #     vector: udp_amplification
