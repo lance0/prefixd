@@ -831,7 +831,7 @@ details.
 Operational alerts carry the POP and incident ID instead of mitigation
 details; Slack, Discord, Teams and Telegram show the incident ID, and PagerDuty
 and Opsgenie add `incident_id`, `causes`, `opened_at` and `resolved_at` to their
-details.
+details. Customer and POP appear only when the mitigation has them.
 
 Platforms limit text length. Long alert text is cut on a UTF-8 character
 boundary to these documented limits: Opsgenie's message to 130 characters,
@@ -840,7 +840,8 @@ characters and each field to 2,000, a Discord embed to 4,096 characters and
 each field value to 1,024 with 6,000 across the embed, and a Telegram message
 to 4,096 characters. Opsgenie keeps the full message in its description.
 PagerDuty adds the full message as `custom_details.report` when the summary is
-shortened. Teams limits a message to 28 KB. Customer and POP appear only when the mitigation has them.
+shortened. Teams limits a message to 28 KB.
+
 Outgoing-only alerts name the source, the address and both rate pairs from the
 stored reason in the message and carry the address as `victim_ip`; they have no
 mitigation ID and key PagerDuty and Opsgenie by the event ID. For FastNetMon,
