@@ -8,7 +8,8 @@ use crate::bgp::{AddAuth, FlowSpecAnnouncer, RetryPolicy};
 use crate::correlation::CorrelationEngine;
 use crate::db::RepositoryTrait;
 use crate::domain::{
-    ActionType, FlowSpecRule, Mitigation, MitigationRoute, WithdrawalRequest, ownership_key,
+    ActionType, FlowSpecRule, LocalRoute, Mitigation, MitigationRoute, ObservedRow, SessionRead,
+    WithdrawalRequest, ownership_key,
 };
 use crate::fence::Turn;
 use crate::state::{AppState, ConfigVersion};
@@ -35,6 +36,7 @@ struct PassExpiry<'a> {
     failure: Option<anyhow::Error>,
     completed_blackholes: HashSet<uuid::Uuid>,
     last_check: tokio::time::Instant,
+    sessions: Option<SessionRead<'a>>,
 }
 
 impl<'a> PassExpiry<'a> {
@@ -49,6 +51,7 @@ impl<'a> PassExpiry<'a> {
             failure: None,
             completed_blackholes: HashSet::new(),
             last_check: tokio::time::Instant::now(),
+            sessions: None,
         }
     }
 }
@@ -68,12 +71,14 @@ struct ExpiryRunOutcome {
     pause_ticks: bool,
 }
 
-struct ExpiryBatch {
+struct ExpiryBatch<'a> {
     candidates: Vec<(uuid::Uuid, Option<WithdrawalRequest>)>,
     failure: Option<anyhow::Error>,
+    sessions: Option<&'a SessionRead<'a>>,
 }
 
 mod exports;
+use exports::ObservedBlackhole;
 mod late_add;
 
 /// Audit reason for a local blackhole route withdrawn because its row is already terminal.
@@ -495,6 +500,7 @@ impl ReconciliationLoop {
             None => &mut local_failed_attempts,
         };
         let mut pass_expiry = PassExpiry::new(&turn, failed_attempts);
+        pass_expiry.sessions = self.session_read();
         let result = self.reconcile_in(&turn, &mut pass_expiry).await;
         let paused = pass_expiry.paused;
         if let Some(state) = &self.state {
@@ -518,6 +524,7 @@ impl ReconciliationLoop {
         let turn = self.fence.begin_turn()?;
         let mut failed_attempts = HashSet::new();
         let mut pass_expiry = PassExpiry::new(&turn, &mut failed_attempts);
+        pass_expiry.sessions = self.session_read();
         self.reconcile_in(&turn, &mut pass_expiry).await
     }
 
@@ -537,6 +544,7 @@ impl ReconciliationLoop {
                 turn,
                 pass_expiry.failed_attempts,
                 &mut pass_expiry.completed_blackholes,
+                pass_expiry.sessions.as_ref(),
             )
             .await
         {
@@ -573,7 +581,11 @@ impl ReconciliationLoop {
     ) -> anyhow::Result<()> {
         let turn = pass_expiry.turn;
         let result = self
-            .expire_mitigations_with(turn, Some(&mut *pass_expiry.failed_attempts))
+            .expire_mitigations_with(
+                turn,
+                Some(&mut *pass_expiry.failed_attempts),
+                pass_expiry.sessions.as_ref(),
+            )
             .await;
         if result.is_err() {
             pass_expiry.paused = true;
@@ -695,7 +707,7 @@ impl ReconciliationLoop {
             });
         }
         if let Some(rows) = blackholes.as_mut() {
-            rows.retain(|(id, _)| !pass_expiry.completed_blackholes.contains(id));
+            rows.retain(|row| !pass_expiry.completed_blackholes.contains(&row.id));
         }
         self.observe_exports(blackholes, flowspec, sessions.as_ref(), export_epoch)
             .await;
@@ -727,6 +739,15 @@ impl ReconciliationLoop {
             .for_lifecycle(crate::db::DbBudget::new(None, Duration::from_secs(1)))
     }
 
+    /// The peer sessions for the withdrawals of one pass or tick.
+    fn session_read(&self) -> Option<SessionRead<'_>> {
+        (self.state.as_ref()).map(|state| SessionRead::new(&state.settings.blackhole))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "One row with its reason, turn and the sessions of the pass"
+    )]
     async fn withdraw_unsafe_rule(
         &self,
         repo: &dyn RepositoryTrait,
@@ -734,6 +755,7 @@ impl ReconciliationLoop {
         actor: &str,
         reason: String,
         turn: &Turn,
+        sessions: Option<&SessionRead<'_>>,
     ) -> crate::error::Result<()> {
         turn.ensure()?;
         let binding = self.verified_speaker_binding()?;
@@ -774,6 +796,7 @@ impl ReconciliationLoop {
             RetryPolicy::Durable,
             clock.as_ref(),
             turn,
+            sessions,
         )
         .await?;
         turn.ensure()?;
@@ -803,13 +826,15 @@ impl ReconciliationLoop {
     #[cfg(test)]
     pub(crate) async fn expire_mitigations(&self) -> anyhow::Result<()> {
         let turn = self.fence.begin_turn()?;
-        self.expire_mitigations_with(&turn, None).await
+        self.expire_mitigations_with(&turn, None, self.session_read().as_ref())
+            .await
     }
 
     async fn expire_mitigations_with(
         &self,
         turn: &Turn,
         failed_attempts: Option<&mut HashSet<(uuid::Uuid, jiff::Timestamp)>>,
+        sessions: Option<&SessionRead<'_>>,
     ) -> anyhow::Result<()> {
         let binding = self.verified_speaker_binding()?;
         let now = self.clock().now();
@@ -849,6 +874,7 @@ impl ReconciliationLoop {
                 ExpiryBatch {
                     candidates,
                     failure,
+                    sessions,
                 },
                 ExpiryRun::FullPass { failed_attempts },
             )
@@ -866,8 +892,13 @@ impl ReconciliationLoop {
     ) -> anyhow::Result<ExpiryTick> {
         let turn = self.fence.begin_turn()?;
         let mut completed_blackholes = HashSet::new();
-        self.expire_due_now_in(&turn, failed_attempts, &mut completed_blackholes)
-            .await
+        self.expire_due_now_in(
+            &turn,
+            failed_attempts,
+            &mut completed_blackholes,
+            self.session_read().as_ref(),
+        )
+        .await
     }
 
     async fn expire_due_now_in(
@@ -875,6 +906,7 @@ impl ReconciliationLoop {
         turn: &Turn,
         failed_attempts: &mut HashSet<(uuid::Uuid, jiff::Timestamp)>,
         completed_blackholes: &mut HashSet<uuid::Uuid>,
+        sessions: Option<&SessionRead<'_>>,
     ) -> anyhow::Result<ExpiryTick> {
         let binding = self.verified_speaker_binding()?;
         let pop = self.owning_pop();
@@ -913,6 +945,7 @@ impl ReconciliationLoop {
                 ExpiryBatch {
                     candidates,
                     failure: None,
+                    sessions,
                 },
                 ExpiryRun::Tick {
                     failed_attempts,
@@ -933,12 +966,13 @@ impl ReconciliationLoop {
         binding: Option<&crate::domain::VerifiedSpeakerBinding>,
         pop: Option<&str>,
         now: jiff::Timestamp,
-        batch: ExpiryBatch,
+        batch: ExpiryBatch<'_>,
         mode: ExpiryRun<'_>,
     ) -> anyhow::Result<ExpiryRunOutcome> {
         let ExpiryBatch {
             candidates,
             failure,
+            sessions,
         } = batch;
         let mut failure = failure;
         let (is_tick, mut tick_failed, mut completed_blackholes) = match mode {
@@ -1073,6 +1107,7 @@ impl ReconciliationLoop {
                 RetryPolicy::Durable,
                 self.clock().as_ref(),
                 turn,
+                sessions,
             )
             .await
             {
@@ -1636,6 +1671,7 @@ impl ReconciliationLoop {
                             "source-safety-recheck",
                             format!("source-only rule no longer passes source protection: {error}"),
                             turn,
+                            None,
                         )
                         .await
                     {
@@ -1700,6 +1736,7 @@ impl ReconciliationLoop {
                             actor,
                             reason.into(),
                             turn,
+                            None,
                         )
                         .await
                     {
@@ -1839,7 +1876,7 @@ impl ReconciliationLoop {
         turn: &Turn,
         readd: &mut bool,
         readd_failed: &mut bool,
-        observe: &mut Option<Vec<(uuid::Uuid, ipnet::IpNet)>>,
+        observe: &mut Option<Vec<ObservedBlackhole>>,
         mut expiry: Option<&mut PassExpiry<'_>>,
     ) -> anyhow::Result<()> {
         use crate::observability::metrics::{LEASE_READDS, RECONCILIATION_REPAIRS};
@@ -1883,7 +1920,15 @@ impl ReconciliationLoop {
                 .filter_map(|(_, mitigation)| {
                     crate::domain::blackhole_rule(mitigation)
                         .ok()
-                        .map(|rule| (mitigation.mitigation_id, rule.prefix))
+                        .map(|rule| ObservedBlackhole {
+                            id: mitigation.mitigation_id,
+                            prefix: rule.prefix,
+                            row: Some(ObservedRow {
+                                updated_at: mitigation.updated_at,
+                                upstreams: mitigation.upstreams.clone(),
+                                local: LocalRoute::Unread,
+                            }),
+                        })
                 })
                 .collect(),
         );
@@ -1908,6 +1953,30 @@ impl ReconciliationLoop {
         // A failed or partial read is an error: no repair and no unknown-route verdicts.
         let inventory = speaker.list_blackholes().await?;
         turn.ensure()?;
+        for row in observe.iter_mut().flatten() {
+            let wanted = (desired.iter())
+                .find(|(_, mitigation)| mitigation.mitigation_id == row.id)
+                .and_then(|(_, mitigation)| {
+                    crate::domain::blackhole_rule(mitigation).ok()?.route().ok()
+                });
+            let at_prefix = |route: &crate::bgp::BlackholeRoute| route.prefix() == row.prefix;
+            let local = if wanted.is_some_and(|wanted| inventory.routes.contains(&wanted)) {
+                LocalRoute::Same
+            } else if inventory
+                .routes
+                .iter()
+                .chain(&inventory.expired)
+                .any(at_prefix)
+                || (inventory.unrecognized.iter()).any(|other| other.prefix == row.prefix)
+            {
+                LocalRoute::Different
+            } else {
+                LocalRoute::Missing
+            };
+            if let Some(row) = &mut row.row {
+                row.local = local;
+            }
+        }
         let our_owner = lease.map_or("", crate::domain::LeaseKeeper::owner);
         // Our row with no time left is lost intent: re-add everything leased.
         if !our_owner.is_empty()
@@ -2138,6 +2207,7 @@ impl ReconciliationLoop {
                         crate::domain::SAFELIST_RECHECK_ACTOR,
                         crate::domain::SAFELISTED_AFTER_ADMISSION.into(),
                         turn,
+                        expiry.as_ref().and_then(|pass| pass.sessions.as_ref()),
                     )
                     .await
                 {
@@ -2356,6 +2426,7 @@ impl ReconciliationLoop {
         sessions: Option<&crate::error::Result<Vec<crate::bgp::PeerStatus>>>,
         epoch: Option<u64>,
     ) {
+        let blackholes = blackholes.map(|rows| rows.into_iter().map(Into::into).collect());
         self.observe_exports(blackholes, None, sessions, epoch)
             .await;
     }
@@ -5243,7 +5314,14 @@ mod tests {
             let before = counter("safelisted");
             let turn = reconciler.fence.begin_turn().unwrap();
             reconciler
-                .withdraw_unsafe_rule(repo.as_ref(), &mitigation, caller, "test".into(), &turn)
+                .withdraw_unsafe_rule(
+                    repo.as_ref(),
+                    &mitigation,
+                    caller,
+                    "test".into(),
+                    &turn,
+                    None,
+                )
                 .await
                 .unwrap();
             let warned = logs
@@ -8504,7 +8582,7 @@ mod tests {
             live_config(),
             false,
         );
-        let blackholes = vec![(uuid::Uuid::from_u128(2), "192.0.2.2/32".parse().unwrap())];
+        let blackholes = vec![(uuid::Uuid::from_u128(2), "192.0.2.2/32".parse().unwrap()).into()];
         let flowspec: Vec<_> = [1, 3, 4]
             .into_iter()
             .map(|n| {

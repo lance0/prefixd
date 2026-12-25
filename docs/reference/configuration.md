@@ -1602,8 +1602,10 @@ edge router
 An Admin names them in `upstreams` of a
 [manual blackhole](api.md#blackhole-at-transit-providers). The address is then
 offline for everyone behind those providers, for at most one hour. Playbooks and
-detectors never use the list: their blackholes stay local. prefixd does not show yet
-whether a provider got the route, so check the edge router after each request.
+detectors never use the list: their blackholes stay local. The rule shows how far the
+route got, as far as your edge router. Follow
+[blackhole at transit providers](../how-to/transit-blackhole.md) for the router side and
+the practice test.
 
 ```yaml
 blackhole:

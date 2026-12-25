@@ -133,7 +133,7 @@ pub struct UpstreamIntent {
     /// Large communities the route had before each change, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub earlier_large_communities: Vec<Vec<LargeCommunity>>,
-    /// Edge routers without a session when the route was withdrawn.
+    /// Edge routers that may still have the route, saved with the end.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub withdrawn_not_established: Vec<UnreachedRouter>,
 }
@@ -150,7 +150,10 @@ pub struct UpstreamProvider {
 #[serde(deny_unknown_fields)]
 pub struct UnreachedRouter {
     pub provider: String,
-    pub router: IpAddr,
+    /// It had no session at that time. Absent: the sessions could not be read,
+    /// or the provider was no longer in the configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<IpAddr>,
 }
 
 impl UpstreamIntent {

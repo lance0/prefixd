@@ -156,6 +156,7 @@ use crate::error::ApiErrorCode;
             crate::error::WithdrawalOutcome,
             BlackholeRouteResponse,
             UpstreamResponse,
+            crate::domain::UpstreamState,
             MitigationsListResponse,
             PublicHealthResponse,
             super::handlers::SsoAccountListResponse,
@@ -1181,6 +1182,15 @@ mod tests {
         assert_eq!(
             answer["items"]["$ref"],
             "#/components/schemas/UpstreamResponse"
+        );
+        assert_eq!(
+            schemas["UpstreamState"]["enum"],
+            serde_json::json!([
+                "sent_to_edge_router",
+                "waiting_for_session",
+                "unknown",
+                "not_selected"
+            ])
         );
         assert!(doc["paths"]["/v1/mitigations"]["post"]["responses"]["403"].is_object());
     }

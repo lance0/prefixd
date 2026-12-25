@@ -946,7 +946,7 @@ async fn repair_rechecks_pending_before_mitigation_after_lost_completion_commit(
         let completion_request = request.clone();
         let completion = tokio::spawn(async move {
             completion_repo
-                .finish_withdrawal(&completion_request, None)
+                .finish_withdrawal(&completion_request, &[], None)
                 .await
         });
         let completion_pid = wait_sync_rep(&pool, COMPLETION_APP).await;

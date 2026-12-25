@@ -11,9 +11,9 @@ use crate::test_support::{CapturedLogs, capture};
 
 /// The local part of the first marker. No other text contains it.
 const SEEDED: &str = "4142001";
-const HOST: &str = "203.0.113.40";
-const CREATE: &str = "/v1/mitigations";
-const HOLE: &str = "
+pub(super) const HOST: &str = "203.0.113.40";
+pub(super) const CREATE: &str = "/v1/mitigations";
+pub(super) const HOLE: &str = "
 playbooks:
   - name: hole
     match: {vector: udp_flood}
@@ -27,7 +27,7 @@ playbooks:
     steps: [{action: blackhole, ttl_seconds: 900}]
 ";
 
-fn upstream(name: &str, local: u32, prefixes: &[&str]) -> UpstreamConfig {
+pub(super) fn upstream(name: &str, local: u32, prefixes: &[&str]) -> UpstreamConfig {
     UpstreamConfig {
         name: name.into(),
         marker: format!("64500:{local}:1"),
@@ -39,7 +39,7 @@ fn upstream(name: &str, local: u32, prefixes: &[&str]) -> UpstreamConfig {
 }
 
 /// `transit-b` was tested only for IPv6 and accepts a smaller IPv4 network.
-fn providers(settings: &mut Settings) {
+pub(super) fn providers(settings: &mut Settings) {
     alerting(settings);
     settings.blackhole.enabled = true;
     settings.blackhole.next_hop_ipv4 = Some("192.0.2.66".parse().unwrap());
@@ -52,29 +52,39 @@ fn providers(settings: &mut Settings) {
     settings.blackhole.upstreams = vec![b, a];
 }
 
-fn hole(victim: &str, upstreams: &[&str]) -> Value {
+pub(super) fn hole(victim: &str, upstreams: &[&str]) -> Value {
     json!({"action": "blackhole", "victim_ip": victim, "confirm_victim_ip": victim,
         "ttl_seconds": 600, "reason": "attack", "upstreams": upstreams})
 }
 
-async fn create(w: &World) -> Mitigation {
+pub(super) async fn create(w: &World) -> Mitigation {
     let (status, answer) = w.call("POST", CREATE, hole(HOST, &["transit-a"])).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
     only(w).await
 }
 
-fn at_host(id: &str, action: &str) -> Value {
+/// The lines without `state` and `warning`.
+fn names_of(answer: &Value) -> Value {
+    let mut lines = answer["upstreams"].clone();
+    for line in lines.as_array_mut().unwrap() {
+        let line = line.as_object_mut().unwrap();
+        line.retain(|key, _| key == "name" || key == "selected");
+    }
+    lines
+}
+
+pub(super) fn at_host(id: &str, action: &str) -> Value {
     let mut report = report(id, action);
     report["victim_ip"] = json!(HOST);
     report
 }
 
-async fn withdraw(w: &World, rule: &Mitigation) -> StatusCode {
+pub(super) async fn withdraw(w: &World, rule: &Mitigation) -> StatusCode {
     let path = format!("/v1/mitigations/{}/withdraw", rule.mitigation_id);
     w.call("POST", &path, json!({"reason": "done"})).await.0
 }
 
-fn reconciler(w: &World) -> crate::scheduler::ReconciliationLoop {
+pub(super) fn reconciler(w: &World) -> crate::scheduler::ReconciliationLoop {
     crate::scheduler::ReconciliationLoop::new(
         w.state.repo.clone(),
         w.state.announcer.clone(),
@@ -105,7 +115,7 @@ async fn a_marker_stays_inside(db: Db) {
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let both =
         json!([{"name": "transit-a", "selected": true}, {"name": "transit-b", "selected": true}]);
-    assert_eq!(created["upstreams"], both);
+    assert_eq!(names_of(&created), both);
     assert_eq!(
         created["blackhole"]["large_communities"],
         json!(["64500:7:7"])
@@ -128,7 +138,7 @@ async fn a_marker_stays_inside(db: Db) {
     assert_eq!(status, StatusCode::CREATED, "{second}");
     let one =
         json!([{"name": "transit-a", "selected": true}, {"name": "transit-b", "selected": false}]);
-    assert_eq!(second["upstreams"], one);
+    assert_eq!(names_of(&second), one);
     // A local one has no list.
     let (status, local) = w.call("POST", CREATE, hole("203.0.113.42", &[])).await;
     assert_eq!(status, StatusCode::CREATED, "{local}");
@@ -169,7 +179,7 @@ async fn a_marker_stays_inside(db: Db) {
         let (status, answer) = w.call("GET", &path, Value::Null).await;
         println!("{path}: {status}, {} bytes", answer.to_string().len());
         if path == format!("{CREATE}/{id}") {
-            assert_eq!(answer["upstreams"], both, "{answer}");
+            assert_eq!(names_of(&answer), both, "{answer}");
         }
         if path.starts_with("/v1/audit?") {
             let entries = answer["entries"].as_array().unwrap();

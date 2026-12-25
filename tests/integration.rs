@@ -20556,6 +20556,9 @@ async fn prefixdctl_never_prints_a_provider_marker() {
             if command.starts_with(&["audit"]) && format == "json" {
                 assert!(text.contains("transit-a"), "{text}");
             }
+            if command.starts_with(&["mitigations", "get"]) {
+                assert!(text.contains("transit-a"), "{text}");
+            }
         }
     }
     server.abort();

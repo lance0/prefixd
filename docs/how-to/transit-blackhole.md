@@ -1,0 +1,184 @@
+# Block an address at your transit providers
+
+When an attack fills your transit link, a filter behind that link is too late. A
+blackhole at your transit provider stops the traffic before the link. The price: the
+address is offline for everyone who reaches it through that provider, its real users
+included. Use it when one address down is better than everything down.
+
+prefixd sends the route to your own edge router. The edge router passes it to the
+providers you chose. prefixd sees the first step only:
+
+```text
+prefixd -> speaker -> your edge router -> transit provider
+|--- prefixd can check this ---|-- you must check this --|
+```
+
+Only an Admin can create such a blackhole, by hand, for at most one hour. Detectors
+never do.
+
+## Set it up
+
+1. **Ask each provider** for its blackhole communities, the smallest prefix it accepts
+   (you need `/32` and `/128`), the origin AS it expects and the prefix limit of your
+   session. The limit must be higher than your normal routes plus
+   [`blackhole.max_active_per_pop`](../reference/configuration.md#blackhole);
+   otherwise a blackhole can take the whole session down.
+2. **Prepare the edge router** with the recipe for
+   [Junos](../reference/vendors.md#juniper-junos--guarded-upstream-blackhole-recipe) or
+   [FRR](../reference/vendors.md#frr--guarded-upstream-blackhole-recipe). Keep the
+   order of the steps. There is no recipe for other routers yet.
+3. **Turn Graceful Restart and long-lived Graceful Restart off** on the sessions of
+   this path where you can. With them, a router or provider can keep the route after
+   the session is gone. How long was not tested.
+4. **Add the provider to prefixd** in
+   [`blackhole.upstreams`](../reference/configuration.md#transit-providers), without a
+   `tested_ipv4` or `tested_ipv6` date. Check the file with `prefixd --check`, then
+   restart prefixd.
+
+## Practice test
+
+Do this before you need it, once for each provider and address family.
+
+1. Take an address of yours that nobody uses, inside inventory and inside the
+   provider's `prefixes`. Give a test host this address.
+2. Start a ping to it from a network that reaches you **through this provider**. A
+   looking glass or a traceroute shows the path.
+3. Create a short blackhole. `confirm_untested_providers` is needed because there is no
+   test date yet:
+
+   ```bash
+   curl -sS -X POST "$PREFIXD_API/v1/mitigations" \
+     -H "Authorization: Bearer $PREFIXD_TOKEN" -H "Content-Type: application/json" \
+     -d '{"action": "blackhole", "victim_ip": "203.0.113.10",
+          "confirm_victim_ip": "203.0.113.10", "ttl_seconds": 600,
+          "reason": "practice test transit-a", "upstreams": ["transit-a"],
+          "confirm_untested_providers": ["transit-a"]}'
+   ```
+
+4. Wait for the next check of prefixd (30 seconds by default) and read the lines:
+
+   ```bash
+   prefixdctl mitigations get <id>
+   ```
+
+   ```text
+   Providers:      transit-a: sent to edge router. Drop not confirmed.
+                   transit-b: not selected. The attack can still fill this link.
+   ```
+
+5. On the edge router, check that the route goes to this provider with the right
+   communities, and to no other peer. The recipe has the commands.
+6. The ping must stop. That is not enough: it also stops when only your edge router
+   drops the traffic, and then the link stays full. Check that packets for the address no
+   longer arrive on the transit interface, and ask the provider whether it has the route.
+7. Withdraw the blackhole. The ping must come back and the route must be gone from the
+   edge router.
+8. Write today's date into `tested_ipv4` or `tested_ipv6`. Repeat the test after a
+   change at the provider or on the edge router.
+
+## During an attack
+
+1. Find the links that are full. Choose the providers behind them.
+2. Create the blackhole as above with the real address and the shortest time that
+   helps.
+3. Read the lines after about 30 seconds. Then look at the link itself: only less
+   traffic there shows that it works.
+4. Before the end prefixd sends the alert
+   [`attack.ending`](alerting.md#blackholes-at-transit-providers). If the attack goes
+   on, create a new blackhole after the old one ended. A running one cannot be
+   extended.
+
+> Less traffic in your detector does not prove that the attack has ended. The provider
+> now drops the traffic before your detector can see it.
+
+## What each line means
+
+| Line | It means | It does not mean |
+| --- | --- | --- |
+| `sent to edge router. Drop not confirmed.` | At the last check the speaker had exactly this route and had sent it to every edge router of the provider | That the router installed it or passed it on, or that the provider took it or drops anything |
+| `waiting for session` | At least one edge router of this provider has no session. It gets the route when the session is back | That nothing was sent: another edge router of this provider can have the route |
+| `unknown` | prefixd does not know. The text after it says why | That it failed |
+| `not selected` | You left this provider out | |
+
+**A dead router can look connected.** If a router loses power or the path to it breaks,
+its session stays up until the BGP hold timer ends. Until then `sent to edge router`
+can be wrong. You set the timer with `hold_time` of the neighbor in
+[`rustbgpd.toml`](../../configs/rustbgpd.toml) (30 seconds in the shipped file); the
+lower value of both sides counts.
+
+| Text after `unknown` | What to do |
+| --- | --- |
+| Not checked yet | Nothing. Normal after you create a rule; read again after the next check |
+| The last check could not read the speaker | See the controller log and whether rustbgpd runs |
+| The speaker did not have the route | Read again after the next check: prefixd adds the route again. If it stays, see the controller log |
+| The speaker had a different route | Find out what else writes routes to this speaker |
+| Edge router … is connected, but the speaker did not send it the route | See the `Export:` lines of `prefixdctl mitigations get` for the reason, often the export policy or a missing address family |
+| Edge router … is not a peer of the speaker | Correct `edge_routers` in `blackhole.upstreams` |
+| Provider … is no longer in the configuration, or its marker changed | Check the edge router by hand. Put the provider back, or withdraw the rule |
+
+Two more texts can follow any line: the address is no longer in the inventory, or no
+longer in the provider's prefixes. The blackhole stays until its end. Withdraw it if
+the address is not yours any more.
+
+Health reports `upstream_blackhole_not_sent` while a selected provider of any live rule
+is not at `sent to edge router`.
+
+## After it ended
+
+The rule shows a warning if an edge router was not connected when prefixd withdrew the
+route:
+
+```text
+withdrawn here. 198.51.100.9 was not connected and may still send this route to transit-a. Check the router.
+```
+
+The router normally drops the route together with the session. With Graceful Restart it
+can keep it. Look on the router; if the route is still there, remove it by hand as
+described below. `prefixd could not check the edge routers` means the same check, for
+every edge router of this provider. The warning stays on the rule as a record; it does
+not go away when you have checked.
+
+## How long a blackhole can stay
+
+| What happens | How long the route stays at the speaker |
+| --- | --- |
+| Normal end or withdrawal | Gone within seconds. A failed delete is repeated until it works |
+| prefixd stops | At most one lease (`blackhole.lease_seconds`, 60 seconds by default) plus the time rustbgpd needs to work |
+| The database is down, prefixd runs | Until the latest end of **any** leased rule of this controller, plus one margin and one lease. A blackhole of one hour that ends last stays about 62 minutes with the default settings. A leased FlowSpec rule that ends later keeps it longer. See the [formula](failover-and-backup.md#how-long-can-a-rule-remain) |
+| Your edge router or the provider uses Graceful Restart | Longer than all of the above. Not tested |
+
+## Remove the route by hand
+
+Use this if prefixd cannot withdraw the route and you need the address back. The tests
+of the recipes covered a lost speaker session and, on Junos, the rollback. They did not
+cover the commands below.
+
+1. **If prefixd still answers, withdraw the rule first.** Otherwise the route comes back
+   with the session.
+2. **On the edge router, shut the BGP session to the speaker down.** This removes
+   **every** route from prefixd on this router: all blackholes and all FlowSpec rules.
+
+   ```junos
+   configure
+   deactivate protocols bgp group PREFIXD
+   commit
+   ```
+
+   ```text
+   ! FRR
+   configure terminal
+   router bgp 64500
+    neighbor 198.51.100.10 shutdown
+   ```
+
+3. Check that the edge router no longer has the route, and no longer announces it to the
+   provider. The recipe has the commands. If the route is still there, the router keeps
+   it as stale: clear it there.
+4. Check with the provider that the route is gone.
+5. Turn the session on again (`activate protocols bgp group PREFIXD` or
+   `no neighbor 198.51.100.10 shutdown`) only after prefixd works and the rule is withdrawn or
+   expired.
+
+To stop one provider only and keep everything else, take back the step of the recipe
+that permits its marker. The guard then refuses the route toward that provider. The edge
+router itself still drops the traffic.

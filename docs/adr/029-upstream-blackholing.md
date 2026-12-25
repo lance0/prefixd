@@ -3,9 +3,8 @@
 ## Status
 
 Accepted 2026-10-24, with the decisions recorded below. Proposed
-2026-10-20. Of the 2026-12-25 amendment, the configuration list, storage and creation by an
-Admin through the API are implemented; delivery lines, health, alerts and changing a live
-blackhole are not. Extends [ADR 027](027-blackhole-mitigations.md).
+2026-10-20. Of the 2026-12-25 amendment, everything except changing a live blackhole and
+the dashboard form is implemented. Extends [ADR 027](027-blackhole-mitigations.md).
 The existing unleased local blackhole opt-in remains as documented there.
 This design requires owner-scoped leased injection for every enforced
 upstream blackhole, including manual actions, before it can ship.
@@ -335,7 +334,7 @@ router, so the attack stops before it fills the link. prefixd makes one route wi
 internal large-community marker per provider; the edge router drops traffic locally and
 passes it only to marked providers. An upstream route lasts at most one hour and is offline
 for everyone through those providers. prefixd sees only that it reached the edge router.
-The API can create one; prefixd does not show, alert on or change its delivery yet.
+The API can create one and shows its path to the edge router; it cannot change one yet.
 
 For example, `203.0.113.20` for Transit A and B is one route to `198.51.100.9` with both markers.
 
@@ -518,27 +517,37 @@ rules. Every other unban is stored as before.
 
 ### Status, warning and health
 
-Create/change responses, rule details and mitigation WebSocket messages carry `upstreams`
-lines `{name, selected, state, warning}`; the CLI prints them. Markers and provider
-community lists are not returned. For each selected provider on a live enforced row:
+Create/change and withdrawal responses, rule details and mitigation WebSocket messages carry
+`upstreams` lines `{name, selected, state, warning}`; the CLI prints them. Markers and
+provider community lists are not returned. `state` is a code (`sent_to_edge_router`,
+`waiting_for_session`, `unknown`, `not_selected`) and `warning` the text after it. Lists,
+dry-run rows and ended rows have no `state`; messages with only an ID stay as they are. For
+each selected provider on a live enforced row:
 
 | Line | Condition |
 | --- | --- |
-| `sent to edge router. Drop not confirmed.` | Pass started after last row change; local route equals frozen route; every router listed for it Established and committed |
+| `sent to edge router. Drop not confirmed.` | Pass read this version of the row (`updated_at`) before it read local routes, exports and sessions; local route equals frozen route; every router listed for it Established and committed |
 | `waiting for session` | Local route known, no unknown/uncommitted router, at least one router listed for it not Established |
 | `unknown` | Anything else: no later pass, local route absent/different, failed/partial/unobserved read, Established router withholds/pends, config provider missing/marker differs |
 
-Unknown beats down beats sent. A configured provider not selected says `not selected. The
+Unknown beats down beats sent. A row that no pass has read is `unknown` with the text that it
+is not checked yet and when the next check starts; each other cause has its own text. A
+route that a pass repaired counts from the next pass. A configured provider not selected says `not selected. The
 attack can still fill this link.` None proves router install, provider acceptance or discard;
 export policy stripping the marker is undetected. This replaces the §4 attribute check.
 
 If a listed router was not Established at withdrawal or expiry, store and show per pair:
 `withdrawn here. {router} was not connected and may still send this route to {provider}. Check
-the router.` Turn GR/LLGR off where allowed; unknown retention is untested, not blocking.
+the router.` The sessions are read after the delete and before the end is saved, for at most 3
+seconds and once per request or pass; a failed read is not repeated for that batch and never
+stops a withdrawal. If the read failed or the provider left the configuration, `router` is
+absent and the text is `withdrawn here. prefixd could not check the edge routers for
+{provider}. Check the router.` Turn GR/LLGR off where allowed; unknown retention is untested, not blocking.
 Show: `This address is offline for its users too. Less traffic in your detector does not prove
 that the attack has ended.` Never write "exported to provider" or "dropped".
 
-Add one health reason `upstream_blackhole_not_sent` when any selected provider is not sent;
+Add one health reason `upstream_blackhole_not_sent` when any selected provider is not sent in
+the last pass; a failed pass keeps its rows, so the reason stays;
 existing `prefixd_blackhole_unexported` still fires only with no Established peer. No
 per-provider metric or alert yet.
 
@@ -546,7 +555,7 @@ Ten minutes before a live provider row ends, or at once if less, send `attack.en
 per unchanged end and controller run from the row's own end, even without open attack;
 restart may repeat. Message: `prefixd withdraws this blackhole at HH:MM UTC. Traffic to the
 address can return after that. We cannot see if the attack has ended.` Do not also send the
-open-attack warning.
+open-attack warning. A dry-run row sends none of its own.
 
 ### Lifecycle, outage and inventory limits
 
@@ -598,7 +607,7 @@ providers and one unselected peer, IPv4 and IPv6. FRR is CI; Junos is a dated ma
 | Marker conflict with live or pending row refuses startup naming row; `--check` sees no DB; safelist withdraws; inventory/prefix loss warns and blocks change | Remove conflict check: starts; remove safelist recheck: stays; remove inventory block: change succeeds |
 | Restart/takeover repair same markers; upgrade from the previous schema with live local and pending works; older binary refuses the new schema; every read returns providers, missing column errors | Drop history/upstreams from read: treated local; omit migration: old binary starts; remove one SELECT column: defaults local |
 | Saved add failure is `202` unconfirmed; lost COMMIT is `503` unknown; never "sent" | Return `202` on commit loss or `503` when saved: both wrong |
-| Unknown beats down beats sent; missing route, failed read or old evidence is `unknown`; unselected line shown; down router does not refuse create, shows waiting | Remove precedence: shows sent; drop route/marker check: falsely sent; ignore failed read or drop unselected line: fails; refuse down router: fails |
+| Unknown beats down beats sent; missing route, failed read or old evidence is `unknown`; unselected line shown; down router does not refuse create, which answers `unknown` (not checked yet) and shows waiting after the next pass | Remove precedence: shows sent; drop route/marker check: falsely sent; ignore failed read or drop unselected line: fails; refuse down router: fails |
 | One health reason when selected provider not sent; no new metric or alert; wording never "exported to provider"/"dropped" | Remove health condition: missing; add metric/alert: fails; grep forbidden wording: fails |
 | Ten-minute alert once per unchanged end, less than ten at once, exact message, no duplicate open-attack warning | Duplicate alert; remove dedup; old message; send both: each fails |
 | Dry-run create sends nothing, no delivery line; dry-run change `409`; observing creates local only | Let dry-run change call speaker: test fails |

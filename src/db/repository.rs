@@ -4533,6 +4533,7 @@ impl RepositoryTrait for Repository {
     async fn finish_withdrawal(
         &self,
         request: &WithdrawalRequest,
+        unreached: &[crate::domain::UnreachedRouter],
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<Option<Mitigation>> {
         // Bound preparation, but never cancel an in-flight COMMIT. Until then a
@@ -4554,7 +4555,9 @@ impl RepositoryTrait for Repository {
             let now = Timestamp::now();
             let row = sqlx::query_as::<_, MitigationRow>(
                 r#"UPDATE mitigations SET status = $3, withdrawn_at = $4, updated_at = $4,
-                    reason = CASE WHEN $3 = 'expired' THEN reason ELSE $5 END
+                    reason = CASE WHEN $3 = 'expired' THEN reason ELSE $5 END,
+                    upstreams = CASE WHEN $7::jsonb = '[]'::jsonb THEN upstreams
+                        ELSE jsonb_set(upstreams, '{withdrawn_not_established}', $7::jsonb) END
                    WHERE mitigation_id = $1 AND updated_at = $2 AND pop = $6
                      AND status IN ('active', 'escalated') RETURNING *"#,
             )
@@ -4564,6 +4567,7 @@ impl RepositoryTrait for Repository {
             .bind(now.to_sqlx())
             .bind(&pending.reason)
             .bind(&pending.pop)
+            .bind(sqlx::types::Json(unreached))
             .fetch_optional(&mut *transaction)
             .await?;
             let Some(row) = row else { return Ok(None) };
@@ -5384,6 +5388,27 @@ impl RepositoryTrait for Repository {
                 .fetch_all(&mut *connection)
                 .await?;
             rows.into_iter().map(Mitigation::from_row).collect()
+        })
+        .await
+    }
+
+    async fn ending_upstream_blackholes(
+        &self,
+        pop: &str,
+        until: Timestamp,
+    ) -> Result<Vec<Mitigation>> {
+        self.read_phase("ending_upstream_blackholes", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            sqlx::query_as::<_, MitigationRow>(sqlx::AssertSqlSafe(format!(
+                "{DUE_MITIGATIONS_SQL} AND m.upstreams IS NOT NULL"
+            )))
+            .bind(until.to_sqlx())
+            .bind(pop)
+            .fetch_all(&mut *connection)
+            .await?
+            .into_iter()
+            .map(Mitigation::from_row)
+            .collect()
         })
         .await
     }
@@ -8375,7 +8400,7 @@ mod unban_plan_under_lock {
         );
         // The retried intent still completes under its stored version token.
         let completed = repo
-            .finish_withdrawal(&commit.requests[0], None)
+            .finish_withdrawal(&commit.requests[0], &[], None)
             .await
             .unwrap()
             .expect("pending intent must still complete");
