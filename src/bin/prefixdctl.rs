@@ -3843,18 +3843,22 @@ async fn cmd_operators(cmd: OperatorCommands, format: OutputFormat) -> Result<()
                 .parse()
                 .map_err(|_| "role must be 'admin', 'operator', or 'viewer'".to_string())?;
 
-            // Get password (prompt if not provided)
+            // Get password (prompt if not provided). Hash prompted passwords
+            // exactly as typed so outer spaces match sign-in.
             let password = match password {
                 Some(p) => p,
                 None => inquire::Password::new("Password:")
                     .prompt()
-                    .map_err(|e| format!("failed to read password: {}", e))?
-                    .trim()
-                    .to_string(),
+                    .map_err(|e| format!("failed to read password: {}", e))?,
             };
 
-            if password.is_empty() {
-                return Err("password cannot be empty".into());
+            if !prefixd::domain::is_valid_password(&password) {
+                return Err(format!(
+                    "password must be {} to {} bytes",
+                    prefixd::domain::MIN_PASSWORD_LEN,
+                    prefixd::domain::MAX_PASSWORD_LEN
+                )
+                .into());
             }
 
             // Hash password with argon2
