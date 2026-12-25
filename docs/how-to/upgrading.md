@@ -9,9 +9,11 @@ fallback for older controllers:
   `retained` as unreadable and omits per-prefix `unexported` detail lines
   under `*_export_unexported` (the top-level health status and reason still
   display).
-- The newer dashboard requires `retained: false` before showing a current
-  `"Not exported to any peer."` label, so it hides that label against an older
-  controller.
+- The newer dashboard requires `retained: false` before a listed health entry
+  gives the current `"Not exported to any peer."` label, so it hides that label
+  against an older controller. A rule's own page can still show it from the
+  rule's own export evidence when that evidence is `observed` and not
+  `historical`; both controllers report that.
 - Older clients ignore `retained` and treat retained warnings as current export
   failures.
 
