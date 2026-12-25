@@ -3337,6 +3337,17 @@ async fn every_route_has_a_role_decision() {
             }),
         ),
         (
+            "/v1/mitigations",
+            json!({
+                "victim_ip": "203.0.113.10",
+                "action": "blackhole",
+                "confirm_victim_ip": "203.0.113.10",
+                "ttl_seconds": 60,
+                "reason": "role test",
+                "upstreams": ["transit-a"]
+            }),
+        ),
+        (
             "/v1/vpn/mitigations",
             json!({
                 "scope": "TRANSIT",

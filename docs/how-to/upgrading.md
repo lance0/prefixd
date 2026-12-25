@@ -33,12 +33,27 @@ Unban and operator withdrawal continue to work. See [Changing a customer
 ID](../reference/configuration.md#changing-a-customer-id) for the same lifecycle
 for single addresses.
 
+## Changed answers when creating mitigations by hand
+
+Two answers of `POST /v1/mitigations` change. The first one also applies to
+`POST /v1/vpn/mitigations` and `POST /v1/vpn/source-rules`.
+
+- When the reply to the database COMMIT is lost, the answer is now `503` with code
+  `creation_unknown`. It was `500` with code `internal_error`. The mitigation may
+  exist and be active. A client that repeats a creation on every `503` must handle
+  this code first: look for the mitigation and its audit entry, then decide.
+  Detector events are not affected and keep `503` `storage_unavailable`.
+- A request with `"action": "blackhole"` that has a field prefixd does not know is
+  now refused with `400` and names the field. It was ignored. A misspelled
+  `upstreams` would otherwise create a local blackhole. Remove such fields from
+  your scripts. FlowSpec requests still ignore them.
+
 ## Transit providers and migration 045
 
 Migration 045 prepares blackholes that go to selected transit providers. It adds
 the column `upstreams` to `mitigations` and allows one more value in
 `observed_rules.effect`. Existing rules, pending withdrawals and observed rules do
-not change, and every blackhole stays local: no request can use providers yet. See
+not change, and with an empty `blackhole.upstreams` every blackhole stays local. See
 [transit providers](../reference/configuration.md#transit-providers).
 
 The migration rewrites no rows, but it reads `mitigations` and `observed_rules`

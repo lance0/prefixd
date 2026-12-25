@@ -36,6 +36,9 @@ pub enum ObservedEffect {
     /// A live rule has the same match. It keeps its own action and rate, and
     /// only its expiry and hold can change.
     Extend,
+    /// A live blackhole with transit providers covers the address already. It
+    /// would have kept its end and its hold too.
+    Covered,
 }
 
 /// What enforce mode would have refused.
@@ -112,7 +115,7 @@ pub struct ObservedRule {
     /// Set only for `would_apply`, like the fields up to
     /// `effective_unban_hold_until`.
     pub effect: Option<ObservedEffect>,
-    /// The live rule that would have been extended.
+    /// The live rule that would have been extended or covers the address.
     pub live_mitigation_id: Option<Uuid>,
     pub effective_action_type: Option<ActionType>,
     pub effective_rate_bps: Option<u64>,

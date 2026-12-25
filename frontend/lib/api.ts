@@ -932,7 +932,7 @@ export function eventDirection({ raw_details: raw }: Pick<Event, "raw_details">)
 }
 
 export const EVENT_OUTCOMES = [
-  "mitigated", "extended", "dry_run", "guardrail_rejected", "safelisted", "no_playbook",
+  "mitigated", "extended", "covered", "dry_run", "guardrail_rejected", "safelisted", "no_playbook",
   "not_owned", "outgoing_only", "awaiting_corroboration", "conflict", "failed", "withdrawn",
   "no_active_mitigation", "attack_already_ended", "unban_deferred", "rule_kept", "paused", "not_recorded",
 ] as const
@@ -1244,7 +1244,7 @@ export function requestOutcomeUnknown(error: Error): boolean {
   if (error instanceof UnansweredRequestError) return true
 
   if (error instanceof ApiError) {
-    if (error.code === "mutation_outcome_unknown" || error.code === "withdrawal_unknown" || error.code === "upstream_unreachable") return true
+    if (error.code === "mutation_outcome_unknown" || error.code === "withdrawal_unknown" || error.code === "creation_unknown" || error.code === "upstream_unreachable") return true
 
     return error.status === 502 || error.status === 504
   }
@@ -1253,7 +1253,7 @@ export function requestOutcomeUnknown(error: Error): boolean {
 }
 
 const refusalStatus = {
-  invalid_reason: 400, mitigation_not_active: 400, malformed_json: 400,
+  invalid_reason: 400, mitigation_not_active: 400, malformed_json: 400, untested_provider_confirmation_required: 400,
   authentication_required: 401, invalid_credentials: 401, invalid_token: 401, token_revoked: 401,
   token_expired: 401, ambiguous_authorization: 401, webhook_signature_invalid: 401, session_ended: 401,
   forbidden: 403, session_required: 403, ingest_token_forbidden: 403,
@@ -2449,7 +2449,7 @@ export interface ObservedRule {
   action_type: Mitigation["action_type"] | null
   rate_bps: number | null
   /** For one that would apply. An extended rule keeps its own action and rate, which are the effective ones. */
-  effect: "create" | "extend" | null
+  effect: "create" | "extend" | "covered" | null
   effective_action_type: Mitigation["action_type"] | null
   effective_rate_bps: number | null
 }

@@ -14,8 +14,8 @@ use super::handlers::{
     OperationsHealth, OperatorInfo, OperatorListResponse, PeerSessionEntry, PeerSessionsResponse,
     PendingWithdrawalAnswer, PublicHealthResponse, ReloadRequest, ReloadResponse,
     SignalGroupDetailResponse, SignalGroupsListResponse, TimeseriesResponse, UpdateAlertingRequest,
-    UpdateCorrelationRequest, UpdatePlaybooksRequest, WebhookEventResult, WebhookResponse,
-    WithdrawalBacklogHealth, WithdrawalError, WithdrawalPendingResponse,
+    UpdateCorrelationRequest, UpdatePlaybooksRequest, UpstreamResponse, WebhookEventResult,
+    WebhookResponse, WithdrawalBacklogHealth, WithdrawalError, WithdrawalPendingResponse,
 };
 use crate::correlation::config::{CorrelationConfig, SourceConfig};
 use crate::correlation::engine::{
@@ -154,6 +154,7 @@ use crate::error::ApiErrorCode;
             DiversionWithdrawalError,
             crate::error::WithdrawalOutcome,
             BlackholeRouteResponse,
+            UpstreamResponse,
             MitigationsListResponse,
             PublicHealthResponse,
             super::handlers::SsoAccountListResponse,
@@ -1165,7 +1166,20 @@ mod tests {
         for field in ["next_hop", "communities", "large_communities"] {
             assert!(route["properties"][field].is_object(), "{field}");
         }
-        assert!(schemas["CreateMitigationRequest"]["properties"]["confirm_victim_ip"].is_object());
+        let request = &schemas["CreateMitigationRequest"]["properties"];
+        for field in [
+            "confirm_victim_ip",
+            "upstreams",
+            "confirm_untested_providers",
+        ] {
+            assert!(request[field].is_object(), "{field}");
+        }
+        assert!(request["unknown"].is_null());
+        let answer = &schemas["MitigationResponse"]["properties"]["upstreams"];
+        assert_eq!(
+            answer["items"]["$ref"],
+            "#/components/schemas/UpstreamResponse"
+        );
         assert!(doc["paths"]["/v1/mitigations"]["post"]["responses"]["403"].is_object());
     }
 

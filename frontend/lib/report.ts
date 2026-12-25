@@ -18,6 +18,7 @@ export interface Outcome {
 export const OUTCOMES: Record<EventOutcome, Outcome> = {
   mitigated: { label: "Rule added", tone: "muted", sentence: "A rule was added for this attack." },
   extended: { label: "Rule extended", tone: "muted", sentence: "The rule for this attack was extended." },
+  covered: { label: "Already blackholed", tone: "muted", sentence: "A blackhole with transit providers covers the address already. Its end did not change." },
   dry_run: { label: "Dry run", tone: "muted", sentence: "The rule was only simulated." },
   guardrail_rejected: { label: "Refused by a limit", tone: "bad", sentence: "A limit refused every rule for this attack." },
   safelisted: { label: "Protected address", tone: "warn", sentence: "The address is protected, so it gets no rule." },
@@ -48,7 +49,7 @@ export function outcomeOf({ outcome, port_coverage: coverage }: Pick<Event, "out
   const { omitted, refused, unknown, port_zero_reported: hasPortZero = false } = coverage
   // With an answer lost, nobody knows about every rule.
   const lost = known === "guardrail_rejected" ? "A limit refused at least one rule for this attack." : found.sentence
-  const isMade = known === "mitigated" || known === "extended" || known === "dry_run"
+  const isMade = known === "mitigated" || known === "extended" || known === "covered" || known === "dry_run"
 
   return isMade && omitted.length + refused.length > 0 ? { ...found, label: `${found.label}, not for all ports`, tone: "warn" }
     : unknown.length > 0 ? { ...found, label: `${found.label}, ports unknown`, sentence: lost }

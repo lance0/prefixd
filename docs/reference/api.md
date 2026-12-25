@@ -884,9 +884,11 @@ withdrew, in admission priority order; it is `[]` when there are none.
 victim, unmet corroboration, or no playbook). `rules` reports each rule a ban
 evaluated, in admission priority order; it is omitted when no rule was
 evaluated, for example on the unban path or with no playbook. Each entry carries
-`outcome` (`created`, `extended` or `rejected`), `scope_hash`, the canonical
-`scope` (including `dst_ports` when matched), `action_type` and, for created or
-extended rules, `mitigation_id`. A successful `police` rule also carries the
+`outcome` (`created`, `extended`, `covered` or `rejected`), `scope_hash`, the canonical
+`scope` (including `dst_ports` when matched), `action_type` and, unless it was
+rejected, `mitigation_id`. `covered` means that a [blackhole at transit
+providers](#blackhole-at-transit-providers) holds the match already and the ban
+changed nothing about it. A successful `police` rule also carries the
 actual `rate_bps` applied, including a divided destination-chunk share. A
 rejected rule carries `reason`; an active-quota refusal also carries
 `quota_type` (`customer`, `pop`, `global`, `blackhole_pop` or
@@ -913,7 +915,7 @@ includes `warning` when present.
 
 `reason` is present when `status` is `awaiting_corroboration`, and when a ban
 is `extended` only because an [earned rule was renewed](configuration.md#match-criteria)
-while the selected playbook waits. It is omitted otherwise. It says which
+while the selected playbook waits. A `covered` ban has the reason `already covered`. It is omitted otherwise. It says which
 corroboration comparisons failed for the signal group after this event was
 included, with no source names, weights, group IDs or configuration values
 beyond the effective minimum. The
@@ -1034,7 +1036,7 @@ confidence threshold, no rule is evaluated and the response is
 
 Each rule is admitted on its own: guardrails, quotas and the new-mitigation
 rate apply per rule, so one rule can be created while another is rejected. The
-response is `202` when at least one rule was created or extended; when every
+response is `202` when at least one rule was created, extended or covered; when every
 rule is refused, the response is the ranked error: the first `503`, else the
 first other 5xx, else the first 4xx, in admission order. Error responses carry
 no `warning`. Each rule outcome includes
@@ -1042,7 +1044,7 @@ no `warning`. Each rule outcome includes
 rules, `mitigation_id`; a successful `police` rule includes its actual
 `rate_bps`, and a quota refusal also includes `quota_type` (`customer`, `pop`,
 `global`, `blackhole_pop` or `blackhole_global`). `status` is `accepted` when any
-rule was created and `extended` otherwise, and `announcement_outcome` is
+rule was created, else `extended` when any was extended, else `covered`, and `announcement_outcome` is
 `unconfirmed` when any created rule's announcement was. A `rules` step is an
 alternative to an explicit destination action, so it does not create a source ×
 destination product; a fallback to an action playbook may split destination
@@ -1206,7 +1208,10 @@ authoritative.
 The unban is stored as its own event with `"action": "unban"`, even when
 nothing matched, so a resend finds its empty set; the response's `event_id` is
 that unban event, and `mitigation_ids` lists its targets. Kept rules are not
-targets; `kept_mitigation_ids` lists them and is omitted when there are none. With
+targets; `kept_mitigation_ids` lists them and is omitted when there are none. It
+always includes the victim's live [blackhole at transit
+providers](#blackhole-at-transit-providers), whatever the source and vector of the
+unban, so any source that may send one can learn that this rule exists. With
 nothing to withdraw or keep the answer is the definitive `"no_active_mitigation"`, which is also
 the event's [outcome](#event-outcomes). The
 withdrawal's audit actor is the credential, its details carry the bound
@@ -1250,10 +1255,12 @@ atomic detector ingestion.
 
 Common status values:
 
-- Ban path: `"accepted"`, `"extended"`, `"accepted_no_playbook"`,
+- Ban path: `"accepted"`, `"extended"`, `"covered"`, `"accepted_no_playbook"`,
   `"accepted_no_mitigation"` or `"awaiting_corroboration"`.
   `"accepted"` means this request created at least one mitigation and
-  `"extended"` means it only extended existing ones; `mitigation_id`,
+  `"extended"` means it only extended existing ones. `"covered"` means that a
+  [blackhole at transit providers](#blackhole-at-transit-providers) already
+  drops all traffic to the victim, and nothing about it changed. `mitigation_id`,
   `mitigation_ids` and `rules` identify the local intent, which is not proof of
   speaker acceptance or router enforcement. `"accepted_no_mitigation"` means
   the victim is outside the effective inventory; `"accepted_no_playbook"` means
@@ -1331,7 +1338,7 @@ Accepts up to 100 events in a single request. Each event is processed
 sequentially through validation, deduplication, policy evaluation, event
 storage, correlation and guardrails, then admission and announcement. Partial
 success: if some events fail, the rest are still processed. Each result's
-`status` is the event response status: `accepted`, `extended`,
+`status` is the event response status: `accepted`, `extended`, `covered`,
 `accepted_no_mitigation`, `accepted_no_playbook`, `awaiting_corroboration`,
 `attack_already_ended`, `paused`, `outgoing_only`, an unban status or `rejected`.
 A result carries the same `reason` as `/v1/events`; empty `mitigation_ids` are omitted as before.
@@ -1547,7 +1554,7 @@ outcome recording or replay. The linked mitigation's current status remains
 authoritative; withdrawal and reconciliation may have changed it later.
 This covers single, batch and signal-adapter events.
 `outcome_mitigation_ids` lists the mitigations the event created, extended or
-withdrew (`[]` when none). A failed ban can keep IDs committed before its
+withdrew, or that covered it (`[]` when none). A failed ban can keep IDs committed before its
 failure. `kept_mitigation_ids` lists the mitigations an unban left as they
 were, and is omitted when there are none. The `mitigation_id` event filter
 reads bans by `outcome_mitigation_ids` only.
@@ -1572,6 +1579,7 @@ The same field appears in [IP history](#ip-history) and the duplicate ban's
 |---------|---------|
 | `mitigated` | Mitigation created: at least one mitigation in enforced mode. Not proof of speaker acceptance or router enforcement; see the linked mitigation |
 | `extended` | Mitigation extended: only mitigations that already existed. See the linked mitigation |
+| `covered` | Nothing changed: a live [blackhole at transit providers](#blackhole-at-transit-providers) already covers the victim. See the linked mitigation |
 | `dry_run` | Created or extended simulated mitigations in dry-run mode; nothing was announced |
 | `guardrail_rejected` | Every rule was refused by a guardrail; the reason names the guardrail, quota or setting |
 | `safelisted` | The destination is safelisted |
@@ -1584,7 +1592,7 @@ The same field appears in [IP history](#ip-history) and the duplicate ban's
 | `failed` | The request failed after the event was stored; the linked mitigation's status is authoritative |
 | `withdrawn` | A detector `unban` withdrew the ban's mitigations |
 | `unban_deferred` | A detector `unban` arrived inside the ban's hold; the rule stays until the lowered expiry. Write-once: the mitigation's status is authoritative after it is withdrawn |
-| `rule_kept` | A detector `unban` changed no rule. Another open attack still needs each one it found, or the report that changed it last has no stored end; see `kept_mitigation_ids` |
+| `rule_kept` | A detector `unban` changed no rule. For each one it found, another open attack still needs it, the report that changed it last has no stored end, or it is a [blackhole at transit providers](#blackhole-at-transit-providers), which only an operator or its end stops; see `kept_mitigation_ids` |
 | `paused` | A ban received while automatic mitigations were [paused](#automation-pause). It created and extended nothing. Final: a resend after resume is a duplicate |
 | `no_active_mitigation` | A detector `unban` found no live mitigation of its source for the victim and withdrew nothing |
 | `not_recorded` | Stored before outcomes were recorded, by an older controller after a downgrade, or processing did not finish |
@@ -1918,7 +1926,9 @@ event, pass its `event_id`.
   compared: the result is `not_evaluated` and `checked_at` is null.
 - `effect` says what enforce mode would have done with a rule that `would_apply`:
   `create` one, or `extend` the live rule in `live_mitigation_id`. An extended
-  rule keeps its own action and rate. `effective_action_type`,
+  rule keeps its own action and rate. `covered` means that this live rule is a
+  [blackhole at transit providers](#blackhole-at-transit-providers), which would
+  not have changed at all. `effective_action_type`,
   `effective_rate_bps`, `effective_expires_at` and `effective_unban_hold_until`
   show the rule that would then have been live. `action_type`, `rate_bps`,
   `ttl_seconds` and `unban_hold_seconds` are what the playbook asks for.
@@ -2373,6 +2383,8 @@ no source, customer, service or size matcher, and posts no event, so the rule is
 | `tcp_flags` | object | no | `{"set": [...], "not_set": [...]}`; needs `"protocol": "tcp"` and `guardrails.allow_tcp_flags_match`. See [TCP flags matches](#tcp-flags-matches) |
 | `action` | string | yes | `"discard"`, `"police"` or `"blackhole"` (Admin only, see [manual blackhole](#manual-blackhole)) |
 | `confirm_victim_ip` | string | conditional | Required for `"blackhole"`: must exactly equal `victim_ip` |
+| `upstreams` | array | no | Names of transit providers (default `[]`, a local blackhole). Refused for other actions; see [blackhole at transit providers](#blackhole-at-transit-providers) |
+| `confirm_untested_providers` | array | conditional | Exactly the selected providers without a recorded test for the victim's address family. Refused for other actions |
 | `rate_bps` | integer | conditional | Positive, exactly representable traffic rate for `"police"`; omit or use `null` for `"discard"` |
 | `ttl_seconds` | integer | yes | Requested time-to-live; subject to configured minimum and maximum |
 | `expires_at_cap` | RFC 3339 timestamp | no | Initial creation's absolute expiry ceiling, for maintenance recreation |
@@ -2618,12 +2630,13 @@ while the controller is stopped.
 
 | Status | Reason |
 |--------|--------|
-| 400 | Invalid request (bad IP, invalid protocol or protocol/address-family mismatch, missing/zero/inexact police rate, discard with a rate, a match component the speaker cannot encode, blackhole confirmation mismatch or match fields, etc.) |
+| 400 | Invalid request (bad IP, invalid protocol or protocol/address-family mismatch, missing/zero/inexact police rate, discard with a rate, a match component the speaker cannot encode, blackhole confirmation mismatch or match fields, an unknown field or provider in a blackhole request, etc.) |
 | 401 | Authentication required |
 | 403 | A blackhole was requested without the Admin role, including by an operator or ingest token |
 | 409 | Scope already has an active canonical owner or pending withdrawal, or an untracked local route holds a blackhole's prefix, or another injection owner, or none, holds a FlowSpec rule's match |
 | 422 | Guardrail rejection (safelist, quotas, new mitigation rate, prefix length, amplification match invariants and opt-ins, blackhole disabled, victim, TTL and quota checks, etc.) |
-| 500 | Database work timed out before commit (nothing was saved or sent), its outcome is unknown, or retiring a saved mitigation failed after an ownership refusal (the error names it); refresh the mitigation and audit before retrying |
+| 500 | Database work timed out before commit (nothing was saved or sent), or retiring a saved mitigation failed after an ownership refusal (the error names it); refresh the mitigation and audit before retrying |
+| 503 | `creation_unknown`: the database did not confirm the save, so the mitigation may exist and be active. Look for it in the mitigations and the audit log before you retry. `standby` and `fence_lost`: see [standby](#standby-controller) |
 
 A rustbgpd ownership refusal includes `owner_mismatch`, `key_unowned` or
 `unspecified` in the `409` error text and the new row's local retirement audit
@@ -2641,8 +2654,8 @@ increment guardrail rejection metrics. After the admission commit, a later
 database failure returns `500` with the ID of the mitigation that was saved and
 may be active. Refresh that mitigation and its audit before retrying; do not
 assume nothing was saved.
-A lost commit acknowledgment returns `500` without claiming whether the row
-was kept. Waiting for the lifecycle lock, COMMIT and speaker calls are outside
+A lost commit acknowledgment returns `503` with code `creation_unknown`, without
+claiming whether the row was kept. Waiting for the lifecycle lock, COMMIT and speaker calls are outside
 this budget. The read-only preview keeps its own five-second deadline; detector
 bans share the five-second lifecycle budget described under
 [`POST /v1/events`](#ingest-attack-event).
@@ -2717,6 +2730,63 @@ returns `409` with nothing added. The response carries the saved route:
   }
 }
 ```
+
+A field that prefixd does not know returns `400` and is named, so that a misspelled
+`upstreams` cannot create a local blackhole.
+
+##### Blackhole at transit providers
+
+`upstreams` names [transit providers](configuration.md#transit-providers) from the
+configuration. The operator's edge router then passes the route to them, and they
+drop all traffic to the victim: the address is offline for everyone behind these
+providers. Everything about a manual blackhole above applies, and also:
+
+- **At most one hour.** `ttl_seconds` can be at most 3600, or
+  `blackhole.max_ttl_seconds` if that is lower. Otherwise `422`
+  `ttl_out_of_bounds`.
+- **Every provider must accept the address.** The victim must be owned in
+  inventory and inside `prefixes` of each selected provider. Otherwise `422`,
+  which names the provider.
+- **Untested providers need a confirmation.** `confirm_untested_providers` must
+  list exactly the selected providers without a `tested_ipv4` or `tested_ipv6`
+  date for the victim's address family. Otherwise the answer is `400`
+  `untested_provider_confirmation_required`, and `details.providers` has the
+  names to confirm. It is empty when there is nothing to confirm.
+- An unknown name or one listed twice returns `400`.
+
+```json
+{
+  "reason": "Transit link is full",
+  "victim_ip": "203.0.113.10",
+  "confirm_victim_ip": "203.0.113.10",
+  "action": "blackhole",
+  "ttl_seconds": 1800,
+  "upstreams": ["transit-a", "transit-b"],
+  "confirm_untested_providers": ["transit-b"]
+}
+```
+
+The answer, the [mitigation detail](#get-mitigation) and the created message of the
+WebSocket list every configured provider. Other answers list only the selected ones,
+and the field is absent for a local blackhole:
+
+```json
+{
+  "upstreams": [
+    { "name": "transit-a", "selected": true },
+    { "name": "transit-b", "selected": true },
+    { "name": "transit-c", "selected": false }
+  ]
+}
+```
+
+`selected` is the saved request, not proof that a router or a provider got the
+route. Compare the names with your request. The markers of the providers are
+internal: no answer shows them, also not `blackhole.large_communities`.
+
+Only an operator's withdrawal, the safelist or its end stops such a blackhole. A
+detector ban on it is [`covered`](#event-outcomes) and changes neither its end nor
+anything else; a detector unban answers [`rule_kept`](#event-outcomes).
 
 `blackhole` is present only on blackholes, in every mitigation response and
 WebSocket message. It is the next hop and communities frozen at admission, not
@@ -3463,6 +3533,7 @@ Alertmanager maps no destination ports, and its per-alert results carry no
 |--------|-------------|
 | `accepted` | Event created at least one mitigation; `mitigation_id` names the first |
 | `extended` | Existing mitigation TTL extended |
+| `covered` | A live [blackhole at transit providers](#blackhole-at-transit-providers) already covers the victim; it did not change |
 | `accepted_no_mitigation` | Victim outside the effective inventory; no mitigation |
 | `accepted_no_playbook` | Policy produced no action |
 | `awaiting_corroboration` | Recorded in a signal group below its effective source count or confidence threshold; no mitigation created or extended, and `reason` names the failed comparisons |
@@ -3470,7 +3541,7 @@ Alertmanager maps no destination ports, and its per-alert results carry no
 | `duplicate` | This fingerprint and `startsAt` firing was already processed |
 | `withdrawn` | A resolved alert withdrew its firing's live mitigations; `mitigation_id` is the first |
 | `unban_deferred` | A resolved alert arrived inside the ban's hold; the rule stays until the lowered expiry; `mitigation_id` is the first |
-| `rule_kept` | A resolved alert changed no rule. Another open attack still needs each one, or the report that changed it last has no stored end; `kept_mitigation_ids` names the rules |
+| `rule_kept` | A resolved alert changed no rule. Another open attack still needs each one, the report that changed it last has no stored end, or it is a [blackhole at transit providers](#blackhole-at-transit-providers); `kept_mitigation_ids` names the rules |
 | `no_active_mitigation` | A resolved alert found nothing live to withdraw |
 | `error` | Processing failed for this alert (see `code` and `error`), and it counts in `failed` |
 
@@ -7298,6 +7369,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `validation_failed` | 400 | Invalid request, field, filter, cursor, date, scope or body value; also the fallback for a status-only `4xx` route with no specific code, which keeps its own status |
 | `invalid_reason` | 400 | Invalid withdrawal reason |
 | `mitigation_not_active` | 400 | Withdrawal targeted an inactive mitigation |
+| `untested_provider_confirmation_required` | 400 | `confirm_untested_providers` is not exactly the selected providers without a recorded test for this address family; `details.providers` lists them |
 | `malformed_json` | 400 | Request body is not valid JSON |
 | `invalid_body` | 422 | JSON body does not match the schema or has missing/unknown fields |
 | `config_invalid` | 422 | Configuration reload file is missing or invalid |
@@ -7367,6 +7439,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `automation_state_unavailable` | 503 | Automation state could not be read or confirmed |
 | `withdrawal_incomplete` | 503 | Detector unban completion unconfirmed. [Retry with the original ID](#retrying-after-a-connection-error); without one, check current intent before retrying |
 | `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
+| `creation_unknown` | 503 | COMMIT reply of a manual creation was lost. The mitigation may exist; look for it before you retry |
 | `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
 | `conflict` | 409 | Fallback for a status-only 409; no route emits it today. Also the code of an internal operations-incident race that no route returns |
 | `conflict_active_mitigation` | 409 | Active owner or mitigation already exists |

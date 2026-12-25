@@ -199,6 +199,14 @@ pub(super) async fn prepare_manual_flowspec(
     operator_id: &str,
 ) -> Result<PreparedManualFlowSpec, AdmissionFailure> {
     use FlowSpecAdmissionCheck::{Input, Ownership, Target};
+    if !(req.upstreams.is_empty() && req.confirm_untested_providers.is_empty()) {
+        return Err(AdmissionFailure {
+            check: Input,
+            error: PrefixdError::InvalidRequest(
+                "upstreams and confirm_untested_providers need action blackhole".into(),
+            ),
+        });
+    }
     state
         .verified_speaker_binding()
         .map_err(AdmissionFailure::at(Target))?;

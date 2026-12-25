@@ -653,7 +653,7 @@ while true; do
             | select(type == "object")
             | select(.code == "duplicate_event")
             | .event_outcome | select(type == "object")
-            | select(.outcome == "mitigated" or .outcome == "extended" or .outcome == "dry_run")
+            | select(.outcome == "mitigated" or .outcome == "extended" or .outcome == "covered" or .outcome == "dry_run")
             | select(.outcome_mitigation_ids | type == "array" and length > 0)
             | select(.outcome_mitigation_ids | all(.[];
                 type == "string" and length == 36 and test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")))

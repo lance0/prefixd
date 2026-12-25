@@ -826,6 +826,18 @@ pub struct UpstreamConfig {
     pub tested_ipv6: Option<jiff::civil::Date>,
 }
 
+impl UpstreamConfig {
+    /// Whether a practice test is recorded for the victim's address family.
+    /// The other family's date does not count.
+    pub fn is_tested(&self, victim: std::net::IpAddr) -> bool {
+        match victim {
+            std::net::IpAddr::V4(_) => self.tested_ipv4,
+            std::net::IpAddr::V6(_) => self.tested_ipv6,
+        }
+        .is_some()
+    }
+}
+
 impl Default for BlackholeConfig {
     fn default() -> Self {
         Self {
@@ -851,6 +863,9 @@ impl Default for BlackholeConfig {
 /// arithmetic is in the configuration reference.
 pub const MAX_BLACKHOLE_COMMUNITIES: usize = 64;
 pub const MAX_BLACKHOLE_LARGE_COMMUNITIES: usize = 32;
+/// The longest a blackhole with providers may last, whatever `max_ttl_seconds`
+/// says (ADR 029).
+pub const MAX_UPSTREAM_TTL_SECONDS: u32 = 3600;
 
 /// RFC 1997 communities that can stop the route from reaching the router.
 const REJECTED_BLACKHOLE_COMMUNITIES: [(u32, &str); 3] = [

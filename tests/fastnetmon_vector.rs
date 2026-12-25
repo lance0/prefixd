@@ -1799,7 +1799,7 @@ fn duplicate_event_body(outcome: &str, ids: &str) -> String {
 #[test]
 fn a_retried_ban_requires_a_recorded_admission_outcome() {
     let ids = format!(r#"["{MITIGATION_ID}"]"#);
-    for outcome in ["mitigated", "extended", "dry_run"] {
+    for outcome in ["mitigated", "extended", "covered", "dry_run"] {
         let own = http_response(409, &duplicate_event_body(outcome, &ids));
         let outcomes = vec![String::from("refused"), own.clone()];
         let run = run_typed("ban", "203.0.113.10", "", &outcomes, &[]);

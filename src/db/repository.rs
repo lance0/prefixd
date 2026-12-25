@@ -49,6 +49,14 @@ macro_rules! latest_event_time {
     };
 }
 
+/// The outcomes of an event `e` that links rules its attack holds. The same list
+/// as `EventOutcome::holds_rules`.
+macro_rules! rule_outcomes_sql {
+    () => {
+        "e.outcome IN ('mitigated', 'extended', 'covered', 'dry_run')"
+    };
+}
+
 /// A rule `m` that is active, before its deadline at the bound time and without
 /// a pending withdrawal, whether or not the expiry check has run (ADR 045).
 macro_rules! live_rule_sql {
@@ -88,6 +96,20 @@ macro_rules! own_unban_sql {
          AND u.unban_target_ids IS NOT NULL
          AND prefixd_victim_inet(u.victim_ip) IS NOT DISTINCT FROM prefixd_victim_inet(e.victim_ip)
          AND u.ingested_at + interval '24 hours' >= e.ingested_at"
+    };
+}
+
+/// The column of [`UnbanSelection::providers`]: no unban ends such a rule (ADR 029).
+/// A pending withdrawal wins.
+macro_rules! provider_rules_sql {
+    ($now:literal) => {
+        concat!(
+            "ARRAY(SELECT m.mitigation_id FROM mitigations m
+                   WHERE (m.victim_ip = $1 OR prefixd_victim_inet(m.victim_ip) = ANY($4::inet[]))
+                     AND m.pop = $2 AND m.upstreams IS NOT NULL AND ",
+            live_rule_sql!($now),
+            ") AS providers"
+        )
     };
 }
 
@@ -703,8 +725,11 @@ struct UnbanSelection {
     /// In the order they were created, kept ones included.
     rules: Vec<Uuid>,
     ending: Vec<Uuid>,
-    /// Those of `rules` that stay for another attack. `None` is the ADR 036 way.
+    /// Those of `rules` that stay for another attack, then `providers`. `None` is
+    /// the ADR 036 way.
     kept: Option<Vec<Uuid>>,
+    /// The victim's live blackhole with transit providers, whoever made it.
+    providers: Vec<Uuid>,
 }
 
 struct WithdrawalStart {
@@ -2159,7 +2184,8 @@ impl Repository {
                 " SELECT ARRAY(SELECT mitigation_id FROM selected
                                ORDER BY created_at, mitigation_id) AS rules,
                          ARRAY(SELECT event_id FROM ending) AS ending,
-                         NULL::uuid[] AS kept"
+                         NULL::uuid[] AS kept, ",
+                provider_rules_sql!("$14")
             )
         } else {
             concat!(
@@ -2181,7 +2207,9 @@ impl Repository {
                      -- IS TRUE keeps this a hash lookup. As a join it could compare
                      -- each attack with each.
                      WHERE (e.event_id IN (SELECT event_id FROM over)) IS TRUE
-                       AND e.outcome IN ('mitigated', 'extended', 'dry_run') AND ",
+                       AND ",
+                rule_outcomes_sql!(),
+                " AND ",
                 current_attack_sql!(),
                 "), added AS (
                      -- Rules of this source that those attacks hold and the selection
@@ -2241,7 +2269,8 @@ impl Repository {
                               ORDER BY created_at, mitigation_id) AS rules,
                         ARRAY(SELECT event_id FROM ending) AS ending,
                         ARRAY(SELECT mitigation_id FROM kept
-                              ORDER BY created_at, mitigation_id) AS kept"
+                              ORDER BY created_at, mitigation_id) AS kept, ",
+                provider_rules_sql!("$17")
             )
         };
         let (fp_prefix, fp_lower, fp_upper) = match &unban.fingerprint_end {
@@ -2273,8 +2302,12 @@ impl Repository {
                 .bind((now - policy.max_age).to_sqlx())
                 .bind(now.to_sqlx())
                 .bind(&event.external_event_id);
+        } else {
+            query = query.bind(now.to_sqlx());
         }
-        Ok(query.fetch_one(tx).await?)
+        let mut selection: UnbanSelection = query.fetch_one(tx).await?;
+        crate::domain::keep_provider_rules(&mut selection.kept, &selection.providers);
+        Ok(selection)
     }
 }
 
@@ -3583,8 +3616,9 @@ impl RepositoryTrait for Repository {
                  WHERE ",
                 open_attack_sql!("$3"),
                 " AND e.attack_mode = $2 AND e.ban_admission_pop = $1 AND e.source = ANY($7)
-                   AND e.outcome IN ('mitigated', 'extended', 'dry_run')
-                   AND ended.at >= $4 AND NOT ",
+                   AND ",
+                rule_outcomes_sql!(),
+                "  AND ended.at >= $4 AND NOT ",
                 live_rule_sql!("$5"),
                 " ORDER BY ended.at DESC, m.mitigation_id, e.event_id LIMIT $6"
             ))
@@ -4686,6 +4720,13 @@ impl RepositoryTrait for Repository {
             fence,
         )
         .await
+        .map_err(|error| match (error, actor) {
+            // As in `withdrawal_commit`, a driver error of this step is a lost reply.
+            (PrefixdError::Database(source), CreationActor::Operator(_)) => {
+                PrefixdError::CreationCommitUnknown(source)
+            }
+            (error, _) => error,
+        })
     }
 
     async fn update_mitigation(&self, m: &Mitigation) -> Result<()> {
@@ -7422,6 +7463,18 @@ impl TryFrom<OperatorRow> for Operator {
             last_login_at: row.last_login_at,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_queries_and_the_domain_agree_on_outcomes_that_hold_rules() {
+    use crate::domain::EventOutcome;
+    let listed = EventOutcome::ALL
+        .into_iter()
+        .filter(|outcome| rule_outcomes_sql!().contains(&format!("'{}'", outcome.as_str())));
+    let held = EventOutcome::ALL.into_iter().filter(|o| o.holds_rules());
+    assert!(listed.eq(held));
+    assert_eq!(rule_outcomes_sql!().matches(',').count(), 3);
 }
 
 #[cfg(all(test, feature = "test-utils"))]

@@ -11,7 +11,7 @@ mod record;
 mod report;
 pub(crate) use record::Observer;
 #[cfg(test)]
-pub(super) use record::drain;
+pub(crate) use record::drain;
 pub use record::run_observer;
 pub(super) use record::{Evidence, Extension, ObservedBan, Observing, without_payload};
 pub(super) use report::report;

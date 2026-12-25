@@ -607,6 +607,17 @@ impl Mitigation {
         }
     }
 
+    /// Whether this rule already covers a detector's new ban, which then changes
+    /// nothing about it: an Admin set the end of a blackhole with providers (ADR
+    /// 029). Past that end it covers nothing. The ban is refused as retryable, and
+    /// its resend finds the rule expired.
+    pub(crate) fn covers_ban(&self, now: Timestamp) -> Result<bool> {
+        if self.upstreams.is_some() && self.expires_at <= now {
+            return Err(PrefixdError::BanAdmissionChanged);
+        }
+        Ok(self.upstreams.is_some())
+    }
+
     pub fn from_row(row: MitigationRow) -> Result<Self> {
         let match_criteria: MatchCriteria = serde_json::from_str(&row.match_json).map_err(|e| {
             tracing::error!(

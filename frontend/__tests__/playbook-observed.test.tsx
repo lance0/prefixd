@@ -106,6 +106,13 @@ describe("what an observing playbook would have done", () => {
     expect(screen.getByText("Would have dropped it")).toBeVisible()
   })
 
+  it("says that a blackhole with providers would have stayed as it is", async () => {
+    records = [record(5, { action_type: "blackhole", effect: "covered", effective_action_type: "blackhole", effective_rate_bps: null })]
+    await open()
+    expect(screen.getByText("Would have changed nothing: a blackhole with transit providers covers the address already")).toBeVisible()
+    expect(screen.queryByText("Would have blackholed the address")).not.toBeInTheDocument()
+  })
+
   it("does not show the rules of the time before beside the new totals", async () => {
     await open()
     expect(screen.getByText("2001:db8::7")).toBeVisible()

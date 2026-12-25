@@ -219,7 +219,7 @@ export const reportedAttacks = (events: Event[], now: number, held: Event[]) => 
 /** The open attacks that come from addresses, by key. */
 export const sendingAttacks = (events: Event[], now: number, held: Event[]) => new Set(openReports(events, now, held).flatMap((ban) => (isOutgoing(ban) ? [attackKey(ban)] : [])))
 
-const MADE_A_RULE: ReadonlySet<string> = new Set(["mitigated", "extended", "dry_run"])
+const MADE_A_RULE: ReadonlySet<string> = new Set(["mitigated", "extended", "covered", "dry_run"])
 
 /**
  * Whether the rule of a report can be missing only because the rules were read before it: the

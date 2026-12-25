@@ -59,7 +59,9 @@ impl Repository {
                     e.outcome_mitigation_ids, NULL::jsonb AS port_coverage,
                     e.ban_admission_pop, e.attack_mode
              FROM events e WHERE e.ban_admission_pop = $1 AND e.attack_mode = $2
-               AND e.action = 'ban' AND e.outcome IN ('mitigated','extended','dry_run')
+               AND e.action = 'ban' AND ",
+            rule_outcomes_sql!(),
+            "
                AND e.outcome_mitigation_ids && $4
                AND ($5::text[] IS NULL OR e.source = ANY($5)) AND ",
             open_attack_sql!("$3")
@@ -163,7 +165,7 @@ impl Repository {
                      SELECT e.event_id, e.ingested_at, unnest(e.outcome_mitigation_ids) AS id
                      FROM events e CROSS JOIN timing
                      WHERE e.ban_admission_pop = $1 AND e.attack_mode = $3 AND e.source = ANY($4)
-                       AND e.action = 'ban' AND e.outcome IN ('mitigated','extended','dry_run')
+                       AND e.action = 'ban' AND ", rule_outcomes_sql!(), "
                        AND e.outcome_mitigation_ids && $2
                        AND ", open_attack_sql!("t - make_interval(secs => greatest($9::float8, $10::float8))"), "
                  ), votes AS (

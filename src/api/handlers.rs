@@ -80,6 +80,8 @@ pub(crate) mod event_preview;
 mod observe;
 pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
 pub(crate) use observe::Observer;
+#[cfg(test)]
+pub(crate) use observe::drain as drain_observations;
 pub use observe::{
     __path_list_observed_rules, __path_observed_totals, list_observed_rules, observed_totals,
     run_observer,
@@ -205,13 +207,13 @@ pub struct EventResponse {
     pub external_event_id: Option<String>,
     /// Processing status, including `attack_already_ended` for a late ban.
     pub status: String,
-    /// Why an attack already ended, unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
-    /// that only renewed another playbook's rule while its own playbook waits.
+    /// Why an attack already ended, unmet thresholds for `awaiting_corroboration`, `already covered` for
+    /// `covered`, or for an `extended` ban that only renewed another playbook's rule while its own playbook waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The first mitigation this request created, extended or withdrew, if any.
+    /// The first mitigation this request created, extended or withdrew, or that covers it, if any.
     pub mitigation_id: Option<Uuid>,
-    /// Every mitigation this request created, extended or withdrew, in admission
+    /// Every mitigation this request created, extended or withdrew, or that covers it, in admission
     /// order; the first equals `mitigation_id` (ADR 028).
     pub mitigation_ids: Vec<Uuid>,
     /// Mitigations an unban left as they were: another open attack still needs
@@ -257,6 +259,9 @@ impl EventResponse {
 pub enum RuleOutcome {
     Created,
     Extended,
+    /// A live blackhole with transit providers covers the address already. The
+    /// ban changed nothing about it, also not its end.
+    Covered,
     Rejected,
 }
 
@@ -274,13 +279,13 @@ pub struct EventRuleOutcome {
     /// The exhausted quota, when this rule was refused by an active quota.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota_type: Option<String>,
-    /// The created or extended mitigation; absent when rejected.
+    /// The created, extended or covering mitigation; absent when rejected.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mitigation_id: Option<Uuid>,
     /// Stable refusal cause, only for rejected rules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<ApiErrorCode>,
-    /// Reason for refusal, or a change of playbook on extension.
+    /// Reason for refusal, `already covered`, or a change of playbook on extension.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Present only when this rule's intent was committed without a successful speaker reply.
@@ -522,6 +527,11 @@ pub struct MitigationResponse {
     /// drops all traffic to the victim. This is the saved intent, not router state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blackhole: Option<BlackholeRouteResponse>,
+    /// Transit providers of a blackhole; absent for a local one. The creation
+    /// answer and the detail endpoint also list configured providers that were
+    /// not selected. A selection is saved intent, not proof of delivery.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub upstreams: Vec<UpstreamResponse>,
     /// Detail endpoint only, on active mitigations excluding those recorded as dry-run.
     /// Per-peer export dispositions from the last reconciliation pass. `committed` means the
     /// route is in that peer's Adj-RIB-Out, not that a router installed or
@@ -538,6 +548,14 @@ pub struct DeferredUnbanResponse {
     pub event_id: Uuid,
     pub source: String,
     pub deferred_at: String,
+}
+
+/// One transit provider of a blackhole (ADR 029).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct UpstreamResponse {
+    #[schema(example = "transit-a")]
+    pub name: String,
+    pub selected: bool,
 }
 
 /// Next hop and communities frozen into a blackhole at admission (ADR 027).
@@ -570,6 +588,24 @@ impl BlackholeRouteResponse {
                 upstreams,
             ),
         }
+    }
+}
+
+impl MitigationResponse {
+    /// Adds the configured providers that a blackhole with providers left out.
+    fn add_unselected(&mut self, config: &crate::config::BlackholeConfig) {
+        if self.upstreams.is_empty() {
+            return;
+        }
+        for upstream in &config.upstreams {
+            if !self.upstreams.iter().any(|line| line.name == upstream.name) {
+                self.upstreams.push(UpstreamResponse {
+                    name: upstream.name.clone(),
+                    selected: false,
+                });
+            }
+        }
+        self.upstreams.sort_by(|a, b| a.name.cmp(&b.name));
     }
 }
 
@@ -632,6 +668,13 @@ impl From<&Mitigation> for MitigationResponse {
                 .blackhole
                 .as_ref()
                 .map(|rule| BlackholeRouteResponse::new(rule, m.upstreams.as_ref())),
+            upstreams: (m.upstreams.iter())
+                .flat_map(|stored| &stored.providers)
+                .map(|provider| UpstreamResponse {
+                    name: provider.name.clone(),
+                    selected: true,
+                })
+                .collect(),
             export_evidence: None,
         }
     }
@@ -756,6 +799,9 @@ impl ErrorResponse {
         }
         if let PrefixdError::RefusedAndRenewed { renewed, .. } = error {
             body = body.with_details(serde_json::json!({ "renewed": renewed }));
+        }
+        if let PrefixdError::UntestedProviders(providers) = error {
+            body = body.with_details(serde_json::json!({ "providers": providers }));
         }
         body
     }
@@ -1064,6 +1110,22 @@ pub struct CreateMitigationRequest {
     /// Optional ceiling for this creation's expiry; later detector extensions are separate.
     #[serde(default)]
     expires_at_cap: Option<Timestamp>,
+    /// Blackhole only: names from `blackhole.upstreams`. The edge router passes
+    /// the route to these transit providers, and the address is offline for
+    /// everyone behind them. At most one hour. Empty keeps the blackhole local.
+    #[schema(example = json!(["transit-a"]))]
+    #[serde(default)]
+    upstreams: Vec<String>,
+    /// Exactly the selected providers without a recorded test for the victim's
+    /// address family. Anything else returns 400
+    /// `untested_provider_confirmation_required` with `details.providers`.
+    #[serde(default)]
+    confirm_untested_providers: Vec<String>,
+    /// Fields this controller does not know. A blackhole refuses them, so that a
+    /// misspelled `upstreams` cannot make a local one.
+    #[serde(flatten)]
+    #[schema(ignore)]
+    unknown: std::collections::BTreeMap<String, serde::de::IgnoredAny>,
 }
 #[derive(Deserialize, ToSchema)]
 pub struct WithdrawRequest {
@@ -2040,6 +2102,9 @@ fn reject_corroborating_source(
     ))))
 }
 
+/// Why a ban on a blackhole with transit providers changed nothing (ADR 029).
+const ALREADY_COVERED: &str = "already covered";
+
 /// One limit for all the refusal audits of a ban, written after it releases the
 /// lifecycle mutex.
 const REFUSAL_AUDIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2472,6 +2537,7 @@ fn destination_coverage(
         let status = match rule.outcome {
             RuleOutcome::Created => "created",
             RuleOutcome::Extended => "extended",
+            RuleOutcome::Covered => "covered",
             RuleOutcome::Rejected => {
                 let error = refusals.next().expect("one error per rejected rule");
                 if error.status_code().is_server_error() {
@@ -3573,6 +3639,7 @@ async fn admit_ban(
     let mut rules = Vec::with_capacity(decision.intents.len());
     let mut errors = Vec::new();
     let mut created_any = false;
+    let mut extended_any = false;
     let mut adds = EventAdds::default();
     let write_age = trace.age.checked_step();
     if let Some(observing) = &mut trace.observing {
@@ -3600,6 +3667,25 @@ async fn admit_ban(
                     return Err(crate::domain::extension_safelisted(
                         &intent.match_criteria.dst_prefix,
                     ));
+                }
+                if existing.covers_ban(state.clock.now())? {
+                    turn.ensure()?;
+                    tracing::info!(
+                        mitigation_id = %existing.mitigation_id,
+                        "a blackhole with providers already covers this ban; unchanged"
+                    );
+                    return Ok(EventRuleOutcome {
+                        outcome: RuleOutcome::Covered,
+                        scope_hash: scope_hash.clone(),
+                        scope: scope.clone(),
+                        action_type: existing.action_type,
+                        rate_bps: None,
+                        quota_type: None,
+                        mitigation_id: Some(existing.mitigation_id),
+                        code: None,
+                        reason: Some(ALREADY_COVERED.into()),
+                        announcement_outcome: None,
+                    });
                 }
                 extend_detector_rule(
                     &state,
@@ -3739,6 +3825,7 @@ async fn admit_ban(
         match admitted {
             Ok(outcome) => {
                 created_any |= matches!(outcome.outcome, RuleOutcome::Created);
+                extended_any |= matches!(outcome.outcome, RuleOutcome::Extended);
                 rules.push(outcome);
             }
             Err(error) => {
@@ -3981,8 +4068,10 @@ async fn admit_ban(
             EventOutcome::DryRun
         } else if created_any {
             EventOutcome::Mitigated
-        } else {
+        } else if extended_any {
             EventOutcome::Extended
+        } else {
+            EventOutcome::Covered
         },
         outcome_reason,
         mitigation_ids.clone(),
@@ -4014,8 +4103,15 @@ async fn admit_ban(
             announcement_outcome: rules.iter().find_map(|rule| rule.announcement_outcome),
             event_id: event.event_id,
             external_event_id: event.external_event_id.clone(),
-            status: if created_any { "accepted" } else { "extended" }.to_string(),
-            reason: None,
+            status: if created_any {
+                "accepted"
+            } else if extended_any {
+                "extended"
+            } else {
+                "covered"
+            }
+            .to_string(),
+            reason: (!created_any && !extended_any).then(|| ALREADY_COVERED.into()),
             mitigation_id: mitigation_ids.first().copied(),
             mitigation_ids,
             kept_mitigation_ids: Vec::new(),
@@ -5126,6 +5222,7 @@ pub async fn get_mitigation(
     } = row;
 
     let mut response = MitigationResponse::from(&mitigation);
+    response.add_unselected(&state.settings.blackhole);
     response.withdrawal_pending = withdrawal_pending_field(
         withdrawal_pending.as_ref(),
         principal.has_role(crate::domain::OperatorRole::Operator),
@@ -5197,11 +5294,12 @@ pub async fn get_mitigation(
     responses(
         (status = 201, description = "Mitigation intent created", body = MitigationResponse),
         (status = 202, description = "Intent created; announcement unconfirmed for this request", body = MitigationResponse),
-        (status = 400, description = "Invalid input, including a NUL in reason, malformed or unaligned destination CIDRs, ambiguous or incomplete subnet ownership, an unsupported action/rate, protocol/address-family mismatch, a match component the selected speaker cannot encode, or a blackhole whose confirmation differs or that carries match fields"),
+        (status = 400, description = "Invalid input, including a NUL in reason, malformed or unaligned destination CIDRs, ambiguous or incomplete subnet ownership, an unsupported action/rate, protocol/address-family mismatch, a match component the selected speaker cannot encode, a blackhole whose confirmation differs or that carries match fields, an unknown field or an unknown provider, or `untested_provider_confirmation_required`"),
         (status = 403, description = "A blackhole requires the Admin role; operator tokens map to Operator"),
         (status = 409, description = "Conflicting owner, pending withdrawal, an untracked local blackhole route at the prefix, or a FlowSpec match held at the speaker by another injection owner or by none"),
         (status = 422, description = "Guardrail rejection, including destination prefix bounds, any safelist overlap, match invariants, source-prefix/fragment/packet-length opt-ins, port-list limits, blackhole eligibility, TTL and quota checks"),
-        (status = 500, description = "Database work timed out or its outcome is unknown; a timeout before commit saved and sent nothing, while a later failure names the mitigation that was saved and may be active. Refresh the mitigation and audit before retrying"),
+        (status = 500, description = "Database work timed out; a timeout before commit saved and sent nothing, while a later failure names the mitigation that was saved and may be active. Refresh the mitigation and audit before retrying"),
+        (status = 503, description = "`creation_unknown`: the database did not confirm the save, so the mitigation may exist and be active; look for it in the mitigations and the audit log before you retry. Or the controller is in standby or lost its fence"),
     )
 )]
 pub async fn create_mitigation(
@@ -5443,6 +5541,10 @@ async fn create_blackhole(
     {
         return AppError(error).into_response();
     }
+    let upstreams = match select_upstreams(&state.settings.blackhole, &req, victim_ip) {
+        Ok(upstreams) => upstreams,
+        Err(error) => return AppError(error).into_response(),
+    };
 
     let _mitigation_guard = state.mitigation_lock.lock().await;
     if let Err(error) = turn.ensure() {
@@ -5482,6 +5584,7 @@ async fn create_blackhole(
         repo.as_ref(),
         &state.settings,
         &inventory,
+        &upstreams,
         intent,
         crate::domain::AttackVector::Unknown,
         &actor,
@@ -5507,9 +5610,10 @@ async fn create_blackhole(
 
     let mitigation = admission.mitigation;
     let mut response = MitigationResponse::from(&mitigation);
+    response.add_unselected(&state.settings.blackhole);
     publish_mitigation_created(state, &mitigation, &actor, response.clone(), turn).await;
     tracing::info!(mitigation_id = %mitigation.mitigation_id, victim_ip = %mitigation.victim_ip,
-        unconfirmed = admission.unconfirmed, "created manual blackhole");
+        providers = ?req.upstreams, unconfirmed = admission.unconfirmed, "created manual blackhole");
     let status = if admission.unconfirmed {
         response.announcement_outcome = Some(AnnouncementOutcome::Unconfirmed);
         StatusCode::ACCEPTED
@@ -5517,6 +5621,46 @@ async fn create_blackhole(
         StatusCode::CREATED
     };
     (status, Json(response)).into_response()
+}
+
+/// The configured providers a manual blackhole names, or a 400. The caller has
+/// checked the role.
+fn select_upstreams<'a>(
+    config: &'a crate::config::BlackholeConfig,
+    req: &CreateMitigationRequest,
+    victim: IpAddr,
+) -> crate::error::Result<Vec<&'a crate::config::UpstreamConfig>> {
+    let invalid = |message: String| Err(PrefixdError::InvalidRequest(message));
+    // Client text: a bounded, escaped part of it.
+    let quoted = |name: &str| format!("{:?}", name.chars().take(64).collect::<String>());
+    if let Some(field) = req.unknown.keys().next() {
+        return invalid(format!("a blackhole takes no field {}", quoted(field)));
+    }
+    let mut selected = Vec::new();
+    for name in &req.upstreams {
+        let Some(upstream) = config.upstreams.iter().find(|known| known.name == *name) else {
+            return invalid(format!("upstreams: unknown provider {}", quoted(name)));
+        };
+        if selected
+            .iter()
+            .any(|known: &&crate::config::UpstreamConfig| known.name == *name)
+        {
+            return invalid(format!("upstreams: provider {} twice", quoted(name)));
+        }
+        selected.push(upstream);
+    }
+    let mut untested: Vec<_> = selected
+        .iter()
+        .filter(|upstream| !upstream.is_tested(victim))
+        .map(|upstream| upstream.name.clone())
+        .collect();
+    untested.sort_unstable();
+    let mut confirmed = req.confirm_untested_providers.clone();
+    confirmed.sort_unstable();
+    if confirmed != untested {
+        return Err(PrefixdError::UntestedProviders(untested));
+    }
+    Ok(selected)
 }
 
 /// `prefixd_guardrail_rejections_total` reason for a refused blackhole.
@@ -6037,7 +6181,9 @@ pub async fn require_active_controller(
 /// itself.
 pub(crate) fn log_database_error(error: &PrefixdError, context: &'static str) {
     match error {
-        PrefixdError::Database(_) | PrefixdError::SafelistCommitUnknown(_) => {
+        PrefixdError::Database(_)
+        | PrefixdError::SafelistCommitUnknown(_)
+        | PrefixdError::CreationCommitUnknown(_) => {
             tracing::error!(
                 error = %error,
                 sqlstate = error.sqlstate().as_deref(),
@@ -6067,7 +6213,8 @@ pub(crate) fn log_server_error(error: &PrefixdError, context: &'static str) {
         PrefixdError::Standby | PrefixdError::FenceLost | PrefixdError::DatabaseBudgetExceeded => {}
         PrefixdError::Database(_)
         | PrefixdError::ReadStatementLimit(_)
-        | PrefixdError::SafelistCommitUnknown(_) => log_database_error(error, context),
+        | PrefixdError::SafelistCommitUnknown(_)
+        | PrefixdError::CreationCommitUnknown(_) => log_database_error(error, context),
         _ => tracing::error!(error = %error, %context, "request failed"),
     }
 }
@@ -6848,6 +6995,90 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        /// A provider blackhole is an Admin's in every auth mode, and only its
+        /// withdrawal is an Operator's. `none` and `mtls` act as Admin, as for
+        /// every other action.
+        #[tokio::test]
+        async fn a_blackhole_with_providers_needs_admin_in_every_auth_mode() {
+            use crate::domain::TokenScope;
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            for mode in [AuthMode::None, AuthMode::Mtls, AuthMode::Credentials] {
+                let repo = Arc::new(MockRepository::new());
+                let speaker = Arc::new(FaultyBlackholes::default());
+                let mut state = state(OperationMode::Enforced, repo.clone(), speaker.clone(), mode);
+                Arc::get_mut(&mut state)
+                    .unwrap()
+                    .settings
+                    .blackhole
+                    .upstreams = crate::config::parse_yaml(
+                    "[{name: transit-a, marker: '64500:900:1', prefixes: [203.0.113.0/24],\
+                      edge_routers: [198.51.100.9], tested_ipv4: 2026-12-01}]",
+                )
+                .unwrap();
+                let app = crate::api::create_test_router(state);
+                let request = |victim: &str| {
+                    let mut body = create(victim, Some(victim));
+                    body["upstreams"] = json!(["transit-a"]);
+                    body
+                };
+                let path = "/v1/mitigations";
+                if mode != AuthMode::Credentials {
+                    let (status, answer) = send(&app, path, None, request("203.0.113.10")).await;
+                    assert_eq!(status, StatusCode::CREATED, "{mode:?}: {answer}");
+                    continue;
+                }
+                let bearer = |name: &str, scope, source| {
+                    let token = repo.mint_token_for_test(name, scope, source);
+                    ("authorization", format!("Bearer {token}"))
+                };
+                let operator = login(&app, &repo, "up-operator", OperatorRole::Operator).await;
+                let viewer = login(&app, &repo, "up-viewer", OperatorRole::Viewer).await;
+                let admin = login(&app, &repo, "up-admin", OperatorRole::Admin).await;
+                let operator_token = bearer("up-operator-token", TokenScope::Operator, None);
+                let ingest = bearer("up-ingest", TokenScope::Ingest, Some("fastnetmon"));
+                let before = audit_len(&repo).await;
+                for (header, value) in [
+                    ("cookie", operator.clone()),
+                    ("cookie", viewer),
+                    operator_token.clone(),
+                    ingest.clone(),
+                ] {
+                    let auth = Some((header, value.as_str()));
+                    let (status, answer) = send(&app, path, auth, request("203.0.113.10")).await;
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+                    // The role comes first: a mistake in the body is not told.
+                    let mut typo = request("203.0.113.10");
+                    typo["upstream"] = json!([]);
+                    let (status, _) = send(&app, path, auth, typo).await;
+                    assert_eq!(status, StatusCode::FORBIDDEN);
+                }
+                let (status, _) = send(&app, path, None, request("203.0.113.10")).await;
+                assert_eq!(status, StatusCode::UNAUTHORIZED);
+                assert_eq!(repo.count_active_global().await.unwrap(), 0);
+                assert_eq!(audit_len(&repo).await, before);
+                assert_eq!(speaker.all_adds(), 0);
+
+                let admin_token = bearer("up-admin-token", TokenScope::Admin, None);
+                for (creator, ender, victim) in [
+                    (("cookie", admin), ("cookie", operator), "203.0.113.10"),
+                    (admin_token, operator_token, "203.0.113.11"),
+                ] {
+                    let auth = Some((creator.0, creator.1.as_str()));
+                    let (status, answer) = send(&app, path, auth, request(victim)).await;
+                    assert_eq!(status, StatusCode::CREATED, "{answer}");
+                    let id = answer["mitigation_id"].as_str().unwrap();
+                    let path = format!("{path}/{id}/withdraw");
+                    let body = json!({"reason": "over"});
+                    let auth = Some((ingest.0, ingest.1.as_str()));
+                    let (status, _) = send(&app, &path, auth, body.clone()).await;
+                    assert_eq!(status, StatusCode::FORBIDDEN);
+                    let auth = Some((ender.0, ender.1.as_str()));
+                    let (status, answer) = send(&app, &path, auth, body).await;
+                    assert_eq!(status, StatusCode::OK, "{answer}");
+                }
+            }
         }
 
         /// Enforced creation adds the route; the ADR's 409s and the unconfirmed

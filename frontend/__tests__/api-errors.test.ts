@@ -154,6 +154,7 @@ describe("code-driven error meanings", () => {
   it("flags only coded mutation-unknown causes and transport/gateway failures as unknown", () => {
     expect(requestOutcomeUnknown(error(500, { code: "mutation_outcome_unknown", error: "lost" }))).toBe(true)
     expect(requestOutcomeUnknown(error(503, { code: "withdrawal_unknown", error: "lost" }))).toBe(true)
+    expect(requestOutcomeUnknown(error(503, { code: "creation_unknown", error: "lost" }))).toBe(true)
     expect(requestOutcomeUnknown(error(502, { code: "upstream_unreachable", error: "Failed to connect to backend" }))).toBe(true)
     expect(requestOutcomeUnknown(new ApiError(502, "gateway error"))).toBe(true)
     expect(requestOutcomeUnknown(new ApiError(504, "gateway timeout"))).toBe(true)

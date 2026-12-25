@@ -149,6 +149,7 @@ describe("reported addresses", () => {
     expect(noRuleWords({ last: late }, false)).toBe("The attack had already ended")
     // It can be on again by now.
     expect(noRuleWords({ last: { ...late, outcome: "paused" } }, false)).toBe("Automation was paused")
+    expect(noRuleWords({ last: { ...late, outcome: "covered" } }, false)).toBe("Its rule has ended")
   })
 
   it("lists the addresses that send an attack apart", () => {

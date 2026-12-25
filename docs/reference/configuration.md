@@ -1531,7 +1531,7 @@ blackhole:
 | `detector_sources` | `[]` | Sources matching `^[a-z0-9][a-z0-9_-]{0,63}$`, matched exactly against an event's bound `source`. An HMAC webhook adapter named here must map `fields.source_id` |
 | `leased` | `false` | Startup refuses `true` if the controller cannot list the owner's leases, and refuses `false` while leased blackholes are active or awaiting withdrawal |
 | `lease_seconds` | `60` | `5..=3600`, validated even while `leased` is false. Every leased add and renewal uses it |
-| `upstreams` | `[]` | See [transit providers](#transit-providers). No request can use them yet |
+| `upstreams` | `[]` | See [transit providers](#transit-providers) |
 
 prefixd validates every key at load, even when `enabled` is false, and
 unknown keys in `blackhole` fail configuration loading. Scope routes in the
@@ -1599,9 +1599,11 @@ or `blackhole_global`.
 edge router
 ([ADR 029](../adr/029-upstream-blackholing.md#amendment-2026-12-25-edge-router-first-and-selected-providers)).
 
-**This release only reads and checks the list. No API request, playbook or
-detector can send a blackhole to a provider yet, and every blackhole stays
-local.** Leave the list empty in production until a release adds the request.
+An Admin names them in `upstreams` of a
+[manual blackhole](api.md#blackhole-at-transit-providers). The address is then
+offline for everyone behind those providers, for at most one hour. Playbooks and
+detectors never use the list: their blackholes stay local. prefixd does not show yet
+whether a provider got the route, so check the edge router after each request.
 
 ```yaml
 blackhole:
@@ -1631,7 +1633,9 @@ name the provider, never its marker.
 
 A provider prefix can be an aggregate whose parts belong to several customers. If it
 overlaps no inventory prefix and no asset address, startup, reload and
-`prefixd --check` warn with the provider and the prefix. They do not refuse it, so a
+`prefixd --check` warn with the provider and the prefix. They also warn about a
+nonempty list with `http.auth.mode: none`, where anyone who can reach the API can
+blackhole a customer address at a provider. They refuse neither, so a
 provider prefix left behind by a removed customer never blocks a reload or the next
 start.
 
@@ -3158,8 +3162,8 @@ exits 0. It also prints one `open attacks:` line per source with the effective
 unreachable `scope: prefix` playbooks, steps after the first that are not
 executed, `discard` or `blackhole` playbooks without any constraint or for
 `vector: unknown`, and customers or services missing from the inventory. So are
-[transit provider](#transit-providers) prefixes outside the inventory. They do
-not change the exit code. Errors use startup's redacted
+[transit provider](#transit-providers) prefixes outside the inventory and
+transit providers with auth mode `none`. They do not change the exit code. Errors use startup's redacted
 text, so a secret is never echoed. A
 command-line usage error, such as `--check` combined with
 `--adopt-legacy-speaker`, exits 2.

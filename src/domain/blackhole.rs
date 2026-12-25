@@ -154,6 +154,37 @@ pub struct UnreachedRouter {
 }
 
 impl UpstreamIntent {
+    /// Freezes the selected providers and puts their markers on the route.
+    /// `None` without a provider: the blackhole is local.
+    pub(crate) fn select(
+        upstreams: &[&crate::config::UpstreamConfig],
+        rule: &mut BlackholeRule,
+    ) -> Result<Option<Self>> {
+        if upstreams.is_empty() {
+            return Ok(None);
+        }
+        let mut providers = upstreams
+            .iter()
+            .map(|upstream| {
+                Ok(UpstreamProvider {
+                    name: upstream.name.clone(),
+                    marker: LargeCommunity::try_from(upstream.marker.clone())
+                        .map_err(|error| PrefixdError::Config(error.into()))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        providers.sort_by(|a, b| a.name.cmp(&b.name));
+        rule.large_communities
+            .extend(providers.iter().map(|provider| provider.marker.0));
+        // The order in which the speaker reports them.
+        rule.large_communities.sort_unstable();
+        Ok(Some(Self {
+            providers,
+            earlier_large_communities: Vec::new(),
+            withdrawn_not_established: Vec::new(),
+        }))
+    }
+
     /// The stored object. Anything else is an error, never a local row.
     pub(super) fn from_stored(value: serde_json::Value) -> std::result::Result<Self, String> {
         let stored: Self = serde_json::from_value(value).map_err(|error| error.to_string())?;

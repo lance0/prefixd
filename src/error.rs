@@ -50,6 +50,7 @@ pub enum ApiErrorCode {
     ValidationFailed,
     InvalidReason,
     MitigationNotActive,
+    UntestedProviderConfirmationRequired,
     MalformedJson,
     InvalidBody,
     RequestBodyTimeout,
@@ -92,6 +93,7 @@ pub enum ApiErrorCode {
     AutomationStateUnavailable,
     WithdrawalIncomplete,
     WithdrawalUnknown,
+    CreationUnknown,
     DuplicateEvent,
     Conflict,
     ConflictActiveMitigation,
@@ -170,6 +172,7 @@ impl ApiErrorCode {
         Self::ValidationFailed,
         Self::InvalidReason,
         Self::MitigationNotActive,
+        Self::UntestedProviderConfirmationRequired,
         Self::MalformedJson,
         Self::InvalidBody,
         Self::RequestBodyTimeout,
@@ -210,6 +213,7 @@ impl ApiErrorCode {
         Self::AutomationStateUnavailable,
         Self::WithdrawalIncomplete,
         Self::WithdrawalUnknown,
+        Self::CreationUnknown,
         Self::DuplicateEvent,
         Self::Conflict,
         Self::ConflictActiveMitigation,
@@ -353,6 +357,7 @@ impl ApiErrorCode {
             Self::ValidationFailed
             | Self::InvalidReason
             | Self::MitigationNotActive
+            | Self::UntestedProviderConfirmationRequired
             | Self::MalformedJson => StatusCode::BAD_REQUEST,
             Self::RequestBodyTimeout => StatusCode::REQUEST_TIMEOUT,
             Self::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -418,7 +423,8 @@ impl ApiErrorCode {
             | Self::AutomationChanged
             | Self::AutomationStateUnavailable
             | Self::WithdrawalIncomplete
-            | Self::WithdrawalUnknown => StatusCode::SERVICE_UNAVAILABLE,
+            | Self::WithdrawalUnknown
+            | Self::CreationUnknown => StatusCode::SERVICE_UNAVAILABLE,
             Self::DuplicateEvent
             | Self::Conflict
             | Self::ConflictActiveMitigation
@@ -703,6 +709,19 @@ pub enum PrefixdError {
     #[error("withdrawal commit outcome unknown")]
     WithdrawalCommitUnknown(#[source] sqlx::Error),
 
+    /// The COMMIT reply of a manual creation was lost: the mitigation may exist.
+    /// A detector's admission keeps the driver error, which its ban answers as
+    /// retryable.
+    #[error("creation commit outcome unknown")]
+    CreationCommitUnknown(#[source] sqlx::Error),
+
+    /// A manual blackhole selected providers without a test date for the
+    /// victim's address family and did not confirm exactly these (ADR 029).
+    #[error(
+        "confirm_untested_providers must list exactly the selected providers without a recorded test for this address family: {0:?}"
+    )]
+    UntestedProviders(Vec<String>),
+
     /// The COMMIT reply of this mitigation's extension was lost, so its expiry may
     /// have moved.
     #[error("extension commit outcome unknown for mitigation {0}")]
@@ -975,7 +994,8 @@ impl PrefixdError {
         match self {
             Self::Database(error)
             | Self::ReadStatementLimit(error)
-            | Self::SafelistCommitUnknown(error) => error
+            | Self::SafelistCommitUnknown(error)
+            | Self::CreationCommitUnknown(error) => error
                 .as_database_error()
                 .and_then(|error| error.code())
                 .map(Into::into),
@@ -996,6 +1016,10 @@ impl PrefixdError {
             | Self::DatabaseBudgetExceeded
             | Self::StorageUnavailable => {
                 "The database could not complete the request; check the current state before retrying."
+                    .to_string()
+            }
+            Self::CreationCommitUnknown(_) => {
+                "The database did not confirm the save, so the mitigation may exist and be active; look for it in the mitigations and the audit log before you retry."
                     .to_string()
             }
             _ => self.to_string(),
@@ -1072,6 +1096,8 @@ impl PrefixdError {
             | Self::InvalidStoredSafelist
             | Self::ExtensionCommitUnknown(_) => ApiErrorCode::StorageUnavailable,
             Self::WithdrawalCommitUnknown(_) => ApiErrorCode::WithdrawalUnknown,
+            Self::CreationCommitUnknown(_) => ApiErrorCode::CreationUnknown,
+            Self::UntestedProviders(_) => ApiErrorCode::UntestedProviderConfirmationRequired,
             Self::SafelistCommitUnknown(_) => ApiErrorCode::MutationOutcomeUnknown,
             Self::AutomationPaused => ApiErrorCode::AutomationPaused,
             Self::AutomationChanged => ApiErrorCode::AutomationChanged,
@@ -1387,6 +1413,10 @@ mod tests {
             let (name, status) = match code {
                 ApiErrorCode::ValidationFailed => ("validation_failed", StatusCode::BAD_REQUEST),
                 ApiErrorCode::InvalidReason => ("invalid_reason", StatusCode::BAD_REQUEST),
+                ApiErrorCode::UntestedProviderConfirmationRequired => (
+                    "untested_provider_confirmation_required",
+                    StatusCode::BAD_REQUEST,
+                ),
                 ApiErrorCode::MitigationNotActive => {
                     ("mitigation_not_active", StatusCode::BAD_REQUEST)
                 }
@@ -1474,6 +1504,9 @@ mod tests {
                 }
                 ApiErrorCode::WithdrawalUnknown => {
                     ("withdrawal_unknown", StatusCode::SERVICE_UNAVAILABLE)
+                }
+                ApiErrorCode::CreationUnknown => {
+                    ("creation_unknown", StatusCode::SERVICE_UNAVAILABLE)
                 }
                 ApiErrorCode::DuplicateEvent => ("duplicate_event", StatusCode::CONFLICT),
                 ApiErrorCode::Conflict => ("conflict", StatusCode::CONFLICT),
