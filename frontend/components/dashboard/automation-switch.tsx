@@ -172,7 +172,6 @@ export function useAutomationSwitch(health: HealthResponse | undefined) {
     if (!target) return false
     sentReason.current = reason
     setFailure(null)
-    setNote(null)
     setIsSending(true)
 
     try {

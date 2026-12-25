@@ -187,6 +187,12 @@ describe("a pause", () => {
     await send("Pause")
     await isClosed()
     expect(line()).toHaveTextContent("A report from before the pause may still add a rule. Check the active rules.")
+
+    controller.route("POST", RESUME, () => refusal(429, "rate_limited"))
+    await send("Resume")
+    fireEvent.click(screen.getByRole("button", { name: "Keep paused" }))
+    await isClosed()
+    expect(line()).toHaveTextContent("may still add a rule")
     expect(within(line()).getByRole("link", { name: "active rules" })).toHaveAttribute("href", "/mitigations")
     stored = active(6)
     await poll()
