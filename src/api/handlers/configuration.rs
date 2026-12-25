@@ -1106,8 +1106,17 @@ pub async fn update_correlation_config(
             return Ok(config_revision_refused("correlation", error));
         }
 
-        // Validate config
-        let errors = new_config.validate(&state.settings.ingest_authorization());
+        // Validate against both running settings and the prefixd.yaml on disk,
+        // as reload does, so a save cannot break the next restart.
+        let mut errors = new_config.validate(&state.settings.ingest_authorization());
+        let next = state.next_start_limits();
+        if let Ok(next_settings) = &next {
+            for error in new_config.ingest_errors(&next_settings.ingest_authorization()) {
+                if !errors.contains(&error) {
+                    errors.push(error);
+                }
+            }
+        }
         if !errors.is_empty() {
             return Ok(validation_failed(errors));
         }
@@ -1115,12 +1124,12 @@ pub async fn update_correlation_config(
         if let Err(error) = turn.ensure_request() {
             return Ok(AppError(error).into_response());
         }
+        let mut warnings = Vec::new();
         if new_config
             .sources
             .values()
             .any(|source| source.reports_end == Some(true))
         {
-            let next = state.next_start_limits();
             let ages = books.check_attack_ages(
                 &new_config,
                 (&books, &guard),
@@ -1130,9 +1139,10 @@ pub async fn update_correlation_config(
             if !ages.errors.is_empty() {
                 return Ok(validation_failed(ages.errors));
             }
-            for warning in ages.warnings.into_iter().chain(next.err()) {
-                tracing::warn!(%warning, "correlation playbook limits");
-            }
+            warnings.extend(ages.warnings);
+        }
+        if let Err(warning) = next {
+            warnings.push(warning);
         }
         drop(books);
         if let Err(error) = turn.ensure_request() {
@@ -1142,6 +1152,9 @@ pub async fn update_correlation_config(
         let loaded_at = *state.correlation_loaded_at.read().await;
         // A change since then can have opened attacks, also if it was undone.
         if ended == Some(loaded_at) || turned_on.is_empty() {
+            for warning in warnings {
+                tracing::warn!(%warning, "correlation playbook limits");
+            }
             break guard;
         }
         let off_at = state.clock.now();
