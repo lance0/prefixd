@@ -2593,6 +2593,10 @@ impl RepositoryTrait for Repository {
         let pop = terms.ends.pop.as_str();
         let (mut tx, now, selection) = loop {
             let mut tx = db.write_transaction(5000, 5000).await?;
+            // As in `linked_bans`: PostgreSQL prices the unban probe for every open
+            // attack, and compiling that plan twice can take longer than the unban
+            // may. This setting ends with the transaction.
+            sqlx::query("SET LOCAL jit = off").execute(&mut *tx).await?;
             Self::lock_unban_replay(
                 &mut tx,
                 pop,

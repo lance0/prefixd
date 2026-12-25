@@ -1413,10 +1413,10 @@ async fn force_parallel(connection: &mut sqlx::PgConnection) {
 }
 
 /// `prefixd_victim_inet` starts a subtransaction for its EXCEPTION block.
-/// PostgreSQL 16 cannot start one in a parallel worker; PostgreSQL 18 can.
-/// Marked PARALLEL RESTRICTED, the function stays in the leader on both, so a
-/// parallel query or index build cannot change its behavior. The catalog check
-/// pins that declaration.
+/// PostgreSQL 16 refuses one in every process of a parallel query; PostgreSQL 17
+/// and later allow it. Marked PARALLEL UNSAFE, the function never meets a parallel
+/// plan or index build on any version. The catalog check pins that declaration;
+/// the real lookups run in `scheduler::attacks::tests::parallel_plans`.
 #[tokio::test]
 async fn victim_inet_function_runs_under_forced_parallelism() {
     let fixture = start_postgres().await;
@@ -1453,16 +1453,71 @@ async fn victim_inet_function_runs_under_forced_parallelism() {
     .await
     .expect("rebuild the index with parallel workers allowed");
 
-    let parallel: String = sqlx::query_scalar(
+    assert_eq!(victim_inet_label(&setup).await, "u");
+}
+
+async fn victim_inet_label(pool: &PgPool) -> String {
+    sqlx::query_scalar(
         "SELECT proparallel::text FROM pg_proc WHERE proname = 'prefixd_victim_inet'",
     )
-    .fetch_one(&mut *connection)
+    .fetch_one(pool)
     .await
-    .unwrap();
-    assert_eq!(
-        parallel, "r",
-        "prefixd_victim_inet must stay PARALLEL RESTRICTED"
-    );
+    .unwrap()
+}
+
+/// Migration 042 relabels the function of an upgraded database, also after an
+/// operator did it by hand. It needs no table lock and keeps both indexes.
+#[tokio::test]
+async fn migration_042_relabels_the_address_function_and_locks_no_table() {
+    let fixture = start_postgres().await;
+    let setup = connect(&fixture).await;
+    prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("migrate a fresh database");
+    let indexes = async || -> Vec<(String, bool, i64)> {
+        sqlx::query_as(
+            "SELECT indexrelid::regclass::text, indisvalid,
+                    pg_relation_filenode(indexrelid)::bigint
+             FROM pg_index WHERE pg_get_indexdef(indexrelid) LIKE '%prefixd_victim_inet%'
+             ORDER BY 1",
+        )
+        .fetch_all(&setup)
+        .await
+        .unwrap()
+    };
+    let before = indexes().await;
+    assert_eq!(before.len(), 2, "{before:?}");
+
+    for by_hand in [false, true] {
+        // Back at 041, with the definition that migration 023 stored.
+        sqlx::raw_sql(VICTIM_MIGRATION)
+            .execute(&setup)
+            .await
+            .unwrap();
+        assert_eq!(victim_inet_label(&setup).await, "r");
+        if by_hand {
+            sqlx::raw_sql("ALTER FUNCTION prefixd_victim_inet(text) PARALLEL UNSAFE")
+                .execute(&setup)
+                .await
+                .expect("the workaround of the troubleshooting guide");
+        }
+        sqlx::raw_sql("DELETE FROM schema_migrations WHERE version = 42")
+            .execute(&setup)
+            .await
+            .unwrap();
+        // A migration that locks one of these tables gives up instead.
+        let mut busy = setup.begin().await.unwrap();
+        sqlx::raw_sql("LOCK TABLE events, mitigations IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *busy)
+            .await
+            .unwrap();
+        prefixd::db::init_postgres_pool(&fixture.url)
+            .await
+            .expect("migrate while both tables are locked");
+        busy.rollback().await.unwrap();
+        assert_eq!(victim_inet_label(&setup).await, "u", "by hand: {by_hand}");
+        assert_eq!(indexes().await, before, "by hand: {by_hand}");
+    }
 }
 
 /// The upgrade guide's pre-window build is the migration's own function and
