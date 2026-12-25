@@ -666,6 +666,14 @@ export interface ExportWarning {
   message: string
 }
 
+interface UnexportedRule extends ExportWarning {
+  mitigation_id: string
+  prefix: string
+  observed_at: string
+  /** This warning came from a previous pass, not the latest one. */
+  retained: boolean
+}
+
 export interface DispositionCounts {
   committed: number
   withheld: number
@@ -849,6 +857,8 @@ export interface Event {
   ingested_at: string
   victim_ip: string
   vector: string
+  /** The location whose controller received it. Locations that share a database list each other's reports. Null for old ones. */
+  pop: string | null
   /** An unban says that the attack is over; it is never an attack itself. */
   action: "ban" | "unban"
   protocol: number | null
@@ -1095,7 +1105,7 @@ export interface HealthResponse {
       counts: DispositionCounts
       errors: number
       no_local_route: number
-      unexported: ({ mitigation_id: string; prefix: string } & ExportWarning)[]
+      unexported: UnexportedRule[]
     }
     /** Present when the speaker reports exact-key FlowSpec export. */
     flowspec_exports?: {
@@ -1105,7 +1115,7 @@ export interface HealthResponse {
       counts: DispositionCounts
       errors: number
       no_local_route: number
-      unexported: ({ mitigation_id: string; prefix: string } & ExportWarning)[]
+      unexported: UnexportedRule[]
     }
   }
   /** Operations incident state; additive, absent from older controllers. */
@@ -1521,6 +1531,8 @@ export async function getMitigations(params?: {
   victim_ip?: string
   pop?: string
   acknowledged?: boolean
+  /** The newest first, or the next to expire first. */
+  sort?: "created_at" | "expires_at"
   limit?: number
   cursor?: string
   start?: string
@@ -1541,6 +1553,8 @@ export async function getMitigations(params?: {
   if (params?.pop) searchParams.set("pop", params.pop)
 
   if (params?.acknowledged !== undefined) searchParams.set("acknowledged", params.acknowledged.toString())
+
+  if (params?.sort) searchParams.set("sort", params.sort)
 
   if (params?.limit) searchParams.set("limit", params.limit.toString())
 
@@ -3156,6 +3170,8 @@ export interface IpHistoryEvent {
 // Alerting
 
 interface AlertingDestinationFields {
+  /** 0-based position in the saved list; sent back on PUT to keep redacted secrets. */
+  saved_index?: number
   webhook_url?: string
   webhook_url_env?: string | null
   channel?: string | null
@@ -3295,6 +3311,15 @@ export interface SignalGroup {
   corroboration_met: boolean
   /** Name of the playbook that matched the group's primary event, when one was recorded. */
   playbook_name?: string | null
+  /** Where the attack was reported. */
+  primary_dimensions?: PrimaryDimensions
+}
+
+export interface PrimaryDimensions {
+  customer_ids?: string[]
+  pops?: string[]
+  service_ids?: string[]
+  interfaces?: string[]
 }
 
 export interface SignalGroupEvent {

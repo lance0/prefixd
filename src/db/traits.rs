@@ -222,13 +222,18 @@ pub struct AuditListParams {
     pub target_type: Option<String>,
     /// Exact case-sensitive target identifier.
     pub target_id: Option<String>,
+    /// Exact case-sensitive `(target_type, target_id)` pairs; empty matches every target.
+    pub targets: Vec<(String, String)>,
 }
 
-/// Stable continuation position for public mitigation listings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MitigationCursor {
-    pub created_at: Timestamp,
-    pub mitigation_id: Uuid,
+/// Order of a public mitigation listing, with the ID as the unique tiebreaker.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MitigationSort {
+    /// Newest first.
+    #[default]
+    CreatedAt,
+    /// The next to expire first.
+    ExpiresAt,
 }
 
 /// Mitigation pagination uses a unique tiebreaker; other list endpoints retain their parameters.
@@ -239,7 +244,9 @@ pub struct MitigationListParams {
     /// Literal case-insensitive substring across target, vector, customer and ID.
     pub query: Option<String>,
     pub limit: u32,
-    pub cursor: Option<MitigationCursor>,
+    pub sort: MitigationSort,
+    /// A position in the order of `sort`.
+    pub cursor: Option<ListCursor>,
     pub start: Option<Timestamp>,
     pub end: Option<Timestamp>,
     /// Include rows matching the stored statuses or having a pending withdrawal
@@ -992,6 +999,9 @@ pub trait RepositoryTrait: Send + Sync {
     // IP history
     async fn list_events_by_ip(&self, ip: &str, limit: u32) -> Result<Vec<AttackEvent>>;
     async fn list_mitigations_by_ip(&self, ip: &str, limit: u32) -> Result<Vec<Mitigation>>;
+    /// Whether the history holds more than `count` rules. Does not decode the
+    /// others, so a corrupt row outside the limit cannot fail the ones inside.
+    async fn has_more_mitigations_by_ip(&self, ip: &str, count: u32) -> Result<bool>;
 
     // Operators
     async fn get_operator_by_username(&self, username: &str) -> Result<Option<Operator>>;

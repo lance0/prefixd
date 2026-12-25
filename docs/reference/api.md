@@ -507,8 +507,8 @@ An unban drops these bad values because none of them selects the rules it
 withdraws. Its `vector` does, so that still counts. A value of the wrong JSON
 type, such as `"bps": "high"`, is different: the body can't be decoded, so
 `/v1/events`, the batch item and the FastNetMon adapter refuse an unban too.
-Generic webhook mappings instead drop a bad time, size, confidence or port list
-from an unban. PostgreSQL can't store NUL and can't index a very long event ID,
+Generic webhook mappings instead drop a bad or several-match time, size,
+confidence or port list from an unban. PostgreSQL can't store NUL and can't index a very long event ID,
 so a resend would fail the same way. A batch, Alertmanager or generic webhook
 request refuses only the bad item, with code `validation_failed`, and keeps its
 usual status. An adapter's event ID comes from the
@@ -656,7 +656,11 @@ For a detector ban whose selected playbook step is an explicit destination
 action (`discard` or `police`, not a multi-rule `rules` step), destination
 ports are selected and split across rules:
 
-1. Remove port 0 from `top_dst_ports` before any other step. Port 0 was
+1. For `icmp_flood`, drop every reported port. ICMP has no ports, and a rule
+   with one matches nothing. The event then behaves like one without ports: the
+   rule matches the protocol only, and a playbook with `require_top_ports: true`
+   isn't selected. For other vectors, remove port 0 from `top_dst_ports` before
+   any other step. Port 0 was
    reported (fragments or unknown ports), not a destination port. It uses no
    slot, is not filtered or reported as disallowed, and never appears in a
    rule. A report containing only 0 behaves like a report with no reported
@@ -835,7 +839,11 @@ For UDP/TCP events without destination ports, a police playbook produces a
 protocol-only match. Service `allowed_ports` never supplies missing attack
 ports. A UDP/TCP detector discard without destination ports is refused with
 `422` and guardrail reason `DestinationPortsRequired`, including a detector
-request that would extend an existing protocol-only discard. Explicit
+request that would extend an existing protocol-only discard. An `unknown` ban
+without destination ports is refused the same way when it would extend an
+operator's discard of all traffic to the victim; that rule keeps its deadline.
+A playbook with a `discard` step for `unknown` still creates such a rule from a
+portless ban, and later bans extend the rule it created. Explicit
 multi-rule matches retain their own selectors. See
 [allowed ports](configuration.md#allowed-ports) for collateral effects and
 the explicit-port intersection.
@@ -1449,6 +1457,7 @@ also retains loaded rows for the app lifetime. Large-history memory and
       "source": "fastnetmon",
       "event_timestamp": "2026-01-18T10:29:58Z",
       "ingested_at": "2026-01-18T10:30:00Z",
+      "pop": "iad1",
       "victim_ip": "203.0.113.10",
       "vector": "udp_flood",
       "protocol": 17,
@@ -1483,6 +1492,10 @@ also retains loaded rows for the app lifetime. Large-history memory and
   "has_more": false
 }
 ```
+
+`pop` is the POP whose controller received the event. POPs that share a database
+list each other's events. It is `null` for events stored before prefixd recorded
+it.
 
 `top_dst_ports_json` is the list as the detector sent it, in its order and with
 any repeats; `"[]"` means no ports were reported.
@@ -1608,6 +1621,7 @@ unchanged; only this detail adds `automatic_stop_at` and optional
   "source": "fastnetmon",
   "event_timestamp": "2026-01-18T10:29:58Z",
   "ingested_at": "2026-01-18T10:30:00Z",
+  "pop": "iad1",
   "victim_ip": "203.0.113.10",
   "vector": "udp_flood",
   "protocol": 17,
@@ -1964,7 +1978,8 @@ Authorization: Bearer <token>
 | `pop` | string | Exact case-sensitive POP identifier; omitted or literal `all` lists every POP |
 | `acknowledged` | boolean | Filter by acknowledged status (`true`/`false`) |
 | `limit` | integer | Max results (default 100, max 1000) |
-| `cursor` | string | Opaque `m1` continuation from the previous `next_cursor` (maximum 128 bytes) |
+| `sort` | string | `created_at` (default) lists the newest first, `expires_at` the next to expire first. Any other value returns `400` |
+| `cursor` | string | Opaque `m1` (`sort=created_at`) or `mx1` (`sort=expires_at`) continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
 | `end` | string | RFC3339 end (exclusive); see [list filters](#list-filters) |
 
@@ -1981,8 +1996,16 @@ NUL return `400`. Omission and literal `all` both preserve the global listing sc
 
 Pages use descending `(created_at, mitigation_id)` order, so equal creation timestamps
 remain complete across page boundaries. Copy `next_cursor` unchanged and keep the
-same filters while paging; omit `cursor` to start a fresh listing. The cursor is
+same filters and `sort` while paging; omit `cursor` to start a fresh listing. The cursor is
 opaque: clients must not construct or interpret its contents.
+
+`sort=expires_at` uses ascending `(expires_at, mitigation_id)` order, so rules past
+their expiry come first. Combine it with live statuses, such as
+`status=active,escalated,withdrawing`: ended rules keep their old `expires_at` and
+would fill the first pages. An extension or a deferred unban changes `expires_at`,
+so a rule that changes between two pages can appear twice or be missed. Read the
+first page again for the current order. A cursor from one order returns `400` with
+the other.
 
 Malformed, oversized and superseded timestamp-only mitigation cursors return
 `400` with a JSON `error`; restart from the first page to obtain a current cursor.
@@ -1991,9 +2014,9 @@ A persisted row that cannot be decoded fails the entire page with `500`, includi
 a corrupt lookahead row; it is never silently omitted or reported as end of history.
 
 `count` is this page's row count, not a global total. The dashboard loads the
-newest rows in this order, sends search and filters to the server, and adds older
-rows to the same list on demand, up to the newest 1,000. It says when there are
-older ones.
+first rows of the chosen order, sends search, filters and order to the server, and
+adds the following rows to the same list on demand, up to the first 1,000. It says
+when there are more.
 
 `withdrawal_pending` has three states. It is absent from responses that did not
 read the withdrawal ledger, including mitigation create, extend and withdraw
@@ -2037,14 +2060,15 @@ POP choices come from `/v1/pops`. Empty choices and the reserved lowercase POP
 identifier `all` are omitted; the API treats `pop=all` as the global listing scope.
 An identifier named `All` remains an exact filter. Search can still find historical
 customer IDs.
-Selection and select-all apply to the loaded rows, up to the 100 targets that one
-request takes. The bulk action reads
-`Withdraw selected (N)`, and its confirmation lists the selected targets with
-their scope, action and expiry from the snapshot taken when it opened. A
-background refresh does not rewrite that snapshot; a row whose target ended or
-changed is marked on that row. Results name the targets and show each failure's
-reason. The target list scrolls by keyboard while the count and confirm action
-stay visible.
+Selection and select-all apply to the loaded rows, up to the 100 targets that
+one request takes. The bulk action reads `Withdraw selected (N)`, and its
+confirmation lists the selected targets with their scope, action and expiry from
+the snapshot taken when it opened. A background refresh does not rewrite that
+snapshot; a row whose target ended or changed is marked on that row. When a
+filter, the search or the order changes, the selection is cleared and the
+confirmation closes. After a request was sent it stays open for the results and
+the retry. Results name the targets and show each failure's reason. The target
+list scrolls by keyboard while the count and confirm action stay visible.
 
 `Retry failed (N)` resends only failed targets. `Retry unknown (N)` resends
 targets whose outcome is unknown. A missing response affects only the targets
@@ -2333,7 +2357,7 @@ no source, customer, service or size matcher, and posts no event, so the rule is
 | `reason` | string | yes | Reason for the mitigation |
 | `victim_ip` | string | yes | Bare IPv4/IPv6 address or aligned destination CIDR for discard/police; default bounds allow only `/32` and `/128`. Blackholes require a bare host IP |
 | `protocol` | string | conditional | Required for `"discard"` and `"police"`: `"udp"`, `"tcp"`, `"icmp"` (IPv4 protocol 1), `"icmpv6"` (IPv6 protocol 58), or `"any"`; `""` also selects any protocol. Omit for `"blackhole"` |
-| `dst_ports` | array | no | Destination ports (default `[]`). prefixd sorts them and removes repeats before preview and creation. More than `guardrails.max_ports` distinct ports (default 5) are refused with 422; manual rules are not split. |
+| `dst_ports` | array | no | Destination ports (default `[]`). prefixd sorts them and removes repeats before preview and creation. More than `guardrails.max_ports` distinct ports (default 5) are refused with 422; manual rules are not split. Refused with 400 for `"icmp"` and `"icmpv6"`, which have no ports. |
 | `src_prefix` | string | no | Same-family source CIDR; requires `guardrails.allow_src_prefix_match`. Host bits are cleared. Discard, police and VPN `mark`; refused for `blackhole`; see [source-prefix matches](#source-prefix-matches) |
 | `src_ports` | array | no | UDP source ports (default `[]`, which means not matched). Discard, police and VPN `mark`; refused for `blackhole`; see [amplification matches](#amplification-matches) |
 | `fragment` | string | no | `"non_first"` matches non-first IP fragments. Discard, police and VPN `mark`; refused for `blackhole` |
@@ -2362,8 +2386,8 @@ bytes/second. Zero, missing rates and values such as 16,777,217 bits/second or
 is saved or the speaker is called. Discard requests must not carry a rate.
 
 ICMP selectors must match the victim's address family: use `"icmp"` for IPv4
-and `"icmpv6"` for IPv6. A mismatch returns `400` before intent is saved or the
-speaker is called. For example, an IPv6 ICMP discard request is:
+and `"icmpv6"` for IPv6. A mismatch, or either one with `dst_ports`, returns
+`400` before intent is saved or the speaker is called. For example, an IPv6 ICMP discard request is:
 
 ```json
 {
@@ -2889,15 +2913,15 @@ reads the controller's snapshot and never calls the speaker.
 |-------|---------|
 | `status` | `observed` (read to the last page), `no_local_route` (the speaker holds no local route at the key), `error` (the read failed or was partial: current export unknown), `unsupported` (GoBGP) or `not_observed` (no pass has read it yet) |
 | `historical` | `true` when retained evidence predates the controller's last loss of ownership, including after ownership returns. Only a fresh complete read makes that route current again; this is independent of `status` |
-| `observed_at` | Controller time of the read. Historical rows retain their original observation time even if a later refresh fails; `error` reports that new failure |
+| `observed_at` | Controller time of the last successful export read for this rule, or `null` until one succeeds. Never the time of a failed attempt. |
 | `peers` | One row per Established peer. `disposition` is `committed` (in that peer's Adj-RIB-Out, not proof of receipt, installation or enforcement), `withheld` or `pending`; `reason` and `explain_code` are rustbgpd's bounded codes and `detail` its unstable text |
-| `not_established_peers` | Configured peers without an Established session, which were sent nothing. Addressed membership comes from the complete export walk even when the separate session read fails; `state` is a nullable FSM state enriched from a matching non-Established session. A successful session read also supplies unbound `interface:*` neighbors absent from the export roster. Failed export reads and absent local routes use the separate session snapshot when available; `null` means membership was not observed |
-| `counts` | Current peer rows by disposition; zero on a failed FlowSpec refresh even if prior peer rows are retained |
-| `warning` | Present when an observed route is committed to no Established peer: a bounded `reason` (`no_established_peer`, `export_policy`, `family_suppressed`, `family_not_negotiated`, `not_selected`, `outbound_prefix_limit`, `exact_export_rejected`, `export_rule`, `pending`, `selection_deferred`, `mixed` or `other`) and a `message`. `export_policy` means a speaker export policy denied the route. `selection_deferred` means every Established peer is pending because the speaker holds the route from selection after its restart; prefixd's own blackholes and FlowSpec rules bypass that hold on supported rustbgpd releases, so the reason is not expected for them; other or mixed pending reasons are `pending`. With `status` `error`, it is the last complete read's warning, kept so a transient read error does not clear degraded health |
+| `not_established_peers` | Configured peers without an Established session, which were sent nothing. Addressed membership comes from the complete export walk even when the separate session read fails; `state` is a nullable FSM state enriched from a matching non-Established session. A successful session read also supplies unbound `interface:*` neighbors absent from the export roster. Absent local routes use the separate session snapshot when available; `null` means membership was not observed |
+| `counts` | Current peer rows by disposition; zero on a failed refresh unless displaying historical counts |
+| `warning` | Present when an observed route is committed to no Established peer: a bounded `reason` (`no_established_peer`, `export_policy`, `family_suppressed`, `family_not_negotiated`, `not_selected`, `outbound_prefix_limit`, `exact_export_rejected`, `export_rule`, `pending`, `selection_deferred`, `mixed` or `other`) and a `message`. `export_policy` means a speaker export policy denied the route. `selection_deferred` means every Established peer is pending because the speaker holds the route from selection after its restart; prefixd's own blackholes and FlowSpec rules bypass that hold on supported rustbgpd releases, so the reason is not expected for them; other or mixed pending reasons are `pending`. With `status` `error`, it is the last complete read's warning, not current export |
 | `error` | The read error when `status` is `error` |
 
-An ordinary failed blackhole read has no peer rows; a failed FlowSpec refresh
-keeps prior complete rows and their timestamp with zero current counts. If a
+For both blackholes and FlowSpec, a failed refresh keeps the last successful
+read's peer rows, session observations, warning and timestamp. If a
 refresh after loss of controller ownership fails, either kind retains the
 historical peer rows, counts,
 session observations and original timestamp with `historical: true` and
@@ -3286,7 +3310,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 ```
 
-Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Each alert in the `alerts[]` array is processed independently.
+Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Any other version, including the `"1"` of Grafana's webhook contact point, is refused with `400`. Each alert in the `alerts[]` array is processed independently.
 
 **Request:**
 
@@ -3324,8 +3348,8 @@ Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting
 
 | AttackEventInput field | Alertmanager source | Fallback |
 |---|---|---|
-| `vector` | `labels.vector` | `labels.alertname` |
-| `victim_ip` | `labels.victim_ip` | `labels.instance` (port stripped) |
+| `vector` | `labels.vector` | Required; `labels.alertname` is not read |
+| `victim_ip` | `labels.victim_ip` | Required; `labels.instance` and annotations are not read |
 | `bps` | `annotations.bps` (parsed as i64) | None |
 | `pps` | `annotations.pps` (parsed as i64) | None |
 | `top_src_ports` | `annotations.top_src_ports`, comma-separated ports such as `"123, 11211"`; read for firing alerts only | None |
@@ -3334,6 +3358,12 @@ Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting
 | `timestamp` | `alerts[].startsAt`, parsed as RFC3339 | Required |
 | `event_id` (dedup) | `alerts[].fingerprint` plus canonical UTC `startsAt` with nanosecond precision | Both required |
 | `source` | hardcoded `"alertmanager"` | — |
+
+Only `labels.victim_ip` and `labels.vector` make a firing attack report. A
+firing alert without either label fails as its own result with
+`status: "error"`, `code: "validation_failed"`, and a message naming the
+missing label. It creates no event or rule, does not affect other alerts in the
+batch, and leaves the response at HTTP 200, so Alertmanager does not resend it.
 
 `annotations.bps` and `annotations.pps` must be plain integers. Any other value,
 such as `5G`, `1.5e9` or `100.0`, counts as missing, so the event never reaches a
@@ -3348,9 +3378,14 @@ fingerprints and missing or invalid `startsAt` values fail that alert with
 
 A resolved notification selects only live mitigations owned by `alertmanager`
 for its victim and vector whose last creating or extending event is that
-firing. A later firing or another source's extension supersedes it, so a delayed
-resolve cannot withdraw the extended rule. With `reports_end` on for
-`alertmanager`, a resolve also decides on the other rules of its firing: see
+firing. It finds the firing by `fingerprint` and `startsAt`. A resolve that
+carries neither `labels.victim_ip` nor `labels.vector` reads the missing values
+from that stored firing, so a mitigation opened by an earlier release from
+`labels.instance` or `labels.alertname` still ends. A resolve with missing
+labels and no stored firing fails with `validation_failed`. A later firing or
+another source's extension supersedes the firing, so a delayed resolve cannot
+withdraw the extended rule. With `reports_end` on for `alertmanager`, a resolve
+also decides on the other rules of its firing: see
 [other open attacks](#ingest-attack-event). A resolve without a matching firing
 selects nothing. Retries reuse the resolve's original target set, including
 when that set was empty.
@@ -3408,7 +3443,7 @@ produces `503`.
 
 | Status | Reason |
 |--------|--------|
-| 400 | Malformed payload (invalid JSON, wrong version, empty alerts) |
+| 400 | Malformed payload (invalid JSON, version other than `"4"` or `"1"`, empty alerts) |
 | 401 | Authentication required |
 | 403 | The credential is not bound to `alertmanager` |
 | 503 | At least one item needs a retry, for example a pending withdrawal or unavailable storage. The body lists every alert. `internal_error` alone leaves the response at `200` |
@@ -3417,7 +3452,8 @@ produces `503`.
 
 **Alertmanager Configuration Snippet:**
 
-To point Alertmanager at prefixd, add a webhook receiver to your `alertmanager.yml`:
+To point Alertmanager at prefixd, add a webhook receiver and an attack alert
+route to your `alertmanager.yml`:
 
 ```yaml
 receivers:
@@ -3431,7 +3467,23 @@ receivers:
             # readable by the Alertmanager user only (owned by it, mode 0400)
             credentials_file: /etc/alertmanager/prefixd-token
         send_resolved: true
+
+# Merge into the existing route tree and put it before broader routes. An alert
+# that matches goes only here; add `continue: true` to notify others as well.
+route:
+  routes:
+    - matchers:
+        - prefixd_attack="true"
+      receiver: 'prefixd'
+      group_by: ['victim_ip', 'vector']
+      group_wait: 1s
+      group_interval: 15s
 ```
+
+Attack alert rules set the `prefixd_attack: "true"`, `victim_ip` and `vector`
+labels; the route selects that label rather than `severity`, and the
+short waits and grouping keep Alertmanager's defaults from holding back a
+second victim's alert for up to five minutes.
 
 ### FastNetMon Webhook
 
@@ -3491,7 +3543,7 @@ Accepts FastNetMon's native JSON notify payload. Extracts attack vector from tra
 | `hostgroup_networks` | array of strings | total-hostgroup ban | Exactly one CIDR prefix, the prefix event's destination; not read on unban |
 | `hostgroup_name`, `parent_hostgroup_name` | string | no | Kept in `raw_details` |
 | `attack_details` | object | no; total-hostgroup alerts need it | Traffic metrics and classification (see below) |
-| `packet_dump_detailed` | array | no | Sampled packets as FastNetMon serializes them. prefixd reads `protocol`, `source_port` and `packets` of each entry and ignores entries it cannot read |
+| `packet_dump_detailed` | array | no | Sampled packets as FastNetMon serializes them. prefixd reads `protocol`, `destination_ip`, `source_port` and `packets` of each entry and ignores entries it cannot read |
 
 **Attack Details Fields:**
 
@@ -3543,13 +3595,23 @@ The attack vector is automatically classified from the traffic breakdown in `att
 
 - **UDP dominant** → `udp_flood`, or `udp_amplification` when sampled packets
   show reflector source ports (below)
-- **SYN TCP dominant** (more than 60% of TCP PPS, compared exactly) → `syn_flood`
+- **SYN TCP dominant** (more than 60% of TCP PPS, compared exactly, and above
+  UDP and ICMP) → `syn_flood`
 - **ICMP dominant** → `icmp_flood`
 - **Other TCP** → `ack_flood`
 - **No details** → `unknown`
+- **Most incoming traffic is something else**, such as GRE or ESP, which
+  FastNetMon counts only in the total → `unknown`. The protocol above needs at
+  least half of `total_incoming_pps`. UDP is also `unknown` when more than half
+  of `total_incoming_traffic_bits` is outside TCP, UDP and ICMP. TCP is also
+  `unknown` when SYN has less than half of `total_incoming_pps` and TCP's shares
+  of the two totals add up to less than 100%. A missing or zero total is not
+  compared, and an outgoing attack keeps its vector. See the
+  [FastNetMon guide](../how-to/detectors/fastnetmon.md#when-the-vector-is-unknown).
 
 For a UDP-dominant attack, prefixd sums the UDP entries of
-`packet_dump_detailed` per `source_port`, weighted by `packets`. Each
+`packet_dump_detailed` per `source_port`, weighted by `packets`. For an incoming
+attack it counts only entries whose `destination_ip` is the victim. Each
 [reflector-port library](configuration.md#amplification) port whose share of
 sampled UDP packets is at least `amplification.min_src_port_share` (default
 0.2) is kept, ranked by share. If any port is kept, the event is
@@ -3606,7 +3668,7 @@ for the vector rule and setup.
 
 **FastNetMon Configuration Snippet:**
 
-To configure FastNetMon Community to use prefixd, set the notify script in `/etc/fastnetmon.conf`:
+To configure FastNetMon Community to use prefixd, set the notify script in `/etc/fastnetmon.conf` (this replaces any existing `notify_script_path`; see the FastNetMon guide below for a wrapper that runs both):
 
 ```
 notify_script_path = /opt/prefixd/scripts/prefixd-fastnetmon.sh
@@ -3649,11 +3711,26 @@ credential, so `Authorization` is ignored, and audit rows name
 `webhook:<adapter>`. `auth.secret_env` must name a `PREFIXD_WEBHOOK_` variable
 holding at least 32 bytes.
 
+Every `fields.*` JSONPath must select at most one value. A missing path keeps
+the field's default: `ban` for action, receipt time for timestamp, absent
+rates, confidence, source ID and ports, and `unknown` or `default_vector` for
+vector. A `null` value keeps that default for action, vector, rates,
+confidence, source ID and ports; `victim_ip` is required, so a missing or null
+`victim_ip` is refused, and a null `timestamp` refuses a ban and becomes the
+receipt time for an unban. Selecting several values rejects that event with a
+`validation_failed` mapping error naming the field. Each path of a `computed`
+transform follows the same rule. An unban still reaches its rules when
+`timestamp`, `bps`, `pps`, `confidence`, `top_dst_ports` or `top_src_ports`
+selects several values or a bad value: those fields are dropped. Several
+matches on `action`, `vector`, `victim_ip` or `source_id` refuse the event
+instead of guessing a rule selector.
+
 An adapter named in `blackhole.detector_sources` or
 `guardrails.detector_prefix_sources` refuses a payload with `400` before
 admission when any ban in it has no event ID, because `fields.source_id` is
-absent, null, the wrong type or ambiguous in the body: a signed body has no
-nonce, and only the event ID makes a replay a duplicate. An HMAC adapter
+absent, null or the wrong type: a signed body has no
+nonce, and only the event ID makes a replay a duplicate. Several matches on
+`fields.source_id` are a per-item mapping error. An HMAC adapter
 refuses an unban with no event ID as that item's `error`, counted in `failed`,
 and processes the rest of the payload, so every unban it runs has an ID a
 replay reuses its original targets by. An unban reports
@@ -3961,8 +4038,10 @@ uses only the receiving controller's inventory. Check other POPs before
 adding an entry, even when this controller does not ask for confirmation.
 
 An IPv4-mapped prefix (`::ffff:203.0.113.10/128`) returns `400` naming the
-IPv4 form, because it would never protect the IPv4 host. A NUL in `prefix` or
-`reason` returns `400 validation_failed` naming that field.
+IPv4 form, because it would never protect the IPv4 host. An IPv6 prefix length
+with a leading zero (`2001:db8::/032`) returns `400`, because PostgreSQL cannot
+parse it as `inet` and one stored row would fail every safelist overlap check. A
+NUL in `prefix` or `reason` returns `400 validation_failed` naming that field.
 
 Adding an entry also withdraws every live blackhole and non-host FlowSpec rule
 on this POP whose destination overlaps the prefix in either direction, under
@@ -4056,7 +4135,9 @@ Authorization: Bearer <token>
 
 `prefix` is the stored CIDR, e.g. `8.9.8.9/32`. Both a percent-encoded separator
 (`/v1/safelist/8.9.8.9%2F32`) and a literal slash (`/v1/safelist/8.9.8.9/32`)
-are accepted, so proxies that decode `%2F` work too.
+are accepted, so proxies that decode `%2F` work too. Delete compares the exact
+stored text, so a row stored by an earlier release with a spelling the API now
+refuses, such as `2001:db8::/032`, is still removable by that spelling.
 
 **Response (204 No Content)**
 
@@ -4910,6 +4991,8 @@ added for an empty list. Older controllers omit the list.
   pending export, changed sessions, historical evidence and observations
   older than two reconciliation intervals cannot pass. A reconciliation
   budget cutoff is `unobserved` (`export_budget_exhausted`).
+  On `read_failed` or `export_budget_exhausted`, `observed_at` is the last
+  successful export read for that rule, or `null` if none succeeded.
 
 Reads run concurrently, without a routing write or lease renewal. Each has
 three seconds (two for daemon health). Its own timeout fails the read;
@@ -5144,6 +5227,7 @@ credentials or URLs. Stable codes:
 | `daemon_observation_failed` | The speaker daemon metadata read failed; see `speaker.daemon`. |
 | `daemon_not_ready` | The observed daemon reported `ready: false`; see `speaker.daemon.ready`. |
 | `blackhole_export_historical` | Blackhole export evidence is historical or stale because a listed peer left Established after it was read. |
+| `blackhole_export_error` | A blackhole export read failed or was incomplete; see `speaker.blackhole_exports.errors`. |
 | `blackhole_export_unexported` | An active blackhole is committed to no Established peer; see `speaker.blackhole_exports.unexported`. |
 | `flowspec_export_historical` | FlowSpec export evidence is historical or stale because a listed peer left Established after it was read. |
 | `flowspec_export_error` | A FlowSpec export read failed or was incomplete; see `speaker.flowspec_exports.errors`. |
@@ -5400,33 +5484,47 @@ held and in dry-run. Health performs no rule inventory probe.
 `blackhole_exports` is present when `blackhole_export` is true (rustbgpd). It
 summarizes the last reconciliation pass's
 [export evidence](speaker-backends.md#export-evidence) for active enforced
-blackholes, read from the controller's snapshot: `observed_at` (null before the
-first pass), `blackholes`, peer `counts` by disposition, `errors` (reads that
-failed, so export is unknown), `no_local_route`, and `unexported`. Each
-`unexported` entry is an observed blackhole committed to no Established peer,
-with `mitigation_id`, `prefix`, a bounded `reason` and a `message`; any entry
-makes `status` `degraded`, including `selection_deferred`, which supported
-rustbgpd releases no longer apply to prefixd's blackholes after a restart. A committed disposition is the peer's Adj-RIB-Out,
-not router receipt or enforcement.
+blackholes: `blackholes`, peer `counts` by disposition, `errors` (reads that
+failed, so export is unknown), `no_local_route`, `observed_at` and `unexported`.
+A committed disposition records the peer's Adj-RIB-Out, not router receipt or
+enforcement.
 
 `flowspec_exports` is present when `flowspec_export` is true (rustbgpd). It uses
 the same fields, with `rules` instead of `blackholes`, for exact-key export of
 active FlowSpec rules, excluding those recorded as dry-run or already expired.
 An untagged legacy admission mode remains unknown.
-Failed reads retain the last complete peer rows and their timestamp;
-`status: error` on mitigation detail means current export is unknown, and its
-current disposition counts are zero. Historical evidence, read errors,
-`no_local_route` or an unexported rule makes health `degraded`. If the candidate
-inventory cannot be read, `rules` retains its last known count and `errors`
-counts all retained rules, or one inventory-level failure before any keys are
-known. This is an unknown set, never a successful empty inventory; detail returns
-`error` with safe text and retains prior complete rows and their timestamp.
 
-`historical` is true if any retained export evidence predates the controller's
-last loss of ownership. The top-level status remains `standby` while ownership
-is absent; after ownership returns, historical evidence makes it `degraded`
-until a fresh complete observation replaces each retained route. Historical
-counts and warnings describe the retained observation, not current export.
+For both kinds, summary `observed_at` is the time of the last pass with at
+least one successful export read, including `no_local_route`. It starts at
+`null` and keeps the ownership tenure it was read in. While there are rules, it
+stays historical across ownership loss until a read succeeds in the new tenure.
+Neither an empty
+candidate set nor a pass where every read failed advances it. A known candidate
+set drops rules that have ended. If the set cannot be read, the controller
+keeps the last known set and counts every retained rule as an error, or one
+inventory error when there are no known keys.
+
+Each `unexported` entry gives `mitigation_id`, `prefix`, a bounded `reason`,
+a `message` and the `observed_at` of the read that found no committed peer.
+Check `retained` on **each entry**: `false` means the rule was read in the
+current ownership tenure with no active inventory failure and no change to its
+listed Established peers; `true` means the warning is from an earlier read
+because the rule's own read failed, its tenure ended, the candidate inventory
+failed in this tenure, or a listed peer changed state or restarted.
+`*_export_unexported` depends only on fresh (`retained: false`) warnings, and
+`flowspec_export_no_local_route` counts only fresh missing local routes, even
+when another rule or an earlier `observed_at` makes the summary `historical:
+true`. A partial pass can report fresh warnings alongside `*_export_error` or
+`*_export_historical`. If every read failed or is retained, only the error or
+historical reason applies. Each condition degrades health.
+
+`historical` is true if `observed_at` or any retained route predates the
+controller's last loss of ownership, or if any rule's listed Established peer
+changed after it was read. It is false when there is no rule to read. The top-level status remains `standby` while
+ownership is absent; after ownership returns, historical evidence makes it
+`degraded` until a fresh complete observation replaces each retained route and
+updates `observed_at`. Historical counts and warnings describe the retained
+observation, not current export.
 
 Export freshness is judged against the same fresh peer read when it succeeds.
 Evidence is stale when a peer listed as Established in the retained evidence is
@@ -5968,11 +6066,13 @@ Returns configured alert destinations with secrets redacted.
 {
   "destinations": [
     {
+      "saved_index": 0,
       "type": "slack",
       "webhook_url": "***",
       "channel": "#ddos-alerts"
     },
     {
+      "saved_index": 1,
       "type": "pagerduty",
       "routing_key": "***",
       "routing_key_env": "PAGERDUTY_ROUTING_KEY",
@@ -5986,12 +6086,16 @@ Returns configured alert destinations with secrets redacted.
 }
 ```
 
-A secret read from the environment keeps its `***` value and adds the
-variable name in its `*_env` key, such as `routing_key_env`. Variable names are
-not secret; their values are never returned. See
+Each destination carries `saved_index`, its 0-based position in the saved list
+at that `revision` (the same position `POST /v1/config/alerting/test` reports
+in `index`). `saved_index` is an API-only field: it is never written to
+`alerting.yaml` and is refused if present in `alerting.yaml` or inline
+`alerting` in `prefixd.yaml`. A secret read from the environment keeps its `***`
+value and adds the variable name in its `*_env` key, such as `routing_key_env`.
+Variable names are not secret; their values are never returned. See
 [alert destination secrets](configuration.md#alert-destination-secrets).
 
-**Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. See ADR 017.
+**Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. Alert deliveries follow no redirects; a 3xx response fails the delivery. Set each destination to its final URL. See ADR 017.
 
 **Operational incidents:** `operations` is a per-destination boolean, default `false`, returned only when `true`. A destination with `operations: true` receives `operations.degraded` and `operations.recovered`; filters never select them. Startup, reload and `PUT /v1/config/alerting` reject either name in the global or a destination's `events` list with `400` and `validation_failed` and `details.errors`, each error naming the key path and telling the operator to set `operations: true` instead. The editor's `PUT` keeps the flag as sent. See [operational incidents](../how-to/alerting.md#send-operational-incidents).
 
@@ -6025,7 +6129,12 @@ serialized result over 4 MiB returns `400 validation_failed`. The revision
 covers the file bytes including real secrets, so a GET response's redacted JSON
 is not hashed; never derive a revision from it.
 
-**Secret merge:** If a secret field (e.g. `webhook_url`, `bot_token`, `routing_key`, `api_key`, `secret`) equals `"***"`, the server carries forward the real secret from the matching existing destination. New destinations must provide actual secrets. A destination may keep an existing `*_env` key, with `"***"` beside it, only when its type, variable name and `events_url`, `url`, `chat_id` or `region` match a running destination. A new or changed `*_env` key returns 400 before any variable is read; set `*_env` keys in `alerting.yaml` on the controller host. Setting both a literal secret and its `*_env` key is rejected. Inherited `"***"` secrets come only from destinations with inline secrets. A generic destination's redacted `url`, `secret` and header values all come from one uniquely matching running generic destination, matched by `url_env`, by `url`, or, when the URL is also redacted, by being the only inline-URL generic destination. An unresolved or ambiguous match returns 400, so `"***"` is never saved.
+**Secret merge:** If a secret field (e.g. `webhook_url`, `bot_token`, `routing_key`, `api_key`, `url`, `secret`) or a generic header value equals `"***"`, the server carries forward the real secret solely from `saved_index`, the destination's 0-based position in the saved list pinned by `revision`. Nothing is guessed by channel, region, URL or uniqueness. A client that reads `GET /v1/config/alerting`, edits the returned objects and sends them back in `PUT` keeps working because `GET` populates `saved_index` on every entry. New destinations omit `saved_index` and must provide literal secrets.
+
+- Each `saved_index` must be in range, have the same destination `type`, and be used at most once across the request. Omitting `saved_index` on a `"***"` secret, passing an out-of-range or mismatched index, or reusing one `saved_index` twice returns `400` naming the destination (`destination[i] (<type>)`) and telling the operator to enter the secret again.
+- A saved secret is never redirected to a new target: changing `chat_id` (Telegram), `events_url` (PagerDuty), `region` (OpsGenie) or `url` (Generic) while keeping a `"***"` secret or header returns `400` naming that destination. Only Slack's legacy `channel` field may change with a kept secret.
+- A destination may keep an existing `*_env` key (with `"***"` beside it) only when its `saved_index` points to the same unused saved destination and its type, variable name and `events_url`, `url`, `chat_id` or `region` are unchanged. A new, duplicated, repositioned-without-`saved_index` or retargeted `*_env` key returns `400` before any variable is read; set `*_env` keys in `alerting.yaml` on the controller host. Setting both a literal secret and its `*_env` key is rejected. Inherited `"***"` secrets come only from destinations with inline secrets.
+- `saved_index` is never written to `alerting.yaml` and is refused by startup, `prefixd --check` and reload if placed in a configuration file.
 
 **Validation rules:**
 - Slack/Discord/Teams: `webhook_url` required, max 1024 UTF-8 bytes, must be valid `https://` URL
@@ -6062,7 +6171,11 @@ from 0; clients key results by it rather than by array position. Requires admin
 role. PagerDuty and Opsgenie incidents the test opens are resolved or closed
 using a unique `prefixd-test-<UUID>` ID. Opsgenie confirms asynchronous
 creation before cleanup and confirms closure; failed cleanup is a test error.
-HTTP error bodies are omitted; errors contain only the destination and status. See
+HTTP error bodies are omitted; errors contain only the destination and status.
+A 3xx response is a failed delivery because prefixd follows no redirects; its
+error is `<type> answered with a redirect (HTTP <status>); configure the final
+URL for this destination`. Redirect errors contain neither the configured URL
+nor the `Location` header. See
 [send a test alert](../how-to/alerting.md#send-a-test-alert).
 
 **Response:**
@@ -6188,6 +6301,12 @@ Validation rules (rejected with 400 on failure):
 - Per-source `mode=corroborating` requires a non-empty `match_dimensions`; `mode=primary` requires empty `match_dimensions`
 - Per-source `reports_end: true` is refused for a corroborating source, `fastnetmon-hostgroup`, and a webhook adapter without `fields.source_id` and `fields.action`
 - Webhook adapter `name` must match `^[a-z0-9][a-z0-9-]{0,63}$` and be unique
+- Enabled webhook adapters and heartbeat watches must fit `http.auth`,
+  `blackhole.detector_sources` and `guardrails.detector_prefix_sources`, both in
+  the running controller and in the `prefixd.yaml` on disk, which the next start
+  uses. An adapter that conflicts with an edited file blocks every correlation
+  save until one of the two is corrected. If the file can't be read, the save
+  logs a warning
 
 Turning `reports_end` on first ends the [attacks](#open-attacks) of that source
 that are still open from the last time it was on. If that cannot be stored, the
@@ -6683,6 +6802,20 @@ prefixd_http_requests_total{method="POST",route="/v1/events",status_class="2xx"}
 prefixd_http_rate_limited_total{class="ingest"} 12
 ```
 
+### HTTP request series
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `prefixd_http_in_flight_requests` | `method`, `route` | Requests currently executing in the HTTP middleware. Decremented on normal completion and when a client disconnects before a response is sent. |
+| `prefixd_http_requests_total` | `method`, `route`, `status_class` | Completed and canceled HTTP requests. `status_class` is one of `1xx`, `2xx`, `3xx`, `4xx`, `5xx`, or `canceled`. |
+| `prefixd_http_request_duration_seconds` | `method`, `route`, `status_class` | Request latency in seconds (or time waited before disconnect when `status_class="canceled"`). |
+
+Scrapes of `/metrics` are excluded from these three series. When a client
+disconnects while a request is still running, the middleware's drop guard
+lowers `prefixd_http_in_flight_requests` and records the canceled request under
+`status_class="canceled"` so client timeouts remain visible in total request
+rate and duration histograms without triggering `status_class="5xx"` alerts.
+
 ### Alerting series
 
 | Metric | Labels | Meaning |
@@ -6961,11 +7094,15 @@ rows of active enforced blackholes by `committed`, `withheld` and `pending`;
 `prefixd_blackhole_unexported{reason}` counts blackholes committed to no
 Established peer by the `warning.reason` values above; and
 `prefixd_blackhole_export_read_errors` counts blackholes whose read failed.
-The peer and reason gauges count current evidence only; health and detail keep
-historical rows. Read-error gauges continue to count attempted read failures;
+The peer and reason gauges exclude failed reads and previous ownership epochs,
+so a warning from either cannot keep the blackhole alert firing. They do not
+compare peer sessions: after a peer change, a warning stays counted until the
+next pass. Read-error gauges
+continue to count attempted read failures;
 ownership loss alone does not invent a failed RPC. `committed` is Adj-RIB-Out state, not enforcement. The shipped
 [`PrefixdBlackholeNotExported`](../how-to/grafana.md#export-alerts) alert uses
-the reason gauge.
+the two-minute maximum of the reason gauge. `PrefixdBlackholeExportUnknown`
+fires after one minute of read errors on the active controller.
 
 FlowSpec uses separate `prefixd_flowspec_export_peers{disposition}`,
 `prefixd_flowspec_unexported{reason}` and `prefixd_flowspec_export_read_errors`
@@ -7012,9 +7149,21 @@ The report includes a summary, chronological timeline, host events with peak
 traffic when applicable, mitigation matches/actions/expiry/durations, and audit
 trail. It identifies saved intent and leaves router enforcement unobserved.
 
-The report selects the newest 100 mitigations for the exact stored target. An undecodable mitigation
-within that selection returns `500` rather than a successful report missing that
-row. Mitigations for other targets or outside that limit do not affect the selection.
+The report selects the newest 100 mitigations and, for a host report, the newest
+1,000 events for the exact stored target. It selects up to the newest 1,000
+audit entries whose target is one of those mitigations or events, filtered in
+SQL before the limit is applied, so newer audit rows for other targets do not
+hide this incident's trail. When any of these limits cuts the selection short,
+the report states the limit and that older rows are omitted. An undecodable
+mitigation within the mitigation selection returns `500` rather than a
+successful report missing that row. Mitigations for other targets or outside
+that limit do not affect the selection.
+
+The report requires only authentication and stays available to every role.
+Operator and Admin reports include audit actors and withdrawal reasons. Below
+Operator, audit actors are omitted from the timeline and audit trail, and
+withdrawal reasons are omitted from the timeline; audit timestamps, actions and
+targets remain.
 
 **Response:** `200 OK` with `Content-Type: text/markdown`
 
@@ -7125,7 +7274,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `prefix_match_requires_ports` | 422 | Prefix rule lacks a required protocol/port match |
 | `prefix_blackhole_not_allowed` | 422 | Prefix event selected a blackhole action |
 | `no_allowed_ports` | 422 | No allowed ports for the service |
-| `destination_ports_required` | 422 | UDP/TCP discard requires destination ports |
+| `destination_ports_required` | 422 | A detector discard of a whole UDP or TCP protocol, or a ban that would extend an operator's discard of all traffic |
 | `blackhole_disabled` | 422 | Blackhole mitigation is disabled |
 | `invalid_blackhole` | 422 | Blackhole request is refused |
 | `blackhole_source_not_allowed` | 422 | Source is not blackhole-allowlisted |
@@ -7482,7 +7631,10 @@ playbook requests cannot choose a scrubber target.
 
 Creation takes `profile`, `scope` (a complete host FlowSpec match), bounded
 `ttl_seconds`, `reason` and the exact `confirmation` returned by preview.
-Arbitrary targets, owners and health URLs are rejected. Profiles configure either
+Arbitrary targets, owners and health URLs are rejected. `scope.dst_ports` needs
+protocol 6, 17 or none: preview and creation, also on the VPN routes, refuse it
+beside any other protocol with `400`, because only TCP and UDP have ports.
+Profiles configure either
 IP targets or one `redirect_route_target`. Saved `rule.target` remains the IP
 string for existing IP-target rules; VRF redirects omit it and return
 `rule.redirect_route_target` instead. The action RT is distinct from

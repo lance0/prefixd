@@ -14,6 +14,9 @@ Mitigation listings now order by `(created_at, mitigation_id)` descending and us
 a matching tuple continuation predicate. Their versioned opaque `m1` cursors
 replace timestamp-only mitigation cursors, which return `400`; no compatibility
 parser is provided. See the [current API reference](../reference/api.md#list-mitigations).
+With `sort=expires_at` they order by `(expires_at, mitigation_id)` ascending and use
+`mx1` cursors (2026-12-24); neither order accepts the cursor of the other. An expiry
+can change between two pages, so unlike a creation time it is not a fixed position.
 Events, audit entries and signal groups likewise order by their timestamp and
 existing UUID, with endpoint-specific `e1`, `a1` and `s1` cursors. These reject
 superseded timestamp-only and wrong-endpoint inputs with `400`. Each listing

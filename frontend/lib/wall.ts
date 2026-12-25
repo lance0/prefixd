@@ -24,7 +24,7 @@ function urgency({ rule, need }: WallAttack): number {
 
 /** Every open attack, the most urgent first. */
 export function wallAttacks({ attacks, needs, ruleOf }: Pick<OverviewData, "attacks" | "needs" | "ruleOf">): WallAttack[] {
-  const waiting = new Map(needs.flatMap((need) => (need.rule ? [] : [[attackKey({ victim_ip: need.address, vector: need.vector }), need] as const])))
+  const waiting = new Map(needs.flatMap((need) => (need.rule ? [] : [[attackKey({ victim_ip: need.address, vector: need.vector, pop: need.pop }), need] as const])))
 
   const reported = attacks.flatMap((attack): WallAttack[] => (attack.open
     ? [{ key: attack.key, address: attack.address, vector: attack.vector, attack, rule: ruleOf(attack), need: waiting.get(attack.key) ?? null }]

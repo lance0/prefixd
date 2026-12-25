@@ -7,7 +7,7 @@ import { Stopped } from "@/components/dashboard/wall/stopped"
 import { ThemeProvider } from "@/components/theme-provider"
 import { TimeZoneProvider } from "@/components/time-zone-provider"
 import { WebSocketProvider } from "@/components/websocket-provider"
-import type { Event, LocalFlowSpecRule, Mitigation, SignalGroup } from "@/lib/api"
+import type { Event, EventsResponse, LocalFlowSpecRule, Mitigation, SignalGroup } from "@/lib/api"
 import type { Operator } from "@/lib/auth"
 import { RETURN_KEY, WALL } from "@/lib/navigation"
 import { page } from "@/lib/reload"
@@ -32,12 +32,12 @@ const route = ({ dst_prefix }: Mitigation): LocalFlowSpecRule => ({ nlri: { dst_
 
 const group = (victim_ip: string): SignalGroup => ({
   group_id: `group-${victim_ip}`, victim_ip, vector: "udp_flood", created_at: at(-60), window_expires_at: at(240), derived_confidence: 0.8,
-  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large",
+  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large", primary_dimensions: { pops: ["iad1"] },
 })
 
 const report = (victim_ip: string, outcome: Event["outcome"] = "mitigated"): Event => ({
   event_id: `event-${victim_ip}`, external_event_id: null, source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
-  action: "ban", protocol: 17, bps: 5e9, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome,
+  action: "ban", pop: "iad1", protocol: 17, bps: 5e9, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome,
 })
 
 const list = <T,>(name: string, rows: T[]) => json({ [name]: rows, count: rows.length, next_cursor: null, has_more: false })
@@ -107,7 +107,7 @@ function age() {
 const version = (name: string) => controller.route("GET", "/v1/health", () => json({ status: "ok", version: name, auth_mode: "credentials" }))
 
 const title = () => screen.getByRole("heading", { level: 1 })
-const settled = () => waitFor(() => expect(title()).toHaveTextContent(/attacks? (is |are )?reported/i))
+const settled = () => waitFor(() => expect(title()).toHaveTextContent(/attacks? (is |are )?reported|needs? you/i))
 const exit = () => screen.getByRole("button", { name: "Leave wall mode" })
 
 describe("the way in and out", () => {
@@ -206,6 +206,33 @@ describe("what it shows", () => {
     expect(within(rules).getAllByRole("listitem")[0]).toHaveTextContent(/min/)
   })
 
+  it("counts the addresses that need somebody, and says below what they need", async () => {
+    live = []
+    groups = [group("203.0.113.1")]
+    events = [report("203.0.113.1", "awaiting_corroboration"), report("203.0.113.2", "guardrail_rejected")]
+    open(WALL.href)
+    await waitFor(() => expect(title()).toHaveTextContent("2 addresses need you."))
+    expect(screen.getByText("2 attacks have no rule.")).toBeInTheDocument()
+  })
+
+  it("says at least when the attacks that wait could not be read", async () => {
+    live = []
+    events = [report("203.0.113.1", "guardrail_rejected")]
+    controller.route("GET", "/v1/signal-groups", () => failure(500))
+    open(WALL.href)
+    await waitFor(() => expect(title()).toHaveTextContent("At least 1 address needs you."))
+    expect(screen.getByText("At least 1 attack has no rule.")).toBeInTheDocument()
+  })
+
+  it.each([["on", "mitigated", 1], ["from", "outgoing_only", 0]] as const)("says that needs are unknown beside an attack %s an address", async (where, outcome, rules) => {
+    live = [rule("203.0.113.1")].slice(0, rules)
+    events = [report("203.0.113.1", outcome)]
+    controller.route("GET", "/v1/signal-groups", () => failure(500))
+    open(WALL.href)
+    await waitFor(() => expect(title()).toHaveTextContent(`Attacks reported ${where} at least 1 address.`))
+    expect(screen.getByText("Whether an address needs you is unknown.")).toBeInTheDocument()
+  })
+
   it("goes on with an incoming attack when the detector ends an outgoing one", async () => {
     live = [rule("203.0.113.1")]
     const said = (direction: string) => ({ raw_details: { _prefixd: { direction } } })
@@ -221,6 +248,105 @@ describe("what it shows", () => {
     open(WALL.href)
     expect(await screen.findByText("All quiet")).toBeInTheDocument()
     expect(screen.getByText(/^Updated .* ago$/)).toBeInTheDocument()
+  })
+
+  describe("with a detector that is silent until the attack ends", () => {
+    const hours = (count: number, outcome: Event["outcome"], coverage: "none" | "unknown" = "none"): Event => ({
+      ...report("203.0.113.9", outcome), source: "fastnetmon", ingested_at: at(-count * 3600),
+      attack: { state: coverage === "none" ? "open" : "unknown", coverage, rules_refused: 0, rules_live: 0, rules: [], closes_at: at(3600) },
+    })
+
+    /** As the controller filters them. */
+    const hold = (held: Event[], more: Partial<EventsResponse> = {}) => controller.route("GET", "/v1/events", ({ query }) => (query.has("attack")
+      ? json({ events: held, count: held.length, next_cursor: null, has_more: false, ...more })
+      : list("events", events)))
+
+    beforeEach(() => {
+      live = []
+      events = []
+    })
+
+    it.each([
+      ["was refused a rule", hours(2, "guardrail_rejected"), "A limit refused it"],
+      ["lost its rule at the automatic stop", hours(6, "mitigated"), "Its rule has ended"],
+      ["has no known answer", hours(0.4, "not_recorded", "unknown"), "The reason is not known"],
+    ])("shows an open attack that %s", async (_, held, reason) => {
+      hold([held])
+      open(WALL.href)
+      await settled()
+      expect(title()).toHaveTextContent("1 address needs you.")
+      expect(screen.getByRole("main")).toHaveTextContent("1 attack has no rule.")
+      expect(screen.getByRole("region", { name: "Attacks" })).toHaveTextContent(`203.0.113.9`)
+      expect(screen.getByRole("region", { name: "Attacks" })).toHaveTextContent(reason)
+      expect(screen.queryByText("All quiet")).not.toBeInTheDocument()
+    })
+
+    it("shows one that is meant to have no rule, and needs nobody for it", async () => {
+      hold([hours(2, "no_playbook")])
+      open(WALL.href)
+      await settled()
+      expect(title()).toHaveTextContent("An attack is reported on 1 address. It has no rule.")
+      expect(screen.getByRole("region", { name: "Attacks" })).toHaveTextContent("No playbook matches")
+    })
+
+    it.each([
+      ["with its rule", () => { live = [{ ...rule("203.0.113.9"), policy_decision: { status: "unreadable" } }] }, []],
+      ["without a rule", () => {}, [hours(2, "no_playbook")]],
+    ] as const)("does not say in place of the chart that there is no attack, beside one %s", async (_, setUp, held) => {
+      setUp()
+      hold([...held])
+      open(WALL.href)
+      await settled()
+      expect(title()).toHaveTextContent("An attack is reported on 1 address.")
+      expect(screen.getByRole("main")).toHaveTextContent("No reports to draw")
+      expect(screen.getByRole("main")).not.toHaveTextContent(/No attacks reported|sent no rate/)
+    })
+
+    it("is quiet again when the controller has closed it", async () => {
+      hold([hours(2, "guardrail_rejected")])
+      open(WALL.href)
+      await settled()
+      hold([])
+      await pass(12_000)
+      expect(screen.getByText("All quiet")).toBeInTheDocument()
+    })
+
+    it.each<[string, () => void]>([
+      ["never came", () => controller.route("GET", "/v1/events", ({ query }) => (query.has("attack") ? failure(500) : list("events", events)))],
+      ["is not complete", () => hold([], { has_more: true })],
+      ["comes from a standby controller", () => {
+        hold([])
+        controller.route("GET", "/v1/health/detail", () => json({ status: "standby", mode: "enforced", version: "test", pop: "iad1", uptime_seconds: 1, bgp_sessions: {}, active_mitigations: 0, database: "connected", gobgp: { status: "connected" }, auth_mode: "credentials" }))
+      }],
+    ])("is not quiet when the list of open attacks %s", async (_, change) => {
+      change()
+      open(WALL.href)
+      await screen.findByText(/could not all be read/)
+      await pass(20_000)
+      expect(screen.getByText(/could not all be read/)).toBeInTheDocument()
+      expect(title()).toHaveTextContent("Whether attacks are reported is unknown.")
+      expect(screen.queryByText("All quiet")).not.toBeInTheDocument()
+    })
+
+    it("is not quiet when the list of open attacks gets old", async () => {
+      open(WALL.href)
+      await screen.findByText("All quiet")
+      controller.route("GET", "/v1/events", ({ query }) => (query.has("attack") ? deferred<Response>().promise : list("events", events)))
+      await pass(25_000)
+      expect(screen.queryByText("All quiet")).not.toBeInTheDocument()
+      expect(title()).toHaveTextContent("Whether attacks are reported is unknown.")
+    })
+
+    it("does not take a rule of another location for the rule of this attack", async () => {
+      live = [{ ...rule("203.0.113.9"), pop: "ams1" }]
+      events = [report("203.0.113.9", "guardrail_rejected")]
+      hold([])
+      open(WALL.href)
+      await settled()
+      expect(title()).toHaveTextContent("1 address needs you.")
+      expect(screen.getByRole("region", { name: "Attacks" })).toHaveTextContent("A limit refused it")
+      expect(screen.getByRole("region", { name: "Rules" })).toHaveTextContent("Not checked")
+    })
   })
 
   it.each([["rules", "/v1/mitigations"], ["reports", "/v1/events"], ["groups", "/v1/signal-groups"]])("does not say so when the %s never came", async (_, path) => {
@@ -503,7 +629,7 @@ describe("the parts", () => {
   })
 
   it("gives the reason of an attack without a report", () => {
-    const need: Omit<Parameters<typeof needReason>[0] & object, "problem"> = { id: "a", tone: "bad", address: "203.0.113.1", vector: "udp_flood", detail: null, rule: null, group: null }
+    const need: Omit<Parameters<typeof needReason>[0] & object, "problem"> = { id: "a", tone: "bad", address: "203.0.113.1", vector: "udp_flood", pop: "iad1", detail: null, rule: null, group: null }
     expect(needReason({ ...need, problem: "No rule. The rule failed." })).toBe("The rule failed")
     expect(needReason({ ...need, problem: "No rule yet. Waiting for a second detector." })).toBe("Waiting for a second detector")
     expect(needReason(null)).toBe("The reason is not known")

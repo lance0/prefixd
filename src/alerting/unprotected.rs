@@ -221,7 +221,7 @@ fn utc(at: Timestamp) -> impl std::fmt::Display {
 
 /// Detector text has no useful length of its own; one line always fits.
 fn clip(text: &str) -> &str {
-    &text[..text.floor_char_boundary(120)]
+    super::clip_to_limit(text, 120)
 }
 
 #[cfg(test)]

@@ -130,6 +130,8 @@ describe("manual rule validation", () => {
     ["source ports are capped by max_ports", { srcPorts: "1,2,3,4,5,6,7,8,9" }, "srcPorts", "guardrails.max_ports=8"],
     ["ports are u16", { srcPorts: "65536" }, "srcPorts", "0-65535"],
     ["ICMP must match the address family", { victimIp: "2001:db8::10", protocol: "icmp", srcPorts: "" }, "protocol", "address family"],
+    ["ICMP has no ports", { protocol: "icmp", srcPorts: "", dstPorts: "2048" }, "dstPorts", "icmp has no ports"],
+    ["ICMPv6 has no ports", { victimIp: "2001:db8::10", protocol: "icmpv6", srcPorts: "", dstPorts: "2048" }, "dstPorts", "icmpv6 has no ports"],
   ])("%s", (_label, change, field, message) => {
     expect(validateRule({ ...validForm, ...change }, guardrails)[field]).toContain(message)
   })

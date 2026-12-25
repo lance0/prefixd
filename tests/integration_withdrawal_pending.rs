@@ -863,6 +863,15 @@ async fn list_query_plan_on_million_terminal_rows_and_five_pending() {
         ORDER BY m.created_at DESC, m.mitigation_id DESC
         LIMIT $8
     "#;
+    let by_end_sql = list_sql
+        .replace(
+            "(m.created_at, m.mitigation_id) < (",
+            "(m.expires_at, m.mitigation_id) > (",
+        )
+        .replace(
+            "m.created_at DESC, m.mitigation_id DESC",
+            "m.expires_at, m.mitigation_id",
+        );
     let main_sql = r#"
         SELECT mitigation_id, scope_hash, pop, customer_id, service_id, victim_ip, vector,
                match_json, action_type, action_params_json, status,
@@ -891,7 +900,8 @@ async fn list_query_plan_on_million_terminal_rows_and_five_pending() {
     "#;
     let mut connection = ctx.pool.acquire().await.unwrap();
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "PREPARE prefixd_current_plan AS {list_sql}; PREPARE prefixd_main_plan AS {main_sql}"
+        "PREPARE prefixd_current_plan AS {list_sql}; PREPARE prefixd_by_end_plan AS {by_end_sql};
+         PREPARE prefixd_main_plan AS {main_sql}"
     )))
     .execute(&mut *connection)
     .await
@@ -923,6 +933,23 @@ async fn list_query_plan_on_million_terminal_rows_and_five_pending() {
         )",
     )
     .await;
+    let mut by_end = Vec::new();
+    // The rules of the API filter, and what the dashboard asks for.
+    for withdrawing in [false, true] {
+        by_end.push(
+            explain_plan(
+                &mut connection,
+                &format!(
+                    "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) EXECUTE prefixd_by_end_plan(
+                        ARRAY['active']::text[], NULL::text, NULL::text, NULL::timestamptz,
+                        NULL::timestamptz, NULL::timestamptz, NULL::bool, 100::bigint,
+                        NULL::uuid, 'test-pop'::text, NULL::text, ARRAY[]::inet[], {withdrawing}
+                    )"
+                ),
+            )
+            .await,
+        );
+    }
     let main_active = explain_plan(
         &mut connection,
         "EXPLAIN (ANALYZE, BUFFERS, FORMAT TEXT) EXECUTE prefixd_main_plan(
@@ -935,11 +962,15 @@ async fn list_query_plan_on_million_terminal_rows_and_five_pending() {
     println!("CURRENT ACTIVE\n{active}");
     println!("CURRENT WITHDRAWING\n{withdrawing}");
     println!("CURRENT ACTIVE,WITHDRAWING\n{union}");
+    println!("BY END ACTIVE\n{}", by_end[0]);
+    println!("BY END ACTIVE,WITHDRAWING\n{}", by_end[1]);
     println!("MAIN ACTIVE\n{main_active}");
     for (name, plan) in [
         ("active", &active),
         ("withdrawing", &withdrawing),
         ("active,withdrawing", &union),
+        ("by end, active", &by_end[0]),
+        ("by end, active,withdrawing", &by_end[1]),
         ("main active", &main_active),
     ] {
         assert!(plan.contains("Limit"), "{name}: {plan}");
@@ -950,6 +981,12 @@ async fn list_query_plan_on_million_terminal_rows_and_five_pending() {
         active.contains("idx_mitigations_expires"),
         "active status must keep using the live expiry index, not scan terminal history: {active}"
     );
+    assert!(
+        by_end[0].contains("idx_mitigations_expires"),
+        "the next to expire must come from the live expiry index: {}",
+        by_end[0]
+    );
+    assert!(by_end[1].contains("rows=50"), "{}", by_end[1]);
     assert!(
         withdrawing.contains("mitigations_pkey"),
         "withdrawing must start from the tiny pending set: {withdrawing}"
@@ -962,7 +999,7 @@ async fn list_query_plan_on_million_terminal_rows_and_five_pending() {
     assert!(withdrawing.contains("rows=5"), "{withdrawing}");
     assert!(union.contains("rows=50"), "{union}");
     assert!(main_active.contains("rows=50"), "{main_active}");
-    sqlx::raw_sql("DEALLOCATE prefixd_current_plan; DEALLOCATE prefixd_main_plan")
+    sqlx::raw_sql("DEALLOCATE prefixd_current_plan; DEALLOCATE prefixd_by_end_plan; DEALLOCATE prefixd_main_plan")
         .execute(&mut *connection)
         .await
         .unwrap();

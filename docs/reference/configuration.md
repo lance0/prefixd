@@ -292,10 +292,10 @@ they connect to:
 http:
   rate_limit:
     events_per_second: 100  # Sustained rate
-    burst: 500              # Burst capacity
+    burst: 500              # Burst capacity (>= 1)
 ```
 
-> **Note:** Rate limiting is always on; omitted keys use the defaults above. Each request class (`ingest`, `preview`, `signals`, `mutation`, `read`, `auth`) has its own bucket of this size per client address, so a detector flood cannot exhaust withdrawals or other operator requests. [Heartbeats](api.md#detector-heartbeat) have one fixed bucket for all clients. `GET /v1/health`, `GET /v1/ready` and `/metrics` are exempt. A rejected request gets `429 Too Many Requests` with `{"error":"rate_limited","retry_after_seconds":N}`. See [rate limiting](api.md#rate-limiting) for the class of each route.
+> **Note:** Rate limiting is always on; omitted keys use the defaults above. `http.rate_limit.burst` must be at least `1`; `burst: 0` is refused at startup and by `prefixd --check`. Each request class (`ingest`, `preview`, `signals`, `mutation`, `read`, `auth`) has its own bucket of this size per client address, so a detector flood cannot exhaust withdrawals or other operator requests. [Heartbeats](api.md#detector-heartbeat) have one fixed bucket for all clients. `GET /v1/health`, `GET /v1/ready` and `/metrics` are exempt. A rejected request gets `429 Too Many Requests` with `{"error":"rate_limited","retry_after_seconds":N}`. See [rate limiting](api.md#rate-limiting) for the class of each route.
 
 The client is the TCP peer address. The default Compose stack doesn't publish
 port 8080, so prefixd sees two clients: nginx, which carries detectors and CLI
@@ -746,7 +746,7 @@ timers:
   min_ttl_seconds: 30
   max_ttl_seconds: 1800
   
-  # Reconciliation loop interval
+  # Reconciliation loop interval (minimum: 1)
   reconciliation_interval_seconds: 30
 
   # Default detector-unban hold (ADR 036), restart-only; 0 is off
@@ -779,6 +779,9 @@ new FlowSpec rules and operator extensions. Automatic renewal checks the minimum
 against the chosen playbook TTL, not against the time left to the automatic stop,
 so the final automatic grant can be shorter than `min_ttl_seconds` when the stop
 is closer. New rules and operator extensions still require the minimum.
+
+`timers.reconciliation_interval_seconds` must be at least `1` (default `30`).
+`0` is refused at startup, on reload and by `prefixd --check`.
 
 `unban_hold_seconds` keeps a detector ban installed for at least that long
 after the latest ban, as long as the rule itself lasts. An unban inside the hold
@@ -926,7 +929,11 @@ safelist:
 
 Entries are host addresses or CIDRs. An IPv4-mapped IPv6 entry
 (`::ffff:203.0.113.10/128`) is refused at load, naming the IPv4 form, because
-victims are matched as IPv4 and it would never protect the host.
+victims are matched as IPv4 and it would never protect the host. An IPv6 prefix
+length with a leading zero, such as `2001:db8::/032`, is refused too: PostgreSQL
+cannot parse it as `inet`, and one stored entry with that spelling makes every
+safelist overlap check fail. IPv4 lengths with a leading zero (`10.1.0.0/08`),
+host bits and uppercase IPv6 addresses remain accepted and are stored as typed.
 
 ### Correlation
 
@@ -1349,6 +1356,19 @@ correlation:
 | `confidence_scale` | no | float | Divisor (e.g. `100` for 0–100 scales) |
 | `source_id_prefix` | no | string | Prefix prepended to extracted `source_id` |
 | `transforms` | no | map | Per-field transforms applied post-extraction (see below) |
+
+Every `fields.*` JSONPath must select at most one value. A missing path keeps
+the field's default: `ban` for action, receipt time for timestamp, absent
+rates, confidence, source ID and ports, and `unknown` or `default_vector` for
+vector. A `null` value keeps that default for action, vector, rates,
+confidence, source ID and ports; `victim_ip` is required, so a missing or null
+`victim_ip` is refused, and a null `timestamp` refuses a ban and becomes the
+receipt time for an unban. Selecting several values rejects the event with a
+mapping error (`validation_failed`), including each path of a `computed`
+transform. An unban still reaches its rules when `timestamp`, `bps`, `pps`,
+`confidence` or either port path selects several values: those fields are
+dropped as they are for a bad value. Several matches on `action`, `vector`,
+`victim_ip` or `source_id` refuse the event.
 
 Untransformed `bps` and `pps` JSON integers retain their exact signed 64-bit
 values, including both endpoints. Fractional sizes round down, so a ban with
@@ -1790,7 +1810,7 @@ the old keys:
 
 | Key | Removed in | Notes |
 | --- | --- | --- |
-| `guardrails.min_ttl_seconds`, `guardrails.max_ttl_seconds` | After 0.30.0 | [Move each override to `timers`](../how-to/upgrading.md#flowspec-ttl-bounds) |
+| `guardrails.min_ttl_seconds`, `guardrails.max_ttl_seconds` | 0.31.0 | [Move each override to `timers`](../how-to/upgrading.md#flowspec-ttl-bounds) |
 | `timers.quiet_period_after_withdraw_seconds` | 0.30.0 | Parsed but never read; remove it from `prefixd.yaml` |
 | `http.auth.bearer_token_env` | 0.28.0 | The shared bearer token was removed; use [API tokens](api.md#api-tokens) |
 | `escalation` | 0.20.0 | Playbooks select their first step |
@@ -1887,7 +1907,9 @@ is refused; prefix TCP police also still requires ports.
 
 An omitted or empty service list leaves reported detector ports unchanged.
 UDP floods use `udp`; SYN/ACK floods use `tcp`. ICMP policy and explicit manual
-mitigations do not use this intersection.
+mitigations do not use this intersection. ICMP has no ports, so policy ignores
+any that an `icmp_flood` event reports, and `require_top_ports: true` never
+selects a playbook for that vector.
 
 These are equality matches: the listed ports are mitigation candidates, not
 protected ports. For a DNS service with `udp: [53]`, a detector reporting port 53
@@ -2651,8 +2673,9 @@ playbook matches, the whole event is handled exactly as `udp_flood`, including
 dropping the other rules of the step. The shipped `configs/playbooks.yaml`
 carries this playbook, and a static-list `memcached_reflection` variant, as
 commented examples: the source-port rule discards and the fragment rule
-polices. The dashboard playbook editor cannot edit multi-rule steps yet; edit
-the file and reload.
+polices. In the dashboard playbook editor, edit multi-rule steps in the YAML
+view (the form view shows them read-only and keeps them unchanged), or edit the
+file and reload.
 
 Only a fallback to a `udp_flood` action can [split destination ports](api.md#destination-ports-and-splitting)
 here. A `rules` step never multiplies source and destination chunks.
@@ -2814,10 +2837,11 @@ where applicable. IPv4-mapped
 IPv6 literals are checked as their underlying IPv4 addresses. Public IP literals
 and domain names remain accepted.
 
-These are URL and literal-address checks, not DNS resolution or redirect-target
-checks. They do not prevent a domain from resolving to a local address or a
-remote server from redirecting requests there. Apply network egress restrictions
-to alert destinations as needed.
+These are URL and literal-address checks, not DNS resolution checks. They do
+not prevent a domain from resolving to a local address. Alert deliveries follow
+no redirects: a 3xx response fails the delivery, and its error names neither
+the configured URL nor the `Location` header, so set each destination to its
+final URL. Apply network egress restrictions to alert destinations as needed.
 
 ---
 
@@ -3085,17 +3109,16 @@ check the image against the deployment's config volume. The parentheses keep
 
 ```bash
 (
-  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.30.0
+  export PREFIXD_IMAGE=ghcr.io/lance0/prefixd:0.31.1
   docker compose --profile rustbgpd run --rm --no-deps prefixd-rustbgpd --check
 )
 ```
 
 The check changes nothing. To upgrade, continue with the steps for your target
-release in the [upgrade guide](../how-to/upgrading.md#v0291--0300).
-Do not start the new image early. Startup applies database migrations.
-For 0.30.0, upgrade rustbgpd to v0.88.0 first if you use it. Then stop every
-controller that shares the database and take a final backup. Migration 028
-is one-way.
+release in the [upgrade guide](../how-to/upgrading.md#v0310--0311).
+Do not start the new image early. Startup applies database migrations. From
+0.31.0 to 0.31.1 there are none. From 0.30.0, stop every controller that shares
+the database and take a final backup first: migrations 029 to 039 are one-way.
 
 For a configuration change on the **running release only**, keep
 `PREFIXD_IMAGE` set to that release. Use the same Compose files and image

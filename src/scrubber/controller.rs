@@ -808,6 +808,14 @@ impl ScrubberController {
                 "diversion scope does not accept TCP flags".into(),
             ));
         }
+        if let Some(protocol) = req.scope.protocol
+            && !req.scope.dst_ports.is_empty()
+            && !crate::domain::protocol_has_ports(Some(protocol))
+        {
+            return Err(PrefixdError::InvalidRequest(format!(
+                "protocol {protocol} cannot be combined with dst_ports: only TCP and UDP have ports"
+            )));
+        }
         let profile = Self::profile(state, &req.profile)?;
         state.verified_speaker_binding()?;
         let scope = state.settings.bgp.resolve_scope(&profile.scope)?;

@@ -127,7 +127,14 @@ describe("operator configuration accessible names", () => {
     fireEvent.click(screen.getByRole("button", { name: /Save all/ }))
     confirmSaveReview()
     await waitFor(() => expect(controller.calls("PUT", "/v1/config/alerting")).toHaveLength(1))
-    expect(JSON.parse(controller.calls("PUT", "/v1/config/alerting")[0].body!)).toEqual({ destinations: [{ ...destinations[0], events_url: "https://example.net/changed" }, destinations[1]], events: [], revision: "alerting-rev-1" })
+    expect(JSON.parse(controller.calls("PUT", "/v1/config/alerting")[0].body!)).toEqual({
+      destinations: [
+        { ...destinations[0], events_url: "https://example.net/changed", saved_index: 0 },
+        { ...destinations[1], saved_index: 1 },
+      ],
+      events: [],
+      revision: "alerting-rev-1",
+    })
   })
 
   it("keeps unsaved matchers and inventory choices across form and YAML switches", async () => {

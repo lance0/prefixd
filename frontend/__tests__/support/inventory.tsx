@@ -26,7 +26,7 @@ export function rule(id: string, victim_ip: string, own: Partial<Mitigation> = {
 }
 
 export const report = (event_id: string, victim_ip: string, own: Partial<Event> = {}): Event => ({
-  event_id, external_event_id: null, source: "edge-sflow", event_timestamp: at(-60), ingested_at: at(-60), victim_ip, vector: "udp_flood",
+  event_id, external_event_id: null, pop: "iad1", source: "edge-sflow", event_timestamp: at(-60), ingested_at: at(-60), victim_ip, vector: "udp_flood",
   action: "ban", protocol: 17, bps: 5e9, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome: "mitigated", ...own,
 })
 

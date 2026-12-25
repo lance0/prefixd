@@ -11,12 +11,12 @@ function report(victim_ip: string, ago: number, bps: number | null): Event {
   const at = new Date(end - ago * MINUTE).toISOString()
 
   return {
-    event_id: `${victim_ip}-${ago}`, external_event_id: null, source: "edge-sflow", event_timestamp: at, ingested_at: at, victim_ip, vector: "udp_flood",
+    event_id: `${victim_ip}-${ago}`, external_event_id: null, pop: "iad1", source: "edge-sflow", event_timestamp: at, ingested_at: at, victim_ip, vector: "udp_flood",
     action: "ban", protocol: 17, bps, pps: null, top_dst_ports_json: "[]", confidence: 0.8, outcome: "extended",
   }
 }
 
-const rates = attackRates({ events: [report("203.0.113.1", 0.5, 3e9), report("203.0.113.2", 0.5, 1e9), report("203.0.113.1", 30, 6e9)], has_more: false }, end, 60 * MINUTE)
+const rates = attackRates({ events: [report("203.0.113.1", 0.5, 3e9), report("203.0.113.2", 0.5, 1e9), report("203.0.113.1", 30, 6e9)], has_more: false }, end, 60 * MINUTE, [])
 
 beforeEach(() => vi.stubGlobal("matchMedia", (media: string) => ({ media, matches: false, addEventListener() {}, removeEventListener() {} })))
 
@@ -49,7 +49,7 @@ it("reads the time under the pointer", () => {
 })
 
 it("reads a reported rate of 0 as a rate, also beside a report without one", () => {
-  const { attacks, ...rest } = attackRates({ events: [report("203.0.113.1", 0.5, 0), { ...report("203.0.113.1", 0.6, null), event_id: "unrated" }], has_more: false }, end, 60 * MINUTE)
+  const { attacks, ...rest } = attackRates({ events: [report("203.0.113.1", 0.5, 0), { ...report("203.0.113.1", 0.6, null), event_id: "unrated" }], has_more: false }, end, 60 * MINUTE, [])
   const { unmount } = render(<RatesChart rates={{ attacks, ...rest }} slotOf={() => 0} />)
   expect(chart()).toHaveAttribute("aria-valuetext", expect.stringMatching(/, 0\sbps$/))
   unmount()
@@ -60,7 +60,7 @@ it("reads a reported rate of 0 as a rate, also beside a report without one", () 
 })
 
 it("draws a gap, and not a rate of zero, where an attack was reported without a rate", () => {
-  const { attacks: [attack] } = attackRates({ events: [report("203.0.113.1", 0.5, 1e9), report("203.0.113.1", 10, null), report("203.0.113.1", 20, 1e9)], has_more: false }, end, 60 * MINUTE)
+  const { attacks: [attack] } = attackRates({ events: [report("203.0.113.1", 0.5, 1e9), report("203.0.113.1", 10, null), report("203.0.113.1", 20, 1e9)], has_more: false }, end, 60 * MINUTE, [])
   const chartOf = render(<AttackChart attack={attack} color="red" />).container
   const sparkOf = render(<Spark attack={attack} color="red" />).container
 
@@ -68,6 +68,14 @@ it("draws a gap, and not a rate of zero, where an attack was reported without a 
     const paths = [...container.querySelectorAll('[data-slot="chart"] > div > svg path, :scope > svg path')]
     expect(paths.map((path) => path.getAttribute("d")?.match(/M/g)?.length)).toEqual([2, 2])
   }
+})
+
+it("leaves out words of the time scale on a narrow chart, but never the first one", () => {
+  const ticks = (container: HTMLElement) => [...container.querySelectorAll<HTMLElement>(".top-full")].map(({ textContent, className }) => [textContent?.slice(0, 5), /@max-\[(\d+)em\]:hidden/.exec(className)?.[1]])
+  const { container: own } = render(<AttackChart attack={rates.attacks[0]} color="red" />)
+  expect(ticks(own)).toEqual([["11:20", undefined], ["11:40", "16"]])
+  const { container: all } = render(<RatesChart rates={rates} slotOf={() => 0} />)
+  expect(ticks(all)).toEqual([["11:10", undefined], ["11:20", "26"], ["11:30", "16"], ["11:40", "26"], ["11:50", undefined]])
 })
 
 it("draws no broken path when there is one point in time or no traffic", () => {

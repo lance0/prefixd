@@ -24,6 +24,8 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 VICTIM = "203.0.113.10"
 KEYBOARD_VICTIM = "203.0.113.11"
+UNLISTED_VICTIM = "198.51.100.77"
+SILENT_DETECTOR = "fastnetmon"
 
 
 def command(*args, combined=False, **kwargs):
@@ -315,6 +317,10 @@ prefixd-browser = "operator"
                 "observability": {"log_format": "json", "log_level": "info"},
             }
             (config / "prefixd.yaml").write_text(json.dumps(settings))
+            source = {"weight": 1.0, "type": "detector", "reports_end": True}
+            (config / "correlation.yaml").write_text(
+                json.dumps({"enabled": False, "sources": {SILENT_DETECTOR: source}})
+            )
             env = {**os.environ, "DATABASE_URL": database, "PREFIXD_BROWSER_TOKEN": token}
             stage = "start controller"
             backend = stack.process(
@@ -454,6 +460,49 @@ prefixd-browser = "operator"
             after = request("/speaker/routes")
             assert_routes(after, False)
             stack.retain("speaker-after.json", json.dumps(after, indent=2) + "\n")
+            # It reports an attack once and is silent until the end. The address is no customer's.
+            attack = {
+                "event_id": "silent-attack",
+                "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "source": SILENT_DETECTOR,
+                "victim_ip": UNLISTED_VICTIM,
+                "vector": "udp_flood",
+                "bps": 2_000_000_000,
+                "confidence": 0.9,
+            }
+            detector = command(
+                *(str(binaries[1]), "tokens", "create", "--name", "silent-detector"),
+                *("--scope", "ingest", "--source", SILENT_DETECTOR),
+                env=env,
+            )
+            stack.secrets.append(detector)
+            for state, action in (("open", "ban"), ("closed", "unban")):
+                stage = f"wall with the attack of a silent detector {state}"
+                report = urllib.request.Request(
+                    f"{api}/v1/events",
+                    json.dumps({**attack, "action": action}).encode(),
+                    {"Content-Type": "application/json", "Authorization": f"Bearer {detector}"},
+                )
+                with urllib.request.urlopen(report, timeout=5) as response:
+                    assert response.status == 202
+                command(
+                    *("docker", "exec", postgres, "psql", "-U", "prefixd", "-d", "prefixd"),
+                    *("-v", "ON_ERROR_STOP=1", "-c"),
+                    "UPDATE events SET ingested_at = ingested_at - interval '2 hours'"
+                    " WHERE action = 'ban'",
+                )
+                wall = stack.process(
+                    f"wall-{state}",
+                    ["bun", "scripts/smoke-wall.ts", state],
+                    ROOT / "frontend",
+                    browser_env,
+                )
+                if wall.wait(timeout=120) != 0:
+                    log = (stack.logs / f"wall-{state}.log").read_text()
+                    for secret in stack.secrets:
+                        log = log.replace(secret, "[redacted]")
+                    print(log, file=sys.stderr)
+                    raise AssertionError("the wall does not say what the controller holds open")
         receipt["status"] = "passed"
     except (Exception, KeyboardInterrupt) as error:
         receipt.update(failed_stage=stage, error_type=type(error).__name__)

@@ -130,6 +130,44 @@ fn protection_warnings_are_offline_and_do_not_block_startup() {
 }
 
 #[test]
+fn leading_zero_ipv6_safelist_length_blocks_check_and_startup() {
+    const MESSAGE: &str = "safelist.prefixes: IPv6 prefix length must not have a leading zero";
+    let dir = tempfile::tempdir().unwrap();
+    let bad = SHIPPED.replacen("192.168.0.0/16", "2001:db8::/032", 1);
+    write_directory(dir.path(), &bad);
+    let output = check(dir.path());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains(MESSAGE), "{stderr}");
+
+    // Startup runs the same validation before it opens the database.
+    let startup = tempfile::tempdir().unwrap();
+    write_directory(
+        startup.path(),
+        &format!("{STARTUP}safelist:\n  prefixes:\n    - \"2001:db8::/032\"\n"),
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_prefixd"))
+        .arg("--config")
+        .arg(startup.path())
+        .env_remove("DATABASE_URL")
+        .env_remove("PREFIXD_API_TOKEN")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains(MESSAGE), "{stderr}");
+    assert!(!stderr.contains("set DATABASE_URL"), "{stderr}");
+
+    // Spellings PostgreSQL accepts stay valid, including an IPv4 length with a
+    // leading zero.
+    let accepted = SHIPPED.replacen("10.0.0.0/8", "10.1.2.0/08", 1);
+    write_directory(dir.path(), &accepted);
+    let output = check(dir.path());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(output.status.success(), "{stderr}");
+}
+
+#[test]
 fn flowspec_ttl_check_uses_admission_limits() {
     let dir = tempfile::tempdir().unwrap();
     let books = "playbooks:
@@ -1374,4 +1412,90 @@ fn check_and_startup_apply_open_attack_age_only_to_reachable_steps() {
             }
         }
     }
+}
+
+#[test]
+fn rate_limit_burst_zero_is_refused_at_check_and_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let zero_burst = SHIPPED.replace("burst: 500", "burst: 0");
+    assert_ne!(zero_burst, SHIPPED, "fixture must contain burst: 500");
+    write_directory(dir.path(), &zero_burst);
+
+    let output = check(dir.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "prefixd --check must refuse http.rate_limit.burst: 0: {stderr}"
+    );
+    assert!(
+        stderr.contains("http.rate_limit.burst"),
+        "stderr must name http.rate_limit.burst: {stderr}"
+    );
+
+    let load_err = prefixd::config::AppConfig::load(dir.path())
+        .expect_err("startup load must refuse http.rate_limit.burst: 0")
+        .to_string();
+    assert!(
+        load_err.contains("http.rate_limit.burst"),
+        "load error must name http.rate_limit.burst: {load_err}"
+    );
+
+    // Control: burst: 1 passes validation.
+    let one_burst = SHIPPED.replace("burst: 500", "burst: 1");
+    write_directory(dir.path(), &one_burst);
+    let ok = check(dir.path());
+    assert!(
+        ok.status.success(),
+        "burst: 1 should pass --check: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+}
+
+#[test]
+fn reconciliation_interval_zero_is_refused_at_check_and_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let zero_interval = SHIPPED.replace(
+        "reconciliation_interval_seconds: 30",
+        "reconciliation_interval_seconds: 0",
+    );
+    assert_ne!(
+        zero_interval, SHIPPED,
+        "fixture must contain reconciliation_interval_seconds: 30"
+    );
+    write_directory(dir.path(), &zero_interval);
+
+    let output = check(dir.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "prefixd --check must refuse timers.reconciliation_interval_seconds: 0: {stderr}"
+    );
+    assert!(
+        stderr.contains("timers.reconciliation_interval_seconds"),
+        "stderr must name timers.reconciliation_interval_seconds: {stderr}"
+    );
+
+    let load_err = prefixd::config::AppConfig::load(dir.path())
+        .expect_err("startup load must refuse timers.reconciliation_interval_seconds: 0")
+        .to_string();
+    assert!(
+        load_err.contains("timers.reconciliation_interval_seconds"),
+        "load error must name timers.reconciliation_interval_seconds: {load_err}"
+    );
+
+    // Control: reconciliation_interval_seconds: 1 passes both --check and startup load.
+    let one_interval = SHIPPED.replace(
+        "reconciliation_interval_seconds: 30",
+        "reconciliation_interval_seconds: 1",
+    );
+    write_directory(dir.path(), &one_interval);
+    let ok = check(dir.path());
+    assert!(
+        ok.status.success(),
+        "reconciliation_interval_seconds: 1 should pass --check: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let loaded = prefixd::config::AppConfig::load(dir.path())
+        .expect("reconciliation_interval_seconds: 1 should pass startup load");
+    assert_eq!(loaded.settings.timers.reconciliation_interval_seconds, 1);
 }
