@@ -128,7 +128,7 @@ async fn a_growing_attack_keeps_the_rule_it_earned() {
             let mut expected = earned.clone();
             expected.updated_at = now;
             expected.expires_at = now + SignedDuration::from_secs(120);
-            expected.unban_hold_until = Some(now + SignedDuration::from_secs(30));
+            expected.unban_hold_requested_until = Some(now + SignedDuration::from_secs(30));
             assert_eq!(rows(&f).await, [expected]);
         }
         assert_eq!(met(), before);

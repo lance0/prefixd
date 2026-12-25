@@ -327,10 +327,11 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
 }
 
 async fn snapshot(pool: &PgPool, strip_decision: bool) -> (Value, Value) {
+    // Migration 040 renames the hold, which is null in every seeded row.
     let rows = if strip_decision {
-        "to_jsonb(m) - 'policy_decision'"
+        "to_jsonb(m) - 'policy_decision' - 'unban_hold_requested_until'"
     } else {
-        "to_jsonb(m)"
+        "to_jsonb(m) - 'unban_hold_until'"
     };
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT (SELECT jsonb_agg({rows} ORDER BY mitigation_id) FROM mitigations m),

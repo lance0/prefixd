@@ -3976,7 +3976,11 @@ async fn every_unban_route_defers_inside_the_hold() {
                 assert_eq!(row.is_active(), hold > 0, "{route}");
                 assert_eq!(row.deferred_by.is_some(), hold > 0, "{route}");
                 if hold > 0 {
-                    assert_eq!(Some(row.expires_at), row.unban_hold_until, "{route}");
+                    assert_eq!(
+                        Some(row.expires_at),
+                        row.effective_unban_hold_until(),
+                        "{route}"
+                    );
                 }
                 assert_eq!(*first.get_or_insert(row.clone()), row, "{route}");
             }

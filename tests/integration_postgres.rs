@@ -1981,7 +1981,7 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         acknowledged_at: None,
         acknowledged_by: None,
         signal_group_id: None,
-        unban_hold_until: None,
+        unban_hold_requested_until: None,
         deferred_by: None,
         origin_mode: None,
         policy_decision: None,
@@ -2095,7 +2095,7 @@ async fn test_ttl_expiry() {
         acknowledged_at: None,
         acknowledged_by: None,
         signal_group_id: None,
-        unban_hold_until: None,
+        unban_hold_requested_until: None,
         deferred_by: None,
         origin_mode: None,
         policy_decision: None,
@@ -13245,7 +13245,10 @@ async fn unban_hold_defers_commits_persists_and_replay_reads_stored_targets_post
     let ttl_deadline = f.start + jiff::SignedDuration::from_secs(600);
 
     let ban_row = hold_row(&f, mitigation_id).await;
-    assert_eq!(ban_row.unban_hold_until, Some(db_time(hold_deadline)));
+    assert_eq!(
+        ban_row.unban_hold_requested_until,
+        Some(db_time(hold_deadline))
+    );
     assert_eq!(ban_row.expires_at, db_time(ttl_deadline));
     assert!(ban_row.deferred_by.is_none());
     assert_eq!(f.speaker.adds.load(SeqCst), 1);
@@ -13515,8 +13518,8 @@ async fn cancelled_deferral_commit_publishes_its_bound_under_the_lifecycle_lock_
         .expect("the lock is released after the bounded commit");
     let deferred = hold_row(&f, id).await;
     assert!(deferred.deferred_by.is_some());
-    assert_eq!(Some(deferred.expires_at), row.unban_hold_until);
-    assert_eq!(lease.health().renew_until, row.unban_hold_until);
+    assert_eq!(Some(deferred.expires_at), row.unban_hold_requested_until);
+    assert_eq!(lease.health().renew_until, row.unban_hold_requested_until);
 }
 
 #[tokio::test]
@@ -13532,7 +13535,9 @@ async fn operator_extend_clears_the_hold_deferral_postgres() {
     let unban = hold_send_at(&f, "unban", "u1", f.clock.now()).await;
     assert_eq!(unban["status"], "unban_deferred", "{unban}");
     let deferred_row = hold_row(&f, mitigation_id).await;
-    let hold_deadline = deferred_row.unban_hold_until.expect("hold deadline");
+    let hold_deadline = deferred_row
+        .unban_hold_requested_until
+        .expect("hold deadline");
     let deferred = deferred_row.deferred_by.clone().expect("deferral");
     let unban_event_id = deferred.event_id;
 
@@ -13571,7 +13576,7 @@ async fn operator_extend_clears_the_hold_deferral_postgres() {
 
     let cleared = hold_row(&f, mitigation_id).await;
     assert!(cleared.deferred_by.is_none());
-    assert_eq!(cleared.unban_hold_until, Some(hold_deadline));
+    assert_eq!(cleared.unban_hold_requested_until, Some(hold_deadline));
     assert!(
         cleared.expires_at > hold_deadline,
         "operator extension raised expiry above the deferral deadline"
@@ -13650,7 +13655,7 @@ async fn without_hold_ban_unban_ban_causes_three_speaker_mutations_postgres() {
     let first = uuid::Uuid::parse_str(ban["mitigation_id"].as_str().unwrap()).unwrap();
     let first_row = hold_row(&f, first).await;
     assert!(
-        first_row.unban_hold_until.is_none(),
+        first_row.unban_hold_requested_until.is_none(),
         "hold off stores no deadline"
     );
     assert_eq!(f.speaker.adds.load(SeqCst), 1);
@@ -13693,7 +13698,7 @@ async fn unban_hold_is_capped_by_ttl_and_never_raises_expiry_postgres() {
     let ban_row = hold_row(&f, mitigation_id).await;
     assert_eq!(ban_row.expires_at, ttl_deadline);
     assert_eq!(
-        ban_row.unban_hold_until,
+        ban_row.effective_unban_hold_until(),
         Some(ttl_deadline),
         "the hold is capped at the ban's own expiry"
     );
@@ -13703,7 +13708,7 @@ async fn unban_hold_is_capped_by_ttl_and_never_raises_expiry_postgres() {
     assert_eq!(unban["status"], "unban_deferred", "{unban}");
     let row = hold_row(&f, mitigation_id).await;
     assert_eq!(row.expires_at, ttl_deadline, "the hold never raises expiry");
-    assert_eq!(row.unban_hold_until, Some(ttl_deadline));
+    assert_eq!(row.effective_unban_hold_until(), Some(ttl_deadline));
     assert!(row.deferred_by.is_some());
 }
 

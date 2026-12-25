@@ -27,6 +27,7 @@ mod ending_races;
 mod match_guards;
 use ending::*;
 use ending_races::changing_rules_do_not_silence_other_attacks;
+mod hold;
 mod renewal;
 mod renewal_boundaries;
 mod renewal_lease;

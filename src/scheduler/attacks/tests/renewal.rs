@@ -8,7 +8,7 @@ use crate::observability::metrics::{ATTACK_RULES_RENEWED, METRICS_TEST_LOCK};
 use crate::scheduler::renewal::renew_due;
 use crate::test_support::{CapturedLogs, capture};
 
-fn past(seconds: i64) -> Arc<ManualClock> {
+pub(super) fn past(seconds: i64) -> Arc<ManualClock> {
     Arc::new(ManualClock::new(now() - SignedDuration::from_secs(seconds)))
 }
 
@@ -73,7 +73,9 @@ pub(super) async fn advance(db: &Db, w: &World, seconds: i64) {
         Db::Mock(_) => w.advance(seconds),
         Db::Postgres(pool) => {
             sqlx::query(
-                "UPDATE mitigations SET expires_at = expires_at - make_interval(secs => $1)",
+                "UPDATE mitigations SET expires_at = expires_at - make_interval(secs => $1),
+                     unban_hold_requested_until =
+                         unban_hold_requested_until - make_interval(secs => $1)",
             )
             .bind(seconds as f64)
             .execute(pool)
@@ -172,7 +174,7 @@ async fn shared_rule_keeps_its_writer_and_hold_until_the_last_end(db: Db) {
     w.advance(62);
     let before = only(&w).await;
     assert_ne!(before.last_event_id, before.triggering_event_id);
-    assert!(before.unban_hold_until.is_some());
+    assert!(before.unban_hold_requested_until.is_some());
     check(&w, 1).await;
     assert_eq!(
         send(&w, report("creator", "unban")).await["status"],

@@ -75,8 +75,9 @@ impl UnbanTerms<'_> {
         let mut decision = UnbanDecision::default();
         for rule in rules {
             let deferred_live = rule.deferred_by.is_some() && rule.expires_at > now;
-            let hold_open =
-                rule.deferred_by.is_none() && rule.unban_hold_until.is_some_and(|hold| now < hold);
+            // Capped by the expiry that this locked row has now.
+            let hold = rule.effective_unban_hold_until();
+            let hold_open = rule.deferred_by.is_none() && hold.is_some_and(|hold| now < hold);
             let decided = if deferred_live || hold_open {
                 super::prepare_detector_deferral(
                     owners,
@@ -86,7 +87,7 @@ impl UnbanTerms<'_> {
                     self.actor,
                     reason(),
                     unban_event_id,
-                    rule.unban_hold_until.unwrap_or(rule.expires_at),
+                    hold.unwrap_or(rule.expires_at),
                     self.binding,
                     now,
                 )

@@ -184,7 +184,7 @@ async fn fixture(pool: &PgPool, kind: FlowKind, host: u8) -> Fixture {
             let operation_id = Uuid::new_v4();
             expected_operation_id = Some(operation_id);
             let deferred_at = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(30);
-            row.unban_hold_until = Some(deferred_at);
+            row.unban_hold_requested_until = Some(deferred_at);
             row.deferred_by = Some(DeferredUnban {
                 operation_id,
                 event_id: Uuid::new_v4(),

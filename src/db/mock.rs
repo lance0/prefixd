@@ -1824,7 +1824,6 @@ impl RepositoryTrait for MockRepository {
                     .find(|m| m.mitigation_id == deferral.mitigation_id)
                     .expect("deferral target just checked");
                 current.expires_at = current.expires_at.min(deferral.hold_until);
-                current.unban_hold_until = Some(deferral.hold_until);
                 current.updated_at = now;
                 current.deferred_by = Some(deferral.deferred.clone());
                 let mut entry = crate::observability::AuditEntry::unban_deferred(
@@ -3705,7 +3704,7 @@ impl RepositoryTrait for MockRepository {
             let cleared = updated.deferred_by.take();
             audit.push(request.audit(&updated));
             // Like PostgreSQL, the extension that raises expiry clears a
-            // deferral and leaves `unban_hold_until` alone (ADR 036 §3).
+            // deferral and leaves `unban_hold_requested_until` alone (ADR 036 §3).
             if let Some(deferred) = &cleared {
                 audit.push(AuditEntry::unban_deferral_cleared(
                     &updated,
@@ -5409,7 +5408,10 @@ mod unban_plan_tests {
         assert!(row.deferred_by.is_none());
         assert_eq!(row.updated_at, target.updated_at);
         assert_eq!(row.expires_at, target.expires_at);
-        assert_eq!(row.unban_hold_until, target.unban_hold_until);
+        assert_eq!(
+            row.unban_hold_requested_until,
+            target.unban_hold_requested_until
+        );
         // The pending request still completes under its stored version token.
         let completed = repo
             .finish_withdrawal(&commit.requests[0], None)

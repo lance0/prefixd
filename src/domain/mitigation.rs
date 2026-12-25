@@ -493,7 +493,7 @@ pub struct MitigationRow {
     pub signal_group_id: Option<Uuid>,
     pub origin_mode: Option<String>,
     #[sqlx(try_from = "crate::time::NullableColumn")]
-    pub unban_hold_until: Option<Timestamp>,
+    pub unban_hold_requested_until: Option<Timestamp>,
     pub deferred_unban_operation_id: Option<Uuid>,
     pub deferred_unban_event_id: Option<Uuid>,
     pub deferred_unban_source: Option<String>,
@@ -538,10 +538,11 @@ pub struct Mitigation {
     /// the correlation engine's corroboration logic.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signal_group_id: Option<Uuid>,
-    /// Deadline before which a detector unban is deferred (ADR 036). `None`
-    /// when the hold is off. Stored at ban time and never raised.
+    /// The latest ban plus its hold (ADR 036); `None` when the hold is off.
+    /// Not capped by `expires_at`: decide and report with
+    /// [`Mitigation::effective_unban_hold_until`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unban_hold_until: Option<Timestamp>,
+    pub unban_hold_requested_until: Option<Timestamp>,
     /// The deferred unban, while one is set. It is cleared by a re-ban or an
     /// operator extension, and kept on terminal rows as retention history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -566,7 +567,7 @@ impl Mitigation {
     ) -> Self {
         let scope_hash = intent.match_criteria.scope_hash_for(intent.action_type);
         let expires_at = now + SignedDuration::from_secs(intent.ttl_seconds as i64);
-        let unban_hold_until = hold_deadline(now, intent.unban_hold_seconds, expires_at);
+        let unban_hold_requested_until = hold_deadline(now, intent.unban_hold_seconds);
 
         Self {
             mitigation_id: Uuid::new_v4(),
@@ -593,7 +594,7 @@ impl Mitigation {
             acknowledged_at: None,
             acknowledged_by: None,
             signal_group_id: None,
-            unban_hold_until,
+            unban_hold_requested_until,
             deferred_by: None,
             origin_mode: None,
         }
@@ -699,7 +700,7 @@ impl Mitigation {
             acknowledged_at: row.acknowledged_at,
             acknowledged_by: row.acknowledged_by,
             signal_group_id: row.signal_group_id,
-            unban_hold_until: row.unban_hold_until,
+            unban_hold_requested_until: row.unban_hold_requested_until,
             deferred_by,
             origin_mode,
         })
@@ -724,6 +725,13 @@ impl Mitigation {
         self.origin_mode == Some(OperationMode::DryRun)
     }
 
+    /// Deadline before which a detector unban is deferred: a hold never keeps
+    /// a rule past its current expiry.
+    pub fn effective_unban_hold_until(&self) -> Option<Timestamp> {
+        self.unban_hold_requested_until
+            .map(|hold| hold.min(self.expires_at))
+    }
+
     /// A detector ban extends the lifetime and refreshes the hold from this
     /// ban (ADR 036). The hold never raises expiry.
     pub fn extend_ttl(
@@ -737,7 +745,7 @@ impl Mitigation {
         if new_expires > self.expires_at {
             self.expires_at = new_expires;
         }
-        self.unban_hold_until = hold_deadline(now, unban_hold_seconds, self.expires_at);
+        self.unban_hold_requested_until = hold_deadline(now, unban_hold_seconds);
         self.updated_at = now;
         self.last_event_id = event_id;
     }
@@ -769,14 +777,9 @@ impl Mitigation {
     }
 }
 
-/// `min(ban time + hold, expires_at)`; `None` when the hold is off.
-fn hold_deadline(
-    now: Timestamp,
-    unban_hold_seconds: u32,
-    expires_at: Timestamp,
-) -> Option<Timestamp> {
-    (unban_hold_seconds > 0)
-        .then(|| (now + SignedDuration::from_secs(unban_hold_seconds as i64)).min(expires_at))
+/// Ban time + hold; `None` when the hold is off.
+fn hold_deadline(now: Timestamp, unban_hold_seconds: u32) -> Option<Timestamp> {
+    (unban_hold_seconds > 0).then(|| now + SignedDuration::from_secs(unban_hold_seconds as i64))
 }
 
 fn deferred_unban_from_row(row: &MitigationRow) -> Result<Option<DeferredUnban>> {
