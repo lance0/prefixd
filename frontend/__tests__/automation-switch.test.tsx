@@ -194,6 +194,25 @@ describe("a pause", () => {
     expect(line()).not.toHaveTextContent("may still add")
   })
 
+  it("does not put its late answer over a newer state", async () => {
+    const answer = deferred<Response>()
+    const late = paused(1, "alice", "test")
+    stored = active(0)
+    controller.route("POST", PAUSE, () => answer.promise)
+    const { poll } = await show()
+    await send("Pause")
+    stored = active(2)
+    await poll()
+    controller.route("GET", "/v1/health/detail", () => deferred<Response>().promise)
+    const reads = controller.calls("GET", "/v1/health/detail").length
+    answer.resolve(json({ ...late, changed: true, durable: true, local_drain: "finished" }))
+    await isClosed()
+    expect(line()).toHaveTextContent("AutomationOn")
+    expect(line()).toHaveTextContent("Automation was changed again before the answer arrived. This is the newer state.")
+    expect(screen.queryByText("Automation is paused", inToast)).not.toBeInTheDocument()
+    expect(controller.calls("GET", "/v1/health/detail")).toHaveLength(reads + 1)
+  })
+
   it("says that the reason was not saved when somebody else was first", async () => {
     controller.route("POST", PAUSE, () => { stored = paused(5); return saved({ changed: false, local_drain: "finished" }) })
     await show()
@@ -399,6 +418,17 @@ describe("somebody else changes the state while the dialog is open", () => {
     expect(within(dialog).queryByRole("button", { name: "Keep it on" })).not.toBeInTheDocument()
   })
 
+  it("does not pause what was paused and resumed meanwhile", async () => {
+    const { poll } = await show()
+    const { dialog, submit, reason } = await ask("Pause")
+    fireEvent.change(reason, { target: { value: "test" } })
+    await waitFor(() => expect(submit).toBeEnabled())
+    stored = active(6)
+    await poll()
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("Automation was paused and resumed again meanwhile. Close this and start again")
+    expect(submit).toBeDisabled()
+  })
+
   it.each([
     ["resumed", active(8), "Automation is on already."],
     ["resumed and paused again", paused(9, "carol", "second fault"), "Automation was resumed and paused again meanwhile by carol: second fault. Close this and start again"],
@@ -425,6 +455,19 @@ describe("somebody else changes the state while the dialog is open", () => {
     await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("paused again meanwhile by carol: second fault."))
     expect(controller.calls("POST", RESUME)).toHaveLength(0)
     expect(submit).toBeDisabled()
+  })
+
+  it("sends no resume when health shows a newer pause before the last look is answered", async () => {
+    stored = paused(7)
+    const look = deferred<Response>()
+    controller.route("GET", "/v1/automation", () => look.promise)
+    const { poll } = await show()
+    const { dialog } = await send("Resume")
+    stored = paused(9, "carol", "second fault")
+    await poll()
+    look.resolve(json(paused(7)))
+    await waitFor(() => expect(within(dialog).getByRole("alert")).toHaveTextContent("paused again meanwhile by carol: second fault."))
+    expect(controller.calls("POST", RESUME)).toHaveLength(0)
   })
 
   it("sends no resume when the state cannot be read right before it", async () => {

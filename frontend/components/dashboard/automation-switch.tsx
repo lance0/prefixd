@@ -35,11 +35,19 @@ const MONO = "font-mono text-[0.8125rem]"
 const byWhom = ({ paused_by: by, reason }: AutomationStatus) => `${by ? ` by ${by}` : ""}${reason ? `: ${reason}` : ""}`
 const sentence = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`)
 
+/** Every pause and every resume adds 1 to the revision, which starts at 0. An unknown state has none and is never the newer one. */
+const isNewer = (known: AutomationStatus | undefined, than: AutomationStatus): known is AutomationStatus =>
+  known?.revision !== undefined && than.revision !== undefined && known.revision > than.revision
+
 /** Why the question on the screen is no longer the right one, or null. An unknown state says nothing. */
 function changeOf({ kind, seen }: Target, now: AutomationStatus | undefined): string | null {
   if (!now || now.state === "unknown") return null
 
-  if (kind === "pause") return now.state === "paused" ? sentence(`Automation is paused already${byWhom(now)}`) : null
+  if (kind === "pause") {
+    if (now.state === "paused") return sentence(`Automation is paused already${byWhom(now)}`)
+
+    return now.revision === seen.revision ? null : "Automation was paused and resumed again meanwhile. Close this and start again if it still needs a pause."
+  }
 
   if (now.state === "active") return "Automation is on already."
 
@@ -49,7 +57,7 @@ function changeOf({ kind, seen }: Target, now: AutomationStatus | undefined): st
 /** Pauses and resumes automation: the button for admins, what is left to say after it, and the question before it. */
 export function useAutomationSwitch(health: HealthResponse | undefined) {
   const { isAdmin } = usePermissions()
-  const { mutate } = useSWRConfig()
+  const { cache, mutate } = useSWRConfig()
   const trigger = useRef<HTMLButtonElement>(null)
   const [target, setTarget] = useState<Target | null>(null)
   const [isSending, setIsSending] = useState(false)
@@ -61,14 +69,31 @@ export function useAutomationSwitch(health: HealthResponse | undefined) {
   const review = useSWR(target?.kind === "resume" ? ["automation-review", target.opening] : null, getAutomationReview, { revalidateOnFocus: false })
   const isReviewing = target?.kind === "resume" && !review.data && !review.error
 
-  /** What the controller has just said, on every page at once. Health is read again, and an older read of it is dropped. */
-  const show = (automation: AutomationStatus) => mutate<HealthDetailSnapshot>("health-detail", (old) => old && { ...old, automation })
+  /** From the cache: a request that waits for its answer still has the `live` from before it. */
+  const latest = () => (cache.get("health-detail")?.data as HealthDetailSnapshot | undefined)?.automation
 
+  /**
+   * What the controller has just said, on every page at once, unless a newer state is known: a pause is answered some
+   * time after it is saved. Health is read again, and an older read of it is dropped. Returns the state that is shown.
+   */
+  function show(automation: AutomationStatus) {
+    const known = latest()
+    const shown = isNewer(known, automation) ? known : automation
+    void mutate<HealthDetailSnapshot>("health-detail", (old) => old && { ...old, automation: shown })
+
+    return shown
+  }
+
+  /** False when the state has changed again since `now`, which is said instead of `text`. */
   function finish(now: AutomationStatus, text: ReactNode) {
-    void show(now)
+    const shown = show(now)
+    const isCurrent = shown === now
+    const said = isCurrent ? text : "Automation was changed again before the answer arrived. This is the newer state."
     setTarget(null)
     setFailure(null)
-    setNote(text ? { text, revision: now.revision } : null)
+    setNote(said ? { text: said, revision: shown.revision } : null)
+
+    return isCurrent
   }
 
   const settle = useEffectEvent((now: AutomationStatus) => {
@@ -83,7 +108,7 @@ export function useAutomationSwitch(health: HealthResponse | undefined) {
       return
     }
 
-    void show(now)
+    show(now)
     const change = changeOf(target, now)
     setFailure(change ? { kind: "changed", text: change } : { kind: "refused", text: `The controller did not confirm the change. Automation is still ${isOn ? "on" : "paused"}. You can try again.` })
   })
@@ -120,7 +145,7 @@ export function useAutomationSwitch(health: HealthResponse | undefined) {
 
   function fail(error: Error) {
     if (!apiErrorRefused(error)) {
-      void show({ state: "unknown" })
+      show({ state: "unknown" })
       setFailure({ kind: "checking", text: "The controller did not confirm the change.", detail: "It may be saved. Reading the state again…" })
 
       return
@@ -139,10 +164,7 @@ export function useAutomationSwitch(health: HealthResponse | undefined) {
 
     if (!answer.changed) finish(answer, `${sentence(isPaused ? `Automation was paused already${byWhom(answer)}` : "Automation was on already")} Your reason was not saved.`)
     else if (isPaused && answer.local_drain !== "finished") finish(answer, MAY_STILL_ADD)
-    else {
-      finish(answer, null)
-      toast.success(isPaused ? "Automation is paused" : "Automation is on again")
-    }
+    else if (finish(answer, null)) toast.success(isPaused ? "Automation is paused" : "Automation is on again")
   }
 
   /** False also after success: the dialog is closed here, so that the focus goes back to the button, which stays. */
@@ -157,7 +179,8 @@ export function useAutomationSwitch(health: HealthResponse | undefined) {
       if (target.kind === "resume") {
         // The API takes no revision, so a pause that somebody else started meanwhile is looked for right before.
         const now = await getAutomation().catch(() => null)
-        const change = now && changeOf(target, now)
+        // Health may have been read later than this answer.
+        const change = now && (changeOf(target, now) ?? changeOf(target, latest()))
 
         if (!now || now.state === "unknown" || change) {
           void mutate("health-detail")
