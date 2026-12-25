@@ -87,6 +87,10 @@ An Admin paused automatic mitigations at this POP. Detector bans are recorded an
 create or extend nothing. Unbans, expiry, reconciliation and manual actions
 continue. A pause holds across restarts and failovers and never ends by itself.
 
+In the dashboard, an Admin uses **Settings → System → Resume automation**. It
+shows who paused and why, the numbers of the review, and asks for a reason. Fix
+the detector first, as in step 2. The same steps with the API:
+
 1. Find out who paused and why:
 
    ```bash
