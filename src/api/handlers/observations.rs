@@ -218,6 +218,7 @@ pub async fn list_audit(
                 query: search,
                 target_type: query.target_type,
                 target_id: query.target_id,
+                targets: Vec::new(),
             })
             .await?;
         let actions = if include_actions {
@@ -570,6 +571,8 @@ pub async fn generate_incident_report(
         return AppError(super::auth_status_error(status)).into_response();
     }
 
+    let include_operator_details = principal.has_role(crate::domain::OperatorRole::Operator);
+
     // Require exactly one of mitigation_id or ip
     let (ip, saved_owner) = match (query.mitigation_id, &query.ip) {
         (Some(mid), None) => {
@@ -619,65 +622,86 @@ pub async fn generate_incident_report(
         ));
     }
 
+    const EVENT_LIMIT: u32 = 1000;
+    const MITIGATION_LIMIT: u32 = 100;
+    const AUDIT_LIMIT: u32 = 1000;
+
     // CIDRs select exact stored targets. Detector events remain host-only; do not
     // substitute the network address or imply an aggregate of addresses inside it.
-    let (events, mitigations) = if is_cidr {
-        match state.repo.list_mitigations_by_ip(&ip, 100).await {
-            Ok(mitigations) => (Vec::new(), mitigations),
+    let (events, events_truncated, mitigations, mitigations_truncated) = if is_cidr {
+        match state
+            .repo
+            .list_mitigations_by_ip(&ip, MITIGATION_LIMIT + 1)
+            .await
+        {
+            Ok(mut mitigations) => {
+                let truncated = mitigations.len() > MITIGATION_LIMIT as usize;
+                mitigations.truncate(MITIGATION_LIMIT as usize);
+                (Vec::new(), false, mitigations, truncated)
+            }
             Err(error) => return incident_report_internal(error),
         }
     } else {
         match tokio::try_join!(
-            state.repo.list_events_by_ip(&ip, 1000),
-            state.repo.list_mitigations_by_ip(&ip, 100),
+            state.repo.list_events_by_ip(&ip, EVENT_LIMIT + 1),
+            state.repo.list_mitigations_by_ip(&ip, MITIGATION_LIMIT + 1),
         ) {
-            Ok(data) => data,
+            Ok((mut events, mut mitigations)) => {
+                let events_truncated = events.len() > EVENT_LIMIT as usize;
+                events.truncate(EVENT_LIMIT as usize);
+                let mitigations_truncated = mitigations.len() > MITIGATION_LIMIT as usize;
+                mitigations.truncate(MITIGATION_LIMIT as usize);
+                (events, events_truncated, mitigations, mitigations_truncated)
+            }
             Err(error) => return incident_report_internal(error),
         }
     };
 
-    // Determine earliest timestamp across all events/mitigations for audit range
-    let earliest: Option<Timestamp> = {
-        let event_min = events.iter().map(|e| e.event_timestamp).min();
-        let mit_min = mitigations.iter().map(|m| m.created_at).min();
-        match (event_min, mit_min) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    };
-
-    // Fetch audit entries
-    let audit_params = crate::db::ListParams {
-        limit: 1000,
-        cursor: None,
-        start: earliest,
-        end: None,
-    };
-    let all_audit = match state.repo.list_audit(&audit_params).await {
-        Ok(entries) => entries,
-        Err(error) => return incident_report_internal(error),
-    };
-
-    // Build set of relevant IDs (mitigation IDs + event IDs) for filtering audit
-    let relevant_ids: std::collections::HashSet<String> = {
-        let mut ids = std::collections::HashSet::new();
-        for m in &mitigations {
-            ids.insert(m.mitigation_id.to_string());
-        }
-        for e in &events {
-            ids.insert(e.event_id.to_string());
-        }
-        ids
-    };
-
-    let audit_entries: Vec<&crate::observability::AuditEntry> = all_audit
+    // Filter by the incident's exact targets in SQL so the limit applies to
+    // matching rows, not to newer unrelated rows of the whole controller.
+    // No time bound: an event's time comes from the detector's clock.
+    let audit_targets: Vec<(String, String)> = mitigations
         .iter()
-        .filter(|a| {
-            a.target_id
-                .as_ref()
-                .is_some_and(|tid| relevant_ids.contains(tid))
-        })
+        .map(|m| ("mitigation".to_string(), m.mitigation_id.to_string()))
+        .chain(
+            events
+                .iter()
+                .map(|e| ("event".to_string(), e.event_id.to_string())),
+        )
         .collect();
+    let (audit_entries, audit_truncated) = if audit_targets.is_empty() {
+        (Vec::new(), false)
+    } else {
+        let audit_params = crate::db::ListParams {
+            limit: AUDIT_LIMIT + 1,
+            cursor: None,
+            start: None,
+            end: None,
+        };
+        let rows = match state
+            .repo
+            .list_audit_filtered(&crate::db::AuditListParams {
+                pagination: audit_params,
+                targets: audit_targets,
+                ..Default::default()
+            })
+            .await
+        {
+            Ok(entries) => entries,
+            Err(error) => return incident_report_internal(error),
+        };
+        let truncated = rows.len() > AUDIT_LIMIT as usize;
+        let rows = if truncated {
+            rows.into_iter().take(AUDIT_LIMIT as usize).collect()
+        } else {
+            rows
+        };
+        (
+            rows.into_iter().map(|row| row.entry).collect::<Vec<_>>(),
+            truncated,
+        )
+    };
+    let audit_entries: Vec<&crate::observability::AuditEntry> = audit_entries.iter().collect();
 
     // A rule's saved customer is authoritative, and a saved service ID stays
     // even when inventory no longer lists it. The service name appears only
@@ -777,10 +801,14 @@ pub async fn generate_incident_report(
             timeline.push(TimelineEntry {
                 timestamp: withdrawn_at,
                 kind: "Mitigation".to_string(),
-                description: format!(
-                    "Mitigation `{}` {} — {}",
-                    m.mitigation_id, m.status, m.reason,
-                ),
+                description: if include_operator_details {
+                    format!(
+                        "Mitigation `{}` {} — {}",
+                        m.mitigation_id, m.status, m.reason,
+                    )
+                } else {
+                    format!("Mitigation `{}` {}", m.mitigation_id, m.status)
+                },
             });
         }
     }
@@ -789,15 +817,26 @@ pub async fn generate_incident_report(
         timeline.push(TimelineEntry {
             timestamp: a.timestamp,
             kind: "Audit".to_string(),
-            description: format!(
-                "`{}` by {}{}",
-                a.action,
-                a.actor_id.as_deref().unwrap_or("system"),
-                a.target_id
-                    .as_ref()
-                    .map(|tid| format!(" on `{}`", tid))
-                    .unwrap_or_default(),
-            ),
+            description: if include_operator_details {
+                format!(
+                    "`{}` by {}{}",
+                    a.action,
+                    a.actor_id.as_deref().unwrap_or("system"),
+                    a.target_id
+                        .as_ref()
+                        .map(|tid| format!(" on `{}`", tid))
+                        .unwrap_or_default(),
+                )
+            } else {
+                format!(
+                    "`{}`{}",
+                    a.action,
+                    a.target_id
+                        .as_ref()
+                        .map(|tid| format!(" on `{}`", tid))
+                        .unwrap_or_default(),
+                )
+            },
         });
     }
 
@@ -825,6 +864,21 @@ pub async fn generate_incident_report(
             "- **Service**: {} (`{}`)\n",
             service_name.as_deref().unwrap_or(sid),
             sid
+        ));
+    }
+    if events_truncated {
+        md.push_str(&format!(
+            "- **Limit**: host events show the newest {EVENT_LIMIT}; older events are omitted.\n"
+        ));
+    }
+    if mitigations_truncated {
+        md.push_str(&format!(
+            "- **Limit**: mitigations show the newest {MITIGATION_LIMIT}; older mitigations are omitted.\n"
+        ));
+    }
+    if audit_truncated {
+        md.push_str(&format!(
+            "- **Limit**: the audit trail shows the newest {AUDIT_LIMIT} matching entries; older entries are omitted.\n"
         ));
     }
     md.push('\n');
@@ -966,16 +1020,29 @@ pub async fn generate_incident_report(
     // Audit trail
     if !audit_entries.is_empty() {
         md.push_str("## Audit Trail\n\n");
-        md.push_str("| Timestamp | Action | Actor | Target |\n");
-        md.push_str("|-----------|--------|-------|--------|\n");
-        for a in &audit_entries {
-            md.push_str(&format!(
-                "| {} | {} | {} | {} |\n",
-                crate::time::rfc3339(a.timestamp),
-                a.action,
-                a.actor_id.as_deref().unwrap_or("system"),
-                a.target_id.as_deref().unwrap_or("—"),
-            ));
+        if include_operator_details {
+            md.push_str("| Timestamp | Action | Actor | Target |\n");
+            md.push_str("|-----------|--------|-------|--------|\n");
+            for a in &audit_entries {
+                md.push_str(&format!(
+                    "| {} | {} | {} | {} |\n",
+                    crate::time::rfc3339(a.timestamp),
+                    a.action,
+                    a.actor_id.as_deref().unwrap_or("system"),
+                    a.target_id.as_deref().unwrap_or("—"),
+                ));
+            }
+        } else {
+            md.push_str("| Timestamp | Action | Target |\n");
+            md.push_str("|-----------|--------|--------|\n");
+            for a in &audit_entries {
+                md.push_str(&format!(
+                    "| {} | {} | {} |\n",
+                    crate::time::rfc3339(a.timestamp),
+                    a.action,
+                    a.target_id.as_deref().unwrap_or("—"),
+                ));
+            }
         }
         md.push('\n');
     }

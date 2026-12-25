@@ -2798,6 +2798,11 @@ impl RepositoryTrait for MockRepository {
                         .target_id
                         .as_ref()
                         .is_none_or(|id| e.target_id.as_ref() == Some(id))
+                    && (filters.targets.is_empty()
+                        || filters.targets.iter().any(|(target_type, target_id)| {
+                            e.target_type.as_deref() == Some(target_type.as_str())
+                                && e.target_id.as_deref() == Some(target_id.as_str())
+                        }))
             })
             .filter(|e| {
                 params

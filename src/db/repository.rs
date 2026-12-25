@@ -3889,6 +3889,20 @@ impl RepositoryTrait for Repository {
             condition(&mut query, "target_id = ");
             query.push_bind(target_id);
         }
+        if !filters.targets.is_empty() {
+            condition(&mut query, "(target_type, target_id) IN (");
+            for (index, (target_type, target_id)) in filters.targets.iter().enumerate() {
+                if index > 0 {
+                    query.push(", ");
+                }
+                query.push("(");
+                query.push_bind(target_type);
+                query.push(", ");
+                query.push_bind(target_id);
+                query.push(")");
+            }
+            query.push(")");
+        }
         if let Some(action) = filters.action.as_deref() {
             condition(&mut query, "action = ");
             query.push_bind(action);
