@@ -839,18 +839,19 @@ pub async fn announce_flowspec(
 }
 
 /// Seed the renewal bound from the stored active leased rows already read by
-/// startup validation, then start the renewal loop when the keeper renews.
-/// A dry-run keeper neither seeds nor renews.
+/// startup validation, then start the renewal loop when the keeper renews and
+/// the speaker provides injection leases. A dry-run keeper neither seeds nor
+/// renews.
 pub fn start_lease_renewals_from_rows(
     keeper: std::sync::Arc<LeaseKeeper>,
     announcer: std::sync::Arc<dyn FlowSpecAnnouncer>,
     active_rows: &[Mitigation],
-) {
-    if !keeper.renewing {
-        return;
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !keeper.renewing || announcer.injection_leases().is_none() {
+        return None;
     }
     keeper.seed_from_active_rows(active_rows);
-    tokio::spawn(run_lease_renewals(keeper, announcer));
+    Some(tokio::spawn(run_lease_renewals(keeper, announcer)))
 }
 
 /// Independent renewal, confirmation and restart-probe loops.
@@ -1434,11 +1435,12 @@ mod tests {
         assert_eq!(keeper.generation(), Some(first));
         let start = Instant::now();
         let renewed = speaker.renewed.notified();
-        start_lease_renewals_from_rows(
+        let lease_task = start_lease_renewals_from_rows(
             keeper.clone(),
             speaker.clone(),
             &repo.active_mitigations_for_pop("pop-a").await.unwrap(),
-        );
+        )
+        .expect("enforced keeper with lease speaker must return renewal handle");
         tokio::pin!(renewed);
         let mut yields = 0;
         loop {
@@ -1475,6 +1477,7 @@ mod tests {
             .await
             .expect("renewal continues after restart");
         assert!(speaker.live(), "the live lease is not dropped");
+        lease_task.abort();
     }
 
     /// A dry-run keeper never renews: even with live leased rows in the
@@ -1490,10 +1493,44 @@ mod tests {
         keeper.recover(speaker.as_ref()).await.unwrap();
         let mut row = leased_rule(300);
         row.expires_at = Timestamp::now() + jiff::SignedDuration::from_secs(300);
-        start_lease_renewals_from_rows(keeper.clone(), speaker.clone(), &[row]);
+        assert!(
+            start_lease_renewals_from_rows(keeper.clone(), speaker.clone(), &[row]).is_none(),
+            "dry-run must not spawn a lease renewal task"
+        );
         assert_eq!(keeper.health().renew_until, None, "dry-run does not seed");
         tokio::time::advance(Duration::from_secs(60)).await;
         assert_eq!(speaker.renewals.load(SeqCst), 0);
+
+        // A speaker without injection leases (such as GoBGP) returns no handle either.
+        let enforced_keeper = std::sync::Arc::new(LeaseKeeper::new(OWNER.into(), 60));
+        let unleased: std::sync::Arc<dyn FlowSpecAnnouncer> =
+            std::sync::Arc::new(crate::bgp::GoBgpAnnouncer::new("http://127.0.0.1:1".into()));
+        assert!(
+            start_lease_renewals_from_rows(enforced_keeper, unleased, &[]).is_none(),
+            "speaker without injection leases must not spawn a lease renewal task"
+        );
+    }
+
+    /// The lease renewal task stays alive across standby, active and lost-fence
+    /// transitions so supervising it never produces a false failure.
+    #[tokio::test(start_paused = true)]
+    async fn lease_renewal_task_stays_alive_across_standby_and_lost_fence() {
+        let speaker = std::sync::Arc::new(FaultyBlackholes::default());
+        let fence = std::sync::Arc::new(crate::fence::ControllerFence::new(false));
+        let keeper =
+            std::sync::Arc::new(LeaseKeeper::new(OWNER.into(), 60).with_fence(fence.clone()));
+        let handle = start_lease_renewals_from_rows(keeper, speaker, &[])
+            .expect("enforced renewing keeper must spawn lease renewal task");
+        for active in [false, true, false] {
+            fence.set(active);
+            tokio::time::advance(Duration::from_secs(65)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                !handle.is_finished(),
+                "lease renewal task exited on fence active={active}"
+            );
+        }
+        handle.abort();
     }
 
     /// A startup stop logs its own reason: the startup read succeeded, so the

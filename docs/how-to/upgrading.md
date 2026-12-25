@@ -762,6 +762,16 @@ indefinitely while liveness and readiness probes stayed healthy. Any
 `prefixd --check` with an error naming `http.rate_limit.burst`; raise `burst`
 to at least `1` (default `500`) before upgrading.
 
+## Reconciliation interval minimum
+
+`timers.reconciliation_interval_seconds` must now be at least `1`. Previously
+`0` passed startup and `prefixd --check` and then panicked the reconciliation
+loop, leaving the server accepting bans without expiring or repairing rules.
+Any `prefixd.yaml` that sets `timers.reconciliation_interval_seconds: 0` now
+fails startup, reload and `prefixd --check` with an error naming
+`timers.reconciliation_interval_seconds`; raise it to at least `1` (default
+`30`) before upgrading.
+
 ## Password length in `prefixdctl`
 
 `prefixdctl operators create` now refuses a password shorter than 8 or longer
