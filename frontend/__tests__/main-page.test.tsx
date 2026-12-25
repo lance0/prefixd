@@ -119,11 +119,15 @@ describe.each(views)("the %s", (view) => {
     controller.route("GET", "/v1/signal-groups", () => failure(500))
     await open(view)
     expect(await screen.findByText("Attacks without a rule could not all be read.")).toBeInTheDocument()
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Attacks reported on at least 2 addresses.")
+    // The menu has a "?" then.
+    expect(screen.getByText("Whether an address needs you is unknown.")).toBeInTheDocument()
   })
 
   it("has no list of needs when nothing waits", async () => {
     await open(view)
     await item("203.0.113.1")
+    expect(screen.queryByText("Whether an address needs you is unknown.")).not.toBeInTheDocument()
     await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Attacks reported on 2 addresses."))
     expect(screen.queryByRole("region", { name: "Needs you" })).not.toBeInTheDocument()
   })
@@ -278,7 +282,8 @@ describe.each(views)("the %s", (view) => {
     const { router } = await open(view)
     const needs = await screen.findByRole("region", { name: "Needs you" })
     expect(needs).toHaveTextContent(/198\.51\.100\.50.*No rule\. The rule could not be added\./)
-    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Attacks reported on 3 addresses. One has no rule and needs you.")
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("1 address needs you.")
+    expect(screen.getByText("1 attack has no rule.")).toBeInTheDocument()
     press("j")
     expect(within(await details()).getByRole("link", { name: "Open the full page" })).toHaveAttribute("href", "/ip-history?ip=198.51.100.50")
     press("Enter")
@@ -400,11 +405,12 @@ describe.each(views)("the %s", (view) => {
     }
   })
 
-  it("has the same attacks in the title and in the number, also a waiting one whose detectors are silent and an outgoing one", async () => {
+  it("has the same attacks below the title and in the number, also a waiting one whose detectors are silent and an outgoing one", async () => {
     events.push(report("203.0.113.3", { outcome: "safelisted" }), report("203.0.113.30", { outcome: "outgoing_only" }), report("203.0.113.1", { event_id: "syn", vector: "syn_flood", outcome: "safelisted" }))
     groups = [group("203.0.113.7")]
     await open(view)
-    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("5 attacks reported on 4 addresses. Three have no rule, and one of them needs you. An attack is reported from 1 address."))
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("1 address needs you."))
+    expect(screen.getByText("3 attacks have no rule, and 1 of them waits for you.")).toBeInTheDocument()
     expect(screen.getByText("Attacks", { selector: "dt" }).nextElementSibling).toHaveTextContent(view === "overview" ? /^52 with a rule, 3 without$/ : /^5$/)
   })
 
@@ -418,6 +424,16 @@ describe.each(views)("the %s", (view) => {
     const panel = await details()
     expect(await within(panel).findByText(/Older reports are not loaded, so this begins at/)).toBeInTheDocument()
     expect(panel).not.toHaveTextContent("in the last hour")
+  })
+
+  it("gives the name of a detector a line of its own where large text leaves no room beside it", async () => {
+    await open(view)
+    fireEvent.click(await item("203.0.113.1"))
+    const latest = await within(await details()).findByRole("region", { name: "Latest reports" })
+    expect(latest).toHaveClass("@container")
+    const [row] = within(latest).getAllByRole("listitem")
+    expect(row).toHaveClass("@max-3xs:flex-wrap")
+    expect(within(row).getByRole("link")).toHaveClass("@max-3xs:basis-4/5", "@max-3xs:whitespace-normal")
   })
 
   it("reads the rules again after a withdrawal, also while an older answer is on its way", async () => {
@@ -545,6 +561,21 @@ it("the Live view shows at most eight attacks as cards and names the rest", asyn
   const attacks = await screen.findByRole("region", { name: "Attacks" })
   await waitFor(() => expect(within(attacks).getAllByRole("listitem")).toHaveLength(8))
   expect(attacks).toHaveTextContent("And 32 smaller or later.")
+})
+
+it("the Live view gives a long address no more than the width of its place, and has it in full", async () => {
+  const long = "2001:db8:1234:5678:9abc:def0:1234:128"
+  live = [rule("long", long)]
+  events = [report(long)]
+  await open("live")
+  await screen.findByRole("region", { name: "Attacks" })
+
+  for (const part of ["Reported traffic", "Attacks", "Rules"]) {
+    const [label] = await within(screen.getByRole("region", { name: part })).findAllByTitle(long)
+    // A truncated text goes to the next line in a narrow place.
+    expect(label).toHaveClass("min-w-0", "truncate")
+    expect(label).toHaveTextContent(long)
+  }
 })
 
 describe.each(views)("an address that sends an attack, on the %s", (view) => {

@@ -269,11 +269,22 @@ exit "$curl_status"
     }
 }
 
-/// The payload of a successful `ban` with `details` on stdin.
+/// The payload of a successful incoming `ban` with `details` on stdin.
 fn ban_payload(details: &str, envs: &[(&str, &str)]) -> serde_json::Value {
-    let run = run_script(
+    ban_payload_for("198.51.100.7", "incoming", details, envs)
+}
+
+fn ban_payload_for(
+    ip: &str,
+    direction: &str,
+    details: &str,
+    envs: &[(&str, &str)],
+) -> serde_json::Value {
+    let run = run_script_args(
         "ban",
-        "198.51.100.7",
+        ip,
+        direction,
+        "250000",
         details,
         &[&format!(
             r#"202|{{"status":"accepted","mitigation_id":"{MITIGATION_ID}"}}"#
@@ -522,9 +533,19 @@ fn community_fixture(name: &str) -> String {
     fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"))
 }
 
-/// The vector and `top_src_ports` the script sends for `details`.
+/// The vector and `top_src_ports` the script sends for `details` on an incoming
+/// attack on 203.0.113.10, the victim in the IPv4 fixtures.
 fn amplification(details: &str, envs: &[(&str, &str)]) -> (String, Option<Vec<u64>>) {
-    let payload = ban_payload(details, envs);
+    amplification_for("203.0.113.10", "incoming", details, envs)
+}
+
+fn amplification_for(
+    ip: &str,
+    direction: &str,
+    details: &str,
+    envs: &[(&str, &str)],
+) -> (String, Option<Vec<u64>>) {
+    let payload = ban_payload_for(ip, direction, details, envs);
     let ports = payload.get("top_src_ports").map(|ports| {
         ports
             .as_array()
@@ -680,9 +701,232 @@ fn mixed_dump_counts_only_udp_samples() {
 
 #[test]
 fn ipv6_dump_reads_the_port_after_the_last_colon() {
-    let (vector, ports) = amplification(&community_fixture("community-ipv6.txt"), &[]);
-    assert_eq!(vector, "udp_amplification");
-    assert_eq!(ports, Some(vec![11211]));
+    // The dump writes the victim as 2001:db8:a::10: the same address, other text.
+    for victim in ["2001:0db8:000a::0010", "2001:DB8:A:0:0:0:0:10"] {
+        let details = community_fixture("community-ipv6.txt");
+        let (vector, ports) = amplification_for(victim, "incoming", &details, &[]);
+        assert_eq!(vector, "udp_amplification", "{victim}");
+        assert_eq!(ports, Some(vec![11211]), "{victim}");
+    }
+}
+
+/// The `gre-flood` and `dns-server-flood` fixtures are the output of FastNetMon
+/// v1.2.9's own print and JSON functions, compiled from its source.
+const SOURCE_BUILT: [(&str, &str); 2] = [("203.0.113.10", ""), ("2001:0db8:0113::0010", "-ipv6")];
+
+/// 1,000,000 pps of GRE count only in FastNetMon's total. Its "Attack protocol"
+/// line names TCP for the 300 pps that remain.
+#[test]
+fn a_flood_outside_tcp_udp_and_icmp_is_unknown() {
+    for (victim, suffix) in SOURCE_BUILT {
+        let details = community_fixture(&format!("community-gre-flood{suffix}.txt"));
+        assert!(details.contains("\nAttack protocol: tcp\n"));
+        assert_eq!(
+            amplification_for(victim, "incoming", &details, &[]),
+            ("unknown".into(), None),
+            "{victim}"
+        );
+        // Without any TCP, UDP or ICMP the line still names TCP, and the tokens
+        // come from the sampled packets.
+        let details = details.replace("Incoming tcp pps: 300 ", "Incoming tcp pps: 0 ");
+        for protocol in ["tcp", "unknown"] {
+            let details = details.replace(
+                "\nAttack protocol: tcp\n",
+                &format!("\nAttack protocol: {protocol}\n"),
+            );
+            assert_eq!(
+                amplification_for(victim, "incoming", &details, &[]),
+                ("unknown".into(), None),
+                "{victim} {protocol}"
+            );
+        }
+    }
+}
+
+/// The sample holds both directions: eight queries of a flood from random ports
+/// and the server's eight answers from port 53.
+#[test]
+fn answers_of_a_flooded_dns_server_are_not_amplification() {
+    for (victim, suffix) in SOURCE_BUILT {
+        let details = community_fixture(&format!("community-dns-server-flood{suffix}.txt"));
+        assert_eq!(
+            amplification_for(victim, "incoming", &details, &[]),
+            ("udp_flood".into(), None),
+            "{victim}"
+        );
+        // Real reflection toward the same server. Its answers count neither
+        // as port 53 nor in the total: 123 has 3 of 8 packets, not 3 of 16.
+        let mut flood = 0;
+        let details: String = details
+            .lines()
+            .map(|line| {
+                let source = line.split_whitespace().nth(2).unwrap_or_default();
+                let remote =
+                    source.starts_with("198.51.100.") || source.starts_with("2001:0db8:0005:");
+                flood += usize::from(remote);
+                if remote && flood <= 3 {
+                    let (address, _) = source.rsplit_once(':').unwrap();
+                    line.replacen(source, &format!("{address}:123"), 1) + "\n"
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect();
+        assert_eq!(
+            amplification_for(victim, "incoming", &details, &[]),
+            ("udp_amplification".into(), Some(vec![123])),
+            "{victim}"
+        );
+    }
+}
+
+#[test]
+fn outgoing_attacks_keep_their_classification() {
+    for (victim, suffix) in SOURCE_BUILT {
+        let details = community_fixture(&format!("community-dns-server-flood{suffix}.txt"));
+        assert_eq!(
+            amplification_for(victim, "outgoing", &details, &[]),
+            ("udp_amplification".into(), Some(vec![53])),
+            "{victim}"
+        );
+        let details = community_fixture(&format!("community-gre-flood{suffix}.txt"));
+        assert_eq!(
+            amplification_for(victim, "outgoing", &details, &[]),
+            ("ack_flood".into(), None),
+            "{victim}"
+        );
+    }
+}
+
+/// The same rows as `native_vector_needs_its_share_of_the_traffic`: each flow is
+/// a protocol, its packets per second and its packet size in bytes.
+#[test]
+fn vector_needs_its_share_of_the_traffic() {
+    type Flows = &'static [(&'static str, u64, u64)];
+    let rows: &[(&str, Flows, &str)] = &[
+        (
+            "half of the packets",
+            &[("udp", 50_000, 500), ("gre", 50_000, 500)],
+            "udp_flood",
+        ),
+        (
+            "less than half",
+            &[("udp", 49_000, 500), ("gre", 51_000, 500)],
+            "unknown",
+        ),
+        (
+            "less than half, ICMP",
+            &[("icmp", 49_000, 84), ("gre", 51_000, 84)],
+            "unknown",
+        ),
+        (
+            "SYN beside QUIC",
+            &[("syn", 80_000, 60), ("udp", 30_000, 1250)],
+            "syn_flood",
+        ),
+        (
+            "larger SYN beside QUIC",
+            &[("syn", 200_000, 60), ("udp", 60_000, 1200)],
+            "syn_flood",
+        ),
+        (
+            "UDP beside a TCP download",
+            &[("udp", 80_000, 64), ("ack", 30_000, 1300)],
+            "udp_flood",
+        ),
+        (
+            "ICMP beside a TCP download",
+            &[("icmp", 60_000, 84), ("ack", 30_000, 1300)],
+            "icmp_flood",
+        ),
+        (
+            "GRE beside a little TCP",
+            &[("gre", 1_000_000, 512), ("ack", 300, 60)],
+            "unknown",
+        ),
+        (
+            "ESP beside ACKs",
+            &[("esp", 100_000, 1400), ("ack", 110_000, 60)],
+            "unknown",
+        ),
+        (
+            "GRE beside small UDP",
+            &[("gre", 100_000, 1400), ("udp", 110_000, 80)],
+            "unknown",
+        ),
+        (
+            "large UDP beside ACKs",
+            &[("udp", 45_000, 1400), ("ack", 60_000, 60)],
+            "unknown",
+        ),
+        // SYN has 27% of all packets: its counter decides, not the vector name.
+        (
+            "large UDP beside ACKs and SYN",
+            &[
+                ("syn", 40_000, 60),
+                ("ack", 60_000, 60),
+                ("udp", 45_000, 1400),
+            ],
+            "unknown",
+        ),
+        (
+            "ACK beside a little UDP",
+            &[("ack", 100_000, 60), ("udp", 10_000, 1250)],
+            "ack_flood",
+        ),
+        // Unclear: an ACK flood, or the ACKs beside a UDP flood.
+        (
+            "ACK beside large UDP",
+            &[("ack", 100_000, 60), ("udp", 60_000, 1250)],
+            "unknown",
+        ),
+    ];
+    for (name, flows, expected) in rows {
+        // The packets and Mbit/s of the flows that `count` takes, as FastNetMon
+        // prints them: whole Mbit/s, truncated.
+        let rates = |count: &[&str]| {
+            let flows = flows.iter().filter(|flow| count.contains(&flow.0));
+            let (pps, bits) = flows.fold((0, 0), |(pps, bits), flow| {
+                (pps + flow.1, bits + flow.1 * flow.2 * 8)
+            });
+            (pps, bits / 1_000_000)
+        };
+        let total = rates(&["syn", "ack", "udp", "icmp", "gre", "esp"]);
+        let (tcp, udp, icmp) = (rates(&["syn", "ack"]), rates(&["udp"]), rates(&["icmp"]));
+        let max = tcp.0.max(udp.0).max(icmp.0);
+        let protocol = [("tcp", tcp), ("udp", udp), ("icmp", icmp)]
+            .into_iter()
+            .find(|(_, rate)| rate.0 == max)
+            .unwrap()
+            .0;
+        let mut details = format!("Attack protocol: {protocol}\n");
+        for (label, (pps, mbps)) in [
+            ("Total incoming", total),
+            ("Incoming tcp", tcp),
+            ("Incoming syn tcp", rates(&["syn"])),
+            ("Incoming udp", udp),
+            ("Incoming icmp", icmp),
+        ] {
+            details +=
+                &format!("{label} traffic: {mbps} mbps\n{label} pps: {pps} packets per second\n");
+        }
+        details += "\nAttack traffic dump\n\nx:1 > y:2 protocol: tcp flags: ack frag: 0\n";
+        assert_eq!(detected_vector(&details), *expected, "{name}");
+
+        // Without a total nothing is compared.
+        let zero = details.replace(
+            &format!("Total incoming pps: {} ", total.0),
+            "Total incoming pps: 0 ",
+        );
+        assert_ne!(detected_vector(&zero), "unknown", "{name}, zero total");
+        // Without a bit total only the packets are.
+        let packets_only = details.replace("Total incoming traffic:", "x:");
+        assert_eq!(
+            detected_vector(&packets_only) == "unknown",
+            max * 2 < total.0,
+            "{name}, no bit total"
+        );
+    }
 }
 
 #[test]

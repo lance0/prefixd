@@ -188,8 +188,8 @@ order_failure() {
 
 # FastNetMon may pad IPv6 groups. Expand them for comparison, not for the
 # payload. IPv4 and its mapped form use the same key.
-address_key() {
-    awk -v ip="${IP,,}" 'BEGIN {
+ADDRESS_KEY_AWK='function address_key(ip,   tail, a, halves, left, right, n, m, i, key) {
+        ip = tolower(ip)
         if (ip ~ /\./) {
             tail = ip
             sub(/^.*:/, "", tail)
@@ -200,10 +200,14 @@ address_key() {
         split(ip, halves, "::")
         n = split(halves[1], left, ":")
         m = split(halves[2], right, ":")
-        for (i=1; i<=n; i++) printf "%04s", left[i]
-        for (i=n+m; i<8; i++) printf "0000"
-        for (i=1; i<=m; i++) printf "%04s", right[i]
-    }' | tr " " 0
+        for (i=1; i<=n; i++) key = key sprintf("%4s", left[i])
+        for (i=n+m; i<8; i++) key = key "0000"
+        for (i=1; i<=m; i++) key = key sprintf("%4s", right[i])
+        gsub(/ /, "0", key)
+        return key
+    }'
+address_key() {
+    awk -v ip="$IP" "$ADDRESS_KEY_AWK"' BEGIN { print address_key(ip) }'
 }
 
 # /proc/PID/stat field 22 distinguishes a reused PID. Strip comm first;
@@ -370,6 +374,36 @@ total_rates() {
         }' <<< "$RAW_DETAILS"
 }
 
+# True when a rule for protocol $1 would miss most of the incoming traffic.
+# FastNetMon counts GRE, ESP and every protocol but TCP, UDP and ICMP only in
+# its total, and does not say which threshold it crossed. The native endpoint
+# has the same rule:
+# - Every protocol needs half of the packets. ICMP and SYN need no more: half
+#   of all packets is not a normal share for them.
+# - UDP: traffic outside TCP, UDP and ICMP must not have most of the bits.
+# - Other TCP: its shares of the packets and of the bits must add up to a
+#   whole, or a flood of large packets hides behind small ACKs.
+# Mbit/s are truncated, so round the three protocols up.
+misses_most_traffic() {
+    awk -v protocol="$1" '
+        /^attack traffic dump|^flow dump/ { exit }
+        /^total incoming pps: [0-9]+ / { total_pps = $4 }
+        /^total incoming traffic: [0-9]+ / { total_mbps = $4 }
+        /^incoming (tcp|udp|icmp) pps: [0-9]+ / { pps[$2] = $4 }
+        /^incoming (tcp|udp|icmp) traffic: [0-9]+ / { mbps[$2] = $4 + 1 }
+        /^incoming syn tcp pps: [0-9]+ / { syn = $5 }
+        END {
+            if (!(protocol in pps) || total_pps + 0 == 0) exit 1
+            if (pps[protocol] * 2 < total_pps) exit 0
+            if (total_mbps + 0 == 0) exit 1
+            if (protocol == "udp" && "tcp" in mbps && "udp" in mbps && "icmp" in mbps)
+                exit !((total_mbps - mbps["tcp"] - mbps["udp"] - mbps["icmp"]) * 2 > total_mbps)
+            if (protocol == "tcp" && "tcp" in mbps && syn * 2 < total_pps)
+                exit !(pps["tcp"] / total_pps + mbps["tcp"] / total_mbps < 1)
+            exit 1
+        }' <<< "$RAW_LOWER"
+}
+
 if [[ "$API_ACTION" == "ban" ]]; then
     # Attack details come on stdin for a ban only; an unban gets none.
     if [[ ! -t 0 ]]; then
@@ -394,7 +428,7 @@ if [[ "$API_ACTION" == "ban" ]]; then
     }
 
     # FastNetMon's own verdict comes first: "Attack protocol: tcp|udp|icmp|unknown",
-    # the protocol with the most packets toward the victim. Background SYN
+    # whichever of the three has the most packets toward the victim. Background SYN
     # counters or TCP ACK samples must not turn a UDP flood into a TCP rule.
     ATTACK_PROTOCOL=$(printf '%s\n' "$RAW_LOWER" | awk '/^attack protocol:/ { print $3; exit }' || true)
     case "$ATTACK_PROTOCOL" in
@@ -421,27 +455,45 @@ if [[ "$API_ACTION" == "ban" ]]; then
             ;;
     esac
 
+    # Attack protocol compares only TCP, UDP and ICMP with each other, so check
+    # the winner against all incoming traffic.
+    if [[ "$DIRECTION" != outgoing ]]; then
+        case "$VECTOR" in
+            syn_flood|ack_flood) PROTOCOL=tcp ;;
+            *) PROTOCOL=${VECTOR%_flood} ;;
+        esac
+        if misses_most_traffic "$PROTOCOL"; then
+            VECTOR="unknown"
+        fi
+    fi
+
     # Reflector source ports (ADR 028). FastNetMon writes one line per sampled
     # packet between "Attack traffic dump" and "Flow dump", such as
     #   2026-10-19 12:00:00.000000 192.0.2.1:123 > 198.51.100.7:40000 protocol: udp frag: 0  packets: 1 size: 468 bytes ttl: 54 sample ratio: 1
+    # The sample holds both directions, so an incoming attack counts only packets
+    # to the victim: a flooded DNS server's answers are not reflection.
     # Sum sampled UDP packets per source port and keep ports whose share is at
     # least PREFIXD_SRC_PORT_MIN_SHARE, ranked by share, at most 64. prefixd keeps
     # only ports in its reflector-port library. Any parse trouble leaves the
     # vector as udp_flood with no ports.
     if [[ "$VECTOR" == "udp_flood" ]]; then
-        SRC_PORTS=$(printf '%s\n' "$RAW_DETAILS" | awk -v share="${PREFIXD_SRC_PORT_MIN_SHARE:-0.2}" '
+        SRC_PORTS=$(printf '%s\n' "$RAW_DETAILS" | awk -v share="${PREFIXD_SRC_PORT_MIN_SHARE:-0.2}" \
+            -v victim="$IP" -v direction="$DIRECTION" "$ADDRESS_KEY_AWK"'
+            BEGIN { victim = address_key(victim) }
             BEGIN { if (share !~ /^(0?\.[0-9]+|1(\.0*)?)$/ || share + 0 <= 0) exit 1 }
             /^Attack traffic dump/ { dump = 1; next }
             /^Flow dump/ { dump = 0 }
             !dump { next }
             {
-                src = ""; proto = ""; packets = ""
+                src = ""; dst = ""; proto = ""; packets = ""
                 for (i = 2; i < NF; i++) {
-                    if ($i == ">") src = $(i - 1)
+                    if ($i == ">") { src = $(i - 1); dst = $(i + 1) }
                     else if ($i == "protocol:") proto = $(i + 1)
                     else if ($i == "packets:") packets = $(i + 1)
                 }
                 if (proto != "udp" || packets !~ /^[0-9]+$/) next
+                sub(/:[0-9]+$/, "", dst)
+                if (direction != "outgoing" && address_key(dst) != victim) next
                 n = split(src, part, ":")
                 port = part[n]
                 if (n < 2 || port !~ /^[0-9]+$/ || port + 0 > 65535) next

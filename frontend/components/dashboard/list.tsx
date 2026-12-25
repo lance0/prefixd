@@ -257,9 +257,11 @@ interface RowProps<T> extends Partial<Pick<Picking<T>, "onPick" | "label">> {
   onSelect: (id: string) => void
   /** Null for a row that cannot be picked. */
   isPicked: boolean | null
+  /** `at` is when it ends. */
+  isByEnd: boolean
 }
 
-function Row<T>({ row, id, columns, at, isSelected, onSelect, isPicked, onPick, label: nameOf }: RowProps<T>) {
+function Row<T>({ row, id, columns, at, isByEnd, isSelected, onSelect, isPicked, onPick, label: nameOf }: RowProps<T>) {
   const { formatTime } = useTimeFormat()
 
   return (
@@ -268,7 +270,7 @@ function Row<T>({ row, id, columns, at, isSelected, onSelect, isPicked, onPick, 
       {columns.map(({ label, cell, className, isMain, says, after, below }) => (isMain ? (
         <td key={label} className={cn("max-w-0 min-w-0 px-4 @max-2xl:py-2", onPick ? "@max-3xs:px-2" : "@max-3xs:px-2.5", className)}>
           <span className="flex min-w-0 items-center gap-2.5 @max-3xs:flex-wrap @max-3xs:gap-y-0">
-            <button type="button" data-item={id} aria-current={isSelected || undefined} className="max-w-full shrink-0 truncate rounded-sm py-0.5 text-left">{cell(row)}<span className="sr-only">, {says ? `${says(row)}, ` : null}{formatTime(at)}</span></button>
+            <button type="button" data-item={id} aria-current={isSelected || undefined} className="max-w-full shrink-0 truncate rounded-sm py-0.5 text-left">{cell(row)}<span className="sr-only">, {says ? `${says(row)}, ` : null}{isByEnd ? "ends " : null}{formatTime(at)}</span></button>
             {after?.(row)}
           </span>
           <span className="mt-0.5 flex min-w-0 items-center gap-2 text-xs text-muted-foreground @max-3xs:flex-wrap @2xl:hidden">{below?.(row)}<span className="ml-auto shrink-0"><DayTime at={at} /></span></span>
@@ -282,7 +284,7 @@ function Row<T>({ row, id, columns, at, isSelected, onSelect, isPicked, onPick, 
 // SAFETY: `memo` keeps the props but loses the type parameter.
 const MemoRow = memo(Row) as typeof Row
 
-/** The rows of one day. The first ones need no heading while they are from today. */
+/** The rows of one day, which are next to each other. The first ones need no heading while they are from today. */
 function useDays<T>(rows: T[], timeOf: (row: T) => string): { key: string; label: string | null; rows: T[] }[] {
   const { dateKey } = useTimeFormat()
 
@@ -291,11 +293,11 @@ function useDays<T>(rows: T[], timeOf: (row: T) => string): { key: string; label
     const today = dateKey(now)
     const yesterday = dateKey(now - 24 * HOUR_MS)
 
-    return Array.from(Map.groupBy(rows, (row) => dateKey(timeOf(row))), ([key, day]) => {
+    return Array.from(Map.groupBy(rows, (row) => dateKey(timeOf(row))), ([key, day], index) => {
       // "2026-Dec-04"
       const [year, month, date] = key.split("-")
 
-      return { key, rows: day, label: key === today ? null : key === yesterday ? "Yesterday" : `${Number(date)} ${month}${today.startsWith(year) ? "" : ` ${year}`}` }
+      return { key, rows: day, label: key === today ? (index === 0 ? null : "Today") : key === yesterday ? "Yesterday" : `${Number(date)} ${month}${today.startsWith(year) ? "" : ` ${year}`}` }
     })
   }, [rows, timeOf, dateKey])
 }
@@ -335,6 +337,8 @@ export interface ListProps<T extends object> {
   onSelect: (id: string) => void
   /** Of the filters in the address. */
   refusal: string | null
+  /** The rows are sorted by when they end, the next one first. `timeOf` is that time then. */
+  isByEnd?: boolean
   /** Clears the filters, or null when none is set. */
   onClear: (() => void) | null
   /** Nothing exists and no filter is set. */
@@ -349,17 +353,17 @@ export interface ListProps<T extends object> {
 }
 
 /** How much of everything the rows are. Only an answer that had more says for certain that there is more. */
-function extentWords(name: string, count: number, { hasMore, isFull }: Pick<ListState<never>, "hasMore" | "isFull">, isFiltered: boolean, elsewhere: string): string {
+function extentWords(name: string, count: number, { hasMore, isFull }: Pick<ListState<never>, "hasMore" | "isFull">, { isFiltered, isByEnd, elsewhere }: { isFiltered: boolean; isByEnd: boolean; elsewhere: string }): string {
   if (!hasMore) return count === 1 ? "Only this one." : `All ${count.toLocaleString("en-US")} ${name}${isFiltered ? " that match" : ""}.`
 
-  return `The newest ${count.toLocaleString("en-US")} ${name}. There ${hasMore === "maybe" ? "can be" : "are"} older ones${isFull ? `, which this list cannot show. ${elsewhere}` : "."}`
+  return `The ${isByEnd ? "next" : "newest"} ${count.toLocaleString("en-US")} ${name}${isByEnd ? " to end" : ""}. There ${hasMore === "maybe" ? "can be" : "are"} ${isByEnd ? "later" : "older"} ones${isFull ? `, which this list cannot show. ${elsewhere}` : "."}`
 }
 
 /**
  * The columns that are given, and the time as the last one. The rows, and what stands in their place: loading, nothing there, nothing for
  * these filters, not readable. Rows that could not be read again stay, and say so.
  */
-export function List<T extends object>({ name, list, columns, idOf, timeOf, selected, onSelect, refusal, onClear, empty, failure, elsewhere = "A filter can find them.", note, picking: offered }: ListProps<T>) {
+export function List<T extends object>({ name, list, columns, idOf, timeOf, selected, onSelect, refusal, isByEnd = false, onClear, empty, failure, elsewhere = "A filter can find them.", note, picking: offered }: ListProps<T>) {
   const { isOld, hasMore, isFull, error, isStale, readAt, retry, loadMore, more } = list
   // That there was nothing for the filters from before says nothing about these ones.
   const rows = isOld && list.rows?.length === 0 ? undefined : list.rows
@@ -399,13 +403,13 @@ export function List<T extends object>({ name, list, columns, idOf, timeOf, sele
             <tr className="h-9 bg-muted/40 text-xs text-muted-foreground @max-2xl:sr-only">
               {picking ? <th scope="col" className="w-10 pl-4 @max-3xs:w-6.5"><span className="sr-only @2xl:hidden">Pick</span><Checkbox checked={pickable.every((id) => picking.picked.has(id))} indeterminate={pickable.some((id) => picking.picked.has(id)) && !pickable.every((id) => picking.picked.has(id))} onCheckedChange={(next) => picking.onPick(pickable, next)} aria-label={picking.allLabel} className="block @max-2xl:hidden" /></th> : null}
               {columns.map(({ label, className, isMain }) => <th key={label} scope="col" className={cn("px-4 text-left font-normal whitespace-nowrap", !isMain && "@max-2xl:hidden", className)}>{label}</th>)}
-              <th scope="col" aria-sort="descending" className="w-28 px-4 text-right font-normal whitespace-nowrap @max-2xl:hidden">Time ({timeZone === "UTC" ? "UTC" : "local"})</th>
+              <th scope="col" aria-sort={isByEnd ? "ascending" : "descending"} className="w-28 px-4 text-right font-normal whitespace-nowrap @max-2xl:hidden">{isByEnd ? "Ends" : "Time"} ({timeZone === "UTC" ? "UTC" : "local"})</th>
             </tr>
           </thead>
           {days.map((day, index) => (
             <tbody key={day.key} className={cn(index === 0 && "@max-2xl:[&>tr:first-child]:border-t-0")}>
               {day.label ? <tr className="border-t"><th scope="rowgroup" colSpan={columns.length + (picking ? 2 : 1)} className="h-9 px-4 pt-1 text-left text-xs font-medium">{day.label}</th></tr> : null}
-              {day.rows.map((row) => <MemoRow key={idOf(row)} row={row} id={idOf(row)} columns={columns} at={timeOf(row)} isSelected={idOf(row) === selected} onSelect={onSelect} isPicked={picking?.canPick(row) ? picking.picked.has(idOf(row)) : null} onPick={picking?.onPick} label={picking?.label} />)}
+              {day.rows.map((row) => <MemoRow key={idOf(row)} row={row} id={idOf(row)} columns={columns} at={timeOf(row)} isByEnd={isByEnd} isSelected={idOf(row) === selected} onSelect={onSelect} isPicked={picking?.canPick(row) ? picking.picked.has(idOf(row)) : null} onPick={picking?.onPick} label={picking?.label} />)}
             </tbody>
           ))}
         </table>
@@ -413,8 +417,8 @@ export function List<T extends object>({ name, list, columns, idOf, timeOf, sele
       {rows && (rows.length > 0 || note) ? (
         <div className="flex min-h-13 flex-wrap items-center justify-between gap-x-6 gap-y-2 border-t px-4 py-2 text-muted-foreground">
           <p className="text-pretty">
-            {rows.length > 0 ? <span role="status" className="tabular-nums">{isOld ? "Loading what matches the filters now…" : extentWords(name, rows.length, list, onClear !== null, elsewhere)}</span> : null}{" "}{note}
-            {more === "failed" ? <span role="alert" className="block text-destructive">The older {name} could not be loaded. Try again.</span> : null}
+            {rows.length > 0 ? <span role="status" className="tabular-nums">{isOld ? "Loading what matches the filters now…" : extentWords(name, rows.length, list, { isFiltered: onClear !== null, isByEnd, elsewhere })}</span> : null}{" "}{note}
+            {more === "failed" ? <span role="alert" className="block text-destructive">The {isByEnd ? "later" : "older"} {name} could not be loaded. Try again.</span> : null}
           </p>
           {hasMore && !isFull ? <Button variant="outline" size="sm" disabled={isOld} aria-disabled={more === "loading" || undefined} onClick={(event) => { void loadAndGoOn(event.currentTarget) }}>{more === "loading" ? <LoaderCircle aria-hidden="true" className="animate-spin motion-reduce:animate-none" /> : null}Load more</Button> : null}
         </div>

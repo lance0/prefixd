@@ -3874,6 +3874,226 @@ async fn alerting_editor_keeps_env_backed_secrets_out_of_saved_config() {
     }
 }
 
+/// End-to-end HTTP tests for position-based (`saved_index`) alerting secret
+/// merge: GET returns `saved_index`, PUT resolves `***` and `*_env` only from
+/// that position, never guesses by channel/region/URL, never leaks secrets in
+/// errors, and never writes or accepts `saved_index` in `alerting.yaml`.
+#[tokio::test]
+async fn alerting_secret_merge_uses_saved_index_without_guessing() {
+    use prefixd::alerting::AlertingConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("alerting.yaml");
+    let mut settings = test_settings();
+    settings.alerting = serde_json::from_value(serde_json::json!({
+        "destinations": [
+            {
+                "type": "slack",
+                "webhook_url": "https://hooks.slack.com/services/T1/B1/secret-s1",
+                "channel": "#a",
+            },
+            {
+                "type": "slack",
+                "webhook_url": "https://hooks.slack.com/services/T1/B2/secret-s2",
+                "channel": "#b",
+            },
+        ],
+    }))
+    .unwrap();
+    settings.alerting.save(&path).unwrap();
+    let state = AppState::new(
+        settings,
+        test_inventory(),
+        test_playbooks(),
+        Arc::new(MockRepository::new()),
+        Arc::new(MockAnnouncer::new()),
+        dir.path().to_path_buf(),
+    )
+    .unwrap();
+    let app = create_test_router(state.clone());
+
+    let send = |method: &str, body: Option<serde_json::Value>| {
+        let request = Request::builder()
+            .method(method)
+            .uri("/v1/config/alerting")
+            .header("content-type", "application/json");
+        let body = body.map_or_else(Body::empty, |body| {
+            Body::from(serde_json::to_vec(&body).unwrap())
+        });
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request.body(body).unwrap()).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+
+    // 1. GET returns saved_index 0 and 1.
+    let (status, initial) = send("GET", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(initial["destinations"][0]["saved_index"], 0, "{initial}");
+    assert_eq!(initial["destinations"][1]["saved_index"], 1, "{initial}");
+
+    // 2. Rename Slack card 0 (#a -> #b) while keeping card 1 (#b): both URLs stay right.
+    let mut both_b = initial.clone();
+    both_b["destinations"][0]["channel"] = "#b".into();
+    let (status, after_both_b) = send("PUT", Some(both_b)).await;
+    assert_eq!(status, StatusCode::OK, "{after_both_b}");
+    let yaml = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !yaml.contains("saved_index"),
+        "saved_index leaked to YAML: {yaml}"
+    );
+    let live = serde_json::to_value(state.alerting.read().await.config()).unwrap();
+    assert_eq!(
+        live["destinations"][0]["webhook_url"],
+        "https://hooks.slack.com/services/T1/B1/secret-s1"
+    );
+    assert_eq!(
+        live["destinations"][1]["webhook_url"],
+        "https://hooks.slack.com/services/T1/B2/secret-s2"
+    );
+
+    // 3. Reorder [card 1, card 0] keeps [S2, S1].
+    let reordered = serde_json::json!({
+        "revision": after_both_b["revision"],
+        "destinations": [
+            after_both_b["destinations"][1],
+            after_both_b["destinations"][0],
+        ],
+        "events": [],
+    });
+    let (status, after_reorder) = send("PUT", Some(reordered)).await;
+    assert_eq!(status, StatusCode::OK, "{after_reorder}");
+    let live = serde_json::to_value(state.alerting.read().await.config()).unwrap();
+    assert_eq!(
+        live["destinations"][0]["webhook_url"],
+        "https://hooks.slack.com/services/T1/B2/secret-s2"
+    );
+    assert_eq!(
+        live["destinations"][1]["webhook_url"],
+        "https://hooks.slack.com/services/T1/B1/secret-s1"
+    );
+    // Reorder back to [S1 (#a), S2 (#b)] for the remove+rename check.
+    let mut restored = serde_json::json!({
+        "revision": after_reorder["revision"],
+        "destinations": [
+            after_reorder["destinations"][1],
+            after_reorder["destinations"][0],
+        ],
+        "events": [],
+    });
+    restored["destinations"][0]["channel"] = "#a".into();
+    let (status, back) = send("PUT", Some(restored)).await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+
+    // 4. Remove card 1 (#b, S2) and rename card 0 (#a -> #b): S1 is kept, S2 is NOT stolen.
+    let mut keep_one = back["destinations"][0].clone();
+    keep_one["channel"] = "#b".into();
+    let (status, after_remove_rename) = send(
+        "PUT",
+        Some(serde_json::json!({
+            "revision": back["revision"],
+            "destinations": [keep_one],
+            "events": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_remove_rename}");
+    let live = serde_json::to_value(state.alerting.read().await.config()).unwrap();
+    assert_eq!(live["destinations"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        live["destinations"][0]["webhook_url"],
+        "https://hooks.slack.com/services/T1/B1/secret-s1"
+    );
+
+    // 5. Stale revision with old saved_index is refused with 409 before merging.
+    let (status, stale) = send(
+        "PUT",
+        Some(serde_json::json!({
+            "revision": back["revision"],
+            "destinations": [back["destinations"][0]],
+            "events": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+
+    // 6. OpsGenie two-step: saved [us: K1, eu: K2]; change card 0 region to eu with "***"
+    //    -> refused naming destination[0] (not card 1); re-enter K1_eu on card 0 -> both right.
+    let (status, og_saved) = send(
+        "PUT",
+        Some(serde_json::json!({
+            "revision": after_remove_rename["revision"],
+            "destinations": [
+                { "type": "opsgenie", "api_key": "opsgenie-secret-k1", "region": "us" },
+                { "type": "opsgenie", "api_key": "opsgenie-secret-k2", "region": "eu" },
+            ],
+            "events": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{og_saved}");
+
+    let mut og_step1 = og_saved.clone();
+    og_step1["destinations"][0]["region"] = "eu".into();
+    let (status, og_refused) = send("PUT", Some(og_step1.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{og_refused}");
+    let errs = validation_errors(&og_refused);
+    assert_eq!(errs.len(), 1, "{og_refused}");
+    assert!(
+        errs[0]
+            .as_str()
+            .unwrap()
+            .starts_with("destination[0] (opsgenie):"),
+        "{og_refused}"
+    );
+    assert!(!og_refused.to_string().contains("opsgenie-secret-k1"));
+    assert!(!og_refused.to_string().contains("opsgenie-secret-k2"));
+
+    // Step 2: re-enter secret on card 0 only; card 1 keeps K2 via saved_index: 1.
+    og_step1["destinations"][0]["api_key"] = "opsgenie-secret-k1-eu".into();
+    let (status, og_step2) = send("PUT", Some(og_step1)).await;
+    assert_eq!(status, StatusCode::OK, "{og_step2}");
+    let live = serde_json::to_value(state.alerting.read().await.config()).unwrap();
+    assert_eq!(live["destinations"][0]["api_key"], "opsgenie-secret-k1-eu");
+    assert_eq!(live["destinations"][1]["api_key"], "opsgenie-secret-k2");
+
+    // 7. "***" without saved_index is refused (no guessing fallback).
+    let (status, no_pos) = send(
+        "PUT",
+        Some(serde_json::json!({
+            "revision": og_step2["revision"],
+            "destinations": [
+                { "type": "opsgenie", "api_key": "***", "region": "eu" },
+            ],
+            "events": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{no_pos}");
+    assert!(
+        validation_errors(&no_pos)[0]
+            .as_str()
+            .unwrap()
+            .contains("destination[0] (opsgenie)"),
+        "{no_pos}"
+    );
+
+    // 8. alerting.yaml refuses saved_index if someone writes it into the file.
+    let bad_file = "destinations:\n  - type: slack\n    saved_index: 0\n    webhook_url: https://hooks.slack.com/services/T/B/X\n";
+    let err = AlertingConfig::from_yaml(bad_file)
+        .expect_err("alerting.yaml must refuse saved_index")
+        .to_string();
+    assert!(err.contains("saved_index"), "{err}");
+}
+
 #[tokio::test]
 async fn test_reload_config_reloads_alerting_yaml() {
     let dir = tempfile::tempdir().unwrap();
@@ -7072,12 +7292,12 @@ async fn test_alertmanager_batched_alerts() {
     }
 }
 
-/// VAL-ADAPT-003: Vector from labels mapping (labels.vector takes priority over alertname)
+/// VAL-ADAPT-003: Vector comes only from labels.vector; alertname is not a fallback
 #[tokio::test]
 async fn test_alertmanager_vector_from_labels() {
     let app = setup_app_correlation(true, 1, 0.5).await;
 
-    // Test with labels.vector present
+    // labels.vector is read; alertname is an ordinary label
     let alert_with_vector = serde_json::json!({
         "status": "firing",
         "labels": {
@@ -7094,7 +7314,7 @@ async fn test_alertmanager_vector_from_labels() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["processed"], 1);
 
-    // Test with only alertname (fallback)
+    // alertname alone does not supply a vector
     let alert_with_alertname = serde_json::json!({
         "status": "firing",
         "labels": {
@@ -7108,7 +7328,14 @@ async fn test_alertmanager_vector_from_labels() {
     let payload = make_alertmanager_payload(&[alert_with_alertname]);
     let (status, json) = post_alertmanager(&app, &payload).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json["processed"], 1);
+    assert_eq!(json["processed"], 0);
+    assert_eq!(json["failed"], 1);
+    assert!(
+        json["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing vector")
+    );
 
     // Test with neither → per-alert error
     let alert_no_vector = serde_json::json!({
@@ -7133,12 +7360,12 @@ async fn test_alertmanager_vector_from_labels() {
     );
 }
 
-/// VAL-ADAPT-004: Victim IP extraction with port stripping
+/// VAL-ADAPT-004: Victim IP comes only from labels.victim_ip; instance is not a fallback
 #[tokio::test]
-async fn test_alertmanager_victim_ip_port_stripping() {
+async fn test_alertmanager_victim_ip_label_only() {
     let app = setup_app_correlation(true, 1, 0.5).await;
 
-    // labels.victim_ip takes priority
+    // labels.victim_ip is read; instance is an ordinary label
     let alert_victim_ip = serde_json::json!({
         "status": "firing",
         "labels": {
@@ -7155,7 +7382,7 @@ async fn test_alertmanager_victim_ip_port_stripping() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(json["processed"], 1);
 
-    // Fallback to instance with port stripping
+    // instance alone does not supply a victim
     let alert_instance = serde_json::json!({
         "status": "firing",
         "labels": {
@@ -7169,7 +7396,14 @@ async fn test_alertmanager_victim_ip_port_stripping() {
     let payload = make_alertmanager_payload(&[alert_instance]);
     let (status, json) = post_alertmanager(&app, &payload).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(json["processed"], 1);
+    assert_eq!(json["processed"], 0);
+    assert_eq!(json["failed"], 1);
+    assert!(
+        json["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing victim_ip")
+    );
 
     // Missing both → per-alert error
     let alert_no_ip = serde_json::json!({
@@ -7810,7 +8044,7 @@ async fn test_alertmanager_partial_batch_failure() {
         "critical",
         "partial_1",
     );
-    // Invalid: missing both victim_ip and instance
+    // Invalid: missing victim_ip
     let invalid_alert = serde_json::json!({
         "status": "firing",
         "labels": {
@@ -10419,7 +10653,7 @@ async fn native_port_rules_use_annotations_and_samples_not_destination_lists() {
     let (app, speaker) = port_rule_app();
     let payload = make_fastnetmon_payload("ban", "203.0.113.10", Some("sample-ports"));
     let mut payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
-    payload["packet_dump_detailed"] = serde_json::json!([{"protocol":"udp","source_port":123,"destination_port":53,"packets":10}]);
+    payload["packet_dump_detailed"] = serde_json::json!([{"protocol":"udp","destination_ip":"203.0.113.10","source_port":123,"destination_port":53,"packets":10}]);
     post_fastnetmon(&app, &payload.to_string()).await;
     let rules = speaker.list_active().await.unwrap();
     assert_eq!(rules.len(), 1);
