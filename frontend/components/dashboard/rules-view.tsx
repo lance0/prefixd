@@ -42,6 +42,14 @@ const STATUS = new Map([
 
 const STATUS_OPTIONS: Option[] = [{ value: "all", label: "Any status" }, ...Array.from(STATUS, ([value, { label }]) => ({ value, label }))]
 
+/** The order is no filter: "Clear filters" leaves it, and the list says how it is sorted. */
+const ORDER = ["sort"] as const
+
+const ORDER_OPTIONS: Option[] = [{ value: "", label: "Newest first" }, { value: "end", label: "Ending first" }]
+
+/** Rules that ended have no time left. By their end the oldest would come first, so they stay the newest first. */
+const HAS_TIME_LEFT: ReadonlySet<string> = new Set(["active", "withdrawing"])
+
 type Values = Record<(typeof FILTERS)[number], string>
 
 const queryOf = ({ q, status, customer, pop }: Values) => ({
@@ -50,11 +58,12 @@ const queryOf = ({ q, status, customer, pop }: Values) => ({
 
 const idOf = ({ id }: RuleRow) => id
 const timeOf = ({ mitigation }: RuleRow) => mitigation.created_at
+const endOf = ({ mitigation }: RuleRow) => mitigation.expires_at
 
-const sourceOf = (values: Values): ListSource<Mitigation> => ({
+const sourceOf = (values: Values, isByEnd: boolean): ListSource<Mitigation> => ({
   name: "mitigations", idOf: (rule) => rule.mitigation_id,
   read: async (limit) => {
-    const { mitigations, has_more } = await getMitigations({ ...queryOf(values), limit })
+    const { mitigations, has_more } = await getMitigations({ ...queryOf(values), sort: isByEnd ? "expires_at" : undefined, limit })
 
     return { rows: mitigations, has_more }
   },
@@ -117,6 +126,9 @@ function AddByHand({ canBlackhole }: { canBlackhole: boolean }) {
 
 function Rules() {
   const { values, refusal, isFiltered, change, clear, cleared, selected, select } = useUrlFilters(FILTERS, DEFAULTS)
+  const { values: { sort }, change: changeOrder } = useUrlFilters(ORDER)
+  const hasTimeLeft = HAS_TIME_LEFT.has(values.status)
+  const isByEnd = hasTimeLeft && sort === "end"
   const router = useRouter()
   const { canWithdraw, isAdmin, role } = usePermissions()
   const { context } = useNowView()
@@ -124,8 +136,9 @@ function Rules() {
   const { attacks } = useAttackRates(HOUR)
   const { data: inventory, error: inventoryError } = useConfigInventory()
   const { data: popRows, error: popsError } = usePops()
-  const list = useList(sourceOf(values), refusal === null ? values : null)
-  const bulk = useBulkWithdraw(list.isOld ? undefined : list.rows)
+  const query = { ...values, isByEnd }
+  const list = useList(sourceOf(values, isByEnd), refusal === null ? query : null)
+  const bulk = useBulkWithdraw(list.isOld ? undefined : list.rows, JSON.stringify(query))
   const rowOf = (rule: Mitigation, isOld: boolean) => ruleRow(rule, steadyState(rule, forRecord(context, isOld)), names)
   const rows = useSteady((list.rows ?? NOTHING).map((rule) => rowOf(rule, list.isStale)))
 
@@ -158,7 +171,7 @@ function Rules() {
     >
       <PageHeader
         title="Rules"
-        note={<>What prefixd limits, drops or marks, the newest first. Routers do not report whether they apply a rule.{role === "viewer" ? " Only an operator or admin can add or change rules." : null}</>}
+        note={<>What prefixd limits, drops or marks, the {isByEnd ? "next to end" : "newest"} first. Routers do not report whether they apply a rule.{role === "viewer" ? " Only an operator or admin can add or change rules." : null}</>}
         actions={<>{canWithdraw ? <AddByHand canBlackhole={isAdmin} /> : null}<ExportButton name="mitigations" headers={CSV} read={async () => (await getAllMitigations(queryOf(values))).map(csvRow)} isEmpty={!list.rows?.length || list.isOld || list.error !== undefined} /></>}
       />
       <Filters onClear={isFiltered ? clear : null}>
@@ -166,11 +179,12 @@ function Rules() {
         <SelectFilter label="Status" value={values.status} options={STATUS_OPTIONS} onChange={(status) => change({ status })} />
         <SelectFilter label="Customer" value={values.customer} options={[{ value: "", label: "All customers" }, ...customers]} rest={inventoryError ? "The customers could not be read" : undefined} onChange={(customer) => change({ customer })} />
         {pops.length > 1 || values.pop || popsError ? <SelectFilter label="Location" value={values.pop} options={[{ value: "", label: "All locations" }, ...pops.map((value) => ({ value, label: value }))]} rest={popsError ? "The locations could not be read" : undefined} onChange={(pop) => change({ pop })} /> : null}
+        {hasTimeLeft ? <SelectFilter label="Order" value={isByEnd ? "end" : ""} options={ORDER_OPTIONS} onChange={(order) => changeOrder({ sort: order })} /> : null}
       </Filters>
       {canWithdraw ? bulk.above : null}
       {rows.length > 0 ? <DiversionsUnknownNotice className="text-warning" /> : null}
       <List
-        name={values.status === "active" ? "active rules" : "rules"} list={{ ...list, rows: list.rows && rows }} columns={COLUMNS} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
+        name={values.status === "active" ? "active rules" : "rules"} list={{ ...list, rows: list.rows && rows }} columns={COLUMNS} idOf={idOf} timeOf={isByEnd ? endOf : timeOf} isByEnd={isByEnd} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
         picking={canWithdraw ? picking : undefined}
         empty={{ title: "No active rules", detail: "Playbooks add a rule when a detector reports an attack.", action: <Button variant="outline" size="sm" onClick={() => change({ status: "all" })}>Show all rules</Button> }}
         failure={(error) => apiErrorMessage(error, "Rules can still be active.")}

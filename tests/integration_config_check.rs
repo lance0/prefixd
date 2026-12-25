@@ -1412,3 +1412,52 @@ fn rate_limit_burst_zero_is_refused_at_check_and_startup() {
         String::from_utf8_lossy(&ok.stderr)
     );
 }
+
+#[test]
+fn reconciliation_interval_zero_is_refused_at_check_and_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let zero_interval = SHIPPED.replace(
+        "reconciliation_interval_seconds: 30",
+        "reconciliation_interval_seconds: 0",
+    );
+    assert_ne!(
+        zero_interval, SHIPPED,
+        "fixture must contain reconciliation_interval_seconds: 30"
+    );
+    write_directory(dir.path(), &zero_interval);
+
+    let output = check(dir.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "prefixd --check must refuse timers.reconciliation_interval_seconds: 0: {stderr}"
+    );
+    assert!(
+        stderr.contains("timers.reconciliation_interval_seconds"),
+        "stderr must name timers.reconciliation_interval_seconds: {stderr}"
+    );
+
+    let load_err = prefixd::config::AppConfig::load(dir.path())
+        .expect_err("startup load must refuse timers.reconciliation_interval_seconds: 0")
+        .to_string();
+    assert!(
+        load_err.contains("timers.reconciliation_interval_seconds"),
+        "load error must name timers.reconciliation_interval_seconds: {load_err}"
+    );
+
+    // Control: reconciliation_interval_seconds: 1 passes both --check and startup load.
+    let one_interval = SHIPPED.replace(
+        "reconciliation_interval_seconds: 30",
+        "reconciliation_interval_seconds: 1",
+    );
+    write_directory(dir.path(), &one_interval);
+    let ok = check(dir.path());
+    assert!(
+        ok.status.success(),
+        "reconciliation_interval_seconds: 1 should pass --check: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let loaded = prefixd::config::AppConfig::load(dir.path())
+        .expect("reconciliation_interval_seconds: 1 should pass startup load");
+    assert_eq!(loaded.settings.timers.reconciliation_interval_seconds, 1);
+}

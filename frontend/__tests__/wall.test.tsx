@@ -107,7 +107,7 @@ function age() {
 const version = (name: string) => controller.route("GET", "/v1/health", () => json({ status: "ok", version: name, auth_mode: "credentials" }))
 
 const title = () => screen.getByRole("heading", { level: 1 })
-const settled = () => waitFor(() => expect(title()).toHaveTextContent(/attacks? (is |are )?reported/i))
+const settled = () => waitFor(() => expect(title()).toHaveTextContent(/attacks? (is |are )?reported|needs? you/i))
 const exit = () => screen.getByRole("button", { name: "Leave wall mode" })
 
 describe("the way in and out", () => {
@@ -204,6 +204,33 @@ describe("what it shows", () => {
     // The speaker confirms them with its next answer.
     await pass(31_000)
     expect(within(rules).getAllByRole("listitem")[0]).toHaveTextContent(/min/)
+  })
+
+  it("counts the addresses that need somebody, and says below what they need", async () => {
+    live = []
+    groups = [group("203.0.113.1")]
+    events = [report("203.0.113.1", "awaiting_corroboration"), report("203.0.113.2", "guardrail_rejected")]
+    open(WALL.href)
+    await waitFor(() => expect(title()).toHaveTextContent("2 addresses need you."))
+    expect(screen.getByText("2 attacks have no rule.")).toBeInTheDocument()
+  })
+
+  it("says at least when the attacks that wait could not be read", async () => {
+    live = []
+    events = [report("203.0.113.1", "guardrail_rejected")]
+    controller.route("GET", "/v1/signal-groups", () => failure(500))
+    open(WALL.href)
+    await waitFor(() => expect(title()).toHaveTextContent("At least 1 address needs you."))
+    expect(screen.getByText("At least 1 attack has no rule.")).toBeInTheDocument()
+  })
+
+  it.each([["on", "mitigated", 1], ["from", "outgoing_only", 0]] as const)("says that needs are unknown beside an attack %s an address", async (where, outcome, rules) => {
+    live = [rule("203.0.113.1")].slice(0, rules)
+    events = [report("203.0.113.1", outcome)]
+    controller.route("GET", "/v1/signal-groups", () => failure(500))
+    open(WALL.href)
+    await waitFor(() => expect(title()).toHaveTextContent(`Attacks reported ${where} at least 1 address.`))
+    expect(screen.getByText("Whether an address needs you is unknown.")).toBeInTheDocument()
   })
 
   it("goes on with an incoming attack when the detector ends an outgoing one", async () => {

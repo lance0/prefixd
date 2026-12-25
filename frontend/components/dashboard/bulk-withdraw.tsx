@@ -175,23 +175,41 @@ const label = (rule: Mitigation) => `Select the rule for ${rule.victim_ip === "a
 
 /**
  * The withdrawal of several rules of a list: the boxes for its rows, and what stands above it.
- * `rows` is undefined while the list does not belong to its filters.
+ * `rows` is undefined while the list does not belong to its filters. `of` names the filters and the
+ * order: what was picked in one list is not picked in the next, where it can be out of sight. The
+ * confirmation closes with its list, unless a request was sent and its results are to be seen.
  */
-export function useBulkWithdraw(rows: Mitigation[] | undefined): { picking: Picking<Mitigation>; above: ReactNode } {
+export function useBulkWithdraw(rows: Mitigation[] | undefined, of: string): { picking: Picking<Mitigation>; above: ReactNode } {
   const { formatTime } = useTimeFormat()
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(new Set())
+  const [pickedOf, setPickedOf] = useState(of)
   const [bulkWithdrawOpen, setBulkWithdrawOpen] = useState(false)
+  const [bulkSent, setBulkSent] = useState(false)
   const [bulkWithdrawError, setBulkWithdrawError] = useState<string | null>(null)
   const [bulkSummary, setBulkSummary] = useState("")
   const [bulkTargets, setBulkTargets] = useState<Mitigation[]>([])
   const [bulkOutcomes, setBulkOutcomes] = useState<Map<string, BulkWithdrawOutcome>>(() => new Map())
   const [bulkChecking, setBulkChecking] = useState(false)
+
+  if (pickedOf !== of) {
+    setPickedOf(of)
+    setSelectedIds(new Set())
+
+    if (!bulkSent) {
+      setBulkWithdrawOpen(false)
+      setBulkTargets([])
+    }
+  }
   const bulkOutcomesRef = useRef<Map<string, BulkWithdrawOutcome>>(new Map())
+  const bulkListIsGone = useRef(false)
   const bulkSession = useRef(0)
   const bulkRecheckAttempt = useRef(0)
   const bulkRecoveryTimer = useRef<number | null>(null)
   const bulkWithdrawTrigger = useRef<HTMLButtonElement | null>(null)
   const patchCachedMitigations = useWithdrawalCache()
+
+  // Read by a request that began before the change.
+  useEffect(() => { bulkListIsGone.current = true }, [of])
 
   const applyBulkOutcomes = (next: Map<string, BulkWithdrawOutcome>) => {
     bulkOutcomesRef.current = next
@@ -210,6 +228,7 @@ export function useBulkWithdraw(rows: Mitigation[] | undefined): { picking: Pick
     bulkRecheckAttempt.current++
     clearBulkRecoveryTimer()
     setBulkWithdrawOpen(false)
+    setBulkSent(false)
     setBulkWithdrawError(null)
     setBulkTargets([])
     applyBulkOutcomes(new Map())
@@ -248,7 +267,9 @@ export function useBulkWithdraw(rows: Mitigation[] | undefined): { picking: Pick
       .map((target) => target.mitigation_id)
 
     const retryIds = failedIds.length > 0 ? failedIds : checkedUnknownIds
-    setSelectedIds(new Set(retryIds))
+
+    // The dialog still offers the retry, but the rules can be missing from the list that is there now.
+    if (!bulkListIsGone.current) setSelectedIds(new Set(retryIds))
 
     if (mode === "final" && counts.failed === 0 && counts.unknownChecked === 0 && counts.unknownUnchecked === 0) {
       const summary = `${counts.withdrawn} completed locally${counts.pending ? `, ${counts.pending} pending` : ""}${counts.inactive ? `, ${counts.inactive} no longer active` : ""}.`
@@ -355,6 +376,7 @@ export function useBulkWithdraw(rows: Mitigation[] | undefined): { picking: Pick
 
   const handleBulkWithdraw = async (reason: string) => {
     if (bulkTargets.length === 0) return false
+    setBulkSent(true)
     clearBulkRecoveryTimer()
     setBulkWithdrawError(null)
     const session = bulkSession.current
@@ -549,6 +571,7 @@ export function useBulkWithdraw(rows: Mitigation[] | undefined): { picking: Pick
             variant="outline" size="sm" className="text-destructive hover:text-destructive" disabled={!rows}
             onClick={(event) => {
               bulkWithdrawTrigger.current = event.currentTarget
+              bulkListIsGone.current = false
               bulkSession.current++
               bulkRecheckAttempt.current++
               clearBulkRecoveryTimer()

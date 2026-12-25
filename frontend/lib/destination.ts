@@ -107,6 +107,24 @@ export function withoutMapping(network: Network): Network {
     : network
 }
 
+/**
+ * One spelling for each address or network, to compare what the lists show. Close to
+ * `canonical_destination` in src/domain/destination.rs, but not for text that goes to the
+ * controller: a network of mapped IPv4 addresses is in hex groups here, and spaces around an
+ * address are dropped. Other text stays as it is.
+ */
+export function canonicalAddress(value: string): string {
+  const parsed = parseDestination(value)
+  const network = parseNetwork(value)
+
+  if (!parsed?.networkAligned || !network) return value
+
+  if (parsed.prefixLength < parsed.maxLength) return parsed.prefix
+  const { ipv6, bits } = withoutMapping(network)
+
+  return ipv6 ? parsed.prefix.slice(0, parsed.prefix.lastIndexOf("/")) : [24, 16, 8, 0].map((shift) => Number(bits >> BigInt(shift)) & 255).join(".")
+}
+
 /** Neither a network nor a source-only rule has a single destination history. */
 export function mitigationTargetHref({ victim_ip }: { victim_ip: string }): string | null {
   return victim_ip === "any" || victim_ip.includes("/") ? null : `/ip-history?ip=${encodeURIComponent(victim_ip)}`
