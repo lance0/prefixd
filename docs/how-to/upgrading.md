@@ -2518,7 +2518,9 @@ their routes, for how long, and why the others do not, and says when the daemon
 must be back. It closes static neighbors with plain Graceful Restart without a
 NOTIFICATION so they keep the routes until it is back. It lasts five minutes
 unless run again, and `rbgp prepare-restart --cancel` ends it. It does not help
-on the way to 0.90.1, because the old version does the stop.
+on the way to 0.90.1, because the old version does the stop. A listed neighbor
+can still drop FlowSpec rules: FRR 10.7.1 did so at the stop in a test, with and
+without the command, and had them again once the session was back.
 
 **Graceful Restart rank:** since 0.90.1, ordinary Graceful Restart no longer
 lowers a route's best-path rank. A route from a neighbor that never returns can
@@ -2650,11 +2652,10 @@ the new version, restart `rustbgpd`, and after one reconciliation interval
 compare `prefixdctl speaker list-routes` and the rules on each router with what
 you had before. The check now also fails on an unsafe gRPC socket directory.
 
-**Going back to 0.90.0:** 0.90.0 is still accepted. With the speaker stopped,
-set `PREFIXD_RUSTBGPD_IMAGE` in `.env` to
+**Going back to 0.90.0:** 0.90.0 is still accepted. Set
+`PREFIXD_RUSTBGPD_IMAGE` in `.env` to
 `ghcr.io/lance0/rustbgpd:0.90.0@sha256:59982e146b0df660442ba9402ab3276355321cba4e27d357d74ca8448c82f741`,
-check `dc config --images | grep rustbgpd:`, start the speaker, and expect
-`Version: 0.90.0` from `rbgp health`. The 0.90.0 limits above apply again.
+repeat steps 2 to 4 of Compose above, and expect `Version: 0.90.0`. The 0.90.0 limits above apply again.
 
 **Going back to 0.88.0:** go back from 0.90.1 to 0.88.0 in this order. Step 1, step 4 and
 the locator check in step 3 concern confirmed config transactions. Skip them if
@@ -5386,7 +5387,7 @@ bundled Prometheus alert rules:
   health and lease renewal on one controller before replacing the next.
   [Going back to 0.31.0](#going-back-to-0310) needs no database restore.
 - **No speaker or database change.** rustbgpd 0.88.0 remains the minimum and
-  0.90.1 remains the Compose pin; GoBGP and PostgreSQL stay as they are. Keep
+  0.90.0 remains the Compose pin; GoBGP and PostgreSQL stay as they are. Keep
   the POP, `mode` and speaker target as they are.
 
 **Still on 0.30.0?** Follow [v0.30.0 → 0.31.1](#v0300--0311) instead. It applies
@@ -5573,7 +5574,7 @@ Follow the [upgrade checklist](#upgrade-checklist) in order; it links to every
 step. Keep the speaker running and stop every controller that shares the
 database: migrations 029 to 039 are [one-way](#schema-029-is-one-way), and going
 back needs the final backup. rustbgpd v0.88.0 remains the minimum. Compose now
-pins v0.90.1: [move the speaker](#move-rustbgpd-to-0901) afterward, as a
+pins v0.90.0: [move the speaker](#move-rustbgpd-to-0900) afterward, as a
 separate step.
 See [changes in 0.31.0](#changes-in-0310) for the details by topic.
 
