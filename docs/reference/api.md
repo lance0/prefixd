@@ -5453,8 +5453,9 @@ An untagged legacy admission mode remains unknown.
 
 For both kinds, summary `observed_at` is the time of the last pass with at
 least one successful export read, including `no_local_route`. It starts at
-`null`, keeps the ownership tenure it was read in, and stays historical across
-ownership loss until a read succeeds in the new tenure. Neither an empty
+`null` and keeps the ownership tenure it was read in. While there are rules, it
+stays historical across ownership loss until a read succeeds in the new tenure.
+Neither an empty
 candidate set nor a pass where every read failed advances it. A known candidate
 set drops rules that have ended. If the set cannot be read, the controller
 keeps the last known set and counts every retained rule as an error, or one
@@ -5476,7 +5477,7 @@ historical reason applies. Each condition degrades health.
 
 `historical` is true if `observed_at` or any retained route predates the
 controller's last loss of ownership, or if any rule's listed Established peer
-changed after it was read. The top-level status remains `standby` while
+changed after it was read. It is false when there is no rule to read. The top-level status remains `standby` while
 ownership is absent; after ownership returns, historical evidence makes it
 `degraded` until a fresh complete observation replaces each retained route and
 updates `observed_at`. Historical counts and warnings describe the retained

@@ -9,11 +9,9 @@ fallback for older controllers:
   `retained` as unreadable and omits per-prefix `unexported` detail lines
   under `*_export_unexported` (the top-level health status and reason still
   display).
-- The newer dashboard requires `retained: false` before a listed health entry
-  gives the current `"Not exported to any peer."` label, so it hides that label
-  against an older controller. A rule's own page can still show it from the
-  rule's own export evidence when that evidence is `observed` and not
-  `historical`; both controllers report that.
+- The newer dashboard shows a listed rule without `retained: false` as
+  `"Not exported to any peer."` with a note that this can be from an earlier
+  read. Against an older controller it says so for every listed rule.
 - Older clients ignore `retained` and treat retained warnings as current export
   failures.
 
@@ -22,8 +20,8 @@ Update other health clients to check `retained` on each `unexported` entry and
 read failed, its ownership tenure ended, the candidate inventory failed in this
 tenure, or one of its listed Established peers changed state or restarted; a
 retained warning is not a current export failure. `observed_at` now dates
-successful reads only and stays historical across ownership loss until a read
-succeeds in the new tenure. Blackhole read failures degrade health with
+successful reads only. While there are rules, it stays historical across
+ownership loss until a read succeeds in the new tenure. Blackhole read failures degrade health with
 `blackhole_export_error` even after a committed read.
 
 Reload the [alert rules](grafana.md#export-alerts) and route
