@@ -1240,9 +1240,13 @@ impl AlertingConfig {
     }
 
     /// Merge redacted secret sentinel values with real secrets from the current config.
-    /// Returns errors if a "***" value has no matching existing destination to inherit from.
+    /// Returns errors if a "***" value has no matching unused existing destination
+    /// to inherit from.
     pub fn merge_secrets(&mut self, current: &AlertingConfig) -> Vec<String> {
         let mut errors = Vec::new();
+        // Each saved destination may supply its secret to one incoming
+        // destination only, so two saved URLs can never collapse into one.
+        let mut used = vec![false; current.destinations.len()];
 
         for (i, dest) in self.destinations.iter_mut().enumerate() {
             dest.clear_env_sentinels();
@@ -1271,22 +1275,19 @@ impl AlertingConfig {
                 } => {
                     if webhook_url.as_str() == REDACTED {
                         let channel_match = channel.clone();
-                        let exact_matches: Vec<String> = current
+                        let exact_matches: Vec<usize> = current
                             .destinations
                             .iter()
-                            .filter_map(|d| match d {
+                            .enumerate()
+                            .filter_map(|(index, d)| match d {
                                 DestinationConfig::Slack {
                                     webhook_url: u,
                                     webhook_url_env: None,
                                     channel: existing_channel,
                                     ..
-                                } if !u.is_empty() => {
-                                    if channel_match.is_some() && channel_match == *existing_channel
-                                    {
-                                        return Some(u.clone());
-                                    }
-                                    None
-                                }
+                                } if !u.is_empty() => (channel_match.is_some()
+                                    && channel_match.as_ref() == existing_channel.as_ref())
+                                .then_some(index),
                                 _ => None,
                             })
                             .collect();
@@ -1295,12 +1296,13 @@ impl AlertingConfig {
                             current
                                 .destinations
                                 .iter()
-                                .filter_map(|d| match d {
+                                .enumerate()
+                                .filter_map(|(index, d)| match d {
                                     DestinationConfig::Slack {
                                         webhook_url: u,
                                         webhook_url_env: None,
                                         ..
-                                    } if !u.is_empty() => Some(u.clone()),
+                                    } if !u.is_empty() => Some(index),
                                     _ => None,
                                 })
                                 .collect::<Vec<_>>()
@@ -1308,13 +1310,29 @@ impl AlertingConfig {
                             exact_matches
                         };
 
-                        match matches.as_slice() {
-                            [u] => *webhook_url = u.clone(),
-                            [] => errors.push(format!(
+                        match resolve_redacted_index(
+                            &matches,
+                            &mut used,
+                            &ctx,
+                            "webhook_url",
+                            "Slack",
+                            &mut errors,
+                        ) {
+                            Some(index) => {
+                                if let DestinationConfig::Slack {
+                                    webhook_url: existing,
+                                    ..
+                                } = &current.destinations[index]
+                                {
+                                    *webhook_url = existing.clone();
+                                }
+                            }
+                            None if matches.is_empty() => errors.push(format!(
                                 "{}: cannot resolve redacted webhook_url — no matching existing Slack destination",
                                 ctx
                             )),
-                            _ => errors.push(format!(
+                            None if matches.len() == 1 => {}
+                            None => errors.push(format!(
                                 "{}: ambiguous redacted webhook_url — multiple matching Slack destinations",
                                 ctx
                             )),
@@ -1323,25 +1341,42 @@ impl AlertingConfig {
                 }
                 DestinationConfig::Discord { webhook_url, .. } => {
                     if webhook_url.as_str() == REDACTED {
-                        let matches: Vec<String> = current
+                        let matches: Vec<usize> = current
                             .destinations
                             .iter()
-                            .filter_map(|d| match d {
+                            .enumerate()
+                            .filter_map(|(index, d)| match d {
                                 DestinationConfig::Discord {
                                     webhook_url: u,
                                     webhook_url_env: None,
                                     ..
-                                } if !u.is_empty() => Some(u.clone()),
+                                } if !u.is_empty() => Some(index),
                                 _ => None,
                             })
                             .collect();
-                        match matches.as_slice() {
-                            [u] => *webhook_url = u.clone(),
-                            [] => errors.push(format!(
+                        match resolve_redacted_index(
+                            &matches,
+                            &mut used,
+                            &ctx,
+                            "webhook_url",
+                            "Discord",
+                            &mut errors,
+                        ) {
+                            Some(index) => {
+                                if let DestinationConfig::Discord {
+                                    webhook_url: existing,
+                                    ..
+                                } = &current.destinations[index]
+                                {
+                                    *webhook_url = existing.clone();
+                                }
+                            }
+                            None if matches.is_empty() => errors.push(format!(
                                 "{}: cannot resolve redacted webhook_url — no existing Discord destination",
                                 ctx
                             )),
-                            _ => errors.push(format!(
+                            None if matches.len() == 1 => {}
+                            None => errors.push(format!(
                                 "{}: ambiguous redacted webhook_url — multiple Discord destinations",
                                 ctx
                             )),
@@ -1350,25 +1385,42 @@ impl AlertingConfig {
                 }
                 DestinationConfig::Teams { webhook_url, .. } => {
                     if webhook_url.as_str() == REDACTED {
-                        let matches: Vec<String> = current
+                        let matches: Vec<usize> = current
                             .destinations
                             .iter()
-                            .filter_map(|d| match d {
+                            .enumerate()
+                            .filter_map(|(index, d)| match d {
                                 DestinationConfig::Teams {
                                     webhook_url: u,
                                     webhook_url_env: None,
                                     ..
-                                } if !u.is_empty() => Some(u.clone()),
+                                } if !u.is_empty() => Some(index),
                                 _ => None,
                             })
                             .collect();
-                        match matches.as_slice() {
-                            [u] => *webhook_url = u.clone(),
-                            [] => errors.push(format!(
+                        match resolve_redacted_index(
+                            &matches,
+                            &mut used,
+                            &ctx,
+                            "webhook_url",
+                            "Teams",
+                            &mut errors,
+                        ) {
+                            Some(index) => {
+                                if let DestinationConfig::Teams {
+                                    webhook_url: existing,
+                                    ..
+                                } = &current.destinations[index]
+                                {
+                                    *webhook_url = existing.clone();
+                                }
+                            }
+                            None if matches.is_empty() => errors.push(format!(
                                 "{}: cannot resolve redacted webhook_url — no existing Teams destination",
                                 ctx
                             )),
-                            _ => errors.push(format!(
+                            None if matches.len() == 1 => {}
+                            None => errors.push(format!(
                                 "{}: ambiguous redacted webhook_url — multiple Teams destinations",
                                 ctx
                             )),
@@ -1379,27 +1431,43 @@ impl AlertingConfig {
                     bot_token, chat_id, ..
                 } => {
                     if bot_token.as_str() == REDACTED {
-                        let cid = chat_id.clone();
-                        let matches: Vec<String> = current
+                        let matches: Vec<usize> = current
                             .destinations
                             .iter()
-                            .filter_map(|d| match d {
+                            .enumerate()
+                            .filter_map(|(index, d)| match d {
                                 DestinationConfig::Telegram {
                                     bot_token: t,
                                     bot_token_env: None,
                                     chat_id: c,
                                     ..
-                                } if c == &cid && !t.is_empty() => Some(t.clone()),
+                                } if c.as_str() == chat_id.as_str() && !t.is_empty() => Some(index),
                                 _ => None,
                             })
                             .collect();
-                        match matches.as_slice() {
-                            [t] => *bot_token = t.clone(),
-                            [] => errors.push(format!(
+                        match resolve_redacted_index(
+                            &matches,
+                            &mut used,
+                            &ctx,
+                            "bot_token",
+                            "Telegram",
+                            &mut errors,
+                        ) {
+                            Some(index) => {
+                                if let DestinationConfig::Telegram {
+                                    bot_token: existing,
+                                    ..
+                                } = &current.destinations[index]
+                                {
+                                    *bot_token = existing.clone();
+                                }
+                            }
+                            None if matches.is_empty() => errors.push(format!(
                                 "{}: cannot resolve redacted bot_token — no existing Telegram destination with chat_id={}",
                                 ctx, chat_id
                             )),
-                            _ => errors.push(format!(
+                            None if matches.len() == 1 => {}
+                            None => errors.push(format!(
                                 "{}: ambiguous redacted bot_token — multiple Telegram destinations with chat_id={}",
                                 ctx, chat_id
                             )),
@@ -1412,27 +1480,45 @@ impl AlertingConfig {
                     ..
                 } => {
                     if routing_key.as_str() == REDACTED {
-                        let eu = events_url.clone();
-                        let matches: Vec<String> = current
+                        let matches: Vec<usize> = current
                             .destinations
                             .iter()
-                            .filter_map(|d| match d {
+                            .enumerate()
+                            .filter_map(|(index, d)| match d {
                                 DestinationConfig::Pagerduty {
                                     routing_key: k,
                                     routing_key_env: None,
                                     events_url: e,
                                     ..
-                                } if e == &eu && !k.is_empty() => Some(k.clone()),
+                                } if e.as_str() == events_url.as_str() && !k.is_empty() => {
+                                    Some(index)
+                                }
                                 _ => None,
                             })
                             .collect();
-                        match matches.as_slice() {
-                            [k] => *routing_key = k.clone(),
-                            [] => errors.push(format!(
+                        match resolve_redacted_index(
+                            &matches,
+                            &mut used,
+                            &ctx,
+                            "routing_key",
+                            "PagerDuty",
+                            &mut errors,
+                        ) {
+                            Some(index) => {
+                                if let DestinationConfig::Pagerduty {
+                                    routing_key: existing,
+                                    ..
+                                } = &current.destinations[index]
+                                {
+                                    *routing_key = existing.clone();
+                                }
+                            }
+                            None if matches.is_empty() => errors.push(format!(
                                 "{}: cannot resolve redacted routing_key — no existing PagerDuty destination with events_url={}",
                                 ctx, events_url
                             )),
-                            _ => errors.push(format!(
+                            None if matches.len() == 1 => {}
+                            None => errors.push(format!(
                                 "{}: ambiguous redacted routing_key — multiple PagerDuty destinations with events_url={}",
                                 ctx, events_url
                             )),
@@ -1443,27 +1529,45 @@ impl AlertingConfig {
                     api_key, region, ..
                 } => {
                     if api_key.as_str() == REDACTED {
-                        let r = region.clone();
-                        let matches: Vec<String> = current
+                        let matches: Vec<usize> = current
                             .destinations
                             .iter()
-                            .filter_map(|d| match d {
+                            .enumerate()
+                            .filter_map(|(index, d)| match d {
                                 DestinationConfig::Opsgenie {
                                     api_key: k,
                                     api_key_env: None,
                                     region: reg,
                                     ..
-                                } if reg == &r && !k.is_empty() => Some(k.clone()),
+                                } if reg.as_str() == region.as_str() && !k.is_empty() => {
+                                    Some(index)
+                                }
                                 _ => None,
                             })
                             .collect();
-                        match matches.as_slice() {
-                            [k] => *api_key = k.clone(),
-                            [] => errors.push(format!(
+                        match resolve_redacted_index(
+                            &matches,
+                            &mut used,
+                            &ctx,
+                            "api_key",
+                            "OpsGenie",
+                            &mut errors,
+                        ) {
+                            Some(index) => {
+                                if let DestinationConfig::Opsgenie {
+                                    api_key: existing,
+                                    ..
+                                } = &current.destinations[index]
+                                {
+                                    *api_key = existing.clone();
+                                }
+                            }
+                            None if matches.is_empty() => errors.push(format!(
                                 "{}: cannot resolve redacted api_key — no existing OpsGenie destination for region={}",
                                 ctx, region
                             )),
-                            _ => errors.push(format!(
+                            None if matches.len() == 1 => {}
+                            None => errors.push(format!(
                                 "{}: ambiguous redacted api_key — multiple OpsGenie destinations for region={}",
                                 ctx, region
                             )),
@@ -1492,41 +1596,55 @@ impl AlertingConfig {
                     // One running destination supplies every redacted value, so
                     // a `***` is never saved literally. An env-backed URL
                     // matches by variable; a redacted inline URL by uniqueness.
-                    let matches: Vec<&DestinationConfig> = current
+                    let matches: Vec<usize> = current
                         .destinations
                         .iter()
-                        .filter(|d| match d {
+                        .enumerate()
+                        .filter_map(|(index, d)| match d {
                             DestinationConfig::Generic {
                                 url: existing_url,
                                 url_env: existing_url_env,
                                 ..
                             } => match url_env {
-                                Some(_) => existing_url_env == url_env,
-                                None if url == REDACTED => existing_url_env.is_none(),
-                                None => existing_url_env.is_none() && existing_url == url,
+                                Some(_) => (existing_url_env == url_env).then_some(index),
+                                None if url == REDACTED => {
+                                    existing_url_env.is_none().then_some(index)
+                                }
+                                None => (existing_url_env.is_none() && existing_url == url)
+                                    .then_some(index),
                             },
-                            _ => false,
+                            _ => None,
                         })
                         .collect();
-                    let [
-                        DestinationConfig::Generic {
-                            url: existing_url,
-                            secret: existing_secret,
-                            secret_env: existing_secret_env,
-                            headers: existing_headers,
-                            ..
-                        },
-                    ] = matches.as_slice()
-                    else {
-                        errors.push(if matches.is_empty() {
-                            format!(
+                    let Some(index) = resolve_redacted_index(
+                        &matches,
+                        &mut used,
+                        &ctx,
+                        "url, secret or headers",
+                        "Generic",
+                        &mut errors,
+                    ) else {
+                        match matches.len() {
+                            0 => errors.push(format!(
                                 "{ctx}: cannot resolve redacted url, secret or headers — no matching existing Generic destination"
-                            )
-                        } else {
-                            format!(
+                            )),
+                            // resolve_redacted_index already named this
+                            // destination as needing its secret again.
+                            1 => {}
+                            _ => errors.push(format!(
                                 "{ctx}: ambiguous redacted url, secret or headers — multiple matching Generic destinations"
-                            )
-                        });
+                            )),
+                        }
+                        continue;
+                    };
+                    let DestinationConfig::Generic {
+                        url: existing_url,
+                        secret: existing_secret,
+                        secret_env: existing_secret_env,
+                        headers: existing_headers,
+                        ..
+                    } = &current.destinations[index]
+                    else {
                         continue;
                     };
                     if redacted_url {
@@ -1562,6 +1680,30 @@ impl AlertingConfig {
 
 fn destination_ctx(i: usize, dest: &DestinationConfig) -> String {
     format!("destination[{i}] ({})", dest.destination_type())
+}
+
+/// Consume the single matching saved destination, if it is still unused.
+/// A sole match already claimed by an earlier incoming destination names this
+/// destination as needing its secret again instead of duplicating the secret.
+fn resolve_redacted_index(
+    matches: &[usize],
+    used: &mut [bool],
+    ctx: &str,
+    field: &str,
+    kind: &str,
+    errors: &mut Vec<String>,
+) -> Option<usize> {
+    let [index] = matches else {
+        return None;
+    };
+    if used[*index] {
+        errors.push(format!(
+            "{ctx}: ambiguous redacted {field} — the matching existing {kind} destination was already used; enter the secret again"
+        ));
+        return None;
+    }
+    used[*index] = true;
+    Some(*index)
 }
 
 /// The secret's value: the named environment variable when `env` is set,
@@ -3624,6 +3766,230 @@ mod tests {
         assert!(errors.is_empty());
         if let DestinationConfig::Generic { secret, .. } = &incoming.destinations[0] {
             assert_eq!(secret.as_deref(), Some("real-secret"));
+        }
+    }
+
+    fn alerting_from_json(value: serde_json::Value) -> AlertingConfig {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn redacted_slack_channel_swap_cannot_reuse_saved_url() {
+        let current = alerting_from_json(serde_json::json!({
+            "destinations": [
+                {
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T1/B1/secret-one",
+                    "channel": "#a",
+                },
+                {
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T1/B2/secret-two",
+                    "channel": "#b",
+                },
+            ],
+        }));
+        let mut incoming = alerting_from_json(serde_json::json!({
+            "destinations": [
+                { "type": "slack", "webhook_url": "***", "channel": "#b" },
+                { "type": "slack", "webhook_url": "***", "channel": "#b" },
+            ],
+        }));
+        let errors = incoming.merge_secrets(&current);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("destination[1] (slack)"), "{errors:?}");
+        assert!(errors[0].contains("already used"), "{errors:?}");
+        assert!(errors[0].contains("enter the secret again"), "{errors:?}");
+        assert!(!errors[0].contains("hooks.slack.com"), "{errors:?}");
+        let urls: Vec<_> = incoming
+            .destinations
+            .iter()
+            .map(|dest| match dest {
+                DestinationConfig::Slack { webhook_url, .. } => webhook_url.as_str(),
+                _ => panic!("expected Slack"),
+            })
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://hooks.slack.com/services/T1/B2/secret-two",
+                REDACTED,
+            ]
+        );
+    }
+
+    #[test]
+    fn redacted_slack_reorder_keeps_each_saved_url() {
+        let current = alerting_from_json(serde_json::json!({
+            "destinations": [
+                {
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T1/B1/secret-one",
+                    "channel": "#a",
+                },
+                {
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T1/B2/secret-two",
+                    "channel": "#b",
+                },
+            ],
+        }));
+        let mut incoming = alerting_from_json(serde_json::json!({
+            "destinations": [
+                { "type": "slack", "webhook_url": "***", "channel": "#b" },
+                { "type": "slack", "webhook_url": "***", "channel": "#a" },
+            ],
+        }));
+        assert!(incoming.merge_secrets(&current).is_empty());
+        let urls: Vec<_> = incoming
+            .destinations
+            .iter()
+            .map(|dest| match dest {
+                DestinationConfig::Slack { webhook_url, .. } => webhook_url.as_str(),
+                _ => panic!("expected Slack"),
+            })
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://hooks.slack.com/services/T1/B2/secret-two",
+                "https://hooks.slack.com/services/T1/B1/secret-one",
+            ]
+        );
+    }
+
+    #[test]
+    fn redacted_slack_removed_neighbor_keeps_remaining_url() {
+        let current = alerting_from_json(serde_json::json!({
+            "destinations": [
+                {
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T1/B1/secret-one",
+                    "channel": "#a",
+                },
+                {
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T1/B2/secret-two",
+                    "channel": "#b",
+                },
+            ],
+        }));
+        let mut incoming = alerting_from_json(serde_json::json!({
+            "destinations": [
+                { "type": "slack", "webhook_url": "***", "channel": "#a" },
+            ],
+        }));
+        assert!(incoming.merge_secrets(&current).is_empty());
+        let DestinationConfig::Slack { webhook_url, .. } = &incoming.destinations[0] else {
+            panic!("expected Slack");
+        };
+        assert_eq!(
+            webhook_url,
+            "https://hooks.slack.com/services/T1/B1/secret-one"
+        );
+    }
+
+    #[test]
+    fn every_redacted_destination_type_uses_a_saved_destination_once() {
+        let cases = [
+            (
+                "slack",
+                serde_json::json!({
+                    "type": "slack",
+                    "webhook_url": "https://hooks.slack.com/services/T/B/secret-slack",
+                    "channel": "#alerts",
+                }),
+                serde_json::json!({
+                    "type": "slack", "webhook_url": "***", "channel": "#alerts",
+                }),
+                "secret-slack",
+            ),
+            (
+                "discord",
+                serde_json::json!({
+                    "type": "discord",
+                    "webhook_url": "https://discord.com/api/webhooks/1/secret-discord",
+                }),
+                serde_json::json!({ "type": "discord", "webhook_url": "***" }),
+                "secret-discord",
+            ),
+            (
+                "teams",
+                serde_json::json!({
+                    "type": "teams",
+                    "webhook_url": "https://example.webhook.office.com/webhookb2/secret-teams",
+                }),
+                serde_json::json!({ "type": "teams", "webhook_url": "***" }),
+                "secret-teams",
+            ),
+            (
+                "telegram",
+                serde_json::json!({
+                    "type": "telegram", "bot_token": "123:secret-telegram", "chat_id": "12345",
+                }),
+                serde_json::json!({
+                    "type": "telegram", "bot_token": "***", "chat_id": "12345",
+                }),
+                "secret-telegram",
+            ),
+            (
+                "pagerduty",
+                serde_json::json!({
+                    "type": "pagerduty",
+                    "routing_key": "secret-pagerduty",
+                    "events_url": "https://events.pagerduty.com/v2/enqueue",
+                }),
+                serde_json::json!({
+                    "type": "pagerduty",
+                    "routing_key": "***",
+                    "events_url": "https://events.pagerduty.com/v2/enqueue",
+                }),
+                "secret-pagerduty",
+            ),
+            (
+                "opsgenie",
+                serde_json::json!({
+                    "type": "opsgenie", "api_key": "secret-opsgenie", "region": "us",
+                }),
+                serde_json::json!({
+                    "type": "opsgenie", "api_key": "***", "region": "us",
+                }),
+                "secret-opsgenie",
+            ),
+            (
+                "generic",
+                serde_json::json!({
+                    "type": "generic",
+                    "url": "https://example.com/hook",
+                    "secret": "secret-generic",
+                }),
+                serde_json::json!({
+                    "type": "generic", "url": "https://example.com/hook", "secret": "***",
+                }),
+                "secret-generic",
+            ),
+        ];
+        for (kind, current_dest, incoming_dest, secret) in cases {
+            let current = alerting_from_json(serde_json::json!({
+                "destinations": [current_dest],
+            }));
+            let mut incoming = alerting_from_json(serde_json::json!({
+                "destinations": [incoming_dest.clone(), incoming_dest],
+            }));
+            let errors = incoming.merge_secrets(&current);
+            assert_eq!(errors.len(), 1, "{kind}: {errors:?}");
+            assert!(
+                errors[0].contains(&format!("destination[1] ({kind})")),
+                "{kind}: {errors:?}"
+            );
+            assert!(errors[0].contains("already used"), "{kind}: {errors:?}");
+            assert!(!errors[0].contains(secret), "{kind}: {errors:?}");
+            let serialized = serde_json::to_string(&incoming).unwrap();
+            assert_eq!(
+                serialized.matches(secret).count(),
+                1,
+                "{kind}: {serialized}"
+            );
         }
     }
 
