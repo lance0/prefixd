@@ -38,7 +38,8 @@ release. If a tag can't release, fix forward with the next patch version.
    Cargo.toml version, points both Compose application image defaults at
    `X.Y.Z`, runs `cargo update --workspace` for the controller and fuzz
    manifests, and checks that both Cargo.lock files changed only the
-   `prefixd` entry. It rolls `## [Unreleased]` into
+   `prefixd` entry. It merges the [changelog fragments](../../changelog.d/README.md)
+   into `## [Unreleased]` and deletes them, then rolls that section into
    `## [X.Y.Z] - <today, UTC>` under a fresh empty `## [Unreleased]`, moves the
    compare links at the end of the CHANGELOG and previews the release body. It
    refuses a dirty tree, a version that isn't greater than the current one,
@@ -471,7 +472,10 @@ Check these on the release candidate before opening the release PR:
 
 ## CHANGELOG section
 
-`just release-prepare` rolls the section;
+Notes collect as [fragments](../../changelog.d/README.md) in `changelog.d/`.
+`just release-prepare` merges them into the section and rolls it; CI refuses a
+release PR that leaves one behind. Edit the merged section in the release PR:
+write the summary and group the upgrade notes.
 [`scripts/release-notes.py`](../../scripts/release-notes.py) extracts it as
 the release body. The workflow fails closed, or doesn't tag, when the section
 is missing, undated or empty.
