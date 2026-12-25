@@ -92,6 +92,7 @@ impl Inventory {
     pub fn from_yaml(content: &str) -> Result<(Self, Vec<String>)> {
         let (mut inventory, unknown_keys) = crate::config::parse_secret_yaml::<Inventory>(content)?;
         inventory.validate()?;
+        inventory.validate_unique_owners()?;
         inventory.build_index();
         Ok((inventory, unknown_keys))
     }
@@ -136,29 +137,12 @@ impl Inventory {
         let nul = |path: String| {
             crate::error::PrefixdError::Config(format!("{path} must not contain a NUL character"))
         };
-        let mut network_owner: HashMap<IpNet, &str> = HashMap::new();
-        let mut asset_owner: HashMap<IpAddr, &str> = HashMap::new();
         for (ci, customer) in self.customers.iter().enumerate() {
             if customer.customer_id.contains('\0') {
                 return Err(nul(format!("inventory customer[{ci}].customer_id")));
             }
             for prefix in &customer.prefixes {
-                let network = parse_prefix(&customer.customer_id, prefix)?.trunc();
-                match network_owner.entry(network) {
-                    std::collections::hash_map::Entry::Occupied(entry)
-                        if *entry.get() != customer.customer_id =>
-                    {
-                        return Err(crate::error::PrefixdError::Config(format!(
-                            "inventory customer {}: prefix {network} is also listed by customer {}",
-                            customer.customer_id,
-                            entry.get()
-                        )));
-                    }
-                    std::collections::hash_map::Entry::Occupied(_) => {}
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        entry.insert(customer.customer_id.as_str());
-                    }
-                }
+                parse_prefix(&customer.customer_id, prefix)?;
             }
             for (si, service) in customer.services.iter().enumerate() {
                 if service.service_id.contains('\0') {
@@ -179,21 +163,52 @@ impl Inventory {
                             "inventory customer[{ci}] service[{si}] asset[{ai}].interface"
                         )));
                     }
-                    let address = parse_asset(&customer.customer_id, &asset.ip)?;
-                    match asset_owner.entry(address) {
-                        std::collections::hash_map::Entry::Occupied(entry)
-                            if *entry.get() != customer.customer_id =>
-                        {
-                            return Err(crate::error::PrefixdError::Config(format!(
-                                "inventory customer {}: asset {address} is also listed by customer {}",
-                                customer.customer_id,
-                                entry.get()
-                            )));
-                        }
-                        std::collections::hash_map::Entry::Occupied(_) => {}
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(customer.customer_id.as_str());
-                        }
+                    parse_asset(&customer.customer_id, &asset.ip)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a network or asset address that two different customers list.
+    /// Loaded inventories call this once; per-lookup validation stays cheap.
+    fn validate_unique_owners(&self) -> crate::error::Result<()> {
+        let mut network_owner: HashMap<IpNet, &str> = HashMap::new();
+        let mut asset_owner: HashMap<IpAddr, &str> = HashMap::new();
+        for customer in &self.customers {
+            for prefix in &customer.prefixes {
+                let network = parse_prefix(&customer.customer_id, prefix)?.trunc();
+                match network_owner.entry(network) {
+                    std::collections::hash_map::Entry::Occupied(entry)
+                        if *entry.get() != customer.customer_id =>
+                    {
+                        return Err(crate::error::PrefixdError::Config(format!(
+                            "inventory customer {}: prefix {network} is also listed by customer {}",
+                            customer.customer_id,
+                            entry.get()
+                        )));
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {}
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(customer.customer_id.as_str());
+                    }
+                }
+            }
+            for asset in customer.services.iter().flat_map(|service| &service.assets) {
+                let address = parse_asset(&customer.customer_id, &asset.ip)?;
+                match asset_owner.entry(address) {
+                    std::collections::hash_map::Entry::Occupied(entry)
+                        if *entry.get() != customer.customer_id =>
+                    {
+                        return Err(crate::error::PrefixdError::Config(format!(
+                            "inventory customer {}: asset {address} is also listed by customer {}",
+                            customer.customer_id,
+                            entry.get()
+                        )));
+                    }
+                    std::collections::hash_map::Entry::Occupied(_) => {}
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(customer.customer_id.as_str());
                     }
                 }
             }
