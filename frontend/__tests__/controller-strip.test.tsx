@@ -5,7 +5,7 @@ import { Shell } from "@/components/dashboard/shell"
 import { WebSocketProvider } from "@/components/websocket-provider"
 import type { HealthResponse } from "@/lib/api"
 import { recordApiResponse } from "@/lib/freshness"
-import { deferred, failure, json, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 let served: HealthResponse | undefined
@@ -28,6 +28,7 @@ beforeEach(() => {
     return json(wire)
   })
   controller.route("GET", "/v1/speaker/routes", readSpeaker)
+  signIn(controller, "credentials", operatorResponse("operator"))
 })
 
 const readSpeaker = () => json({ backend: "mock", read_at: "2026-12-21T02:00:00Z", observation_scope: "adapter_local_flow_spec", routes: [] })
@@ -39,7 +40,7 @@ function lease(state: NonNullable<NonNullable<HealthResponse["speaker"]>["lease"
 }
 
 async function show() {
-  const view = renderApp(<ControllerStrip />, { withoutAuth: true })
+  const view = renderApp(<ControllerStrip />)
   await waitFor(() => expect(controller.calls("GET", "/v1/health/detail")).toHaveLength(1))
   await settle()
 
@@ -321,7 +322,7 @@ describe("controller strip", () => {
   it("allows an enforced controller without leases", async () => {
     await show()
     expect(screen.queryByRole("status")).not.toBeInTheDocument()
-    expect(controller.requests.map(request => request.path)).toEqual(["/v1/health/detail"])
+    expect(controller.requests.map(request => request.path)).toEqual(["/v1/health/detail", "/v1/auth/me"])
   })
 
   it.each(["renewal_failing", "expired", "live", "estimate_lapsed", "unknown"] as const)("suppresses historical %s lease warnings only for known empty intent", async state => {
@@ -551,15 +552,32 @@ describe("controller strip", () => {
   })
 
   it.each([
-    [{ state: "paused", paused_at: "2026-12-21T02:00:00Z", paused_by: "alice", reason: "maintenance" }, /still end on time\. Paused by alice at 21 Dec( 2026)? 02:00:00 UTC: maintenance\. An admin resumes it with/],
-    [{ state: "paused", paused_at: "2026-12-21T02:00:00Z" }, /still end on time\. Paused at 21 Dec( 2026)? 02:00:00 UTC\. An admin resumes it with/],
-    [{ state: "paused" }, /^Automation is paused\. Detectors add and extend nothing, and rules still end on time\. An admin resumes it with POST \/v1\/automation\/resume \(how to, opens in a new tab\)\.$/],
+    [{ state: "paused", paused_at: "2026-12-21T02:00:00Z", paused_by: "alice", reason: "maintenance" }, /still end on time\. Paused by alice at 21 Dec( 2026)? 02:00:00 UTC: maintenance\. An admin can resume it\.$/],
+    [{ state: "paused", paused_at: "2026-12-21T02:00:00Z" }, /still end on time\. Paused at 21 Dec( 2026)? 02:00:00 UTC\. An admin can resume it\.$/],
+    [{ state: "paused" }, /^Automation is paused\. Detectors add and extend nothing, and rules still end on time\. An admin can resume it\.$/],
     [{ state: "unknown" }, /^Whether automation is paused is unknown\. Detectors may be adding nothing\.$/],
     [{ state: "future" }, /^Whether automation is paused is unknown\. Detectors may be adding nothing\.$/],
   ])("says what is known about paused automation: %j", async (automation, text) => {
     controller.route("GET", "/v1/health/detail", () => json({ ...served, automation }))
     await show()
     expect(screen.getByRole("status")).toHaveTextContent(text)
+  })
+
+  it.each([
+    ["credentials", operatorResponse("admin"), true],
+    ["none", null, true],
+    ["credentials", operatorResponse("operator"), false],
+    ["credentials", operatorResponse("viewer"), false],
+  ] as const)("links to the page that resumes automation only for an admin: %s %j", async (mode, operator, isLinked) => {
+    signIn(controller, mode, operator)
+    served!.automation = { state: "paused" }
+    await show()
+    const strip = screen.getByRole("status")
+
+    if (isLinked) expect(within(strip).getByRole("link", { name: "Settings > System" })).toHaveAttribute("href", "/admin")
+    else expect(within(strip).queryByRole("link")).not.toBeInTheDocument()
+    expect(strip).toHaveTextContent(isLinked ? "Resume it in Settings > System." : "An admin can resume it.")
+    expect(screen.queryByRole("button")).not.toBeInTheDocument()
   })
 
   it.each([undefined, { state: "active" as const }])("says nothing about automation when it is %j", async (automation) => {
