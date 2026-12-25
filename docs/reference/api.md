@@ -6708,6 +6708,20 @@ prefixd_http_requests_total{method="POST",route="/v1/events",status_class="2xx"}
 prefixd_http_rate_limited_total{class="ingest"} 12
 ```
 
+### HTTP request series
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `prefixd_http_in_flight_requests` | `method`, `route` | Requests currently executing in the HTTP middleware. Decremented on normal completion and when a client disconnects before a response is sent. |
+| `prefixd_http_requests_total` | `method`, `route`, `status_class` | Completed and canceled HTTP requests. `status_class` is one of `1xx`, `2xx`, `3xx`, `4xx`, `5xx`, or `canceled`. |
+| `prefixd_http_request_duration_seconds` | `method`, `route`, `status_class` | Request latency in seconds (or time waited before disconnect when `status_class="canceled"`). |
+
+Scrapes of `/metrics` are excluded from these three series. When a client
+disconnects while a request is still running, the middleware's drop guard
+lowers `prefixd_http_in_flight_requests` and records the canceled request under
+`status_class="canceled"` so client timeouts remain visible in total request
+rate and duration histograms without triggering `status_class="5xx"` alerts.
+
 ### Alerting series
 
 | Metric | Labels | Meaning |
