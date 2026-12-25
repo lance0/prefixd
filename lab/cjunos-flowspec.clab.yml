@@ -13,10 +13,11 @@
 # Usage:
 #   sudo containerlab deploy -t cjunos-flowspec.clab.yml
 #   # Wait ~3-5 min for router to boot
-#   # Connect prefixd-gobgp to clab network:
+#   # After editing configs/gobgp.conf, recreate GoBGP and the controller together
+#   # before connecting the clab network (recreating drops extra networks):
+#   docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp
+#   # Connect prefixd-gobgp to clab network (later edits to configs/gobgp.conf need both commands again):
 #   docker network connect clab-mgmt-evo prefixd-gobgp --ip 172.30.31.10
-#   # Restart GoBGP to pick up cJunos neighbor from configs/gobgp.conf:
-#   docker restart prefixd-gobgp
 #   # Verify BGP session:
 #   docker exec prefixd-gobgp gobgp neighbor
 #   # Cleanup:

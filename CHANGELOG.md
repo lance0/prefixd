@@ -9,15 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrade notes
 
-- **[Upgrade export clients and reload export
+- **[Upgrade export clients and install export
   alerts](docs/how-to/upgrading.md#export-evidence-after-031).** Upgrade
   `prefixdctl`, the dashboard and the controller together: against an older
   controller without `retained`, newer `prefixdctl status` omits per-prefix
-  `unexported` detail lines and the newer dashboard hides current no-export
-  labels, while older clients treat retained warnings as current. Update other
-  health clients to check per-row `retained` and summary `historical`, reload
-  `PrefixdBlackholeNotExported` (now grouped by `fence_domain` without
-  `instance`) and route `PrefixdBlackholeExportUnknown`.
+  `unexported` detail lines and the newer dashboard shows no-export labels with
+  a note that they can be from an earlier read, while older clients treat
+  retained warnings as current. Update other health clients to check per-row
+  `retained` and summary `historical`, install the updated
+  `PrefixdBlackholeNotExported` alert rule (now grouped by `fence_domain`
+  without `instance`) and route `PrefixdBlackholeExportUnknown`.
 
 ## [0.31.0] - 2026-12-25
 

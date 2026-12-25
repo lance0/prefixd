@@ -993,7 +993,7 @@ Opsgenie success/status JSON is bounded to 16 KiB and never echoed on failure.
 
 | Error | Likely cause |
 |-------|--------------|
-| `3xx` redirect error | The destination answered with a redirect; set its final URL instead of the redirecting URL |
+| `3xx` redirect error | The destination answered with a redirect; set its final URL instead of the redirecting URL. Some receivers, such as a Google Apps Script web app, accept the POST and then answer 302 to a one-time URL. Do not configure that URL; put a relay that answers 2xx in front of it |
 | `400` from Slack, Discord or Teams | The platform rejected the payload; check the provider configuration and logs |
 | `401` or `403` | Wrong or revoked key or webhook, a Teams workflow that requires sign-in, or a turned-off Opsgenie integration |
 | `404` | Deleted webhook, workflow or channel, or a mistyped URL |
