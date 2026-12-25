@@ -193,7 +193,7 @@ tokens, `mtls` and `none` are refused. `POST /v1/auth/login`,
 | `/v1/mitigations`, `/v1/vpn/mitigations` | POST | Operator; `action: "blackhole"` needs Admin |
 | `/v1/mitigations/preview`, `/v1/mitigations/{id}/extend`, `/v1/mitigations/{id}/withdraw`, `/v1/mitigations/withdraw`, `/v1/mitigations/acknowledge`, `/v1/vpn/mitigations/preview`, `/v1/vpn/source-rules/preview`, `/v1/events/preview` | POST | Operator |
 | `/v1/audit` | GET | Operator |
-| `/v1/events`, `/v1/events/{id}`, `/v1/events/rates`, `/v1/mitigations`, `/v1/mitigations/{id}`, `/v1/automation`, `/v1/automation/review`, `/v1/safelist`, `/v1/config/settings`, `/v1/config/inventory`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/correlation`, `/v1/playbooks/observations`, `/v1/playbooks/observations/rules`, `/v1/stats`, `/v1/stats/timeseries`, `/v1/ip/{ip}/history`, `/v1/pops`, `/v1/reports/incident`, `/v1/signal-groups`, `/v1/signal-groups/{id}`, `/v1/signals/corroborator/activity`, `/v1/speaker/routes`, `/v1/scrubbers`, `/v1/diversions`, `/v1/diversions/{id}`, `/v1/health/detail`, `/v1/health/peers`, `/v1/doctor` | GET | Viewer |
+| `/v1/events`, `/v1/events/{id}`, `/v1/events/rates`, `/v1/mitigations`, `/v1/mitigations/{id}`, `/v1/automation`, `/v1/automation/review`, `/v1/safelist`, `/v1/config/settings`, `/v1/config/inventory`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/correlation`, `/v1/playbooks/observations`, `/v1/playbooks/observations/rules`, `/v1/stats`, `/v1/stats/timeseries`, `/v1/ip/{ip}/history`, `/v1/pops`, `/v1/reports/incident`, `/v1/reports/outgoing`, `/v1/signal-groups`, `/v1/signal-groups/{id}`, `/v1/signals/corroborator/activity`, `/v1/speaker/routes`, `/v1/scrubbers`, `/v1/diversions`, `/v1/diversions/{id}`, `/v1/health/detail`, `/v1/health/peers`, `/v1/doctor` | GET | Viewer |
 | `/v1/detectors/heartbeat` | POST | Ingest token bound to a watched source only, in credentials mode |
 | `/v1/events`, `/v1/events/batch`, `/v1/signals/fastnetmon`, `/v1/signals/alertmanager`, `/v1/signals/corroborator` | POST | Ingest token bound to the route's source, or Admin; Operator and Viewer get `403` |
 | `/v1/signals/webhook/{name}` | POST | HMAC adapter signature, or for `auth.type: bearer` an ingest token bound to the adapter name or Admin |
@@ -468,8 +468,9 @@ The database keeps both outgoing rates of such a report in `events.sent_pps` and
 other report has null there, so `sent_pps IS NOT NULL` means that the address sent
 an attack. Reports stored before schema 42 always have null. `events.customer_id` names the inventory customer of every ban at its
 first report; a resend or a later inventory change leaves it alone. It is null for
-an address outside the inventory and for bans stored before schema 42. API
-responses do not contain these columns.
+an address outside the inventory and for bans stored before schema 42.
+[`GET /v1/reports/outgoing`](#list-addresses-that-sent-attacks) lists the
+addresses with these reports; event responses do not contain the columns.
 
 An outgoing unban by address checks each selected rule separately. It
 leaves the rule active if `last_event_id` names an explicitly incoming
@@ -504,7 +505,7 @@ accepts. The error names the field, not the value.
 
 | Value | Ban | Unban |
 |-------|-----|-------|
-| Blank `source`, or a NUL character in it | `400` | `400` |
+| Blank `source`, one over 1024 bytes, or a NUL character in it | `400` | `400` |
 | Event ID over 1024 bytes, or with a NUL | `400` | `400` |
 | Negative `bps` or `pps` | `400` | Stored as null |
 | `confidence` outside 0–1 | `400` | Stored as null |
@@ -524,8 +525,9 @@ usual status. An adapter's event ID comes from the
 is the whole payload. A generic webhook's is the node that `root_path` matched
 for that event, or the whole payload without a `root_path`. A NUL in a field
 there that prefixd doesn't use counts too. The corroborator route refuses a blank
-`source` and a NUL in any text field. A `source` with leading or trailing spaces
-is accepted as sent and counts as a different source.
+`source`, one over 1024 bytes, a NUL in any text field, and a `vector`,
+`customer_id`, `pop`, `service_id` or `interface` over 255 bytes. A `source` with
+leading or trailing spaces is accepted as sent and counts as a different source.
 
 #### Operator text
 
@@ -1962,7 +1964,8 @@ Not checked, in any row:
 | `rule_end_after_unban` | Whether the reported unban would have ended the rule |
 | `speaker`, `router` | Whether the rule would be accepted, installed or effective |
 
-Two reads (lists, totals or [attack rates](#reported-attack-rates)) can run at a time, each for at most 3 seconds. Another one, and one that
+Two reads (lists, totals, [attack rates](#reported-attack-rates) or
+[outgoing attacks](#list-addresses-that-sent-attacks)) can run at a time, each for at most 3 seconds. Another one, and one that
 takes longer, gets `503 storage_unavailable`; try again. `400` names an invalid
 filter, `limit` or cursor.
 
@@ -3913,8 +3916,8 @@ Content-Type: application/json
 - `400` — `source` is not configured, is configured as `mode=primary`,
   or none of its declared `match_dimensions` were populated on the
   signal.
-- `400` — `source` is blank, or a text field, including `raw_details`,
-  contains a NUL character.
+- `400` — `source` is blank or over 1024 bytes, another text field is over 255
+  bytes, or a text field, including `raw_details`, contains a NUL character.
 - `400` — correlation engine is disabled.
 
 **Invariant:** A signal group composed entirely of corroborating
@@ -7226,6 +7229,94 @@ The response body is a markdown document suitable for pasting into Slack, email,
 | 403 | `forbidden`: insufficient privileges |
 | 404 | `not_found`: no such mitigation |
 | 500 | `internal_error`: report data could not be loaded or decoded |
+
+### List Addresses That Sent Attacks
+
+```http
+GET /v1/reports/outgoing?start=2026-11-25T00:00:00Z&end=2026-12-25T00:00:00Z
+Authorization: Bearer <token>
+```
+
+Which of your own addresses sent attacks, usually because a device was infected,
+so that you can tell the customer. prefixd makes no rule for these reports and
+contacts nobody. Only [outgoing reports](#outgoing-reports) that pass the
+one-tenth test count, also those stored during a pause.
+
+`start` (inclusive) and `end` (exclusive) are RFC3339 timestamps. `end` defaults
+to now and `start` to 30 days before `end`. A period can have at most 90 days.
+
+```json
+{
+  "start": "2026-11-25T00:00:00Z",
+  "end": "2026-12-25T00:00:00Z",
+  "complete": true,
+  "senders": [
+    {
+      "address": "203.0.113.10",
+      "customer_id": "cust_example",
+      "customer_name": "Example Customer",
+      "attack_count": 1,
+      "day_count": 1,
+      "max_bps": 100000000,
+      "max_pps": 200000,
+      "first_at": "2026-12-24T21:14:03.120482Z",
+      "last_at": "2026-12-24T21:46:10.004211Z",
+      "attacks": [
+        {
+          "first_at": "2026-12-24T21:14:03.120482Z",
+          "last_at": "2026-12-24T21:46:10.004211Z",
+          "kinds": ["udp_flood"],
+          "max_bps": 100000000,
+          "max_pps": 200000,
+          "reports": 2,
+          "sources": ["fastnetmon"],
+          "pops": ["iad1"]
+        }
+      ]
+    }
+  ]
+}
+```
+
+- **An attack** is a run of reports for one address and customer, from any
+  detector or POP, each at most one hour after the one before. `day_count` is the
+  number of UTC dates on which one started. Times are when prefixd stored the
+  reports, not the detector's `timestamp`.
+- **At the edge of the period**, only the reports inside it count, so an attack
+  that crosses `start` or `end` is listed with the part inside.
+- **Order:** most days first, then most attacks, then the latest report, then
+  `address` and `customer_id` as text. `attacks` are newest first.
+- **The customer** is the one at the time of the report, so an address that moved
+  has one entry per customer. `customer_name` comes from the current inventory and
+  is null if that ID is gone.
+- **Without a customer** (the address was outside the inventory), the reports are
+  an entry of their own with `customer_id` null.
+- **One address is one entry** however the detector wrote it, because prefixd
+  stores one spelling: a `/32` or `/128` and an IPv4-mapped IPv6 address become the
+  plain address.
+- **A report about a whole network** is an entry with the network in CIDR form; it
+  is not added to the addresses in it.
+- **All POPs** in the same database are included, and `pops` names those that
+  received the reports.
+- **`complete: false`** means more than 10,000 attacks: only the newest 10,000 are
+  counted, each with all its reports in the period. So an entry can show too few
+  attacks and an older sender can be missing. Ask for a shorter period.
+
+`kinds` holds every `vector` that a report of the attack named. `max_bps` and
+`max_pps` are each the highest outgoing rate of any single report, so the two can come
+from different reports. The answer has no detector text and no attacked address. It is
+counted from the reports that are still stored; the [documented
+cleanup](../how-to/troubleshooting.md#database-growth) keeps them for 90 days. The
+source address of an attack can be faked, and an address is not a person: if it is
+shared or changes, look up in your own records who used it at that time.
+
+| Status | Meaning |
+|--------|---------|
+| 200 | The list, empty if no address sent an attack |
+| 400 | `validation_failed`: invalid timestamp, `start` not before `end`, or more than 90 days |
+| 401 | `authentication_required`: authentication required |
+| 403 | `ingest_token_forbidden` for an ingest token; `token_pop_mismatch` for a token of another POP |
+| 503 | `storage_unavailable`: [two reads](#list-observed-rules) already run, or this one took longer than 3 seconds, for example because autovacuum of `events` is off or blocked; try again or ask for a shorter period |
 
 ---
 

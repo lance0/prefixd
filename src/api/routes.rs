@@ -195,6 +195,7 @@ fn api_routes(state: &Arc<AppState>) -> Router<Arc<AppState>> {
             "/v1/reports/incident",
             get(handlers::generate_incident_report),
         )
+        .route("/v1/reports/outgoing", get(handlers::outgoing_report))
         .route("/v1/signal-groups", get(handlers::list_signal_groups))
         .route("/v1/signal-groups/{id}", get(handlers::get_signal_group))
         .route(

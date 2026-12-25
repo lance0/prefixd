@@ -46,12 +46,33 @@ once to check the new constraints. It holds an `ACCESS EXCLUSIVE` lock on each
 table until it commits, so every read and write of them waits. It takes the locks
 under the usual [lock wait limit](#postgresql-migrations-029-to-039).
 
-It is one-way and runs in the same upgrade as migrations 040 to 043, so the database
+It is one-way and runs in the same upgrade as migrations 040 to 044, so the database
 ends at schema 45. An older binary refuses that schema. Stop all controllers that
 share the database, verify a backup and upgrade them together; follow the stop,
 backup and restore steps of
 [migration 041](#separate-detector-incidents-and-migration-041). To go back,
 restore the backup.
+
+## Length limits for customer IDs and the POP
+
+Before upgrading, run the new controller's `prefixd --check`. It refuses a
+`customer_id` in `inventory.yaml` or a `pop` over 255 UTF-8 bytes, because
+PostgreSQL can refuse to store a report whose index entry is too long. The new
+controller does not start with such a value; leased rules then leave rustbgpd when
+the lease ends.
+
+- Shorten a customer ID while the customer has no live rule. See
+  [Changing a customer ID](../reference/configuration.md#changing-a-customer-id).
+  Shorten it in the `--base` file of a [NetBox import](netbox.md) as well, before the
+  next import.
+- Do not just shorten `pop`: stored rules, withdrawals and the speaker target belong
+  to that name, and [no procedure here renames it](#drained-target-transfer). Stay
+  on the old version and open an issue.
+
+The corroborator route now answers `400` for a `vector`, `customer_id`, `pop`,
+`service_id` or `interface` over 255 bytes. A very long one failed with `500`
+before. A `service_id` or `interface` from 256 to about 2,700 bytes worked before and
+is refused now, although `--check` still accepts it in `inventory.yaml`.
 
 ## Address lookups and migration 043
 
@@ -67,8 +88,8 @@ function needs PostgreSQL 16, so prefixd now
 [refuses to start on an older server](#postgresql-16-minimum) before it applies any
 migration.
 
-It runs in the same one-way upgrade as migrations 040, 041 and 042, so the database
-ends at schema 43. Follow the stop, backup and restore steps of
+It runs in the same one-way upgrade as migrations 040 to 045, so the
+database ends at schema 45. Follow the stop, backup and restore steps of
 [migration 041](#separate-detector-incidents-and-migration-041).
 
 ## Attacks sent by customers and migration 042
@@ -82,10 +103,23 @@ Migration 042 adds the columns `customer_id`, `sent_bps` and `sent_pps` to
 `events` and builds a small partial index. It rewrites no rows, but it reads the
 table once. It holds an `ACCESS EXCLUSIVE` lock on `events` for the whole
 migration, so every read and write of that table waits. With one million
-events (1.1 GB, mostly in memory) that took 0.1 to 4 seconds on PostgreSQL 16 and
-18 on a busy test machine; from a slow disk, allow for reading the whole table.
+events (1.1 GB) that took 0.1 to 4 seconds in memory and 0.7 to 10 seconds from disk,
+on PostgreSQL 16 and 18 on a busy test machine. On a slow disk, allow for reading
+the whole table.
 
-It applies in the same one-way upgrade as migrations 040, 041 and 043; follow the stop,
+Migration 044 replaces that index with a larger one that holds every column of the
+[list](../reference/api.md#list-addresses-that-sent-attacks). It reads the table once
+more under the same `ACCESS EXCLUSIVE` lock on `events`. In an upgrade from 0.31.1
+that took under a second in the same test, because migration 042 had just read the
+table. On its own, with 50,000 sent attacks, it took 0.2 to 1.3 seconds in memory and
+1.5 to 3.5 seconds from disk, and the index has 5.8 MB instead of 2 MB. It also sets
+`autovacuum_vacuum_insert_scale_factor = 0` and `autovacuum_vacuum_insert_threshold =
+10000` on `events`, so PostgreSQL vacuums this table after every 10,000 new events
+instead of after a fifth of the table. Without that, the list can answer `503` when
+the table is not in memory. This replaces your own `autovacuum_vacuum_insert_*` values
+on `events`; a very busy installation can raise the threshold again after the upgrade.
+
+Both apply in the same one-way upgrade as migrations 040 to 045; follow the stop,
 backup and restore steps of
 [migration 041](#separate-detector-incidents-and-migration-041).
 
@@ -122,12 +156,13 @@ NULL`. It runs in one transaction under the usual
 writes of this small table (30 days of resolved incidents) wait until the
 migration commits.
 
-Migrations 040, 041, [042](#attacks-sent-by-customers-and-migration-042) and
-[043](#address-lookups-and-migration-043) apply in the same controller start, so one
-upgrade carries all four:
+Migrations 040 to 045 apply in the same controller start, so one upgrade carries
+them all, with [042 and 044](#attacks-sent-by-customers-and-migration-042),
+[043](#address-lookups-and-migration-043) and
+[045](#transit-providers-and-migration-045):
 
 - **Stop all controllers together.** The migrations are one-way and move the
-  database to schema 43; older binaries refuse schema 43. Stop the active
+  database to schema 45; older binaries refuse schema 45. Stop the active
   controller and every standby that shares the database, take and verify a
   backup at schema 39, and upgrade them all. Do not run mixed versions.
 - **Count the stop against live rules.** Leased rules end when their lease does.
@@ -177,7 +212,7 @@ Migration 040 renames the column `mitigations.unban_hold_until` to
 `ACCESS EXCLUSIVE` lock on `mitigations` under the usual
 [lock wait limit](#postgresql-migrations-029-to-039).
 
-Migration 040 applies in the same one-way upgrade as migrations 041, 042 and 043;
+Migration 040 applies in the same one-way upgrade as migrations 041 to 045;
 follow the stop, backup and restore steps of
 [migration 041](#separate-detector-incidents-and-migration-041).
 
@@ -301,7 +336,7 @@ name.
 To go back to the old layout only, restore the old `docker-compose.yml` and
 override files, and set `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` in `.env`
 to the new images: the old file starts 0.31.1 without them, and that controller
-refuses a database at schema 43. To go back to the old release as well, also
+refuses a database at schema 45. To go back to the old release as well, also
 restore the database backup from schema 39 as described under
 [migration 041](#separate-detector-incidents-and-migration-041) before the
 controller starts.

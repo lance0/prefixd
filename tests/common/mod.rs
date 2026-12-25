@@ -32,6 +32,20 @@ use prefixd::domain::AttackVector;
 use sqlx::PgPool;
 use std::collections::HashMap;
 
+/// Text that PostgreSQL cannot compress, the same for each name.
+pub fn noise(name: &str, bytes: usize) -> String {
+    let mut state = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |state, byte| {
+        (state ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+    });
+    let next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        char::from(b'!' + (state >> 32) as u8 % 94)
+    };
+    std::iter::repeat_with(next).take(bytes).collect()
+}
+
 /// Mint an API token through the shared creation path and return its secret.
 pub async fn mint_token(
     repo: &dyn RepositoryTrait,

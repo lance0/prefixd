@@ -2349,6 +2349,51 @@ async fn migration_042_leaves_old_reports_without_sent_rates() {
     }
 }
 
+/// Migration 044 replaces the index of a database at 043, and a second run
+/// changes nothing.
+#[tokio::test]
+async fn migration_044_replaces_the_index_of_sent_attacks() {
+    let fixture = start_postgres().await;
+    let pool = connect(&fixture).await;
+    initialize_at(&pool, 43).await;
+    sqlx::raw_sql(
+        "INSERT INTO events (event_id, source, event_timestamp, ingested_at, victim_ip, vector,
+             action, sent_bps, sent_pps)
+         SELECT gen_random_uuid(), 'fastnetmon', now(), now(), '203.0.113.10', 'udp_flood', 'ban',
+             sent, sent FROM (VALUES (1), (2), (NULL)) AS rows(sent)",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed reports at 043");
+    prefixd::db::init_postgres_pool(&fixture.url)
+        .await
+        .expect("migrate a database at 043");
+    let (_, name, sql) = MIGRATIONS[43];
+    assert_eq!(recorded(&pool).await[43].1, name);
+    sqlx::raw_sql(sql).execute(&pool).await.expect("replay 044");
+    let (valid, entries): (bool, f32) = sqlx::query_as(
+        "SELECT indisvalid, reltuples FROM pg_index JOIN pg_class ON oid = indexrelid
+         WHERE relname = 'idx_events_sent_attacks' AND indnatts = 9",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((valid, entries), (true, 2.0));
+    // Autovacuum keeps the part that the index cannot answer alone small.
+    let options: Vec<String> =
+        sqlx::query_scalar("SELECT unnest(reloptions) FROM pg_class WHERE relname = 'events'")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        options,
+        [
+            "autovacuum_vacuum_insert_scale_factor=0",
+            "autovacuum_vacuum_insert_threshold=10000"
+        ]
+    );
+}
+
 /// A filled database at the schema before 045. Live and pending rules stay as
 /// they are and local, and a second run changes nothing.
 #[tokio::test]
