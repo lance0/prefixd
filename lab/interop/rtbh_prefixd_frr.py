@@ -1,8 +1,10 @@
 """Drive upstream blackholes through prefixd and observe the FRR recipe."""
 
 import datetime
+import json
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -102,6 +104,33 @@ def session_down(states):
     return bool(states) and all(
         state in ("Idle", "Idle (Admin)", "Active", "Connect") for state in states
     )
+
+
+def negotiated_hold(neighbor):
+    assert neighbor["bgpState"] == "Established", neighbor
+    hold_ms = neighbor["bgpTimerHoldTimeMsecs"]
+    assert hold_ms > 0, neighbor
+    return hold_ms / 1000
+
+
+def record_state(timeline, state, elapsed):
+    assert isinstance(state, str) and state, state
+    if not timeline or state != timeline[-1]["state"]:
+        timeline.append({"state": state, "seconds": round(elapsed, 3)})
+
+
+def dropped_packets(filters):
+    return sum(
+        action["stats"]["drops"]
+        for entry in filters
+        for action in entry.get("options", {}).get("actions", [])
+        if action["control_action"]["type"] == "drop"
+    )
+
+
+def check_lapse(times, limit):
+    late = [node for node, elapsed in times.items() if elapsed is None or elapsed > limit]
+    assert not late, f"lease did not lapse within {limit}s at {late}: {times}"
 
 
 class PrefixdLab(router.RtbhLab, BlackholeLab):
@@ -302,6 +331,120 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
             "observation_limit_s": 60,
         }
 
+    def frr_neighbor(self, node, peer):
+        return json.loads(self.vtysh(node, f"show bgp neighbors {peer} json"))[peer]
+
+    @contextmanager
+    def cut_bgp(self, dev, step):
+        # Each edge interface is a dedicated point-to-point link. Match either
+        # TCP initiator, without taking down carrier or touching loopback RPCs.
+        edge = ("docker", "exec", self.nodes["edge"])
+        directions = ("ingress", "egress")
+        filters = [
+            f"tc filter add dev {dev} {direction} protocol ip flower ip_proto tcp {port} 179 action drop"
+            for direction in directions
+            for port in ("src_port", "dst_port")
+        ]
+        self.run(*edge, "tc", "qdisc", "add", "dev", dev, "clsact")
+        try:
+            installing = time.monotonic()
+            self.run(*edge, "sh", "-ec", "\n".join(filters))
+            start = time.monotonic()
+            step["filter_install_s"] = round(start - installing, 3)
+            yield start
+            drops = {}
+            for direction in directions:
+                raw = self.run(*edge, "tc", "-j", "-s", "filter", "show", "dev", dev, direction)
+                drops[direction] = dropped_packets(json.loads(raw))
+            step["dropped_packets"] = drops
+            assert all(drops.values()), drops
+        finally:
+            self.run(*edge, "tc", "qdisc", "del", "dev", dev, "clsact")
+
+    def silent_loss(self, label, remote):
+        if remote == "speaker":
+            dev, peer, local, prefix = (
+                "eth1",
+                router.SPEAKER_ADDRESS,
+                router.EDGE_TO_SPEAKER,
+                router.V4_APPEND,
+            )
+        else:
+            dev, peer, local, prefix = (
+                "eth2",
+                router.PROVIDER_A_ADDRESS,
+                router.EDGE_TO_PROVIDER_A,
+                router.V4_B,
+            )
+        mid = self.create(prefix, BOTH)
+        self.installed(label, prefix, BOTH)
+        neighbor = self.frr_neighbor("edge", peer)
+        hold = negotiated_hold(neighbor)
+        self.write_json(label, "edge", prefix, neighbor, "-neighbor")
+
+        def remote_state():
+            if remote == "speaker":
+                return self.rbgp("neighbor", local)["state"]
+            return self.frr_neighbor(remote, local)["bgpState"]
+
+        timelines = {"edge": [], remote: []}
+        initial = remote_state()
+        assert initial == "Established", (remote, initial)
+        record_state(timelines["edge"], neighbor["bgpState"], 0)
+        record_state(timelines[remote], initial, 0)
+
+        def sessions_dropped(start):
+            state = self.frr_neighbor("edge", peer)["bgpState"]
+            record_state(timelines["edge"], state, time.monotonic() - start)
+            record_state(timelines[remote], remote_state(), time.monotonic() - start)
+            return all(len(events) > 1 for events in timelines.values())
+
+        step = self.steps[-1]
+        step.update(negotiated_hold_s=hold, session_changes=timelines, prefix=prefix)
+        with self.cut_bgp(dev, step) as start:
+            self.end(mid)
+            step["withdrawal_complete_s"] = round(time.monotonic() - start, 3)
+            assert not self.local(prefix), prefix
+            # Allow for stale paths retained after the hold timer fires.
+            limit = hold + 180
+            step["observation_limit_s"] = limit
+            times = self.loss_times(prefix, ("edge", *BOTH), start, limit, sessions_dropped)
+            step["first_absent_after_cut_s"] = times
+        assert all(len(events) > 1 for events in timelines.values()), timelines
+        assert None not in times.values(), times
+        step["first_non_established_s"] = {
+            node: events[1]["seconds"] for node, events in timelines.items()
+        }
+
+        self.wait_sessions(label + "-reconnected")
+        self.assert_not_replayed(label + "-reconnected", prefix)
+        # Exercise the complete export path after reconnect, not just the
+        # empty tables before the initial update has reached the receivers.
+        control = router.V4_WITHDRAW
+        probe = self.create(control, BOTH)
+        self.installed(label + "-fresh", control, BOTH)
+        self.assert_not_replayed(label + "-after-replay", prefix)
+        self.end(probe)
+        self.gone(label + "-cleanup", control)
+
+    def assert_not_replayed(self, label, prefix):
+        # The route was already absent before reconnect. Do not wait away a
+        # reappearance, even one that a later reconciliation would correct.
+        assert not self.local(prefix), prefix
+        bgp, rib, fib = self.edge_discard_views(prefix)
+        raw = json.loads(
+            self.vtysh(
+                "edge",
+                f"show bgp {router.family(prefix)} unicast neighbors "
+                f"{router.SPEAKER_ADDRESS} received-routes json",
+            )
+        )
+        self.write_json(label, "edge", prefix, raw, "-received")
+        problems = router.edge_absent_problems(prefix, bgp, rib, fib)
+        problems += router.absence_problems(prefix, router.paths_of(bgp), raw)
+        assert not problems, (label, prefix, problems)
+        self.assert_absent(label, prefix, router.ALL_RECEIVERS, positive=False)
+
     def provider_present(self, node, prefix):
         pair = (node, router.family(prefix))
         view = self.bgp_absence_views([pair])[pair]
@@ -309,9 +452,10 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
         assert isinstance(view["received"].get("receivedRoutes"), dict), view
         return bool(router.absence_problems(prefix, paths, view["received"]))
 
-    def loss_times(self, prefix, nodes, start, timeout):
+    def loss_times(self, prefix, nodes, start, timeout, sessions_dropped=None):
         times = dict.fromkeys(nodes)
         while time.monotonic() - start < timeout:
+            ready = sessions_dropped is None or sessions_dropped(start)
             for node in nodes:
                 if times[node] is not None:
                     continue
@@ -325,7 +469,7 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
                     present = self.provider_present(node, prefix)
                 if not present:
                     times[node] = round(time.monotonic() - start, 3)
-            if None not in times.values():
+            if ready and None not in times.values():
                 break
             time.sleep(0.5)
         return times
@@ -335,14 +479,24 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
         self.create(prefix, BOTH)
         self.installed(label, prefix, BOTH)
         start = time.monotonic()
-        self.stop_controller()
-        times = self.loss_times(prefix, ("speaker", "edge", *BOTH), start, 90)
-        self.steps[-1]["first_absent_after_term_s"] = times
-        self.steps[-1]["lease_seconds"] = 60
-        assert None not in times.values(), times
+        if not self.args.lease_control:
+            self.stop_controller()
+        limit = 90
+        times = self.loss_times(prefix, ("speaker", "edge", *BOTH), start, limit)
+        key = (
+            "first_absent_with_renewals_s"
+            if self.args.lease_control
+            else "first_absent_after_term_s"
+        )
+        self.steps[-1].update(lease_seconds=60, observation_limit_s=limit, **{key: times})
+        check_lapse(times, limit)
         self.gone(label + "-lapsed", prefix)
 
     def scenario(self):
+        if self.args.lease_control:
+            self.login()
+            self.bstep("lease-renewal-control", self.stop)
+            return
         self.bstep("refusals", self.refusals)
         self.bstep("a-only-and-withdraw", self.single)
         self.bstep("local-only", self.local_only)
@@ -354,13 +508,17 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
         self.bstep("speaker-repair", lambda label: self.speaker_restart(label, mid))
         if not self.args.skip_timings:
             self.bstep("session-outage", self.session_outage)
+            self.bstep("silent-speaker", lambda label: self.silent_loss(label, "speaker"))
+            self.bstep("silent-provider-a", lambda label: self.silent_loss(label, A))
             self.bstep("lease-lapse", self.stop)
 
 
 if __name__ == "__main__":
     parser = router.parser_for_lab()
     parser.description = __doc__
-    parser.add_argument("--skip-timings", action="store_true")
+    timing = parser.add_mutually_exclusive_group()
+    timing.add_argument("--skip-timings", action="store_true")
+    timing.add_argument("--lease-control", action="store_true")
     for name in ("controller", "api", "admin-password-file", "ingest-token-file"):
         parser.add_argument(f"--{name}", required=True)
     raise SystemExit(0 if PrefixdLab(parser.parse_args()).main() else 1)

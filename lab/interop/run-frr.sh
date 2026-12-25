@@ -10,7 +10,8 @@
 # only) qualifies the ADR 029 FRR upstream-blackhole router recipe with no
 # prefixd code; it needs no prefixd:interop image.
 # rtbh-prefixd runs the same recipe from the API (PREFIXD_IMAGE overrides the tag).
-# Set RTBH_SKIP_TIMINGS=1 to omit the session outage and final lease measurement.
+# RTBH_SKIP_TIMINGS=1 omits outage and lease measurements. RTBH_LEASE_CONTROL=1
+# runs only the lease negative control: renewals continue, so it must fail.
 #
 # Every scenario except rtbh needs Docker, containerlab and python3, and an
 # image tagged prefixd:interop (`just interop-frr` builds it). CLAB selects the
@@ -215,6 +216,7 @@ else
         rtbh-prefixd)
             extra+=(--controller "$(node controller)" --admin-password-file "$run/admin.password")
             if [ "${RTBH_SKIP_TIMINGS:-0}" = 1 ]; then extra+=(--skip-timings); fi
+            if [ "${RTBH_LEASE_CONTROL:-0}" = 1 ]; then extra+=(--lease-control); fi
             ;;
         blackhole)
             extra+=(--controller "$(node controller)" --admin-password-file "$run/admin.password"

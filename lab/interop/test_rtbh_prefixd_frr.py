@@ -9,10 +9,14 @@ from rtbh_prefixd_frr import (
     B,
     check_event,
     check_intent,
+    check_lapse,
     check_local,
     check_refusal,
     check_repair,
+    dropped_packets,
     local_present,
+    negotiated_hold,
+    record_state,
     session_down,
 )
 
@@ -66,6 +70,58 @@ class UpstreamTests(unittest.TestCase):
             check_refusal({"code": code, "details": {"providers": [A]}}, code)
         with self.assertRaises(AssertionError):
             check_refusal({"code": "invalid_blackhole"}, "ttl_out_of_bounds")
+
+    def test_negotiated_hold_not_configured_hold(self):
+        peer = {
+            "bgpState": "Established",
+            "bgpTimerConfiguredHoldTimeMsecs": 90000,
+            "bgpTimerHoldTimeMsecs": 30000,
+        }
+        self.assertEqual(negotiated_hold(peer), 30)
+        with self.assertRaises(AssertionError):
+            negotiated_hold(peer | {"bgpState": "Idle"})
+        with self.assertRaises(AssertionError):
+            negotiated_hold(peer | {"bgpTimerHoldTimeMsecs": 0})
+
+    def test_session_notice_uses_first_change_not_last_retry(self):
+        timeline = []
+        for elapsed, state in [
+            (0, "Established"),
+            (21, "Established"),
+            (22, "Idle"),
+            (23, "Active"),
+            (28, "Active"),
+        ]:
+            record_state(timeline, state, elapsed)
+        self.assertEqual(
+            timeline,
+            [
+                {"state": "Established", "seconds": 0},
+                {"state": "Idle", "seconds": 22},
+                {"state": "Active", "seconds": 23},
+            ],
+        )
+        with self.assertRaises(AssertionError):
+            record_state(timeline, None, 30)
+
+    def test_filter_requires_actual_drops(self):
+        def rule(action, drops):
+            return {
+                "options": {
+                    "actions": [{"control_action": {"type": action}, "stats": {"drops": drops}}]
+                }
+            }
+
+        self.assertEqual(dropped_packets([{"kind": "flower"}, rule("pass", 7), rule("drop", 0)]), 0)
+        self.assertEqual(dropped_packets([rule("drop", 3), rule("drop", 1)]), 4)
+
+    def test_lapse_requires_every_view_before_deadline(self):
+        times = {"speaker": 59, "edge": 60, A: 60, B: 61}
+        check_lapse(times, 90)
+        for node in times:
+            for elapsed in (None, 90.01):
+                with self.assertRaisesRegex(AssertionError, node):
+                    check_lapse(times | {node: elapsed}, 90)
 
     def test_missing_or_live_session_is_not_down(self):
         self.assertTrue(session_down(["Idle", "Idle"]))
