@@ -4,6 +4,7 @@ import { containsNetwork, overlap, parseNetwork, type Network } from "@/lib/dest
 import { ownerOf, ownershipOf } from "@/lib/ownership"
 import { effectsOf, protectionOf } from "@/lib/safelist"
 import { at, customer, entry, rule, service } from "./support/inventory"
+import sharedCases from "../../tests/fixtures/ownership_cases.json"
 
 function net(text: string): Network {
   const network = parseNetwork(text)
@@ -44,10 +45,11 @@ describe("whose an address is", () => {
     expect(owner([borealis, acme], "192.0.2.1")).toEqual({ kind: "none" })
   })
 
-  it("takes the first customer in the file, not the longest prefix, as the controller does", () => {
+  it("takes the longest prefix, not the first customer in the file", () => {
     const wide = customer("wide", ["203.0.0.0/16"])
-    expect(owner([wide, acme], "203.0.113.21")).toMatchObject({ customer: wide, prefix: "203.0.0.0/16", others: [acme] })
-    expect(owner([acme, wide], "203.0.113.21")).toMatchObject({ customer: acme, others: [wide] })
+    for (const customers of [[wide, acme], [acme, wide]]) {
+      expect(owner(customers, "203.0.113.21")).toMatchObject({ kind: "one", customer: acme, prefix: "203.0.113.0/24", others: [wide] })
+    }
   })
 
   it("takes two entries with one ID for one customer, which the first one describes", () => {
@@ -70,6 +72,33 @@ describe("whose an address is", () => {
     expect(owner([acme, borealis], "203.0.0.0/16")).toEqual({ kind: "parts", customers: [acme] })
     expect(owner([acme, borealis], "192.0.2.0/24")).toEqual({ kind: "none" })
   })
+})
+
+describe("shared table of ownership cases", () => {
+  interface SharedCase {
+    name: string
+    customers: ConfigCustomer[]
+    query: string
+    kind: string
+    customer_id?: string | null
+    service_id?: string | null
+    owner_ids?: string[]
+  }
+
+  const cases: SharedCase[] = sharedCases
+
+  for (const test of cases) {
+    it(test.name, () => {
+      const result = ownerOf(ownershipOf(test.customers), net(test.query))
+      expect(result.kind).toBe(test.kind)
+      if (result.kind === "one") {
+        expect(result.customer.customer_id).toBe(test.customer_id)
+        expect(result.service?.service_id ?? null).toBe(test.service_id ?? null)
+      } else if (result.kind === "parts") {
+        expect(result.customers.map(({ customer_id }) => customer_id).sort()).toEqual([...(test.owner_ids ?? [])].sort())
+      }
+    })
+  }
 })
 
 describe("protected addresses", () => {
