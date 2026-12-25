@@ -56,8 +56,12 @@ export function isOfGroup({ victim_ip, vector, primary_dimensions }: SignalGroup
   return victim_ip === place.victim_ip && vector === place.vector && (place.pop !== null && primary_dimensions?.pops?.includes(place.pop) === true)
 }
 
-/** Where the attack of a group counts: the location that reported it first. */
-export const placeOf = ({ victim_ip, vector, primary_dimensions }: SignalGroup): Place => ({ victim_ip, vector, pop: primary_dimensions?.pops?.[0] ?? null })
+/** Where the attack of a group counts: the first of its locations that still reports it, and without one its first. */
+export function placeOf({ victim_ip, vector, primary_dimensions }: SignalGroup, reported: { has(key: string): boolean }): Place {
+  const places = (primary_dimensions?.pops ?? []).map((pop): Place => ({ victim_ip, vector, pop }))
+
+  return places.find((place) => reported.has(attackKey(place))) ?? places[0] ?? { victim_ip, vector, pop: null }
+}
 
 const NUMBER_WORDS = ["No", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine", "Ten"]
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { EVENT_OUTCOMES, type Event, type SignalGroup } from "@/lib/api"
-import { countAttacks, needWords, nowTitle, reportedAttacks, refusedAttacks, reportsCover, ruleIsDue, ruleOrigin, sendingAttacks, waitingAttack, type NowRow } from "@/lib/attacks"
+import { countAttacks, needWords, nowTitle, placeOf, reportedAttacks, refusedAttacks, reportsCover, ruleIsDue, ruleOrigin, sendingAttacks, waitingAttack, type NowRow } from "@/lib/attacks"
 import { noRuleWords } from "@/lib/rule-row"
 import type { CorroborationRequirement } from "@/lib/corroboration"
 
@@ -33,6 +33,15 @@ describe("an attack that the controller holds open", () => {
   it("counts whatever the age of its report", () => {
     expect([...reportedAttacks([], now, [])]).toEqual([])
     expect([...reportedAttacks([], now, [held()])]).toEqual(["198.51.100.40 udp_flood iad1"])
+  })
+
+  it("counts where it is still reported, not at the first location of its group", () => {
+    const both = { ...group, primary_dimensions: { pops: ["ams1", "iad1"] } }
+    const over: Event = { ...event, pop: "ams1", action: "unban", vector: "udp_flood", ingested_at: at(-3) }
+    const reported = reportedAttacks([over, { ...event, pop: "ams1" }, event], now, [])
+    expect(placeOf(both, reported).pop).toBe("iad1")
+    expect(placeOf(both, new Set()).pop).toBe("ams1")
+    expect(placeOf({ ...group, primary_dimensions: undefined }, reported).pop).toBeNull()
   })
 
   it("needs somebody unless it has no rule on purpose", () => {

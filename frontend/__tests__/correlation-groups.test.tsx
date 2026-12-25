@@ -48,17 +48,17 @@ describe("GroupsTab", () => {
     expect(screen.getByRole("link", { name: "Show all reports" })).toHaveAttribute("href", "/events")
   })
 
-  it("says when an open attack has no rule, also one that no group has, and when that is not known", async () => {
+  it("counts the reports of open attacks that made no rule, also without a group, and says when that is not known", async () => {
     serveGroups([])
     const attack = { state: "open", coverage: "none", rules_refused: 1, rules_live: 0, rules: [], closes_at: "2026-12-01T18:00:00Z" }
     const held = { victim_ip: "203.0.113.9", vector: "udp_flood", pop: "iad1", action: "ban", outcome: "guardrail_rejected", attack }
     controller.route("GET", "/v1/events", () => json({ events: [{ ...held, event_id: "a" }, { ...held, event_id: "b" }], count: 2, next_cursor: null, has_more: false }))
     const { unmount, mutate } = renderApp(<GroupsTab />, { url: "/correlation/groups" })
-    expect(await screen.findByRole("link", { name: "1 open attack has no rule." })).toHaveAttribute("href", "/events?attack=none,unknown")
+    expect(await screen.findByRole("link", { name: "2 reports of open attacks have no rule of their own." })).toHaveAttribute("href", "/events?attack=none,unknown")
     expect(controller.calls("GET", "/v1/events")[0].query.get("attack")).toBe("none,unknown")
     controller.route("GET", "/v1/events", () => json({ events: [{ ...held, event_id: "c", attack: { ...attack, state: "unknown", coverage: "unknown" } }], count: 1, next_cursor: null, has_more: false }))
     await act(async () => { await mutate()(["events", "held"]) })
-    expect(await screen.findByRole("link", { name: "1 open attack has no known rule." })).toBeInTheDocument()
+    expect(await screen.findByRole("link", { name: "1 report of an open attack has no known rule of its own." })).toBeInTheDocument()
     unmount()
     controller.route("GET", "/v1/events", () => failure(500))
     renderApp(<GroupsTab />, { url: "/correlation/groups" })

@@ -200,6 +200,8 @@ export function useOverview(): OverviewData {
     }
   }, [found])
 
+  const reported = useMemo(() => reportedAttacks(page?.events ?? NO_EVENTS, end, held), [page, end, held])
+
   // An old list of rules does not say that there is none now.
   const isOld = status === "stale"
 
@@ -208,7 +210,7 @@ export function useOverview(): OverviewData {
       ? [{ id: rule.id, tone: "bad", address: rule.address, vector: rule.mitigation.vector, pop: rule.mitigation.pop, problem: rule.state.problem ?? rule.label, detail: rule.state.detail, rule, group: null }]
       : [])),
     ...waiting.map(({ group, attack }): Need => ({
-      id: group.group_id, tone: "warn", address: group.victim_ip, vector: group.vector, pop: placeOf(group).pop, problem: `${isOld ? "No rule when last read" : "No rule yet"}. ${attack.problem}`, detail: attack.detail, rule: null, group: group.group_id,
+      id: group.group_id, tone: "warn", address: group.victim_ip, vector: group.vector, pop: placeOf(group, reported).pop, problem: `${isOld ? "No rule when last read" : "No rule yet"}. ${attack.problem}`, detail: attack.detail, rule: null, group: group.group_id,
     })),
     ...refused.map((last): Need => ({
       id: attackKey(last), tone: last.outcome === "failed" ? "bad" : "warn", address: last.victim_ip, vector: last.vector, pop: last.pop, problem: `${isOld ? "No rule when last read" : "No rule"}. ${noRuleWords({ last }, false)}.`,
@@ -216,7 +218,6 @@ export function useOverview(): OverviewData {
     })),
   ].toSorted((a, b) => Number(b.tone === "bad") - Number(a.tone === "bad")))
 
-  const reported = useMemo(() => reportedAttacks(page?.events ?? NO_EVENTS, end, held), [page, end, held])
   const sending = useMemo(() => sendingAttacks(page?.events ?? NO_EVENTS, end, held), [page, end, held])
 
   const isDue = ({ key, open, last }: Attack) => open && view.rulesAskedAt !== null && ruleIsDue(last, view.rulesAskedAt) && !ruleOf({ key })
@@ -224,7 +225,7 @@ export function useOverview(): OverviewData {
 
   const lines: NowRow[] = [
     ...rules.map(({ mitigation, state }) => ({ address: mitigation.victim_ip, vector: mitigation.vector, pop: mitigation.pop, isRule: true, origin: originOf(mitigation, page), group: state.group })),
-    ...waiting.map(({ group }): NowRow => ({ address: group.victim_ip, vector: group.vector, pop: placeOf(group).pop, isRule: false, origin: "detector", group: "needs_you" })),
+    ...waiting.map(({ group }): NowRow => ({ address: group.victim_ip, vector: group.vector, pop: placeOf(group, reported).pop, isRule: false, origin: "detector", group: "needs_you" })),
     ...refused.map(({ victim_ip, vector, pop }): NowRow => ({ address: victim_ip, vector, pop, isRule: false, origin: "detector", group: "needs_you" })),
   ]
 
@@ -244,7 +245,7 @@ export function useOverview(): OverviewData {
   const titleNote = inNeed && inNeed.addresses.length > 0
     ? needWords({
       rules: needs.flatMap(({ rule }) => (rule ? [rule.state.id] : [])),
-      waiting: new Set([...waiting.flatMap(({ group, isConfirmed }) => (isConfirmed ? [attackKey(placeOf(group))] : [])), ...refused.flatMap((last) => (last.outcome ? [attackKey(last)] : []))]).size,
+      waiting: new Set([...waiting.flatMap(({ group, isConfirmed }) => (isConfirmed ? [attackKey(placeOf(group, reported))] : [])), ...refused.flatMap((last) => (last.outcome ? [attackKey(last)] : []))]).size,
       without: counts.without,
       isAll: countsKnown,
     })

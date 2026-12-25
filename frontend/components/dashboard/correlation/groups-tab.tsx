@@ -17,7 +17,6 @@ import { useList, type ListSource } from "@/hooks/use-list"
 import { useNames } from "@/hooks/use-overview"
 import { useUrlFilters } from "@/hooks/use-url-filters"
 import { apiErrorMessage, getSignalGroups, type SignalGroup } from "@/lib/api"
-import { attackKey } from "@/lib/attacks"
 import { VECTOR_OPTIONS, vectorName, type Names } from "@/lib/rule-row"
 import { timeLeftWords } from "@/lib/rule-words"
 
@@ -73,17 +72,20 @@ function openWords({ count, has_more: hasMore }: { count: number; has_more: bool
   return `${hasMore ? "More than " : ""}${count} ${count === 1 && !hasMore ? "waits" : "wait"} for more reports.`
 }
 
-/** The open attacks without a rule, also those that no group has. The link lists the same ones. */
+/**
+ * The reports of open attacks that made no rule. Another report of the same attack can have
+ * one, so this counts reports, not attacks. The link lists the same ones.
+ */
 function WithoutRule() {
   const { data, error } = useHeldAttacks()
 
-  if (error || (data && !data.isAll)) return " Open attacks without a rule could not all be read."
+  if (error || (data && !data.isAll)) return " Reports of open attacks without a rule could not all be read."
 
   if (!data || data.reports.length === 0) return null
-  const { size } = new Set(data.reports.map(attackKey))
+  const { length } = data.reports
   const rule = data.reports.some(({ attack }) => attack?.coverage === "unknown") ? "known rule" : "rule"
 
-  return <> <Link href="/events?attack=none,unknown" className="text-foreground underline underline-offset-4">{size} open {size === 1 ? "attack has" : "attacks have"} no {rule}.</Link></>
+  return <> <Link href="/events?attack=none,unknown" className="text-foreground underline underline-offset-4">{length === 1 ? `1 report of an open attack has no ${rule} of its own.` : `${length} reports of open attacks have no ${rule} of their own.`}</Link></>
 }
 
 /** What the detectors reported together, attack by attack. */
