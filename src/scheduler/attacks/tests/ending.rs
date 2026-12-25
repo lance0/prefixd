@@ -461,6 +461,19 @@ pub(super) async fn a_host_owner_change_warns_before_stop_and_recovers_under_the
         owner("owner-a", "203.0.113.0/24"),
         owner("owner-b", "203.0.113.128/25"),
     ]);
+    crate::scheduler::ReconciliationLoop::new(
+        w.state.repo.clone(),
+        w.state.announcer.clone(),
+        30,
+        w.state.is_dry_run(),
+        w.state.fence.clone(),
+    )
+    .with_app_state(w.state.clone())
+    .sync_announcements()
+    .await
+    .unwrap();
+    assert_eq!(w.rules().await, before);
+    assert_eq!(w.speaker.flowspec_adds.load(SeqCst), 1);
     let mut window = AttackWindow::default();
     w.pass(&mut window).await;
     assert!(w.attack_alerts().await.is_empty());
