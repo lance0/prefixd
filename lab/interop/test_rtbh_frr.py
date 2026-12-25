@@ -12,6 +12,7 @@ from rtbh_frr import (
     MARKER_A,
     MARKER_B,
     classify_discard,
+    edge_absent_problems,
     path_problems,
     received_paths,
     routes_problems,
@@ -177,6 +178,24 @@ class DiscardOracleTests(unittest.TestCase):
             classify_discard(V4, {}, {}, [], communities=[], large={MARKER_A})[0],
             "absent",
         )
+        self.assertEqual(edge_absent_problems(V4, {}, {}, []), [])
+
+    def test_only_kernel_or_only_zebra_fails_absent(self):
+        uninstalled_zebra = discard_rib()
+        uninstalled_zebra[V4][0]["selected"] = False
+        uninstalled_zebra[V4][0]["installed"] = False
+        for name, views in (
+            ("kernel-discard-only", ({}, {}, KERNEL_DISCARD)),
+            ("kernel-link-only", ({}, {}, KERNEL_VIA_LINK)),
+            ("zebra-installed-only", ({}, discard_rib(), [])),
+            ("zebra-uninstalled-only", ({}, uninstalled_zebra, [])),
+            ("bgp-only", (discard_bgp(), {}, [])),
+        ):
+            with self.subTest(name=name):
+                state, _ = classify_discard(V4, *views, communities=[], large=set())
+                self.assertNotEqual(state, "absent")
+                problems = edge_absent_problems(V4, *views)
+                self.assertTrue(problems, name)
 
     def test_marker_or_community_mismatch_is_detected(self):
         for large in ((), (MARKER_A, MARKER_B)):

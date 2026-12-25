@@ -13,7 +13,7 @@ retention.
 
 | Item | Value |
 | --- | --- |
-| Run | 2026-12-25T14:01:59Z, local run, Linux 7.0.0-30-generic, containerlab 0.74.3 |
+| Run | 2026-12-25T14:48:11Z, local run, Linux 7.0.0-30-generic, containerlab 0.74.3 |
 | Speaker | rustbgpd 0.90.0, `ghcr.io/lance0/rustbgpd:0.90.0@sha256:59982e146b0df660442ba9402ab3276355321cba4e27d357d74ca8448c82f741` |
 | Router | FRR 10.7.1, `quay.io/frrouting/frr:10.7.1@sha256:e995beaa50fdc9edb35eadcfefa29b7f062cc06f2b812613789b68fa541554d2` |
 | Topology | [`lab/interop/rtbh-frr.clab.yml`](../../../lab/interop/rtbh-frr.clab.yml): speaker AS 64500 at 198.51.100.1; FRR edge AS 64501 at 198.51.100.2; provider A AS 64502 at 198.51.100.6; provider B AS 64503 at 198.51.100.10; unselected eBGP peer AS 64504 at 198.51.100.14; second border AS 64501 at 198.51.100.18 over iBGP; its unselected eBGP peer AS 64505 at 198.51.100.22 |
@@ -21,16 +21,17 @@ retention.
 | Provider triggers | Provider A keeps `65535:666`; provider B replaces it with its own `64503:666`; internal markers are large communities `64500:900:1` and `64500:900:2` |
 | Policy shape | Export terms sit at the top of each operator own-prefix map on the edge and border2, with the operator's own-prefix permit after them and the implicit deny; no permit-all is used. `bgp ebgp-requires-policy` stays at the FRR 10.7.1 default (enabled), so every eBGP session has explicit inbound and outbound maps. Every non-speaker eBGP import refuses routes with an internal marker; each provider permit also matches the authorized host prefix list |
 | Config files | [`lab/interop/configs/rtbh/`](../../../lab/interop/configs/rtbh/) (`edge.conf`, `border2.conf`, provider and unselected receiver configs, `rustbgpd.toml`) |
-| Driver | [`lab/interop/rtbh_frr.py`](../../../lab/interop/rtbh_frr.py), run through `lab/interop/run-frr.sh rustbgpd rtbh`; 20 steps passed in 113 s end to end (deploy, test, collect, destroy; 102.7 s in the driver) |
+| Driver | [`lab/interop/rtbh_frr.py`](../../../lab/interop/rtbh_frr.py), run through `lab/interop/run-frr.sh rustbgpd rtbh`; 20 steps passed in 131 s end to end (deploy, test, collect, destroy; 122.4 s in the driver) |
 
 The provider receivers carry lab-only import maps: each denies any wire route
 that already has `no-export`, accepts its expected trigger, and permits
 documentation prefixes; no permit-all is used. Their lab outbound maps attach
-marker A to rogue test routes. The unselected peers have lab import maps over
-documentation prefixes and the same rogue outbound map. A receiving FRR adds
-`NO_EXPORT` itself after import when it accepts `65535:666`; that is expected
-and is distinguished from a `no-export` on the wire by the provider's
-`received-routes` view and import policy.
+an internal marker to rogue test routes (marker B from provider A; marker A
+from provider B and both unselected peers). The unselected peers have lab
+import maps over documentation prefixes and the same rogue outbound map. A
+receiving FRR adds `NO_EXPORT` itself after import when it accepts `65535:666`;
+that is expected and is distinguished from a `no-export` on the wire by the
+provider's `received-routes` view and import policy.
 
 Every "must not arrive" assertion was made only after a fresh unmarked control
 route, originated at the edge inside the operator's own prefixes, reached that
@@ -44,9 +45,9 @@ absence check relied on a sleep.
 | FRR import leaves no `no-export` despite `65535:666`; second border over iBGP reaches no unselected eBGP peer | Step 05: the edge import term matched the marker and host prefix, set `community none` (dropping `65535:666` before FRR's own check) and set the static discard next hop. Edge paths had no standard communities, kept the marker, and were installed as `blackhole` in zebra and the kernel. Provider A's raw `received-routes` carried only `65535:666` (no `no-export`, no marker); its stored path carried `65535:666` and `no-export` added by its own FRR. Provider B had no route for marker A in step 05; with its own marker in step 14 its raw and stored paths carried only `64503:666`. The edge's `advertised-routes` showed provider A with `65535:666` and no marker, and provider B and the unselected edge peer with no route. Border2 received the marker over iBGP as a valid path and advertised nothing to unselected2. |
 | Each install step in order leaks nothing; no `no-export` reaches provider import; router without recipe keeps routes local | Steps 01–05 used the operator's own maps at baseline: the edge received marked routes with FRR's automatic `no-export` and no eBGP peer learned them. Step 03 bound the import guard on every non-speaker eBGP session; step 04 added the provider marker/host permits; step 05 bound the trusted speaker import term. Provider import maps never accepted a wire `no-export`. |
 | Export terms at the top of the operator's own outbound map; no permit-all or replacement binding; an unmarked route outside the operator's prefixes reaches no provider or peer, on the edge and border2 | Step 11: an unmarked route outside `203.0.113.0/24` / `2001:db8:113::/48` originated at the edge was absent at every receiver and from edge advertised-routes to every peer; the equivalent route originated at border2 was absent at unselected2. Positive control routes inside the operator prefix reached every receiver. Control: rebinding an open-permit temporary map as a replacement leaked the edge outside route to provider A and the unselected peer, and rebinding it on border2 leaked the border2 outside route to unselected2. |
-| Every non-speaker eBGP import refuses marked routes; each provider permit also matches the host prefix list; a marked route from a provider or unselected peer, inside or outside customer space, is not exported as a blackhole | Step 12: the unselected peer sent four marker-A routes (IPv4/IPv6, host inside and outside customer space) and provider B sent four more. Sender `advertised-routes` showed marker A; edge `received-routes` showed the prefix arrived, while the edge BGP table had no path (guard refused it); every receiver except the sender had no route. Control: rebinding those two non-speaker inbound maps to the ordinary operator inbound map and removing the provider A host-prefix match made provider A accept all eight as blackholes with `65535:666` (stored `65535:666 no-export`). |
+| Every non-speaker eBGP import refuses marked routes; each provider permit also matches the host prefix list; a marked route from a provider or unselected peer, inside or outside customer space, is not exported as a blackhole | Step 12: all four non-speaker eBGP sessions sent four marked routes each (16 total, IPv4/IPv6, inside and outside customer space): `unselected`, `provider-b` and `provider-a` (marker B) toward the edge, and `unselected2` (marker A) toward `border2`. Sender `advertised-routes` showed the marker; the guarded router's `received-routes` showed the prefix arrived, while its BGP table had no path (guard refused it); every receiver except the sender had no route. Controls: removing each session's own inbound guard alone (one session at a time, keeping the other three guarded) made all four of that session's routes appear in its router's BGP table and leaked its two inside-customer-block routes to the marked provider (`provider-a` with `65535:666` for `unselected`, `provider-b` and `unselected2` via iBGP; `provider-b` with `64503:666` for `provider-a`), while the other three sessions stayed guarded; restoring each guard returned absence. Also dropping provider A's host-prefix match leaked `unselected`'s two outside-customer-block routes to `provider-a` as blackholes with `65535:666`. |
 | One, other, or both providers each see only their communities, no marker; local blackholes stay local | Steps 05, 14, 15: marker A only reached provider A; marker B only reached provider B; markers A and B reached both providers with each receiving only its own community list and no large community. Step 13: an unmarked `65535:666` local blackhole was discarded at the edge and stayed there; no provider, unselected peer, or border2 eBGP peer received it. |
-| Withdrawal and expiry remove the route at both; adding marker B leaves A's route and reaches B | Steps 17, 18 and 16: a both-markers route was present at both providers before withdrawal, then absent at the edge and all receivers after removal and a fresh speaker control route. A 3 s expiry deadline was represented by the same speaker withdrawal (no product TTL worker exists in this slice). Adding marker B to a marker-A prefix kept provider A's route and reached provider B; replacing the marker set with B alone removed provider A's route. |
+| Withdrawal and expiry remove the route at both; adding marker B leaves A's route and reaches B | Steps 17, 18 and 16: a both-markers route was present at both providers before withdrawal, then absent at all receivers and absent across BGP, zebra and the kernel on the edge (`classify_discard` returned `absent`, with BGP, zebra and kernel JSON saved beside the receiver views) after removal and a fresh speaker control route. A 3 s expiry deadline was represented by the same speaker withdrawal (no product TTL worker exists in this slice). Adding marker B to a marker-A prefix kept provider A's route and reached provider B; replacing the marker set with B alone removed provider A's route. |
 | IPv6 over IPv4 session delivers the route | Step 05 and the other IPv4 entries cover IPv6 unicast delivered over the IPv4-transport session to the edge and onward to both providers; edge discard was verified in the IPv6 kernel table. Step 19 removed `local_ipv6_nexthop` from the speaker config and restarted it: a fresh IPv4 route arrived at the edge and provider A, an edge-originated IPv6 control route still reached every receiver, and the IPv6 marked route was absent at the edge and every receiver. Restoring the setting and restarting the speaker returned IPv6 delivery. |
 
 ## Negative controls
@@ -77,8 +78,15 @@ absence check relied on a sleep.
   with a permit-all term leaked the outside-own-prefix control route to
   provider A, the unselected peer, and (on border2) unselected2; restoring the
   term-carrying own-prefix maps restored absence.
-- **Remove the import guard and prefix match (step 12):** accepted the eight
-  marker-carrying rogue routes at the edge and exported them to provider A as
+- **Remove each inbound guard individually and drop the prefix match (step 12):**
+  removing only one session's inbound guard at a time (`unselected`,
+  `provider-b`, `provider-a` on the edge; `unselected2` on `border2`) caused
+  all four of that session's marked routes to enter its router's BGP table and
+  leaked its two inside-customer-block routes to the marked provider
+  (`provider-a` with `65535:666`, or `provider-b` with `64503:666` for
+  `provider-a`), while the other three sessions stayed guarded; restoring each
+  guard dropped them again. Also removing provider A's host-prefix match leaked
+  `unselected`'s two outside-customer-block routes to `provider-a` as
   blackholes with `65535:666`; restoring both dropped them again.
 - **Remove unmarked local `no-export` (step 13):** adding `set community none`
   to the local blackhole import term removed the automatic block and leaked the
@@ -86,14 +94,16 @@ absence check relied on a sleep.
 - **Replace instead of append (step 16):** changing a marker-A prefix to marker
   B only removed provider A's route while provider B kept it.
 - **Skip withdrawal (step 17):** both providers held the route before the
-  withdraw call; after the call and a fresh speaker route, the target was absent.
+  withdraw call; after the call and a fresh speaker route, BGP, zebra and the
+  kernel on the edge and all receivers showed the target absent.
 - **Remove `local_ipv6_nexthop` (step 19):** IPv6 delivery stopped while IPv4
   over the same session and edge-originated IPv6 export stayed up.
 - **Oracle unit tests:** `python3 -m unittest discover -s lab/interop -p
-  'test_*.py'` rejects wrong or extra communities (including a wire
+  'test_*.py'` (62 tests) rejects wrong or extra communities (including a wire
   `no-export`), a marker on a provider path, a wrong peer, an invalid path,
-  duplicate paths, missing views, an uninstalled zebra route and a non-blackhole
-  kernel route.
+  duplicate paths, missing views, an uninstalled zebra route, a non-blackhole
+  kernel route, and removal checks where only the kernel, only zebra or only
+  BGP still holds the route.
 
 ## Behavior recorded during qualification
 

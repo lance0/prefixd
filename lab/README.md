@@ -259,17 +259,22 @@ cover:
 5. Own-prefix outbound shape: an unmarked route outside the operator's prefixes
    reaches no provider or peer from the edge or border2; rebinding a temporary
    open-permit replacement map leaks it.
-6. Import marker guard: the unselected peer and provider B send marker-A routes
-   inside and outside customer space; the guard refuses them at the edge and no
-   receiver learns them. Removing the guard and the provider prefix match leaks
-   all eight to provider A as blackholes.
+6. Import marker guard: all four non-speaker eBGP sessions (`unselected`,
+   `provider-b` and `provider-a` on the edge; `unselected2` on `border2`) send
+   four marked routes each (16 total, inside and outside customer space; marker
+   B from `provider-a`, marker A from the other three). Each router's inbound
+   guard refuses them and no other node learns them. Removing each session's
+   own guard alone fails that session's check and leaks its inside routes to
+   the marked provider while the other three stay guarded; also dropping the
+   provider host-prefix match leaks outside routes as blackholes.
 7. Marker isolation: provider A only, provider B only, both markers, and local
    unmarked blackholes staying local. Removing the local `no-export` leaks the
    local blackhole to providers.
 8. Append and replace: adding marker B keeps provider A's route and reaches B;
    replacing with marker B loses A.
-9. Withdrawal and a 3 s expiry stand-in as the speaker withdrawal; both remove
-   the route from the edge and both providers.
+9. Withdrawal and a 3 s expiry stand-in as the speaker withdrawal; both wait
+   until BGP, zebra and the kernel on the edge all report absent, alongside the
+   receiver checks.
 10. Remove `local_ipv6_nexthop` from the speaker config and restart: IPv6 stops
     arriving while IPv4 over the same session and edge-originated IPv6 export
     continue; restoring it returns IPv6 delivery.
