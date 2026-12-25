@@ -940,14 +940,6 @@ impl AppConfig {
         if let Err(error) = crate::bgp::check_speaker_config(&settings.bgp) {
             push(format!("{error:#}"));
         }
-        if !settings.blackhole.upstreams.is_empty()
-            && !configured_capabilities(settings).blackhole_lease
-        {
-            push(
-                "blackhole.upstreams requires the rustbgpd injection lease, which the configured speaker backend does not provide"
-                    .into(),
-            );
-        }
         if let Err(error) = crate::scrubber::ScrubberController::new(settings) {
             push(error.to_string());
         }

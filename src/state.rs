@@ -1280,6 +1280,23 @@ mod tests {
         }
         assert!(!logs.text().contains("64500:900:1"));
         crate::config::AppConfig::load(dir.path()).unwrap();
+
+        // A backend without the lease is refused here, not only at the next start.
+        let file = dir.path().join("prefixd.yaml");
+        let mut settings = state.settings.clone();
+        settings.bgp.mode = crate::config::BgpMode::Gobgp;
+        settings.bgp.gobgp_grpc = "127.0.0.1:50051".into();
+        std::fs::write(&file, serde_saphyr::to_string(&settings).unwrap()).unwrap();
+        let lease = "blackhole.upstreams requires the rustbgpd injection lease";
+        match state.reload_config().await.unwrap_err() {
+            crate::ReloadError::Invalid { file, detail } => {
+                assert_eq!(file, "prefixd.yaml");
+                assert!(detail.contains(lease), "{detail}");
+            }
+            other => panic!("expected invalid settings, got {other}"),
+        }
+        let error = crate::config::Settings::load(&file).unwrap_err();
+        assert!(error.to_string().contains(lease), "{error}");
     }
 
     #[tokio::test]

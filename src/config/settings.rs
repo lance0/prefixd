@@ -807,6 +807,9 @@ pub struct BlackholeConfig {
     pub upstreams: Vec<UpstreamConfig>,
 }
 
+/// The name is in every row, answer and log line of a blackhole with this provider.
+const MAX_UPSTREAM_NAME_BYTES: usize = 64;
+
 /// One provider behind the operator's edge router (ADR 029).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1015,8 +1018,8 @@ impl BlackholeConfig {
     }
 
     /// Provider entries (ADR 029). Errors name a provider, never its marker.
-    /// The speaker lease check needs more than this section and runs in
-    /// `AppConfig`.
+    /// The speaker lease check needs more than this section and is in
+    /// [`Settings::validate_for_load`].
     fn validate_upstreams(&self, large_communities: &[[u32; 3]]) -> crate::error::Result<()> {
         if self.upstreams.is_empty() {
             return Ok(());
@@ -1037,9 +1040,13 @@ impl BlackholeConfig {
         let mut markers = std::collections::HashMap::new();
         for (index, upstream) in self.upstreams.iter().enumerate() {
             let name = upstream.name.as_str();
-            if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+            if name.is_empty()
+                || name.len() > MAX_UPSTREAM_NAME_BYTES
+                || name.trim() != name
+                || name.chars().any(char::is_control)
+            {
                 return refuse(format!(
-                    "[{index}].name must be nonempty, without surrounding spaces or control characters"
+                    "[{index}].name must have 1 to {MAX_UPSTREAM_NAME_BYTES} bytes, without surrounding spaces or control characters"
                 ));
             }
             if !names.insert(name) {
@@ -1070,13 +1077,25 @@ impl BlackholeConfig {
                 if let Err(message) = crate::domain::refuse_ipv4_mapped(prefix) {
                     return refuse(format!(": provider {name}: {message}"));
                 }
-                if !prefixes.insert(prefix.trunc()) {
+                let network = prefix.trunc();
+                if *prefix != network {
+                    return refuse(format!(
+                        ": provider {name}: prefix {prefix} has host bits set; its network is {network}"
+                    ));
+                }
+                if !prefixes.insert(network) {
                     return refuse(format!(": provider {name} lists prefix {prefix} twice"));
                 }
             }
             let mut routers = std::collections::HashSet::new();
             for router in &upstream.edge_routers {
-                if !routers.insert(router.to_canonical()) {
+                let canonical = router.to_canonical();
+                if *router != canonical {
+                    return refuse(format!(
+                        ": provider {name}: edge router {router} is an IPv4-mapped address; use {canonical}"
+                    ));
+                }
+                if !routers.insert(*router) {
                     return refuse(format!(
                         ": provider {name} lists edge router {router} twice"
                     ));
@@ -1374,6 +1393,14 @@ impl Settings {
         }
         if let Err(error) = self.guardrails.validate_for_backend(self.bgp.mode) {
             errors.push(error.to_string());
+        }
+        if !self.blackhole.upstreams.is_empty()
+            && !crate::config::configured_capabilities(self).blackhole_lease
+        {
+            errors.push(
+                "blackhole.upstreams requires the rustbgpd injection lease, which the configured speaker backend does not provide"
+                    .to_string(),
+            );
         }
         if self.quotas.max_active_prefix_per_customer == 0 {
             errors.push("quotas.max_active_prefix_per_customer must be nonzero".to_string());
@@ -2193,6 +2220,19 @@ observability:
         );
         assert_eq!(upstreams[0].tested_ipv6, None);
 
+        // 64 bytes fit. A longer name is refused without repeating it.
+        let named = |name: &str| load_yaml(&valid.replacen("transit-a", name, 1));
+        assert_eq!(
+            named(&"é".repeat(32)).unwrap().blackhole.upstreams[0].name,
+            "é".repeat(32)
+        );
+        let error = named(&"x".repeat(65)).unwrap_err().to_string();
+        assert!(
+            error.contains("upstreams[0].name must have 1 to 64 bytes"),
+            "{error}"
+        );
+        assert!(!error.contains("xx"), "{error}");
+
         // BLACKHOLE_YAML has one large community, so 31 providers fit and 32 do not.
         let many = |count: usize| {
             let entries: String = (0..count)
@@ -2259,7 +2299,12 @@ observability:
             (
                 "'2001:db8:1::/48'",
                 "203.0.113.7/24",
-                "provider transit-a lists prefix 203.0.113.7/24 twice",
+                "provider transit-a: prefix 203.0.113.7/24 has host bits set; its network is 203.0.113.0/24",
+            ),
+            (
+                "203.0.113.0/24, '2001:db8:1::/48'",
+                "'2001:0db8:0001::/48', '2001:db8:1::/48'",
+                "provider transit-a lists prefix 2001:db8:1::/48 twice",
             ),
             (
                 "'2001:db8:1::/48'",
@@ -2278,8 +2323,13 @@ observability:
             ),
             (
                 "edge_routers: [198.51.100.9]",
-                "edge_routers: [198.51.100.9, '::ffff:198.51.100.9']",
+                "edge_routers: [198.51.100.9, 198.51.100.9]",
                 "provider transit-a lists edge router",
+            ),
+            (
+                "edge_routers: [198.51.100.9]",
+                "edge_routers: ['::ffff:198.51.100.9']",
+                "provider transit-a: edge router ::ffff:198.51.100.9 is an IPv4-mapped address; use 198.51.100.9",
             ),
             (
                 ", edge_routers: [198.51.100.9], tested",
