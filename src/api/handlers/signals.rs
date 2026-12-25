@@ -354,7 +354,7 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     tag = "signals",
     request_body = AlertmanagerWebhookPayload,
     responses(
-        (status = 200, description = "Alerts processed. An alert without labels.victim_ip or labels.vector, a Grafana DatasourceNoData/DatasourceError alert, or a skipped Grafana outage/edit state reason is an error item with code validation_failed and creates or ends no event or rule. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
+        (status = 200, description = "Alerts processed. An alert without labels.victim_ip or labels.vector, a Grafana DatasourceNoData/DatasourceError alert with labels.rulename, or a skipped Grafana outage/edit state reason is an error item with code validation_failed and creates or ends no event or rule. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
         (status = 503, description = "At least one alert needs a resend, including ban_admission_changed, lookup_unavailable or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Before the handler runs, the answer is an `ErrorResponse`.", body = AlertmanagerWebhookResponse),
         (status = 400, description = "Malformed payload or unsupported version (expected '4' or '1')"),
         (status = 401, description = "Authentication required"),
@@ -388,15 +388,14 @@ async fn ingest_alertmanager_inner(
     let payload: AlertmanagerWebhookPayload =
         crate::api::error::decode_value(&raw).map_err(malformed)?;
 
-    let grafana_v1 = match payload.version.as_str() {
-        "4" => false,
-        "1" => true,
+    match payload.version.as_str() {
+        "4" | "1" => {}
         _ => {
             return Err(AppError(PrefixdError::InvalidRequest(
                 "unsupported Alertmanager webhook version, expected '4' or '1'".into(),
             )));
         }
-    };
+    }
 
     // Validate alerts array is not empty
     if payload.alerts.is_empty() {
@@ -412,9 +411,7 @@ async fn ingest_alertmanager_inner(
 
     let mut wait_until = None;
     for (index, alert) in payload.alerts.into_iter().enumerate() {
-        match process_alertmanager_alert(&state, &grant, &alert, index, grafana_v1, &mut wait_until)
-            .await
-        {
+        match process_alertmanager_alert(&state, &grant, &alert, index, &mut wait_until).await {
             Ok(result) => {
                 processed += 1;
                 results.push(result);
@@ -495,7 +492,6 @@ async fn process_alertmanager_alert(
     grant: &SourceGrant,
     alert: &AlertmanagerAlert,
     index: usize,
-    grafana_v1: bool,
     wait_until: &mut Option<tokio::time::Instant>,
 ) -> Result<AlertmanagerAlertResult, AlertError> {
     let action = if alert.status == "resolved" {
@@ -506,11 +502,17 @@ async fn process_alertmanager_alert(
 
     // Grafana sends synthetic DatasourceNoData and DatasourceError alerts
     // (both directly in version "1" and through an external Alertmanager in
-    // version "4") that inherit the rule's static labels. Never treat data
-    // source health notifications as attacks, and return 200 with
-    // validation_failed so Grafana does not retry forever.
+    // version "4") that inherit the rule's static labels and move the original
+    // alert name to `rulename`. Never treat those data source health
+    // notifications as attacks, and return 200 with validation_failed so
+    // Grafana does not retry forever. Require `rulename` so a plain
+    // Alertmanager rule with one of those names is still processed.
     if let Some(alertname @ ("DatasourceNoData" | "DatasourceError")) =
         alert.labels.get("alertname").map(String::as_str)
+        && alert
+            .labels
+            .get("rulename")
+            .is_some_and(|value| !value.is_empty())
     {
         return Err(AlertError::validation(format!(
             "ignored Grafana {alertname} alert: data source health notifications are not attack reports"
@@ -527,7 +529,10 @@ async fn process_alertmanager_alert(
         .map(String::as_str)
     {
         let skip = if action == "unban" {
-            reason == "Updated" || reason.contains("NoData") || reason.contains("Error")
+            matches!(
+                reason,
+                "Updated" | "Error" | "NoData" | "Error, KeepLast" | "NoData, KeepLast"
+            )
         } else {
             matches!(reason, "NoData" | "Error")
         };
@@ -566,8 +571,9 @@ async fn process_alertmanager_alert(
         .ends_at
         .as_deref()
         .and_then(|value| crate::time::parse_report(value).ok());
-    let lookup_at = ends_at.map_or(timestamp, |end| end.max(timestamp));
-    let mut external_event_id = format!("{fingerprint}:{timestamp:.9}");
+    // A future end time counts as now, never earlier than startsAt.
+    let end_at = ends_at.map_or(timestamp, |end| end.min(state.clock.now()).max(timestamp));
+    let external_event_id = format!("{fingerprint}:{timestamp:.9}");
     validate_string_len(&external_event_id, "event_id", MAX_STRING_LEN)
         .map_err(AlertError::from_error)?;
 
@@ -586,35 +592,19 @@ async fn process_alertmanager_alert(
     let mut unban_turn = None;
     let mut unban_start = None;
 
-    // For version "4", look up the stored firing only when attack labels are
-    // missing (for rules opened by an earlier release from `labels.instance`).
-    // For Grafana version "1", a resolved alert may carry the end time in
-    // `startsAt` or come from an HA peer with an earlier `startsAt`, so look
-    // up the newest ban of the same source and POP with the same fingerprint
-    // at or before the later of `startsAt` and `endsAt` and adopt its event ID.
-    if action == "unban" && (grafana_v1 || victim_label.is_none() || vector_label.is_none()) {
+    // A firing opened by an earlier release from `labels.instance` has a
+    // stored firing and rule but no victim_ip or vector on its resolve.
+    if action == "unban" && (victim_label.is_none() || vector_label.is_none()) {
         let start = tokio::time::Instant::now();
         let turn = state.fence.begin_turn().map_err(AlertError::from_error)?;
         // Wait for a ban in admission under the lifecycle lock, as the shared
         // episode unban does before selecting its rule.
         let ban = tokio::time::timeout_at(start + super::UNBAN_STORAGE_TIMEOUT, async {
             let _lifecycle = state.mitigation_lock.lock().await;
-            if grafana_v1 {
-                state
-                    .repo
-                    .find_ban_event_by_fingerprint_at_or_before(
-                        &state.settings.pop,
-                        grant.source(),
-                        fingerprint,
-                        lookup_at,
-                    )
-                    .await
-            } else {
-                state
-                    .repo
-                    .find_ban_event_by_external_id(grant.source(), &external_event_id)
-                    .await
-            }
+            state
+                .repo
+                .find_ban_event_by_external_id(grant.source(), &external_event_id)
+                .await
         })
         .await
         .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded));
@@ -627,9 +617,6 @@ async fn process_alertmanager_alert(
         unban_start = Some(start);
         match ban {
             Some(ban) => {
-                if grafana_v1 && let Some(ban_id) = ban.external_event_id {
-                    external_event_id = ban_id;
-                }
                 if victim_label.is_none() {
                     victim_label = Some(ban.victim_ip);
                 }
@@ -637,27 +624,21 @@ async fn process_alertmanager_alert(
                     vector_label = Some(ban.vector);
                 }
             }
-            None if victim_label.is_none() || vector_label.is_none() => {
-                let qualifier = if grafana_v1 {
-                    "matches this fingerprint at or before startsAt or endsAt"
-                } else {
-                    "matches this fingerprint and startsAt"
-                };
+            None => {
                 let missing = match (victim_label.is_none(), vector_label.is_none()) {
-                    (true, true) => format!(
-                        "missing victim_ip and vector: labels.victim_ip and labels.vector are required, and no stored firing {qualifier}"
-                    ),
-                    (true, false) => format!(
-                        "missing victim_ip: labels.victim_ip is required, and no stored firing {qualifier}"
-                    ),
-                    (false, true) => format!(
-                        "missing vector: labels.vector is required, and no stored firing {qualifier}"
-                    ),
+                    (true, true) => {
+                        "missing victim_ip and vector: labels.victim_ip and labels.vector are required, and no stored firing matches this fingerprint and startsAt"
+                    }
+                    (true, false) => {
+                        "missing victim_ip: labels.victim_ip is required, and no stored firing matches this fingerprint and startsAt"
+                    }
+                    (false, true) => {
+                        "missing vector: labels.vector is required, and no stored firing matches this fingerprint and startsAt"
+                    }
                     (false, false) => unreachable!(),
                 };
                 return Err(AlertError::validation(missing));
             }
-            None => {}
         }
     }
 
@@ -729,7 +710,6 @@ async fn process_alertmanager_alert(
                         tokio::time::Instant::now(),
                     ),
                 };
-                let end_at = if grafana_v1 { lookup_at } else { timestamp };
                 let episode = UnbanSelection::Episode(Some(
                     crate::domain::AlertFingerprintEnd::new(fingerprint, end_at),
                 ));

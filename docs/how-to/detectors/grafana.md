@@ -86,9 +86,10 @@ payloads):
 - **Alert state if no data or all values are null**: `KeepLast`
 - **Alert state if execution error or timeout**: `KeepLast`
 
-Never set either field to **Alerting** (a data source outage would report an
-attack on every watched victim) and do not leave the defaults (**No Data** /
-**Error**).
+Never set either field to **Alerting**: Grafana then reports the alert as firing
+with reason `Error` or `NoData`, which prefixd ignores, so an active attack
+stops renewing under `reports_end` and can expire at its playbook TTL while the
+outage lasts. Do not leave the defaults (**No Data** / **Error**).
 
 ## 6. Enable `reports_end` for `alertmanager`
 
@@ -115,7 +116,8 @@ the sample playbooks) expires. Reload configuration after editing
 With prefixd in `mode: dry-run`:
 
 1. Raise the metric for one test address (for example `203.0.113.10`) above the
-   rule threshold and confirm a mitigation appears in `prefixdctl status` or
+   rule threshold and confirm the mitigation appears in
+   `prefixdctl mitigations list --victim-ip 203.0.113.10` or
    `GET /v1/mitigations`.
 2. Drop the metric back below the threshold so the query still returns a normal
    value for `203.0.113.10`.
@@ -129,10 +131,11 @@ With prefixd in `mode: dry-run`:
   firing `startsAt` on resolved alerts by default. Grafana 12.1 through 13.0
   only preserve `startsAt` when the experimental
   `alertRuleUseFiredAtForStartsAt` feature toggle is enabled; Grafana 12.0 and
-  older always overwrite `startsAt` with the resolve time. On versions that
-  shift `startsAt`, an out-of-order resolve arriving before its firing cannot
-  match that firing later and leaves the rule active until TTL or open-attack
-  expiry.
+  older always overwrite `startsAt` with the resolve time. An out-of-order
+  resolve arriving before its firing cannot match that firing later; if an
+  older firing is open, the resolve closes it and the late firing opens a fresh
+  rule, which stays until TTL or open-attack expiry. Keep Grafana instance
+  clocks synchronised; a future `endsAt` counts as now.
 - **Partial data-source outages**: `KeepLast` covers an outage where the whole
   query fails or returns no data. If one victim's series disappears while other
   victims still return data, Grafana resolves that instance as `MissingSeries`
@@ -144,14 +147,17 @@ With prefixd in `mode: dry-run`:
   `DatasourceError` (ignored by prefixd) and also resolves the original firing
   alert via stale-series expiry (`MissingSeries`) or Alertmanager expiry with
   no failure marker, withdrawing an active rule during an attack.
-- **Ignored health alerts and state reasons**: On both version `"1"` and
+- **Ignored Grafana alerts and state reasons**: On both version `"1"` and
   version `"4"`, prefixd ignores `DatasourceNoData` and `DatasourceError`
-  alerts, firing alerts with `annotations.grafana_state_reason` of `Error` or
-  `NoData`, and resolved alerts with `Updated` or any reason containing `Error`
-  or `NoData` (HTTP `200`, `code: "validation_failed"`, no event or rule
-  changed). Firing alerts with `Error, KeepLast` or `NoData, KeepLast` stay
-  valid attacks. If an attack ends while a rule edit (`Updated`) is in flight,
-  the rule stays active until its TTL or open-attack age limit.
+  alerts that carry Grafana's `rulename` label, firing alerts with
+  `annotations.grafana_state_reason` exactly `Error` or `NoData`, and resolved
+  alerts with exactly `Updated`, `Error`, `NoData`, `Error, KeepLast` or
+  `NoData, KeepLast` (HTTP `200`, `code: "validation_failed"`, no event or rule
+  changed). Plain Alertmanager rules with those names and resolves with other
+  reasons such as `No Error` are processed normally. Firing alerts with
+  `Error, KeepLast` or `NoData, KeepLast` stay valid attacks. If an attack ends
+  while a rule edit (`Updated`) is in flight, the rule stays active until its
+  TTL or open-attack age limit.
 - **Paused and deleted rules**: Resolved alerts with `grafana_state_reason` of
   `Paused` or `RuleDeleted` **do** withdraw active mitigations because Grafana
   will send no later resolve for that rule.

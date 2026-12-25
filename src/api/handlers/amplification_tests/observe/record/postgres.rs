@@ -248,6 +248,91 @@ async fn postgres_marks_the_rows_the_rule_selects() {
     }
 }
 
+#[tokio::test]
+async fn postgres_marks_fingerprint_end_rows_like_the_selection() {
+    let (_container, pool) = postgres().await;
+    let repo = crate::db::Repository::new(pool.clone());
+    let f = loaded(&books(&[LOOSE]));
+    let mut base = sample().await;
+    let now = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+    let at = move |seconds: i64| now + SignedDuration::from_secs(seconds);
+    let stamp = |seconds: i64| format!("{:.9}", at(seconds));
+    base.observed_at = at(-50);
+    base.effective_expires_at = Some(at(50));
+    base.result = ObservedResult::WouldApply;
+    base.effect = Some(ObservedEffect::Create);
+    base.external_event_id = None;
+    let row = |stamp_seconds: Option<i64>, source: &str, vector: AttackVector| {
+        let mut row = base.clone();
+        row.observation_id = Uuid::new_v4();
+        row.source = source.into();
+        row.vector = vector;
+        row.external_event_id = stamp_seconds.map(|seconds| format!("fp-mark:{}", stamp(seconds)));
+        row
+    };
+    let rows = vec![
+        row(Some(-100), "a", AttackVector::UdpFlood), // marked
+        row(Some(0), "a", AttackVector::UdpFlood),    // exact bound, marked
+        row(Some(1), "a", AttackVector::UdpFlood),    // later, not marked
+        row(Some(-100), "b", AttackVector::UdpFlood), // other source
+        row(Some(-100), "a", AttackVector::SynFlood), // other vector
+        row(None, "a", AttackVector::UdpFlood),       // no ID
+    ];
+    let mut neighbor = row(Some(-100), "a", AttackVector::UdpFlood);
+    neighbor.external_event_id = Some(format!("fp-markx:{}", stamp(-100)));
+    let mut extra = row(Some(-100), "a", AttackVector::UdpFlood);
+    extra.external_event_id = Some(format!("fp-mark:{}:extra", stamp(-100)));
+    let mut rows = rows;
+    rows.extend([neighbor, extra]);
+    let unban = crate::domain::ObservedUnban {
+        pop: base.pop.clone(),
+        source: "a".into(),
+        victim_ip: base.victim_ip.clone(),
+        vector: AttackVector::UdpFlood,
+        episode: Some(format!("fp-mark:{}", stamp(100))),
+        fingerprint_end: Some(crate::domain::AlertFingerprintEnd::new("fp-mark", now)),
+        outgoing: false,
+        at: now,
+    };
+    sqlx::query("TRUNCATE observed_rules")
+        .execute(&pool)
+        .await
+        .unwrap();
+    repo.insert_observed_rules(&rows, None, None).await.unwrap();
+    *f.repo.observed_rules.lock().unwrap() = rows.clone();
+    repo.mark_observed_unban(&unban, None).await.unwrap();
+    f.repo.mark_observed_unban(&unban, None).await.unwrap();
+    for id in rows.iter().map(|row| row.observation_id) {
+        let stored: Option<jiff_sqlx::Timestamp> = sqlx::query_scalar(
+            "SELECT unban_reported_at FROM observed_rules WHERE observation_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mock = recorded(&f);
+        let mock = mock.iter().find(|row| row.observation_id == id).unwrap();
+        assert_eq!(
+            stored.map(jiff_sqlx::Timestamp::to_jiff),
+            mock.unban_reported_at,
+            "{mock:?}"
+        );
+    }
+    let marked = recorded(&f);
+    let marked: Vec<_> = marked
+        .iter()
+        .filter(|row| row.unban_reported_at == Some(now))
+        .map(|row| row.external_event_id.clone().unwrap())
+        .collect();
+    assert_eq!(
+        marked,
+        vec![
+            format!("fp-mark:{}", stamp(-100)),
+            format!("fp-mark:{}", stamp(0)),
+        ]
+    );
+}
+
 async fn listed(state: &Arc<AppState>, query: &str) -> Value {
     read_report(state, &format!("/rules{query}")).await
 }

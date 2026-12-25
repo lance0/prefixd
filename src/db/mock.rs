@@ -557,11 +557,10 @@ impl MockRepository {
             .and_then(|id| self.latest_ban(&unban.source, id))
             .map(|ban| ban.event_id);
         let matches_fingerprint = |ban: &AttackEvent| {
-            episode_ban.is_some()
-                && unban
-                    .fingerprint_end
-                    .as_ref()
-                    .is_some_and(|fp| fp.matches(ban.external_event_id.as_deref()))
+            unban
+                .fingerprint_end
+                .as_ref()
+                .is_some_and(|fp| fp.matches(ban.external_event_id.as_deref()))
         };
         if unban.episode.is_some() {
             let events = self.events.lock().unwrap();
@@ -2277,43 +2276,6 @@ impl RepositoryTrait for MockRepository {
         #[cfg(test)]
         run_once(&self.on_ban_lookup);
         Ok(self.latest_ban(source, external_id))
-    }
-
-    async fn find_ban_event_by_fingerprint_at_or_before(
-        &self,
-        pop: &str,
-        source: &str,
-        fingerprint: &str,
-        at_or_before: Timestamp,
-    ) -> Result<Option<AttackEvent>> {
-        if self
-            .fail_unban_reads
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(PrefixdError::Internal("seeded unban read failure".into()));
-        }
-        #[cfg(test)]
-        if self
-            .fail_ban_reads
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(PrefixdError::Internal("seeded ban read failure".into()));
-        }
-        #[cfg(test)]
-        run_once(&self.on_ban_lookup);
-        let fp = crate::domain::AlertFingerprintEnd::new(fingerprint, at_or_before);
-        let events = self.events.lock().unwrap();
-        Ok(events
-            .iter()
-            .filter(|e| {
-                e.source == source
-                    && e.action == "ban"
-                    && (e.ban_admission_pop.as_deref() == Some(pop)
-                        || e.ban_admission_pop.is_none())
-                    && fp.matches(e.external_event_id.as_deref())
-            })
-            .max_by(|a, b| a.external_event_id.cmp(&b.external_event_id))
-            .cloned())
     }
 
     async fn begin_ban_admission(

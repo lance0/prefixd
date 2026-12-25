@@ -252,7 +252,7 @@ async fn postgres_grafana_v1_end_replay_late_end_other_source_other_pop_and_v4()
     assert_eq!(own_end["results"][0]["status"], "withdrawn", "{own_end}");
     assert_eq!(active_count(&ctx).await, 1);
 
-    // 5. Version 4 stays exact-match only.
+    // 5. Version 4 now closes earlier firings too.
     let mut v4_firing = alert_at("pg-fp-v4", "firing", t0, "0001-01-01T00:00:00Z");
     v4_firing["labels"]["victim_ip"] = json!("203.0.113.11");
     let (status, v4_fire) = post_json(
@@ -273,11 +273,8 @@ async fn postgres_grafana_v1_end_replay_late_end_other_source_other_pop_and_v4()
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{v4_end}");
-    assert_eq!(
-        v4_end["results"][0]["status"], "no_active_mitigation",
-        "{v4_end}"
-    );
-    assert_eq!(active_count(&ctx).await, 2);
+    assert_eq!(v4_end["results"][0]["status"], "withdrawn", "{v4_end}");
+    assert_eq!(active_count(&ctx).await, 1);
 }
 
 #[tokio::test]
@@ -318,150 +315,6 @@ async fn postgres_grafana_v1_lookup_failure_is_retryable_503() {
 }
 
 #[tokio::test]
-async fn postgres_fingerprint_lookup_orders_chronologically_and_filters_neighbors() {
-    let ctx = TestContext::new().await;
-    let pop = ctx.state.settings.pop.clone();
-    let make_ban = |source: &str, id: &str, ts: &str, pop: Option<&str>| {
-        let mut event = AttackEvent::from_input(AttackEventInput {
-            event_id: Some(id.into()),
-            timestamp: ts.parse().unwrap(),
-            source: source.into(),
-            victim_ip: "203.0.113.10".into(),
-            vector: AttackVector::UdpFlood,
-            bps: None,
-            pps: None,
-            direction: None,
-            outgoing_bps: None,
-            outgoing_pps: None,
-            top_dst_ports: None,
-            top_src_ports: None,
-            confidence: Some(0.9),
-            action: "ban".into(),
-            raw_details: None,
-        });
-        event.ban_admission_pop = pop.map(str::to_string);
-        event
-    };
-
-    for ban in [
-        make_ban(
-            "alertmanager",
-            "deadbeef01234567:2026-12-25T10:00:00.000000000Z",
-            "2026-12-25T10:00:00Z",
-            None, // legacy pre-026 ban with NULL admission POP
-        ),
-        make_ban(
-            "alertmanager",
-            "deadbeef01234567:2026-12-25T10:05:00.123456789Z",
-            "2026-12-25T10:05:00.123456789Z",
-            Some(&pop),
-        ),
-        make_ban(
-            "alertmanager",
-            "deadbeef01234567:2026-12-25T10:07:00.000000000Z",
-            "2026-12-25T10:07:00Z",
-            Some("pop-other"),
-        ),
-        make_ban(
-            "other-source",
-            "deadbeef01234567:2026-12-25T10:08:00.000000000Z",
-            "2026-12-25T10:08:00Z",
-            Some(&pop),
-        ),
-        make_ban(
-            "alertmanager",
-            "deadbeef012345671:2026-12-25T10:09:00.000000000Z",
-            "2026-12-25T10:09:00Z",
-            Some(&pop),
-        ),
-        make_ban(
-            "alertmanager",
-            "deadbeef01234567:2026-12-25T10:09:30.000000000Z:extra",
-            "2026-12-25T10:09:30Z",
-            Some(&pop),
-        ),
-        make_ban(
-            "alertmanager",
-            "deadbeef01234567:1234",
-            "2026-12-25T10:09:45Z",
-            Some(&pop),
-        ),
-        make_ban(
-            "alertmanager",
-            "deadbeef01234567:2026-12-25T10:20:00.000000000Z",
-            "2026-12-25T10:20:00Z",
-            Some(&pop),
-        ),
-    ] {
-        ctx.repo.insert_event(&ban).await.unwrap();
-    }
-
-    // At 10:10Z: picks 10:05:00.123456789Z (skipping pop-other, other-source, neighbor prefix, extra suffix, newer 10:20Z).
-    let found = ctx
-        .repo
-        .find_ban_event_by_fingerprint_at_or_before(
-            &pop,
-            "alertmanager",
-            "deadbeef01234567",
-            "2026-12-25T10:10:00Z".parse().unwrap(),
-        )
-        .await
-        .unwrap()
-        .expect("should match 10:05 ban");
-    assert_eq!(
-        found.external_event_id.as_deref(),
-        Some("deadbeef01234567:2026-12-25T10:05:00.123456789Z")
-    );
-
-    // At 10:04Z: picks legacy NULL-POP 10:00Z ban.
-    let legacy = ctx
-        .repo
-        .find_ban_event_by_fingerprint_at_or_before(
-            &pop,
-            "alertmanager",
-            "deadbeef01234567",
-            "2026-12-25T10:04:00Z".parse().unwrap(),
-        )
-        .await
-        .unwrap()
-        .expect("should match legacy 10:00 ban");
-    assert_eq!(
-        legacy.external_event_id.as_deref(),
-        Some("deadbeef01234567:2026-12-25T10:00:00.000000000Z")
-    );
-
-    // Exact match at 10:20Z picks 10:20Z.
-    let exact = ctx
-        .repo
-        .find_ban_event_by_fingerprint_at_or_before(
-            &pop,
-            "alertmanager",
-            "deadbeef01234567",
-            "2026-12-25T10:20:00Z".parse().unwrap(),
-        )
-        .await
-        .unwrap()
-        .expect("should match exact 10:20 ban");
-    assert_eq!(
-        exact.external_event_id.as_deref(),
-        Some("deadbeef01234567:2026-12-25T10:20:00.000000000Z")
-    );
-
-    // Before 10:00Z matches nothing.
-    let before = ctx
-        .repo
-        .find_ban_event_by_fingerprint_at_or_before(
-            &pop,
-            "alertmanager",
-            "deadbeef01234567",
-            "2026-12-25T09:59:59Z".parse().unwrap(),
-        )
-        .await
-        .unwrap();
-    assert!(before.is_none());
-}
-
-#[tokio::test]
 async fn postgres_reports_end_closes_all_earlier_firings_of_same_fingerprint_and_honors_guards() {
     let t0 = "2026-01-16T14:00:00Z";
     let t1 = "2026-01-16T14:05:00Z";
@@ -499,17 +352,25 @@ async fn postgres_reports_end_closes_all_earlier_firings_of_same_fingerprint_and
             assert_eq!(status, StatusCode::OK, "{f0}");
             assert_eq!(active_count(&ctx).await, 1);
 
-            let mut updated = alert_at("pg-multi", "resolved", t0, t1);
-            updated["annotations"]["grafana_state_reason"] = json!("Updated");
-            let (status, skip) = post_json(
-                &app,
-                "/v1/signals/alertmanager",
-                &payload_v(version, &[updated]),
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{skip}");
-            assert_eq!(skip["results"][0]["code"], "validation_failed", "{skip}");
-            assert_eq!(active_count(&ctx).await, 1);
+            for reason in [
+                "Updated",
+                "NoData",
+                "Error",
+                "Error, KeepLast",
+                "NoData, KeepLast",
+            ] {
+                let mut updated = alert_at("pg-multi", "resolved", t0, t1);
+                updated["annotations"]["grafana_state_reason"] = json!(reason);
+                let (status, skip) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v(version, &[updated]),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{version} {reason}: {skip}");
+                assert_eq!(skip["results"][0]["code"], "validation_failed", "{skip}");
+                assert_eq!(active_count(&ctx).await, 1);
+            }
 
             let (status, f2) = post_json(
                 &app,
@@ -592,7 +453,7 @@ async fn postgres_reports_end_closes_all_earlier_firings_of_same_fingerprint_and
                 assert_eq!(active_count(&ctx).await, 0);
             }
 
-            // 3. Version 4 with mismatched startsAt leaves T0 intact even with reports_end: true.
+            // 3. Version 4 with an unmatched end closes T0 too, with reports_end on or off.
             if version == "4" {
                 let (status, _) = post_json(
                     &app,
@@ -611,11 +472,8 @@ async fn postgres_reports_end_closes_all_earlier_firings_of_same_fingerprint_and
                 )
                 .await;
                 assert_eq!(status, StatusCode::OK, "{miss}");
-                assert_eq!(
-                    miss["results"][0]["status"], "no_active_mitigation",
-                    "{miss}"
-                );
-                assert_eq!(active_count(&ctx).await, 1);
+                assert_eq!(miss["results"][0]["status"], "withdrawn", "{miss}");
+                assert_eq!(active_count(&ctx).await, 0);
             }
 
             // 4. Version 1 HA resolve with startsAt < firing <= endsAt withdraws.
@@ -645,6 +503,295 @@ async fn postgres_reports_end_closes_all_earlier_firings_of_same_fingerprint_and
                 assert_eq!(ha_end["results"][0]["status"], "withdrawn", "{ha_end}");
                 assert_eq!(active_count(&ctx).await, 0);
             }
+
+            // 5. Plain health-alert names without rulename work; "No Error" ends normally.
+            for alertname in ["DatasourceNoData", "DatasourceError"] {
+                let fp = format!("pg-plain-{alertname}");
+                let mut fire = alert_at(&fp, "firing", t0, "0001-01-01T00:00:00Z");
+                fire["labels"]["alertname"] = json!(alertname);
+                let (status, body) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v(version, &[fire]),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{version} {alertname}: {body}");
+                assert_eq!(body["results"][0]["status"], "accepted", "{body}");
+                assert_eq!(active_count(&ctx).await, 1);
+                let mut end = alert_at(&fp, "resolved", t0, t1);
+                end["labels"]["alertname"] = json!(alertname);
+                let (status, body) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v(version, &[end]),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{version} {alertname}: {body}");
+                assert_eq!(body["results"][0]["status"], "withdrawn", "{body}");
+                assert_eq!(active_count(&ctx).await, 0);
+            }
+            let (status, fire) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(
+                    version,
+                    &[alert_at(
+                        "pg-no-error",
+                        "firing",
+                        t0,
+                        "0001-01-01T00:00:00Z",
+                    )],
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{fire}");
+            assert_eq!(active_count(&ctx).await, 1);
+            let mut end = alert_at("pg-no-error", "resolved", t0, t1);
+            end["annotations"]["grafana_state_reason"] = json!("No Error");
+            let (status, end) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(version, &[end]),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{version}: {end}");
+            assert_eq!(end["results"][0]["status"], "withdrawn", "{end}");
+            assert_eq!(active_count(&ctx).await, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn postgres_unmatched_end_closes_earlier_firing_and_replays() {
+    let t0 = "2026-01-16T14:00:00Z";
+    let t1 = "2026-01-16T14:05:00Z";
+    let t2 = "2026-01-16T14:10:00Z";
+    for reports_end in [false, true] {
+        for version in ["1", "4"] {
+            let ctx = TestContext::new().await;
+            {
+                let mut corr = ctx.state.correlation_config.write().await;
+                corr.sources.insert(
+                    "alertmanager".into(),
+                    prefixd::correlation::SourceConfig {
+                        weight: 1.0,
+                        r#type: "telemetry".into(),
+                        confidence_mapping: std::collections::HashMap::new(),
+                        reports_end: Some(reports_end),
+                        ..Default::default()
+                    },
+                );
+            }
+            let app = create_test_router(ctx.state.clone());
+            let (status, fired) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(
+                    version,
+                    &[alert_at(
+                        "pg-unmatched",
+                        "firing",
+                        t0,
+                        "0001-01-01T00:00:00Z",
+                    )],
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{fired}");
+            assert_eq!(active_count(&ctx).await, 1);
+
+            let (status, end) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(version, &[alert_at("pg-unmatched", "resolved", t1, t1)]),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{end}");
+            assert_eq!(
+                end["results"][0]["status"], "withdrawn",
+                "v={version} reports_end={reports_end}: {end}"
+            );
+            assert_eq!(active_count(&ctx).await, 0);
+
+            let (status, late) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(
+                    version,
+                    &[alert_at(
+                        "pg-unmatched",
+                        "firing",
+                        t1,
+                        "0001-01-01T00:00:00Z",
+                    )],
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{late}");
+            assert_eq!(
+                late["results"][0]["status"], "attack_already_ended",
+                "v={version} reports_end={reports_end}: {late}"
+            );
+            assert_eq!(active_count(&ctx).await, 0);
+
+            let (status, next) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(
+                    version,
+                    &[alert_at(
+                        "pg-unmatched",
+                        "firing",
+                        t2,
+                        "0001-01-01T00:00:00Z",
+                    )],
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{next}");
+            assert_eq!(active_count(&ctx).await, 1);
+
+            let (status, replay) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(version, &[alert_at("pg-unmatched", "resolved", t1, t1)]),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{replay}");
+            assert_eq!(
+                replay["results"][0]["event_id"],
+                end["results"][0]["event_id"]
+            );
+            assert_eq!(active_count(&ctx).await, 1);
+
+            let (status, real) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(version, &[alert_at("pg-unmatched", "resolved", t2, t2)]),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{real}");
+            assert_eq!(real["results"][0]["status"], "withdrawn", "{real}");
+            assert_eq!(active_count(&ctx).await, 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn postgres_end_time_uses_clamped_ends_at_and_never_precedes_starts_at() {
+    let now = jiff::Timestamp::now();
+    let stamp = |t: jiff::Timestamp| format!("{t}");
+    let (past0, past1) = ("2026-01-16T14:00:00Z", "2026-01-16T14:05:00Z");
+    let (t0, later, starts, future) = (
+        stamp(now - jiff::SignedDuration::from_secs(600)),
+        stamp(now + jiff::SignedDuration::from_secs(600)),
+        stamp(now + jiff::SignedDuration::from_secs(1200)),
+        stamp(now + jiff::SignedDuration::from_secs(3600)),
+    );
+    for reports_end in [false, true] {
+        for version in ["1", "4"] {
+            let ctx = TestContext::new().await;
+            {
+                let mut corr = ctx.state.correlation_config.write().await;
+                corr.sources.insert(
+                    "alertmanager".into(),
+                    prefixd::correlation::SourceConfig {
+                        weight: 1.0,
+                        r#type: "telemetry".into(),
+                        confidence_mapping: std::collections::HashMap::new(),
+                        reports_end: Some(reports_end),
+                        ..Default::default()
+                    },
+                );
+            }
+            let app = create_test_router(ctx.state.clone());
+
+            // A firing between startsAt and endsAt closes with the resolve.
+            for t in [past0, past1] {
+                let (status, body) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v(
+                        version,
+                        &[alert_at("pg-ends-at", "firing", t, "0001-01-01T00:00:00Z")],
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            let (status, end) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(
+                    version,
+                    &[alert_at(
+                        "pg-ends-at",
+                        "resolved",
+                        "2026-01-16T14:00:00Z",
+                        "2026-01-16T14:10:00Z",
+                    )],
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{end}");
+            assert_eq!(
+                end["results"][0]["status"], "withdrawn",
+                "v={version} reports_end={reports_end}: {end}"
+            );
+            assert_eq!(active_count(&ctx).await, 0);
+
+            // A future endsAt counts as now, so the later firing stays open.
+            for t in [&t0, &later] {
+                let (status, body) = post_json(
+                    &app,
+                    "/v1/signals/alertmanager",
+                    &payload_v(
+                        version,
+                        &[alert_at(
+                            "pg-future-end",
+                            "firing",
+                            t,
+                            "0001-01-01T00:00:00Z",
+                        )],
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            let (status, end) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(
+                    version,
+                    &[alert_at("pg-future-end", "resolved", &t0, &future)],
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{end}");
+            let expected = if reports_end {
+                "rule_kept"
+            } else {
+                "no_active_mitigation"
+            };
+            assert_eq!(
+                end["results"][0]["status"], expected,
+                "v={version} reports_end={reports_end}: {end}"
+            );
+            assert_eq!(active_count(&ctx).await, 1);
+
+            // startsAt is a floor: a firing before a future startsAt still closes.
+            let (status, end) = post_json(
+                &app,
+                "/v1/signals/alertmanager",
+                &payload_v(
+                    version,
+                    &[alert_at("pg-future-end", "resolved", &starts, &future)],
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{end}");
+            assert_eq!(end["results"][0]["status"], "withdrawn", "{end}");
+            assert_eq!(active_count(&ctx).await, 0);
         }
     }
 }
