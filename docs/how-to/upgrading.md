@@ -179,7 +179,8 @@ recreated it.
    can close its PostgreSQL sessions, and the new one can wait in standby until
    PostgreSQL drops the old lock. If the controller image is newer too, the start
    also migrates the database: take the backup from
-   [migration 040](#unban-hold-and-migration-040) between the two commands.
+   [migration 041](#separate-detector-incidents-and-migration-041) between the
+   two commands.
 
    GoBGP is recreated once. BGP sessions drop, and routers lose the rules until
    the sessions return and the controller has announced its active rules again.
@@ -196,9 +197,10 @@ name.
 To go back to the old layout only, restore the old `docker-compose.yml` and
 override files, and set `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` in `.env`
 to the new images: the old file starts 0.31.1 without them, and that controller
-refuses a database at schema 40. To go back to the old release as well, also
+refuses a database at schema 41. To go back to the old release as well, also
 restore the database backup from schema 39 as described under
-[migration 040](#unban-hold-and-migration-040) before the controller starts.
+[migration 041](#separate-detector-incidents-and-migration-041) before the
+controller starts.
 Then run this, without `--no-deps`. BGP sessions drop once more:
 
 ```bash
