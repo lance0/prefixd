@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-25
+
 prefixd 0.31.0 can keep FlowSpec rules active while a detector reports an open
 attack and warn before protection ends. Operators can pause automatic
 mitigation at one POP or try a playbook without sending rules to the speaker.
@@ -302,6 +304,25 @@ the controller upgrade.
   SQLSTATE](docs/how-to/upgrading.md#update-monitoring) for errors that can
   include data, and distinguish `client_deadline` from `pool_timeout`.
   `database work timed out before commit` does not prove rollback.
+
+### Known limitations
+
+- **Renewal needs a running prefixd.** A rule whose TTL ends while prefixd is
+  stopped or cannot reach PostgreSQL can end, even if the attack continues.
+  Blackholes, rules with an old-format scope hash and manual rules are never
+  renewed.
+- **Router enforcement is not visible.** prefixd shows what the speaker holds
+  and exports, and optional router session health. A rule that a router refuses
+  or drops still shows as active.
+- **What was not tested.** Junos checks used one virtual router and at most
+  10.5 Mbit/s ([scope](docs/how-to/juniper.md#what-is-proven-and-what-is-not)).
+  No router hardware, Cisco IOS XR, Arista EOS, live Entra ID or AD FS sign-in,
+  or live scrubber was tested. Speaker, browser and interop suites run on amd64
+  only.
+- **Limits from 0.30.0.** The [0.30.0 known
+  limitations](https://github.com/lance0/prefixd/releases/tag/v0.30.0) on
+  standby renewal, unknown deferral commits, unleased rules, speaker calls
+  already sent, and alert ordering still apply.
 
 ### Security
 
@@ -5732,7 +5753,8 @@ Startup now refuses the configuration keys removed in 0.20.0, and requires
 - Safelist prevents mitigation of protected infrastructure
 - Guardrails block overly broad mitigations
 
-[Unreleased]: https://github.com/lance0/prefixd/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/lance0/prefixd/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/lance0/prefixd/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/lance0/prefixd/compare/v0.29.1...v0.30.0
 [0.29.1]: https://github.com/lance0/prefixd/compare/v0.29.0...v0.29.1
 [0.29.0]: https://github.com/lance0/prefixd/compare/v0.28.0...v0.29.0
