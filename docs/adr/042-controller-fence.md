@@ -164,6 +164,20 @@ the key and injection owner, so an earlier attempt can land after a successful
 retry and remove a replacement under the same owner. The next successful
 repair restores the active rule.
 
+**Amendment, 2026-12-25:** Reconciliation does not delete an unowned ordinary
+FlowSpec rule on the speaker, including a late add from a previous fence holder
+that landed after a withdrawal completed. `sync_announcements_with` in
+[src/scheduler/reconcile.rs](../../src/scheduler/reconcile.rs) records unknown
+FlowSpec rules matching the controller's owner without withdrawing them, and
+`report_late_adds` in
+[src/scheduler/reconcile/late_add.rs](../../src/scheduler/reconcile/late_add.rs)
+compares them read-only against completed withdrawal history and logs a
+possible late add. Only matching orphaned blackhole routes are deleted by
+`withdraw_orphan`; an unowned ordinary FlowSpec rule remains until an operator
+withdraws it or the injection lease expires without renewal
+([docs/reference/speaker-backends.md](../reference/speaker-backends.md#interactive-speaker-deadline),
+[formal/rule-ownership/README.md](../../formal/rule-ownership/README.md)).
+
 ### Relationship to the in-process lifecycle mutex
 
 The two locks have different scopes and both remain required. The in-process

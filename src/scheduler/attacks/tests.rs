@@ -1938,6 +1938,8 @@ on_both!(
     changing_rules_do_not_silence_other_attacks,
     detail_reads_all_holders_without_a_lifecycle_lock,
     detail_and_ending_follow_the_remaining_attack_type,
+    a_host_owner_change_warns_before_stop_and_recovers_under_the_new_owner,
+    a_host_owner_change_keeps_unban_and_withdrawal_working,
     partial_refusal_and_ending_are_independent,
     an_expired_or_withdrawing_rule_is_not_live,
     another_pop_neither_ends_counts_nor_alerts,

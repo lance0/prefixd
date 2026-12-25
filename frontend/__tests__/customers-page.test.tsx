@@ -104,6 +104,17 @@ describe("whose an address is", () => {
     expect(details()).toHaveTextContent("Name acme")
   })
 
+  it("follows the longest prefix and says when another customer also covers it", async () => {
+    serveInventory(controller, {
+      customers: [customer("broad", ["203.0.113.0/24"]), customer("narrow", ["203.0.113.128/25"])],
+      rules: [],
+      reports: [],
+    })
+    await open("/inventory?q=203.0.113.200")
+    expect(answer()).toHaveTextContent("203.0.113.200 belongs to Name narrow")
+    expect(answer()).toHaveTextContent("Name broad has a prefix with it too, but the longest prefix counts.")
+  })
+
   it("says that a protected address gets no rule although it has an owner", async () => {
     await open("/inventory?q=203.0.113.1")
     await waitFor(() => expect(answer()).toHaveTextContent("It is a protected address (203.0.113.1/32), so it gets no new rule at all."))

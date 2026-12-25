@@ -89,7 +89,8 @@ try {
     await theirs.context.close()
   }
 
-  await own.strip.waitFor({ state: "detached" })
+  // Another warning may stay, for example about the rules of an earlier step until the next export check.
+  await own.strip.getByText("Automation is paused.").waitFor({ state: "detached" })
 } finally {
   await browser.close()
 }
