@@ -798,49 +798,134 @@ fn outgoing_attacks_keep_their_classification() {
     }
 }
 
-/// The same cases as `native_vector_needs_its_share_of_packets_and_bits`.
+/// The same rows as `native_vector_needs_its_share_of_the_traffic`: each flow is
+/// a protocol, its packets per second and its packet size in bytes.
 #[test]
-fn vector_needs_its_share_of_packets_and_bits() {
-    for (name, protocol, pps, mbps, expected) in [
-        ("half of the packets", "udp", (500, 1000), None, "udp_flood"),
-        ("less than half", "udp", (499, 1000), None, "unknown"),
-        ("less than half, ICMP", "icmp", (499, 1000), None, "unknown"),
+fn vector_needs_its_share_of_the_traffic() {
+    type Flows = &'static [(&'static str, u64, u64)];
+    let rows: &[(&str, Flows, &str)] = &[
         (
-            "large UDP packets beside small TCP packets",
-            "tcp",
-            (150_000, 250_000),
-            Some((72, 1192)),
-            "unknown",
-        ),
-        (
-            "small UDP packets beside a TCP download",
-            "udp",
-            (200_000, 227_000),
-            Some((102, 402)),
+            "half of the packets",
+            &[("udp", 50_000, 500), ("gre", 50_000, 500)],
             "udp_flood",
         ),
         (
-            "most of the bits, few of the packets",
-            "udp",
-            (60_000, 1_060_000),
-            Some((672, 1184)),
+            "less than half",
+            &[("udp", 49_000, 500), ("gre", 51_000, 500)],
             "unknown",
         ),
-        ("no total", "udp", (500, 0), None, "udp_flood"),
-    ] {
-        let flag = if protocol == "tcp" { "x ack y\n" } else { "" };
-        let bits = mbps.map_or(String::new(), |(part, total)| {
-            format!(
-                "Total incoming traffic: {total} mbps\nIncoming {protocol} traffic: {part} mbps\n"
-            )
-        });
-        let details = format!(
-            "Attack protocol: {protocol}\n{flag}{bits}\
-             Total incoming pps: {} packets per second\n\
-             Incoming {protocol} pps: {} packets per second\n",
-            pps.1, pps.0
+        (
+            "less than half, ICMP",
+            &[("icmp", 49_000, 84), ("gre", 51_000, 84)],
+            "unknown",
+        ),
+        (
+            "SYN beside QUIC",
+            &[("syn", 80_000, 60), ("udp", 30_000, 1250)],
+            "syn_flood",
+        ),
+        (
+            "larger SYN beside QUIC",
+            &[("syn", 200_000, 60), ("udp", 60_000, 1200)],
+            "syn_flood",
+        ),
+        (
+            "UDP beside a TCP download",
+            &[("udp", 80_000, 64), ("ack", 30_000, 1300)],
+            "udp_flood",
+        ),
+        (
+            "ICMP beside a TCP download",
+            &[("icmp", 60_000, 84), ("ack", 30_000, 1300)],
+            "icmp_flood",
+        ),
+        (
+            "GRE beside a little TCP",
+            &[("gre", 1_000_000, 512), ("ack", 300, 60)],
+            "unknown",
+        ),
+        (
+            "ESP beside ACKs",
+            &[("esp", 100_000, 1400), ("ack", 110_000, 60)],
+            "unknown",
+        ),
+        (
+            "GRE beside small UDP",
+            &[("gre", 100_000, 1400), ("udp", 110_000, 80)],
+            "unknown",
+        ),
+        (
+            "large UDP beside ACKs",
+            &[("udp", 45_000, 1400), ("ack", 60_000, 60)],
+            "unknown",
+        ),
+        // SYN has 27% of all packets: its counter decides, not the vector name.
+        (
+            "large UDP beside ACKs and SYN",
+            &[
+                ("syn", 40_000, 60),
+                ("ack", 60_000, 60),
+                ("udp", 45_000, 1400),
+            ],
+            "unknown",
+        ),
+        (
+            "ACK beside a little UDP",
+            &[("ack", 100_000, 60), ("udp", 10_000, 1250)],
+            "ack_flood",
+        ),
+        // Unclear: an ACK flood, or the ACKs beside a UDP flood.
+        (
+            "ACK beside large UDP",
+            &[("ack", 100_000, 60), ("udp", 60_000, 1250)],
+            "unknown",
+        ),
+    ];
+    for (name, flows, expected) in rows {
+        // The packets and Mbit/s of the flows that `count` takes, as FastNetMon
+        // prints them: whole Mbit/s, truncated.
+        let rates = |count: &[&str]| {
+            let flows = flows.iter().filter(|flow| count.contains(&flow.0));
+            let (pps, bits) = flows.fold((0, 0), |(pps, bits), flow| {
+                (pps + flow.1, bits + flow.1 * flow.2 * 8)
+            });
+            (pps, bits / 1_000_000)
+        };
+        let total = rates(&["syn", "ack", "udp", "icmp", "gre", "esp"]);
+        let (tcp, udp, icmp) = (rates(&["syn", "ack"]), rates(&["udp"]), rates(&["icmp"]));
+        let max = tcp.0.max(udp.0).max(icmp.0);
+        let protocol = [("tcp", tcp), ("udp", udp), ("icmp", icmp)]
+            .into_iter()
+            .find(|(_, rate)| rate.0 == max)
+            .unwrap()
+            .0;
+        let mut details = format!("Attack protocol: {protocol}\n");
+        for (label, (pps, mbps)) in [
+            ("Total incoming", total),
+            ("Incoming tcp", tcp),
+            ("Incoming syn tcp", rates(&["syn"])),
+            ("Incoming udp", udp),
+            ("Incoming icmp", icmp),
+        ] {
+            details +=
+                &format!("{label} traffic: {mbps} mbps\n{label} pps: {pps} packets per second\n");
+        }
+        details += "\nAttack traffic dump\n\nx:1 > y:2 protocol: tcp flags: ack frag: 0\n";
+        assert_eq!(detected_vector(&details), *expected, "{name}");
+
+        // Without a total nothing is compared.
+        let zero = details.replace(
+            &format!("Total incoming pps: {} ", total.0),
+            "Total incoming pps: 0 ",
         );
-        assert_eq!(detected_vector(&details), expected, "{name}");
+        assert_ne!(detected_vector(&zero), "unknown", "{name}, zero total");
+        // Without a bit total only the packets are.
+        let packets_only = details.replace("Total incoming traffic:", "x:");
+        assert_eq!(
+            detected_vector(&packets_only) == "unknown",
+            max * 2 < total.0,
+            "{name}, no bit total"
+        );
     }
 }
 

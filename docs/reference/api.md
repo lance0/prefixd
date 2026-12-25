@@ -3547,10 +3547,11 @@ The attack vector is automatically classified from the traffic breakdown in `att
 - **No details** → `unknown`
 - **Most incoming traffic is something else**, such as GRE or ESP, which
   FastNetMon counts only in the total → `unknown`. The protocol above needs at
-  least half of `total_incoming_pps`, and its shares of
-  `total_incoming_pps` and `total_incoming_traffic_bits` must add up to at
-  least 100%. A missing or zero total is not compared, and an outgoing attack
-  keeps its vector. See the
+  least half of `total_incoming_pps`. UDP is also `unknown` when more than half
+  of `total_incoming_traffic_bits` is outside TCP, UDP and ICMP. TCP is also
+  `unknown` when SYN has less than half of `total_incoming_pps` and TCP's shares
+  of the two totals add up to less than 100%. A missing or zero total is not
+  compared, and an outgoing attack keeps its vector. See the
   [FastNetMon guide](../how-to/detectors/fastnetmon.md#when-the-vector-is-unknown).
 
 For a UDP-dominant attack, prefixd sums the UDP entries of

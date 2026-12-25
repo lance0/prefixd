@@ -1090,25 +1090,37 @@ Rules that keep the mapping honest:
 FastNetMon counts GRE, ESP and every other protocol only in its total, so
 `Attack protocol:` can name TCP for a few hundred packets beside a GRE flood.
 For an incoming attack, the script and the
-[native JSON endpoint](#native-json-endpoint) therefore compare that protocol
-with the total and send `unknown` when either is true:
+[native JSON endpoint](#native-json-endpoint) therefore compare the leading
+protocol with the total. The vector becomes `unknown` when:
 
-- It has less than half of the incoming packets.
-- FastNetMon also reports bit rates, and the protocol's share of the packets
-  plus its share of the bits is less than 100%. Small TCP packets with 60% of
-  the packets and 6% of the bits do not hide a flood of large UDP packets,
-  while a SYN flood with 90% of the packets and 30% of the bits stays
-  `syn_flood`.
+| Leading protocol | `unknown` when |
+| --- | --- |
+| any | it has less than half of the incoming packets |
+| UDP | more than half of the incoming bits are outside TCP, UDP and ICMP, for example small game packets beside a GRE flood |
+| TCP, with SYN packets below half of all incoming packets | its share of the packets plus its share of the bits is less than 100%, for example small ACKs beside a flood of large UDP packets |
+
+ICMP, and TCP whose SYN packets alone are half of all incoming packets, need
+only the first row: that is no normal share for either. Large packets that the
+victim receives at the same time, such as a download or QUIC, therefore do not
+hide a SYN, ICMP or small-packet UDP flood.
+
+One case stays unclear: a small ACK flood beside a large UDP download has the
+same counters as the ACKs of normal traffic beside a UDP flood. Both are
+`unknown`.
 
 The rule is the same whichever threshold started the attack, because Community
-does not report the threshold, and flow counts have no protocol. A report
-without a total keeps its vector, and so does an outgoing attack.
+does not report the threshold, and flow counts have no protocol. A missing or
+zero total is not compared, and an outgoing attack keeps its vector.
 
 With the shipped playbooks, `unknown` selects `unknown_conservative`: one rule
-that polices **all** traffic to the victim to 1 Mbit/s for 60 seconds, renewed
-as in [long attacks](#long-attacks). It covers the flood whatever its protocol,
-and it also limits the victim's legitimate traffic. Set its rate for that
-effect, or remove the playbook to install nothing for such an attack.
+that polices **all** traffic to the victim to 1 Mbit/s. Its TTL is 60 seconds,
+but with `reports_end: true`, which new installs have, prefixd renews it for as
+long as the attack stays open, up to its automatic stop (6 hours by default; see
+[long attacks](#long-attacks)). It covers the flood whatever its protocol, and
+the victim's legitimate traffic shares the same 1 Mbit/s for all that time. Set
+its rate for that effect, or remove the playbook to install nothing for such an
+attack. `unknown` is also a correlation group of its own: with `min_sources: 2`
+it does not corroborate another detector's `udp_flood`.
 
 ### Destination ports
 

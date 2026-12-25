@@ -53,14 +53,19 @@ standard path:
 sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
 ```
 
-An installed old script keeps sending the old vectors. Two kinds of incoming
-report change:
+An installed old script keeps sending the old vectors. Three kinds of
+incoming report change:
 
 - A flood that FastNetMon counts only in its total, such as GRE or ESP, is now
   `unknown` instead of the vector of whatever TCP, UDP or ICMP runs beside it.
-  The shipped `unknown_conservative` playbook polices all traffic to the victim
-  to 1 Mbit/s for 60 seconds. Check your own `unknown` playbook, or add one:
-  without it, such an attack gets no rule.
+  The shipped `unknown_conservative` playbook then polices all traffic to the
+  victim to 1 Mbit/s. With `reports_end: true` for `fastnetmon`, that rule is
+  renewed for as long as the attack stays open, up to its automatic stop (6
+  hours by default); without it, the rule ends after 60 seconds. Check your own
+  `unknown` playbook, or add one: without it, such an attack gets no rule.
+- Small TCP ACKs beside large packets of another protocol are also `unknown`,
+  because the counters cannot tell a small ACK flood beside a large UDP download
+  from normal ACKs beside a UDP flood.
 - A direct flood on a DNS, NTP or other UDP server is now `udp_flood` instead of
   `udp_amplification` on the server's own port.
 

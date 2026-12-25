@@ -808,54 +808,53 @@ fn classify_fastnetmon_vector(details: &FastNetMonAttackDetails) -> AttackVector
     if fastnetmon_direction(Some(details)) == Some(Direction::Outgoing) {
         return vector;
     }
-    let (pps, bits) = match vector {
-        AttackVector::UdpFlood => (details.incoming_udp_pps, details.incoming_udp_traffic_bits),
-        AttackVector::IcmpFlood => (
-            details.incoming_icmp_pps,
-            details.incoming_icmp_traffic_bits,
-        ),
-        // SYN packets are TCP packets; a report may carry only the SYN counter.
-        _ => (
-            details.incoming_tcp_pps.max(details.incoming_syn_tcp_pps),
-            details.incoming_tcp_traffic_bits,
-        ),
-    };
-    if misses_most_traffic(
-        (pps.unwrap_or(0), details.total_incoming_pps),
-        (bits, details.total_incoming_traffic_bits),
-    ) {
+    if misses_most_traffic(vector, details) {
         AttackVector::Unknown
     } else {
         vector
     }
 }
 
-/// Whether a rule for one protocol would miss most of the incoming traffic,
-/// given its share of the packets and bits. The notify script has the same rule.
+/// Whether a rule for the leading protocol would miss most of the incoming
+/// traffic. The notify script has the same rule. Missing or zero totals are not
+/// compared.
 ///
 /// FastNetMon counts GRE, ESP and every protocol but TCP, UDP and ICMP only in
-/// its total. The protocol needs half of the packets, and its shares of the
-/// packets and of the bits must add up to a whole: a flood of large packets can
-/// be few packets, and one of small packets few bits. The threshold that crossed
-/// does not decide: Community does not report it, and tests packets first, so a
-/// bandwidth flood often counts as packets per second.
-fn misses_most_traffic(
-    (pps, total_pps): (i64, Option<i64>),
-    (bits, total_bits): (Option<i64>, Option<i64>),
-) -> bool {
-    let known = |total: Option<i64>| total.filter(|total| *total > 0).map(i128::from);
-    let Some(total_pps) = known(total_pps) else {
+/// its total. The threshold that crossed does not decide: Community does not
+/// report it, and tests packets first, so a bandwidth flood often counts as
+/// packets per second.
+fn misses_most_traffic(vector: AttackVector, details: &FastNetMonAttackDetails) -> bool {
+    let count = |value: Option<i64>| value.map(i128::from);
+    let known = |total: Option<i64>| count(total).filter(|total| *total > 0);
+    let Some(total_pps) = known(details.total_incoming_pps) else {
         return false;
     };
-    let pps = i128::from(pps);
-    if pps * 2 < total_pps {
-        return true;
-    }
-    match (bits.map(i128::from), known(total_bits)) {
-        (Some(bits), Some(total_bits)) => {
-            pps * total_bits + bits * total_pps < total_pps * total_bits
+    let total_bits = known(details.total_incoming_traffic_bits);
+    let udp_bits = count(details.incoming_udp_traffic_bits);
+    let tcp_bits = count(details.incoming_tcp_traffic_bits);
+    let icmp_bits = count(details.incoming_icmp_traffic_bits);
+    let syn_pps = count(details.incoming_syn_tcp_pps).unwrap_or(0);
+    let half = |pps: i128| pps * 2 >= total_pps;
+    match vector {
+        AttackVector::UdpFlood => {
+            // Below half of the packets, or most bits outside the three
+            // protocols: small UDP packets beside a GRE flood.
+            !half(count(details.incoming_udp_pps).unwrap_or(0))
+                || matches!((total_bits, udp_bits, tcp_bits, icmp_bits),
+                    (Some(total), Some(udp), Some(tcp), Some(icmp))
+                        if (total - udp - tcp - icmp) * 2 > total)
         }
-        _ => false,
+        // Half of all packets is not a normal share for ICMP or SYN.
+        AttackVector::IcmpFlood => !half(count(details.incoming_icmp_pps).unwrap_or(0)),
+        _ if half(syn_pps) => false,
+        // Other TCP: its shares of the packets and of the bits must add up to a
+        // whole, or a flood of large packets hides behind small ACKs.
+        _ => {
+            let tcp_pps = count(details.incoming_tcp_pps).unwrap_or(0).max(syn_pps);
+            !half(tcp_pps)
+                || matches!((total_bits, tcp_bits), (Some(total), Some(tcp))
+                    if tcp_pps * total + tcp * total_pps < total_pps * total)
+        }
     }
 }
 
@@ -2438,46 +2437,132 @@ mod tests {
         }
     }
 
-    /// The same cases as `vector_needs_its_share_of_packets_and_bits` for the
-    /// notify script.
+    /// The same rows as `vector_needs_its_share_of_the_traffic` for the notify
+    /// script: each flow is a protocol, its packets per second and its packet
+    /// size in bytes.
     #[test]
-    fn native_vector_needs_its_share_of_packets_and_bits() {
-        use AttackVector::*;
-        for (name, protocol, pps, mbps, expected) in [
-            ("half of the packets", "udp", (500, 1000), None, UdpFlood),
-            ("less than half", "udp", (499, 1000), None, Unknown),
-            ("less than half, ICMP", "icmp", (499, 1000), None, Unknown),
+    fn native_vector_needs_its_share_of_the_traffic() {
+        type Flows = &'static [(&'static str, i64, i64)];
+        let rows: &[(&str, Flows, &str)] = &[
             (
-                "large UDP packets beside small TCP packets",
-                "tcp",
-                (150_000, 250_000),
-                Some((72, 1192)),
-                Unknown,
+                "half of the packets",
+                &[("udp", 50_000, 500), ("gre", 50_000, 500)],
+                "udp_flood",
             ),
             (
-                "small UDP packets beside a TCP download",
-                "udp",
-                (200_000, 227_000),
-                Some((102, 402)),
-                UdpFlood,
+                "less than half",
+                &[("udp", 49_000, 500), ("gre", 51_000, 500)],
+                "unknown",
             ),
             (
-                "most of the bits, few of the packets",
-                "udp",
-                (60_000, 1_060_000),
-                Some((672, 1184)),
-                Unknown,
+                "less than half, ICMP",
+                &[("icmp", 49_000, 84), ("gre", 51_000, 84)],
+                "unknown",
             ),
-            ("no total", "udp", (500, 0), None, UdpFlood),
-        ] {
-            let mut details = json!({"total_incoming_pps": pps.1});
-            details[format!("incoming_{protocol}_pps")] = json!(pps.0);
-            if let Some((part, total)) = mbps {
-                details["total_incoming_traffic_bits"] = json!(total * 1_000_000);
-                details[format!("incoming_{protocol}_traffic_bits")] = json!(part * 1_000_000);
+            (
+                "SYN beside QUIC",
+                &[("syn", 80_000, 60), ("udp", 30_000, 1250)],
+                "syn_flood",
+            ),
+            (
+                "larger SYN beside QUIC",
+                &[("syn", 200_000, 60), ("udp", 60_000, 1200)],
+                "syn_flood",
+            ),
+            (
+                "UDP beside a TCP download",
+                &[("udp", 80_000, 64), ("ack", 30_000, 1300)],
+                "udp_flood",
+            ),
+            (
+                "ICMP beside a TCP download",
+                &[("icmp", 60_000, 84), ("ack", 30_000, 1300)],
+                "icmp_flood",
+            ),
+            (
+                "GRE beside a little TCP",
+                &[("gre", 1_000_000, 512), ("ack", 300, 60)],
+                "unknown",
+            ),
+            (
+                "ESP beside ACKs",
+                &[("esp", 100_000, 1400), ("ack", 110_000, 60)],
+                "unknown",
+            ),
+            (
+                "GRE beside small UDP",
+                &[("gre", 100_000, 1400), ("udp", 110_000, 80)],
+                "unknown",
+            ),
+            (
+                "large UDP beside ACKs",
+                &[("udp", 45_000, 1400), ("ack", 60_000, 60)],
+                "unknown",
+            ),
+            // SYN has 27% of all packets: its counter decides, not the vector name.
+            (
+                "large UDP beside ACKs and SYN",
+                &[
+                    ("syn", 40_000, 60),
+                    ("ack", 60_000, 60),
+                    ("udp", 45_000, 1400),
+                ],
+                "unknown",
+            ),
+            (
+                "ACK beside a little UDP",
+                &[("ack", 100_000, 60), ("udp", 10_000, 1250)],
+                "ack_flood",
+            ),
+            // Unclear: an ACK flood, or the ACKs beside a UDP flood.
+            (
+                "ACK beside large UDP",
+                &[("ack", 100_000, 60), ("udp", 60_000, 1250)],
+                "unknown",
+            ),
+        ];
+        for (name, flows, expected) in rows {
+            let rates = |count: &[&str]| {
+                let flows = flows.iter().filter(|flow| count.contains(&flow.0));
+                flows.fold((0, 0), |(pps, bits), flow| {
+                    (pps + flow.1, bits + flow.1 * flow.2 * 8)
+                })
+            };
+            let (tcp, udp, icmp) = (rates(&["syn", "ack"]), rates(&["udp"]), rates(&["icmp"]));
+            let total = rates(&["syn", "ack", "udp", "icmp", "gre", "esp"]);
+            let classify = |edit: fn(&mut FastNetMonAttackDetails)| {
+                let mut details = serde_json::from_value(json!({
+                    "incoming_tcp_pps": tcp.0, "incoming_tcp_traffic_bits": tcp.1,
+                    "incoming_syn_tcp_pps": rates(&["syn"]).0,
+                    "incoming_udp_pps": udp.0, "incoming_udp_traffic_bits": udp.1,
+                    "incoming_icmp_pps": icmp.0, "incoming_icmp_traffic_bits": icmp.1,
+                    "total_incoming_pps": total.0, "total_incoming_traffic_bits": total.1,
+                }))
+                .unwrap();
+                edit(&mut details);
+                classify_fastnetmon_vector(&details)
+            };
+            assert_eq!(classify(|_| {}).as_str(), *expected, "{name}");
+
+            // Missing or zero totals are not compared.
+            for edit in [
+                (|details| details.total_incoming_pps = None) as fn(&mut FastNetMonAttackDetails),
+                |details| details.total_incoming_pps = Some(0),
+            ] {
+                assert_ne!(classify(edit), AttackVector::Unknown, "{name}, no total");
             }
-            let details = serde_json::from_value(details).unwrap();
-            assert_eq!(classify_fastnetmon_vector(&details), expected, "{name}");
+            let max = tcp.0.max(udp.0).max(icmp.0);
+            for edit in [
+                (|details| details.total_incoming_traffic_bits = None)
+                    as fn(&mut FastNetMonAttackDetails),
+                |details| details.total_incoming_traffic_bits = Some(0),
+            ] {
+                assert_eq!(
+                    classify(edit) == AttackVector::Unknown,
+                    max * 2 < total.0,
+                    "{name}, no bit total"
+                );
+            }
         }
     }
 

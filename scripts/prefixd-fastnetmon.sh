@@ -376,25 +376,31 @@ total_rates() {
 
 # True when a rule for protocol $1 would miss most of the incoming traffic.
 # FastNetMon counts GRE, ESP and every protocol but TCP, UDP and ICMP only in
-# its total, and does not say which threshold it crossed. The protocol needs
-# half of the packets, and its shares of the packets and of the bits must add
-# up to a whole: a flood of large packets can be few packets, and one of small
-# packets few bits. Mbit/s are truncated, so round the protocol up.
+# its total, and does not say which threshold it crossed. The native endpoint
+# has the same rule:
+# - Every protocol needs half of the packets. ICMP and SYN need no more: half
+#   of all packets is not a normal share for them.
+# - UDP: traffic outside TCP, UDP and ICMP must not have most of the bits.
+# - Other TCP: its shares of the packets and of the bits must add up to a
+#   whole, or a flood of large packets hides behind small ACKs.
+# Mbit/s are truncated, so round the three protocols up.
 misses_most_traffic() {
     awk -v protocol="$1" '
         /^attack traffic dump|^flow dump/ { exit }
         /^total incoming pps: [0-9]+ / { total_pps = $4 }
         /^total incoming traffic: [0-9]+ / { total_mbps = $4 }
-        $1 == "incoming" && $2 == protocol && $4 ~ /^[0-9]+$/ {
-            if ($3 == "pps:") pps = $4
-            if ($3 == "traffic:") mbps = $4
-        }
+        /^incoming (tcp|udp|icmp) pps: [0-9]+ / { pps[$2] = $4 }
+        /^incoming (tcp|udp|icmp) traffic: [0-9]+ / { mbps[$2] = $4 + 1 }
+        /^incoming syn tcp pps: [0-9]+ / { syn = $5 }
         END {
-            if (pps == "" || total_pps + 0 == 0) exit 1
-            share = pps / total_pps
-            if (share < 0.5) exit 0
-            if (mbps == "" || total_mbps + 0 == 0) exit 1
-            exit !(share + (mbps + 1) / total_mbps < 1)
+            if (!(protocol in pps) || total_pps + 0 == 0) exit 1
+            if (pps[protocol] * 2 < total_pps) exit 0
+            if (total_mbps + 0 == 0) exit 1
+            if (protocol == "udp" && "tcp" in mbps && "udp" in mbps && "icmp" in mbps)
+                exit !((total_mbps - mbps["tcp"] - mbps["udp"] - mbps["icmp"]) * 2 > total_mbps)
+            if (protocol == "tcp" && "tcp" in mbps && syn * 2 < total_pps)
+                exit !(pps["tcp"] / total_pps + mbps["tcp"] / total_mbps < 1)
+            exit 1
         }' <<< "$RAW_LOWER"
 }
 
