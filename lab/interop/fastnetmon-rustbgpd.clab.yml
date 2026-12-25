@@ -63,7 +63,7 @@ topology:
         - configs/inventory.yaml:/etc/prefixd/inventory.yaml:ro
         - configs/playbooks-fastnetmon.yaml:/etc/prefixd/playbooks.yaml:ro
 
-    # FastNetMon Community 1.2.9 plus curl (fastnetmon.Dockerfile), running the
+    # FastNetMon Community plus curl and jq (fastnetmon.Dockerfile), running the
     # bundled notify script from this checkout. /etc/default/prefixd is the
     # script's defaults file, written by run-fastnetmon.sh's credential hook.
     fastnetmon:

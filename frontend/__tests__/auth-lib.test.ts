@@ -64,6 +64,16 @@ describe("auth API responses", () => {
     await expect(getCurrentUser()).rejects.toThrow("API error 503: failed to get current user")
   })
 
+  it("treats a proxy 504 timeout as retryable for session check and unreachable for login", async () => {
+    mockFetch({ error: "Controller did not answer in time" }, 504)
+    await expect(getCurrentUser()).rejects.toThrow("API error 504: failed to get current user")
+
+    mockFetch({ error: "The controller did not answer. The outcome is unknown; refresh before retrying." }, 504)
+    await expect(login({ username: "admin", password: "pw" })).rejects.toThrow(
+      "Can't reach the controller. Check your connection and try again.",
+    )
+  })
+
   it("throws when the controller cannot be reached", async () => {
     globalThis.fetch = vi.fn<typeof fetch>(async () => {
       throw new TypeError("Failed to fetch")

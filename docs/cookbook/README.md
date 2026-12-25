@@ -18,11 +18,11 @@ installed or enforced a rule.
 These paths work and have controller tests, but no dated end-to-end receipt
 yet. Use their how-to guides until one exists:
 
-- **FastNetMon notify script:** FastNetMon Community 1.2.9 has a dated
-  control-plane receipt through rustbgpd to FRR in `none` auth mode
-  ([FastNetMon Community receipt](../reference/qualification/fastnetmon-community-2026-11-16.md));
-  authenticated token delivery and FastNetMon Advanced still need end-to-end
-  receipts. See [FastNetMon](../how-to/detectors/fastnetmon.md).
+- **FastNetMon notify script:** FastNetMon Community has dated control-plane
+  receipts through rustbgpd to FRR, the latest with source-bound tokens
+  ([tested versions](../how-to/detectors/fastnetmon.md#tested-versions)).
+  FastNetMon Advanced still needs an end-to-end receipt. See
+  [FastNetMon](../how-to/detectors/fastnetmon.md).
 - **Generic webhook adapters:** covered by controller integration tests. See
   [generic webhooks](../how-to/detectors/generic-webhook.md).
 - **Corroborating signals:** see [corroborating signals](../how-to/detectors/corroborating-signals.md).

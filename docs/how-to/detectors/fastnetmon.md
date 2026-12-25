@@ -11,6 +11,19 @@ To see the Community path work on one machine first, with no router, run the
 generic webhook recipes, see [Kentik](kentik.md) (bearer) and
 [Wanguard 9](wanguard.md) (signed).
 
+## Tested versions
+
+| FastNetMon Community | What was tested | Dated records |
+| --- | --- | --- |
+| 1.2.10 | Manual and detected bans and unbans through the notify script to rules in FRR, with source-bound tokens; the starter kit; the heartbeat counters | [2026-12-25](../../reference/qualification/fastnetmon-community-2026-12-25.md) |
+| 1.2.9 | The same bans and unbans, without tokens; the starter kit | [2026-11-16](../../reference/qualification/fastnetmon-community-2026-11-16.md), [starter kit 2026-12-22](../../reference/qualification/fastnetmon-starter-2026-12-22.md) |
+
+These runs used the official container image and synthetic traffic. They don't
+show that a router enforces a rule, or how well FastNetMon detects real attacks.
+CI repeats the notify path and the starter kit with the newest version above.
+FastNetMon Advanced is tested only [with sample payloads](#interop-lane), not
+against a live system.
+
 ## Carpet bombing and prefix events
 
 FastNetMon **Advanced** can detect aggregate traffic for a total hostgroup. Its
@@ -207,7 +220,8 @@ inventory ownership, safelists, quotas and TTL limits, evaluates playbooks, and
 records mitigation and withdrawal audit history. It supports FlowSpec through
 rustbgpd or GoBGP, and opt-in host blackholes through rustbgpd. The dashboard
 shows desired intent and the available speaker evidence; neither local RPC
-acceptance nor peer health proves router enforcement.
+acceptance nor peer health proves router enforcement. To check a live rule on the
+router and in customer traffic, see [Is my rule working?](../is-my-rule-working.md).
 
 FastNetMon also has a native rustbgpd action for direct RTBH:
 
@@ -215,14 +229,16 @@ FastNetMon also has a native rustbgpd action for direct RTBH:
 FastNetMon → rustbgpd injection API → routers
 ```
 
-As checked on 2026-10-27, [the native action was merged upstream](https://github.com/pavel-odintsov/fastnetmon/pull/1097)
-that day and is absent from the latest published FastNetMon release,
-[`v1.2.9`](https://github.com/pavel-odintsov/fastnetmon/releases/tag/v1.2.9).
-It requires a source build containing that change, with
-`-DENABLE_RUSTBGPD_SUPPORT=ON`, plus `rustbgpd = on` at runtime. It announces
+FastNetMon's source has the action since
+[`v1.2.10`](https://github.com/pavel-odintsov/fastnetmon/releases/tag/v1.2.10),
+but builds leave it out by default. As checked on 2026-12-25, the official
+`v1.2.10` container image is built without it: its sample configuration lists
+the `rustbgpd` settings, but `rustbgpd = on` does nothing and logs no error.
+The action requires a source build with `-DENABLE_RUSTBGPD_SUPPORT=ON`, plus
+`rustbgpd = on` at runtime. It announces
 IPv4 `/32` and IPv6 `/128` blackholes, optionally IPv4 customer subnets, and
 offers experimental injection leases with `rustbgpd_lease = on`. See
-[FastNetMon's native-action guide at the merged revision](https://github.com/pavel-odintsov/fastnetmon/blob/5686208f28f2eef36b5329dd9595e79a3da38a89/docs/rustbgpd_integration.md)
+[FastNetMon's native-action guide](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.10/docs/rustbgpd_integration.md)
 for its build, transport, router-policy and lease requirements.
 
 The native action sends FastNetMon's bans directly to rustbgpd. Those bans do
@@ -316,11 +332,12 @@ sudo install -m 0400 -o fastnetmon fnm-pop1.token /etc/prefixd/fastnetmon.token 
    only as `fastnetmon`. See [API tokens](../../reference/cli.md#api-tokens)
    for rotation and revocation.
 
-3. Prepare the runtime directory and log. The upstream Community 1.2.9
-   unit runs as `fastnetmon`, which cannot create a directory directly in
-   `/run`. Check `systemctl show fastnetmon -p User -p Group` and substitute
-   the actual account and group below. The tmpfiles rule takes effect now
-   and at each boot without restarting FastNetMon.
+3. Prepare the runtime directory and log. Some packages' units, such as
+   Fedora's, run as `fastnetmon`, which cannot create a directory directly in
+   `/run`; others run as root. Check
+   `systemctl show fastnetmon -p User -p Group` and substitute the actual
+   account and group below. The tmpfiles rule takes effect now and at each boot
+   without restarting FastNetMon.
 
 ```bash
 echo 'd /run/prefixd-fastnetmon 0700 fastnetmon fastnetmon -' |
@@ -543,15 +560,15 @@ Leave `FASTNETMON_COUNTER=off` for a quiet link. For a feed that normally
 advances within the gap, also set `heartbeat_traffic: true` on that source
 and select **one** input on the sender:
 
-| `FASTNETMON_COUNTER` | Community 1.2.9 metric |
+| `FASTNETMON_COUNTER` | Community metric |
 | --- | --- |
-| `netflow` | [`fastnetmon_netflow_ipfix_all_protocols_total_flows`](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/netflow_plugin/netflow_collector.cpp#L156-L157) |
-| `sflow` | [`fastnetmon_sflow_flow_samples`](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/sflow_plugin/sflow_collector.cpp#L113) |
+| `netflow` | [`fastnetmon_netflow_ipfix_all_protocols_total_flows`](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.10/src/netflow_plugin/netflow_collector.cpp#L156-L157) |
+| `sflow` | [`fastnetmon_sflow_flow_samples`](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.10/src/sflow_plugin/sflow_collector.cpp#L117) |
 
 These are aggregate counters. One exporter can mask another's failure.
 A heartbeat does not prove the ban hook works or a router installed a rule.
 
-In `/etc/fastnetmon.conf`, enable [local metrics](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.9/src/fastnetmon_logic.cpp#L3312-L3350)
+In `/etc/fastnetmon.conf`, enable [local metrics](https://github.com/pavel-odintsov/fastnetmon/blob/v1.2.10/src/fastnetmon_logic.cpp#L3294-L3332)
 even for a liveness-only watch. Replace existing settings rather than adding
 duplicates. Apply them at a planned restart; restarting can lose the ban list.
 
@@ -727,7 +744,7 @@ controller (or use the dashboard editors). See the
 ### Outgoing reports
 
 FastNetMon Community detects either direction when
-`process_outgoing_traffic = on`, which the shipped v1.2.9 sample config sets.
+`process_outgoing_traffic = on`, which FastNetMon's sample config sets.
 It picks the reported direction from the larger total pps, or when the two
 pps values differ by less than 1000, from the larger bytes per second; a tie
 is outgoing. `$2` is that direction and `$3` is the chosen side's pps, so on an
@@ -761,9 +778,9 @@ observe mode make the same decision.
 
 Each new skipped report sends one `event.outgoing_only` alert naming the
 source, address and both rate pairs. The alert text states why it matters:
-FastNetMon Community v1.2.9 calls the notify script once per ban and once per
-unban, and suppresses another ban while the host stays in its ban list or
-packet bucket. With the upstream sample's `ban_time = 1900` (about 32 minutes) and
+FastNetMon Community calls the notify script once per ban and once per unban,
+and suppresses another ban while the host stays in its ban list or packet
+bucket. With the upstream sample's `ban_time = 1900` (about 32 minutes) and
 `unban_only_if_attack_finished = on`, IPv4 unbans wait further while the
 attack continues. IPv6 unbans ignore `unban_only_if_attack_finished` and
 unban after `ban_time`. An `outgoing_only` skip leaves the host on
@@ -1240,10 +1257,10 @@ tail -n 2 /var/log/prefixd-fastnetmon.log
 
 ### Interop lane
 
-`just interop-fastnetmon` runs FastNetMon Community 1.2.9 with this script
+`just interop-fastnetmon` runs FastNetMon Community with this script
 against prefixd, rustbgpd and FRR, and CI runs it on every change to the
-script. The [dated receipt](../../reference/qualification/fastnetmon-community-2026-11-16.md)
-lists what it covers. Two of its findings matter for an install:
+script. The dated records under [tested versions](#tested-versions) list what it
+covers. Two of their findings matter for an install:
 
 - The official `fastnetmon-community` container image has neither `curl` nor
   `jq`; add both, as the lane's image does.
@@ -1259,8 +1276,9 @@ FastNetMon, `curl` and `jq` package versions.
 **Fixture-qualified:** FastNetMon Advanced is not qualified against a live
 system; the native host JSON mapping is tested with locally built payloads
 following FastNetMon's published field names, and the total-hostgroup mapping
-with the published JSON examples. The receipt lists the open items and the
-manual procedure.
+with the published JSON examples. The
+[2026-11-16 receipt](../../reference/qualification/fastnetmon-community-2026-11-16.md#fastnetmon-advanced-unqualified)
+lists the open items and the manual procedure.
 
 ## Troubleshooting
 
