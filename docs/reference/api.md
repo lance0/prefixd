@@ -6016,11 +6016,13 @@ Returns configured alert destinations with secrets redacted.
 {
   "destinations": [
     {
+      "saved_index": 0,
       "type": "slack",
       "webhook_url": "***",
       "channel": "#ddos-alerts"
     },
     {
+      "saved_index": 1,
       "type": "pagerduty",
       "routing_key": "***",
       "routing_key_env": "PAGERDUTY_ROUTING_KEY",
@@ -6034,9 +6036,13 @@ Returns configured alert destinations with secrets redacted.
 }
 ```
 
-A secret read from the environment keeps its `***` value and adds the
-variable name in its `*_env` key, such as `routing_key_env`. Variable names are
-not secret; their values are never returned. See
+Each destination carries `saved_index`, its 0-based position in the saved list
+at that `revision` (the same position `POST /v1/config/alerting/test` reports
+in `index`). `saved_index` is an API-only field: it is never written to
+`alerting.yaml` and is refused if present in `alerting.yaml` or inline
+`alerting` in `prefixd.yaml`. A secret read from the environment keeps its `***`
+value and adds the variable name in its `*_env` key, such as `routing_key_env`.
+Variable names are not secret; their values are never returned. See
 [alert destination secrets](configuration.md#alert-destination-secrets).
 
 **Per-destination events:** A nonempty `events` array overrides the global filter. An absent or empty array inherits the global `events` list. An absent or empty global list allows all events. Startup, reload and `PUT /v1/config/alerting` reject `mitigation.escalated` in either list. The `test` alert ignores every filter and reaches each destination; `test` is not a filter value. See ADR 017.
@@ -6073,7 +6079,12 @@ serialized result over 4 MiB returns `400 validation_failed`. The revision
 covers the file bytes including real secrets, so a GET response's redacted JSON
 is not hashed; never derive a revision from it.
 
-**Secret merge:** If a secret field (e.g. `webhook_url`, `bot_token`, `routing_key`, `api_key`, `secret`) equals `"***"`, the server carries forward the real secret from the matching existing destination. New destinations must provide actual secrets. A destination may keep an existing `*_env` key, with `"***"` beside it, only when its type, variable name and `events_url`, `url`, `chat_id` or `region` match a running destination. A new or changed `*_env` key returns 400 before any variable is read; set `*_env` keys in `alerting.yaml` on the controller host. Setting both a literal secret and its `*_env` key is rejected. Inherited `"***"` secrets come only from destinations with inline secrets. A generic destination's redacted `url`, `secret` and header values all come from one uniquely matching running generic destination, matched by `url_env`, by `url`, or, when the URL is also redacted, by being the only inline-URL generic destination. An unresolved or ambiguous match returns 400, so `"***"` is never saved.
+**Secret merge:** If a secret field (e.g. `webhook_url`, `bot_token`, `routing_key`, `api_key`, `url`, `secret`) or a generic header value equals `"***"`, the server carries forward the real secret solely from `saved_index`, the destination's 0-based position in the saved list pinned by `revision`. Nothing is guessed by channel, region, URL or uniqueness. A client that reads `GET /v1/config/alerting`, edits the returned objects and sends them back in `PUT` keeps working because `GET` populates `saved_index` on every entry. New destinations omit `saved_index` and must provide literal secrets.
+
+- Each `saved_index` must be in range, have the same destination `type`, and be used at most once across the request. Omitting `saved_index` on a `"***"` secret, passing an out-of-range or mismatched index, or reusing one `saved_index` twice returns `400` naming the destination (`destination[i] (<type>)`) and telling the operator to enter the secret again.
+- A saved secret is never redirected to a new target: changing `chat_id` (Telegram), `events_url` (PagerDuty), `region` (OpsGenie) or `url` (Generic) while keeping a `"***"` secret or header returns `400` naming that destination. Only Slack's legacy `channel` field may change with a kept secret.
+- A destination may keep an existing `*_env` key (with `"***"` beside it) only when its `saved_index` points to the same unused saved destination and its type, variable name and `events_url`, `url`, `chat_id` or `region` are unchanged. A new, duplicated, repositioned-without-`saved_index` or retargeted `*_env` key returns `400` before any variable is read; set `*_env` keys in `alerting.yaml` on the controller host. Setting both a literal secret and its `*_env` key is rejected. Inherited `"***"` secrets come only from destinations with inline secrets.
+- `saved_index` is never written to `alerting.yaml` and is refused by startup, `prefixd --check` and reload if placed in a configuration file.
 
 **Validation rules:**
 - Slack/Discord/Teams: `webhook_url` required, max 1024 UTF-8 bytes, must be valid `https://` URL

@@ -1145,7 +1145,10 @@ impl Settings {
             correlation: Option<crate::correlation::webhook::AdapterKeys>,
         }
         if let Ok(probe) = crate::config::parse_yaml::<TaggedSections>(content) {
-            let alerting = probe.alerting.unwrap_or_default().unknown();
+            let alerting_keys = probe.alerting.unwrap_or_default();
+            let refused = alerting_keys.refused_api_keys("alerting.");
+            anyhow::ensure!(refused.is_empty(), "{}", refused.join("; "));
+            let alerting = alerting_keys.unknown();
             let correlation = probe.correlation.unwrap_or_default().unknown();
             unknown_keys.extend(alerting.into_iter().map(|key| format!("alerting.{key}")));
             unknown_keys.extend(
