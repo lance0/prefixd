@@ -804,6 +804,30 @@ pub struct BlackholeConfig {
     pub leased: bool,
     /// Owner lease length in seconds, 5..=3600 (rustbgpd ADR-0141).
     pub lease_seconds: u32,
+    /// Transit providers an Admin may select for one blackhole (ADR 029).
+    pub upstreams: Vec<UpstreamConfig>,
+}
+
+/// The name is in every row, answer and log line of a blackhole with this provider.
+const MAX_UPSTREAM_NAME_BYTES: usize = 64;
+
+/// One provider behind the operator's edge router (ADR 029).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamConfig {
+    pub name: String,
+    /// Internal large community (`global:local1:local2`) that the edge router
+    /// matches to pass the route to this provider.
+    pub marker: String,
+    /// Networks for which the provider agreed to accept blackholes.
+    pub prefixes: Vec<ipnet::IpNet>,
+    /// Speaker peers that carry the route to this provider.
+    pub edge_routers: Vec<std::net::IpAddr>,
+    /// Date of the last practice test per family; absent means never tested.
+    #[serde(default)]
+    pub tested_ipv4: Option<jiff::civil::Date>,
+    #[serde(default)]
+    pub tested_ipv6: Option<jiff::civil::Date>,
 }
 
 impl Default for BlackholeConfig {
@@ -820,6 +844,7 @@ impl Default for BlackholeConfig {
             detector_sources: Vec::new(),
             leased: false,
             lease_seconds: 60,
+            upstreams: Vec::new(),
         }
     }
 }
@@ -955,6 +980,129 @@ impl BlackholeConfig {
                 "enabled requires next_hop_ipv4 or next_hop_ipv6".into(),
             ));
         }
+        self.validate_upstreams(&large_communities)
+    }
+
+    /// Provider prefixes that overlap nothing in the inventory, so no victim can
+    /// use them. A warning: the inventory reloads without a restart, and the next
+    /// start must not fail on a customer removed since (ADR 029).
+    pub fn inventory_warnings(&self, inventory: &crate::config::Inventory) -> Vec<String> {
+        let overlaps = |prefix: &ipnet::IpNet| {
+            inventory.customers.iter().any(|customer| {
+                customer.prefixes.iter().any(|owned| {
+                    owned
+                        .parse::<ipnet::IpNet>()
+                        .is_ok_and(|owned| owned.contains(prefix) || prefix.contains(&owned))
+                }) || customer
+                    .services
+                    .iter()
+                    .flat_map(|service| &service.assets)
+                    .any(|asset| {
+                        asset
+                            .ip
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| prefix.contains(&ip))
+                    })
+            })
+        };
+        self.upstreams
+            .iter()
+            .flat_map(|upstream| upstream.prefixes.iter().map(move |prefix| (upstream, prefix)))
+            .filter(|(_, prefix)| !overlaps(prefix))
+            .map(|(upstream, prefix)| {
+                format!(
+                    "blackhole.upstreams: provider {}: prefix {prefix} overlaps no inventory prefix or asset",
+                    upstream.name
+                )
+            })
+            .collect()
+    }
+
+    /// Provider entries (ADR 029). Errors name a provider, never its marker.
+    /// The speaker lease check needs more than this section and is in
+    /// [`Settings::validate_for_load`].
+    fn validate_upstreams(&self, large_communities: &[[u32; 3]]) -> crate::error::Result<()> {
+        if self.upstreams.is_empty() {
+            return Ok(());
+        }
+        let refuse = |message: String| Err(blackhole_config_error(format!("upstreams{message}")));
+        if !(self.enabled && self.leased) {
+            return refuse(" requires blackhole.enabled and blackhole.leased".into());
+        }
+        let total = self.large_communities.len() + self.upstreams.len();
+        if total > MAX_BLACKHOLE_LARGE_COMMUNITIES {
+            return refuse(format!(
+                ": {} large_communities and {} provider markers are {total} entries; the maximum is {MAX_BLACKHOLE_LARGE_COMMUNITIES} together",
+                self.large_communities.len(),
+                self.upstreams.len()
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
+        let mut markers = std::collections::HashMap::new();
+        for (index, upstream) in self.upstreams.iter().enumerate() {
+            let name = upstream.name.as_str();
+            if name.is_empty()
+                || name.len() > MAX_UPSTREAM_NAME_BYTES
+                || name.trim() != name
+                || name.chars().any(char::is_control)
+            {
+                return refuse(format!(
+                    "[{index}].name must have 1 to {MAX_UPSTREAM_NAME_BYTES} bytes, without surrounding spaces or control characters"
+                ));
+            }
+            if !names.insert(name) {
+                return refuse(format!(" lists provider {name} twice"));
+            }
+            let Some(marker) = parse_community_parts::<u32, 3>(&upstream.marker) else {
+                return refuse(format!(
+                    ": provider {name}: marker must be global:local1:local2 with each part 0-4294967295"
+                ));
+            };
+            if large_communities.contains(&marker) {
+                return refuse(format!(
+                    ": provider {name}: marker is also in large_communities, so every blackhole would carry it"
+                ));
+            }
+            if let Some(other) = markers.insert(marker, name) {
+                return refuse(format!(
+                    ": providers {other} and {name} have the same marker"
+                ));
+            }
+            if upstream.prefixes.is_empty() || upstream.edge_routers.is_empty() {
+                return refuse(format!(
+                    ": provider {name} needs at least one entry in prefixes and in edge_routers"
+                ));
+            }
+            let mut prefixes = std::collections::HashSet::new();
+            for prefix in &upstream.prefixes {
+                if let Err(message) = crate::domain::refuse_ipv4_mapped(prefix) {
+                    return refuse(format!(": provider {name}: {message}"));
+                }
+                let network = prefix.trunc();
+                if *prefix != network {
+                    return refuse(format!(
+                        ": provider {name}: prefix {prefix} has host bits set; its network is {network}"
+                    ));
+                }
+                if !prefixes.insert(network) {
+                    return refuse(format!(": provider {name} lists prefix {prefix} twice"));
+                }
+            }
+            let mut routers = std::collections::HashSet::new();
+            for router in &upstream.edge_routers {
+                let canonical = router.to_canonical();
+                if *router != canonical {
+                    return refuse(format!(
+                        ": provider {name}: edge router {router} is an IPv4-mapped address; use {canonical}"
+                    ));
+                }
+                if !routers.insert(*router) {
+                    return refuse(format!(
+                        ": provider {name} lists edge router {router} twice"
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -1058,7 +1206,7 @@ fn blackhole_config_error(message: String) -> crate::error::PrefixdError {
 }
 
 /// Exactly `N` colon-separated decimal parts, each parsed as `T`.
-fn parse_community_parts<T: std::str::FromStr + Copy + Default, const N: usize>(
+pub(crate) fn parse_community_parts<T: std::str::FromStr + Copy + Default, const N: usize>(
     text: &str,
 ) -> Option<[T; N]> {
     let mut parts = [T::default(); N];
@@ -1251,6 +1399,14 @@ impl Settings {
         }
         if let Err(error) = self.guardrails.validate_for_backend(self.bgp.mode) {
             errors.push(error.to_string());
+        }
+        if !self.blackhole.upstreams.is_empty()
+            && !crate::config::configured_capabilities(self).blackhole_lease
+        {
+            errors.push(
+                "blackhole.upstreams requires the rustbgpd injection lease, which the configured speaker backend does not provide"
+                    .to_string(),
+            );
         }
         if self.quotas.max_active_prefix_per_customer == 0 {
             errors.push("quotas.max_active_prefix_per_customer must be nonzero".to_string());
@@ -1993,6 +2149,7 @@ observability:
                 "detector_sources": [],
                 "leased": false,
                 "lease_seconds": 60,
+                "upstreams": [],
             })
         );
         let settings = load_yaml(&format!("{MINIMAL_SETTINGS_YAML}{BLACKHOLE_YAML}")).unwrap();
@@ -2050,6 +2207,153 @@ observability:
         ] {
             let error = load_yaml(&yaml).unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn upstreams_load_with_dates_and_refuse_every_unusable_entry() {
+        const LEASED: &str = "  enabled: true\n  leased: true\n";
+        const UPSTREAMS: &str = "  upstreams:\n    - {name: transit-a, marker: '64500:900:1', prefixes: [203.0.113.0/24, '2001:db8:1::/48'], edge_routers: [198.51.100.9], tested_ipv4: 2026-12-20}\n    - {name: transit-b, marker: '64500:900:2', prefixes: [203.0.113.0/24], edge_routers: [198.51.100.9]}\n";
+        let valid = format!(
+            "{MINIMAL_SETTINGS_YAML}{}{UPSTREAMS}",
+            BLACKHOLE_YAML.replacen("  enabled: true\n", LEASED, 1)
+        );
+        let upstreams = load_yaml(&valid).unwrap().blackhole.upstreams;
+        assert_eq!(upstreams.len(), 2);
+        assert_eq!(
+            upstreams[0].tested_ipv4,
+            Some(jiff::civil::date(2026, 12, 20))
+        );
+        assert_eq!(upstreams[0].tested_ipv6, None);
+
+        // 64 bytes fit. A longer name is refused without repeating it.
+        let named = |name: &str| load_yaml(&valid.replacen("transit-a", name, 1));
+        assert_eq!(
+            named(&"é".repeat(32)).unwrap().blackhole.upstreams[0].name,
+            "é".repeat(32)
+        );
+        let error = named(&"x".repeat(65)).unwrap_err().to_string();
+        assert!(
+            error.contains("upstreams[0].name must have 1 to 64 bytes"),
+            "{error}"
+        );
+        assert!(!error.contains("xx"), "{error}");
+
+        // BLACKHOLE_YAML has one large community, so 31 providers fit and 32 do not.
+        let many = |count: usize| {
+            let entries: String = (0..count)
+                .map(|n| format!("    - {{name: p{n}, marker: '64500:901:{n}', prefixes: [203.0.113.0/24], edge_routers: [198.51.100.9]}}\n"))
+                .collect();
+            valid.replacen(UPSTREAMS, &format!("  upstreams:\n{entries}"), 1)
+        };
+        assert_eq!(load_yaml(&many(31)).unwrap().blackhole.upstreams.len(), 31);
+        let error = load_yaml(&many(32)).unwrap_err().to_string();
+        assert!(
+            error.contains("1 large_communities and 32 provider markers are 33 entries"),
+            "{error}"
+        );
+
+        for (from, to, expected) in [
+            (
+                "enabled: true",
+                "enabled: false",
+                "requires blackhole.enabled and blackhole.leased",
+            ),
+            (
+                "leased: true",
+                "leased: false",
+                "requires blackhole.enabled and blackhole.leased",
+            ),
+            ("name: transit-a", "name: ''", "upstreams[0].name"),
+            ("name: transit-a", "name: ' transit-a'", "upstreams[0].name"),
+            (
+                "name: transit-a",
+                "name: \"transit\\0a\"",
+                "upstreams[0].name",
+            ),
+            (
+                "name: transit-b",
+                "name: transit-a",
+                "lists provider transit-a twice",
+            ),
+            (
+                "64500:900:1",
+                "64500:900",
+                "provider transit-a: marker must be global:local1:local2",
+            ),
+            (
+                "64500:900:1",
+                "4294967296:900:1",
+                "provider transit-a: marker must be",
+            ),
+            // The same value in another spelling.
+            (
+                "64500:900:2",
+                "64500:0900:1",
+                "transit-a and transit-b have the same marker",
+            ),
+            (
+                "64500:900:2",
+                "64496:1:666",
+                "provider transit-b: marker is also in large_communities",
+            ),
+            (
+                "[203.0.113.0/24, '2001:db8:1::/48']",
+                "[]",
+                "provider transit-a needs at least one entry",
+            ),
+            (
+                "'2001:db8:1::/48'",
+                "203.0.113.7/24",
+                "provider transit-a: prefix 203.0.113.7/24 has host bits set; its network is 203.0.113.0/24",
+            ),
+            (
+                "203.0.113.0/24, '2001:db8:1::/48'",
+                "'2001:0db8:0001::/48', '2001:db8:1::/48'",
+                "provider transit-a lists prefix 2001:db8:1::/48 twice",
+            ),
+            (
+                "'2001:db8:1::/48'",
+                "'::ffff:203.0.113.0/120'",
+                "provider transit-a: destination ::ffff:203.0.113.0/120 is an IPv4-mapped",
+            ),
+            (
+                "'2001:db8:1::/48'",
+                "203.0.113.0/33",
+                "blackhole.upstreams[0].prefixes",
+            ),
+            (
+                "edge_routers: [198.51.100.9]",
+                "edge_routers: []",
+                "provider transit-a needs at least one entry",
+            ),
+            (
+                "edge_routers: [198.51.100.9]",
+                "edge_routers: [198.51.100.9, 198.51.100.9]",
+                "provider transit-a lists edge router",
+            ),
+            (
+                "edge_routers: [198.51.100.9]",
+                "edge_routers: ['::ffff:198.51.100.9']",
+                "provider transit-a: edge router ::ffff:198.51.100.9 is an IPv4-mapped address; use 198.51.100.9",
+            ),
+            (
+                ", edge_routers: [198.51.100.9], tested",
+                ", tested",
+                "missing field `edge_routers`",
+            ),
+            (
+                "tested_ipv4: 2026-12-20",
+                "tested_ipv4: 2026-13-20",
+                "tested_ipv4",
+            ),
+            ("tested_ipv4:", "tested:", "unknown field"),
+        ] {
+            assert!(valid.contains(from), "{from}");
+            let error = load_yaml(&valid.replacen(from, to, 1))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(expected), "{to}: {error}");
         }
     }
 

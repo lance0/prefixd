@@ -487,6 +487,9 @@ pub struct MitigationRow {
     pub rejection_reason: Option<String>,
     #[sqlx(json(nullable))]
     pub policy_decision: Option<StoredPolicyDecision>,
+    /// Parsed in [`Mitigation::from_row`], so an error names the row. A query
+    /// that omits the column fails; it never reads as a local blackhole.
+    pub upstreams: Option<serde_json::Value>,
     #[sqlx(try_from = "crate::time::NullableColumn")]
     pub acknowledged_at: Option<Timestamp>,
     pub acknowledged_by: Option<String>,
@@ -529,6 +532,9 @@ pub struct Mitigation {
     /// Immutable detector admission evidence. Manual and pre-032 rows have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_decision: Option<StoredPolicyDecision>,
+    /// Selected transit providers of a blackhole (ADR 029); `None` is local.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstreams: Option<super::UpstreamIntent>,
     /// Legacy column and response field: set only on `rejected` rows stored by
     /// 0.19 and earlier; current rows leave it null.
     pub rejection_reason: Option<String>,
@@ -590,6 +596,7 @@ impl Mitigation {
             escalated_from_id: None,
             reason: intent.reason,
             policy_decision: None,
+            upstreams: None,
             rejection_reason: None,
             acknowledged_at: None,
             acknowledged_by: None,
@@ -675,6 +682,16 @@ impl Mitigation {
         };
 
         let deferred_by = deferred_unban_from_row(&row)?;
+        let upstreams = row
+            .upstreams
+            .map(super::UpstreamIntent::from_stored)
+            .transpose()
+            .map_err(|error| {
+                PrefixdError::Internal(format!(
+                    "invalid upstreams for mitigation {}: {error}",
+                    row.mitigation_id
+                ))
+            })?;
         Ok(Self {
             mitigation_id: row.mitigation_id,
             scope_hash: row.scope_hash,
@@ -696,6 +713,7 @@ impl Mitigation {
             escalated_from_id: row.escalated_from_id,
             reason: row.reason.unwrap_or_default(),
             policy_decision: row.policy_decision,
+            upstreams,
             rejection_reason: row.rejection_reason,
             acknowledged_at: row.acknowledged_at,
             acknowledged_by: row.acknowledged_by,

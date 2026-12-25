@@ -66,6 +66,7 @@ fn make_mitigation(i: usize) -> Mitigation {
         acknowledged_by: None,
         signal_group_id: None,
         policy_decision: None,
+        upstreams: None,
         unban_hold_requested_until: None,
         deferred_by: None,
         origin_mode: None,
