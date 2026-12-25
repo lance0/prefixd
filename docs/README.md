@@ -79,6 +79,7 @@ Follow a procedure for a specific task.
 | [Grafana and monitoring](how-to/grafana.md) | Set up dashboards and investigate operational metrics. |
 | [Alerting](how-to/alerting.md) | Send mitigation alerts to chat, paging or a webhook, and test delivery. |
 | [Juniper](how-to/juniper.md) | Set up a Juniper router and prefixd, block one test address, and take it out again. |
+| [Is my rule working?](how-to/is-my-rule-working.md) | Check a live rule on Junos or IOS XR and in customer traffic, and read what each result means. |
 | Router test sheets: [Junos](how-to/router-test-junos.md), [IOS XR](how-to/router-test-ios-xr.md), [FRR](how-to/router-test-frr.md) | Test one discard, withdrawal and refusal. [Packet pair and blank result form](how-to/router-test.md). |
 | [FRR lab overlay](how-to/frr-lab.md) | Add one FRR peer to the Compose stack and watch a FlowSpec rule arrive and leave. |
 | [FastNetMon](how-to/detectors/fastnetmon.md) | Connect the notify script and monitor Community with a [heartbeat timer](how-to/detectors/fastnetmon.md#community-heartbeats). |
