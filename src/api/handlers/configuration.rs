@@ -746,8 +746,8 @@ pub async fn update_playbooks(
 
 #[derive(Serialize, ToSchema)]
 pub struct ConfigAlertingResponse {
-    /// Destinations with secret values replaced by `***`
-    #[schema(value_type = Vec<crate::alerting::DestinationConfig>)]
+    /// Destinations with secret values replaced by `***` and each entry's 0-based `saved_index`
+    #[schema(value_type = Vec<crate::alerting::ApiAlertDestination>)]
     destinations: Vec<serde_json::Value>,
     events: Vec<crate::alerting::AlertEventType>,
     /// Opaque revision the next PUT must send back
@@ -772,8 +772,12 @@ pub async fn get_alerting_config(
 
     let alerting = state.alerting.read().await;
     let config = alerting.value.config();
-    let destinations: Vec<serde_json::Value> =
-        config.destinations.iter().map(|d| d.redacted()).collect();
+    let destinations: Vec<serde_json::Value> = config
+        .destinations
+        .iter()
+        .enumerate()
+        .map(|(index, d)| d.redacted_at(index))
+        .collect();
     let events = config.events.clone();
     let revision = alerting.revision.clone();
 
@@ -790,7 +794,7 @@ pub struct UpdateAlertingRequest {
     #[schema(required = true)]
     pub revision: String,
     #[serde(default)]
-    pub destinations: Vec<crate::alerting::DestinationConfig>,
+    pub destinations: Vec<crate::alerting::ApiAlertDestination>,
     #[serde(default)]
     pub events: Vec<crate::alerting::AlertEventType>,
 }
@@ -836,15 +840,21 @@ pub async fn update_alerting_config(
         tracing::warn!(target: "prefixd::api::handlers", "invalid alerting config payload");
         StatusCode::BAD_REQUEST
     };
-    let (revision, mut new_config) = match body {
+    let (revision, sources, mut new_config) = match body {
         Ok(Json(AlertingUpdate::Valid(request))) => {
             if request.revision.is_empty() {
                 return Ok(revision_required());
             }
+            let (sources, destinations): (Vec<_>, Vec<_>) = request
+                .destinations
+                .into_iter()
+                .map(|entry| (entry.saved_index, entry.destination))
+                .unzip();
             (
                 request.revision,
+                sources,
                 crate::alerting::AlertingConfig {
-                    destinations: request.destinations,
+                    destinations,
                     events: request.events,
                 },
             )
@@ -875,7 +885,7 @@ pub async fn update_alerting_config(
         return Ok(config_revision_refused("alerting", error));
     }
     let current_config = alerting_guard.value.config().clone();
-    let merge_errors = new_config.merge_secrets(&current_config);
+    let merge_errors = new_config.merge_secrets(&current_config, &sources);
     if !merge_errors.is_empty() {
         return Ok(validation_failed(merge_errors));
     }
@@ -924,7 +934,8 @@ pub async fn update_alerting_config(
     let destinations: Vec<serde_json::Value> = new_config
         .destinations
         .iter()
-        .map(|d| d.redacted())
+        .enumerate()
+        .map(|(index, d)| d.redacted_at(index))
         .collect();
 
     Ok(Json(ConfigAlertingResponse {

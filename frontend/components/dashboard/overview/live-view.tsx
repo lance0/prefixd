@@ -70,8 +70,8 @@ const AttackCard = memo(function AttackCard({ attack, rule, rulesAreKnown, isRul
       <div className="flex items-center gap-2 px-3.5 pt-3 @max-3xs:flex-wrap">
         <span aria-hidden="true" className="size-2 shrink-0 rounded-[3px]" style={{ background: color }} />
         {/* The whole card opens the details. */}
-        <button type="button" data-item={id} aria-current={isSelected || undefined} onClick={() => onSelect(id)} className="outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-ring"><Address>{attack.address}</Address></button>
-        <span className="ml-auto truncate text-xs text-muted-foreground @max-3xs:ml-4">{vectorName(attack.vector)}</span>
+        <button type="button" data-item={id} aria-current={isSelected || undefined} onClick={() => onSelect(id)} title={attack.address} className="min-w-0 truncate text-left outline-none after:absolute after:inset-0 after:rounded-xl focus-visible:after:ring-2 focus-visible:after:ring-ring"><Address>{attack.address}</Address></button>
+        <span className="ml-auto shrink-[99] truncate text-xs text-muted-foreground @max-3xs:ml-4">{vectorName(attack.vector)}</span>
       </div>
       <div className="flex min-h-12 items-center justify-between gap-x-4 px-3.5 @max-3xs:flex-wrap">
         <p className="shrink-0 text-xl font-semibold tracking-tight">
@@ -184,7 +184,7 @@ const LaneLine = memo(function LaneLine({ lane: { shown, rows }, start, end, isS
   return (
     <li onClick={() => onSelect(shown.id)} className={cn("grid cursor-pointer grid-cols-[1fr_auto] items-center gap-x-6 gap-y-2 border-t px-2 py-2.5 hover:bg-foreground/3 @max-3xs:grid-cols-1 @2xl:h-13 @2xl:py-0", GRID, isSelected && "bg-foreground/5")}>
       <div className="min-w-0">
-        <span className="flex items-center gap-2"><StatusDot tone={shown.tone} /><button type="button" data-item={shown.id} aria-current={isSelected || undefined} className="rounded-sm"><Address className={isLive ? "" : "font-normal text-muted-foreground"}>{shown.address}</Address></button></span>
+        <span className="flex items-center gap-2"><StatusDot tone={shown.tone} /><button type="button" data-item={shown.id} aria-current={isSelected || undefined} title={shown.address} className="min-w-0 truncate rounded-sm text-left"><Address className={isLive ? "" : "font-normal text-muted-foreground"}>{shown.address}</Address></button></span>
         <span className="block truncate pl-4 text-xs text-muted-foreground">{actionWords(shown.mitigation)} {matchWords(shown.mitigation)}</span>
       </div>
       <LaneBars rows={rows} start={start} end={end} className="@max-2xl:order-last @max-2xl:col-span-full @max-2xl:h-4" />

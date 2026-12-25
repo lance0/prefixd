@@ -746,7 +746,7 @@ timers:
   min_ttl_seconds: 30
   max_ttl_seconds: 1800
   
-  # Reconciliation loop interval
+  # Reconciliation loop interval (minimum: 1)
   reconciliation_interval_seconds: 30
 
   # Default detector-unban hold (ADR 036), restart-only; 0 is off
@@ -779,6 +779,9 @@ new FlowSpec rules and operator extensions. Automatic renewal checks the minimum
 against the chosen playbook TTL, not against the time left to the automatic stop,
 so the final automatic grant can be shorter than `min_ttl_seconds` when the stop
 is closer. New rules and operator extensions still require the minimum.
+
+`timers.reconciliation_interval_seconds` must be at least `1` (default `30`).
+`0` is refused at startup, on reload and by `prefixd --check`.
 
 `unban_hold_seconds` keeps a detector ban installed for at least that long
 after the latest ban. An unban inside the hold does not withdraw the rule; the
