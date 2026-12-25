@@ -1,5 +1,48 @@
 # Upgrade Guide
 
+## Export evidence after 0.31
+
+Upgrade `prefixdctl`, the dashboard and the controller together. There is no
+fallback for older controllers:
+
+- Newer `prefixdctl status` treats `speaker.*_exports` entries without
+  `retained` as unreadable and omits per-prefix `unexported` detail lines
+  under `*_export_unexported` (the top-level health status and reason still
+  display).
+- The newer dashboard requires `retained: false` before a listed health entry
+  gives the current `"Not exported to any peer."` label, so it hides that label
+  against an older controller. A rule's own page can still show it from the
+  rule's own export evidence when that evidence is `observed` and not
+  `historical`; both controllers report that.
+- Older clients ignore `retained` and treat retained warnings as current export
+  failures.
+
+Update other health clients to check `retained` on each `unexported` entry and
+`historical` on each export summary. An entry is `retained: true` when its own
+read failed, its ownership tenure ended, the candidate inventory failed in this
+tenure, or one of its listed Established peers changed state or restarted; a
+retained warning is not a current export failure. `observed_at` now dates
+successful reads only and stays historical across ownership loss until a read
+succeeds in the new tenure. Blackhole read failures degrade health with
+`blackhole_export_error` even after a committed read.
+
+Reload the [alert rules](grafana.md#export-alerts) and route
+`PrefixdBlackholeExportUnknown` alongside `PrefixdBlackholeNotExported`.
+The new warning fires after 1 minute of read errors on the active controller
+and clears as soon as Prometheus evaluates a clean sample. The five-minute
+warning now aggregates by `(job, fence_domain, reason)` using the peak count
+over the last 2 minutes and drops the `instance` label. This bridges a failed
+pass and a failover inside one `fence_domain`, while delaying clearing until
+2 minutes after the last positive sample (including after a standby step-down).
+A cleared warning alone does not prove recovery.
+
+An isolated export read failure does not open an operations incident or
+interrupt a recovery hold. The evaluator uses peer-session reads and the
+reconciliation result, not the [health detail](../reference/api.md#health-detail-authenticated)
+status. A separate failure of either input still follows its usual thresholds.
+The recovery hold remains two reconciliation intervals or 60 seconds,
+whichever is longer.
+
 ## Upgrade checklist
 
 ### Every install
@@ -730,6 +773,21 @@ current `revision`) instead of guessing by channel, region, URL or uniqueness.
   API-only field; it is never written to `alerting.yaml` and is refused by
   startup, `prefixd --check` and reload if added to `alerting.yaml` or inline
   `alerting` in `prefixd.yaml`.
+
+## Rate limit burst minimum
+
+`http.rate_limit.burst` must now be at least `1`. Previously `burst: 0` passed
+startup and `prefixd --check`, leaving every rate-limited route returning `429`
+indefinitely while liveness and readiness probes stayed healthy. Any
+`prefixd.yaml` that sets `http.rate_limit.burst: 0` now fails startup and
+`prefixd --check` with an error naming `http.rate_limit.burst`; raise `burst`
+to at least `1` (default `500`) before upgrading.
+
+## Password length in `prefixdctl`
+
+`prefixdctl operators create` now refuses a password shorter than 8 or longer
+than 256 bytes, as the API does. A script that creates accounts with a shorter
+one exits with code 1. Existing accounts keep signing in.
 
 ## PostgreSQL 16 to 18
 

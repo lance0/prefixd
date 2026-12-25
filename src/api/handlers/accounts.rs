@@ -17,7 +17,9 @@ use crate::AppState;
 use crate::api::auth::AuthPrincipal;
 use crate::auth::Repeatable;
 use crate::db::NotificationPreferences;
-use crate::domain::{AccessWriter, SecretString, is_valid_username};
+use crate::domain::{
+    AccessWriter, MAX_PASSWORD_LEN, SecretString, is_valid_password, is_valid_username,
+};
 use crate::error::{ForbiddenCause, PrefixdError, UnauthorizedCause};
 
 const LOGIN_MAX_ATTEMPTS: u32 = 5;
@@ -86,8 +88,6 @@ fn record_login_attempt(
 fn clear_login_attempts(key: &str) {
     login_attempts().remove(key);
 }
-
-const MAX_PASSWORD_LEN: usize = 256;
 
 /// A failed write that creates lasting access: `401` when the session ended
 /// first, `409` for a username already in use, and a sanitized `500` otherwise.
@@ -421,9 +421,7 @@ pub async fn create_operator(
     }
 
     // Validate password length
-    if req.password.expose_secret().len() < 8
-        || req.password.expose_secret().len() > MAX_PASSWORD_LEN
-    {
+    if !is_valid_password(req.password.expose_secret()) {
         return Err(AppError(PrefixdError::InvalidRequest(
             "invalid password length".into(),
         )));
@@ -563,9 +561,7 @@ pub async fn change_password(
     }
 
     // Validate password length
-    if req.new_password.expose_secret().len() < 8
-        || req.new_password.expose_secret().len() > MAX_PASSWORD_LEN
-    {
+    if !is_valid_password(req.new_password.expose_secret()) {
         return Err(AppError(PrefixdError::InvalidRequest(
             "invalid password length".into(),
         )));

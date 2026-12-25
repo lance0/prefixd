@@ -1375,3 +1375,40 @@ fn check_and_startup_apply_open_attack_age_only_to_reachable_steps() {
         }
     }
 }
+
+#[test]
+fn rate_limit_burst_zero_is_refused_at_check_and_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let zero_burst = SHIPPED.replace("burst: 500", "burst: 0");
+    assert_ne!(zero_burst, SHIPPED, "fixture must contain burst: 500");
+    write_directory(dir.path(), &zero_burst);
+
+    let output = check(dir.path());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "prefixd --check must refuse http.rate_limit.burst: 0: {stderr}"
+    );
+    assert!(
+        stderr.contains("http.rate_limit.burst"),
+        "stderr must name http.rate_limit.burst: {stderr}"
+    );
+
+    let load_err = prefixd::config::AppConfig::load(dir.path())
+        .expect_err("startup load must refuse http.rate_limit.burst: 0")
+        .to_string();
+    assert!(
+        load_err.contains("http.rate_limit.burst"),
+        "load error must name http.rate_limit.burst: {load_err}"
+    );
+
+    // Control: burst: 1 passes validation.
+    let one_burst = SHIPPED.replace("burst: 500", "burst: 1");
+    write_directory(dir.path(), &one_burst);
+    let ok = check(dir.path());
+    assert!(
+        ok.status.success(),
+        "burst: 1 should pass --check: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+}

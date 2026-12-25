@@ -345,4 +345,23 @@ describe("alerting panel saved_index and secret re-entry", () => {
     expect(body.destinations[0]).not.toHaveProperty("saved_index")
     expect(body.destinations[1]).not.toHaveProperty("saved_index")
   })
+
+  it("asks for the newer version, not for secrets, while another save blocks this draft", async () => {
+    let answer = { destinations: twoSlacks, events: [], revision: "rev-1" }
+    controller.route("GET", "/v1/config/alerting", () => json(answer))
+    const app = renderApp(<AlertingConfigPanel />)
+
+    fireEvent.click((await editCommonNews()).getByRole("checkbox", { name: /mitigation\.created/ }))
+    answer = { ...answer, revision: "rev-2" }
+    await act(async () => {
+      await app.mutate()("alerting-config")
+    })
+
+    expect(await screen.findByText("Review the newer version")).toBeVisible()
+    expect(screen.queryByText("Enter secret again")).toBeNull()
+    expect(screen.getByRole("button", { name: /Save all/ })).toBeDisabled()
+
+    await editDestination("slack-1")
+    expect(screen.getByLabelText("Webhook URL")).not.toHaveAccessibleDescription(/enter this secret again/)
+  })
 })

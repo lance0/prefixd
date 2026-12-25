@@ -1211,6 +1211,9 @@ impl Settings {
         if let Err(error) = self.http.validate_auth_transport() {
             errors.push(error.to_string());
         }
+        if self.http.rate_limit.burst == 0 {
+            errors.push("http.rate_limit.burst must be nonzero".to_string());
+        }
         if let Err(error) = self.blackhole.validate() {
             errors.push(error.to_string());
         }

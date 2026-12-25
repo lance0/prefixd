@@ -281,7 +281,7 @@ export function AlertingConfigPanel({ header = plain, onDirtyChange }: AlertingC
     key: dest._id,
     dest: stripDraftId(dest),
     isDraft: draft !== null && (dest._saved === undefined ? "new" : isChanged(dest) ? "changed" : null),
-    needsSecret: draft !== null && dest._source === undefined && dest._saved !== undefined && hasKeptSecret(dest),
+    needsSecret: draft !== null && !doc.saveBlocked && dest._source === undefined && dest._saved !== undefined && hasKeptSecret(dest),
     result: dest._source === undefined ? undefined : testResults?.find(({ index }) => index === dest._source),
   }))
 
@@ -362,6 +362,7 @@ export function AlertingConfigPanel({ header = plain, onDirtyChange }: AlertingC
         index={index}
         itemId={id}
         saving={busy}
+        isOutdated={doc.saveBlocked}
         common={events}
         errorOf={(field) => byField.get(field)?.replace(/^destination\[\d+\] \([a-z]+\): /, "")}
         errors={rest.length > 0 ? <Refused errors={rest} /> : null}

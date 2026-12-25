@@ -720,7 +720,27 @@ impl IncidentEvaluator {
         }
     }
 
+    #[cfg(test)]
+    pub(super) async fn step(
+        &mut self,
+        state: &AppState,
+        turn: &Turn,
+        stop: &watch::Receiver<bool>,
+    ) -> crate::error::Result<bool> {
+        self.step_inner(state, turn, stop).await
+    }
+
+    #[cfg(not(test))]
     async fn step(
+        &mut self,
+        state: &AppState,
+        turn: &Turn,
+        stop: &watch::Receiver<bool>,
+    ) -> crate::error::Result<bool> {
+        self.step_inner(state, turn, stop).await
+    }
+
+    async fn step_inner(
         &mut self,
         state: &AppState,
         turn: &Turn,
@@ -1198,7 +1218,7 @@ pub async fn run_withdrawal_observer(state: Arc<AppState>) {
 mod detector_incident_tests;
 
 #[cfg(test)]
-mod incident_evaluator_tests {
+pub(super) mod incident_evaluator_tests {
     use super::*;
     use crate::db::RepositoryTrait;
     use crate::db::postgres_server::EVENT_WAIT;
@@ -1534,7 +1554,7 @@ mod incident_evaluator_tests {
         }
     }
 
-    pub(super) fn set_snapshot(state: &AppState, turn: &Turn, value: Snapshot) {
+    pub(in crate::scheduler) fn set_snapshot(state: &AppState, turn: &Turn, value: Snapshot) {
         publish(state, turn, |snapshot, _| {
             *snapshot = Snapshot {
                 epoch: snapshot.epoch,
@@ -1780,7 +1800,7 @@ mod incident_evaluator_tests {
         );
     }
 
-    pub(super) fn speaker_degraded(state: &AppState) -> Snapshot {
+    pub(in crate::scheduler) fn speaker_degraded(state: &AppState) -> Snapshot {
         Snapshot {
             speaker: Some(SpeakerSample::Observed(Stream {
                 failure_start: Instant::now() - Duration::from_secs(120),

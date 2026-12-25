@@ -625,7 +625,7 @@ impl AppState {
     /// parse failure is a warning, never a refusal, and never quotes the file,
     /// which holds secrets.
     pub(crate) fn next_start_limits(&self) -> std::result::Result<Settings, String> {
-        const WARNING: &str = "prefixd.yaml could not be read or parsed; playbook limits after the next restart were not checked";
+        const WARNING: &str = "prefixd.yaml could not be read or parsed; next-start limits and ingest authorization were not checked";
         let content = crate::config::read_required(&self.config_dir.join("prefixd.yaml"))
             .map_err(|_| WARNING.to_string())?;
         let (settings, _) = Settings::from_yaml(&content).map_err(|_| WARNING.to_string())?;

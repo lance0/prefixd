@@ -21,7 +21,7 @@ Fixes #(issue number)
 - [ ] I have added tests that prove my fix/feature works
 - [ ] All new and existing tests pass (`cargo test --features test-utils`)
 - [ ] I have updated documentation as needed
-- [ ] I have updated CHANGELOG.md (for user-facing changes)
+- [ ] I have added a changelog fragment under `changelog.d/` (for user-facing changes)
 
 ## Testing
 

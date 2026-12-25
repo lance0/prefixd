@@ -85,11 +85,13 @@ interface DestinationFieldProps {
   spec: FieldSpec
   dest: DraftDestination
   error?: string
+  /** Someone saved newer alerts, so this draft cannot be saved. */
+  isOutdated: boolean
   onChange: (value: string) => void
 }
 
 /** A saved secret is never here, so its field is empty and says what is known about it. */
-function DestinationField({ spec: { field, label, example, help, isOptional }, dest, error, onChange }: DestinationFieldProps) {
+function DestinationField({ spec: { field, label, example, help, isOptional }, dest, error, isOutdated, onChange }: DestinationFieldProps) {
   const id = useId()
   // SAFETY: the fields of the list above are texts.
   const value = (dest[field] as string | undefined) ?? ""
@@ -123,8 +125,9 @@ function DestinationField({ spec: { field, label, example, help, isOptional }, d
     )
   }
 
-  const state = lostKept
-    ? isOptional
+  const state = lostKept && isOutdated
+    ? "The saved alerts changed. Load the newer version; this draft cannot be saved."
+    : lostKept ? isOptional
       ? "Saved alerts changed; enter a new secret or remove it before saving."
       : "Saved alerts changed; enter this secret again before saving."
     : isKept
@@ -160,6 +163,7 @@ interface DestinationFormProps {
   index: number
   itemId: string
   saving: boolean
+  isOutdated: boolean
   /** What those get that did not choose. */
   common: string[]
   errorOf: (field: string) => string | undefined
@@ -170,7 +174,7 @@ interface DestinationFormProps {
 }
 
 /** One destination as a form, in the place of its row. */
-export function DestinationForm({ dest, index, itemId, saving, common, errorOf, errors, onChange, onDone }: DestinationFormProps) {
+export function DestinationForm({ dest, index, itemId, saving, isOutdated, common, errorOf, errors, onChange, onDone }: DestinationFormProps) {
   const id = useId()
   const form = useRef<HTMLElement>(null)
   const own = dest.events ?? []
@@ -187,7 +191,7 @@ export function DestinationForm({ dest, index, itemId, saving, common, errorOf, 
     <section ref={form} tabIndex={-1} data-item={itemId} aria-label={`Edit ${destLabel(dest)} destination ${index + 1}`} className="@container scroll-mt-32 border-t bg-foreground/3 px-4 pt-4 pb-4 outline-none">
       <fieldset disabled={saving} className="min-w-0 space-y-4">
         <div className="grid gap-x-4 gap-y-3.5 @xl:grid-cols-2">
-          {(FIELDS[dest.type] ?? []).map((spec) => <DestinationField key={spec.field} spec={spec} dest={dest} error={errorOf(spec.field)} onChange={(value) => onChange({ ...dest, [spec.field]: value })} />)}
+          {(FIELDS[dest.type] ?? []).map((spec) => <DestinationField key={spec.field} spec={spec} dest={dest} error={errorOf(spec.field)} isOutdated={isOutdated} onChange={(value) => onChange({ ...dest, [spec.field]: value })} />)}
         </div>
         {dest.headers && Object.keys(dest.headers).length > 0 ? (
           <p className={dest._source === undefined && Object.values(dest.headers).some((v) => v === "***") ? "text-destructive" : "text-muted-foreground"}>

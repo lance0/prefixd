@@ -10,4 +10,4 @@
   target-change checks preserved; only Slack's legacy `channel` may change with
   a kept secret). The dashboard sends `saved_index` back and marks cards that
   need secret re-entry when saved alerts change under an open draft. See
-  [alerting configuration](docs/reference/api.md#update-alerting-config).
+  [alerting configuration](../docs/reference/api.md#update-alerting-config).
