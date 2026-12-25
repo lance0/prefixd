@@ -1680,4 +1680,103 @@ mod tests {
             assert!(!state.playbooks.read().await.playbooks.is_empty());
         }
     }
+
+    /// The alert test route reports a redirect as a failed destination,
+    /// counts it in the metric and logs it, without following the Location or
+    /// leaking a secret from the configured URL or the Location header.
+    #[tokio::test]
+    async fn test_alert_route_reports_redirects_without_following_or_leaking() {
+        use crate::alerting::{ALERTS_SENT, AlertingConfig, DestinationConfig};
+        use crate::test_support::{CapturedLogs, capture};
+        use axum::response::IntoResponse;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        const SECRET: &str = "seed-alert-route-secret";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let starts = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let seconds = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let server_base = base.clone();
+        let server_starts = Arc::clone(&starts);
+        let server_seconds = Arc::clone(&seconds);
+        let task = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                let base = server_base.clone();
+                let starts = Arc::clone(&server_starts);
+                let seconds = Arc::clone(&server_seconds);
+                async move {
+                    if uri.path().ends_with("/second") {
+                        seconds.lock().await.push(uri.to_string());
+                        return StatusCode::OK.into_response();
+                    }
+                    starts.lock().await.push(uri.to_string());
+                    let mut response = axum::response::Response::new(axum::body::Body::empty());
+                    *response.status_mut() = StatusCode::MOVED_PERMANENTLY;
+                    response.headers_mut().insert(
+                        axum::http::header::LOCATION,
+                        format!("{base}/second?location_secret={SECRET}")
+                            .parse()
+                            .unwrap(),
+                    );
+                    response
+                }
+            });
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let start_url = format!("{base}/{SECRET}");
+        let mut settings = test_settings();
+        settings.alerting = AlertingConfig {
+            destinations: vec![DestinationConfig::Generic {
+                url: start_url.clone(),
+                url_env: None,
+                secret: Some(SECRET.into()),
+                secret_env: None,
+                headers: HashMap::new(),
+                events: vec![],
+                operations: false,
+            }],
+            events: vec![],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::new(
+            settings,
+            Inventory::new(vec![]),
+            Playbooks { playbooks: vec![] },
+            Arc::new(MockRepository::new()),
+            Arc::new(MockAnnouncer::new()),
+            dir.path().to_path_buf(),
+        )
+        .unwrap();
+        let logs = CapturedLogs::default();
+        let guard = capture(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        let before = ALERTS_SENT.with_label_values(&["generic", "error"]).get();
+        let (status, body) = finish(test_alerting(State(state.clone()), admin())).await;
+        drop(guard);
+        let after = ALERTS_SENT.with_label_values(&["generic", "error"]).get();
+
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["results"][0]["status"], "error", "{body}");
+        let error = body["results"][0]["error"].as_str().unwrap();
+        assert_eq!(
+            error,
+            "webhook answered with a redirect (HTTP 301); configure the final URL for this destination"
+        );
+        for leaked in [SECRET, start_url.as_str(), "location_secret", "/second"] {
+            assert!(!error.contains(leaked), "{leaked}: {error}");
+            assert!(!body.to_string().contains(leaked), "{leaked}: {body}");
+            assert!(!logs.text().contains(leaked), "{leaked}: {}", logs.text());
+        }
+        assert!(after > before, "the error metric did not rise");
+        assert_eq!(starts.lock().await.len(), 1, "the redirect was retried");
+        assert!(seconds.lock().await.is_empty(), "the redirect was followed");
+        task.abort();
+        let _ = task.await;
+    }
 }

@@ -4,6 +4,8 @@ mod generic;
 mod not_owned;
 mod opsgenie;
 mod pagerduty;
+#[cfg(test)]
+mod redirect_text_tests;
 mod slack;
 mod teams;
 mod telegram;
@@ -494,8 +496,15 @@ impl Failure {
 /// A non-success HTTP status. Only 5xx and 429 may succeed on another attempt;
 /// any other rejection is deterministic. Never read or echo an untrusted
 /// platform error body: it may contain credentials, signed URLs, terminal
-/// controls, or arbitrarily large content.
+/// controls, or arbitrarily large content. A redirect is never followed and
+/// its error names neither the configured URL nor the Location header.
 fn platform_failure(platform: &str, status: reqwest::StatusCode) -> Failure {
+    if status.is_redirection() {
+        return Failure::permanent(format!(
+            "{platform} answered with a redirect (HTTP {}); configure the final URL for this destination",
+            status.as_u16()
+        ));
+    }
     Failure {
         error: format!(
             "{platform} returned HTTP {} (response body omitted)",
@@ -503,6 +512,11 @@ fn platform_failure(platform: &str, status: reqwest::StatusCode) -> Failure {
         ),
         retry: status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS,
     }
+}
+
+/// Cut text to at most `limit` UTF-8 bytes without splitting a character.
+fn clip_to_limit(text: &str, limit: usize) -> &str {
+    &text[..text.floor_char_boundary(limit)]
 }
 
 /// A request that never produced a response, which another attempt may fix.
@@ -1870,6 +1884,8 @@ pub struct AlertingService {
     not_owned: Arc<Mutex<not_owned::WarningWindow>>,
     #[cfg(test)]
     opsgenie_base: Option<String>,
+    #[cfg(test)]
+    telegram_base: Option<String>,
     /// Every alert passed to `notify`, in call order.
     #[cfg(test)]
     pub(crate) notified: Mutex<Vec<Alert>>,
@@ -1907,6 +1923,7 @@ impl AlertingService {
         not_owned: Arc<Mutex<not_owned::WarningWindow>>,
     ) -> Arc<Self> {
         let http_client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(10))
             .build()
             .ok();
@@ -1931,6 +1948,8 @@ impl AlertingService {
             not_owned,
             #[cfg(test)]
             opsgenie_base: None,
+            #[cfg(test)]
+            telegram_base: None,
             #[cfg(test)]
             notified: Mutex::default(),
         })
@@ -2246,6 +2265,10 @@ impl AlertingService {
             } => {
                 let bot_token =
                     resolve_secret(bot_token, bot_token_env).map_err(Failure::permanent)?;
+                #[cfg(test)]
+                if let Some(base) = &self.telegram_base {
+                    return telegram::send_to(client, base, chat_id, alert).await;
+                }
                 telegram::send(client, &bot_token, chat_id, alert).await
             }
             DestinationConfig::Pagerduty {
@@ -2294,13 +2317,18 @@ impl Default for AlertingService {
     fn default() -> Self {
         Self {
             config: AlertingConfig::default(),
-            http_client: reqwest::Client::builder().build().ok(),
+            http_client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .ok(),
             destination_in_flight: destination_limits(0),
             targets: Vec::new(),
             orders: Arc::default(),
             not_owned: Arc::default(),
             #[cfg(test)]
             opsgenie_base: None,
+            #[cfg(test)]
+            telegram_base: None,
             #[cfg(test)]
             notified: Mutex::default(),
         }
@@ -2313,7 +2341,7 @@ fn is_resolve_alert(alert: &Alert) -> bool {
 
 // Detector sources have the largest input budget. Escape only at the renderer.
 fn actor_name(name: &str) -> String {
-    let mut text = name[..name.floor_char_boundary(crate::domain::MAX_STRING_LEN)].to_owned();
+    let mut text = clip_to_limit(name, crate::domain::MAX_STRING_LEN).to_owned();
     text.retain(|ch| !ch.is_control());
     text
 }
