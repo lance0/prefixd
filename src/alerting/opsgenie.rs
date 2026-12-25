@@ -493,14 +493,28 @@ mod tests {
     #[tokio::test]
     async fn pending_request_times_out_without_attempting_close() {
         let (base, calls, server) = mock(vec![accepted("pending")]).await;
-        let failure = send_to(
-            &reqwest::Client::new(),
-            "secret",
-            &base,
-            &Alert::test_alert(),
-        )
-        .await
-        .unwrap_err();
+        let client = reqwest::Client::new();
+        let alert = Alert::test_alert();
+        let started = tokio::time::Instant::now();
+        let mut sent = std::pin::pin!(send_to(&client, "secret", &base, &alert));
+        let polled = async {
+            while !calls
+                .lock()
+                .await
+                .iter()
+                .any(|(path, _)| path.contains("/requests/"))
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut sent => panic!("finished without a status poll"),
+            () = polled => (),
+        }
+        // Only the confirmation is left, so a paused clock runs to its deadline.
+        tokio::time::pause();
+        let failure = sent.await.unwrap_err();
+        assert_eq!(started.elapsed().as_secs(), 10);
         assert_eq!(failure.error, "opsgenie create confirmation timed out");
         assert!(failure.retry);
         assert!(
