@@ -365,7 +365,14 @@ fn mounted(service: &Value, source: &str, target: &str) -> bool {
 fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static str> {
     let ctrl = format!("prefixd-{}", p.profile);
     let services = config["services"].as_object().ok_or(LAYOUT)?;
-    let expected = [
+    // Up to 0.31.0, GoBGP itself owned the network that it shares with the
+    // controller; later releases run a service for it.
+    let owner = if p.profile == "gobgp" && services.contains_key("gobgp-net") {
+        "gobgp-net"
+    } else {
+        p.profile
+    };
+    let mut expected = vec![
         ctrl.as_str(),
         p.profile,
         "init",
@@ -375,6 +382,9 @@ fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static 
         "prometheus",
         "grafana",
     ];
+    if owner != p.profile {
+        expected.push(owner);
+    }
     project_name(config)?;
     if services.len() != expected.len() || expected.iter().any(|s| !services.contains_key(*s)) {
         return Err(LAYOUT);
@@ -428,8 +438,9 @@ fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static 
         return Err(LAYOUT);
     }
     if p.profile == "gobgp" {
-        if controller["network_mode"] != "service:gobgp"
-            || speaker["networks"]["default"]["aliases"][0] != "prefixd"
+        if controller["network_mode"] != format!("service:{owner}")
+            || services[owner]["networks"]["default"]["aliases"][0] != "prefixd"
+            || (owner != p.profile && speaker["network_mode"] != controller["network_mode"])
         {
             return Err(LAYOUT);
         }
@@ -1087,6 +1098,27 @@ mod tests {
             );
             validate(&config, &p, env!("CARGO_PKG_VERSION")).unwrap();
             let ctrl = format!("prefixd-{profile}");
+            if profile == "gobgp" {
+                let refused = |change: &dyn Fn(&mut Value)| {
+                    let mut config = config.clone();
+                    change(&mut config["services"]);
+                    assert_eq!(
+                        validate(&config, &p, env!("CARGO_PKG_VERSION")),
+                        Err(LAYOUT)
+                    );
+                };
+                refused(&|services| services["gobgp"]["network_mode"] = Value::Null);
+                refused(&|services| services[&ctrl]["network_mode"] = "service:gobgp".into());
+                refused(&|services| services["gobgp-net"]["networks"] = Value::Null);
+                // The layout up to 0.31.0: GoBGP owns the network itself.
+                let mut old = config.clone();
+                let services = old["services"].as_object_mut().unwrap();
+                let owner = services.remove("gobgp-net").unwrap();
+                services["gobgp"]["networks"] = owner["networks"].clone();
+                services["gobgp"]["network_mode"] = Value::Null;
+                services[&ctrl]["network_mode"] = "service:gobgp".into();
+                validate(&old, &p, env!("CARGO_PKG_VERSION")).unwrap();
+            }
             config["services"][&ctrl]["entrypoint"] = serde_json::json!(["prefixd"]);
             validate(&config, &p, env!("CARGO_PKG_VERSION")).unwrap();
             for entrypoint in [
