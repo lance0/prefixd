@@ -710,6 +710,49 @@ fn ipv6_dump_reads_the_port_after_the_last_colon() {
     }
 }
 
+/// Every call that `lab/interop/fastnetmon-probe.sh` recorded from a running
+/// FastNetMon Community, replayed through the script.
+#[test]
+fn recorded_notify_calls_report_the_same_events_for_each_version() {
+    let long_ipv6 = "2001:0db8:0113::0010";
+    let expected = [
+        ("ban", "203.0.113.50", "unknown", 0),
+        ("ban", "203.0.113.50", "unknown", 0),
+        ("unban", "203.0.113.50", "unknown", 0),
+        ("ban", long_ipv6, "unknown", 0),
+        ("unban", long_ipv6, "unknown", 0),
+        ("ban", "203.0.113.60", "udp_flood", 3625),
+        ("unban", "203.0.113.60", "unknown", 3625),
+    ];
+    for version in ["1.2.9", "1.2.10"] {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("lab/interop/fixtures/fastnetmon")
+            .join(format!("probe-{version}/calls"));
+        let mut calls: Vec<_> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "args"))
+            .collect();
+        calls.sort();
+        assert_eq!(calls.len(), expected.len(), "{version}");
+        for (path, (action, victim, vector, pps)) in calls.iter().zip(expected) {
+            let recorded = fs::read_to_string(path).unwrap();
+            let args: Vec<_> = recorded.lines().collect();
+            let [ip, direction, power, called] = args[..] else {
+                panic!("{version}: four arguments, not {args:?}");
+            };
+            let stdin = fs::read_to_string(path.with_extension("stdin")).unwrap();
+            let run = run_script_args(called, ip, direction, power, &stdin, &["202"], &[]);
+            let sent = run.calls[0].payload();
+            let name = path.display();
+            assert_eq!(sent["action"], action, "{name}");
+            assert_eq!(sent["victim_ip"], victim, "{name}");
+            assert_eq!(sent["vector"], vector, "{name}");
+            assert_eq!(sent["pps"], pps, "{name}");
+        }
+    }
+}
+
 /// The `gre-flood` and `dns-server-flood` fixtures are the output of FastNetMon
 /// v1.2.9's own print and JSON functions, compiled from its source.
 const SOURCE_BUILT: [(&str, &str); 2] = [("203.0.113.10", ""), ("2001:0db8:0113::0010", "-ipv6")];
