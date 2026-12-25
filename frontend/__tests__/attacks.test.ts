@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { EVENT_OUTCOMES, type Event, type SignalGroup } from "@/lib/api"
-import { countAttacks, nowTitle, reportedAttacks, reportsCover, ruleIsDue, ruleOrigin, sendingAttacks, waitingAttack, type NowRow } from "@/lib/attacks"
+import { countAttacks, needWords, nowTitle, reportedAttacks, reportsCover, ruleIsDue, ruleOrigin, sendingAttacks, waitingAttack, type NowRow } from "@/lib/attacks"
 import { noRuleWords } from "@/lib/rule-row"
 import type { CorroborationRequirement } from "@/lib/corroboration"
 
@@ -212,8 +212,10 @@ describe("the title of the Now page", () => {
   const count = (list: NowRow[], { on = [], from = [], late = [] }: { on?: string[]; from?: string[]; late?: string[] }) =>
     countAttacks({ rows: list, reported: keys(on), sending: keys(from), due: keys(late) })
 
-  const current = (list: NowRow[], on: string[] = [], reportsKnown = true, more: { from?: string[]; late?: string[] } = {}) =>
-    nowTitle({ state: "current", rows: list, counts: count(list, { on, ...more }), reportsKnown })
+  const inNeed = (list: NowRow[]) => new Set(list.flatMap(({ group, address }) => (group === "needs_you" ? [address] : []))).size
+
+  const current = (list: NowRow[], on: string[] = [], reportsKnown = true, more: { from?: string[]; late?: string[]; isAll?: boolean } = {}) =>
+    nowTitle({ state: "current", rows: list, inNeed: { addresses: inNeed(list), isAll: more.isAll ?? true }, counts: count(list, { on, ...more }), reportsKnown })
 
   it.each<[string, string]>([
     ["Loading.", nowTitle({ state: "loading" })],
@@ -222,16 +224,14 @@ describe("the title of the Now page", () => {
     ["Last known at 16:41. No rule from a detector was active.", nowTitle({ state: "stale", at: "16:41", rows: [] })],
     ["Attacks reported on 8 addresses.", current(rows(8))],
     ["An attack is reported on 1 address.", current([row(1), row(1)])],
-    ["Attacks reported on 8 addresses. Two rules need you.", current([...rows(6), row(7, need), row(8, need)])],
-    ["Attacks reported on 8 addresses. One has no rule and needs you.", current([...rows(7), row(8, waits), row(8, waits)])],
-    ["Attacks reported on 24 addresses. None of them has a rule, and all 24 need you.", current(rows(24, waits))],
-    ["Attacks reported on 2 addresses. Two rules need you.", current([row(1), row(2, need), row(3, { ...need, ...manual })])],
-    ["Attacks reported on 2 addresses. None of them has a rule, and both need you.", current(rows(2, waits))],
-    ["An attack is reported on 1 address. It has no rule and needs you.", current([row(1, waits)])],
-    ["Attacks reported on 3 addresses. One has no rule and needs you. One rule needs you.", current([row(1), row(2, need), row(3, waits)])],
+    ["2 addresses need you.", current([...rows(6), row(7, need), row(8, need)])],
+    ["1 address needs you.", current([...rows(7), row(8, waits), row(8, waits)])],
+    ["24 addresses need you.", current(rows(24, waits))],
+    ["2 addresses need you.", current([row(1), row(2, need), row(3, { ...need, ...manual })])],
     ["No attacks reported. 2 rules added by hand are active.", current(rows(2, manual))],
-    ["No attacks reported. One rule needs you.", current([row(1, { ...need, ...manual })])],
-    ["No attacks reported. One rule needs you.", current([row(1, { ...need, ...manual }), row(2, manual)])],
+    ["1 address needs you.", current([row(1, { ...need, ...manual }), row(2, manual)])],
+    ["1 address needs you.", current([row(1, need), row(1, { ...waits, vector: "syn_flood" })])],
+    ["At least 1 address needs you.", current([row(1, need)], [], true, { isAll: false })],
     ["No attacks reported. 2 rules are active.", current([row(1, manual), row(2, unclear)])],
     ["Last known at 16:41. 1 rule was active.", nowTitle({ state: "stale", at: "16:41", rows: [row(1, { ...unclear, group: "stale" })] })],
     ["No attacks reported.", current([])],
@@ -250,13 +250,24 @@ describe("the title of the Now page", () => {
     expect(current([row(1, manual)], ["203.0.113.1"])).toBe("An attack is reported on 1 address.")
   })
 
-  it("counts the attacks that need a person among those without a rule, also one whose detectors are silent", () => {
+  it("counts an attack that waits for a rule among those without one, also when its detectors are silent", () => {
     // 203.0.113.8 waits for a second detector, but its last report is too old to count as open.
     const list = [row(1), row(2), row(7, waits), row(8, waits)]
     const on = ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4", "203.0.113.5", "203.0.113.7"]
     const counts = count(list, { on, from: ["203.0.113.30"] })
-    expect(counts).toEqual({ on: 7, onAddresses: 7, covered: 2, late: 0, without: 5, needing: 2, from: 1, fromAddresses: 1 })
-    expect(current(list, on, true, { from: ["203.0.113.30"] })).toBe("Attacks reported on 7 addresses. Five have no rule, and two of them need you. An attack is reported from 1 address.")
+    expect(counts).toEqual({ on: 7, onAddresses: 7, covered: 2, late: 0, without: 5, from: 1, fromAddresses: 1 })
+  })
+
+  it.each<[string, Parameters<typeof needWords>[0]]>([
+    ["11 rules are not exported to any peer. 1 attack has no rule.", { rules: Array.from({ length: 11 }, () => "not_exported" as const), waiting: 1, without: 1, isAll: true }],
+    ["1 rule is missing from the speaker. 3 rules are not removed.", { rules: ["missing", "removal_overdue", "still_in_speaker", "not_removed"], waiting: 0, without: 2, isAll: true }],
+    ["2 attacks have no rule.", { rules: [], waiting: 2, without: 2, isAll: true }],
+    ["5 attacks have no rule, and 2 of them wait for you.", { rules: [], waiting: 2, without: 5, isAll: true }],
+    ["3 attacks have no rule, and 1 of them waits for you.", { rules: [], waiting: 1, without: 3, isAll: true }],
+    ["1 rule is missing from the speaker. At least 1 attack has no rule.", { rules: ["missing"], waiting: 1, without: 1, isAll: false }],
+    ["At least 5 attacks have no rule, and at least 2 of them wait for you.", { rules: [], waiting: 2, without: 5, isAll: false }],
+  ])("says below the title: %s", (words, needs) => {
+    expect(needWords(needs)).toBe(words)
   })
 
   it("says both numbers when an address has more than one attack, and counts attacks after that", () => {

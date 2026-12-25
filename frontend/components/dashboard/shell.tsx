@@ -15,7 +15,7 @@ import { ViewSwitch, WallButton } from "@/components/dashboard/view-switch"
 import { Button } from "@/components/ui/button"
 import { Kbd } from "@/components/ui/kbd"
 import { useKeyboardShortcuts, useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
-import { addressesInNeed } from "@/hooks/use-now"
+import { addressesInNeed, type InNeed } from "@/hooks/use-now"
 import { usePermissions } from "@/hooks/use-permissions"
 import { openAddRule } from "@/lib/add-rule"
 import { OVERVIEW, placeOf } from "@/lib/navigation"
@@ -26,38 +26,46 @@ const ANNOUNCE_EVERY_MS = 10_000
 
 /**
  * "New: 203.0.113.9 needs you." for each address that was not there before. The first list is not
- * news; it is complete once no rule is still being `checked` against the speaker. While the speaker
- * is `unreadable`, an address that is missing here has not gone away. The `count` tells two messages
- * with the same text apart.
+ * news, and neither is the first complete one; it counts once no rule is still being `checked`
+ * against the speaker. What was new before that, and still waits for its turn, stays news. While the
+ * speaker is `unreadable` or the list is not complete, an address that is missing here has not gone
+ * away. The `count` tells two messages with the same text apart.
  */
-function useNews(addresses: string[] | null | undefined, checked: boolean, unreadable: boolean): { text: string; count: number } {
+function useNews(inNeed: InNeed | null | undefined, checked: boolean, unreadable: boolean): { text: string; count: number } {
   const [news, setNews] = useState({ text: "", count: 0 })
   const known = useRef<Set<string> | null>(null)
+  const unsaid = useRef<ReadonlySet<string>>(new Set())
+  const sawAll = useRef(false)
   const saidAt = useRef(Number.NEGATIVE_INFINITY)
   // Joined, so the same list in a new array changes nothing.
-  const list = addresses ? addresses.join(" ") : null
+  const list = inNeed ? inNeed.addresses.join("\n") : null
+  const isComplete = inNeed?.isComplete ?? false
+  const isPartial = unreadable || !isComplete
 
   useEffect(() => {
     if (list === null) return
-    const current = list === "" ? [] : list.split(" ")
-    const before = known.current
+    const current = list === "" ? [] : list.split("\n")
+    let before = known.current
 
-    if (!before) {
-      if (checked) known.current = new Set(current)
-
-      return
+    if (!before || (isComplete && !sawAll.current)) {
+      if (!checked) return
+      before = new Set(current.filter((address) => !unsaid.current.has(address)))
+      sawAll.current = isComplete
     }
 
-    const added = current.filter((address) => !before.has(address))
+    const old = before
+    const added = current.filter((address) => !old.has(address))
+    unsaid.current = new Set(added)
 
     // An address that went away is news when it comes back.
-    known.current = unreadable ? before : new Set(current.filter((address) => before.has(address)))
+    known.current = isPartial ? old : new Set(current.filter((address) => old.has(address)))
 
     if (added.length === 0) return
 
     const say = () => {
       saidAt.current = performance.now()
-      known.current = new Set(unreadable ? [...before, ...current] : current)
+      known.current = new Set(isPartial ? [...old, ...current] : current)
+      unsaid.current = new Set()
       const text = added.length === 1 ? `New: ${added[0]} needs you.` : `New: ${added.length} addresses need you.`
       setNews(({ count }) => ({ text, count: count + 1 }))
     }
@@ -65,7 +73,7 @@ function useNews(addresses: string[] | null | undefined, checked: boolean, unrea
     const timer = setTimeout(say, Math.max(0, saidAt.current + ANNOUNCE_EVERY_MS - performance.now()))
 
     return () => clearTimeout(timer)
-  }, [list, checked, unreadable])
+  }, [list, checked, isComplete, isPartial])
 
   return news
 }

@@ -97,7 +97,7 @@ describe("rows of the rules list", () => {
     const seen = new Set<unknown>()
 
     function Probe({ second }: { second: number }) {
-      const { picking, above } = useBulkWithdraw(rows)
+      const { picking, above } = useBulkWithdraw(rows, "active")
       seen.add(picking)
 
       return <><button type="button" onClick={() => picking.onPick(["one"], true)}>Pick at {second}</button>{above}</>

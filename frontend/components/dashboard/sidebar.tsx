@@ -40,13 +40,14 @@ interface Count {
 function useCounts(current: string): Map<string, Count> {
   const view = useNowView()
   const counts = new Map<string, Count>()
-  const addresses = addressesInNeed(view)
+  const inNeed = addressesInNeed(view)
   const isKnown = view.status === "current"
 
-  if (current !== OVERVIEW.label && addresses === null) counts.set(OVERVIEW.label, { shown: "?", said: "count unknown", urgent: true })
+  if (current !== OVERVIEW.label && inNeed === null) counts.set(OVERVIEW.label, { shown: "?", said: "count unknown", urgent: true })
 
-  if (current !== OVERVIEW.label && addresses && addresses.length > 0) {
-    counts.set(OVERVIEW.label, { shown: String(addresses.length), said: `${addresses.length} address${addresses.length === 1 ? " needs" : "es need"} you`, urgent: true })
+  if (current !== OVERVIEW.label && inNeed && inNeed.addresses.length > 0) {
+    const { addresses: { length }, isComplete } = inNeed
+    counts.set(OVERVIEW.label, { shown: `${length}${isComplete ? "" : "+"}`, said: `${isComplete ? "" : "at least "}${length} address${length === 1 ? " needs" : "es need"} you`, urgent: true })
   }
 
   if (isKnown && view.rules.length > 0) counts.set("Rules", { shown: String(view.rules.length), said: `${view.rules.length} active`, urgent: false })

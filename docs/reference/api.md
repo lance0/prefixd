@@ -1964,7 +1964,8 @@ Authorization: Bearer <token>
 | `pop` | string | Exact case-sensitive POP identifier; omitted or literal `all` lists every POP |
 | `acknowledged` | boolean | Filter by acknowledged status (`true`/`false`) |
 | `limit` | integer | Max results (default 100, max 1000) |
-| `cursor` | string | Opaque `m1` continuation from the previous `next_cursor` (maximum 128 bytes) |
+| `sort` | string | `created_at` (default) lists the newest first, `expires_at` the next to expire first. Any other value returns `400` |
+| `cursor` | string | Opaque `m1` (`sort=created_at`) or `mx1` (`sort=expires_at`) continuation from the previous `next_cursor` (maximum 128 bytes) |
 | `start` | string | RFC3339 start (inclusive); see [list filters](#list-filters) |
 | `end` | string | RFC3339 end (exclusive); see [list filters](#list-filters) |
 
@@ -1981,8 +1982,16 @@ NUL return `400`. Omission and literal `all` both preserve the global listing sc
 
 Pages use descending `(created_at, mitigation_id)` order, so equal creation timestamps
 remain complete across page boundaries. Copy `next_cursor` unchanged and keep the
-same filters while paging; omit `cursor` to start a fresh listing. The cursor is
+same filters and `sort` while paging; omit `cursor` to start a fresh listing. The cursor is
 opaque: clients must not construct or interpret its contents.
+
+`sort=expires_at` uses ascending `(expires_at, mitigation_id)` order, so rules past
+their expiry come first. Combine it with live statuses, such as
+`status=active,escalated,withdrawing`: ended rules keep their old `expires_at` and
+would fill the first pages. An extension or a deferred unban changes `expires_at`,
+so a rule that changes between two pages can appear twice or be missed. Read the
+first page again for the current order. A cursor from one order returns `400` with
+the other.
 
 Malformed, oversized and superseded timestamp-only mitigation cursors return
 `400` with a JSON `error`; restart from the first page to obtain a current cursor.
@@ -1991,9 +2000,9 @@ A persisted row that cannot be decoded fails the entire page with `500`, includi
 a corrupt lookahead row; it is never silently omitted or reported as end of history.
 
 `count` is this page's row count, not a global total. The dashboard loads the
-newest rows in this order, sends search and filters to the server, and adds older
-rows to the same list on demand, up to the newest 1,000. It says when there are
-older ones.
+first rows of the chosen order, sends search, filters and order to the server, and
+adds the following rows to the same list on demand, up to the first 1,000. It says
+when there are more.
 
 `withdrawal_pending` has three states. It is absent from responses that did not
 read the withdrawal ledger, including mitigation create, extend and withdraw
@@ -2037,14 +2046,15 @@ POP choices come from `/v1/pops`. Empty choices and the reserved lowercase POP
 identifier `all` are omitted; the API treats `pop=all` as the global listing scope.
 An identifier named `All` remains an exact filter. Search can still find historical
 customer IDs.
-Selection and select-all apply to the loaded rows, up to the 100 targets that one
-request takes. The bulk action reads
-`Withdraw selected (N)`, and its confirmation lists the selected targets with
-their scope, action and expiry from the snapshot taken when it opened. A
-background refresh does not rewrite that snapshot; a row whose target ended or
-changed is marked on that row. Results name the targets and show each failure's
-reason. The target list scrolls by keyboard while the count and confirm action
-stay visible.
+Selection and select-all apply to the loaded rows, up to the 100 targets that
+one request takes. The bulk action reads `Withdraw selected (N)`, and its
+confirmation lists the selected targets with their scope, action and expiry from
+the snapshot taken when it opened. A background refresh does not rewrite that
+snapshot; a row whose target ended or changed is marked on that row. When a
+filter, the search or the order changes, the selection is cleared and the
+confirmation closes. After a request was sent it stays open for the results and
+the retry. Results name the targets and show each failure's reason. The target
+list scrolls by keyboard while the count and confirm action stay visible.
 
 `Retry failed (N)` resends only failed targets. `Retry unknown (N)` resends
 targets whose outcome is unknown. A missing response affects only the targets
@@ -6698,6 +6708,20 @@ prefixd_http_requests_total{method="POST",route="/v1/events",status_class="2xx"}
 prefixd_http_rate_limited_total{class="ingest"} 12
 ```
 
+### HTTP request series
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `prefixd_http_in_flight_requests` | `method`, `route` | Requests currently executing in the HTTP middleware. Decremented on normal completion and when a client disconnects before a response is sent. |
+| `prefixd_http_requests_total` | `method`, `route`, `status_class` | Completed and canceled HTTP requests. `status_class` is one of `1xx`, `2xx`, `3xx`, `4xx`, `5xx`, or `canceled`. |
+| `prefixd_http_request_duration_seconds` | `method`, `route`, `status_class` | Request latency in seconds (or time waited before disconnect when `status_class="canceled"`). |
+
+Scrapes of `/metrics` are excluded from these three series. When a client
+disconnects while a request is still running, the middleware's drop guard
+lowers `prefixd_http_in_flight_requests` and records the canceled request under
+`status_class="canceled"` so client timeouts remain visible in total request
+rate and duration histograms without triggering `status_class="5xx"` alerts.
+
 ### Alerting series
 
 | Metric | Labels | Meaning |
@@ -7031,9 +7055,21 @@ The report includes a summary, chronological timeline, host events with peak
 traffic when applicable, mitigation matches/actions/expiry/durations, and audit
 trail. It identifies saved intent and leaves router enforcement unobserved.
 
-The report selects the newest 100 mitigations for the exact stored target. An undecodable mitigation
-within that selection returns `500` rather than a successful report missing that
-row. Mitigations for other targets or outside that limit do not affect the selection.
+The report selects the newest 100 mitigations and, for a host report, the newest
+1,000 events for the exact stored target. It selects up to the newest 1,000
+audit entries whose target is one of those mitigations or events, filtered in
+SQL before the limit is applied, so newer audit rows for other targets do not
+hide this incident's trail. When any of these limits cuts the selection short,
+the report states the limit and that older rows are omitted. An undecodable
+mitigation within the mitigation selection returns `500` rather than a
+successful report missing that row. Mitigations for other targets or outside
+that limit do not affect the selection.
+
+The report requires only authentication and stays available to every role.
+Operator and Admin reports include audit actors and withdrawal reasons. Below
+Operator, audit actors are omitted from the timeline and audit trail, and
+withdrawal reasons are omitted from the timeline; audit timestamps, actions and
+targets remain.
 
 **Response:** `200 OK` with `Content-Type: text/markdown`
 
