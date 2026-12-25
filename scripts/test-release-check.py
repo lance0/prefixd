@@ -227,11 +227,9 @@ class ReleaseCheckTests(unittest.TestCase):
         self.assertEqual(self.git("rev-parse", "HEAD").stdout.strip(), self.sha)
 
 
-class ReleaseOrderTests(unittest.TestCase):
-    """No job may name the version in public before the manifest is signed."""
-
-    def setUp(self):
-        workflow = SCRIPT.parent.parent / ".github/workflows/release.yml"
+class JobOrder(unittest.TestCase):
+    def load(self, name):
+        workflow = SCRIPT.parent.parent / ".github/workflows" / name
         _, _, text = workflow.read_text().partition("\njobs:\n")
         parts = re.split(r"(?m)^  ([a-z][a-z-]*):\n", text)
         self.jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
@@ -240,6 +238,27 @@ class ReleaseOrderTests(unittest.TestCase):
         needs = re.search(r"(?m)^    needs: \[?([a-z, -]+)\]?$", self.jobs[job])
         direct = set(needs[1].split(", ")) if needs else set()
         return direct.union(*(self.ancestors(name) for name in direct))
+
+
+class MainImageOrderTests(JobOrder):
+    """Images build beside the suites, but no main tag moves before they pass."""
+
+    def test_only_publish_moves_tags_and_it_waits_for_every_suite(self):
+        self.load("ci.yml")
+        self.assertEqual(self.ancestors("docker"), {"scope"})
+        suites = {"test", "msrv", "lint", "frontend", "security", "gobgp", "rustbgpd"}
+        self.assertLessEqual({"docker", "quickstart", *suites}, self.ancestors("publish"))
+        joins = 'scripts/release-join-image.sh "$REPOSITORY"'
+        holders = {job for job, body in self.jobs.items() if joins in body}
+        self.assertEqual(holders, {"publish"})
+        self.assertIn("push-by-digest=true", self.jobs["docker"])
+
+
+class ReleaseOrderTests(JobOrder):
+    """No job may name the version in public before the manifest is signed."""
+
+    def setUp(self):
+        self.load("release.yml")
 
     def test_publication_waits_for_the_signed_manifest(self):
         before = {"verify", "binaries", "images", "index"}

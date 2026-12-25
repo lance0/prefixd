@@ -482,12 +482,13 @@ jobs:
         run: just audit-frontend
 
   # Pull requests build amd64 only. A main push builds each architecture on its
-  # own runner and pushes it by digest, without a tag; `publish` then moves the
-  # tags, only if every architecture of both images passed here.
+  # own runner and pushes it by digest, without a tag, while the other suites
+  # still run. `publish` moves the tags, only after both images and every suite
+  # it needs passed.
   docker:
     name: Docker (${{ matrix.image }}, ${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    needs: [scope, test, msrv, lint, frontend, security, gobgp, rustbgpd]
+    needs: scope
     if: needs.scope.outputs.docs_only != 'true'
     permissions:
       contents: read
@@ -639,7 +640,8 @@ jobs:
     name: Publish (${{ matrix.image }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: quickstart
+    # The only job that moves public tags, so it waits for every suite.
+    needs: [quickstart, test, msrv, lint, frontend, security, gobgp, rustbgpd]
     if: github.event_name == 'push'
     permissions:
       contents: read
