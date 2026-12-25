@@ -18,7 +18,7 @@ Main daemon configuration.
 ### Basic Settings
 
 ```yaml
-# Point of presence identifier (for multi-POP deployments)
+# Point of presence identifier (for multi-POP deployments), at most 255 UTF-8 bytes
 pop: iad1
 
 # Operation mode

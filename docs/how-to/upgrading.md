@@ -43,13 +43,16 @@ the lease ends.
 
 - Shorten a customer ID while the customer has no live rule. See
   [Changing a customer ID](../reference/configuration.md#changing-a-customer-id).
+  Shorten it in the `--base` file of a [NetBox import](netbox.md) as well, before the
+  next import.
 - Do not just shorten `pop`: stored rules, withdrawals and the speaker target belong
   to that name, and [no procedure here renames it](#drained-target-transfer). Stay
   on the old version and open an issue.
 
 The corroborator route now answers `400` for a `vector`, `customer_id`, `pop`,
 `service_id` or `interface` over 255 bytes. A very long one failed with `500`
-before.
+before. A `service_id` or `interface` from 256 to about 2,700 bytes worked before and
+is refused now, although `--check` still accepts it in `inventory.yaml`.
 
 ## Address lookups and migration 043
 
@@ -80,17 +83,21 @@ Migration 042 adds the columns `customer_id`, `sent_bps` and `sent_pps` to
 `events` and builds a small partial index. It rewrites no rows, but it reads the
 table once. It holds an `ACCESS EXCLUSIVE` lock on `events` for the whole
 migration, so every read and write of that table waits. With one million
-events (1.1 GB, mostly in memory) that took 0.1 to 4 seconds on PostgreSQL 16 and
-18 on a busy test machine; from a slow disk, allow for reading the whole table.
+events (1.1 GB) that took 0.1 to 4 seconds in memory and 0.7 to 10 seconds from disk,
+on PostgreSQL 16 and 18 on a busy test machine. On a slow disk, allow for reading
+the whole table.
 
 Migration 044 replaces that index with a larger one that holds every column of the
-[list](../reference/api.md#list-addresses-that-sent-attacks). It reads the table
-once more under the same `ACCESS EXCLUSIVE` lock on `events`: 0.2 to 14 seconds in the
-same test, also with the table read from disk. With 50,000 sent attacks the index has
-5.8 MB instead of 2 MB. It also sets `autovacuum_vacuum_insert_scale_factor = 0` and
-`autovacuum_vacuum_insert_threshold = 10000` on `events`, so PostgreSQL vacuums this
-table after every 10,000 new events instead of after a fifth of the table. Without
-that, the list can answer `503` when the table is not in memory.
+[list](../reference/api.md#list-addresses-that-sent-attacks). It reads the table once
+more under the same `ACCESS EXCLUSIVE` lock on `events`. In an upgrade from 0.31.1
+that took under a second in the same test, because migration 042 had just read the
+table. On its own, with 50,000 sent attacks, it took 0.2 to 1.3 seconds in memory and
+1.5 to 3.5 seconds from disk, and the index has 5.8 MB instead of 2 MB. It also sets
+`autovacuum_vacuum_insert_scale_factor = 0` and `autovacuum_vacuum_insert_threshold =
+10000` on `events`, so PostgreSQL vacuums this table after every 10,000 new events
+instead of after a fifth of the table. Without that, the list can answer `503` when
+the table is not in memory. This replaces your own `autovacuum_vacuum_insert_*` values
+on `events`; a very busy installation can raise the threshold again after the upgrade.
 
 Both apply in the same one-way upgrade as migrations 040 to 044; follow the stop,
 backup and restore steps of

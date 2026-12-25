@@ -363,6 +363,57 @@ async fn too_many(state: &Arc<AppState>) {
     assert_eq!(first["senders"][0]["address"], newest["address"]);
 }
 
+/// The 10,000 counted attacks of `too_many` keep their older reports, although
+/// attacks over the limit lie between them.
+async fn counted_attacks_stay_whole(state: &Arc<AppState>) {
+    let oldest = time(LAST) - SignedDuration::from_secs(9_999);
+    let before = |minutes: i64| oldest - SignedDuration::from_mins(minutes);
+    let kept = "198.18.39.15";
+    let mut older = sent(kept, None, before(30));
+    older.vector = "syn_flood".into();
+    older.source = "second".into();
+    older.sent_pps = Some(5_000);
+    older.sent_bps = Some(9_000_000);
+    store(
+        state,
+        [
+            sent("203.0.113.99", OURS, before(10)),
+            older,
+            // Over an hour older than every newest report, but not than the last
+            // one that was counted.
+            sent("203.0.113.99", OURS, before(70)),
+            // Also within an hour of the report before, not of the newest one.
+            sent(kept, None, before(85)),
+            // Its counted attack was over long before.
+            sent("198.18.0.0", None, before(100)),
+        ],
+    )
+    .await;
+    let report = report(state, JUNE, JULY).await;
+    assert_eq!(report["complete"], false);
+    let senders = report["senders"].as_array().unwrap();
+    assert_eq!(senders.len(), 10_000);
+    let find = |address: &str| senders.iter().find(|s| s["address"] == address);
+    assert_eq!(find("203.0.113.99"), None, "only over the limit");
+    assert_eq!(find("198.18.0.0").unwrap()["attacks"][0]["reports"], 1);
+    assert_eq!(find("198.18.0.0").unwrap()["attack_count"], 1);
+    let attack = &find(kept).unwrap()["attacks"][0];
+    assert_eq!(attack["last_at"], oldest.to_string());
+    assert_eq!(attack["first_at"], before(85).to_string());
+    assert_eq!(attack["reports"], 3);
+    assert_eq!(attack["kinds"], json!(["syn_flood", "udp_flood"]));
+    assert_eq!(
+        (&attack["max_bps"], &attack["max_pps"]),
+        (&json!(9_000_000), &json!(5_000))
+    );
+    assert!(
+        attack["sources"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("second"))
+    );
+}
+
 #[tokio::test]
 async fn outgoing_report_mock() {
     an_hour_apart(&mock()).await;
@@ -385,6 +436,7 @@ async fn outgoing_report_mock() {
     )
     .await;
     too_many(&state).await;
+    counted_attacks_stay_whole(&state).await;
 }
 
 #[tokio::test]
@@ -492,6 +544,7 @@ async fn outgoing_report_postgres_limit() {
     for _ in 0..12 {
         too_many(&ctx.state).await;
     }
+    counted_attacks_stay_whole(&ctx.state).await;
 }
 
 #[tokio::test]

@@ -7299,16 +7299,16 @@ to now and `start` to 30 days before `end`. A period can have at most 90 days.
 - **All POPs** in the same database are included, and `pops` names those that
   received the reports.
 - **`complete: false`** means more than 10,000 attacks: only the newest 10,000 are
-  counted, so an entry can show too few and an older sender can be missing. Ask for
-  a shorter period.
+  counted, each with all its reports in the period. So an entry can show too few
+  attacks and an older sender can be missing. Ask for a shorter period.
 
 `kinds` holds every `vector` that a report of the attack named. `max_bps` and
-`max_pps` are the highest outgoing rates in one report. The answer has no detector
-text and no attacked address. It is counted from the reports that are still
-stored; the [documented cleanup](../how-to/troubleshooting.md#database-growth)
-keeps them for 90 days. The source address of an attack can be faked, and an
-address is not a person: if it is shared or changes, look up in your own records
-who used it at that time.
+`max_pps` are each the highest outgoing rate of any single report, so the two can come
+from different reports. The answer has no detector text and no attacked address. It is
+counted from the reports that are still stored; the [documented
+cleanup](../how-to/troubleshooting.md#database-growth) keeps them for 90 days. The
+source address of an attack can be faked, and an address is not a person: if it is
+shared or changes, look up in your own records who used it at that time.
 
 | Status | Meaning |
 |--------|---------|
