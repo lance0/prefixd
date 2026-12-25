@@ -237,6 +237,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         "victim_lookup_parallel_safe",
         include_str!("../../migrations/043_victim_lookup_parallel_safe.sql"),
     ),
+    (
+        44,
+        "outgoing_report_index",
+        include_str!("../../migrations/044_outgoing_report_index.sql"),
+    ),
 ];
 
 /// The highest version this binary knows. A database recording a higher
