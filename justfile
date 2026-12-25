@@ -225,6 +225,12 @@ interop-frr-blackhole:
     python3 -m unittest discover -s lab/interop -p 'test_*.py'
     lab/interop/run-frr.sh rustbgpd blackhole
 
+# Qualify the FRR upstream-blackhole router recipe (ADR 029 PR 1) with routes
+# injected directly at rustbgpd; no prefixd:interop image or controller needed.
+interop-frr-rtbh:
+    python3 -m unittest discover -s lab/interop -p 'test_*.py'
+    lab/interop/run-frr.sh rustbgpd rtbh
+
 # Qualify amplification FlowSpec rules (ADR 028) at FRR and write dated receipts.
 interop-frr-amplification *speakers="rustbgpd gobgp":
     docker build --build-arg CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-3}" -t prefixd:interop .
