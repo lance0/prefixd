@@ -85,7 +85,7 @@ events (1.1 GB, mostly in memory) that took 0.1 to 4 seconds on PostgreSQL 16 an
 
 Migration 044 replaces that index with a larger one that holds every column of the
 [list](../reference/api.md#list-addresses-that-sent-attacks). It reads the table
-once more under the same `ACCESS EXCLUSIVE` lock on `events`: 1 to 14 seconds in the
+once more under the same `ACCESS EXCLUSIVE` lock on `events`: 0.2 to 14 seconds in the
 same test, also with the table read from disk. With 50,000 sent attacks the index has
 5.8 MB instead of 2 MB. It also sets `autovacuum_vacuum_insert_scale_factor = 0` and
 `autovacuum_vacuum_insert_threshold = 10000` on `events`, so PostgreSQL vacuums this
