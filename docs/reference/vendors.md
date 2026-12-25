@@ -516,7 +516,7 @@ prints `[ PREFIXD-RTBH-TO-PROVIDER-A PREFIXD-RTBH-GUARD-OUT OPERATOR-OUT ]`
 (never alone), then `commit`.
 
 **To add a provider later,** work in this order, and check and commit each part
-on every router before the next:
+on every router before the next. The lab did not run this order:
 
 1. Define the new marker and add it to `PREFIXD-RTBH-GUARD-IN` and
    `PREFIXD-RTBH-GUARD-OUT` on **every** border router.
@@ -839,7 +839,7 @@ check any of it.
    and stale retention are not proven by this recipe or by prefixd.
 
 **To add a provider later,** add its marker to `MARKERS` on every other border
-router first and on the edge last. The edge uses the same list to accept marked
+router first and on the edge last (the lab did not run this order). The edge uses the same list to accept marked
 routes from the speaker, so an edge that knows the new marker too early can send
 such a route to a border router that does not refuse it yet.
 
