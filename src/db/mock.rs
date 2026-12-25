@@ -533,7 +533,30 @@ impl MockRepository {
             })
             .cloned()
     }
+}
 
+/// Match `YYYY-MM-DDTHH:MM:SS.NNNNNNNNNZ` (30 ASCII bytes), the canonical UTC
+/// timestamp suffix written by `/v1/signals/alertmanager`.
+fn is_canonical_utc_nanos(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 30 {
+        return false;
+    }
+    b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'T'
+        && b[13] == b':'
+        && b[16] == b':'
+        && b[19] == b'.'
+        && b[29] == b'Z'
+        && [
+            0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+        ]
+        .into_iter()
+        .all(|i| b[i].is_ascii_digit())
+}
+
+impl MockRepository {
     /// `unban_selection_on` of the PostgreSQL repository.
     fn unban_selection(
         &self,
@@ -2253,6 +2276,52 @@ impl RepositoryTrait for MockRepository {
         #[cfg(test)]
         run_once(&self.on_ban_lookup);
         Ok(self.latest_ban(source, external_id))
+    }
+
+    async fn find_ban_event_by_fingerprint_at_or_before(
+        &self,
+        pop: &str,
+        source: &str,
+        fingerprint: &str,
+        at_or_before: Timestamp,
+    ) -> Result<Option<AttackEvent>> {
+        if self
+            .fail_unban_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::Internal("seeded unban read failure".into()));
+        }
+        #[cfg(test)]
+        if self
+            .fail_ban_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(PrefixdError::Internal("seeded ban read failure".into()));
+        }
+        #[cfg(test)]
+        run_once(&self.on_ban_lookup);
+        let prefix = format!("{fingerprint}:");
+        let upper = format!("{at_or_before:.9}");
+        let events = self.events.lock().unwrap();
+        Ok(events
+            .iter()
+            .filter(|e| {
+                e.source == source
+                    && e.action == "ban"
+                    && (e.ban_admission_pop.as_deref() == Some(pop)
+                        || e.ban_admission_pop.is_none())
+            })
+            .filter_map(|e| {
+                let id = e.external_event_id.as_deref()?;
+                let suffix = id.strip_prefix(&prefix)?;
+                if is_canonical_utc_nanos(suffix) && suffix <= upper.as_str() {
+                    Some((suffix, e))
+                } else {
+                    None
+                }
+            })
+            .max_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, e)| e.clone()))
     }
 
     async fn begin_ban_admission(

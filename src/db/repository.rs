@@ -815,6 +815,53 @@ impl Repository {
         .await?)
     }
 
+    /// Same row lock as `lock_ban_event_on`, matching the newest ban of
+    /// `source` on `pop` (or legacy rows with `ban_admission_pop IS NULL`)
+    /// whose `external_event_id` is `"{fingerprint}:{starts_at:.9}"` with
+    /// `starts_at <= at_or_before`. Uses `events_source_external_ban_key` via
+    /// a backward index scan.
+    async fn lock_ban_event_by_fingerprint_at_or_before_on(
+        connection: &mut PgConnection,
+        pop: &str,
+        source: &str,
+        fingerprint: &str,
+        at_or_before: Timestamp,
+    ) -> Result<Option<AttackEvent>> {
+        let prefix = format!("{fingerprint}:");
+        let lower = format!("{fingerprint}:0000-01-01T00:00:00.000000000Z");
+        let upper = format!("{fingerprint}:{at_or_before:.9}");
+        Ok(sqlx::query_as::<_, AttackEvent>(
+            concat!(r#"
+            SELECT event_id, external_event_id, source, "#, event_time_sql!(), r#" AS event_timestamp, ingested_at,
+                   victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
+                   action,
+                   -- Only version 2 reserved _prefixd for controller metadata.
+                   CASE WHEN schema_version <> 2 AND jsonb_typeof(raw_details) = 'object'
+                        THEN raw_details - '_prefixd' ELSE raw_details END AS raw_details,
+                   outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop, attack_mode
+            FROM events
+            WHERE source = $1
+              AND action = 'ban'
+              AND external_event_id >= $2
+              AND external_event_id <= $3
+              AND starts_with(external_event_id, $4)
+              AND char_length(external_event_id) = char_length($4) + 30
+              AND substring(external_event_id FROM char_length($4) + 1) ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{9}Z$'
+              AND (ban_admission_pop = $5 OR ban_admission_pop IS NULL)
+            ORDER BY external_event_id DESC
+            LIMIT 1
+            FOR UPDATE
+            "#),
+        )
+        .bind(source)
+        .bind(&lower)
+        .bind(&upper)
+        .bind(&prefix)
+        .bind(pop)
+        .fetch_optional(connection)
+        .await?)
+    }
+
     async fn save_signal_group(
         &self,
         group: &SignalGroup,
@@ -2828,6 +2875,40 @@ impl RepositoryTrait for Repository {
         let lookup = async |db: &Self| -> Result<Option<AttackEvent>> {
             let mut tx = db.write_transaction(3000, 4000).await?;
             Self::lock_ban_event_on(&mut tx, source, external_id).await
+        };
+        if self.budget.is_some() {
+            return self
+                .prepare_write(
+                    "find_ban_event_by_external_id",
+                    false,
+                    "ban lookup timed out",
+                    lookup,
+                )
+                .await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), lookup(self))
+            .await
+            .map_err(|_| PrefixdError::DatabaseBudgetExceeded)?
+    }
+
+    async fn find_ban_event_by_fingerprint_at_or_before(
+        &self,
+        pop: &str,
+        source: &str,
+        fingerprint: &str,
+        at_or_before: Timestamp,
+    ) -> Result<Option<AttackEvent>> {
+        // Same row lock and budget handling as `find_ban_event_by_external_id`.
+        let lookup = async |db: &Self| -> Result<Option<AttackEvent>> {
+            let mut tx = db.write_transaction(3000, 4000).await?;
+            Self::lock_ban_event_by_fingerprint_at_or_before_on(
+                &mut tx,
+                pop,
+                source,
+                fingerprint,
+                at_or_before,
+            )
+            .await
         };
         if self.budget.is_some() {
             return self

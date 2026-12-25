@@ -234,3 +234,58 @@ Alertmanager `group_wait`, `group_interval`, HA peer waits and retries can delay
 or repeat delivery, and `group_interval` cancels a slow notification pipeline. A
 `204` from this route says only that the notification chain delivered a beat, not
 that a ban adapter, speaker export or router enforcement works.
+
+## Grafana Alerting Webhook Contact Point
+
+`POST /v1/signals/alertmanager` also accepts Grafana Alerting's default webhook
+contact point (`version: "1"`).
+
+### Contact point and notification policy
+
+- **URL**: `https://prefixd.example.com/v1/signals/alertmanager`
+- **HTTP Method**: `POST`
+- **Authorization Scheme / Credentials**: `Bearer` with an ingest token bound
+  to `source: alertmanager` and the target POP (same token model as
+  Alertmanager attack reports).
+- **Disable resolved message**: leave **off** so resolved notifications withdraw
+  mitigations when attacks end.
+- **Max alerts**: set to **`0`** (unlimited). A nonzero cap truncates grouped
+  batches and can drop firing or resolved alerts silently.
+- **Notification policy grouping**: route attack alerts with
+  `group_by: ['victim_ip', 'vector']` and short `group_wait` / `group_interval`
+  (for example `1s` / `15s`) so unrelated victims do not wait behind Grafana's
+  default 5-minute `group_interval`.
+
+### Rule labels and multi-organization deployments
+
+- Set `victim_ip` and `vector` labels on each attack alert rule, and optional
+  `severity` (`critical`, `warning`, `info`) plus integer `bps`, `pps` or
+  `top_src_ports` annotations.
+- `/v1/signals/alertmanager` uses the single `alertmanager` source and Grafana
+  does not include `orgId` in alert labels. If more than one Grafana
+  organization targets the same POP, include a distinct organization label (for
+  example `grafana_org`) on each rule so fingerprints never collide across
+  organizations, or route each organization through a separate
+  `/v1/signals/webhook/{name}` adapter.
+
+### Required no-data and execution-error state (`KeepLast`)
+
+Set **both** of these settings on every Grafana attack rule to **Keep Last
+State** (`KeepLast` in provisioning YAML and API payloads):
+
+- **Alert state if no data or all values are null** (`noDataState: KeepLast`)
+- **Alert state if execution error or timeout** (`execErrState: KeepLast`)
+
+With Grafana's default `NoData` and `Error` settings, a data source outage
+emits `DatasourceNoData` or `DatasourceError` (which prefixd ignores in
+version `"1"`, returning HTTP `200` with `validation_failed` so it never
+creates a ban or retries forever) and also resolves the original firing alert —
+either via stale-series expiry (`MissingSeries`, which also occurs on a real
+recovery when a threshold-filtered query returns empty) or via Alertmanager
+expiry with no failure marker. Either way, an active mitigation is withdrawn
+while the attack may still continue. `KeepLast` keeps a firing rule alive
+across a data source outage without opening false bans when idle. prefixd also
+refuses to withdraw on a version `"1"` resolved alert carrying
+`annotations.grafana_state_reason` of `NoData` or `Error` (sent when a rule
+uses `OK`), but `KeepLast` is still required to prevent the default outage
+resolution.

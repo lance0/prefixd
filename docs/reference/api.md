@@ -3310,7 +3310,7 @@ Authorization: Bearer <token>
 Content-Type: application/json
 ```
 
-Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Any other version, including the `"1"` of Grafana's webhook contact point, is refused with `400`. Each alert in the `alerts[]` array is processed independently.
+Accepts an [Alertmanager v4 webhook payload](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config) (`version: "4"`) or a Grafana Alerting webhook contact point payload (`version: "1"`). Any other version is refused with `400`. Each alert in the `alerts[]` array is processed independently.
 
 **Request:**
 
@@ -3378,17 +3378,34 @@ fingerprints and missing or invalid `startsAt` values fail that alert with
 
 A resolved notification selects only live mitigations owned by `alertmanager`
 for its victim and vector whose last creating or extending event is that
-firing. It finds the firing by `fingerprint` and `startsAt`. A resolve that
-carries neither `labels.victim_ip` nor `labels.vector` reads the missing values
-from that stored firing, so a mitigation opened by an earlier release from
-`labels.instance` or `labels.alertname` still ends. A resolve with missing
-labels and no stored firing fails with `validation_failed`. A later firing or
-another source's extension supersedes the firing, so a delayed resolve cannot
-withdraw the extended rule. With `reports_end` on for `alertmanager`, a resolve
-also decides on the other rules of its firing: see
-[other open attacks](#ingest-attack-event). A resolve without a matching firing
-selects nothing. Retries reuse the resolve's original target set, including
-when that set was empty.
+firing. For version `"4"`, it finds the firing by exact `fingerprint` and
+`startsAt`. For Grafana version `"1"`, a resolved alert with no stored firing
+of the same ID matches the newest stored `alertmanager` firing on this POP with
+the same `fingerprint` and a `startsAt` at or before the resolved alert's
+`startsAt`, and adopts that firing's event ID so repeated resolves replay. A
+late resolve never touches a newer firing. If that lookup fails or times out,
+the alert fails with `code: "lookup_unavailable"` and HTTP `503` so Grafana
+retries. A resolve that carries neither `labels.victim_ip` nor `labels.vector`
+reads the missing values from the matched stored firing, so a mitigation opened
+by an earlier release from `labels.instance` or `labels.alertname` still ends.
+A resolve with missing labels and no stored firing fails with
+`validation_failed`. A later firing or another source's extension supersedes
+the firing, so a delayed resolve cannot withdraw the extended rule. With
+`reports_end` on for `alertmanager`, a resolve also decides on the other rules
+of its firing: see [other open attacks](#ingest-attack-event). A resolve
+without a matching firing selects nothing. Retries reuse the resolve's original
+target set, including when that set was empty.
+
+In version `"1"` payloads, Grafana data source health alerts
+(`labels.alertname` of `DatasourceNoData` or `DatasourceError`) are ignored
+even when the rule carries static `victim_ip` and `vector` labels, and resolved
+alerts carrying `annotations.grafana_state_reason` of `NoData` or `Error` do
+not withdraw active mitigations. Each ignored alert fails as its own result
+with `status: "error"` and `code: "validation_failed"` while keeping the
+response at HTTP `200`, so Grafana does not retry indefinitely. Configure
+Grafana attack rules with `noDataState: KeepLast` and `execErrState: KeepLast`
+so a data source outage cannot also auto-resolve the original firing alert; see
+[Grafana Alerting webhook setup](../how-to/detectors/alertmanager.md#grafana-alerting-webhook-contact-point).
 
 For UDP reflection, set `labels.vector` to `udp_amplification` and list the
 reflector source ports in `annotations.top_src_ports`. prefixd keeps only ports

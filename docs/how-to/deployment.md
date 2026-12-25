@@ -525,10 +525,15 @@ labels. Grouping by both attack labels with short `group_wait` and
 `group_interval` stops Alertmanager's defaults (30 seconds and 5 minutes) from
 holding back another victim's alert for up to five minutes.
 
-The endpoint accepts Alertmanager's version `"4"` only. It refuses the payload
-of Grafana's webhook contact point, which has version `"1"`, with `400`: when a
-Grafana alert resolves, its start time usually changes, so the end would not
-match the attack.
+The endpoint accepts Alertmanager's version `"4"` and Grafana's webhook contact
+point version `"1"`, and refuses any other version with `400`. For version `"1"`
+resolved alerts whose `startsAt` shifted to the end time, prefixd matches the
+newest stored `alertmanager` firing on the same POP with the same `fingerprint`
+and a `startsAt` at or before the resolve's `startsAt`, and ignores
+`DatasourceNoData` and `DatasourceError` health alerts. See
+[Grafana Alerting webhook contact point](detectors/alertmanager.md#grafana-alerting-webhook-contact-point)
+for the required Grafana contact point and rule settings (including **Keep Last
+State** for no-data and execution errors).
 
 The adapter maps Alertmanager fields to prefixd events:
 

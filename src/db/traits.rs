@@ -455,6 +455,17 @@ pub trait RepositoryTrait: Send + Sync {
         source: &str,
         external_id: &str,
     ) -> Result<Option<AttackEvent>>;
+    /// Find the newest ban event of `source` on `pop` (or legacy rows with no
+    /// recorded admission POP) whose `external_event_id` has the form
+    /// `"{fingerprint}:{starts_at:.9}"` with `starts_at <= at_or_before`.
+    /// Takes the same row lock as `find_ban_event_by_external_id`.
+    async fn find_ban_event_by_fingerprint_at_or_before(
+        &self,
+        pop: &str,
+        source: &str,
+        fingerprint: &str,
+        at_or_before: Timestamp,
+    ) -> Result<Option<AttackEvent>>;
     /// The first read of a detector ban: its POP's pause state and, with an
     /// external ID, the latest ban event of that ID, in one budget phase. The
     /// event row is locked first, so a COMMIT still in flight for it is settled
