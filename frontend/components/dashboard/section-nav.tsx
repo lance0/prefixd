@@ -8,6 +8,12 @@ import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { pagesFor, placeOf } from "@/lib/navigation"
 import { cn } from "@/lib/utils"
 
+/** Three tabs need more than a small phone, and more than four a wide window. */
+const AS_SELECT = {
+  phone: { nav: "max-sm:border-0", tabs: "max-sm:hidden", select: "sm:hidden" },
+  narrow: { nav: "max-lg:border-0", tabs: "max-lg:hidden", select: "lg:hidden" },
+}
+
 /** The pages of History or Settings. Where they do not fit they become one select. */
 export function SectionNav() {
   const router = useRouter()
@@ -16,11 +22,11 @@ export function SectionNav() {
 
   if (section.pages.length === 1) return null
   const pages = pagesFor(section.pages, permissions)
-  const many = pages.length > 4
+  const asSelect = pages.length > 4 ? AS_SELECT.narrow : pages.length > 2 ? AS_SELECT.phone : null
 
   return (
-    <nav aria-label={section.label} className={cn("border-b px-4 lg:px-6", many && "max-lg:border-0")}>
-      <div className={cn("mx-auto flex min-h-11 max-w-7xl flex-wrap gap-x-5 whitespace-nowrap", many && "max-lg:hidden")}>
+    <nav aria-label={section.label} className={cn("border-b px-4 lg:px-6", asSelect?.nav)}>
+      <div className={cn("mx-auto flex min-h-11 max-w-7xl flex-wrap gap-x-5 whitespace-nowrap", asSelect?.tabs)}>
         {pages.map(({ href, label }) => (
           <Link
             key={href}
@@ -32,8 +38,8 @@ export function SectionNav() {
           </Link>
         ))}
       </div>
-      {many ? (
-        <div className="pt-4 lg:hidden">
+      {asSelect ? (
+        <div className={cn("pt-4", asSelect.select)}>
           <NativeSelect
             aria-label={section.label}
             className="w-full font-medium"

@@ -26,6 +26,8 @@ VICTIM = "203.0.113.10"
 KEYBOARD_VICTIM = "203.0.113.11"
 UNLISTED_VICTIM = "198.51.100.77"
 SILENT_DETECTOR = "fastnetmon"
+SENDER = "203.0.113.30"
+UNLISTED_SENDER = "2001:db8:1234:5678:9abc:def0:1234:5678"
 
 
 def command(*args, combined=False, **kwargs):
@@ -358,7 +360,11 @@ prefixd-browser = "operator"
                 raise AssertionError("dashboard API types do not match the controller")
             stage = "create ephemeral operators and active fixture"
             # The layout checks need an admin, or the pages for admins stay empty.
-            for username, role in (("browser-smoke", "operator"), ("browser-layout", "admin")):
+            for username, role in (
+                ("browser-smoke", "operator"),
+                ("browser-layout", "admin"),
+                ("browser-viewer", "viewer"),
+            ):
                 command(
                     str(binaries[1]),
                     "operators",
@@ -401,6 +407,51 @@ prefixd-browser = "operator"
             before = request("/speaker/routes")
             assert_routes(before, True, (VICTIM, KEYBOARD_VICTIM))
             stack.retain("speaker-before.json", json.dumps(before, indent=2) + "\n")
+            detector = command(
+                *(str(binaries[1]), "tokens", "create", "--name", "silent-detector"),
+                *("--scope", "ingest", "--source", SILENT_DETECTOR),
+                env=env,
+            )
+            stack.secrets.append(detector)
+
+            def report(event):
+                req = urllib.request.Request(
+                    f"{api}/v1/events",
+                    json.dumps(event).encode(),
+                    {"Content-Type": "application/json", "Authorization": f"Bearer {detector}"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as response:
+                    assert response.status == 202
+
+            def sql(statement):
+                command(
+                    *("docker", "exec", postgres, "psql", "-U", "prefixd", "-d", "prefixd"),
+                    *("-v", "ON_ERROR_STOP=1", "-c", statement),
+                )
+
+            stage = "report attacks that own addresses sent"
+            for hours, sender in ((1, SENDER), (49, SENDER), (30, UNLISTED_SENDER)):
+                event_id = f"sent-{hours}"
+                report(
+                    {
+                        "event_id": event_id,
+                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "source": SILENT_DETECTOR,
+                        "victim_ip": sender,
+                        "vector": "udp_flood",
+                        "action": "ban",
+                        "bps": 0,
+                        "pps": 0,
+                        "direction": "outgoing",
+                        "outgoing_bps": 100_000_000,
+                        "outgoing_pps": 200_000,
+                        "confidence": 0.9,
+                    }
+                )
+                sql(
+                    f"UPDATE events SET ingested_at = ingested_at - interval '{hours} hours'"
+                    f" WHERE external_event_id = '{event_id}'"
+                )
             port = free_port()
             origin = f"http://127.0.0.1:{port}"
             stage = "start production dashboard"
@@ -456,6 +507,19 @@ prefixd-browser = "operator"
                 print(log, file=sys.stderr)
                 raise AssertionError("browser smoke failed")
             assert json.loads((output / "browser/receipt.json").read_text())["status"] == "passed"
+            stage = "outgoing attacks and what to pass on"
+            outgoing = stack.process(
+                "outgoing",
+                ["bun", "scripts/smoke-outgoing.ts"],
+                ROOT / "frontend",
+                {**browser_env, "PREFIXD_SMOKE_USERNAME": "browser-viewer"},
+            )
+            if outgoing.wait(timeout=120) != 0:
+                log = (stack.logs / "outgoing.log").read_text()
+                for secret in stack.secrets:
+                    log = log.replace(secret, "[redacted]")
+                print(log, file=sys.stderr)
+                raise AssertionError("the outgoing attacks could not be read and passed on")
             stage = "verify retained local intent absent"
             after = request("/speaker/routes")
             assert_routes(after, False)
@@ -470,26 +534,12 @@ prefixd-browser = "operator"
                 "bps": 2_000_000_000,
                 "confidence": 0.9,
             }
-            detector = command(
-                *(str(binaries[1]), "tokens", "create", "--name", "silent-detector"),
-                *("--scope", "ingest", "--source", SILENT_DETECTOR),
-                env=env,
-            )
-            stack.secrets.append(detector)
             for state, action in (("open", "ban"), ("closed", "unban")):
                 stage = f"wall with the attack of a silent detector {state}"
-                report = urllib.request.Request(
-                    f"{api}/v1/events",
-                    json.dumps({**attack, "action": action}).encode(),
-                    {"Content-Type": "application/json", "Authorization": f"Bearer {detector}"},
-                )
-                with urllib.request.urlopen(report, timeout=5) as response:
-                    assert response.status == 202
-                command(
-                    *("docker", "exec", postgres, "psql", "-U", "prefixd", "-d", "prefixd"),
-                    *("-v", "ON_ERROR_STOP=1", "-c"),
+                report({**attack, "action": action})
+                sql(
                     "UPDATE events SET ingested_at = ingested_at - interval '2 hours'"
-                    " WHERE action = 'ban'",
+                    " WHERE action = 'ban'"
                 )
                 wall = stack.process(
                     f"wall-{state}",

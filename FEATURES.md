@@ -601,6 +601,7 @@ Real-time visibility into mitigation state:
 - **Rule** - Operator form for one manual FlowSpec rule, including source prefix, source ports, non-first fragments and packet length, with client checks that name the guardrail
 - **Reports** - Every stored detector report with its outcome and reason, incoming and outgoing rates, filters in the page address and CSV export
 - **One address** - The reports and rules of one address in one list, with customer context and incident report generation
+- **Outgoing attacks** - Your own addresses that sent attacks in the last 7, 30 or 90 days, with their customer, how often and how much, and for each address a text for the customer and a CSV ([guide](docs/how-to/outgoing-attacks.md))
 - **Scrubbers** - What is diverted now and what happens next, readiness and arm state in words, re-arm, manual diversion preview, creation and withdrawal with a required reason (Admin for changes)
 - **Changes** - The audit log in plain words, filtered by the server, with every recorded detail and CSV export (Operator)
 - **Incident Reports** - Generate markdown reports from the pages of a rule or of one address (`GET /v1/reports/incident`). Summary, timeline, peak traffic, audit trail. Copy to clipboard or download .md

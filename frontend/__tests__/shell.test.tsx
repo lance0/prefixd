@@ -116,9 +116,9 @@ describe("menu", () => {
 
   // Defense in depth: the controller enforces each role.
   it.each([
-    ["viewer", ["Reports", "One address"], ["Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "System"]],
-    ["operator", ["Reports", "Changes", "One address"], ["Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "System"]],
-    ["admin", ["Reports", "Changes", "One address"], ["Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "Access", "System"]],
+    ["viewer", ["Reports", "One address", "Outgoing attacks"], ["Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "System"]],
+    ["operator", ["Reports", "Changes", "One address", "Outgoing attacks"], ["Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "System"]],
+    ["admin", ["Reports", "Changes", "One address", "Outgoing attacks"], ["Detectors", "Customers", "Protected addresses", "Scrubbers", "Alerts", "Access", "System"]],
   ] as const)("shows a %s the expected pages", async (role, history, settings) => {
     const first = await open("/events", role)
     expect(names("History")).toEqual(history)
