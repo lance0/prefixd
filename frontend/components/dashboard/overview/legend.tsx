@@ -10,7 +10,7 @@ export function Legend({ series, className }: { series: Series[]; className?: st
   return (
     <ul className={cn("flex flex-wrap gap-x-5 gap-y-1 text-xs", className)}>
       {series.map(({ key, label, detail, color }) => (
-        <li key={key} className="flex items-center gap-2"><Swatch color={color} /><span className={cn(key !== "other" && "font-mono")}>{label}</span>{detail ? <span className="text-muted-foreground @max-4xl:hidden">{detail}</span> : null}</li>
+        <li key={key} className="flex max-w-full items-center gap-2"><Swatch color={color} /><span title={label} className={cn("min-w-0 truncate", key !== "other" && "font-mono")}>{label}</span>{detail ? <span className="text-muted-foreground @max-4xl:hidden">{detail}</span> : null}</li>
       ))}
     </ul>
   )

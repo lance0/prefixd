@@ -125,20 +125,20 @@ function AttackReports({ attack, level }: { attack: Attack; level?: "h2" }) {
       <section aria-label="Reported rate">
         <Heading level={level} aside={attack.peak === null ? null : `Highest ${formatBps(attack.peak)}`}>Reported rate, last hour</Heading>
         {attack.peak === null
-          ? <p className="text-muted-foreground">The detectors sent no rate with their reports.</p>
+          ? <p className="text-muted-foreground">{attack.reports === 0 ? `${rates.shortened ? "Its last report is older than the loaded ones." : "No report in the last hour."} The attack is still open.` : "The detectors sent no rate with their reports."}</p>
           : attack.times.length < 2 ? <p className="text-muted-foreground">Too many reports to draw.</p>
           : <AttackChart attack={attack} color={COLOR} className="h-33" />}
         {coverage ? <p className="mt-2 text-xs text-pretty text-muted-foreground">{coverage}</p> : null}
       </section>
-      <section aria-label="Latest reports">
+      <section aria-label="Latest reports" className="@container">
         <Heading level={level} aside={rates.shortened ? `${attack.reports} loaded` : `${attack.reports} in the last hour`}>Latest reports</Heading>
         <ul>
           {attack.recent.map((event) => (
-            <li key={event.event_id} className="flex h-8 items-center gap-3">
-              <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full", event.action !== "ban" && "bg-muted-foreground")} style={event.action === "ban" ? { background: COLOR } : undefined} />
-              <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} className="truncate rounded-sm hover:underline">{event.source}</Link>
-              <span className="whitespace-nowrap tabular-nums">{event.action === "unban" ? "Called it off" : event.bps !== null ? formatBps(event.bps) : event.pps !== null ? formatPps(event.pps) : "No rate"}</span>
-              <span className="ml-auto text-muted-foreground"><Ago at={event.ingested_at} /></span>
+            <li key={event.event_id} className="flex min-h-8 items-center gap-x-3 @max-3xs:flex-wrap @max-3xs:py-1.5">
+              <span aria-hidden="true" className={cn("size-1.5 shrink-0 rounded-full @max-3xs:mt-1.75 @max-3xs:self-start", event.action !== "ban" && "bg-muted-foreground")} style={event.action === "ban" ? { background: COLOR } : undefined} />
+              <Link href={`/events?id=${encodeURIComponent(event.event_id)}`} className="truncate rounded-sm hover:underline @max-3xs:grow @max-3xs:basis-4/5 @max-3xs:wrap-anywhere @max-3xs:whitespace-normal">{event.source}</Link>
+              <span className="whitespace-nowrap tabular-nums @max-3xs:pl-4.5">{event.action === "unban" ? "Called it off" : event.bps !== null ? formatBps(event.bps) : event.pps !== null ? formatPps(event.pps) : "No rate"}</span>
+              <span className="ml-auto whitespace-nowrap text-muted-foreground @max-3xs:ml-0 @max-3xs:pl-4.5"><Ago at={event.ingested_at} /></span>
             </li>
           ))}
         </ul>

@@ -11,6 +11,7 @@ import { Confidence } from "@/components/dashboard/report-parts"
 import { Address, StatusDot } from "@/components/dashboard/rule-parts"
 import { Button } from "@/components/ui/button"
 import { OPEN_GROUPS, useSignalGroups } from "@/hooks/use-api"
+import { useHeldAttacks } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { useList, type ListSource } from "@/hooks/use-list"
 import { useNames } from "@/hooks/use-overview"
@@ -71,6 +72,22 @@ function openWords({ count, has_more: hasMore }: { count: number; has_more: bool
   return `${hasMore ? "More than " : ""}${count} ${count === 1 && !hasMore ? "waits" : "wait"} for more reports.`
 }
 
+/**
+ * The reports of open attacks that made no rule. Another report of the same attack can have
+ * one, so this counts reports, not attacks. The link lists the same ones.
+ */
+function WithoutRule() {
+  const { data, error } = useHeldAttacks()
+
+  if (error || (data && !data.isAll)) return " Reports of open attacks without a rule could not all be read."
+
+  if (!data || data.reports.length === 0) return null
+  const { length } = data.reports
+  const rule = data.reports.some(({ attack }) => attack?.coverage === "unknown") ? "known rule" : "rule"
+
+  return <> <Link href="/events?attack=none,unknown" className="text-foreground underline underline-offset-4">{length === 1 ? `1 report of an open attack has no ${rule} of its own.` : `${length} reports of open attacks have no ${rule} of their own.`}</Link></>
+}
+
 /** What the detectors reported together, attack by attack. */
 export function GroupsTab() {
   const { values, refusal, isFiltered, change, clear, selected, select } = useUrlFilters(FILTERS, DEFAULTS, CHOICES)
@@ -87,7 +104,7 @@ export function GroupsTab() {
       onOpenPage={() => router.push(`/correlation/groups/${selected}`)}
       panel={selected === null ? null : (props) => <GroupPanel key={selected} id={selected} group={list.rows?.find((group) => group.group_id === selected)} {...props} />}
     >
-      <PageHeader title="Attacks" note={<>Reports of one attack from all detectors together.{openIsOld ? " How many wait for more reports is not known." : open ? ` ${openWords(open)}` : ""}</>} />
+      <PageHeader title="Attacks" note={<>Reports of one attack from all detectors together.{openIsOld ? " How many wait for more reports is not known." : open ? ` ${openWords(open)}` : ""}<WithoutRule /></>} />
       <Filters onClear={isFiltered ? clear : null}>
         <SelectFilter label="Status" value={values.status} options={STATUS_OPTIONS} onChange={(status) => change({ status })} />
         <SelectFilter label="Attack" value={values.vector === "all" ? "" : values.vector} options={VECTOR_OPTIONS} onChange={(vector) => change({ vector })} />
@@ -95,7 +112,7 @@ export function GroupsTab() {
       </Filters>
       <List
         name="attacks" list={list} columns={columns} idOf={idOf} timeOf={timeOf} selected={selected} onSelect={select} refusal={refusal} onClear={isFiltered ? clear : null}
-        empty={{ title: "No attack is stored", detail: "Only reports about an address of a customer are listed here, and only while correlation is on.", action: <Button variant="outline" size="sm" nativeButton={false} role="link" render={<Link href="/events" />}>Show all reports</Button> }}
+        empty={{ title: "No attack is listed", detail: "Only reports about an address of a customer are listed here, and only while correlation is on.", action: <Button variant="outline" size="sm" nativeButton={false} role="link" render={<Link href="/events" />}>Show all reports</Button> }}
         failure={(error) => apiErrorMessage(error, "Detectors can still send reports.")}
       />
     </WithDetails>

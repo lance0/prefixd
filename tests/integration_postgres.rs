@@ -193,6 +193,184 @@ async fn test_safelist_prefix_overlap_postgres_mock_parity() {
 }
 
 #[tokio::test]
+async fn safelist_ipv6_length_spelling_refused_and_stored_row_remains_deletable() {
+    use prefixd::error::PrefixdError;
+    use serde_json::json;
+
+    let ctx = TestContext::new().await;
+    let app = prefixd::api::create_test_router(ctx.state.clone());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/safelist")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "prefix": "2001:db8::/032", "reason": "bad spelling" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["code"], "validation_failed", "{body}");
+    assert_eq!(
+        body["error"], "invalid request: IPv6 prefix length must not have a leading zero",
+        "{body}"
+    );
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+
+    // A row stored by an earlier release reproduces the cast failure.
+    let seed = "INSERT INTO safelist (prefix, added_at, added_by, reason) \
+                VALUES ('2001:db8::/032', now(), 'legacy', 'seeded')";
+    sqlx::query(seed).execute(&ctx.pool).await.unwrap();
+    match ctx.repo.is_safelisted("198.51.100.1").await.unwrap_err() {
+        PrefixdError::Database(error) => assert!(
+            error
+                .to_string()
+                .contains("invalid input syntax for type inet"),
+            "{error}"
+        ),
+        other => panic!("expected a database error, got {other:?}"),
+    }
+    let invalid: Vec<String> = sqlx::query_scalar(
+        "SELECT prefix FROM safelist WHERE NOT pg_input_is_valid(prefix, 'inet')",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(invalid, vec!["2001:db8::/032".to_string()]);
+    assert!(
+        ctx.state
+            .protection_warnings(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+            .await
+            .is_none(),
+        "an unparsable stored row must leave coverage unknown, not a partial answer"
+    );
+
+    // The dashboard and API delete the exact stored spelling.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::delete("/v1/safelist/2001:db8::%2F032")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    assert!(!ctx.repo.is_safelisted("198.51.100.1").await.unwrap());
+
+    // prefixdctl removes the same stored spelling through the HTTP route.
+    sqlx::query(seed).execute(&ctx.pool).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let served = app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
+    let output = tokio::time::timeout(
+        EVENT_WAIT,
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+            .args([
+                "--api",
+                &api,
+                "--token",
+                "safelist-test-token",
+                "safelist",
+                "remove",
+                "2001:db8::/032",
+            ])
+            .env_remove("PREFIXD_TOKEN")
+            .env_remove("PREFIXD_API_TOKEN")
+            .env_remove("PREFIXD_SESSION_COOKIE")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("prefixdctl completes")
+    .expect("run prefixdctl");
+    server.abort();
+    let _ = server.await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("Removed 2001:db8::/032 from safelist"),
+        "{stdout}"
+    );
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    assert!(!ctx.repo.is_safelisted("198.51.100.1").await.unwrap());
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'safelist_remove' AND target_id = $1",
+    )
+    .bind("2001:db8::/032")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 2);
+}
+
+#[tokio::test]
+async fn safelist_accepted_spellings_cast_in_postgresql() {
+    let ctx = TestContext::new().await;
+    let accepted = [
+        "203.0.113.0/08",
+        "203.0.113.5/24",
+        "2001:DB8::/32",
+        "203.0.113.10",
+        "2001:db8::/0",
+        "2001:0db8::1/64",
+        "203.0.112.0/22",
+        "10.0.0.0/8",
+    ];
+    for value in accepted {
+        assert!(
+            prefixd::config::parse_safelist_prefix(value).is_ok(),
+            "{value} must be accepted"
+        );
+        let cast: String = sqlx::query_scalar("SELECT ($1::inet)::text")
+            .bind(value)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap_or_else(|error| panic!("{value}: {error}"));
+        assert!(!cast.is_empty(), "{value}");
+    }
+    // IPv4-mapped IPv6 casts and parses; the safelist policy refuses it separately.
+    assert!(prefixd::config::parse_safelist_prefix("::ffff:203.0.113.0/120").is_ok());
+    let mapped: String = sqlx::query_scalar("SELECT ($1::inet)::text")
+        .bind("::ffff:203.0.113.0/120")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(!mapped.is_empty());
+    // Negative control: the refused spelling neither parses nor casts.
+    assert_eq!(
+        prefixd::config::parse_safelist_prefix("2001:db8::/032"),
+        Err(prefixd::config::SafelistPrefixError::LeadingZero)
+    );
+    let error = sqlx::query_scalar::<_, String>("SELECT ($1::inet)::text")
+        .bind("2001:db8::/032")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid input syntax for type inet"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn test_cli_operator_list_matches_shipped_schema() {
     async fn list(ctx: &TestContext, format: &str) -> String {
         let output = tokio::time::timeout(
@@ -9404,7 +9582,7 @@ async fn test_ip_history_and_incident_fail_on_selected_corrupt_mitigations() {
 
 #[tokio::test]
 async fn test_mitigation_search_is_literal_complete_and_matches_postgres() {
-    use prefixd::db::{MitigationCursor, MitigationListParams, MockRepository, RepositoryTrait};
+    use prefixd::db::{ListCursor, MitigationListParams, MockRepository, RepositoryTrait};
     use std::sync::Arc;
     use uuid::Uuid;
 
@@ -9461,9 +9639,9 @@ async fn test_mitigation_search_is_literal_complete_and_matches_postgres() {
                     break;
                 }
                 let last = page.last().unwrap();
-                cursor = Some(MitigationCursor {
-                    created_at: last.created_at,
-                    mitigation_id: last.mitigation_id,
+                cursor = Some(ListCursor {
+                    timestamp: last.created_at,
+                    id: last.mitigation_id,
                 });
             }
             assert_eq!(ids.len(), expected, "query {query:?}");
@@ -9512,6 +9690,141 @@ async fn test_mitigation_search_is_literal_complete_and_matches_postgres() {
     let result: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(result["count"], 1);
     assert_eq!(result["mitigations"][0]["customer_id"], "Literal_%\\β");
+}
+
+#[tokio::test]
+async fn mitigations_can_be_listed_by_the_next_to_expire() {
+    use prefixd::db::{
+        ListCursor, MitigationListParams, MitigationSort, MockRepository, RepositoryTrait,
+    };
+    use std::sync::Arc;
+    use uuid::Uuid;
+
+    let ctx = TestContext::new().await;
+    let repositories: [Arc<dyn RepositoryTrait>; 2] =
+        [ctx.repo.clone(), Arc::new(MockRepository::new())];
+    let now: jiff::Timestamp = "2026-10-27T10:00:00Z".parse().unwrap();
+    let minutes = jiff::SignedDuration::from_mins;
+    // ID, minutes since it was added, minutes that are left. 2, 5 and 6 end together, 4 is overdue.
+    let live = [
+        (1_u128, 5, 60),
+        (2, 4, 10),
+        (3, 3, 30),
+        (4, 2, -3),
+        (5, 1, 10),
+        (6, 0, 10),
+    ];
+    let by_end = [4_u128, 2, 5, 6, 3, 1].map(Uuid::from_u128);
+    let newest_first = [6_u128, 5, 4, 3, 2, 1].map(Uuid::from_u128);
+    let statuses = [MitigationStatus::Active, MitigationStatus::Escalated];
+
+    for repo in &repositories {
+        for (id, age, left) in live.into_iter().chain([(7, 90, -80)]) {
+            let mut mitigation = inventory_mitigation(
+                "203.0.113.10/32",
+                "iad1",
+                now - minutes(age),
+                if id == 7 {
+                    MitigationStatus::Expired
+                } else {
+                    MitigationStatus::Active
+                },
+            );
+            mitigation.mitigation_id = Uuid::from_u128(id);
+            mitigation.expires_at = now + minutes(left);
+            mitigation.match_criteria.dst_ports = vec![u16::try_from(id).unwrap()];
+            mitigation.scope_hash = mitigation.match_criteria.compute_scope_hash();
+            repo.insert_mitigation(&mitigation).await.unwrap();
+        }
+        for limit in 1..=7 {
+            for (sort, expected) in [
+                (MitigationSort::ExpiresAt, by_end),
+                (MitigationSort::CreatedAt, newest_first),
+            ] {
+                let mut ids = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let params = MitigationListParams {
+                        limit,
+                        sort,
+                        cursor,
+                        ..Default::default()
+                    };
+                    let page = repo
+                        .list_mitigations(Some(&statuses), None, None, None, &params)
+                        .await
+                        .unwrap();
+                    let Some(last) = page.last() else { break };
+                    cursor = Some(ListCursor {
+                        timestamp: match sort {
+                            MitigationSort::CreatedAt => last.created_at,
+                            MitigationSort::ExpiresAt => last.expires_at,
+                        },
+                        id: last.mitigation_id,
+                    });
+                    ids.extend(page.iter().map(|row| row.mitigation_id));
+                }
+                assert_eq!(ids, expected, "{sort:?} with {limit} in a page");
+            }
+        }
+    }
+
+    let app = ctx.router().await;
+    let get = async |query: String| {
+        let uri = format!("/v1/mitigations?status=active&limit=2{query}");
+        let request = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+        )
+    };
+    for (sort, prefix, expected) in [
+        ("&sort=expires_at", "mx1.", by_end),
+        ("&sort=created_at", "m1.", newest_first),
+        ("", "m1.", newest_first),
+    ] {
+        let mut ids = Vec::new();
+        let mut next = String::new();
+        loop {
+            let (status, page) = get(format!("{sort}{next}")).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            for row in page["mitigations"].as_array().unwrap() {
+                ids.push(
+                    row["mitigation_id"]
+                        .as_str()
+                        .unwrap()
+                        .parse::<Uuid>()
+                        .unwrap(),
+                );
+            }
+            let Some(cursor) = page["next_cursor"].as_str() else {
+                break;
+            };
+            assert!(cursor.starts_with(prefix), "{sort}: {cursor}");
+            next = format!("&cursor={cursor}");
+        }
+        assert_eq!(ids, expected, "{sort}");
+    }
+
+    let (_, page) = get("&sort=expires_at".into()).await;
+    let by_end_cursor = page["next_cursor"].as_str().unwrap();
+    let (_, page) = get(String::new()).await;
+    let newest_cursor = page["next_cursor"].as_str().unwrap();
+    for query in [
+        "&sort=".to_string(),
+        "&sort=expires".into(),
+        "&sort=EXPIRES_AT".into(),
+        format!("&cursor={by_end_cursor}"),
+        format!("&sort=expires_at&cursor={newest_cursor}"),
+    ] {
+        let (status, body) = get(query.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+    }
 }
 
 #[tokio::test]

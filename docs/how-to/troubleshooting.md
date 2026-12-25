@@ -398,7 +398,7 @@ by default, with the same IDs and deadlines.
 **The API answers `502` after a GoBGP restart, and the controller logs
 `failed to lookup address information`:**
 
-The controller is on a network that no longer exists. Up to 0.31.0, any restart
+The controller is on a network that no longer exists. Up to 0.31.1, any restart
 or crash of GoBGP does this. Recreate both, then move to the layout with
 [its own network service](upgrading.md#gobgp-network-service):
 

@@ -9,24 +9,31 @@ fallback for older controllers:
   `retained` as unreadable and omits per-prefix `unexported` detail lines
   under `*_export_unexported` (the top-level health status and reason still
   display).
-- The newer dashboard requires `retained: false` before a listed health entry
-  gives the current `"Not exported to any peer."` label, so it hides that label
-  against an older controller. A rule's own page can still show it from the
-  rule's own export evidence when that evidence is `observed` and not
-  `historical`; both controllers report that.
+- The newer dashboard shows a listed rule without `retained: false` as
+  `"Not exported to any peer."` with a note that this can be from an earlier
+  read. Against an older controller it says so for every listed rule.
 - Older clients ignore `retained` and treat retained warnings as current export
   failures.
+- The newer dashboard against an older controller counts an attack that has a
+  rule a second time as one without a rule, because older controllers do not
+  send the location of a report. If you roll the controller back, roll the
+  dashboard back too.
 
 Update other health clients to check `retained` on each `unexported` entry and
 `historical` on each export summary. An entry is `retained: true` when its own
 read failed, its ownership tenure ended, the candidate inventory failed in this
 tenure, or one of its listed Established peers changed state or restarted; a
 retained warning is not a current export failure. `observed_at` now dates
-successful reads only and stays historical across ownership loss until a read
-succeeds in the new tenure. Blackhole read failures degrade health with
+successful reads only. While there are rules, it stays historical across
+ownership loss until a read succeeds in the new tenure. Blackhole read failures degrade health with
 `blackhole_export_error` even after a committed read.
 
-Reload the [alert rules](grafana.md#export-alerts) and route
+Install the new [alert rules](grafana.md#export-alerts)
+(`grafana/prometheus-alerts.yml`) with the controller. In Compose a reload can
+keep reading the old file, so recreate the container:
+`docker compose up -d --no-deps --force-recreate prometheus`. With your own
+Prometheus, copy the file and reload. Until then one failed export read
+restarts the five-minute wait of the old rule. Route
 `PrefixdBlackholeExportUnknown` alongside `PrefixdBlackholeNotExported`.
 The new warning fires after 1 minute of read errors on the active controller
 and clears as soon as Prometheus evaluates a clean sample. The five-minute
@@ -45,7 +52,7 @@ whichever is longer.
 
 ## GoBGP network service
 
-Only for Compose installs with the `gobgp` profile, after 0.31.0.
+Only for Compose installs with the `gobgp` profile, after 0.31.1.
 
 **If an override file sets or resets `ports` for `gobgp`, move that to
 `gobgp-net` before `up -d`. A leftover `ports: !reset []` publishes port 179 on
@@ -91,7 +98,95 @@ controller keeps running. After the change, use `prefixd-gobgp-net` in
 To go back to an older `docker-compose.yml`, restore the override file too and
 add `--remove-orphans`, because `gobgp-net` still holds port 179.
 
+## Alertmanager attack labels
+
+Alertmanager attack reports now read only `labels.victim_ip` and
+`labels.vector`. `labels.instance` and `labels.alertname` are ordinary alert
+labels, and the address and vector were never read from annotations. prefixd
+still reads `annotations.bps`, `annotations.pps` and
+`annotations.top_src_ports`; keep them. A firing alert without `labels.victim_ip`
+or `labels.vector` gets its own `validation_failed` result, creates no event or
+rule, leaves other alerts in the batch processed, and returns HTTP 200 so it is
+not retried forever.
+
+Setups that relied on the `labels.instance` or `labels.alertname` fallback stop
+creating rules. Set the two labels on the attack rules, or add them with
+Prometheus alert relabeling for attack alerts carrying the `prefixd_attack:
+"true"` route label used in [Alertmanager setup](deployment.md#alertmanager-setup):
+
+```yaml
+# prometheus.yml
+alerting:
+  alert_relabel_configs:
+    - source_labels: [prefixd_attack, victim_ip, instance]
+      separator: ';'
+      regex: 'true;;([0-9.]+)(?::[0-9]+)?'
+      target_label: victim_ip
+      replacement: '$1'
+    - source_labels: [prefixd_attack, vector, alertname]
+      separator: ';'
+      regex: 'true;;(.+)'
+      target_label: vector
+      replacement: '$1'
+```
+
+A label that an attack rule already sets stays as it is. For an IPv6
+`instance`, set `victim_ip` explicitly in the rule. Move the route off
+`severity` to an operator-owned label. On that route, group by `victim_ip` and
+`vector` with a short `group_wait` and `group_interval`; the defaults can hold a
+second victim's alert back for up to five minutes.
+
+**Keep the old route to prefixd beside the new one until every alert that fired
+before the change has resolved.** New labels make a new alert. The old one
+resolves with its old labels, so the new route alone never delivers its end, and
+its rule stays until it expires; with `reports_end` on, prefixd can also keep
+renewing it. Keeping the old route is safe: an ordinary alert on it gets only
+`validation_failed`.
+
+A resolved alert that lacks `labels.victim_ip` or `labels.vector` reads the
+missing values from its stored firing, found by `fingerprint` and `startsAt`, so
+an attack opened by 0.31.0 from `labels.instance` ends when its resolved
+notification arrives. A resolve with missing labels and no
+stored firing fails validation without a retry; see the
+[API reference](../reference/api.md#alertmanager-webhook).
+
+## FastNetMon vector selection after 0.31
+
+Upgrade the controller, then replace the notify script on every FastNetMon
+Community host; the native JSON endpoint needs only the controller. For the
+standard path:
+
+```bash
+sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
+```
+
+An installed old script keeps sending the old vectors. These incoming reports
+change:
+
+- A flood that FastNetMon counts only in its total, such as GRE or ESP, is now
+  `unknown` instead of the vector of whatever TCP, UDP or ICMP runs beside it.
+  The shipped `unknown_conservative` playbook then polices all traffic to the
+  victim to 1 Mbit/s. With `reports_end: true` for `fastnetmon`, that rule is
+  renewed for as long as the attack stays open, up to its automatic stop (6
+  hours by default); without it, the rule ends after 60 seconds. Check your own
+  `unknown` playbook, or add one: without it, such an attack gets no rule.
+- Small TCP ACKs beside large packets of another protocol are also `unknown`,
+  because the counters cannot tell a small ACK flood beside a large UDP download
+  from normal ACKs beside a UDP flood.
+- A mixed attack in which no protocol has half of the packets is also `unknown`.
+  On a VPN endpoint, so is a small-packet UDP flood beside large ESP or GRE
+  packets.
+- The native endpoint no longer calls an ICMP flood `syn_flood`.
+- A direct flood on a DNS, NTP or other UDP server is now `udp_flood` instead of
+  `udp_amplification` on the server's own port.
+
+[When the vector is unknown](detectors/fastnetmon.md#when-the-vector-is-unknown)
+gives the exact rule.
+
 ## Upgrade checklist
+
+These steps are for an upgrade from 0.30.0. From 0.31.0 follow
+[v0.31.0 → 0.31.1](#v0310--0311); rustbgpd and PostgreSQL stay as they are.
 
 ### Every install
 
@@ -110,15 +205,22 @@ add `--remove-orphans`, because `gobgp-net` still holds port 179.
 
 | You use | Do this | When |
 |---|---|---|
-| FastNetMon script | Remove `EVENT_POST_ATTEMPTS`; after controller upgrades, install the new script and check `min_bps`/`min_pps` playbooks. [FastNetMon restart retries](#fastnetmon-restart-retries), [FastNetMon outgoing reports](#fastnetmon-outgoing-reports) | Before, after |
-| webhook or Alertmanager senders | Check port arrays, source/size fields, event IDs, NULs and time formats; handle `paused`, `attack_already_ended`, `awaiting_corroboration` and retryable 503 responses; inspect `failed` on 200. [Check webhook port formats](#check-webhook-port-formats), [Late detector reports](#late-detector-reports), [Time text and input](#time-text-and-input) | Before, after |
+| FastNetMon script | Remove `EVENT_POST_ATTEMPTS`; after controller upgrades, install the new script and check `min_bps`/`min_pps` and `unknown` playbooks. [FastNetMon restart retries](#fastnetmon-restart-retries), [FastNetMon outgoing reports](#fastnetmon-outgoing-reports), [FastNetMon vector selection after 0.31](#fastnetmon-vector-selection-after-031) | Before, after |
+| webhook or Alertmanager senders | Check port arrays, field paths, source/size fields, event IDs, NULs and time formats; handle `paused`, `attack_already_ended`, `awaiting_corroboration` and retryable 503 responses; inspect `failed` on 200. [Check webhook port formats](#check-webhook-port-formats), [Check webhook field paths](#check-webhook-field-paths), [Late detector reports](#late-detector-reports), [Time text and input](#time-text-and-input) | Before, after |
+| Alertmanager attack alerts | Add `labels.victim_ip` and `labels.vector` (or relabel them) and add a route for an operator-owned label. Remove the old route to prefixd only after every alert from before the change has resolved. [Alertmanager attack labels](#alertmanager-attack-labels) | Before, after |
 | own scripts that read exit codes, outcomes or times | Parse times instead of comparing their text; handle exit 4, 9 and 12, withdrawal `not_saved`/`unknown`/`pending`, `paused`, `attack_already_ended` and bulk `failed`/`pending`/`unknown` counts. [Time text and input](#time-text-and-input), [Withdrawal answers](#withdrawal-answers), [Review protection loss](#review-protection-loss) | Before, after |
 | API or configuration clients | Send configuration `revision` on every `PUT`; handle playbook `mode`, missing `policy_profile`, audit filters, account columns, typed errors and missing policy decisions. [Update configuration writers](#update-configuration-writers), [Update the API clients](#update-the-api-clients) | Before, after |
 | alert destinations with event filters | Add `event.not_owned`, `event.outgoing_only`, `attack.unprotected` and `attack.ending`; remove `mitigation.escalated` and review lists that become empty. [Uncovered address warnings](#uncovered-address-warnings), [Remove escalation filters](#remove-escalation-filters) | Before |
-| monitoring and alert rules | Update alert rules and log filters for health reasons, lease `estimate_lapsed`/`unknown`, `router_sessions`, timeout causes and read-abort counts. [Update monitoring](#update-monitoring), [Update lease state monitors](#update-lease-state-monitors) | After |
+| alert destinations | After the upgrade press **Send test message** for every destination and replace a URL that redirects with its final URL. [Send a test alert](alerting.md#send-a-test-alert) | After |
+| `http.rate_limit.burst` or `timers.reconciliation_interval_seconds` set to `0` | Raise it to at least `1`; the new `prefixd --check` refuses `0`. [Rate limit burst minimum](#rate-limit-burst-minimum), [Reconciliation interval minimum](#reconciliation-interval-minimum) | Before |
+| scripts that `PUT /v1/config/alerting` with `"***"` | Send `saved_index`. [Alerting API secret merge](#alerting-api-secret-merge-saved_index) | Before |
+| ICMP playbooks or scripts with ports | Remove `require_top_ports: true` from `icmp_flood` playbooks and `dst_ports` from manual ICMP rules. [ICMP rules and destination ports](#icmp-rules-and-destination-ports) | Before |
+| scripts that run `prefixdctl operators create` | Use 8 to 256 bytes. [Password length](#password-length-in-prefixdctl) | Before |
+| monitoring and alert rules | Update alert rules and log filters for health reasons, lease `estimate_lapsed`/`unknown`, `router_sessions`, timeout causes, read-abort counts and export alerts. [Update monitoring](#update-monitoring), [Update lease state monitors](#update-lease-state-monitors), [Export evidence after 0.31](#export-evidence-after-031) | After |
 | Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.90.0. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
 | GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; move `ports` and `networks` overrides to `gobgp-net`, skip lease checks and verify routes. [GoBGP network service](#gobgp-network-service), [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
 | several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039) | Before, during |
+| safelist entries from an earlier release | Find stored rows PostgreSQL cannot cast to `inet` and delete them by exact text before upgrading; check `safelist.prefixes` for IPv6 lengths with a leading zero. [Safelist IPv6 prefix lengths](#safelist-ipv6-prefix-lengths) | Before |
 | blackhole playbooks | Review blackhole leasing and detector sources, and run the new `prefixd --check` before you stop 0.30.0. It refuses an enforced blackhole step without its own lease or a listed source, as do startup, reload and save, even if 0.30.0 runs with that step now. The copy for going back needs `blackhole.detector_sources`. [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks), [Schema 029 is one-way](#schema-029-is-one-way) | Before |
 | PostgreSQL 14 or 15 | Move to 16 or 18 first. prefixd does not check the version and still starts. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
 | a connection pooler or a low `max_connections` | Allow four more connections per controller for searches and observations. [Update the API clients](#update-the-api-clients) | Before |
@@ -393,6 +495,32 @@ before upgrading. Each JSONPath must select one array of integers from 0 to
 instead of losing the port restriction. Check `results[].error` even on HTTP
 200. See the [generic webhook example](detectors/generic-webhook.md).
 
+## Check webhook field paths
+
+Every `fields.*` JSONPath in a generic webhook adapter must now select at most
+one value. A missing path keeps the field's existing default: `ban` for action,
+receipt time for timestamp, absent rates, confidence, source ID and ports, and
+`unknown` or `default_vector` for vector. A `null` value keeps that default for
+action, vector, rates, confidence, source ID and ports; `victim_ip` is
+required, so a missing or null `victim_ip` is refused, and a null `timestamp`
+refuses a ban and becomes the receipt time for an unban. Selecting several
+values rejects that event with a `validation_failed` mapping error, except that
+an unban drops several matches for `timestamp`, `bps`, `pps`, `confidence` or
+either port path as it does a bad value. Previously several matches were
+silently dropped, so a webhook that worked by accident now gets an error. Check
+every field path and every `computed` transform path against a real payload,
+and inspect `results[].error` even on HTTP 200. An `action` path selecting two
+`"unban"` values used to default to `ban`, which could create or extend a rule;
+it is now refused.
+
+An unban still reaches its rules when `timestamp`, `bps`, `pps`, `confidence`,
+`top_dst_ports` or `top_src_ports` selects several values or a bad value: those
+fields are dropped as before. Several matches on `action`, `vector`,
+`victim_ip` or `source_id` refuse the event. A signed allowlist ban whose
+`source_id` path selects several values is a per-item mapping error instead of
+the previous `400` refusal. See
+[each field path selects one value](detectors/generic-webhook.md#each-field-path-selects-one-value).
+
 ## Uncovered address warnings
 
 Unfiltered alert destinations now receive `event.not_owned` for bans outside
@@ -498,6 +626,37 @@ after a restart, remove it from every configuration file as well.
 A failed import stops initial startup or leaves a standby unready until a
 retry succeeds. Check the stored safelist for entries added by older standbys:
 upgrading never removes them.
+
+## Safelist IPv6 prefix lengths
+
+New releases refuse an IPv6 prefix length with a leading zero, such as
+`2001:db8::/032`, in the API, `prefixd --check`, startup, reload and configured
+imports. PostgreSQL cannot parse that length as `inet`, so storing it as text
+would make every safelist overlap check fail until the row is deleted. IPv4
+lengths with a leading zero, host bits and uppercase IPv6 remain accepted.
+
+Delete any stored bad row before upgrading. The old release still deletes the
+exact stored spelling through the dashboard, the API or
+`prefixdctl safelist remove '<prefix>'`; 0.31.0 also records the audit entry.
+Find every stored row PostgreSQL cannot cast:
+
+```sql
+SELECT prefix FROM safelist WHERE NOT pg_input_is_valid(prefix, 'inet');
+```
+
+Delete each row by its exact stored spelling, and remove that spelling from
+`safelist.prefixes` in every controller's `prefixd.yaml` before upgrading. The
+new release refuses that file.
+
+If a bad row remains after upgrading, startup still starts (configuration
+validation does not read stored rows), logs `invalid stored safelist prefix`
+with the prefix hash and `customer protection coverage unknown`, and reports
+protection coverage as unknown. Until the row is deleted: safelist overlap
+checks fail; configuration reload (`POST /v1/config/reload`) fails with `503
+storage_unavailable`; adding a non-host safelist entry fails with `503
+storage_unavailable`; and renewal and ending passes for open attacks fail.
+Delete the stored row first, through the dashboard, API or `prefixdctl safelist
+remove '<prefix>'`, and reload or repair afterward.
 
 ## Time text and input
 
@@ -801,6 +960,27 @@ tables, before DDL execution or the separate wait for the migration advisory
 lock. See
 [Check the running schema version](#check-the-running-schema-version).
 
+## Alerting API secret merge (`saved_index`)
+
+`GET /v1/config/alerting` now includes a 0-based `saved_index` field on every
+returned destination, and `PUT /v1/config/alerting` resolves redacted `"***"`
+secrets and kept `*_env` bindings solely from `saved_index` (matching the
+current `revision`) instead of guessing by channel, region, URL or uniqueness.
+
+- **Clients that read, edit and write back the `GET` response keep working.**
+  Upgrade the dashboard together with the controller so edits send
+  `saved_index` back and flag cards whose saved position changed under an open
+  draft.
+- **Update hand-built `PUT /v1/config/alerting` scripts.** Any script that
+  constructs a `PUT` body by hand with `"***"` secrets or kept `*_env` keys
+  without `saved_index` now receives `400 validation_failed` naming the
+  destination. Include `saved_index` from `GET /v1/config/alerting` or supply
+  literal secrets.
+- **Keep `saved_index` out of configuration files.** `saved_index` is an
+  API-only field; it is never written to `alerting.yaml` and is refused by
+  startup, `prefixd --check` and reload if added to `alerting.yaml` or inline
+  `alerting` in `prefixd.yaml`.
+
 ## Rate limit burst minimum
 
 `http.rate_limit.burst` must now be at least `1`. Previously `burst: 0` passed
@@ -810,11 +990,53 @@ indefinitely while liveness and readiness probes stayed healthy. Any
 `prefixd --check` with an error naming `http.rate_limit.burst`; raise `burst`
 to at least `1` (default `500`) before upgrading.
 
+## Reconciliation interval minimum
+
+`timers.reconciliation_interval_seconds` must now be at least `1`. Previously
+`0` passed startup and `prefixd --check` and then panicked the reconciliation
+loop, leaving the server accepting bans without expiring or repairing rules.
+Any `prefixd.yaml` that sets `timers.reconciliation_interval_seconds: 0` now
+fails startup, reload and `prefixd --check` with an error naming
+`timers.reconciliation_interval_seconds`; raise it to at least `1` (default
+`30`) before upgrading.
+
 ## Password length in `prefixdctl`
 
 `prefixdctl operators create` now refuses a password shorter than 8 or longer
 than 256 bytes, as the API does. A script that creates accounts with a shorter
 one exits with code 1. Existing accounts keep signing in.
+
+## ICMP rules and destination ports
+
+An `icmp_flood` ban that reported destination ports created a rule with ICMP and
+a port, which matches no packet. Policy now ignores those ports, so the next ban
+gets a rule for all ICMP to the victim. Check before upgrading:
+
+- **Playbooks.** An `icmp_flood` playbook with `require_top_ports: true` is no
+  longer selected. Remove that line to act on ICMP floods.
+- **Scripts.** `POST /v1/mitigations`, `POST /v1/vpn/mitigations` and their
+  previews refuse `icmp` or `icmpv6` with `dst_ports` with `400`. So do
+  `/v1/diversions`, `/v1/vpn/diversions` and their previews for every protocol
+  number other than 6 and 17. Stored diversions stay readable and are still
+  withdrawn.
+- **Live rules.** An existing ICMP rule with ports is no longer extended or
+  renewed. It ends at its deadline or with its unban. A detector that reports an
+  attack only once doesn't replace it: create a manual rule for an ICMP attack
+  that is still running.
+- **Quotas.** The old rule and its replacement each use a quota slot until the
+  old one ends. If a quota is full, the replacement is refused with
+  `quota_exceeded`: withdraw the old rule by hand, and the next ban creates it.
+
+## Live discards of all traffic
+
+A detector ban no longer extends an operator's discard of all traffic to a host.
+Only a stored policy decision shows that a playbook created such a rule, and
+0.30.0 and earlier stored none. If an `unknown` playbook with a `discard` step
+created a rule on 0.30.0 and the rule is still live, it counts as an operator's:
+bans without ports are refused with `destination_ports_required`, and the rule
+ends at its TTL. The next ban after that creates a new rule, which later bans
+extend. If the attack is still running, [extend the old
+rule](extending-mitigations.md) by hand.
 
 ## PostgreSQL 16 to 18
 
@@ -1045,6 +1267,9 @@ withdrawn rules or lose pending deletions.
 
 ## Docker Compose Upgrade
 
+These steps are for an upgrade from 0.30.0. From 0.31.0 follow
+[v0.31.0 → 0.31.1](#v0310--0311); rustbgpd and PostgreSQL stay as they are.
+
 **From 0.30.0, replace the controller and dashboard separately.** A plain
 `docker compose up -d` also replaces PostgreSQL and the speaker because
 [container logging changed](#compose-container-log-limits). That drops BGP
@@ -1088,9 +1313,10 @@ docker build -t "$PREFIXD_IMAGE" "$source_dir" &&
 docker build -t "$PREFIXD_DASHBOARD_IMAGE" "$source_dir/frontend"
 ```
 
-Then stage `docker-compose.yml`, `docker-compose.postgres.yml` and
-`scripts/postgres-guard.sh` together in the deployment directory without
-replacing your configuration. The changed service recreates the database
+Then stage `docker-compose.yml`, `docker-compose.postgres.yml`,
+`scripts/postgres-guard.sh` and `grafana/prometheus-alerts.yml` together in
+the deployment directory without replacing your configuration. The changed
+service recreates the database
 container once on the next full `up`. With no `PREFIXD_POSTGRES_MAJOR` it keeps
 16 and the same data. [Moving to 18](#postgresql-16-to-18) is a separate
 maintenance window, not part of the controller upgrade.
@@ -1202,7 +1428,8 @@ dc exec -T postgres psql -X -U prefixd -d "$probe" \
 dc exec -T postgres dropdb -U prefixd "$probe"
 ```
 
-Expect schema **28** and the original row count (including history). Keep the
+Expect schema **28** from 0.30.0 or **39** from 0.31.0, and the original row
+count (including history). Keep the
 dump off the database volume. If verification fails, do not migrate. While
 the database is still unchanged, restart the original container with
 `dc start prefixd-rustbgpd` and check coverage before retrying.
@@ -1221,7 +1448,8 @@ dc exec -T prefixd-rustbgpd bash -c '
   cat <&3' | grep -E '^prefixd_(reconciliation_(runs|repairs)|lease_readds)_total'
 ```
 
-Expect migrations 029–039 once, schema **39/39**, healthy status, no pending
+From 0.30.0, expect migrations 029–039 once; from 0.31.0, expect no new
+migration. In both cases expect schema **39/39**, healthy status, no pending
 withdrawals and the same eligible IDs, expiry times, rules and lease generation.
 While no router peer is Established, active rules make health `degraded`: on
 rustbgpd with `flowspec_export_unexported` or `blackhole_export_unexported`, and
@@ -1234,14 +1462,16 @@ Neither local acceptance nor a received route proves enforcement.
 
 If anything differs, keep inputs off. Check `dc logs prefixd-rustbgpd`,
 [ownership and pending work](#pending-withdrawals-and-rollback) and the
-receiver before proceeding. A failed start may already have migrated the
-database. **After migration, roll back only by restoring the final backup
-to a fresh database.** The old binary refuses schema 39. A restore can
+receiver before proceeding. Only when you came from 0.30.0: a failed start may
+already have migrated the database. **After migration, roll back only by
+restoring the final backup to a fresh database.** The old binary refuses
+schema 39. A restore can
 reactivate rules withdrawn after the dump and lose newer pauses and token
 revocations. [Isolate detectors and reconcile against the speaker before
 reconnecting](#schema-029-is-one-way).
 
-To restore that backup with Compose, keep the order in
+Only when you came from 0.30.0: to restore that backup with Compose, keep the
+order in
 [Schema 029 is one-way](#schema-029-is-one-way). After its steps 1 and 2, restore
 the dump into a fresh database on the running server. Include any override files
 the deployment uses before `docker-compose.restore.yml` in `COMPOSE_FILE`
@@ -1323,7 +1553,8 @@ for `standby` without `--wait`.
 
 ### Full profile maintenance
 
-**The next plain `up` still recreates the speaker and database** when you
+If you have not applied the 0.31.0 Compose file in full, **the next plain
+`up` still recreates the speaker and database** when you
 adopt the new Compose logging settings, even after a successful staged
 upgrade. It also [moves the speaker to rustbgpd 0.90.0](#move-rustbgpd-to-0900);
 read that section first. Schedule it when no attack is running. BGP sessions
@@ -4916,6 +5147,197 @@ prefixdctl migrations
 ---
 
 ## Version-Specific Notes
+
+### v0.31.0 → 0.31.1
+
+This patch replaces the controller, the dashboard, `prefixdctl` and the
+bundled Prometheus alert rules:
+
+- **No migration.** Both 0.31.0 and 0.31.1 use schema 39. Controllers that
+  share a database can be upgraded one at a time, standbys first; confirm
+  health and lease renewal on one controller before replacing the next.
+  [Going back to 0.31.0](#going-back-to-0310) needs no database restore.
+- **No speaker or database change.** rustbgpd 0.88.0 remains the minimum and
+  0.90.0 remains the Compose pin; GoBGP and PostgreSQL stay as they are. Keep
+  the POP, `mode` and speaker target as they are.
+
+**Still on 0.30.0?** Follow [v0.30.0 → 0.31.1](#v0300--0311) instead. It applies
+migrations 029 to 039 once and requires the coordinated stop and verified backup.
+
+#### Before the 0.31.1 upgrade
+
+1. **Run the new `prefixd --check` while 0.31.0 still runs.** 0.31.1 refuses
+   `0` for `http.rate_limit.burst` ([Rate limit burst
+   minimum](#rate-limit-burst-minimum)) and
+   `timers.reconciliation_interval_seconds` ([Reconciliation interval
+   minimum](#reconciliation-interval-minimum)). Raise either setting to at
+   least `1` before replacing the controller. It also refuses an IPv6 length
+   with a leading zero, such as `2001:db8::/032`, in `safelist.prefixes`. The
+   check does not read the database: run the query in [Safelist IPv6 prefix
+   lengths](#safelist-ipv6-prefix-lengths) and delete such a row while 0.31.0
+   still runs.
+2. **Prepare Alertmanager attack labels.** Add `labels.victim_ip` and
+   `labels.vector` on attack rules (or relabel them) and move to an
+   operator-owned route label. Keep the old route to prefixd beside the new
+   one until every alert that fired before the change has resolved. See
+   [Alertmanager attack labels](#alertmanager-attack-labels).
+3. **Update scripts and health clients:**
+   - Hand-built `PUT /v1/config/alerting` scripts that send `"***"` secrets or
+     kept `*_env` keys must include `saved_index`. See [Alerting API secret
+     merge (`saved_index`)](#alerting-api-secret-merge-saved_index).
+   - Scripts that run `prefixdctl operators create` must supply passwords of
+     8 to 256 bytes. See [Password length in
+     `prefixdctl`](#password-length-in-prefixdctl).
+   - Health clients and alert routing must handle `retained`, `historical` and
+     `PrefixdBlackholeExportUnknown`. See [Export evidence after
+     0.31](#export-evidence-after-031).
+4. **Check detectors and playbooks:**
+   - Every field path of a generic webhook must select one value. See [Check
+     webhook field paths](#check-webhook-field-paths).
+   - An `icmp_flood` playbook with `require_top_ports: true` is no longer
+     selected, and manual ICMP rules with `dst_ports` are refused. See [ICMP
+     rules and destination ports](#icmp-rules-and-destination-ports).
+   - More FastNetMon attacks are now `unknown`. Check that a playbook matches
+     that vector and that its rate suits a rule for all traffic to the victim.
+     See [FastNetMon vector selection after
+     0.31](#fastnetmon-vector-selection-after-031).
+5. **Plan the restart.** Keep the speaker running so BGP sessions stay up.
+   Pause detector inputs and let pending withdrawals finish, and confirm that
+   active rule lifetimes and lease remaining time outlast the restart. See
+   [Controller restart](#controller-restart).
+
+#### Install 0.31.1 with Compose
+
+Run these in the deployment directory, keeping your configuration, `.env` and
+overrides. Verify the release and export the `PREFIXD_IMAGE` and
+`PREFIXD_DASHBOARD_IMAGE` digests as in [Stage the images](#stage-the-images).
+Only then stage the `grafana/prometheus-alerts.yml` of the verified release.
+For GoBGP, use `--profile gobgp` and `prefixd-gobgp` instead of
+`prefixd-rustbgpd` and skip the lease check.
+
+Check the mounted configuration with the **new** image while 0.31.0 still
+runs:
+
+```bash
+dc() { docker compose --profile rustbgpd "$@"; }
+ctl() {
+  dc exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd \
+    prefixdctl "$@" < .prefixd/cli.token
+}
+dc run --rm --no-deps -T prefixd-rustbgpd --check --config /etc/prefixd
+```
+
+Require `configuration OK`. Then take a verified backup off the database
+volume:
+
+```bash
+umask 077
+backup=$(mktemp -d "$HOME/prefixd-backup.XXXXXXXX") &&
+echo "$backup" &&
+probe="verify_${backup##*.}" &&
+dc exec -T postgres pg_dump -U prefixd prefixd > "$backup/final.sql" &&
+test -s "$backup/final.sql" &&
+dc exec -T postgres createdb -U prefixd "$probe" &&
+dc exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U prefixd -d "$probe" \
+  < "$backup/final.sql" &&
+dc exec -T postgres psql -X -U prefixd -d "$probe" \
+  -c 'SELECT max(version) AS schema, (SELECT count(*) FROM mitigations) AS rows FROM schema_migrations' &&
+dc exec -T postgres dropdb -U prefixd "$probe"
+```
+
+Expect schema **39** and the original row count. Keep the dump off the
+database volume.
+
+Replace the controller alone, then verify schema 39/39 with no new migration,
+status, active routes, lease renewal and reconciliation counters as in
+[Controller restart](#controller-restart). **When another controller shares the
+database**, omit `--wait --wait-timeout 90` on every host, the active one too:
+the other controller can take over during the restart. The replaced one is then
+a standby, which never becomes `ready`, so `--wait` would fail. Confirm `ready`
+on one controller and `standby` on the others before you replace the next:
+
+```bash
+dc up -d --no-deps --no-build --wait --wait-timeout 90 prefixd-rustbgpd &&
+ctl migrations && ctl status && ctl speaker list-routes
+```
+
+Then replace the dashboard, reload open tabs and install matching standalone
+`prefixdctl` ([Update the clients](#update-the-clients)):
+
+```bash
+dc up -d --no-deps --no-build dashboard
+```
+
+Install the updated alert rules by recreating Prometheus (in Compose a reload
+can keep reading the old bind-mounted file):
+
+```bash
+dc up -d --no-deps --force-recreate prometheus
+```
+
+With a standalone Prometheus, copy `grafana/prometheus-alerts.yml` and reload.
+Route `PrefixdBlackholeExportUnknown` alongside
+`PrefixdBlackholeNotExported`; see [Export evidence after
+0.31](#export-evidence-after-031). Record the new `PREFIXD_IMAGE` and
+`PREFIXD_DASHBOARD_IMAGE` digests in `.env`.
+
+On bare metal, follow [Bare Metal Upgrade](#bare-metal-upgrade) without
+stopping other POPs or standbys together: upgrade standbys first, then the
+active controller, then `prefixdctl`, the dashboard and the alert rules.
+
+#### After the 0.31.1 upgrade
+
+1. **Test every alert destination.** Alert deliveries no longer follow HTTP
+   redirects. Press **Send test message** (or call
+   `POST /v1/config/alerting/test`) for every destination and replace any URL
+   that redirects with its final URL. See [Send a test
+   alert](alerting.md#send-a-test-alert).
+2. **Install the new FastNetMon notify script** on every Community host; an old
+   one keeps sending the old vectors. See [FastNetMon vector selection after
+   0.31](#fastnetmon-vector-selection-after-031).
+3. **Resume detector inputs** and remove the old Alertmanager route only after
+   every alert that fired before the change has resolved
+   ([Alertmanager attack labels](#alertmanager-attack-labels)).
+
+#### Going back to 0.31.0
+
+Going back to 0.31.0 needs no database restore: both releases use schema 39.
+
+**First take the old Alertmanager route away from prefixd.** 0.31.0 reads
+`labels.instance` and `labels.alertname` as an attack again, so ordinary alerts
+on that route can create rules. 0.31.0 also follows alert redirects again and
+omits `retained` from health export summaries.
+
+Pause inputs, let pending withdrawals finish, set `PREFIXD_IMAGE` and
+`PREFIXD_DASHBOARD_IMAGE` to the 0.31.0 digests and replace the controller,
+then the dashboard (do not leave the 0.31.1 dashboard against a 0.31.0
+controller; see [Export evidence after 0.31](#export-evidence-after-031)). When
+another controller shares the database, omit `--wait --wait-timeout 90`, as in
+the upgrade, and confirm `ready` or `standby` before the second command:
+
+```bash
+dc up -d --no-deps --no-build --wait --wait-timeout 90 prefixd-rustbgpd
+```
+
+```bash
+dc up -d --no-deps --no-build dashboard
+```
+
+For GoBGP, use `prefixd-gobgp` instead of `prefixd-rustbgpd`. Record the
+0.31.0 image digests in `.env` again, reload open dashboard tabs and reinstall
+matching `prefixdctl`. On bare metal, reinstall the 0.31.0 binaries and
+restart `prefixd`.
+
+### v0.30.0 → 0.31.1
+
+Go directly to 0.31.1; there is no need to install 0.31.0 first. Follow
+[v0.30.0 → 0.31.0](#v0300--0310) with the 0.31.1 images and binaries. Also do
+what is listed [before](#before-the-0311-upgrade) and
+[after](#after-the-0311-upgrade) the 0.31.1 upgrade, with 0.30.0 as the running
+release. With Compose, recreate Prometheus once after the controller, so that it
+reads the staged alert rules:
+`docker compose up -d --no-deps --force-recreate prometheus`. Migrations 029 to 039 are one-way: going back to 0.30.0 needs the final
+backup.
 
 ### v0.30.0 → 0.31.0
 

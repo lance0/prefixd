@@ -2575,6 +2575,78 @@ async fn an_allowlisted_adapter_refuses_bans_without_an_event_id() {
     );
 }
 
+/// Several `fields.source_id` matches on a signed allowlisted adapter are a
+/// per-item mapping error inside HTTP 200, not a whole-payload 400, and no
+/// unidentified ban is admitted.
+#[tokio::test]
+async fn a_signed_allowlisted_adapter_refuses_several_source_id_matches_per_item() {
+    const SECRET: &str = "0123456789abcdef0123456789abcdef-source-id";
+    if !rerun_with(
+        "a_signed_allowlisted_adapter_refuses_several_source_id_matches_per_item",
+        &[("PREFIXD_WEBHOOK_TEST_SIGNED", SECRET)],
+    ) {
+        return;
+    }
+    let mut settings = settings(AuthMode::Credentials, "test-pop", 1);
+    settings.blackhole.detector_sources = vec!["signed".into()];
+    let f = fixture_with(settings, Arc::new(MockRepository::new())).await;
+    let mut signed = webhook_adapter(
+        "signed",
+        WebhookAuth::Hmac {
+            secret_env: "PREFIXD_WEBHOOK_TEST_SIGNED".into(),
+            header: "X-Signature-SHA256".into(),
+            algorithm: "sha256".into(),
+        },
+    );
+    signed.fields.source_id = Some("$.ids[*]".into());
+    f.state.correlation_config.write().await.webhook_adapters = vec![signed];
+    let body = json!({
+        "ids": ["first", "second"],
+        "ip": "203.0.113.75",
+        "vector": "udp_flood",
+        "score": 0.9
+    });
+    let response = {
+        use hmac::{KeyInit, Mac};
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+        mac.update(body.to_string().as_bytes());
+        f.app
+            .clone()
+            .oneshot(
+                Request::post("/v1/signals/webhook/signed")
+                    .header("content-type", "application/json")
+                    .header(
+                        "x-signature-sha256",
+                        hex::encode(mac.finalize().into_bytes()),
+                    )
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let answer: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(answer["processed"], 0, "{answer}");
+    assert_eq!(answer["failed"], 1, "{answer}");
+    assert_eq!(answer["results"][0]["status"], "error", "{answer}");
+    assert_eq!(
+        answer["results"][0]["code"], "validation_failed",
+        "{answer}"
+    );
+    assert!(
+        answer["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("source_id"),
+        "{answer}"
+    );
+    assert_eq!(written(&f.repo).await, (0, 0, 0));
+}
+
 /// A detector unban is counted as `detector_unban` whoever claims the source:
 /// here the anonymous Admin of auth mode none, an operator actor.
 #[tokio::test]

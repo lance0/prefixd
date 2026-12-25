@@ -8,7 +8,7 @@ x-logging: &logging
     max-file: "4"
 
 x-controller: &controller
-  image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:0.31.0}
+  image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:0.31.1}
   build: .
   container_name: prefixd
   user: "999:999"
@@ -51,7 +51,7 @@ services:
     restart: unless-stopped
 
   init:
-    image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:0.31.0}
+    image: ${PREFIXD_IMAGE:-ghcr.io/lance0/prefixd:0.31.1}
     build: .
     profiles: [rustbgpd, gobgp]
     user: "0:0"
@@ -137,7 +137,7 @@ services:
         condition: service_healthy
 
   dashboard:
-    image: ${PREFIXD_DASHBOARD_IMAGE:-ghcr.io/lance0/prefixd-dashboard:0.31.0}
+    image: ${PREFIXD_DASHBOARD_IMAGE:-ghcr.io/lance0/prefixd-dashboard:0.31.1}
     build: ./frontend
     container_name: prefixd-dashboard
     expose: ["3000"]

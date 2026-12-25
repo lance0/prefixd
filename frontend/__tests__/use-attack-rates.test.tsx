@@ -9,12 +9,12 @@ const controller = useFakeController()
 const at = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString()
 
 const report = (id: string, ago: number, overrides: Partial<Event> = {}): Event => ({
-  event_id: id, external_event_id: null, source: "edge-sflow", event_timestamp: at(-ago), ingested_at: at(-ago), victim_ip: "203.0.113.1", vector: "udp_flood",
+  event_id: id, external_event_id: null, pop: "iad1", source: "edge-sflow", event_timestamp: at(-ago), ingested_at: at(-ago), victim_ip: "203.0.113.1", vector: "udp_flood",
   action: "ban", protocol: 17, bps: 5e9, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome: "mitigated", ...overrides,
 })
 
 const answer = (events: Event[], next_cursor: string | null = null) => json({ events, count: events.length, next_cursor, has_more: next_cursor !== null })
-const reads = () => controller.calls("GET", "/v1/events").map(({ query }) => ({ cursor: query.get("cursor"), start: query.get("start") !== null }))
+const reads = () => controller.calls("GET", "/v1/events").filter(({ query }) => !query.has("attack")).map(({ query }) => ({ cursor: query.get("cursor"), start: query.get("start") !== null }))
 
 function show(windowMs = HOUR) {
   const app = appWrapper({ withoutAuth: true })
@@ -61,7 +61,7 @@ describe("loading the reports", () => {
 
   it("gives up after three pages and says how far back the reports go", async () => {
     let page = 0
-    controller.route("GET", "/v1/events", () => answer([report(`event-${page}`, 60 + page++ * 300)], `page-${page}`))
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("attack") ? answer([]) : answer([report(`event-${page}`, 60 + page++ * 300)], `page-${page}`)))
     const { result } = show()
     await waitFor(() => expect(result.current.status).toBe("current"))
     expect(reads()).toHaveLength(3)
@@ -74,7 +74,7 @@ describe("loading the reports", () => {
     const { result, refresh } = show()
     await waitFor(() => expect(result.current).toMatchObject({ status: "current", shortened: false }))
     let page = 0
-    controller.route("GET", "/v1/events", () => answer([report(`event-${page}`, 10 + page++ * 60)], `page-${page}`))
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("attack") ? answer([]) : answer([report(`event-${page}`, 10 + page++ * 60)], `page-${page}`)))
     await refresh()
     expect(result.current.page?.events.map(({ event_id }) => event_id)).toEqual(["event-0", "event-1", "event-2"])
     expect(result.current.shortened).toBe(true)

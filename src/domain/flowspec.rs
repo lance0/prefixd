@@ -74,6 +74,14 @@ pub enum FlowSpecMatchError {
     ConflictingTcpFlags,
 }
 
+/// Whether a match on this protocol can have ports. A FlowSpec port component is
+/// true only for TCP and UDP packets (RFC 8955 section 4.2.2.4 to 4.2.2.6). Both
+/// speaker encoders send ports beside any protocol, so callers check here. A
+/// rule without a protocol can have ports: it matches those of TCP and UDP.
+pub(crate) fn protocol_has_ports(protocol: Option<u8>) -> bool {
+    matches!(protocol, None | Some(6 | 17))
+}
+
 /// Canonical network CIDR. Explicit /0 remains a component and an identity of its own.
 pub fn canonical_source_prefix(prefix: &str) -> Result<String, FlowSpecMatchError> {
     prefix

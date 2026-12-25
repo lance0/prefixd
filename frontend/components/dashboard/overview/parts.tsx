@@ -133,13 +133,15 @@ function NeedLine({ need, selection, canAdd }: { need: Need; selection: Selectio
 export function useCoverage({ status, shortened, span, attacks }: AttackRatesView): string {
   const { formatTick } = useTimeFormat()
 
-  const missing = attacks.filter(({ peak }) => peak === null).length
+  const missing = attacks.filter(({ peak, reports }) => peak === null && reports > 0).length
+  const earlier = attacks.filter(({ reports }) => reports === 0).length
   const partly = attacks.filter(({ peak, unrated }) => peak !== null && unrated.includes(true)).length
 
   return [
     status === "stale" ? `No new reports since ${formatTick(span[1])}.` : "",
     shortened && status !== "failed" && status !== "loading" ? `Older reports are not loaded, so this begins at ${formatTick(span[0])}.` : "",
     missing > 0 ? `${missing} ${missing === 1 ? "attack is" : "attacks are"} not drawn: the detectors sent no rate.` : "",
+    earlier > 0 ? `${earlier} open ${earlier === 1 ? "attack was" : "attacks were"} last reported before this time.` : "",
     partly > 0 ? `${partly} ${partly === 1 ? "attack was" : "attacks were"} reported without a rate for a time, so the chart is too low there.` : "",
   ].filter(Boolean).join(" ")
 }
@@ -203,9 +205,9 @@ export function NothingDrawn({ rates }: { rates: AttackRatesView }): ReactNode {
     ? ["The reports could not be loaded", "The page keeps trying."]
     : rates.span[0] === rates.span[1]
       ? ["Too many reports to draw", "The loaded ones do not reach back far enough."]
-      : rates.attacks.length > 0
+      : rates.attacks.some(({ reports }) => reports > 0)
         ? ["No rates to draw", "The detectors reported attacks, but sent no rate with them."]
-        : ["No attacks reported", `Detectors have reported nothing since ${formatTick(rates.span[0])}.`]
+        : ["No reports to draw", `Detectors have reported nothing since ${formatTick(rates.span[0])}.`]
 
   return (
     <div className="flex size-full flex-col items-center justify-center rounded-lg border border-dashed px-6 text-center text-balance">

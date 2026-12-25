@@ -22,11 +22,11 @@ const route = (victim_ip: string): LocalFlowSpecRule => ({ nlri: { dst_prefix: `
 
 const group = (victim_ip: string, overrides: Partial<SignalGroup> = {}): SignalGroup => ({
   group_id: `group-${victim_ip}`, victim_ip, vector: "udp_flood", created_at: at(-60), window_expires_at: at(240), derived_confidence: 0.8,
-  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large", ...overrides,
+  source_count: 1, status: "open", corroboration_met: false, playbook_name: "udp_flood_large", primary_dimensions: { pops: ["iad1"] }, ...overrides,
 })
 
 const report = (victim_ip: string, outcome: Event["outcome"]): Event => ({
-  event_id: `event-${victim_ip}`, external_event_id: null, source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
+  event_id: `event-${victim_ip}`, external_event_id: null, pop: "iad1", source: "edge-sflow", event_timestamp: at(-9), ingested_at: at(-9), victim_ip, vector: "udp_flood",
   action: "ban", protocol: 17, bps: 1, pps: 1, top_dst_ports_json: "[]", confidence: 0.8, outcome,
 })
 
@@ -62,7 +62,7 @@ describe("what is going on now", () => {
     groups = [group("198.51.100.40"), group("198.51.100.41"), group("203.0.113.1")]
     events = [report("198.51.100.40", "awaiting_corroboration"), report("198.51.100.41", "safelisted")]
     const { result } = show()
-    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["198.51.100.40", "203.0.113.2"]))
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["198.51.100.40", "203.0.113.2"], isComplete: true }))
     expect(controller.calls("GET", "/v1/mitigations")[0].query.get("status")).toBe("active,escalated,withdrawing")
     expect(result.current.rules.map(({ state }) => state.id)).toEqual(["held", "missing"])
     expect(result.current.waiting.map(({ attack }) => attack.problem)).toEqual(["Waiting for a second detector."])
@@ -70,14 +70,14 @@ describe("what is going on now", () => {
 
   it("reads the latest reports only when an attack may have no rule", async () => {
     const { result } = show()
-    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))
-    expect(controller.calls("GET", "/v1/events").filter(({ query }) => !query.has("outcome"))).toHaveLength(0)
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: true }))
+    expect(controller.calls("GET", "/v1/events").filter(({ query }) => !query.has("outcome") && !query.has("attack"))).toHaveLength(0)
   })
 
   it.each(["failed", "guardrail_rejected", "conflict", "paused"] as const)("counts an attack without a rule whose report was %s", async (outcome) => {
     events = [report("198.51.100.40", outcome)]
     const { result } = show()
-    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["198.51.100.40", "203.0.113.2"]))
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["198.51.100.40", "203.0.113.2"], isComplete: true }))
   })
 
   it("leaves out what is meant to have no rule, what is over, and what a later report settled", async () => {
@@ -118,12 +118,46 @@ describe("what is going on now", () => {
     }
   })
 
+  it("does not say that an old attack still has no rule once the open attacks cannot be read again", async () => {
+    const old: Event = {
+      ...report("198.51.100.40", "guardrail_rejected"), event_timestamp: at(-7200), ingested_at: at(-7200),
+      attack: { state: "open", coverage: "none", rules_refused: 0, rules_live: 0, rules: [], closes_at: at(3600) },
+    }
+    const answer = (found: Event[]) => json({ events: found, count: found.length, next_cursor: null, has_more: false })
+    controller.route("GET", "/v1/events", ({ query }) => answer(query.has("attack") ? [old] : []))
+    const { result, handles } = show()
+    await waitFor(() => expect(result.current.refused.map(({ outcome }) => outcome)).toEqual(["guardrail_rejected"]))
+    expect(result.current.attacks).toBe("known")
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("attack") ? failure(500) : answer([])))
+    await act(() => handles.mutate()((key) => Array.isArray(key) && key[1] === "held"))
+    await waitFor(() => expect(result.current.attacks).toBe("unknown"))
+    expect(result.current.refused.map(({ outcome }) => outcome)).toEqual([undefined])
+  })
+
+  it("does not confirm an attack from an old list by the latest reports, which can have its end", async () => {
+    const held: Event = {
+      ...report("198.51.100.40", "guardrail_rejected"),
+      attack: { state: "open", coverage: "none", rules_refused: 0, rules_live: 0, rules: [], closes_at: at(3600) },
+    }
+    const other = report("198.51.100.41", "guardrail_rejected")
+    const end: Event = { ...report("198.51.100.40", undefined), event_id: crypto.randomUUID(), action: "unban", ingested_at: at(-1) }
+    const answer = (found: Event[]) => json({ events: found, count: found.length, next_cursor: null, has_more: false })
+    controller.route("GET", "/v1/events", ({ query }) => answer(query.has("attack") ? [held] : [other]))
+    const { result, handles } = show()
+    const outcomeOf = (victim: string) => result.current.refused.find(({ victim_ip }) => victim_ip === victim)?.outcome
+    await waitFor(() => expect([outcomeOf("198.51.100.40"), outcomeOf("198.51.100.41")]).toEqual(["guardrail_rejected", "guardrail_rejected"]))
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("attack") ? failure(500) : answer([end, other])))
+    await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
+    await waitFor(() => expect(result.current.attacks).toBe("unknown"))
+    await waitFor(() => expect([outcomeOf("198.51.100.40"), outcomeOf("198.51.100.41")]).toEqual([undefined, "guardrail_rejected"]))
+  })
+
   it("does not call the list complete when the latest reports or the settings cannot be read again", async () => {
     groups = [group("198.51.100.40")]
     events = [report("198.51.100.40", "awaiting_corroboration")]
     const { result, handles } = show()
     await waitFor(() => expect(result.current.attacks).toBe("known"))
-    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") ? json({ events: [], count: 0, next_cursor: null, has_more: false }) : failure(500)))
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") || query.has("attack") ? json({ events: [], count: 0, next_cursor: null, has_more: false }) : failure(500)))
     await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
     await waitFor(() => expect(result.current.attacks).toBe("unknown"))
 
@@ -157,7 +191,8 @@ describe("what is going on now", () => {
     const { result } = show()
     await waitFor(() => expect(result.current.attacks).toBe("unknown"))
     expect(result.current.refused.map(({ victim_ip, outcome }) => [victim_ip, outcome])).toEqual([["198.51.100.40", undefined]])
-    expect(addressesInNeed(result.current)).toBeNull()
+    // The rule in trouble is certain, the refused attack is not.
+    expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: false })
   })
 
   it("does not give an outcome before the later reports are read", async () => {
@@ -167,6 +202,34 @@ describe("what is going on now", () => {
     const { result } = show()
     await waitFor(() => expect(result.current.refused).toHaveLength(1))
     expect(result.current).toMatchObject({ attacks: "loading", refused: [{ victim_ip: "198.51.100.40", outcome: undefined }] })
+    expect(addressesInNeed(result.current)).toBeUndefined()
+  })
+
+  it("does not count an attack that waits while the reports that can have settled it cannot be read", async () => {
+    groups = [group("198.51.100.40")]
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") || query.has("attack") ? json({ events: [], count: 0, next_cursor: null, has_more: false }) : failure(500)))
+    const { result } = show()
+    await waitFor(() => expect(result.current).toMatchObject({ attacks: "unknown", waiting: [{ isConfirmed: false }] }))
+    expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: false })
+  })
+
+  it("counts an attack that waits only when a report that settled it would be here", async () => {
+    groups = [group("198.51.100.40"), group("198.51.100.41")]
+    // The newest reports do not reach back to when the attacks began, and one of the two is not among them.
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") || query.has("attack")
+      ? json({ events: [], count: 0, next_cursor: null, has_more: false })
+      : json({ events: [report("198.51.100.40", "awaiting_corroboration")], count: 1, next_cursor: null, has_more: true })))
+    const { result } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["198.51.100.40", "203.0.113.2"], isComplete: false }))
+    expect(result.current.waiting).toHaveLength(2)
+  })
+
+  it("counts an address once in every spelling, and each rule that matches only a source", async () => {
+    const sourceOnly = (id: string, src_prefix: string) => rule(id, "any", { dst_prefix: "0.0.0.0/0", src_prefix })
+    mitigations = [rule("v6", "2001:db8::10"), rule("mapped", "::ffff:203.0.113.10"), sourceOnly("one", "198.51.100.0/25"), sourceOnly("two", "198.51.100.128/25")]
+    events = [{ ...report("2001:0DB8::0010", "failed"), vector: "syn_flood" }, { ...report("203.0.113.10", "failed"), vector: "syn_flood" }]
+    const { result } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.10", "2001:db8::10", "198.51.100.0/25 → any", "198.51.100.128/25 → any"], isComplete: true }))
   })
 
   it("takes the newer of two answers about the same report", async () => {
@@ -223,10 +286,10 @@ describe("what is going on now", () => {
 
   it("does not count from old reports when they cannot be read again", async () => {
     const { result, handles } = show()
-    await waitFor(() => expect(addressesInNeed(result.current)).toEqual(["203.0.113.2"]))
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: true }))
     controller.route("GET", "/v1/events", () => failure(500))
     await act(() => handles.mutate()((key) => Array.isArray(key) && key[0] === "events"))
-    await waitFor(() => expect(addressesInNeed(result.current)).toBeNull())
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: false }))
   })
 
   it("says that health is old when it cannot be read again, and that an export problem is from then", async () => {
@@ -243,6 +306,15 @@ describe("what is going on now", () => {
     await waitFor(() => expect(result.current.healthIsCurrent).toBe(false))
     // A problem that was known does not turn into "active".
     expect(state()).toMatchObject({ id: "not_exported", detail: expect.stringMatching(/from an earlier read/) })
+  })
+
+  it("does not call the list complete while health is unknown, because a standby controller lists less", async () => {
+    mitigations = [rule("held", "203.0.113.1")]
+    const { result, handles } = show()
+    await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: [], isComplete: true }))
+    controller.route("GET", "/v1/health/detail", () => failure(500))
+    await act(() => handles.mutate()("health-detail"))
+    await waitFor(() => expect(addressesInNeed(result.current)).toBeNull())
   })
 
   it("claims nothing about the rules while the speaker does not answer, and reads again as soon as it does", async () => {

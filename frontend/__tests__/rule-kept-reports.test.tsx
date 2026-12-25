@@ -24,7 +24,7 @@ const mitigation: Mitigation = {
 function report(n: number): Event {
   const at = new Date(Date.parse(ingested) - n * 1000).toISOString()
   return {
-    event_id: `event-${n}`, external_event_id: `detector-${n}`, source: n === 1 ? "fastnetmon" : `detector-${n}`,
+    event_id: `event-${n}`, external_event_id: `detector-${n}`, pop: "iad1", source: n === 1 ? "fastnetmon" : `detector-${n}`,
     event_timestamp: at, ingested_at: at, victim_ip: "203.0.113.10", vector: "udp_flood",
     protocol: 17, bps: 1_000_000_000, pps: 100_000, top_dst_ports_json: "[53]", confidence: 0.9,
     action: "ban", outcome: "extended", outcome_mitigation_ids: [id],

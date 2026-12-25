@@ -138,7 +138,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::config::EventScope;
-use crate::db::{ListCursor, ListParams, MitigationCursor, MitigationListParams};
+use crate::db::{ListCursor, ListParams, MitigationListParams, MitigationSort};
 use crate::domain::{
     ActionParams, ActionType, AdmissionCorrelation, AttackCoverage, AttackEvent, AttackEventInput,
     AttackView, DecisionVersion, EventOutcome, EventOutcomeRecord, FlowSpecAction, FragmentMatch,
@@ -175,33 +175,12 @@ fn decode_list_cursor(value: &str, prefix: &str) -> Option<ListCursor> {
     })
 }
 
-const MAX_MITIGATION_CURSOR_LEN: usize = 128;
-const MITIGATION_CURSOR_PREFIX: &str = "m1.";
-
-fn encode_mitigation_cursor(mitigation: &Mitigation) -> String {
-    let position = format!(
-        "{}\n{}",
-        crate::time::rfc3339(mitigation.created_at),
-        mitigation.mitigation_id
-    );
-    format!(
-        "{MITIGATION_CURSOR_PREFIX}{}",
-        URL_SAFE_NO_PAD.encode(position.as_bytes())
-    )
-}
-
-fn decode_mitigation_cursor(value: &str) -> Option<MitigationCursor> {
-    if value.len() > MAX_MITIGATION_CURSOR_LEN || !value.is_ascii() {
-        return None;
+/// A cursor continues only the order it came from.
+fn mitigation_cursor_prefix(sort: MitigationSort) -> &'static str {
+    match sort {
+        MitigationSort::CreatedAt => "m1.",
+        MitigationSort::ExpiresAt => "mx1.",
     }
-    let encoded = value.strip_prefix(MITIGATION_CURSOR_PREFIX)?;
-    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
-    let decoded = std::str::from_utf8(&bytes).ok()?;
-    let (created_at, mitigation_id) = decoded.split_once('\n')?;
-    Some(MitigationCursor {
-        created_at: crate::time::parse_rfc3339(created_at)?,
-        mitigation_id: mitigation_id.parse().ok()?,
-    })
 }
 
 // Response types
@@ -671,6 +650,10 @@ pub struct MitigationsListResponse {
 pub struct ListedEvent {
     #[serde(flatten)]
     event: AttackEvent,
+    /// The POP whose controller received the event. Null for events stored
+    /// before prefixd recorded it.
+    #[schema(required = true)]
+    pop: Option<String>,
     /// Null for an event that opened no attack at this controller's POP, and
     /// for a ban that is still being answered.
     #[schema(required = true)]
@@ -681,6 +664,10 @@ pub struct ListedEvent {
 pub struct DetailedEvent {
     #[serde(flatten)]
     event: AttackEvent,
+    /// The POP whose controller received the event. Null for events stored
+    /// before prefixd recorded it.
+    #[schema(required = true)]
+    pop: Option<String>,
     #[schema(required = true)]
     attack: Option<AttackView<DetailedRule>>,
 }
@@ -799,6 +786,8 @@ pub struct ListMitigationsQuery {
     pop: Option<String>,
     /// Filter by acknowledged status (true/false)
     acknowledged: Option<bool>,
+    /// `created_at` (newest first, the default) or `expires_at` (next to expire first).
+    sort: Option<String>,
     #[serde(default = "default_limit")]
     limit: u32,
     cursor: Option<String>,
@@ -1020,7 +1009,8 @@ pub struct CreateMitigationRequest {
     #[schema(example = "icmpv6")]
     #[serde(default)]
     protocol: Option<String>,
-    /// Sorted and deduplicated before applying `guardrails.max_ports`.
+    /// Sorted and deduplicated before applying `guardrails.max_ports`. Refused with
+    /// protocol `icmp` or `icmpv6`, which have no ports.
     #[serde(default)]
     dst_ports: Vec<u16>,
     /// Source CIDR in the victim's address family. Requires
@@ -3336,7 +3326,7 @@ async fn admit_ban(
                 && event
                     .raw_details
                     .as_ref()
-                    .and_then(|node| mapping.confidence_value(node))
+                    .and_then(|node| mapping.confidence_value(node).ok().flatten())
                     .is_some_and(|value| !value.is_null())
             {
                 ConfidenceInput::Unusable
@@ -4560,7 +4550,7 @@ async fn rule_owner(
 
 /// Whether a detector may extend this live rule.
 fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Result<()> {
-    crate::guardrails::check_detector_discard_scope(owner.action_type, &owner.match_criteria)?;
+    crate::guardrails::check_detector_extension_scope(owner)?;
     // Extending a simulation in enforced mode would leave the attack unmitigated.
     if owner.is_dry_run_origin() && !state.is_dry_run() {
         return Err(PrefixdError::conflict(
@@ -4765,6 +4755,7 @@ pub async fn list_events(
         .into_iter()
         .map(|event| ListedEvent {
             attack: attacks.remove(&event.event_id),
+            pop: event.ban_admission_pop.clone(),
             event,
         })
         .collect();
@@ -4809,6 +4800,7 @@ pub async fn get_event(
     for _ in 0..2 {
         let Some(view) = attack_views(&state, Some(&[id])).await?.remove(&id) else {
             return Ok(Json(DetailedEvent {
+                pop: event.ban_admission_pop.clone(),
                 event,
                 attack: None,
             }));
@@ -4840,7 +4832,11 @@ pub async fn get_event(
             ended_at: view.ended_at,
             ended_by: view.ended_by,
         });
-        return Ok(Json(DetailedEvent { event, attack }));
+        return Ok(Json(DetailedEvent {
+            pop: event.ban_admission_pop.clone(),
+            event,
+            attack,
+        }));
     }
     Err(AppError(PrefixdError::StorageUnavailable))
 }
@@ -4881,13 +4877,14 @@ async fn attack_views(
         ("pop" = Option<String>, Query, description = "Exact case-sensitive POP; omitted or literal 'all' lists every POP. Empty/NUL identifiers are invalid."),
         ("acknowledged" = Option<bool>, Query, description = "Filter by acknowledged status"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100)"),
-        ("cursor" = Option<String>, Query, description = "Opaque m1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
+        ("sort" = Option<String>, Query, description = "created_at (default): newest first. expires_at: the next to expire first, with rules past their expiry before the others. Use it with a status filter for live rules, because ended rules keep their old expiry"),
+        ("cursor" = Option<String>, Query, description = "Opaque m1 (sort=created_at) or mx1 (sort=expires_at) continuation from next_cursor (max 128 bytes); a cursor of the other order and superseded timestamp-only cursors are rejected"),
         ("start" = Option<String>, Query, description = "Inclusive RFC3339 start; empty or malformed supplied values are invalid"),
         ("end" = Option<String>, Query, description = "Exclusive RFC3339 end; empty or malformed supplied values are invalid"),
     ),
     responses(
         (status = 200, description = "List of mitigations", body = MitigationsListResponse),
-        (status = 400, description = "Invalid customer/victim/date/status/POP/search filter or invalid/superseded mitigation cursor", body = ErrorResponse)
+        (status = 400, description = "Invalid customer/victim/date/status/POP/search filter, invalid sort or invalid/superseded mitigation cursor", body = ErrorResponse)
     )
 )]
 pub async fn list_mitigations(
@@ -4928,13 +4925,24 @@ pub async fn list_mitigations(
         )).into_response()),
     };
 
+    let sort = match query.sort.as_deref() {
+        None | Some("created_at") => MitigationSort::CreatedAt,
+        Some("expires_at") => MitigationSort::ExpiresAt,
+        Some(_) => {
+            return Ok(AppError(PrefixdError::InvalidRequest(
+                "invalid sort; expected created_at or expires_at".into(),
+            ))
+            .into_response());
+        }
+    };
+    let cursor_prefix = mitigation_cursor_prefix(sort);
     let limit = clamp_limit(query.limit);
     let cursor = match query.cursor.as_deref() {
         None => None,
-        Some(value) => match decode_mitigation_cursor(value) {
+        Some(value) => match decode_list_cursor(value, cursor_prefix) {
             Some(cursor) => Some(cursor),
             None => return Ok(AppError(PrefixdError::InvalidRequest(
-                "invalid mitigation cursor; use next_cursor from a fresh mitigation listing (m1, at most 128 bytes)".into(),
+                "invalid mitigation cursor; use next_cursor from a fresh mitigation listing with the same sort (m1 or mx1, at most 128 bytes)".into(),
             )).into_response()),
         },
     };
@@ -4970,6 +4978,7 @@ pub async fn list_mitigations(
         pop,
         query: query.q,
         limit: limit + 1,
+        sort,
         cursor,
         start,
         end,
@@ -4993,9 +5002,14 @@ pub async fn list_mitigations(
         mitigations.truncate(limit as usize);
     }
     let next_cursor = if has_more {
-        mitigations
-            .last()
-            .map(|row| encode_mitigation_cursor(&row.mitigation))
+        mitigations.last().map(|row| {
+            let mitigation = &row.mitigation;
+            let position = match sort {
+                MitigationSort::CreatedAt => mitigation.created_at,
+                MitigationSort::ExpiresAt => mitigation.expires_at,
+            };
+            encode_list_cursor(position, mitigation.mitigation_id, cursor_prefix)
+        })
     } else {
         None
     };

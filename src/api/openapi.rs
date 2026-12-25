@@ -247,6 +247,7 @@ use crate::error::ApiErrorCode;
             ReloadResponse,
             ConfigPlaybooksResponse,
             ConfigAlertingResponse,
+            crate::alerting::ApiAlertDestination,
             ConfigCorrelationResponse,
             ConfigSettingsResponse,
             ConfigInventoryResponse,
@@ -649,6 +650,21 @@ mod tests {
                 "{method} {path} has no response schema: {response}"
             );
         }
+        let api_dest = &doc["components"]["schemas"]["ApiAlertDestination"];
+        assert!(
+            api_dest.to_string().contains("\"saved_index\""),
+            "ApiAlertDestination must document saved_index: {api_dest}"
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["ConfigAlertingResponse"]["properties"]["destinations"]["items"]
+                ["$ref"],
+            "#/components/schemas/ApiAlertDestination"
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["UpdateAlertingRequest"]["properties"]["destinations"]["items"]
+                ["$ref"],
+            "#/components/schemas/ApiAlertDestination"
+        );
     }
 
     #[test]

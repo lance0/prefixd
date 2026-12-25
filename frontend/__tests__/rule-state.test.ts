@@ -286,15 +286,25 @@ describe("what the state never claims", () => {
     expect(words(found)).not.toContain("earlier read")
   })
 
-  it("does not promote a retained warning, even with a cached rule detail", () => {
+  it("keeps a rule that no peer had when only some exports could be read again, and says from when that is", () => {
     const earlier = { ...unexported[0], retained: true }
     const mixed = health({ rules: 2, errors: 1, unexported: [earlier, { ...unexported[0], mitigation_id: "other" }] })
-    expect(state({}, { health: mixed }).id).toBe("held")
-    expect(state({ export_evidence: ownEvidence({ warning }) }, { health: mixed }).id).toBe("held")
+    for (const evidence of [{}, { export_evidence: ownEvidence({ warning }) }, { export_evidence: ownEvidence({ status: "error", warning }) }]) {
+      const found = state(evidence, { health: mixed })
+      expect(found).toMatchObject({ id: "not_exported", group: "needs_you" })
+      expect(found.detail).toContain("Not every export could be read again, so this can be from an earlier read.")
+    }
     expect(state({ export_evidence: ownEvidence({ warning }) }, { health: health({ errors: 1 }) }).id).toBe("held")
-    expect(state({ export_evidence: ownEvidence({ status: "error", warning }) }, { health: mixed }).id).toBe("held")
     const detail = health({}, { speaker: { ...mixed.speaker!, blackhole_exports: { ...mixed.speaker!.flowspec_exports!, blackholes: 2 } } })
-    expect(state({ ...blackhole, export_evidence: ownEvidence() }, { health: detail }).id).toBe("speaker_unreadable")
+    expect(state({ ...blackhole, export_evidence: ownEvidence() }, { health: detail }).id).toBe("not_exported")
+  })
+
+  it("does not call the speaker silent for a blackhole because the read of another one is old", () => {
+    for (const errors of [0, 1]) {
+      const others = health({}, { speaker: { ...health().speaker!, blackhole_exports: { historical: true, observed_at: at(-10), blackholes: 2, counts: cleanExports.counts, errors, no_local_route: 0, unexported: [] } } })
+      expect(state({ ...blackhole, export_evidence: ownEvidence() }, { health: others }).id).toBe("held")
+      expect(state(blackhole, { health: others }).id).toBe("blackhole")
+    }
   })
 
   it("keeps a fresh unexported rule visible when another rule makes the family historical", () => {

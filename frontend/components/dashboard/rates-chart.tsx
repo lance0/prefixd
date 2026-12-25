@@ -136,6 +136,16 @@ function Reader({ times, words, children }: { times: number[]; words: (index: nu
   )
 }
 
+/**
+ * Which words of the time scale a narrow chart leaves out, so that none lies on another: every second
+ * one, and then all but every fourth. In `em` of the chart, so that large text counts as a narrow chart.
+ */
+function tickClass(index: number, isDense: boolean): string | undefined {
+  if (index % 2 === 1) return isDense ? "@max-[26em]:hidden" : "@max-[16em]:hidden"
+
+  return isDense && index % 4 === 2 ? "@max-[16em]:hidden" : undefined
+}
+
 interface PlotProps {
   times: number[]
   layers: Layer[]
@@ -166,6 +176,7 @@ function Plot({ times, layers, gaps, every, isWall = false, isStill = false, isF
   const whole = Math.max(1, (times.at(-1) ?? start) - start)
   const scale = rateTicks(Math.max(0, ...layers.flatMap(({ high }) => high)))
   const top = scale.at(-1) ?? 1
+  const ticks = clockTicks([start, start + whole], every)
 
   const paths = useMemo(() => layers.map(({ key, color, low, high }) => {
     const band = area<number>().curve(curveMonotoneX).digits(1)
@@ -178,7 +189,7 @@ function Plot({ times, layers, gaps, every, isWall = false, isStill = false, isF
   }), [layers, gaps, times, start, whole, top])
 
   return (
-    <div data-slot="chart" className={cn("relative isolate w-full min-w-0 text-xs text-muted-foreground tabular-nums contain-[layout]", className)}>
+    <div data-slot="chart" className={cn("@container relative isolate w-full min-w-0 text-xs text-muted-foreground tabular-nums contain-[layout]", className)}>
       <div className={cn("absolute bottom-[2.333em]", isWall ? `top-[2.667em] left-0 ${WALL_RIGHT}` : "top-2 right-0 left-16")}>
         {scale.map((value) => <span key={value} aria-hidden="true" className="absolute inset-x-0 border-t" style={{ bottom: percent(value / top) }} />)}
         <svg viewBox="0 0 1000 1000" preserveAspectRatio="none" aria-hidden="true" className="absolute inset-0 size-full">
@@ -200,7 +211,7 @@ function Plot({ times, layers, gaps, every, isWall = false, isStill = false, isF
         {scale.map((value) => (isWall
           ? value > 0 && (!isFlat || value === top) ? <span key={value} aria-hidden="true" className="absolute left-full ml-[0.667em] translate-y-1/2 whitespace-nowrap" style={{ bottom: percent(value / top) }}>{formatBps(value)}</span> : null
           : <span key={value} aria-hidden="true" className="absolute right-full mr-2 translate-y-1/2 whitespace-nowrap" style={{ bottom: percent(value / top) }}>{value === 0 ? "0" : formatBps(value)}</span>))}
-        {clockTicks([start, start + whole], every).map((t) => <span key={t} aria-hidden="true" className="absolute top-full mt-[0.667em] -translate-x-1/2" style={{ left: percent((t - start) / whole) }}>{isStill ? formatTick(t).split(" ")[0] : formatTick(t)}</span>)}
+        {ticks.map((t, index) => <span key={t} aria-hidden="true" className={cn("absolute top-full mt-[0.667em] -translate-x-1/2", tickClass(index, ticks.length > 3))} style={{ left: percent((t - start) / whole) }}>{isStill ? formatTick(t).split(" ")[0] : formatTick(t)}</span>)}
         {isStill ? null : <Reader times={times} words={words}>{tip}</Reader>}
       </div>
       {children ? <div className={cn("pointer-events-none absolute inset-y-0 left-0", WALL_RIGHT)}>{children}</div> : null}
