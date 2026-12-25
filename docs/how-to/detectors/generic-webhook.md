@@ -397,9 +397,9 @@ Inspect `failed` and each `results[].status` and `code`, even on HTTP 200.
   the ban. `paused`, `awaiting_corroboration` and `attack_already_ended` do not
   create rules. `unban_deferred` means the hold has not expired, and `rule_kept`
   that the rule stays, mostly because another open attack still needs it.
-  `covered` means that a [blackhole at transit
-  providers](../../reference/api.md#blackhole-at-transit-providers) already drops
-  all traffic to the address.
+  `covered` means that a live [blackhole at transit
+  providers](../../reference/api.md#blackhole-at-transit-providers) covers the
+  address already. prefixd does not confirm the drop.
 - **No batch results:** retry connection failures, `408 request_body_timeout`,
   `429 rate_limited` (wait `retry_after_seconds`), gateway `502`/`504` and
   temporary `503` responses. Other `4xx` responses and `internal_error` are final.

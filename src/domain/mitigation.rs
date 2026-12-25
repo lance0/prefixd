@@ -633,11 +633,11 @@ impl Mitigation {
 
         let action_params: ActionParams = match &row.action_params_json {
             Some(json) => serde_json::from_str(json).map_err(|e| {
-                // The route of a blackhole with providers has their markers, and
-                // serde quotes the value it does not accept.
-                let e = match row.upstreams {
-                    Some(_) => format!("invalid value at column {}", e.column()),
-                    None => e.to_string(),
+                let is_blackhole = row.action_type == ActionType::Blackhole.as_str();
+                let e = if is_blackhole || row.upstreams.is_some() {
+                    super::blackhole::stored_route_error(&e)
+                } else {
+                    e.to_string()
                 };
                 tracing::error!(
                     mitigation_id = %row.mitigation_id,

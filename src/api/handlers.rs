@@ -80,7 +80,7 @@ pub(crate) mod event_preview;
 mod observe;
 pub(crate) use doctor::{__path_doctor, doctor, doctor_deadline};
 pub(crate) use observe::Observer;
-#[cfg(test)]
+#[cfg(all(test, feature = "test-utils"))]
 pub(crate) use observe::drain as drain_observations;
 pub use observe::{
     __path_list_observed_rules, __path_observed_totals, list_observed_rules, observed_totals,
@@ -595,12 +595,13 @@ impl BlackholeRouteResponse {
 }
 
 impl MitigationResponse {
-    /// Adds the configured providers that a blackhole with providers left out.
-    fn add_unselected(&mut self, config: &crate::config::BlackholeConfig) {
-        if self.upstreams.is_empty() {
+    /// Adds the configured providers that a live blackhole with providers left out.
+    /// This controller does not know those of another POP, or of the past.
+    fn add_unselected(&mut self, mitigation: &Mitigation, settings: &crate::config::Settings) {
+        if self.upstreams.is_empty() || !mitigation.is_active() || mitigation.pop != settings.pop {
             return;
         }
-        for upstream in &config.upstreams {
+        for upstream in &settings.blackhole.upstreams {
             if !self.upstreams.iter().any(|line| line.name == upstream.name) {
                 self.upstreams.push(UpstreamResponse {
                     name: upstream.name.clone(),
@@ -4711,7 +4712,7 @@ fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Resul
         ("q" = Option<String>, Query, description = "Literal case-insensitive substring of IP or event UUID; maximum 256 UTF-8 bytes, no NUL. Empty matches every row."),
         ("source" = Option<String>, Query, description = "Exact case-sensitive source, 1-256 UTF-8 bytes without NUL; omit for every source. All and all are literal identifiers."),
         ("vector" = Option<String>, Query, description = "Exact case-sensitive vector, 1-256 UTF-8 bytes without NUL; omit for every vector."),
-        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, attack_already_ended, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, rule_kept, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
+        ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, covered, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, attack_already_ended, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, rule_kept, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
         ("attack" = Option<String>, Query, description = "Only open attacks at this controller's POP whose rules are in one of these comma-separated states: all, some, none, unknown; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule"),
         ("mitigation_id" = Option<Uuid>, Query, description = "Only bans whose outcome_mitigation_ids contains this mitigation UUID; unbans, duplicates and refused bans never match. An unknown rule returns an empty list"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100, max 1000)"),
@@ -5225,7 +5226,7 @@ pub async fn get_mitigation(
     } = row;
 
     let mut response = MitigationResponse::from(&mitigation);
-    response.add_unselected(&state.settings.blackhole);
+    response.add_unselected(&mitigation, &state.settings);
     response.withdrawal_pending = withdrawal_pending_field(
         withdrawal_pending.as_ref(),
         principal.has_role(crate::domain::OperatorRole::Operator),
@@ -5613,7 +5614,7 @@ async fn create_blackhole(
 
     let mitigation = admission.mitigation;
     let mut response = MitigationResponse::from(&mitigation);
-    response.add_unselected(&state.settings.blackhole);
+    response.add_unselected(&mitigation, &state.settings);
     publish_mitigation_created(state, &mitigation, &actor, response.clone(), turn).await;
     tracing::info!(mitigation_id = %mitigation.mitigation_id, victim_ip = %mitigation.victim_ip,
         providers = ?req.upstreams, unconfirmed = admission.unconfirmed, "created manual blackhole");
@@ -5937,13 +5938,13 @@ pub struct BatchEventResult {
     index: usize,
     event_id: Uuid,
     status: String,
-    /// Unmet thresholds for `awaiting_corroboration`, or for an `extended` ban
-    /// that only renewed another playbook's rule while its own playbook waits.
+    /// Unmet thresholds for `awaiting_corroboration`, `already covered` for `covered`, or for an
+    /// `extended` ban that only renewed another playbook's rule while its own playbook waits.
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mitigation_id: Option<Uuid>,
-    /// Every mitigation the event created, extended or withdrew; see `EventResponse`.
+    /// Every mitigation the event created, extended or withdrew, or that covers it; see `EventResponse`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     mitigation_ids: Vec<Uuid>,
     /// Mitigations an unban left as they were; see `EventResponse`.

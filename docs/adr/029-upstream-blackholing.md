@@ -456,6 +456,7 @@ FlowSpec-only.
 Manual `action: blackhole` create takes optional `upstreams` names (empty local). Blackhole
 create/change refuse unknown fields with `400`; `upstreams`/`confirm_untested_providers` with
 another action, unknown or duplicate provider names are `400`; clients compare returned names.
+An empty list on another action names no provider and equals an omitted field.
 Reason, `confirm_victim_ip` and positive TTL stay required. Upstream TTL is at most
 `min(blackhole.max_ttl_seconds, 3600)`.
 An untested provider for the victim's family warns red and needs `confirm_untested_providers`

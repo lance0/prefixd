@@ -300,7 +300,11 @@ class Chaos:
         if status not in (200, 201, 202) or not isinstance(payload, dict):
             raise ApiError(status, f"event for {victim_ip}: HTTP {status}: {text(payload)}")
         outcome, rules = payload.get("status"), payload.get("rules")
-        if outcome not in ("accepted", "extended") or not isinstance(rules, list) or not rules:
+        if (
+            outcome not in ("accepted", "extended", "covered")
+            or not isinstance(rules, list)
+            or not rules
+        ):
             raise Fail(f"event for {victim_ip} returned {outcome!r} without rules")
         ids = []
         for rule in rules:

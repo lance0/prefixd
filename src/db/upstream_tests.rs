@@ -261,10 +261,18 @@ async fn a_malformed_value_fails_every_read_and_names_the_row() {
         .execute(&pool)
         .await
         .unwrap();
-    for (name, rows) in reads(&repo, &row).await {
-        let error = rows.expect_err(name).to_string();
-        assert!(error.contains("invalid action_params_json"), "{error}");
-        assert!(!error.contains("4142001"), "{name}: {error}");
+    // Also when the list of providers is gone, so that nothing says there were any.
+    for upstreams in [None, Some(serde_json::to_value(&row.upstreams).unwrap())] {
+        sqlx::query("UPDATE mitigations SET upstreams = $1")
+            .bind(upstreams)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (name, rows) in reads(&repo, &row).await {
+            let error = rows.expect_err(name).to_string();
+            assert!(error.contains("invalid action_params_json"), "{error}");
+            assert!(!error.contains("4142001"), "{name}: {error}");
+        }
     }
     let logs = logs.text();
     assert!(logs.contains(&row.mitigation_id.to_string()), "{logs}");
