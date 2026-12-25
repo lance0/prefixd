@@ -21,12 +21,10 @@ IMAGE_SUFFIXES = {".gif", ".jpeg", ".jpg", ".png", ".svg", ".webp"}
 
 def docs_path(name):
     path = PurePosixPath(os.fsdecode(name))
+    if path.suffix == ".md" and path.parts[0] in ("docs", "changelog.d"):
+        return True
     return path.as_posix() in DOC_FILES or (
-        path.parts[0] == "docs"
-        and (
-            path.suffix == ".md"
-            or (path.parts[:2] == ("docs", "images") and path.suffix in IMAGE_SUFFIXES)
-        )
+        path.parts[:2] == ("docs", "images") and path.suffix in IMAGE_SUFFIXES
     )
 
 
@@ -55,6 +53,8 @@ def self_test():
         (b"docs/images/new.svg", True),
         (b"docs/new\nline.md", True),
         (b"lab/README.md", True),
+        (b"changelog.d/fixed-a.md", True),
+        (b"changelog.d/script.py", False),
         (b"README.md\nsrc/main.rs", False),
         (b"src/main.rs", False),
         (b"docs/example.rs", False),

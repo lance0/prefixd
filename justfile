@@ -51,9 +51,10 @@ gate:
 fmt:
     cargo fmt --all -- --check
 
-# Test the Compose bootstrap and release checks, then lint and format-check Python against
+# Test the changelog, Compose bootstrap and release checks, then lint and format-check Python against
 # ruff.toml; uvx fetches the pinned ruff.
 python:
+    python3 scripts/test-assemble-changelog.py
     python3 scripts/test-compose-bootstrap.py
     python3 scripts/test-fastnetmon-heartbeat.py
     python3 scripts/test-release-check.py
@@ -95,6 +96,46 @@ test-gobgp:
 
 test-all:
     cargo test --locked --all-features
+
+# CI runs each feature set in two parallel parts, split where the measured run
+# time is about even. `just test-parts` checks that together they run every target.
+
+test-gobgp-unit:
+    cargo test --locked --no-default-features --features test-utils --lib --bins
+
+test-gobgp-integration:
+    cargo test --locked --no-default-features --features test-utils --test '*'
+    cargo test --locked --no-default-features --features test-utils --doc
+
+test-all-unit:
+    cargo test --locked --all-features --lib --bins
+
+test-all-integration:
+    cargo test --locked --all-features --test '*'
+    cargo test --locked --all-features --doc
+
+# Needs cosign 3.1.6 on PATH, so `just gate` leaves these ignored tests out. Fails
+# if a rename leaves a filter matching nothing.
+# Run the ignored `update verify` tests against a recorded release.
+test-recorded-release:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    passed=$(cargo test --locked --all-features --bin prefixdctl --test integration_update_verify -- --ignored \
+        recorded_ unreachable_sigstore_trust_is_incomplete_not_invalid \
+        initialized_root_is_the_only_trust_source \
+        authenticated_health_and_rendered_env_stay_private \
+        rendered_secret_stays_private_on_both_profiles 2>&1 | tee >(cat >&2) |
+        awk '/^test result: ok\./ { n += $4 } END { print n + 0 }')
+    echo "passed=$passed"
+    [ "$passed" -eq 6 ]
+
+# Run the checks that read the package version in a clone at the next minor version.
+next-version:
+    scripts/test-next-version.sh
+
+# Check that the CI test parts cover every target cargo knows exactly once.
+test-parts:
+    scripts/check-test-parts.py
 
 # Exclude the PostgreSQL row fixture here; full test recipes still run it.
 # Focused library and CLI tests for the optional push hook; no Docker fixtures.
