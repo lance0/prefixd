@@ -1,0 +1,70 @@
+pop: lab1
+mode: enforced
+http:
+  listen: "0.0.0.0:8080"
+  auth:
+    mode: credentials
+  secure_cookies: false
+bgp:
+  backend: rustbgpd
+  rustbgpd:
+    endpoint: "http://127.0.0.1:50051"
+    bearer_token_env: PREFIXD_RUSTBGPD_TOKEN
+  local_asn: 64500
+  router_id: "198.51.100.1"
+  neighbors: []
+guardrails:
+  require_ttl: true
+  dst_prefix_minlen: 32
+  dst_prefix_maxlen: 32
+  max_ports: 5
+  allow_src_prefix_match: false
+quotas:
+  max_active_per_customer: 10
+  max_active_per_pop: 50
+  max_active_global: 50
+  max_new_per_minute: 30
+timers:
+  default_ttl_seconds: 300
+  min_ttl_seconds: 10
+  max_ttl_seconds: 7200
+  reconciliation_interval_seconds: 5
+storage:
+  connection_string: "postgres://unused@127.0.0.1:5432/prefixd"
+observability:
+  log_format: json
+  log_level: info
+safelist:
+  prefixes: ["10.0.0.0/8"]
+blackhole:
+  enabled: true
+  leased: true
+  lease_seconds: 60
+  detector_sources: [fastnetmon]
+  # A 3601 s request must trip the upstream limit, not the local one.
+  max_ttl_seconds: 7200
+  next_hop_ipv4: "192.0.2.66"
+  next_hop_ipv6: "2001:db8:ffff::66"
+  communities: ["64500:666"]
+  upstreams:
+    - name: provider-a
+      marker: "64500:900:1"
+      prefixes: ["203.0.113.0/25", "2001:db8:113::/48"]
+      edge_routers: ["198.51.100.2"]
+      tested_ipv4: 2026-12-20
+      tested_ipv6: 2026-12-20
+    - name: provider-b
+      marker: "64500:900:2"
+      prefixes: ["203.0.113.0/24", "2001:db8:113::/48"]
+      edge_routers: ["198.51.100.2"]
+correlation:
+  enabled: true
+  window_seconds: 300
+  min_sources: 1
+  confidence_threshold: 0.5
+  sources:
+    fastnetmon:
+      weight: 1.0
+      type: detector
+shutdown:
+  drain_timeout_seconds: 5
