@@ -119,19 +119,13 @@ jobs:
         with:
           cosign-release: v3.1.6
 
-      # Fail if a rename leaves a filter matching nothing.
       - name: Verify recorded release, trust failures and report privacy
         if: matrix.suite.recipe == 'test-all' && matrix.part == 'unit' && matrix.arch == 'amd64'
-        run: |
-          set -o pipefail
-          cargo test --locked --all-features --bin prefixdctl --test integration_update_verify -- --ignored \
-            recorded_ unreachable_sigstore_trust_is_incomplete_not_invalid \
-            initialized_root_is_the_only_trust_source \
-            authenticated_health_and_rendered_env_stay_private \
-            rendered_secret_stays_private_on_both_profiles 2>&1 | tee "$RUNNER_TEMP/update-verify.log"
-          passed=$(awk '/^test result: ok\./ { n += $4 } END { print n + 0 }' "$RUNNER_TEMP/update-verify.log")
-          echo "passed=$passed"
-          [ "$passed" -eq 6 ]
+        run: just test-recorded-release
+
+      - name: Check a bump to the next version
+        if: matrix.suite.recipe == 'test-all' && matrix.part == 'unit' && matrix.arch == 'amd64'
+        run: just next-version
 
   # One stable check for every suite. Anything but success fails it,
   # except a docs-only change that skipped the suites on purpose.
@@ -562,16 +556,24 @@ jobs:
           scripts/test-nginx-logs.sh configs/nginx-https.conf
           scripts/check-nginx-locations.py configs/nginx.conf configs/nginx-https.conf
 
-      - name: Exercise PostgreSQL upgrades and the documented move
+      # The Compose defaults in this clone name images that no registry has, as
+      # in a release PR. A test that forgets the built image fails here.
+      - name: Clone this commit at the next, unpublished version
         if: matrix.image == 'prefixd' && matrix.arch == 'amd64'
-        env:
-          PREFIXD_IMAGE: prefixd:ci
         run: |
           git fetch --depth=1 origin tag v0.30.0
-          python3 scripts/test-postgres-compose.py
+          scripts/test-next-version.sh --checkout "$RUNNER_TEMP/next"
+
+      - name: Exercise PostgreSQL upgrades and the documented move
+        if: matrix.image == 'prefixd' && matrix.arch == 'amd64'
+        working-directory: ${{ runner.temp }}/next
+        env:
+          PREFIXD_IMAGE: prefixd:ci
+        run: python3 scripts/test-postgres-compose.py
 
       - name: Check Compose profiles, inventory mounts and configuration persistence
         if: matrix.image == 'prefixd'
+        working-directory: ${{ matrix.arch == 'amd64' && format('{0}/next', runner.temp) || github.workspace }}
         env:
           PREFIXD_IMAGE: prefixd:ci
           # Also peer with a directly connected router; under a minute, so one
