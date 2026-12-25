@@ -1,6 +1,9 @@
 # How long does an attack keep its rule?
 
-Run `just check-open-attacks` from the repository root; CI runs it too. It needs
+Run `just check-open-attacks` from the repository root; `just check-formal`
+includes it, and CI runs it in the `Formal (open attacks)` matrix job on `main`
+and on pull requests that change `formal/**`, `justfile`,
+`scripts/ci-docs-scope.py` or `.github/workflows/ci.yml`. It needs
 what the [first model](../rule-ownership/README.md) needs and uses the same
 [launcher](../tlc.sh), with TLA+ tools 1.7.4 checked by SHA-256.
 `just check-open-attacks-deep` checks larger bounds and is not a CI job. It
@@ -210,6 +213,34 @@ Some guards protect less than their names suggest:
 | `Land`, `Vanish` | A COMMIT that outlived its caller takes effect later, or never. It keeps its rules locked until then |
 | `Expire`, `LeaseRead`, `Tick` | The expiry check saves a withdrawal, a read sets the lease bound, and time passes |
 | `ExpireRead`, `ExpireSave` | [`expire_candidates`](../../src/scheduler/reconcile.rs) reads a due row. After the lock wait, [`insert_withdrawal_on`](../../src/db/repository.rs) requires the same `updated_at` |
+
+## Deciding functions, rule provenance and assumptions
+
+Fifteen Rust functions decide the rules checked by this model:
+
+- [src/api/handlers.rs](../../src/api/handlers.rs): `admit_ban`, `read_unban_replay`
+- [src/db/repository.rs](../../src/db/repository.rs): `Repository::begin_ban_admission`, `Repository::unban_selection_on`, `Repository::begin_unban_plan`, `Repository::begin_withdrawal`, `Repository::end_safelisted_attacks_on`, `Repository::insert_withdrawal_on`
+- [src/domain/unban.rs](../../src/domain/unban.rs): `UnbanTerms::decide`
+- [src/scheduler/attacks.rs](../../src/scheduler/attacks.rs): `end_attacks_of_sources`
+- [src/scheduler/renewal.rs](../../src/scheduler/renewal.rs): `renew_locked`
+- [src/domain/renewal.rs](../../src/domain/renewal.rs): `RenewalPolicy::step`, `RenewalIndex::decision`
+- [src/db/repository/renewal.rs](../../src/db/repository/renewal.rs): `Repository::write_renewals`
+- [src/scheduler/reconcile.rs](../../src/scheduler/reconcile.rs): `ReconciliationLoop::expire_candidates`
+
+Rule provenance by ADR section:
+
+- Effective end, permanent `attack_ends`, paired unban, `NeverReopens`, `UnbanEndsIts`: [ADR 045 — §1 Do not tell a repeat from a retry](../../docs/adr/045-open-attacks.md#1-do-not-tell-a-repeat-from-a-retry), [§2 State](../../docs/adr/045-open-attacks.md#2-state), and [§3 What ends an attack](../../docs/adr/045-open-attacks.md#3-what-ends-an-attack)
+- Maximum age, per-source `reports_end`, `NotPastStop`, `WithinLifetime`, `NotOff`, `EndsByStop`: [ADR 045 — §4 Maximum age and settings](../../docs/adr/045-open-attacks.md#4-maximum-age-and-settings)
+- Renewal guards, tie-breaking (`RightHolder`, `RightDeadline`), pacing (`NeverShorter`, `Paced`), late COMMIT (`LandsAsDecided`), saved-version expiry (`FreshExpiry`), `LeaseRaisesStored`: [ADR 045 — §5 Renewal](../../docs/adr/045-open-attacks.md#5-renewal) and [Amendment 2026-12-23: renewing a shared rule](../../docs/adr/045-open-attacks.md#amendment-2026-12-23-renewing-a-shared-rule)
+- Shared-rule unban selection, lock-and-reread, `UnbanSpares`, `NoneLeft`, `ResultTable`, `AsDecided`, `LastKeepsTTL`, stored-set replay (`SameAnswer`, `ReplayIdle`): [ADR 045 — §6 Two attacks on one rule](../../docs/adr/045-open-attacks.md#6-two-attacks-on-one-rule) and [ADR 036 — §4 Repeats and replays](../../docs/adr/036-unban-hold.md#4-repeats-and-replays)
+- Pause control row lock (`NotPaused`): [ADR 039 — §1 Durable per-POP control row and lock order](../../docs/adr/039-pause-automated-mitigations.md#1-durable-per-pop-control-row-and-lock-order)
+- Fence turn enforcement across stale controllers (`NotWithoutTurn`): [ADR 042 — Tenure, epoch, and turns](../../docs/adr/042-controller-fence.md#tenure-epoch-and-turns)
+
+Assumptions about other systems:
+
+- **PostgreSQL:** `READ COMMITTED` statements see all transactions committed before the statement starts; row locks (`FOR UPDATE`, `FOR UPDATE SKIP LOCKED`, `FOR SHARE` on `automation_controls`) and transaction advisory locks (`lock_unban_replay`) stay held until COMMIT or ROLLBACK, including when a client disconnects after sending COMMIT; `timestamptz` has microsecond precision so `greatest(w.t, m.updated_at + interval '1 microsecond')` produces a strictly newer timestamp on every renewal; `clock_timestamp()` advances monotonically with no controller-to-database skew modeled.
+- **Detectors (FastNetMon script/host JSON, Alertmanager):** External event IDs identify one attack per `(source, external_event_id)` and match between a ban and its paired unban when the source pairs IDs; retries resend the same external event ID without mutating the victim or vector.
+- **Speaker and lease keeper:** Speaker mutation races and lease expiry bounds are outside this model and covered by the [rule-ownership](../rule-ownership/README.md) and [leases](../leases/README.md) models.
 
 ## Bounds and what is left out
 

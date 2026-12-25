@@ -1,7 +1,9 @@
 # Who owns a rule at the speaker?
 
 Run `just check-rule-ownership` or `just check-formal` from the repository root.
-This is a local check, not a CI job. It needs Bash, GNU coreutils, `just` and a
+CI runs it in the `Formal (rule ownership)` matrix job on `main` and on pull
+requests that change `formal/**`, `justfile`, `scripts/ci-docs-scope.py` or
+`.github/workflows/ci.yml`. It needs Bash, GNU coreutils, `just` and a
 JDK (tested with OpenJDK 21). [The launcher](../tlc.sh) uses curl on the first
 run and checks the SHA-256 of TLA+ tools 1.7.4 on every run. For offline use,
 set `TLA2TOOLS_JAR` to a copy of that jar.
@@ -107,17 +109,42 @@ not model allocator rollback or repeated cross-key starvation.
 | Step | What it represents |
 |---|---|
 | `Create`, `Refuse` | [`persist_new_mitigation`](../../src/api/handlers.rs): persist before dispatch; a definite injection-owner refusal retires a new row locally. An unknown insert commit may have stored the row or nothing. |
-| `Extend`, `Tick`, `CancelExpired` | [`extend_mitigation`](../../src/api/handlers/lifetime.rs), clock advance, and [`AddAuth::ensure`](../../src/bgp/announcer.rs) just before dispatch. |
+| `Extend`, `Tick`, `CancelExpired` | [`extend_flowspec_lifetime`](../../src/domain/lifetime.rs), [`extend_mitigation_for_event`](../../src/db/repository.rs), clock advance, and [`AddAuth::ensure`](../../src/bgp/announcer.rs) just before dispatch. |
 | `Withdraw`, `Expire` | [`request_withdrawal_at`](../../src/domain/withdrawal.rs) and [`expire_candidates`](../../src/scheduler/reconcile.rs) freeze the rule, actor, reason and operation before deletion. |
-| `SelectDelete`, `LostReply`, `Finish` | `complete_withdrawal` calls `finish_withdrawal_request` and `complete_request`. A lost delete reply or failed final commit leaves the original request pending. A final commit that landed despite a lost reply has the same durable state as `Finish`. |
+| `SelectDelete`, `LostReply`, `Finish` | [`complete_withdrawal`](../../src/api/handlers.rs) calls [`finish_withdrawal_request`](../../src/domain/withdrawal.rs) and `complete_request`. A lost delete reply or failed final commit leaves the original request pending. A final commit that landed despite a lost reply has the same durable state as `Finish`. |
 | `Add`, `DelayAdd`, `LandAdd` | [`mutation_call`, `add_leased_flowspec`, `add_leased_blackhole`](../../src/bgp/rustbgpd.rs): immediate effect, timeout with a request outstanding, or later effect. |
-| `Delete`, `DelayDelete`, `LandDelete` | `delete_flowspec` and `delete_blackhole`, including a successful retry while the earlier request is outstanding. Absence is an idempotent answer. |
-| `Repair`, `BadRead` | `sync_announcements_with` and `sync_blackholes_with` select repairs only from complete reads. A failed or partial read cannot initiate a repair or cleanup. An independent pending withdrawal can proceed. |
-| `StartWalk`, `Inventory`, `Orphan` | `sync_blackholes_with` reads the ledger and speaker separately. `withdraw_orphan` checks current ownership and `read_blackhole_bounded` under the lifecycle lock. [`report_late_adds`](../../src/scheduler/reconcile/late_add.rs) does not delete FlowSpec. |
+| `Delete`, `DelayDelete`, `LandDelete` | [`delete_flowspec`, `delete_blackhole`](../../src/bgp/rustbgpd.rs), including a successful retry while the earlier request is outstanding. Absence is an idempotent answer. |
+| `Repair`, `BadRead` | [`sync_announcements_with`, `sync_blackholes_with`](../../src/scheduler/reconcile.rs) select repairs only from complete reads. A failed or partial read cannot initiate a repair or cleanup. An independent pending withdrawal can proceed. |
+| `StartWalk`, `Inventory`, `Orphan` | [`sync_blackholes_with`](../../src/scheduler/reconcile.rs) reads the ledger and speaker separately. `withdraw_orphan` checks current ownership and [`read_blackhole_bounded`](../../src/bgp/announcer.rs) under the lifecycle lock. [`report_late_adds`](../../src/scheduler/reconcile/late_add.rs) does not delete FlowSpec. |
 | `Lose`, `Acquire`, `Resume`, `Restart` | [`ControllerFence::set`, `try_acquire`, `Turn::ensure`](../../src/fence.rs). Loss invalidates a saved decision even if the same process regains the lock. Restart drops local work, not durable state or sent calls. |
-| `WindowEnds` | Expiry or invalidation of the authority from `issue_window` before `delete_guarded`. |
+| `WindowEnds` | Expiry or invalidation of the authority from [`issue_window`](../../src/bgp/guarded.rs) before `delete_guarded` (implemented in [src/bgp/rustbgpd_guarded.rs](../../src/bgp/rustbgpd_guarded.rs)). |
 | `OtherWriter`, `Leave`, `SpeakerLoss` | External events: another injection owner takes or vacates the key, or the speaker loses a local route. |
 | `StopInputs` | The environment stops changing. This is a modeling assumption, not a controller action. |
+
+## Deciding functions, rule provenance and assumptions
+
+Fifteen Rust functions decide the rules checked by this model:
+
+- [src/fence.rs](../../src/fence.rs): `ControllerFence::set`, `Turn::ensure_for`, `FencedAnnouncer::announce_leased`
+- [src/bgp/announcer.rs](../../src/bgp/announcer.rs): `AddAuth::ensure`, `Attempts::send`
+- [src/bgp/rustbgpd.rs](../../src/bgp/rustbgpd.rs): `RustBgpdAnnouncer::mutation_call`, `RustBgpdAnnouncer::delete_flowspec`, `RustBgpdAnnouncer::delete_blackhole`
+- [src/api/handlers.rs](../../src/api/handlers.rs): `persist_new_mitigation`
+- [src/domain/withdrawal.rs](../../src/domain/withdrawal.rs): `validate_withdrawal_owner`, `complete_request`
+- [src/scheduler/reconcile.rs](../../src/scheduler/reconcile.rs): `ReconciliationLoop::sync_announcements_with`, `ReconciliationLoop::sync_blackholes_with`, `ReconciliationLoop::withdraw_orphan`
+- [src/scheduler/reconcile/late_add.rs](../../src/scheduler/reconcile/late_add.rs): `ReconciliationLoop::report_late_adds`
+
+Rule provenance by ADR section:
+
+- `KeepsForeign`, `CompleteRead`, `OneCleanup`, `RetiresRefusal`, `Converges`: [ADR 027 — §4 Speaker contract](../../docs/adr/027-blackhole-mitigations.md#4-speaker-contract), [§5 Reconciliation and ownership](../../docs/adr/027-blackhole-mitigations.md#5-reconciliation-and-ownership), and [Amendment: leased FlowSpec](../../docs/adr/027-blackhole-mitigations.md#amendment-leased-flowspec)
+- `NoReturn`, `KeepsReplacement`, `FreshAdd`, `KeepsRequest`, `AfterRepair`, `StrictConvergence`: [ADR 042 — Tenure, epoch, and turns](../../docs/adr/042-controller-fence.md#tenure-epoch-and-turns) and [Loss and one in-flight RPC](../../docs/adr/042-controller-fence.md#loss-and-one-in-flight-rpc)
+- Revision-guarded deletion and window barrier experiments (`delete only`, `window`, `barrier`): [ADR 030 — §4 Isolate lease owners and preserve failure intent](../../docs/adr/030-scrubber-diversion.md#4-isolate-lease-owners-and-preserve-failure-intent)
+- `ExactAdoption`, `FloorMonotone`, `RowMonotone`, `CanWithdraw`, `Reseeded` (`Guard = "number"` and `Numbers.tla`): [ADR 048 — Decision](../../docs/adr/048-guarded-rule-calls.md#decision), [Request to rustbgpd](../../docs/adr/048-guarded-rule-calls.md#request-to-rustbgpd), [Controller ordering](../../docs/adr/048-guarded-rule-calls.md#controller-ordering), and [Restore and failover](../../docs/adr/048-guarded-rule-calls.md#restore-and-failover)
+
+Assumptions about other systems:
+
+- **PostgreSQL:** Session advisory locks exclude concurrent writers on one database (direct or session-mode connection); `withdrawal_requests` enforces at most one pending deletion per mitigation; committed intent and terminal history survive controller restarts with microsecond `timestamptz` precision.
+- **rustbgpd:** Enforces `injection_owner` exclusivity per key (`FAILED_PRECONDITION` on foreign-owner add or delete without `override_owner`); `allow_missing: true` returns `NOT_PRESENT` for an absent route; list reads return a complete local RIB snapshot or an error; daemon restart creates a new incarnation and drops local leased state; for the ADR 048 `number` mode, rustbgpd maintains the per-owner delete floor and per-row commit numbers in memory and blocks legacy writers after cutover.
+- **Environment:** One database per POP/speaker target (no second controller on another database with the same owner); inputs eventually stop (`StopInputs`) with reachable database and speaker for liveness (`Converges`); BGP export and router FIB enforcement are outside the model.
 
 ## Regression checks
 
