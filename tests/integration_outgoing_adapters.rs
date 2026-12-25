@@ -24,6 +24,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tower::ServiceExt;
 
+// FastNetMon Advanced payloads made by hand after its published format, not
+// captured from a running detector.
 const HOST_BAN: &str = include_str!("fixtures/fastnetmon/outgoing-host-ban.json");
 const HOST_UNBAN: &str = include_str!("fixtures/fastnetmon/outgoing-host-unban.json");
 const HOSTGROUP_BAN: &str = include_str!("fixtures/fastnetmon/outgoing-hostgroup-ban.json");
@@ -203,6 +205,60 @@ async fn fastnetmon_host_maps_outgoing_rates_and_skips_outgoing_only() {
     assert_eq!(repeat["status"], "outgoing_only", "{repeat}");
     assert_eq!(repeat["event_id"], body["event_id"], "{repeat}");
     assert_eq!(events(&f).await.len(), 1);
+}
+
+/// An address that sends a SYN flood and gets a few ACKs back is stored as a
+/// SYN flood. With a tenth of the packets coming back it can be the victim, so
+/// the incoming counters still name the attack and choose its rule.
+#[tokio::test]
+async fn native_sent_attack_is_named_by_what_the_address_sends() {
+    for (source, ban) in [
+        ("fastnetmon", HOST_BAN),
+        ("fastnetmon-hostgroup", HOSTGROUP_BAN),
+    ] {
+        for (incoming, vector, status, sent) in [
+            ("incoming_tcp_pps", "syn_flood", "outgoing_only", true),
+            ("incoming_udp_pps", "udp_flood", "accepted", false),
+        ] {
+            let f = app_with(
+                fastnetmon_settings(),
+                playbooks_with_prefix(),
+                Arc::new(MockRepository::new()),
+            );
+            let auth = token(&f, source).await;
+            let mut ban: Value = serde_json::from_str(ban).unwrap();
+            let details = &mut ban["attack_details"];
+            let pps = if sent { 300 } else { 20_000 };
+            details["incoming_udp_pps"] = json!(0);
+            details[incoming] = json!(pps);
+            details["total_incoming_pps"] = json!(pps);
+            details["outgoing_udp_pps"] = json!(0);
+            details["outgoing_tcp_pps"] = json!(200_000);
+            details["outgoing_syn_tcp_pps"] = json!(200_000);
+            let (code, body) = post_json(&f.app, "/v1/signals/fastnetmon", Some(&auth), &ban).await;
+            assert_eq!(code, StatusCode::ACCEPTED, "{source}: {body}");
+            assert_eq!(body["status"], status, "{source}: {body}");
+            let stored = events(&f).await;
+            assert_eq!(stored[0].vector, vector, "{source}");
+            assert_eq!(
+                (stored[0].sent_bps, stored[0].sent_pps),
+                (sent.then_some(100_000_000), sent.then_some(200_000)),
+                "{source}"
+            );
+            assert_eq!(
+                stored[0].customer_id.as_deref(),
+                Some("cust_integration"),
+                "{source}"
+            );
+            let rules = mitigations(&f).await;
+            assert_eq!(rules.len(), usize::from(!sent), "{source}");
+            assert!(
+                rules
+                    .iter()
+                    .all(|rule| rule.vector == AttackVector::UdpFlood)
+            );
+        }
+    }
 }
 
 #[tokio::test]

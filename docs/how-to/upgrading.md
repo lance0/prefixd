@@ -33,6 +33,37 @@ Unban and operator withdrawal continue to work. See [Changing a customer
 ID](../reference/configuration.md#changing-a-customer-id) for the same lifecycle
 for single addresses.
 
+## Attacks sent by customers and migration 042
+
+After 0.31.1, prefixd records which customer each ban concerned and, for an attack
+that one of your own addresses sent, both outgoing rates. See
+[outgoing reports](../reference/api.md#outgoing-reports). It still makes no rule
+for such a report.
+
+Migration 042 adds the columns `customer_id`, `sent_bps` and `sent_pps` to
+`events` and builds a small partial index. It rewrites no rows, but it reads the
+table once. It holds an `ACCESS EXCLUSIVE` lock on `events` for the whole
+migration, so every read and write of that table waits. With one million
+events (1.1 GB, mostly in memory) that took 0.1 to 4 seconds on PostgreSQL 16 and
+18 on a busy test machine; from a slow disk, allow for reading the whole table.
+
+It applies in the same one-way upgrade as
+[migration 041](#separate-detector-incidents-and-migration-041); follow the stop,
+backup and restore steps there.
+
+- **Replace a copied cleanup job.** The
+  [retention SQL](troubleshooting.md#database-growth) now keeps attacks sent by
+  your own addresses for 90 days instead of 7. A job with the old SQL still
+  deletes them after 7 days.
+- **The record starts with the upgrade.** Attacks reported before the upgrade are
+  not in it, nor in a list made from it.
+- **The kind of a sent attack can change.** The native FastNetMon endpoint now
+  reads it from the outgoing counters, for example `syn_flood` instead of
+  `ack_flood`, or `unknown` when they are missing. Check filters on
+  `event.outgoing_only` alerts. Reports that can get a rule do not change.
+- **Refusals name the customer.** `reject` audit entries of detector events have
+  the new field `customer_id`.
+
 ## Separate detector incidents and migration 041
 
 After 0.31.1, controller faults (`withdrawal_pending`, `speaker_observation`,
@@ -52,11 +83,11 @@ NULL`. It runs in one transaction under the usual
 writes of this small table (30 days of resolved incidents) wait until the
 migration commits.
 
-Migrations 040 and 041 apply in the same controller start, so one upgrade
-carries both:
+Migrations 040, 041 and [042](#attacks-sent-by-customers-and-migration-042) apply
+in the same controller start, so one upgrade carries all three:
 
-- **Stop all controllers together.** Both migrations are one-way and move the
-  database to schema 41; older binaries refuse schema 41. Stop the active
+- **Stop all controllers together.** The migrations are one-way and move the
+  database to schema 42; older binaries refuse schema 42. Stop the active
   controller and every standby that shares the database, take and verify a
   backup at schema 39, and upgrade them all. Do not run mixed versions.
 - **Count the stop against live rules.** Leased rules end when their lease does.
@@ -230,7 +261,7 @@ name.
 To go back to the old layout only, restore the old `docker-compose.yml` and
 override files, and set `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` in `.env`
 to the new images: the old file starts 0.31.1 without them, and that controller
-refuses a database at schema 41. To go back to the old release as well, also
+refuses a database at schema 42. To go back to the old release as well, also
 restore the database backup from schema 39 as described under
 [migration 041](#separate-detector-incidents-and-migration-041) before the
 controller starts.

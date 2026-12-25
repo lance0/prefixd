@@ -2,8 +2,8 @@
 
 - **[Stop all controllers for migration
   041](../docs/how-to/upgrading.md#separate-detector-incidents-and-migration-041).**
-  Migration 041 runs in the same one-way upgrade as migration 040, moves the
-  database to schema 41 and makes older binaries refuse it. Back up at schema
+  Migration 041 runs in the same one-way upgrade as migrations 040 and 042, which
+  moves the database to schema 42 and makes older binaries refuse it. Back up at schema
   39 and upgrade every controller sharing the database together with the
   dashboard. Migration 041 holds an `ACCESS EXCLUSIVE` lock on
   `operations_incidents` for the full migration, so reads and writes of this

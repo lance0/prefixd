@@ -752,7 +752,10 @@ outgoing ban `$3` is outbound and is never sent as incoming `pps`.
 
 The native endpoint applies the same test to `attack_detection_threshold_direction`,
 `total_incoming_pps`, `total_incoming_traffic_bits`, `total_outgoing_pps` and
-`total_outgoing_traffic_bits` on host and total-hostgroup alerts.
+`total_outgoing_traffic_bits` on host and total-hostgroup alerts. When a report
+passes it, the endpoint reads the kind of attack from the outgoing counters: a
+host that sends a SYN flood and gets a few ACKs back is stored as `syn_flood`.
+Every other report keeps the kind of its incoming counters.
 
 An explicit outgoing ban creates no rule only when both:
 `incoming_pps < outgoing_pps / 10` and `incoming_bps < outgoing_bps / 10`.
@@ -1150,7 +1153,9 @@ same counters as the ACKs of normal traffic beside a UDP flood. Both are
 
 The rule is the same whichever threshold started the attack, because Community
 does not report the threshold, and flow counts have no protocol. A missing or
-zero total is not compared, and an outgoing attack keeps its vector.
+zero total is not compared, and an outgoing attack keeps its vector. On the native
+endpoint, an attack that the host itself [sent](#outgoing-reports) is compared
+with the outgoing total.
 
 With the shipped playbooks, `unknown` selects `unknown_conservative`: one rule
 that polices **all** traffic to the victim to 1 Mbit/s. Its TTL is 60 seconds,

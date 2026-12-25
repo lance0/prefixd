@@ -1915,6 +1915,9 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         outcome: Default::default(),
         ban_admission_pop: None,
         attack_mode: None,
+        customer_id: None,
+        sent_bps: None,
+        sent_pps: None,
     };
 
     let event_two = AttackEvent {
@@ -1936,6 +1939,9 @@ async fn test_timeseries_non_hour_bucket_alignment() {
         outcome: Default::default(),
         ban_admission_pop: None,
         attack_mode: None,
+        customer_id: None,
+        sent_bps: None,
+        sent_pps: None,
     };
 
     ctx.repo
@@ -2718,6 +2724,9 @@ async fn test_signal_group_add_events_and_list() {
         outcome: Default::default(),
         ban_admission_pop: None,
         attack_mode: None,
+        customer_id: None,
+        sent_bps: None,
+        sent_pps: None,
     };
     let event2 = AttackEvent {
         event_id: uuid::Uuid::new_v4(),
@@ -2738,6 +2747,9 @@ async fn test_signal_group_add_events_and_list() {
         outcome: Default::default(),
         ban_admission_pop: None,
         attack_mode: None,
+        customer_id: None,
+        sent_bps: None,
+        sent_pps: None,
     };
 
     ctx.repo.insert_event(&event1).await.unwrap();
@@ -4051,6 +4063,12 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
          INSERT INTO automation_paused_events (pop, revision, event_id)
          VALUES ('retention-pop', 1, '00000000-0000-4000-8000-0000000000e1'),
                 ('retention-pop', 3, '00000000-0000-4000-8000-0000000000e2');
+         INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at,
+                             victim_ip, vector, action, outcome, sent_bps, sent_pps)
+         SELECT gen_random_uuid(), name, 'retention-test', now(), now() - days * interval '1 day',
+                '203.0.113.99', 'udp_flood', 'ban', 'outgoing_only', sent, sent
+         FROM (VALUES ('sent-89-days', 89, 100000), ('sent-91-days', 91, 100000),
+                      ('no-rates-89-days', 89, NULL)) AS rows(name, days, sent);
          INSERT INTO attack_ends SELECT event_id, now(), 'unban' FROM events;",
     )
     .execute(&context.pool)
@@ -4123,7 +4141,8 @@ async fn test_documented_retention_preserves_live_intent_and_referenced_history(
             "old-last-event",
             "old-paused-event",
             "old-triggering-event",
-            "recent-ingestion"
+            "recent-ingestion",
+            "sent-89-days"
         ]
     );
     // The end of a deleted attack goes with its event.

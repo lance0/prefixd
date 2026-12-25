@@ -801,7 +801,8 @@ impl Repository {
                    -- Only version 2 reserved _prefixd for controller metadata.
                    CASE WHEN schema_version <> 2 AND jsonb_typeof(raw_details) = 'object'
                         THEN raw_details - '_prefixd' ELSE raw_details END AS raw_details,
-                   outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop, attack_mode
+                   outcome, outcome_reason, outcome_mitigation_ids, port_coverage, ban_admission_pop, attack_mode,
+                   customer_id, sent_bps, sent_pps
             FROM events
             WHERE source = $1 AND external_event_id = $2 AND action = 'ban'
             ORDER BY ingested_at DESC, event_id DESC
@@ -1274,8 +1275,8 @@ impl Repository {
                 victim_ip, vector, protocol, bps, pps, top_dst_ports_json, top_src_ports_json, confidence,
                 action, raw_details, unban_pop, unban_target_ids, unban_deferred_ids, ban_admission_pop,
                 schema_version, outcome, outcome_reason, attack_mode,
-                unban_kept_ids, unban_deferred_operation_ids
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 2, $20, $21, $22, $23, $24)
+                unban_kept_ids, unban_deferred_operation_ids, customer_id, sent_bps, sent_pps
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, 2, $20, $21, $22, $23, $24, $25, $26, $27)
             "#,
         )
         .bind(event.event_id)
@@ -1302,6 +1303,9 @@ impl Repository {
         .bind(event.attack_mode.map(crate::config::OperationMode::as_str))
         .bind(unban.and_then(|unban| unban.decided).map(|(kept, _)| kept))
         .bind(unban.and_then(|unban| unban.decided).map(|(_, operations)| operations))
+        .bind(&event.customer_id)
+        .bind(event.sent_bps)
+        .bind(event.sent_pps)
         .execute(connection)
         .await?;
         Ok(())

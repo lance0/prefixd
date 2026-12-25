@@ -657,6 +657,11 @@ force recorded remain for the review before resume. A paused event is deleted
 only when it is linked to a pause that has ended, so an old event that a resend
 turns into `paused` while the transaction runs is kept.
 
+Reports of attacks that one of your own addresses sent
+([outgoing reports](../reference/api.md#outgoing-reports)) stay for 90 days. They
+name addresses of your customers, so choose a shorter time where your rules on
+personal data ask for one.
+
 <!-- database-retention-prune -->
 ```sql
 BEGIN;
@@ -680,7 +685,10 @@ WHERE mitigation.status IN ('expired', 'withdrawn')
   );
 
 DELETE FROM events AS event
-WHERE event.ingested_at < NOW() - INTERVAL '7 days'
+WHERE event.ingested_at < NOW() - CASE
+    WHEN event.sent_pps IS NOT NULL THEN INTERVAL '90 days'
+    ELSE INTERVAL '7 days'
+  END
   AND NOT EXISTS (
     SELECT 1 FROM mitigations AS mitigation
     WHERE mitigation.triggering_event_id = event.event_id

@@ -814,6 +814,23 @@ pub struct FastNetMonAttackDetails {
     #[serde(default)]
     pub incoming_ip_fragmented_traffic_bits: Option<i64>,
 
+    // Per-protocol outgoing traffic metrics. They only name the kind of an
+    // attack that the address sent, so an unclear one is missing.
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    pub outgoing_udp_pps: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    pub outgoing_udp_traffic_bits: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    pub outgoing_tcp_pps: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    pub outgoing_tcp_traffic_bits: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    pub outgoing_syn_tcp_pps: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    pub outgoing_icmp_pps: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_outgoing_size")]
+    pub outgoing_icmp_traffic_bits: Option<i64>,
+
     // Totals
     #[serde(default)]
     pub total_incoming_pps: Option<i64>,
@@ -832,8 +849,35 @@ pub struct FastNetMonAttackDetails {
 /// Classify attack vector from FastNetMon attack details.
 ///
 /// The leading protocol of TCP, UDP and ICMP decides. An incoming attack is
-/// `unknown` when a rule for that protocol would miss most of the traffic.
+/// `unknown` when a rule for that protocol would miss most of the traffic. An
+/// attack that the address sent, which gets no rule, is read from the outgoing
+/// counters the same way. Any other outgoing report keeps the incoming ones.
 fn classify_fastnetmon_vector(details: &FastNetMonAttackDetails) -> AttackVector {
+    if crate::domain::sends_attack(
+        fastnetmon_direction(Some(details)),
+        [
+            details.total_incoming_pps,
+            details.total_incoming_traffic_bits,
+        ],
+        [
+            details.total_outgoing_pps,
+            details.total_outgoing_traffic_bits,
+        ],
+    ) {
+        return classify_fastnetmon_vector(&FastNetMonAttackDetails {
+            attack_detection_threshold_direction: None,
+            incoming_udp_pps: details.outgoing_udp_pps,
+            incoming_udp_traffic_bits: details.outgoing_udp_traffic_bits,
+            incoming_tcp_pps: details.outgoing_tcp_pps,
+            incoming_tcp_traffic_bits: details.outgoing_tcp_traffic_bits,
+            incoming_syn_tcp_pps: details.outgoing_syn_tcp_pps,
+            incoming_icmp_pps: details.outgoing_icmp_pps,
+            incoming_icmp_traffic_bits: details.outgoing_icmp_traffic_bits,
+            total_incoming_pps: details.total_outgoing_pps,
+            total_incoming_traffic_bits: details.total_outgoing_traffic_bits,
+            ..details.clone()
+        });
+    }
     let vector = leading_fastnetmon_vector(details);
     if fastnetmon_direction(Some(details)) == Some(Direction::Outgoing) {
         return vector;
@@ -2428,6 +2472,90 @@ mod tests {
             );
             details.attack_detection_threshold_direction = Some("outgoing".into());
             assert_eq!(classify(&payload), (AttackVector::AckFlood, None));
+        }
+    }
+
+    /// A customer that sends 200,000 pps and receives a few replies is named by
+    /// what it sends. Every other report keeps the incoming counters.
+    #[test]
+    fn native_sent_attack_takes_its_kind_from_the_outgoing_counters() {
+        type Edit<'a> = &'a dyn Fn(&mut serde_json::Value);
+        let details = |edit: Edit| -> FastNetMonAttackDetails {
+            let mut details = json!({
+                "attack_detection_threshold_direction": "outgoing",
+                "incoming_udp_pps": 0, "incoming_tcp_pps": 300, "incoming_syn_tcp_pps": 0,
+                "incoming_icmp_pps": 0,
+                "total_incoming_pps": 300, "total_incoming_traffic_bits": 144_000,
+                "outgoing_udp_pps": 0, "outgoing_tcp_pps": 200_000,
+                "outgoing_syn_tcp_pps": 200_000, "outgoing_icmp_pps": 0,
+                "outgoing_udp_traffic_bits": 0, "outgoing_tcp_traffic_bits": 96_000_000,
+                "outgoing_icmp_traffic_bits": 0,
+                "total_outgoing_pps": 200_000, "total_outgoing_traffic_bits": 96_000_000,
+            });
+            edit(&mut details);
+            serde_json::from_value(details).unwrap()
+        };
+        let rows: [(&str, Edit, AttackVector); 8] = [
+            ("SYN flood, few ACKs back", &|_| {}, AttackVector::SynFlood),
+            (
+                "a tenth of the packets back",
+                &|d| {
+                    d["incoming_tcp_pps"] = json!(20_000);
+                    d["total_incoming_pps"] = json!(20_000);
+                },
+                AttackVector::AckFlood,
+            ),
+            (
+                "a tenth of the bits back",
+                &|d| d["total_incoming_traffic_bits"] = json!(9_600_000),
+                AttackVector::AckFlood,
+            ),
+            (
+                "incoming",
+                &|d| d["attack_detection_threshold_direction"] = json!("incoming"),
+                AttackVector::AckFlood,
+            ),
+            (
+                "no direction",
+                &|d| d["attack_detection_threshold_direction"] = json!(null),
+                AttackVector::AckFlood,
+            ),
+            (
+                "GRE",
+                &|d| {
+                    d["outgoing_tcp_pps"] = json!(300);
+                    d["outgoing_syn_tcp_pps"] = json!(0);
+                    d["outgoing_tcp_traffic_bits"] = json!(144_000);
+                },
+                AttackVector::Unknown,
+            ),
+            (
+                "no outgoing counters",
+                &|d| {
+                    d.as_object_mut()
+                        .unwrap()
+                        .retain(|name, _| !name.starts_with("outgoing_"));
+                },
+                AttackVector::Unknown,
+            ),
+            (
+                "unclear outgoing counters",
+                &|d| {
+                    d["outgoing_tcp_pps"] = json!("many");
+                    d["outgoing_syn_tcp_pps"] = json!(-1);
+                    d["outgoing_udp_pps"] = json!([]);
+                },
+                AttackVector::Unknown,
+            ),
+        ];
+        for (name, edit, expected) in rows {
+            let details = details(edit);
+            assert_eq!(classify_fastnetmon_vector(&details), expected, "{name}");
+            assert_eq!(
+                classify_fastnetmon_hostgroup(Some(&details)).unwrap(),
+                expected,
+                "{name}, hostgroup"
+            );
         }
     }
 
