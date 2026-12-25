@@ -19,7 +19,7 @@ use prefixd::config::{OperationMode, Settings};
 use prefixd::correlation::{
     CorrelationConfig, SourceConfig, WebhookAdapter, WebhookAuth, WebhookFieldMap,
 };
-use prefixd::db::{MockRepository, RepositoryTrait};
+use prefixd::db::{ListParams, MockRepository, RepositoryTrait};
 use prefixd::domain::FlowSpecRule;
 use prefixd::error::{PrefixdError, Result as PrefixdResult};
 use prefixd::fence::Turn;
@@ -231,6 +231,255 @@ async fn unreadable_stored_bans_do_not_request_a_batch_resend() {
         assert_eq!(body["failed"], 1, "{body}");
         assert_eq!(status, StatusCode::OK, "{path}: {body}");
     }
+}
+
+/// Only `labels.victim_ip` and `labels.vector` make a firing attack report.
+/// `labels.instance` and `labels.alertname` are ordinary labels, so a node
+/// alert and alerts relying on either old fallback create no event or rule;
+/// each failure stays in its own 200 result and never fails a sibling.
+#[tokio::test]
+async fn alertmanager_only_victim_ip_and_vector_labels_make_an_attack_report() {
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, repo) = router_for(Vec::new(), speaker.clone(), None).await;
+    let alerts = [
+        (
+            json!({
+                "status": "firing",
+                "labels": {
+                    "instance": "203.0.113.10:9100",
+                    "alertname": "NodeDiskFull",
+                    "severity": "critical"
+                },
+                "annotations": {"summary": "disk full"},
+                "startsAt": "2026-01-16T14:00:00Z",
+                "endsAt": "0001-01-01T00:00:00Z",
+                "fingerprint": "node-disk-full"
+            }),
+            "labels.vector",
+        ),
+        (
+            json!({
+                "status": "firing",
+                "labels": {
+                    "instance": "203.0.113.10:9100",
+                    "vector": "udp_flood",
+                    "severity": "critical"
+                },
+                "annotations": {},
+                "startsAt": "2026-01-16T14:00:00Z",
+                "fingerprint": "instance-not-victim"
+            }),
+            "labels.victim_ip",
+        ),
+        (
+            json!({
+                "status": "firing",
+                "labels": {
+                    "victim_ip": "203.0.113.10",
+                    "alertname": "udp_flood",
+                    "severity": "critical"
+                },
+                "annotations": {},
+                "startsAt": "2026-01-16T14:00:00Z",
+                "fingerprint": "alertname-not-vector"
+            }),
+            "labels.vector",
+        ),
+    ];
+    for (index, (alert, expected_label)) in alerts.into_iter().enumerate() {
+        let (status, json) = post_json(
+            &app,
+            "/v1/signals/alertmanager",
+            &alertmanager_payload(&[alert]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "alert {index}: {json}");
+        assert_eq!(json["processed"], 0, "alert {index}: {json}");
+        assert_eq!(json["failed"], 1, "alert {index}: {json}");
+        assert_eq!(
+            json["results"][0]["status"], "error",
+            "alert {index}: {json}"
+        );
+        assert_eq!(
+            json["results"][0]["code"], "validation_failed",
+            "alert {index}: {json}"
+        );
+        let error = json["results"][0]["error"].as_str().unwrap_or_default();
+        assert!(error.contains(expected_label), "alert {index}: {json}");
+    }
+    assert!(
+        repo.list_events(&ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    for ip in ["203.0.113.10", "203.0.113.11"] {
+        assert!(
+            repo.list_mitigations_by_ip(ip, 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{ip}"
+        );
+    }
+    assert_eq!(speaker.announced_count().await, 0);
+}
+
+#[tokio::test]
+async fn alertmanager_mixed_batch_still_handles_attack_alert() {
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, repo) = router_for(Vec::new(), speaker.clone(), None).await;
+    let node_alert = json!({
+        "status": "firing",
+        "labels": {
+            "instance": "203.0.113.11:9100",
+            "alertname": "NodeDiskFull",
+            "severity": "critical"
+        },
+        "annotations": {},
+        "startsAt": "2026-01-16T14:00:00Z",
+        "fingerprint": "mixed-node"
+    });
+    let attack = alert("mixed-attack", "firing");
+
+    let (status, json) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &alertmanager_payload(&[node_alert, attack]),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["processed"], 1, "{json}");
+    assert_eq!(json["failed"], 1, "{json}");
+    assert_eq!(json["results"][0]["status"], "error", "{json}");
+    assert_eq!(json["results"][0]["code"], "validation_failed", "{json}");
+    assert_eq!(json["results"][1]["status"], "accepted", "{json}");
+    assert!(json["results"][1]["mitigation_id"].is_string(), "{json}");
+
+    let events = repo
+        .list_events(&ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].source, "alertmanager");
+    assert_eq!(events[0].victim_ip, "203.0.113.10");
+    assert_eq!(events[0].vector, "udp_flood");
+    assert!(
+        repo.list_mitigations_by_ip("203.0.113.11", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        repo.list_mitigations_by_ip("203.0.113.10", 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(speaker.announced_count().await, 1);
+}
+
+/// A firing stored by 0.31.0 from `labels.instance` has a fingerprint and
+/// `startsAt` that its resolve repeats, but no `victim_ip` or `vector` on the
+/// resolved alert. The resolve still ends the stored firing's rule.
+#[tokio::test]
+async fn alertmanager_resolve_without_attack_labels_ends_stored_firing() {
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, repo) = router_for(Vec::new(), speaker.clone(), None).await;
+    let firing = alert("legacy-firing", "firing");
+    let (status, seeded) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &alertmanager_payload(std::slice::from_ref(&firing)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{seeded}");
+    assert_eq!(seeded["results"][0]["status"], "accepted", "{seeded}");
+    let mitigation_id = seeded["results"][0]["mitigation_id"].clone();
+    assert!(mitigation_id.is_string(), "{seeded}");
+    assert_eq!(speaker.announced_count().await, 1);
+
+    let resolved = json!({
+        "status": "resolved",
+        "labels": {
+            "instance": "203.0.113.10:9090",
+            "alertname": "udp_flood",
+            "severity": "critical"
+        },
+        "annotations": {},
+        "startsAt": "2026-01-16T14:00:00Z",
+        "endsAt": "2026-01-16T14:05:00Z",
+        "fingerprint": "legacy-firing"
+    });
+    let (status, json) = post_json(
+        &app,
+        "/v1/signals/alertmanager",
+        &alertmanager_payload(&[resolved]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["processed"], 1, "{json}");
+    assert_eq!(json["failed"], 0, "{json}");
+    assert!(
+        json["results"][0]["status"]
+            .as_str()
+            .is_some_and(|status| status.starts_with("withdrawn")),
+        "{json}"
+    );
+    assert_eq!(json["results"][0]["mitigation_id"], mitigation_id, "{json}");
+    assert_eq!(speaker.announced_count().await, 0);
+    let mitigations = repo
+        .list_mitigations_by_ip("203.0.113.10", 10)
+        .await
+        .unwrap();
+    assert_eq!(mitigations.len(), 1);
+    assert_eq!(
+        mitigations[0].status,
+        prefixd::domain::MitigationStatus::Withdrawn
+    );
+}
+
+/// Grafana's webhook contact point sends Alertmanager's alert fields with
+/// version "1". The fields the adapter reads have the same meaning, so both
+/// versions are accepted.
+#[tokio::test]
+async fn alertmanager_accepts_grafana_webhook_version_one() {
+    let speaker = Arc::new(MockAnnouncer::new());
+    let (app, repo) = router_for(Vec::new(), speaker, None).await;
+    let mut payload = alertmanager_payload(&[alert("grafana-v1", "firing")]);
+    payload["version"] = json!("1");
+    payload["groupKey"] = json!("grafana-group");
+    payload["title"] = json!("[FIRING:1]");
+    payload["state"] = json!("alerting");
+    payload["message"] = json!("firing");
+    payload["truncatedAlerts"] = json!(0);
+    payload["orgId"] = json!(1);
+
+    let (status, json) = post_json(&app, "/v1/signals/alertmanager", &payload).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["processed"], 1, "{json}");
+    assert_eq!(json["failed"], 0, "{json}");
+    assert_eq!(json["results"][0]["status"], "accepted", "{json}");
+    let events = repo
+        .list_events(&ListParams {
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].external_event_id.as_deref(),
+        Some("grafana-v1:2026-01-16T14:00:00.000000000Z")
+    );
 }
 
 /// Alertmanager keeps its 200 envelope: a validation failure carries

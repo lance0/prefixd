@@ -114,8 +114,8 @@ changing rule files.
 Merge the first child route and the `prefixd-watchdog` receiver into the
 existing tree. Keep the current default receiver and attack matchers. The
 example assumes a dedicated Alertmanager where **every other alert** is
-already an attack report. Never make an attack receiver the default on a
-general monitoring system.
+already an attack report with `victim_ip` and `vector` labels. Never make an
+attack receiver the default on a general monitoring system.
 
 ```yaml
 receivers:

@@ -219,11 +219,11 @@ pub async fn get_signal_group(
 // Alertmanager webhook adapter
 // ==========================================================================
 
-/// Alertmanager v4 webhook payload.
+/// Alertmanager v4 or Grafana alerting v1 webhook payload.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertmanagerWebhookPayload {
-    /// Payload version (expected "4")
+    /// Payload version: "4" from Alertmanager or "1" from Grafana alerting
     pub version: String,
     /// Group status (firing, resolved)
     #[serde(default)]
@@ -250,7 +250,9 @@ pub struct AlertmanagerWebhookPayload {
 pub struct AlertmanagerAlert {
     /// Alert status: "firing" or "resolved"
     pub status: String,
-    /// Alert labels
+    /// Alert labels. A firing report requires `victim_ip` (an IP address) and
+    /// `vector` (an attack vector name). A resolved report without either
+    /// reads the missing value from its stored firing.
     #[serde(default)]
     pub labels: HashMap<String, String>,
     /// Alert annotations
@@ -332,52 +334,6 @@ fn alertmanager_severity_to_confidence(severity: Option<&str>) -> f32 {
     }
 }
 
-/// Extract victim IP from alert labels, stripping port if present.
-/// Checks `victim_ip` first, then `instance` (with port stripping).
-fn extract_victim_ip(labels: &HashMap<String, String>) -> Option<String> {
-    if let Some(ip) = labels.get("victim_ip") {
-        if !ip.is_empty() {
-            return Some(ip.clone());
-        }
-    }
-    if let Some(instance) = labels.get("instance") {
-        if !instance.is_empty() {
-            // Strip port suffix (e.g., "10.0.0.1:9090" → "10.0.0.1")
-            let stripped = if instance.starts_with('[') {
-                // IPv6 with brackets: [::1]:9090
-                instance
-                    .find("]:")
-                    .map(|i| &instance[1..i])
-                    .unwrap_or(instance)
-            } else if instance.contains(':') && instance.matches(':').count() == 1 {
-                // IPv4 with port: 10.0.0.1:9090
-                instance.split(':').next().unwrap_or(instance)
-            } else {
-                // No port (IPv6 without brackets or plain IP)
-                instance
-            };
-            return Some(stripped.to_string());
-        }
-    }
-    None
-}
-
-/// Extract attack vector from alert labels.
-/// Checks `vector` first, then `alertname`.
-fn extract_vector(labels: &HashMap<String, String>) -> Option<String> {
-    if let Some(v) = labels.get("vector") {
-        if !v.is_empty() {
-            return Some(v.clone());
-        }
-    }
-    if let Some(name) = labels.get("alertname") {
-        if !name.is_empty() {
-            return Some(name.clone());
-        }
-    }
-    None
-}
-
 /// Parse comma-separated ports such as `"123, 11211"`. Any empty or invalid
 /// entry rejects the whole list, so a malformed annotation never becomes empty.
 fn parse_port_list(raw: &str) -> Option<Vec<u16>> {
@@ -391,16 +347,16 @@ fn parse_optional_i64(annotations: &HashMap<String, String>, key: &str) -> Optio
     annotations.get(key).and_then(|v| v.parse::<i64>().ok())
 }
 
-/// Ingest alerts from Alertmanager v4 webhook
+/// Ingest alerts from an Alertmanager v4 or Grafana alerting v1 webhook
 #[utoipa::path(
     post,
     path = "/v1/signals/alertmanager",
     tag = "signals",
     request_body = AlertmanagerWebhookPayload,
     responses(
-        (status = 200, description = "Alerts processed. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
+        (status = 200, description = "Alerts processed. An alert without labels.victim_ip or labels.vector is an error item with code validation_failed and creates no event or rule. Items awaiting_corroboration include a reason, as does an extended item that only renewed an earned rule", body = AlertmanagerWebhookResponse),
         (status = 503, description = "At least one alert needs a resend, including ban_admission_changed or storage_unavailable. Neither internal_error nor a successful attack_already_ended requests one. Before the handler runs, the answer is an `ErrorResponse`.", body = AlertmanagerWebhookResponse),
-        (status = 400, description = "Malformed payload"),
+        (status = 400, description = "Malformed payload or unsupported version (expected '4' or '1')"),
         (status = 401, description = "Authentication required"),
         (status = 403, description = "The credential is not bound to `alertmanager`"),
     )
@@ -432,10 +388,11 @@ async fn ingest_alertmanager_inner(
     let payload: AlertmanagerWebhookPayload =
         crate::api::error::decode_value(&raw).map_err(malformed)?;
 
-    // Validate version
-    if payload.version != "4" {
+    // Alertmanager sends version "4"; Grafana's webhook contact point sends
+    // the same alert fields with version "1".
+    if payload.version != "4" && payload.version != "1" {
         return Err(AppError(PrefixdError::InvalidRequest(
-            "unsupported Alertmanager webhook version, expected '4'".into(),
+            "unsupported Alertmanager webhook version, expected '4' or '1'".into(),
         )));
     }
 
@@ -536,43 +493,8 @@ async fn process_alertmanager_alert(
     index: usize,
     wait_until: &mut Option<tokio::time::Instant>,
 ) -> Result<AlertmanagerAlertResult, AlertError> {
-    let vector_str = extract_vector(&alert.labels).ok_or_else(|| {
-        AlertError::validation("missing vector: neither labels.vector nor labels.alertname present")
-    })?;
-    let vector: AttackVector = vector_str.parse().unwrap_or(AttackVector::Unknown);
-
-    let victim_ip = extract_victim_ip(&alert.labels).ok_or_else(|| {
-        AlertError::validation(
-            "missing victim_ip: neither labels.victim_ip nor labels.instance present",
-        )
-    })?;
-    if victim_ip.parse::<IpAddr>().is_err() {
-        return Err(AlertError::validation("invalid IP address in victim_ip"));
-    }
-
-    // Extract optional fields
-    let bps = parse_optional_i64(&alert.annotations, "bps");
-    let pps = parse_optional_i64(&alert.annotations, "pps");
-    let confidence =
-        alertmanager_severity_to_confidence(alert.labels.get("severity").map(|s| s.as_str()));
-
-    // Determine action from alert status
-    let action = if alert.status == "resolved" {
-        "unban".to_string()
-    } else {
-        "ban".to_string()
-    };
-
-    // Source ports matter only for a ban; a bad annotation never blocks an unban.
-    let top_src_ports = match alert.annotations.get("top_src_ports") {
-        Some(raw) if action == "ban" => Some(parse_port_list(raw).ok_or_else(|| {
-            AlertError::validation(
-                "invalid annotations.top_src_ports (expected comma-separated ports)",
-            )
-        })?),
-        _ => None,
-    };
-
+    // One identity for firing and resolved alerts, independent of timestamp
+    // spelling.
     let fingerprint = alert
         .fingerprint
         .as_deref()
@@ -585,8 +507,117 @@ async fn process_alertmanager_alert(
         .ok_or_else(|| {
             AlertError::validation("startsAt is required and must be an RFC3339 timestamp")
         })?;
-    // One identity for firing/resolved, independent of timestamp spelling.
     let external_event_id = format!("{fingerprint}:{timestamp:.9}");
+
+    let action = if alert.status == "resolved" {
+        "unban"
+    } else {
+        "ban"
+    };
+
+    // Only these two labels make an attack report. `instance` and `alertname`
+    // are ordinary labels, and annotations are not attack fields.
+    let mut vector_label = alert
+        .labels
+        .get("vector")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let mut victim_label = alert
+        .labels
+        .get("victim_ip")
+        .filter(|value| !value.is_empty())
+        .cloned();
+    let mut unban_turn = None;
+    let mut unban_start = None;
+
+    // A firing opened by an earlier release from `labels.instance` has a
+    // stored firing and rule but no victim_ip or vector on its resolve.
+    if action == "unban" && (victim_label.is_none() || vector_label.is_none()) {
+        let start = tokio::time::Instant::now();
+        let turn = state.fence.begin_turn().map_err(AlertError::from_error)?;
+        // Wait for a ban in admission under the lifecycle lock, as the shared
+        // episode unban does before selecting its rule.
+        let ban = tokio::time::timeout_at(start + super::UNBAN_STORAGE_TIMEOUT, async {
+            let _lifecycle = state.mitigation_lock.lock().await;
+            state
+                .repo
+                .find_ban_event_by_external_id(grant.source(), &external_event_id)
+                .await
+        })
+        .await
+        .unwrap_or(Err(PrefixdError::DatabaseBudgetExceeded));
+        turn.ensure().map_err(AlertError::from_error)?;
+        let ban = ban.map_err(|error| {
+            super::log_database_error(&error, "alertmanager alert");
+            AlertError::from_error(PrefixdError::UnbanStorageUnavailable)
+        })?;
+        match ban {
+            Some(ban) => {
+                if victim_label.is_none() {
+                    victim_label = Some(ban.victim_ip);
+                }
+                if vector_label.is_none() {
+                    vector_label = Some(ban.vector);
+                }
+                unban_turn = Some(turn);
+                unban_start = Some(start);
+            }
+            None => {
+                let missing = match (victim_label.is_none(), vector_label.is_none()) {
+                    (true, true) => {
+                        "missing victim_ip and vector: labels.victim_ip and labels.vector are required, and no stored firing matches this fingerprint and startsAt"
+                    }
+                    (true, false) => {
+                        "missing victim_ip: labels.victim_ip is required, and no stored firing matches this fingerprint and startsAt"
+                    }
+                    (false, true) => {
+                        "missing vector: labels.vector is required, and no stored firing matches this fingerprint and startsAt"
+                    }
+                    (false, false) => unreachable!(),
+                };
+                return Err(AlertError::validation(missing));
+            }
+        }
+    }
+
+    let (vector_str, victim_ip) = match (vector_label, victim_label) {
+        (Some(vector), Some(victim)) => (vector, victim),
+        (None, Some(_)) => {
+            return Err(AlertError::validation(
+                "missing vector: labels.vector is required",
+            ));
+        }
+        (Some(_), None) => {
+            return Err(AlertError::validation(
+                "missing victim_ip: labels.victim_ip is required",
+            ));
+        }
+        (None, None) => {
+            return Err(AlertError::validation(
+                "missing victim_ip and vector: labels.victim_ip and labels.vector are required",
+            ));
+        }
+    };
+    let vector: AttackVector = vector_str.parse().unwrap_or(AttackVector::Unknown);
+    if victim_ip.parse::<IpAddr>().is_err() {
+        return Err(AlertError::validation("invalid IP address in victim_ip"));
+    }
+
+    // Extract optional fields
+    let bps = parse_optional_i64(&alert.annotations, "bps");
+    let pps = parse_optional_i64(&alert.annotations, "pps");
+    let confidence =
+        alertmanager_severity_to_confidence(alert.labels.get("severity").map(|s| s.as_str()));
+
+    // Source ports matter only for a ban; a bad annotation never blocks an unban.
+    let top_src_ports = match alert.annotations.get("top_src_ports") {
+        Some(raw) if action == "ban" => Some(parse_port_list(raw).ok_or_else(|| {
+            AlertError::validation(
+                "invalid annotations.top_src_ports (expected comma-separated ports)",
+            )
+        })?),
+        _ => None,
+    };
 
     let input = AttackEventInput {
         event_id: Some(external_event_id),
@@ -602,7 +633,7 @@ async fn process_alertmanager_alert(
         top_dst_ports: None,
         top_src_ports,
         confidence: Some(confidence),
-        action,
+        action: action.to_string(),
         raw_details: None,
     };
 
@@ -610,17 +641,15 @@ async fn process_alertmanager_alert(
     match input.action.as_str() {
         "unban" => {
             let unban = async {
-                let turn = state.fence.begin_turn().map_err(AppError)?;
+                let (turn, start) = match (unban_turn, unban_start) {
+                    (Some(turn), Some(start)) => (turn, start),
+                    _ => (
+                        state.fence.begin_turn().map_err(AppError)?,
+                        tokio::time::Instant::now(),
+                    ),
+                };
                 let episode = UnbanSelection::Episode;
-                handle_unban_with_selection(
-                    state.clone(),
-                    grant,
-                    input,
-                    episode,
-                    turn,
-                    tokio::time::Instant::now(),
-                )
-                .await
+                handle_unban_with_selection(state.clone(), grant, input, episode, turn, start).await
             };
             match unban.await {
                 // `withdrawn`, `unban_deferred`, `rule_kept` or `no_active_mitigation`, as the unban answered.

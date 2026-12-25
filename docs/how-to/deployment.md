@@ -480,7 +480,7 @@ through nginx at `http://localhost` (port 80).
 prefixd accepts signals five ways:
 
 1. **Generic API** (`POST /v1/events`, or `POST /v1/events/batch`) — any detector that can POST JSON
-2. **Alertmanager webhook** (`POST /v1/signals/alertmanager`) — native Alertmanager v4 payload
+2. **Alertmanager webhook** (`POST /v1/signals/alertmanager`) — native Alertmanager v4 or Grafana alerting v1 payload
 3. **FastNetMon webhook** (`POST /v1/signals/fastnetmon`) — native FastNetMon JSON payload
 4. **Named webhook adapters** (`POST /v1/signals/webhook/{name}`) — arbitrary JSON mapped by a `webhook_adapters` entry in `correlation.yaml`; see [generic webhooks](detectors/generic-webhook.md)
 5. **Corroborating signals** (`POST /v1/signals/corroborator`) — sources without a victim IP that only corroborate open signal groups; see [corroborating signals](detectors/corroborating-signals.md)
@@ -489,7 +489,8 @@ The detector adapters translate detector-native payloads into prefixd events and
 
 ### Alertmanager Setup
 
-Add a webhook receiver to your Alertmanager config:
+Add a webhook receiver to your Alertmanager config, and select attack alerts with
+a label of your own rather than `severity`:
 
 ```yaml
 # alertmanager.yml
@@ -505,25 +506,45 @@ receivers:
             credentials_file: /etc/alertmanager/prefixd.token
 
 route:
+  group_by: ['victim_ip', 'vector']
+  group_wait: 1s
+  group_interval: 15s
   routes:
-    - match:
-        severity: critical
+    - matchers:
+        - prefixd_attack="true"
       receiver: prefixd
 ```
+
+Attack alert rules set the `prefixd_attack: "true"`, `victim_ip` and `vector`
+labels. Grouping by both attack labels with short `group_wait` and
+`group_interval` stops Alertmanager's defaults (30 seconds and 5 minutes) from
+holding back another victim's alert for up to five minutes.
+
+Grafana's webhook contact point sends the same alert fields with version `"1"`;
+the endpoint accepts version `"1"` as well as Alertmanager's `"4"`.
 
 The adapter maps Alertmanager fields to prefixd events:
 
 | Alertmanager Field | Maps To | Notes |
 |--------------------|---------|-------|
-| `labels.instance` or `annotations.victim_ip` | `victim_ip` | Required — alert is skipped without it |
-| `labels.vector` or `annotations.vector` | `vector` | Falls back to `unknown` |
+| `labels.victim_ip` | `victim_ip` | Required; `labels.instance` and annotations are not read |
+| `labels.vector` | `vector` | Required; `labels.alertname` is not read |
 | `labels.severity` | `confidence` | critical=0.9, warning=0.7, info=0.5 |
 | `annotations.bps`, `annotations.pps` | Traffic metrics | Optional; plain integers only, such as `"5000000000"`. Any other value, such as `5G`, `1.5e9` or `100.0`, counts as missing and never reaches a playbook's [`min_bps` or `min_pps`](../reference/configuration.md#match-criteria) |
 | `fingerprint` and `startsAt` | Dedup key | Both required; one key per firing, shared by firing and resolved notifications |
 
+An alert without `labels.victim_ip` or `labels.vector` is not an attack report.
+Its own result is `status: "error"` with `code: "validation_failed"` and a
+message naming the missing label. It creates no event or rule, leaves other
+alerts in the batch processed, and returns HTTP 200, so Alertmanager does not
+resend it.
+
 Resolved alerts (status=`resolved`) withdraw mitigations whose last creating or
-extending event belongs to that firing. A delayed resolve leaves a newer
-firing's mitigation intact. See the [API reference](../reference/api.md#alertmanager-webhook)
+extending event belongs to that firing, found by `fingerprint` and `startsAt`. A
+resolve missing `labels.victim_ip` or `labels.vector` reads the missing values
+from the stored firing, so a mitigation opened by an earlier release from
+`labels.instance` or `labels.alertname` still ends. A delayed resolve leaves a
+newer firing's mitigation intact. See the [API reference](../reference/api.md#alertmanager-webhook)
 for validation and replay behavior.
 
 ### FastNetMon Setup
