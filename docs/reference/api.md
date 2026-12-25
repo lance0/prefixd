@@ -6198,6 +6198,12 @@ Validation rules (rejected with 400 on failure):
 - Per-source `mode=corroborating` requires a non-empty `match_dimensions`; `mode=primary` requires empty `match_dimensions`
 - Per-source `reports_end: true` is refused for a corroborating source, `fastnetmon-hostgroup`, and a webhook adapter without `fields.source_id` and `fields.action`
 - Webhook adapter `name` must match `^[a-z0-9][a-z0-9-]{0,63}$` and be unique
+- Enabled webhook adapters and heartbeat watches must fit `http.auth`,
+  `blackhole.detector_sources` and `guardrails.detector_prefix_sources`, both in
+  the running controller and in the `prefixd.yaml` on disk, which the next start
+  uses. An adapter that conflicts with an edited file blocks every correlation
+  save until one of the two is corrected. If the file can't be read, the save
+  logs a warning
 
 Turning `reports_end` on first ends the [attacks](#open-attacks) of that source
 that are still open from the last time it was on. If that cannot be stored, the
