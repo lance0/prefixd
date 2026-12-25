@@ -59,6 +59,14 @@ PROVIDER_B_STORED = ["64503:666"]
 
 DISCARD_NEXTHOPS = {"ipv4": "192.0.2.1", "ipv6": "2001:db8:ffff::1"}
 SPEAKER_NEXTHOPS = {"ipv4": "192.0.2.66", "ipv6": "2001:db8:ffff::66"}
+SPEAKER_IPV6_LINK = "2001:db8:10::1"
+OLD_LOCAL_IPV6_NEXTHOP = "2001:db8:0:1::1"
+RECEIVER_UPSTREAM_PEERS = {
+    "provider-a": EDGE_TO_PROVIDER_A,
+    "provider-b": EDGE_TO_PROVIDER_B,
+    "unselected": EDGE_TO_UNSELECTED,
+    "unselected2": BORDER2_TO_UNSELECTED2,
+}
 
 V4_A, V6_A = "203.0.113.50/32", "2001:db8:113::50/128"
 V4_B, V6_B = "203.0.113.51/32", "2001:db8:113::51/128"
@@ -68,6 +76,8 @@ V4_APPEND, V6_APPEND = "203.0.113.54/32", "2001:db8:113::54/128"
 V4_WITHDRAW, V6_WITHDRAW = "203.0.113.55/32", "2001:db8:113::55/128"
 V4_EXPIRE, V6_EXPIRE = "203.0.113.56/32", "2001:db8:113::56/128"
 V4_NH, V6_NH = "203.0.113.57/32", "2001:db8:113::57/128"
+V6_BADNH = "2001:db8:113::58/128"
+V4_NOEXPORT, V6_NOEXPORT = "203.0.113.59/32", "2001:db8:113::59/128"
 V4_BASE, V6_BASE = "203.0.113.60/32", "2001:db8:113::60/128"
 V4_SKIP, V6_SKIP = "203.0.113.61/32", "2001:db8:113::61/128"
 V4_OUTSIDE, V6_OUTSIDE = "192.0.2.100/32", "2001:db8:200::100/128"
@@ -168,6 +178,9 @@ TARGETS = [
     V6_EXPIRE,
     V4_NH,
     V6_NH,
+    V6_BADNH,
+    V4_NOEXPORT,
+    V6_NOEXPORT,
 ]
 ALL_RECEIVERS = ("provider-a", "provider-b", "unselected", "border2", "unselected2")
 EBGP_RECEIVERS = ("provider-a", "provider-b", "unselected", "unselected2")
@@ -291,6 +304,54 @@ def routes_problems(
     return problems
 
 
+def edge_path_problems(data, *, communities, large, require_valid=False, peer=SPEAKER_ADDRESS):
+    """Problems for the edge's single path from the speaker."""
+    paths = paths_of(data)
+    if len(paths) != 1:
+        return [f"{len(paths)} edge paths"]
+    summary = path_summary(paths[0])
+    problems = []
+    if summary["peer"] != peer:
+        problems.append(f"peer {summary['peer']}")
+    if set(summary["communities"]) != set(communities):
+        problems.append(f"communities {summary['communities']} != {sorted(communities)}")
+    if set(summary["large"]) != set(large):
+        problems.append(f"markers {summary['large']} != {sorted(large)}")
+    if require_valid and (not summary["valid"] or not summary["best"]):
+        problems.append("path not valid best")
+    return problems
+
+
+def prefix_table_paths(prefix, table):
+    """Paths for prefix in a full BGP table or a prefix-specific view."""
+    routes = (table or {}).get("routes")
+    if isinstance(routes, dict):
+        return list(routes.get(prefix) or [])
+    return paths_of(table)
+
+
+def absence_problems(prefix, table_paths, received=None):
+    """Problems unless BGP table paths and the pre-import received view are both empty.
+
+    FRR keeps a prefix key with an empty entry in received-routes when its import
+    policy refuses the route, so key presence counts as received.
+    """
+    problems = []
+    if table_paths:
+        problems.append(f"BGP table has {len(table_paths)} path(s)")
+    if received is not None:
+        container = received.get("receivedRoutes")
+        if not isinstance(container, dict):
+            problems.append("received-routes view missing")
+        elif prefix in container:
+            paths = received_paths(received, prefix)
+            if paths:
+                problems.append(f"received-routes has {len(paths)} path(s)")
+            else:
+                problems.append("received-routes lists the prefix (filtered by import policy)")
+    return problems
+
+
 def classify_discard(prefix, bgp, rib, fib, *, communities, large):
     """Reduce an edge router's BGP, zebra and kernel views to a discard verdict."""
     paths = paths_of(bgp)
@@ -376,6 +437,27 @@ class RtbhLab(Lab):
     def vtysh(self, node, command):
         return self.quiet("docker", "exec", self.nodes[node], "vtysh", "-c", command).stdout
 
+    def vtysh_json_many(self, node, commands):
+        command = ["docker", "exec", self.nodes[node], "vtysh"]
+        for item in commands:
+            command += ["-c", item]
+        text = self.quiet(*command).stdout
+        decoder = json.JSONDecoder()
+        values = []
+        index = 0
+        while True:
+            while index < len(text) and text[index].isspace():
+                index += 1
+            if index >= len(text):
+                break
+            value, index = decoder.raw_decode(text, index)
+            values.append(value)
+        if len(values) != len(commands):
+            raise AssertionError(
+                f"{node}: expected {len(commands)} JSON documents, got {len(values)}: {text!r}"
+            )
+        return values
+
     def configure(self, node, *lines):
         command = ["docker", "exec", self.nodes[node], "vtysh", "-c", "configure terminal"]
         for line in lines:
@@ -395,6 +477,23 @@ class RtbhLab(Lab):
             (node, family_name): self.bgp_table(node, family_name)
             for node, family_name in sorted(set(pairs))
         }
+
+    def bgp_absence_views(self, pairs):
+        """Batched table and pre-import received-routes views per (node, family)."""
+        views = {}
+        for node, family_name in sorted(set(pairs)):
+            peer = RECEIVER_UPSTREAM_PEERS.get(node)
+            commands = [f"show bgp {family_name} unicast json"]
+            if peer is not None:
+                commands.append(
+                    f"show bgp {family_name} unicast neighbors {peer} received-routes json"
+                )
+            values = self.vtysh_json_many(node, commands)
+            views[(node, family_name)] = {
+                "table": values[0] or {},
+                "received": (values[1] or {}) if peer is not None else None,
+            }
+        return views
 
     def received(self, node, peer, prefix):
         text = (
@@ -651,6 +750,27 @@ class RtbhLab(Lab):
         self.configure("edge", f"route-map {route_map} permit 10", command, "exit")
         self.soft_out_edge(prefix, PROVIDER_A_ADDRESS)
 
+    def set_local_ipv6_nexthop(self, value):
+        config = Path(self.args.speaker_config)
+        lines = []
+        replaced = False
+        for line in config.read_text().splitlines():
+            if line.strip().startswith("local_ipv6_nexthop"):
+                if value is not None:
+                    lines.append(f'local_ipv6_nexthop = "{value}"')
+                    replaced = True
+            else:
+                lines.append(line)
+        if value is not None and not replaced:
+            raise AssertionError("speaker config has no local_ipv6_nexthop")
+        config.write_text("\n".join(lines) + "\n")
+
+    def restart_speaker(self, label):
+        self.run("docker", "stop", self.nodes["speaker"])
+        self.run("docker", "start", self.nodes["speaker"])
+        self.wait_rbgp_health(label)
+        self.wait_sessions(label)
+
     # ---- assertion helpers ----------------------------------------------
 
     def expect_present(self, label, node, prefix, *, peer, communities, large, nexthops=None):
@@ -749,19 +869,9 @@ class RtbhLab(Lab):
 
         def check():
             data = self.bgp("edge", prefix)
-            paths = paths_of(data)
-            if len(paths) != 1:
-                return [f"{len(paths)} edge paths"]
-            summary = path_summary(paths[0])
-            problems = []
-            if summary["peer"] != SPEAKER_ADDRESS:
-                problems.append(f"peer {summary['peer']}")
-            if set(summary["communities"]) != set(communities):
-                problems.append(f"communities {summary['communities']} != {sorted(communities)}")
-            if set(summary["large"]) != set(large):
-                problems.append(f"markers {summary['large']} != {sorted(large)}")
-            if require_valid and (not summary["valid"] or not summary["best"]):
-                problems.append("path not valid best")
+            problems = edge_path_problems(
+                data, communities=communities, large=large, require_valid=require_valid
+            )
             if problems:
                 return problems
             captured["data"] = data
@@ -855,17 +965,7 @@ class RtbhLab(Lab):
         return prefix
 
     def assert_absent(self, label, prefix, nodes, *, positive=True):
-        if positive:
-            self.positive_probe(label, family(prefix))
-        problems = []
-        for node in nodes:
-            data = self.bgp(node, prefix)
-            count = len(paths_of(data))
-            if count:
-                problems.append(f"{node} has {count} path(s): {data}")
-            self.write_json(label, node, prefix, data)
-        if problems:
-            raise AssertionError(f"{label}: {prefix} should be absent: {problems}")
+        self.assert_absent_each(label, [(prefix, nodes)], positive=positive)
 
     def assert_absent_batch(self, label, prefixes, nodes, *, positive=True):
         self.assert_absent_each(label, [(prefix, nodes) for prefix in prefixes], positive=positive)
@@ -878,18 +978,24 @@ class RtbhLab(Lab):
                 if fam not in probed:
                     self.positive_probe(label, fam)
                     probed.add(fam)
-        tables = self.bgp_tables(
-            (node, family(prefix)) for prefix, nodes in items for node in nodes
-        )
+        pairs = [(node, family(prefix)) for prefix, nodes in items for node in nodes]
+        views = self.bgp_absence_views(pairs)
         problems = []
         for prefix, nodes in items:
             fam = family(prefix)
             for node in nodes:
-                paths = tables[(node, fam)].get(prefix) or []
-                data = {"prefix": prefix, "paths": paths} if paths else {}
-                if paths:
-                    problems.append(f"{node} has {prefix}: {len(paths)} path(s)")
+                view = views[(node, fam)]
+                table_paths = prefix_table_paths(prefix, view["table"])
+                data = {"prefix": prefix, "paths": table_paths} if table_paths else {}
                 self.write_json(label, node, prefix, data)
+                node_problems = absence_problems(prefix, table_paths, view["received"])
+                if node_problems:
+                    problems.append(f"{node} has {prefix}: {', '.join(node_problems)}")
+        for (node, fam), view in sorted(views.items()):
+            if view["received"] is None:
+                continue
+            path = self.receipt / "frr" / f"{label}-{node}-{fam}-received.json"
+            path.write_text(json.dumps(view["received"], indent=2) + "\n")
         if problems:
             raise AssertionError(f"{label}: prefixes should be absent: {problems}")
 
@@ -917,17 +1023,9 @@ class RtbhLab(Lab):
             self.positive_probe(label, family(prefix))
             if "edge" in nodes:
                 self.wait_edge_absent(label, prefix)
-            problems = []
-            for node in nodes:
-                if node == "edge":
-                    continue
-                data = self.bgp(node, prefix)
-                count = len(paths_of(data))
-                if count:
-                    problems.append(f"{node} has {count} path(s): {data}")
-                self.write_json(label, node, prefix, data)
-            if problems:
-                raise AssertionError(f"{label}: {prefix} should be absent: {problems}")
+            receivers = [node for node in nodes if node != "edge"]
+            if receivers:
+                self.assert_absent_each(label, [(prefix, receivers)], positive=False)
         finally:
             self.withdraw(probe)
 
@@ -987,7 +1085,11 @@ class RtbhLab(Lab):
             self.inject(V6_BASE, [MARKER_A])
             for prefix in (V4_BASE, V6_BASE):
                 self.expect_edge_path(
-                    label, prefix, [*STANDARD_COMMUNITIES, "no-export"], [MARKER_A]
+                    label,
+                    prefix,
+                    [*STANDARD_COMMUNITIES, "no-export"],
+                    [MARKER_A],
+                    require_valid=True,
                 )
             for prefix in (V4_BASE, V6_BASE):
                 self.assert_absent(label, prefix, EBGP_RECEIVERS)
@@ -996,6 +1098,64 @@ class RtbhLab(Lab):
             for prefix in (V4_BASE, V6_BASE):
                 self.withdraw(prefix)
             return {"control": "router without recipe keeps marked routes local"}
+
+        def old_ipv6_nexthop(label):
+            config = Path(self.args.speaker_config)
+            original = config.read_text()
+            if f'"{SPEAKER_IPV6_LINK}"' not in original:
+                raise AssertionError(
+                    f"speaker config does not set on-link local_ipv6_nexthop {SPEAKER_IPV6_LINK}"
+                )
+            try:
+                self.set_local_ipv6_nexthop(OLD_LOCAL_IPV6_NEXTHOP)
+                self.restart_speaker(label + "-old")
+                self.inject(V6_BADNH, [MARKER_A])
+                expected = ([*STANDARD_COMMUNITIES, "no-export"], [MARKER_A])
+
+                def edge_present():
+                    data = self.bgp("edge", V6_BADNH)
+                    return edge_path_problems(
+                        data, communities=expected[0], large=expected[1], require_valid=False
+                    )
+
+                self.wait_until(label + "-edge-present", edge_present)
+                data = self.bgp("edge", V6_BADNH)
+                old_problems = edge_path_problems(
+                    data, communities=expected[0], large=expected[1], require_valid=False
+                )
+                new_problems = edge_path_problems(
+                    data, communities=expected[0], large=expected[1], require_valid=True
+                )
+                if old_problems:
+                    raise AssertionError(f"{label}: old path check failed: {old_problems}")
+                if not new_problems:
+                    raise AssertionError(
+                        f"{label}: old next hop produced a valid best path, expected failure: {data}"
+                    )
+                self.write_json(label + "-old", "edge", V6_BADNH, data)
+                self.assert_absent(label + "-receivers", V6_BADNH, EBGP_RECEIVERS)
+                self.withdraw(V6_BADNH)
+            finally:
+                config.write_text(original)
+                self.restart_speaker(label + "-restored")
+            self.inject(V6_BADNH, [MARKER_A])
+            try:
+                self.expect_edge_path(
+                    label + "-on-link",
+                    V6_BADNH,
+                    [*STANDARD_COMMUNITIES, "no-export"],
+                    [MARKER_A],
+                    require_valid=True,
+                )
+            finally:
+                self.withdraw(V6_BADNH)
+            return {
+                "control": (
+                    f"old next hop {OLD_LOCAL_IPV6_NEXTHOP} leaves the edge path not valid best "
+                    "so the new edge path check fails while table-only receiver absence passes; "
+                    f"restoring on-link {SPEAKER_IPV6_LINK} restores a valid best path"
+                )
+            }
 
         def skip_step1(label):
             self.bind_step3()
@@ -1043,7 +1203,11 @@ class RtbhLab(Lab):
             self.inject(V6_A, [MARKER_A])
             for prefix in (V4_A, V6_A):
                 self.expect_edge_path(
-                    label, prefix, [*STANDARD_COMMUNITIES, "no-export"], [MARKER_A]
+                    label,
+                    prefix,
+                    [*STANDARD_COMMUNITIES, "no-export"],
+                    [MARKER_A],
+                    require_valid=True,
                 )
             for prefix in (V4_A, V6_A):
                 self.assert_absent(label, prefix, EBGP_RECEIVERS)
@@ -1053,7 +1217,11 @@ class RtbhLab(Lab):
             self.bind_step2()
             for prefix in (V4_A, V6_A):
                 self.expect_edge_path(
-                    label, prefix, [*STANDARD_COMMUNITIES, "no-export"], [MARKER_A]
+                    label,
+                    prefix,
+                    [*STANDARD_COMMUNITIES, "no-export"],
+                    [MARKER_A],
+                    require_valid=True,
                 )
             for prefix in (V4_A, V6_A):
                 self.assert_absent(label, prefix, EBGP_RECEIVERS)
@@ -1102,6 +1270,129 @@ class RtbhLab(Lab):
                 self.assert_absent(label, prefix, ["provider-b", "unselected", "unselected2"])
             return {
                 "note": "step 3 installed: marked routes accepted without no-export and discarded locally"
+            }
+
+        def noexport_leak_to_provider(label):
+            for afi_name in ("ipv4", "ipv6"):
+                v = suffix(afi_name)
+                match = (
+                    "match ip address prefix-list PREFIXD-HOST-V4"
+                    if afi_name == "ipv4"
+                    else "match ipv6 address prefix-list PREFIXD-HOST-V6"
+                )
+                self.configure(
+                    "edge",
+                    f"route-map LAB-NOEXPORT-OUT-{v} permit 10",
+                    "match large-community MARKER-A",
+                    match,
+                    "set community no-export",
+                    "set large-community none",
+                    "exit",
+                )
+            self.inject(V4_NOEXPORT, [MARKER_A])
+            self.inject(V6_NOEXPORT, [MARKER_A])
+            for prefix in (V4_NOEXPORT, V6_NOEXPORT):
+                self.wait_edge_discard(label + "-edge", prefix, [], {MARKER_A})
+            try:
+                for afi_name in ("ipv4", "ipv6"):
+                    v = suffix(afi_name)
+                    self.bind(
+                        "edge",
+                        afi_name,
+                        PROVIDER_A_ADDRESS,
+                        f"LAB-NOEXPORT-OUT-{v}",
+                        "out",
+                    )
+                for prefix in (V4_NOEXPORT, V6_NOEXPORT):
+                    self.soft_out_edge(prefix, PROVIDER_A_ADDRESS)
+                captured = {}
+
+                def provider_wire_leak():
+                    problems = []
+                    snapshot = {}
+                    for prefix in (V4_NOEXPORT, V6_NOEXPORT):
+                        raw = self.received("provider-a", EDGE_TO_PROVIDER_A, prefix)
+                        container = raw.get("receivedRoutes")
+                        if not isinstance(container, dict) or prefix not in container:
+                            problems.append(f"{prefix}: not in provider received-routes")
+                            continue
+                        advertised = self.advertised("edge", PROVIDER_A_ADDRESS, prefix)
+                        adv_paths = advertised_paths(advertised, prefix)
+                        if len(adv_paths) != 1:
+                            problems.append(f"{prefix}: {len(adv_paths)} advertised paths")
+                            continue
+                        summary = path_summary(adv_paths[0])
+                        if "no-export" not in summary["communities"]:
+                            problems.append(f"{prefix}: wire communities {summary['communities']}")
+                        if summary["large"]:
+                            problems.append(f"{prefix}: wire markers {summary['large']}")
+                        table = self.bgp("provider-a", prefix)
+                        table_problems = absence_problems(
+                            prefix, prefix_table_paths(prefix, table), None
+                        )
+                        if table_problems:
+                            problems.append(f"{prefix}: {table_problems}")
+                        snapshot[prefix] = (raw, table, advertised)
+                    if problems:
+                        return problems
+                    captured.update(snapshot)
+                    return []
+
+                self.wait_until(label + "-wire-leak", provider_wire_leak)
+                for prefix in (V4_NOEXPORT, V6_NOEXPORT):
+                    raw, table, advertised = captured[prefix]
+                    table_paths = prefix_table_paths(prefix, table)
+                    old_problems = (
+                        [] if not table_paths else [f"BGP table has {len(table_paths)} path(s)"]
+                    )
+                    new_problems = absence_problems(prefix, table_paths, raw)
+                    if old_problems:
+                        raise AssertionError(
+                            f"{label}: old table check failed on provider store: {table}"
+                        )
+                    if not new_problems:
+                        raise AssertionError(
+                            f"{label}: new received check passed leaked no-export route: {raw}"
+                        )
+                    self.write_json(label + "-leak", "provider-a", prefix, table)
+                    self.write_json(label + "-leak", "provider-a", prefix, raw, "-received")
+                    self.write_json(
+                        label + "-leak",
+                        "edge",
+                        prefix,
+                        advertised,
+                        f"-adv-{safe(PROVIDER_A_ADDRESS)}",
+                    )
+            finally:
+                for afi_name in ("ipv4", "ipv6"):
+                    v = suffix(afi_name)
+                    self.bind(
+                        "edge",
+                        afi_name,
+                        PROVIDER_A_ADDRESS,
+                        f"RTBH-TO-PROVIDER-A-OUT-{v}",
+                        "out",
+                    )
+                self.configure(
+                    "edge",
+                    "no route-map LAB-NOEXPORT-OUT-V4 permit 10",
+                    "no route-map LAB-NOEXPORT-OUT-V6 permit 10",
+                )
+                for prefix in (V4_NOEXPORT, V6_NOEXPORT):
+                    self.soft_out_edge(prefix, PROVIDER_A_ADDRESS)
+                    self.withdraw(prefix)
+            for prefix in (V4_NOEXPORT, V6_NOEXPORT):
+                self.wait_edge_absent(label + "-restored-edge", prefix)
+            self.assert_absent_each(
+                label + "-restored",
+                [(prefix, ["provider-a"]) for prefix in (V4_NOEXPORT, V6_NOEXPORT)],
+            )
+            return {
+                "control": (
+                    "an export term that sets no-export is absent from provider A's BGP table "
+                    "because its import map denies no-export, so the old table check passes; "
+                    "pre-import received-routes sees the leak and the new check fails"
+                )
             }
 
         def remove_import_removal(label):
@@ -1305,18 +1596,28 @@ class RtbhLab(Lab):
             def session_receivers(session):
                 return [node for node in ("edge", *ALL_RECEIVERS) if node != session["sender"]]
 
-            def session_guard_violations(session, tables=None):
+            def session_guard_violations(session, views=None):
                 nodes = session_receivers(session)
-                if tables is None:
-                    tables = self.bgp_tables(
+                if views is None:
+                    views = self.bgp_absence_views(
                         (node, fam) for node in nodes for fam in ("ipv4", "ipv6")
                     )
                 violations = []
                 for prefix in session_prefixes(session):
                     fam = family(prefix)
                     for node in nodes:
-                        count = len(tables[(node, fam)].get(prefix) or [])
-                        if count:
+                        view = views[(node, fam)]
+                        table_paths = prefix_table_paths(prefix, view["table"])
+                        received = view["received"]
+                        problems = absence_problems(prefix, table_paths, received)
+                        if problems:
+                            count = max(
+                                len(table_paths),
+                                len(received_paths(received, prefix))
+                                if received is not None
+                                else 0,
+                                1,
+                            )
                             violations.append((node, prefix, count))
                 return violations
 
@@ -1428,10 +1729,10 @@ class RtbhLab(Lab):
                         session["target_stored"],
                         [session["target_nh"][family(prefix)]],
                     )
-                tables = self.bgp_tables(
+                views = self.bgp_absence_views(
                     (node, fam) for node in ("edge", *ALL_RECEIVERS) for fam in ("ipv4", "ipv6")
                 )
-                violations = session_guard_violations(session, tables=tables)
+                violations = session_guard_violations(session, views=views)
                 router_leaks = {prefix for node, prefix, _ in violations if node == router}
                 provider_leaks = {
                     prefix for node, prefix, _ in violations if node == session["target_provider"]
@@ -1447,7 +1748,7 @@ class RtbhLab(Lab):
                 for other in ROGUE_SESSIONS:
                     if other["sender"] == sender:
                         continue
-                    other_violations = session_guard_violations(other, tables=tables)
+                    other_violations = session_guard_violations(other, views=views)
                     if other_violations:
                         raise AssertionError(
                             f"{control_label}: other session {other['sender']} leaked while guarded: {other_violations}"
@@ -1849,10 +2150,12 @@ class RtbhLab(Lab):
             return {"note": "all target routes withdrawn; final views empty"}
 
         self.bstep("baseline-no-recipe", baseline)
+        self.bstep("control-old-ipv6-nexthop", old_ipv6_nexthop)
         self.bstep("control-skip-step1", skip_step1)
         self.bstep("install-step1-reject-marked", install_step1)
         self.bstep("install-step2-provider-permits", install_step2)
         self.bstep("install-step3-import-discard", install_step3)
+        self.bstep("control-noexport-export-leak", noexport_leak_to_provider)
         self.bstep("control-drop-marker-match", drop_marker_match)
         self.bstep("control-remove-import-removal", remove_import_removal)
         self.bstep("control-add-noexport-on-import", add_noexport_on_import)

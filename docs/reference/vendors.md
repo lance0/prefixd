@@ -459,8 +459,10 @@ Set a static discard next hop (`ip route 192.0.2.1/32 blackhole`, `ipv6 route
 2001:db8:ffff::1/128 blackhole`) and mirror the V4 terms for V6 with
 `ipv6 address prefix-list`, `ipv6 next-hop global` and the V6 prefix lists.
 The speaker needs `local_ipv6_nexthop` when IPv6 travels over an IPv4 eBGP
-session; the edge needs `neighbor <border> next-hop-self` in both address
-families for iBGP.
+session. Set it to the speaker's on-link address on the shared link so the edge
+can resolve a valid best path; an unreachable placeholder leaves the edge path
+invalid and makes receiver absence prove nothing about export policy. The edge
+needs `neighbor <border> next-hop-self` in both address families for iBGP.
 
 **Never bind these terms as a replacement outbound map.** They go at the top of
 the operator's own outbound map for that neighbor, with the operator's existing
@@ -522,9 +524,11 @@ check any of it.
 1. **On every border router, reject marked routes toward every eBGP peer and
    refuse marked imports from every non-speaker eBGP peer.** Put the guard term
    at the top of each neighbor's existing outbound map (no permit-all) and the
-   import guard at the top of each non-speaker inbound map. Check that no
-   unselected peer or ordinary peer receives a marked route and that a marked
-   route from a peer is absent from the BGP table.
+   import guard at the top of each non-speaker inbound map. Check that the
+   guarded border has a valid best path first, then that no unselected peer or
+   ordinary peer receives a marked route in its BGP table or its pre-import
+   `received-routes`, and that a marked route from a peer is absent from the
+   BGP table.
 2. **On the edge, permit each marker only toward its provider ahead of the
    generic reject.** Put the marker-host permit term first, set the provider's
    complete community list, remove markers with `set large-community none`, and
@@ -559,10 +563,18 @@ router steps only after no marked route exists.
 edge, providers and unselected peers; `show bgp ipv4 unicast neighbors
 <provider> advertised-routes <victim>/32 json`; `show bgp ipv4 unicast neighbors
 <speaker> received-routes` for wire communities; `show ip route <victim> json`
-or `show ipv6 route <victim> json`; and `ip -j route show exact <victim>`. A
-receiver FRR that accepts `65535:666` adds `no-export` itself after import;
-compare its raw received-routes view or import policy to tell that apart from a
-wire `no-export`.
+or `show ipv6 route <victim> json`; and `ip -j route show exact <victim>`. On
+the edge, check the marked path is valid and best (`valid` and
+`bestpath.overall`) for IPv4 and IPv6 before treating receiver absence as proof
+of export policy. At every provider and peer, check both the BGP table and the
+pre-import `received-routes` (`show bgp ipv4 unicast neighbors
+<edge-or-border> received-routes <victim>/32 json`, and IPv6): an import map
+that refuses `no-export`, as the provider maps in this recipe do, keeps a
+leaked no-export route out of the table while its prefix key still appears in
+received-routes (with an empty entry when the import policy filtered it). A
+receiver FRR that accepts `65535:666` adds `no-export` itself
+after import; compare its raw received-routes view or import policy to tell
+that apart from a wire `no-export`.
 
 ---
 

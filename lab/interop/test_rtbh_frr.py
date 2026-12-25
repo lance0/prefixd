@@ -11,9 +11,12 @@ from rtbh_frr import (
     BLACKHOLE,
     MARKER_A,
     MARKER_B,
+    absence_problems,
     classify_discard,
     edge_absent_problems,
+    edge_path_problems,
     path_problems,
+    prefix_table_paths,
     received_paths,
     routes_problems,
 )
@@ -159,6 +162,66 @@ class PathOracleTests(unittest.TestCase):
         data = {"receivedRoutes": {V4: {"paths": [path()]}}}
         self.assertEqual(len(received_paths(data, V4)), 1)
         self.assertEqual(received_paths(data, V6), [])
+
+    def test_edge_path_validity_is_required_only_for_new_check(self):
+        expected = {
+            "communities": [BLACKHOLE, "no-export"],
+            "large": [MARKER_A],
+        }
+        good = {
+            "paths": [
+                path(
+                    communities=(BLACKHOLE, "no-export"),
+                    large=(MARKER_A,),
+                    peer="198.51.100.1",
+                    nexthop="2001:db8:10::1",
+                )
+            ]
+        }
+        self.assertEqual(edge_path_problems(good, require_valid=True, **expected), [])
+        for bad in (
+            path(
+                communities=(BLACKHOLE, "no-export"),
+                large=(MARKER_A,),
+                peer="198.51.100.1",
+                nexthop="2001:db8:0:1::1",
+                valid=False,
+            ),
+            path(
+                communities=(BLACKHOLE, "no-export"),
+                large=(MARKER_A,),
+                peer="198.51.100.1",
+                nexthop="2001:db8:10::1",
+            ),
+        ):
+            if bad["valid"]:
+                bad["bestpath"]["overall"] = False
+            data = {"paths": [bad]}
+            self.assertEqual(edge_path_problems(data, require_valid=False, **expected), [])
+            self.assertTrue(edge_path_problems(data, require_valid=True, **expected))
+
+    def test_absence_requires_table_and_received_routes(self):
+        leaked_wire = {
+            "receivedRoutes": {
+                V4: {"paths": [path(communities=("no-export",), large=())]},
+            }
+        }
+        self.assertEqual(absence_problems(V4, [], {"receivedRoutes": {}}), [])
+        self.assertEqual(absence_problems(V4, [], None), [])
+        self.assertTrue(absence_problems(V4, [path()], {"receivedRoutes": {}}))
+        problems = absence_problems(V4, [], leaked_wire)
+        self.assertTrue(any("received-routes" in problem for problem in problems), problems)
+        filtered = {"receivedRoutes": {V4: {}}}
+        problems = absence_problems(V4, [], filtered)
+        self.assertTrue(any("filtered" in problem for problem in problems), problems)
+        self.assertTrue(absence_problems(V4, [], {}))
+
+    def test_prefix_table_paths_reads_full_table_and_prefix_view(self):
+        full = {"routes": {V4: [path()], V6: [path()]}}
+        self.assertEqual(len(prefix_table_paths(V4, full)), 1)
+        self.assertEqual(prefix_table_paths("203.0.113.51/32", full), [])
+        self.assertEqual(len(prefix_table_paths(V4, {"paths": [path()]})), 1)
+        self.assertEqual(prefix_table_paths(V4, {}), [])
 
 
 class DiscardOracleTests(unittest.TestCase):

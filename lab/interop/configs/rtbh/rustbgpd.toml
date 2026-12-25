@@ -32,6 +32,7 @@ remote_asn = 64501
 description = "edge"
 families = ["ipv4_unicast", "ipv6_unicast"]
 # Over IPv4 transport rustbgpd suppresses IPv6 unicast to an eBGP peer unless
-# an IPv6 next hop is set. The edge import policy rewrites it to discard.
-local_ipv6_nexthop = "2001:db8:0:1::1"
+# an IPv6 next hop is set. Use the speaker's on-link IPv6 address on eth1 so
+# the edge can resolve a valid best path before the step 3 discard rewrite.
+local_ipv6_nexthop = "2001:db8:10::1"
 hold_time = 30
