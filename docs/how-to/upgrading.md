@@ -2,30 +2,36 @@
 
 ## Inventory ownership by longest prefix
 
-Run the new controller's `prefixd --check` against the configuration directory
-before upgrading. It refuses an `inventory.yaml` in which two different customers
-list the same network (compared after ignoring host bits and IPv6 spelling) or
-the same asset address; the error names both customers and the network or
-address. Listing the same network or asset twice in one customer is accepted.
+Before upgrading, run the new controller's `prefixd --check`. It refuses an
+`inventory.yaml` where two different customers list the same network (compared
+after ignoring host bits and IPv6 spelling) or the same asset address; the error
+names both customers and the network or address. The same network or asset twice
+in one customer is accepted. `--check` stops at the first conflict, so repeat it
+until it passes. A network or asset listed for two customers makes the new
+controller refuse to start; leased rules then leave rustbgpd when the lease ends.
+Keep each conflicting network under one customer and list the other customer's
+hosts as assets or as a longer prefix.
 
-An address now belongs to the customer with the longest containing prefix
-instead of the first customer in the file. A listed asset still wins and keeps
-its service. Only addresses in networks of two customers can change owner;
-addresses listed as assets do not. For those addresses, the customer shown in the
-API and dashboard, playbook `customer_id`/`service_id` selection, customer
-quotas, correlation dimensions and alerts can change to the other customer.
-Whole-network destinations still need one customer's prefix to cover the network
-without another customer's prefix or asset overlapping it, and remain refused or
-withdrawn under an overlap as before.
+A network of one customer inside another customer's network is allowed and passes
+`--check` silently. Addresses in those networks can change owner, along with the
+displayed name, playbook `customer_id` selection, customer quota and correlation
+dimensions; compare them by hand before the upgrade. Unlisted addresses have no
+service, so `service_id` does not change. Whole-network destinations still need
+one customer's prefix to cover the network without another customer's prefix or
+asset overlapping it, and remain refused or withdrawn under an overlap as before.
 
-Rules active during the upgrade keep the `customer_id` recorded at admission and
-are not renewed: the policy now selects another customer, so they end at their
-current deadline unless withdrawn or ended by an unban. A new ban with the same
-match can still extend a host rule within the usual limits and keeps its recorded
-customer; an operator extension is refused with `409 conflict_ownership_changed`.
-Unban and operator withdrawal continue to work. After the rule ends, the next
-report creates a rule under the new owner. See [Changing a customer
-ID](#changing-a-customer-id) for the same lifecycle when only the ID changes.
+Only a live host rule whose ADDRESS CHANGES OWNER stops renewing; all other rules
+renew as before. Such a rule keeps its recorded customer and ends at its deadline.
+`attack.ending` and `attack.unprotected` tell the operator; destinations with an
+explicit `events` list need both names. FastNetMon reports an attack once, so no
+next report comes: the address has no rule until FastNetMon ends the ban and bans
+again, or someone adds a rule by hand after the old one ended or was withdrawn.
+Extending the rule is refused with `409 conflict_ownership_changed`. Change
+overlapping networks while those addresses have no live rule.
+
+Unban and operator withdrawal continue to work. See [Changing a customer
+ID](../reference/configuration.md#changing-a-customer-id) for the same lifecycle
+for single addresses.
 
 ## Separate detector incidents and migration 041
 

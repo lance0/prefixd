@@ -1871,22 +1871,21 @@ position, such as `customers[0].services[0].allowed_port`, never the value. See
 [unknown keys](#unknown-keys).
 
 An address belongs to the customer that lists it as an asset (exact match) first.
-Otherwise it belongs to the customer with the **longest prefix** that contains
-it, independent of customer order in the file. Prefixes are compared numerically
-after truncating host bits, so IPv6 spelling and host bits do not change the
-owner. A listed asset keeps its customer, service and interface even when another
-customer has a prefix that covers the address.
+Otherwise the customer with the **longest prefix** containing it owns the address,
+independent of customer order in the file. Prefixes compare numerically after
+truncating host bits, so IPv6 spelling and host bits do not change the owner. A
+listed asset keeps its customer, service and interface even when another customer
+has a prefix that covers the address.
 
 Startup, reload and `prefixd --check` refuse a network listed by two different
-customers (after truncating host bits and normalizing IPv6 spelling) and an asset
-address listed by two different customers; the error names both customers and the
-network or address. Listing the same network or asset address twice in one
-customer is allowed.
+customers (compared after truncating host bits and normalizing IPv6 spelling) and
+an asset address listed by two different customers; the error names both
+customers and the network or address. Listing the same network or asset address
+twice in one customer is allowed.
 
 A whole-network destination (detector prefix event, manual CIDR, scrubber
-diversion or rule extension) still needs one customer's prefix to cover it with
-no other customer's prefix or asset overlapping it. Longest-prefix ownership
-applies to single addresses, not whole-network targets.
+diversion or extension of a network rule) still needs one customer's prefix to
+cover it with no other customer's prefix or asset overlapping it.
 
 ### Services
 
