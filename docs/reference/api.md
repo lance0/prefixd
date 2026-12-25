@@ -2902,15 +2902,15 @@ reads the controller's snapshot and never calls the speaker.
 |-------|---------|
 | `status` | `observed` (read to the last page), `no_local_route` (the speaker holds no local route at the key), `error` (the read failed or was partial: current export unknown), `unsupported` (GoBGP) or `not_observed` (no pass has read it yet) |
 | `historical` | `true` when retained evidence predates the controller's last loss of ownership, including after ownership returns. Only a fresh complete read makes that route current again; this is independent of `status` |
-| `observed_at` | Controller time of the read. Historical rows retain their original observation time even if a later refresh fails; `error` reports that new failure |
+| `observed_at` | Controller time of the last successful export read for this rule, or `null` until one succeeds. Never the time of a failed attempt. |
 | `peers` | One row per Established peer. `disposition` is `committed` (in that peer's Adj-RIB-Out, not proof of receipt, installation or enforcement), `withheld` or `pending`; `reason` and `explain_code` are rustbgpd's bounded codes and `detail` its unstable text |
-| `not_established_peers` | Configured peers without an Established session, which were sent nothing. Addressed membership comes from the complete export walk even when the separate session read fails; `state` is a nullable FSM state enriched from a matching non-Established session. A successful session read also supplies unbound `interface:*` neighbors absent from the export roster. Failed export reads and absent local routes use the separate session snapshot when available; `null` means membership was not observed |
-| `counts` | Current peer rows by disposition; zero on a failed FlowSpec refresh even if prior peer rows are retained |
-| `warning` | Present when an observed route is committed to no Established peer: a bounded `reason` (`no_established_peer`, `export_policy`, `family_suppressed`, `family_not_negotiated`, `not_selected`, `outbound_prefix_limit`, `exact_export_rejected`, `export_rule`, `pending`, `selection_deferred`, `mixed` or `other`) and a `message`. `export_policy` means a speaker export policy denied the route. `selection_deferred` means every Established peer is pending because the speaker holds the route from selection after its restart; prefixd's own blackholes and FlowSpec rules bypass that hold on supported rustbgpd releases, so the reason is not expected for them; other or mixed pending reasons are `pending`. With `status` `error`, it is the last complete read's warning, kept so a transient read error does not clear degraded health |
+| `not_established_peers` | Configured peers without an Established session, which were sent nothing. Addressed membership comes from the complete export walk even when the separate session read fails; `state` is a nullable FSM state enriched from a matching non-Established session. A successful session read also supplies unbound `interface:*` neighbors absent from the export roster. Absent local routes use the separate session snapshot when available; `null` means membership was not observed |
+| `counts` | Current peer rows by disposition; zero on a failed refresh unless displaying historical counts |
+| `warning` | Present when an observed route is committed to no Established peer: a bounded `reason` (`no_established_peer`, `export_policy`, `family_suppressed`, `family_not_negotiated`, `not_selected`, `outbound_prefix_limit`, `exact_export_rejected`, `export_rule`, `pending`, `selection_deferred`, `mixed` or `other`) and a `message`. `export_policy` means a speaker export policy denied the route. `selection_deferred` means every Established peer is pending because the speaker holds the route from selection after its restart; prefixd's own blackholes and FlowSpec rules bypass that hold on supported rustbgpd releases, so the reason is not expected for them; other or mixed pending reasons are `pending`. With `status` `error`, it is the last complete read's warning, not current export |
 | `error` | The read error when `status` is `error` |
 
-An ordinary failed blackhole read has no peer rows; a failed FlowSpec refresh
-keeps prior complete rows and their timestamp with zero current counts. If a
+For both blackholes and FlowSpec, a failed refresh keeps the last successful
+read's peer rows, session observations, warning and timestamp. If a
 refresh after loss of controller ownership fails, either kind retains the
 historical peer rows, counts,
 session observations and original timestamp with `historical: true` and
@@ -4923,6 +4923,8 @@ added for an empty list. Older controllers omit the list.
   pending export, changed sessions, historical evidence and observations
   older than two reconciliation intervals cannot pass. A reconciliation
   budget cutoff is `unobserved` (`export_budget_exhausted`).
+  On `read_failed` or `export_budget_exhausted`, `observed_at` is the last
+  successful export read for that rule, or `null` if none succeeded.
 
 Reads run concurrently, without a routing write or lease renewal. Each has
 three seconds (two for daemon health). Its own timeout fails the read;
@@ -5157,6 +5159,7 @@ credentials or URLs. Stable codes:
 | `daemon_observation_failed` | The speaker daemon metadata read failed; see `speaker.daemon`. |
 | `daemon_not_ready` | The observed daemon reported `ready: false`; see `speaker.daemon.ready`. |
 | `blackhole_export_historical` | Blackhole export evidence is historical or stale because a listed peer left Established after it was read. |
+| `blackhole_export_error` | A blackhole export read failed or was incomplete; see `speaker.blackhole_exports.errors`. |
 | `blackhole_export_unexported` | An active blackhole is committed to no Established peer; see `speaker.blackhole_exports.unexported`. |
 | `flowspec_export_historical` | FlowSpec export evidence is historical or stale because a listed peer left Established after it was read. |
 | `flowspec_export_error` | A FlowSpec export read failed or was incomplete; see `speaker.flowspec_exports.errors`. |
@@ -5410,33 +5413,46 @@ held and in dry-run. Health performs no rule inventory probe.
 `blackhole_exports` is present when `blackhole_export` is true (rustbgpd). It
 summarizes the last reconciliation pass's
 [export evidence](speaker-backends.md#export-evidence) for active enforced
-blackholes, read from the controller's snapshot: `observed_at` (null before the
-first pass), `blackholes`, peer `counts` by disposition, `errors` (reads that
-failed, so export is unknown), `no_local_route`, and `unexported`. Each
-`unexported` entry is an observed blackhole committed to no Established peer,
-with `mitigation_id`, `prefix`, a bounded `reason` and a `message`; any entry
-makes `status` `degraded`, including `selection_deferred`, which supported
-rustbgpd releases no longer apply to prefixd's blackholes after a restart. A committed disposition is the peer's Adj-RIB-Out,
-not router receipt or enforcement.
+blackholes: `blackholes`, peer `counts` by disposition, `errors` (reads that
+failed, so export is unknown), `no_local_route`, `observed_at` and `unexported`.
+A committed disposition records the peer's Adj-RIB-Out, not router receipt or
+enforcement.
 
 `flowspec_exports` is present when `flowspec_export` is true (rustbgpd). It uses
 the same fields, with `rules` instead of `blackholes`, for exact-key export of
 active FlowSpec rules, excluding those recorded as dry-run or already expired.
 An untagged legacy admission mode remains unknown.
-Failed reads retain the last complete peer rows and their timestamp;
-`status: error` on mitigation detail means current export is unknown, and its
-current disposition counts are zero. Historical evidence, read errors,
-`no_local_route` or an unexported rule makes health `degraded`. If the candidate
-inventory cannot be read, `rules` retains its last known count and `errors`
-counts all retained rules, or one inventory-level failure before any keys are
-known. This is an unknown set, never a successful empty inventory; detail returns
-`error` with safe text and retains prior complete rows and their timestamp.
 
-`historical` is true if any retained export evidence predates the controller's
-last loss of ownership. The top-level status remains `standby` while ownership
-is absent; after ownership returns, historical evidence makes it `degraded`
-until a fresh complete observation replaces each retained route. Historical
-counts and warnings describe the retained observation, not current export.
+For both kinds, summary `observed_at` is the time of the last pass with at
+least one successful export read, including `no_local_route`. It starts at
+`null`, keeps the ownership tenure it was read in, and stays historical across
+ownership loss until a read succeeds in the new tenure. Neither an empty
+candidate set nor a pass where every read failed advances it. A known candidate
+set drops rules that have ended. If the set cannot be read, the controller
+keeps the last known set and counts every retained rule as an error, or one
+inventory error when there are no known keys.
+
+Each `unexported` entry gives `mitigation_id`, `prefix`, a bounded `reason`,
+a `message` and the `observed_at` of the read that found no committed peer.
+Check `retained` on **each entry**: `false` means the rule was read in the
+current ownership tenure with no active inventory failure and no change to its
+listed Established peers; `true` means the warning is from an earlier read
+because the rule's own read failed, its tenure ended, the candidate inventory
+failed in this tenure, or a listed peer changed state or restarted.
+`*_export_unexported` depends only on fresh (`retained: false`) warnings, and
+`flowspec_export_no_local_route` counts only fresh missing local routes, even
+when another rule or an earlier `observed_at` makes the summary `historical:
+true`. A partial pass can report fresh warnings alongside `*_export_error` or
+`*_export_historical`. If every read failed or is retained, only the error or
+historical reason applies. Each condition degrades health.
+
+`historical` is true if `observed_at` or any retained route predates the
+controller's last loss of ownership, or if any rule's listed Established peer
+changed after it was read. The top-level status remains `standby` while
+ownership is absent; after ownership returns, historical evidence makes it
+`degraded` until a fresh complete observation replaces each retained route and
+updates `observed_at`. Historical counts and warnings describe the retained
+observation, not current export.
 
 Export freshness is judged against the same fresh peer read when it succeeds.
 Evidence is stale when a peer listed as Established in the retained evidence is
@@ -6970,11 +6986,15 @@ rows of active enforced blackholes by `committed`, `withheld` and `pending`;
 `prefixd_blackhole_unexported{reason}` counts blackholes committed to no
 Established peer by the `warning.reason` values above; and
 `prefixd_blackhole_export_read_errors` counts blackholes whose read failed.
-The peer and reason gauges count current evidence only; health and detail keep
-historical rows. Read-error gauges continue to count attempted read failures;
+The peer and reason gauges exclude failed reads and previous ownership epochs,
+so a warning from either cannot keep the blackhole alert firing. They do not
+compare peer sessions: after a peer change, a warning stays counted until the
+next pass. Read-error gauges
+continue to count attempted read failures;
 ownership loss alone does not invent a failed RPC. `committed` is Adj-RIB-Out state, not enforcement. The shipped
 [`PrefixdBlackholeNotExported`](../how-to/grafana.md#export-alerts) alert uses
-the reason gauge.
+the two-minute maximum of the reason gauge. `PrefixdBlackholeExportUnknown`
+fires after one minute of read errors on the active controller.
 
 FlowSpec uses separate `prefixd_flowspec_export_peers{disposition}`,
 `prefixd_flowspec_unexported{reason}` and `prefixd_flowspec_export_read_errors`

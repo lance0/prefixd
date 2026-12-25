@@ -7087,8 +7087,7 @@ mod tests {
                 "Export policy denies it toward every Established peer; check the speaker's export policy."
             );
 
-            // A failed read is unknown export, not an empty list; it keeps the
-            // last complete read's warning, so health and the alert do not flap.
+            // A failed read keeps the evidence but cannot sustain the alert.
             let failed = || {
                 speaker.set_exports(
                     "203.0.113.10/32".parse().unwrap(),
@@ -7099,7 +7098,12 @@ mod tests {
             reconciler.reconcile().await.unwrap();
             let (_, detail) = get(&app, &path).await;
             assert_eq!(detail["export_evidence"]["status"], "error");
-            assert_eq!(detail["export_evidence"]["peers"], json!([]));
+            assert_eq!(detail["export_evidence"]["peers"], evidence["peers"]);
+            assert_eq!(
+                detail["export_evidence"]["observed_at"],
+                evidence["observed_at"]
+            );
+            assert_eq!(detail["export_evidence"]["counts"]["withheld"], 0);
             assert_eq!(
                 detail["export_evidence"]["warning"]["reason"],
                 "export_policy"
@@ -7111,10 +7115,10 @@ mod tests {
                 crate::observability::metrics::BLACKHOLE_UNEXPORTED
                     .with_label_values(&["export_policy"])
                     .get(),
-                1.0
+                0.0
             );
 
-            // A failed read after a committed one stays healthy.
+            // Failure after a committed read also leaves export unknown.
             speaker.set_exports(
                 "203.0.113.10/32".parse().unwrap(),
                 Ok(vec![PeerExport {
@@ -7130,7 +7134,7 @@ mod tests {
             failed();
             reconciler.reconcile().await.unwrap();
             let (_, health) = get(&app, "/v1/health/detail").await;
-            assert_eq!(health["status"], "healthy", "{health}");
+            assert_eq!(health["status"], "degraded", "{health}");
             assert_eq!(health["speaker"]["blackhole_exports"]["errors"], 1);
 
             // GoBGP cannot report export: unsupported, and health omits the summary.
@@ -8271,6 +8275,16 @@ mod tests {
             assert_eq!(evidence["peers"][0]["reason"], "family_not_negotiated");
             assert_eq!(evidence["counts"]["committed"], 0);
             assert_eq!(
+                evidence["observed_at"],
+                health["speaker"]["flowspec_exports"]["observed_at"]
+            );
+            assert_eq!(
+                crate::observability::metrics::FLOWSPEC_UNEXPORTED
+                    .with_label_values(&["family_not_negotiated"])
+                    .get(),
+                0.0
+            );
+            assert_eq!(
                 crate::observability::metrics::FLOWSPEC_EXPORT_READ_ERRORS.get(),
                 1.0
             );
@@ -8292,6 +8306,200 @@ mod tests {
             let unsupported = crate::api::create_test_router(unsupported_state);
             let (_, detail) = get(&unsupported, &path).await;
             assert_eq!(detail["export_evidence"]["status"], "unsupported");
+        }
+
+        // Equal warning reasons must not make a retained row look fresh.
+        async fn export_age(kind: &str, scenario: &str) {
+            use crate::domain::BlackholeExportEvidence;
+
+            let state = state(
+                OperationMode::Enforced,
+                Arc::new(MockRepository::new()),
+                Arc::new(crate::bgp::MockAnnouncer::new()),
+                AuthMode::None,
+            );
+            let app = crate::api::create_test_router(state.clone());
+            let store = if kind == "flowspec" {
+                &state.flowspec_export_evidence
+            } else {
+                &state.export_evidence
+            };
+            let epoch = state.fence.with_observation_epoch(|e| e).unwrap();
+            let old = jiff::Timestamp::UNIX_EPOCH;
+            let now = old + jiff::SignedDuration::from_secs(30);
+            let ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+            let warning = |at| BlackholeExportEvidence::from_read(&Ok(Some(vec![])), None, at);
+            let failed = || {
+                BlackholeExportEvidence::from_read(
+                    &Err(crate::error::PrefixdError::Internal("unavailable".into())),
+                    None,
+                    now,
+                )
+            };
+            let publish = |at, rows: Vec<BlackholeExportEvidence>| {
+                store.replace(
+                    at,
+                    epoch,
+                    rows.into_iter()
+                        .enumerate()
+                        .map(|(i, row)| (ids[i], (format!("192.0.2.{i}/32"), row)))
+                        .collect(),
+                );
+            };
+            publish(old, vec![warning(old), warning(old)]);
+            let (errors, current, retained) = match scenario {
+                "all" => {
+                    publish(now, vec![failed(), failed()]);
+                    (2, 0, 2)
+                }
+                "partial" => {
+                    publish(now, vec![failed(), warning(now)]);
+                    (1, 1, 1)
+                }
+                "recovery" => {
+                    publish(now, vec![failed(), failed()]);
+                    publish(
+                        now,
+                        vec![
+                            warning(now),
+                            BlackholeExportEvidence::from_read(&Ok(None), None, now),
+                        ],
+                    );
+                    (0, 1, 0)
+                }
+                "ended" => {
+                    publish(now, vec![failed()]);
+                    assert!(store.get(ids[1], Some(epoch)).is_none());
+                    (1, 0, 1)
+                }
+                _ => unreachable!(),
+            };
+            let (_, health) = get(&app, "/v1/health/detail").await;
+            let summary = &health["speaker"][format!("{kind}_exports")];
+            assert_eq!(summary["historical"], false);
+            assert_eq!(summary["errors"], errors);
+            assert_eq!(
+                summary["observed_at"],
+                json!(if current > 0 { now } else { old })
+            );
+            let rows = summary["unexported"].as_array().unwrap();
+            assert_eq!(rows.len(), current + retained);
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row["mitigation_id"], json!(ids[i]));
+                assert_eq!(row["retained"], i < retained);
+                assert_eq!(
+                    row["observed_at"],
+                    json!(if i < retained { old } else { now })
+                );
+            }
+            let reason = |suffix| {
+                health["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["code"] == format!("{kind}_export_{suffix}"))
+            };
+            assert_eq!(reason("error"), errors > 0);
+            assert_eq!(reason("unexported"), current > 0);
+            assert_eq!(store.current_summary(Some(epoch)).unexported.len(), current);
+        }
+
+        macro_rules! export_age_cases {
+            ($($name:ident: $kind:literal, $scenario:literal;)*) => {$(
+                #[tokio::test]
+                async fn $name() {
+                    export_age($kind, $scenario).await;
+                }
+            )*};
+        }
+
+        export_age_cases! {
+            flowspec_export_age_all: "flowspec", "all";
+            flowspec_export_age_partial: "flowspec", "partial";
+            flowspec_export_age_recovery: "flowspec", "recovery";
+            flowspec_export_age_ended: "flowspec", "ended";
+            blackhole_export_age_all: "blackhole", "all";
+            blackhole_export_age_partial: "blackhole", "partial";
+            blackhole_export_age_recovery: "blackhole", "recovery";
+            blackhole_export_age_ended: "blackhole", "ended";
+        }
+
+        #[tokio::test]
+        async fn health_detail_keeps_fresh_reasons_when_another_rule_is_historical() {
+            use crate::domain::BlackholeExportEvidence;
+
+            for kind in ["blackhole", "flowspec"] {
+                let state = state(
+                    OperationMode::Enforced,
+                    Arc::new(MockRepository::new()),
+                    Arc::new(crate::bgp::MockAnnouncer::new()),
+                    AuthMode::None,
+                );
+                let app = crate::api::create_test_router(state.clone());
+                let store = if kind == "flowspec" {
+                    &state.flowspec_export_evidence
+                } else {
+                    &state.export_evidence
+                };
+                let old_epoch = state.fence.with_observation_epoch(|e| e).unwrap();
+                let old = jiff::Timestamp::UNIX_EPOCH;
+                let now = old + jiff::SignedDuration::from_secs(30);
+                let ids = [
+                    uuid::Uuid::new_v4(),
+                    uuid::Uuid::new_v4(),
+                    uuid::Uuid::new_v4(),
+                ];
+                let warning = |at| BlackholeExportEvidence::from_read(&Ok(Some(vec![])), None, at);
+                let failed = BlackholeExportEvidence::from_read(
+                    &Err(crate::error::PrefixdError::Internal("unavailable".into())),
+                    None,
+                    now,
+                );
+                let missing = BlackholeExportEvidence::from_read(&Ok(None), None, now);
+
+                // Seed Rule A in old_epoch, then lose and regain ownership for a new epoch.
+                store.replace(
+                    old,
+                    old_epoch,
+                    [(ids[0], ("192.0.2.0/32".into(), warning(old)))].into(),
+                );
+                state.fence.set(false);
+                state.fence.set(true);
+                let epoch = state.fence.with_observation_epoch(|e| e).unwrap();
+                assert_ne!(epoch, old_epoch);
+
+                let mut next = std::collections::HashMap::from([
+                    (ids[0], ("192.0.2.0/32".into(), failed)),
+                    (ids[1], ("192.0.2.1/32".into(), warning(now))),
+                ]);
+                if kind == "flowspec" {
+                    next.insert(ids[2], ("192.0.2.2/32".into(), missing));
+                }
+                store.replace(now, epoch, next);
+
+                let (_, health) = get(&app, "/v1/health/detail").await;
+                let summary = &health["speaker"][format!("{kind}_exports")];
+                assert_eq!(summary["historical"], true, "{kind}: {health}");
+                let rows = summary["unexported"].as_array().unwrap();
+                assert_eq!(rows.len(), 2, "{kind}: {health}");
+                assert_eq!(rows[0]["mitigation_id"], json!(ids[0]));
+                assert_eq!(rows[0]["retained"], true);
+                assert_eq!(rows[1]["mitigation_id"], json!(ids[1]));
+                assert_eq!(rows[1]["retained"], false);
+                let has_reason = |suffix| {
+                    health["reasons"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["code"] == format!("{kind}_export_{suffix}"))
+                };
+                assert!(has_reason("historical"), "{kind}: {health}");
+                assert!(has_reason("error"), "{kind}: {health}");
+                assert!(has_reason("unexported"), "{kind}: {health}");
+                if kind == "flowspec" {
+                    assert!(has_reason("no_local_route"), "{kind}: {health}");
+                }
+            }
         }
 
         #[tokio::test]
@@ -8323,6 +8531,14 @@ mod tests {
                     "/v1/mitigations/{}",
                     created["mitigation_id"].as_str().unwrap()
                 );
+                let (status, _) = send(
+                    &app,
+                    "/v1/mitigations",
+                    None,
+                    create("203.0.113.11", Some("203.0.113.11")),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED);
                 if seeded {
                     reconciler.reconcile().await.unwrap();
                 }
@@ -8346,6 +8562,7 @@ mod tests {
                 );
                 let (_, health) = get(&app, "/v1/health/detail").await;
                 assert_eq!(health["status"], "degraded", "{health}");
+                assert_eq!(health["speaker"]["blackhole_exports"]["errors"], 1);
                 assert!(
                     health["speaker"]["flowspec_exports"]["errors"]
                         .as_u64()
@@ -8365,6 +8582,7 @@ mod tests {
                 assert_eq!(detail["export_evidence"]["counts"]["committed"], 1);
                 let (_, health) = get(&app, "/v1/health/detail").await;
                 assert_eq!(health["speaker"]["flowspec_exports"]["errors"], 0);
+                assert_eq!(health["speaker"]["blackhole_exports"]["errors"], 0);
             }
         }
 

@@ -90,8 +90,9 @@ The Rust advisory recipe audits both the controller and separate fuzz lockfiles
 with CI's explicit `rsa` exception; warnings remain visible.
 
 Pull requests changing only the known root documentation files, Markdown under
-`docs/`, images under `docs/images/`, `lab/README.md`, or the two vendored-lint
-`UPSTREAM.md` provenance files use a documentation CI fast path. The scope
+`docs/` or `changelog.d/`, images under `docs/images/`, `lab/README.md`, or the
+two vendored-lint `UPSTREAM.md` provenance files use a documentation CI fast
+path. The scope
 check examines the complete PR diff, runs its classifier self-test and
 checks patch whitespace; the existing Rust, frontend, speaker, audit and Docker
 jobs report skipped. Mixed, unknown or empty changes use full CI. A failed
@@ -379,7 +380,8 @@ does not count as covered.
 
 - Keep docs in `docs/` directory
 - Update README.md for user-facing changes
-- Update CHANGELOG.md for releases
+- Add a [changelog fragment](changelog.d/README.md) for every change operators
+  can notice; don't edit `[Unreleased]` in CHANGELOG.md
 
 ### Architecture Decision Records
 
@@ -392,8 +394,8 @@ We document significant design decisions in [docs/adr/](docs/adr/). When making 
 Follow the [release checklist](docs/project/release-checklist.md). In short:
 
 1. Run `just release-prepare X.Y.Z` on a branch. It bumps the version, points
-   the Compose image defaults at the release, refreshes Cargo.lock and rolls
-   the CHANGELOG; finish the manual items it prints.
+   the Compose image defaults at the release, refreshes Cargo.lock, merges the
+   changelog fragments and rolls the CHANGELOG; finish the manual items it prints.
 2. Open `chore(release): prepare vX.Y.Z`. It must pass `just gate`, every
    rustbgpd fixture pin in CI and the upgrade proof, as recorded in its body.
 3. Merge it. `ci.yml` starts the release workflow, which requires the latest CI

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **[Upgrade export clients and reload export
+  alerts](docs/how-to/upgrading.md#export-evidence-after-031).** Upgrade
+  `prefixdctl`, the dashboard and the controller together: against an older
+  controller without `retained`, newer `prefixdctl status` omits per-prefix
+  `unexported` detail lines and the newer dashboard hides current no-export
+  labels, while older clients treat retained warnings as current. Update other
+  health clients to check per-row `retained` and summary `historical`, reload
+  `PrefixdBlackholeNotExported` (now grouped by `fence_domain` without
+  `instance`) and route `PrefixdBlackholeExportUnknown`.
+
 ## [0.31.0] - 2026-12-25
 
 prefixd 0.31.0 can keep FlowSpec rules active while a detector reports an open
@@ -527,19 +539,6 @@ the controller upgrade.
   view. Open `/?view=live&wall=1` for a full-screen display with warnings for
   stale data or a lost connection. Detector rates replace the old charts and
   activity feed.
-- **List the rules that end next.** Set the order on the Rules page to
-  "Ending first", or read [`GET
-  /v1/mitigations?sort=expires_at`](docs/reference/api.md#list-mitigations).
-  Newest first stays the default.
-- **One number says how many addresses need you.** The menu, Overview, Live and
-  the full-screen display count addresses, and say "at least" when not all could
-  be read. The line below the title counts the rules in trouble and, when one
-  needs you, the attacks without a rule. It also says when nobody knows whether
-  an address needs you.
-- **A new filter or order clears the picked rules.** "Withdraw selected" on the
-  Rules page only has what was picked in the list on screen. An open
-  confirmation closes with its list. After a request was sent it stays open and
-  shows the results.
 - **The dashboard calls mitigations rules, events reports, signal groups
   attacks and sources detectors.** History groups Reports, Changes and One
   address. Settings includes Alerts, Access and System. Old links still work.
@@ -739,8 +738,7 @@ the controller upgrade.
   rustbgpd](docs/tutorials/quickstart.md#peer-with-a-router).** The optional
   `docker-compose.router.yml` uses host networking for TTL 1 neighbors and
   IPv6 BGP sessions.
-- **Main dashboard pages fit a 390-pixel screen at 200% text.** Chart times no
-  longer overlap, and the latest reports of a rule stay readable. A diversion
+- **Main dashboard pages fit a 390-pixel screen at 200% text.** A diversion
   export with no peer session now explains why nothing was sent.
 
 ## [0.30.0] - 2026-12-20
