@@ -193,6 +193,184 @@ async fn test_safelist_prefix_overlap_postgres_mock_parity() {
 }
 
 #[tokio::test]
+async fn safelist_ipv6_length_spelling_refused_and_stored_row_remains_deletable() {
+    use prefixd::error::PrefixdError;
+    use serde_json::json;
+
+    let ctx = TestContext::new().await;
+    let app = prefixd::api::create_test_router(ctx.state.clone());
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/safelist")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "prefix": "2001:db8::/032", "reason": "bad spelling" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["code"], "validation_failed", "{body}");
+    assert_eq!(
+        body["error"], "invalid request: IPv6 prefix length must not have a leading zero",
+        "{body}"
+    );
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+
+    // A row stored by an earlier release reproduces the cast failure.
+    let seed = "INSERT INTO safelist (prefix, added_at, added_by, reason) \
+                VALUES ('2001:db8::/032', now(), 'legacy', 'seeded')";
+    sqlx::query(seed).execute(&ctx.pool).await.unwrap();
+    match ctx.repo.is_safelisted("198.51.100.1").await.unwrap_err() {
+        PrefixdError::Database(error) => assert!(
+            error
+                .to_string()
+                .contains("invalid input syntax for type inet"),
+            "{error}"
+        ),
+        other => panic!("expected a database error, got {other:?}"),
+    }
+    let invalid: Vec<String> = sqlx::query_scalar(
+        "SELECT prefix FROM safelist WHERE NOT pg_input_is_valid(prefix, 'inet')",
+    )
+    .fetch_all(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(invalid, vec!["2001:db8::/032".to_string()]);
+    assert!(
+        ctx.state
+            .protection_warnings(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+            .await
+            .is_none(),
+        "an unparsable stored row must leave coverage unknown, not a partial answer"
+    );
+
+    // The dashboard and API delete the exact stored spelling.
+    let response = app
+        .clone()
+        .oneshot(
+            Request::delete("/v1/safelist/2001:db8::%2F032")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    assert!(!ctx.repo.is_safelisted("198.51.100.1").await.unwrap());
+
+    // prefixdctl removes the same stored spelling through the HTTP route.
+    sqlx::query(seed).execute(&ctx.pool).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let served = app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, served).await.unwrap() });
+    let output = tokio::time::timeout(
+        EVENT_WAIT,
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+            .args([
+                "--api",
+                &api,
+                "--token",
+                "safelist-test-token",
+                "safelist",
+                "remove",
+                "2001:db8::/032",
+            ])
+            .env_remove("PREFIXD_TOKEN")
+            .env_remove("PREFIXD_API_TOKEN")
+            .env_remove("PREFIXD_SESSION_COOKIE")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("prefixdctl completes")
+    .expect("run prefixdctl");
+    server.abort();
+    let _ = server.await;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        stdout.contains("Removed 2001:db8::/032 from safelist"),
+        "{stdout}"
+    );
+    assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
+    assert!(!ctx.repo.is_safelisted("198.51.100.1").await.unwrap());
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'safelist_remove' AND target_id = $1",
+    )
+    .bind("2001:db8::/032")
+    .fetch_one(&ctx.pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 2);
+}
+
+#[tokio::test]
+async fn safelist_accepted_spellings_cast_in_postgresql() {
+    let ctx = TestContext::new().await;
+    let accepted = [
+        "203.0.113.0/08",
+        "203.0.113.5/24",
+        "2001:DB8::/32",
+        "203.0.113.10",
+        "2001:db8::/0",
+        "2001:0db8::1/64",
+        "203.0.112.0/22",
+        "10.0.0.0/8",
+    ];
+    for value in accepted {
+        assert!(
+            prefixd::config::parse_safelist_prefix(value).is_ok(),
+            "{value} must be accepted"
+        );
+        let cast: String = sqlx::query_scalar("SELECT ($1::inet)::text")
+            .bind(value)
+            .fetch_one(&ctx.pool)
+            .await
+            .unwrap_or_else(|error| panic!("{value}: {error}"));
+        assert!(!cast.is_empty(), "{value}");
+    }
+    // IPv4-mapped IPv6 casts and parses; the safelist policy refuses it separately.
+    assert!(prefixd::config::parse_safelist_prefix("::ffff:203.0.113.0/120").is_ok());
+    let mapped: String = sqlx::query_scalar("SELECT ($1::inet)::text")
+        .bind("::ffff:203.0.113.0/120")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap();
+    assert!(!mapped.is_empty());
+    // Negative control: the refused spelling neither parses nor casts.
+    assert_eq!(
+        prefixd::config::parse_safelist_prefix("2001:db8::/032"),
+        Err(prefixd::config::SafelistPrefixError::LeadingZero)
+    );
+    let error = sqlx::query_scalar::<_, String>("SELECT ($1::inet)::text")
+        .bind("2001:db8::/032")
+        .fetch_one(&ctx.pool)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("invalid input syntax for type inet"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn test_cli_operator_list_matches_shipped_schema() {
     async fn list(ctx: &TestContext, format: &str) -> String {
         let output = tokio::time::timeout(

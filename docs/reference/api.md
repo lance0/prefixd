@@ -507,8 +507,8 @@ An unban drops these bad values because none of them selects the rules it
 withdraws. Its `vector` does, so that still counts. A value of the wrong JSON
 type, such as `"bps": "high"`, is different: the body can't be decoded, so
 `/v1/events`, the batch item and the FastNetMon adapter refuse an unban too.
-Generic webhook mappings instead drop a bad time, size, confidence or port list
-from an unban. PostgreSQL can't store NUL and can't index a very long event ID,
+Generic webhook mappings instead drop a bad or several-match time, size,
+confidence or port list from an unban. PostgreSQL can't store NUL and can't index a very long event ID,
 so a resend would fail the same way. A batch, Alertmanager or generic webhook
 request refuses only the bad item, with code `validation_failed`, and keeps its
 usual status. An adapter's event ID comes from the
@@ -3700,11 +3700,26 @@ credential, so `Authorization` is ignored, and audit rows name
 `webhook:<adapter>`. `auth.secret_env` must name a `PREFIXD_WEBHOOK_` variable
 holding at least 32 bytes.
 
+Every `fields.*` JSONPath must select at most one value. A missing path keeps
+the field's default: `ban` for action, receipt time for timestamp, absent
+rates, confidence, source ID and ports, and `unknown` or `default_vector` for
+vector. A `null` value keeps that default for action, vector, rates,
+confidence, source ID and ports; `victim_ip` is required, so a missing or null
+`victim_ip` is refused, and a null `timestamp` refuses a ban and becomes the
+receipt time for an unban. Selecting several values rejects that event with a
+`validation_failed` mapping error naming the field. Each path of a `computed`
+transform follows the same rule. An unban still reaches its rules when
+`timestamp`, `bps`, `pps`, `confidence`, `top_dst_ports` or `top_src_ports`
+selects several values or a bad value: those fields are dropped. Several
+matches on `action`, `vector`, `victim_ip` or `source_id` refuse the event
+instead of guessing a rule selector.
+
 An adapter named in `blackhole.detector_sources` or
 `guardrails.detector_prefix_sources` refuses a payload with `400` before
 admission when any ban in it has no event ID, because `fields.source_id` is
-absent, null, the wrong type or ambiguous in the body: a signed body has no
-nonce, and only the event ID makes a replay a duplicate. An HMAC adapter
+absent, null or the wrong type: a signed body has no
+nonce, and only the event ID makes a replay a duplicate. Several matches on
+`fields.source_id` are a per-item mapping error. An HMAC adapter
 refuses an unban with no event ID as that item's `error`, counted in `failed`,
 and processes the rest of the payload, so every unban it runs has an ID a
 replay reuses its original targets by. An unban reports
@@ -4012,8 +4027,10 @@ uses only the receiving controller's inventory. Check other POPs before
 adding an entry, even when this controller does not ask for confirmation.
 
 An IPv4-mapped prefix (`::ffff:203.0.113.10/128`) returns `400` naming the
-IPv4 form, because it would never protect the IPv4 host. A NUL in `prefix` or
-`reason` returns `400 validation_failed` naming that field.
+IPv4 form, because it would never protect the IPv4 host. An IPv6 prefix length
+with a leading zero (`2001:db8::/032`) returns `400`, because PostgreSQL cannot
+parse it as `inet` and one stored row would fail every safelist overlap check. A
+NUL in `prefix` or `reason` returns `400 validation_failed` naming that field.
 
 Adding an entry also withdraws every live blackhole and non-host FlowSpec rule
 on this POP whose destination overlaps the prefix in either direction, under
@@ -4107,7 +4124,9 @@ Authorization: Bearer <token>
 
 `prefix` is the stored CIDR, e.g. `8.9.8.9/32`. Both a percent-encoded separator
 (`/v1/safelist/8.9.8.9%2F32`) and a literal slash (`/v1/safelist/8.9.8.9/32`)
-are accepted, so proxies that decode `%2F` work too.
+are accepted, so proxies that decode `%2F` work too. Delete compares the exact
+stored text, so a row stored by an earlier release with a spelling the API now
+refuses, such as `2001:db8::/032`, is still removable by that spelling.
 
 **Response (204 No Content)**
 

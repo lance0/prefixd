@@ -1219,16 +1219,19 @@ impl Settings {
         }
         // A mapped safelist entry would never protect the IPv4 host it names.
         for prefix in &self.safelist.prefixes {
-            let parsed = prefix
-                .parse::<ipnet::IpNet>()
-                .or_else(|_| prefix.parse::<std::net::IpAddr>().map(ipnet::IpNet::from));
-            match parsed {
-                Err(_) => errors.push(format!("safelist.prefixes: invalid prefix {prefix:?}")),
-                Ok(network) => {
-                    if let Err(message) = crate::domain::refuse_ipv4_mapped(&network) {
-                        errors.push(format!("safelist.prefixes: {message}"));
-                    }
+            let network = match crate::config::parse_safelist_prefix(prefix) {
+                Ok(network) => network,
+                Err(crate::config::SafelistPrefixError::Invalid) => {
+                    errors.push(format!("safelist.prefixes: invalid prefix {prefix:?}"));
+                    continue;
                 }
+                Err(error) => {
+                    errors.push(format!("safelist.prefixes: {error}"));
+                    continue;
+                }
+            };
+            if let Err(message) = crate::domain::refuse_ipv4_mapped(&network) {
+                errors.push(format!("safelist.prefixes: {message}"));
             }
         }
         if let Err(error) = self.amplification.validate() {
@@ -2341,5 +2344,54 @@ mod unban_hold_tests {
             .to_string();
         assert!(error.contains("timers.quiet_period_after_withdraw_seconds"));
         assert!(error.contains("0.30.0"));
+    }
+}
+
+#[cfg(test)]
+mod safelist_prefix_tests {
+    use super::*;
+
+    fn setting(prefixes: &[&str]) -> Settings {
+        let mut settings: Settings =
+            crate::config::parse_yaml(include_str!("../../configs/prefixd.yaml")).unwrap();
+        settings.safelist.prefixes = prefixes.iter().map(|prefix| (*prefix).to_owned()).collect();
+        settings
+    }
+
+    #[test]
+    fn safelist_prefixes_refuse_ipv6_length_with_leading_zero() {
+        for bad in ["2001:db8::/032", "2001:db8::/03", "2001:db8::/00"] {
+            let errors = setting(&[bad]).validate_errors();
+            assert!(
+                errors.iter().any(|error| error
+                    == "safelist.prefixes: IPv6 prefix length must not have a leading zero"),
+                "{bad}: {errors:?}"
+            );
+        }
+        for good in [
+            "203.0.113.0/08",
+            "203.0.113.5/24",
+            "2001:DB8::/32",
+            "2001:db8::/0",
+            "2001:0db8::1/64",
+            "203.0.113.10",
+        ] {
+            let errors = setting(&[good]).validate_errors();
+            assert!(
+                !errors
+                    .iter()
+                    .any(|error| error.starts_with("safelist.prefixes")),
+                "{good}: {errors:?}"
+            );
+        }
+        for invalid in ["fe80::1%eth0/64", " 2001:db8::/32", "2001:db8::/32 "] {
+            let errors = setting(&[invalid]).validate_errors();
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.starts_with("safelist.prefixes: invalid prefix")),
+                "{invalid}: {errors:?}"
+            );
+        }
     }
 }
