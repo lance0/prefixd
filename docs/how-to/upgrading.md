@@ -719,6 +719,12 @@ indefinitely while liveness and readiness probes stayed healthy. Any
 `prefixd --check` with an error naming `http.rate_limit.burst`; raise `burst`
 to at least `1` (default `500`) before upgrading.
 
+## Password length in `prefixdctl`
+
+`prefixdctl operators create` now refuses a password shorter than 8 or longer
+than 256 bytes, as the API does. A script that creates accounts with a shorter
+one exits with code 1. Existing accounts keep signing in.
+
 ## PostgreSQL 16 to 18
 
 **Before.** Use the same release, project, POP, mode, speaker and password
