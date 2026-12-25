@@ -242,13 +242,17 @@ the event.
 
 ### Each field path selects one value
 
-Every `fields.*` JSONPath must select at most one value. Missing or `null` keeps
-that field's default: `ban` for action, receive time for timestamp, absent
+Every `fields.*` JSONPath must select at most one value. A missing path keeps
+that field's default: `ban` for action, receipt time for timestamp, absent
 rates, confidence, source ID and ports, and `unknown` or `default_vector` for
-vector. Selecting several values rejects that event with `field '<name>' has
-wrong type in payload (expected one value)`. Each path in a `computed` transform
-is also limited to one value. Use `[*]` only in `root_path`; select one value in
-every field path, for example `$.alert_type`, not `$.alert_types[*]`.
+vector. A `null` value keeps that default for action, vector, rates,
+confidence, source ID and ports; `victim_ip` is required, so a missing or null
+`victim_ip` is refused, and a null `timestamp` refuses a ban and becomes the
+receipt time for an unban. Selecting several values rejects that event with
+`field '<name>' has wrong type in payload (expected one value)`. Each path in a
+`computed` transform is also limited to one value. Use `[*]` only in
+`root_path`; select one value in every field path, for example `$.alert_type`,
+not `$.alert_types[*]`.
 
 An unban still reaches its rules when `timestamp`, `bps`, `pps`, `confidence`,
 `top_dst_ports` or `top_src_ports` selects several values or a bad value: those

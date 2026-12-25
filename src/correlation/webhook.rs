@@ -551,20 +551,24 @@ fn map_one(
         }
     };
 
-    let confidence_raw = match compiled.confidence_value(node) {
-        Ok(value) => value.and_then(Value::as_f64),
-        Err(_) if action == "unban" => None,
-        Err(error) => return Err(error),
-    };
-    let confidence_after_transform = match apply_numeric_transform(
-        "confidence",
-        confidence_raw,
-        node,
-        compiled.transforms.get("confidence"),
+    let confidence_transform = compiled.transforms.get("confidence");
+    let confidence_raw = if matches!(
+        confidence_transform,
+        Some(CompiledTransform::Computed { .. })
     ) {
-        Err(_) if action == "unban" => None,
-        result => result?,
+        None
+    } else {
+        match compiled.confidence_value(node) {
+            Ok(value) => value.and_then(Value::as_f64),
+            Err(_) if action == "unban" => None,
+            Err(error) => return Err(error),
+        }
     };
+    let confidence_after_transform =
+        match apply_numeric_transform("confidence", confidence_raw, node, confidence_transform) {
+            Err(_) if action == "unban" => None,
+            result => result?,
+        };
     let confidence = confidence_after_transform.map(|c| {
         let scaled = adapter.confidence_scale.map(|s| c / s as f64).unwrap_or(c);
         (scaled as f32).clamp(0.0, 1.0)
@@ -770,19 +774,26 @@ fn compute_product(
     node: &Value,
 ) -> Result<Option<f64>, MapError> {
     let mut product = scale;
+    let mut complete = true;
     for p in paths {
+        // Check every path for several matches before returning None for a
+        // missing or non-numeric value.
         let Some(v) = one_value(field, p, node)? else {
-            return Ok(None);
+            complete = false;
+            continue;
         };
         let Some(n) = (match v {
             Value::Number(n) => n.as_f64(),
             _ => None,
         }) else {
-            return Ok(None);
+            complete = false;
+            continue;
         };
-        product *= n;
+        if complete {
+            product *= n;
+        }
     }
-    Ok(Some(product))
+    Ok(complete.then_some(product))
 }
 
 fn resolve_vector(adapter: &WebhookAdapter, raw: Option<&str>) -> AttackVector {
@@ -1374,6 +1385,81 @@ mod tests {
                     .remove(0)
                     .unwrap_or_else(|error| panic!("{field}: {error}"));
                 assert_eq!(if field == "bps" { event.bps } else { event.pps }, None);
+            }
+        }
+    }
+
+    #[test]
+    fn computed_confidence_bypasses_primary_jsonpath() {
+        let mut adapter = basic_adapter();
+        adapter.fields.confidence = Some("$.scores[*]".into());
+        adapter.transforms.insert(
+            "confidence".into(),
+            WebhookTransform::Computed {
+                paths: vec!["$.a".into(), "$.b".into()],
+                scale: 0.01,
+            },
+        );
+        let compiled = CompiledAdapter::compile(&adapter).unwrap();
+        let body = json!({
+            "target": { "ip": "203.0.113.5" },
+            "alert_type": "udp_flood",
+            "time": "2026-01-01T00:00:00Z",
+            "metrics": { "bps": 100, "pps": 200 },
+            "scores": [0.4, 0.8],
+            "a": 50,
+            "b": 1,
+            "id": "base-id",
+            "ports": [53],
+            "src_ports": [123],
+            "action": "ban",
+        });
+        let event = map_payload(&adapter, &compiled, &body)
+            .remove(0)
+            .expect("computed confidence bypasses the primary path");
+        assert_eq!(event.confidence, Some(0.5));
+    }
+
+    #[test]
+    fn computed_transform_checks_every_path_for_several_matches() {
+        for field in ["bps", "pps", "confidence"] {
+            for (first_path, first_value) in [
+                ("$.missing", None),
+                ("$.first", Some(json!(null))),
+                ("$.first", Some(json!("text"))),
+            ] {
+                let mut adapter = basic_adapter();
+                adapter.transforms.insert(
+                    field.into(),
+                    WebhookTransform::Computed {
+                        paths: vec![first_path.into(), "$.values[*]".into()],
+                        scale: 2.0,
+                    },
+                );
+                let compiled = CompiledAdapter::compile(&adapter).unwrap();
+                let mut body = json!({
+                    "target": { "ip": "203.0.113.5" },
+                    "alert_type": "udp_flood",
+                    "time": "2026-01-01T00:00:00Z",
+                    "metrics": { "bps": 100, "pps": 200 },
+                    "score": 0.5,
+                    "id": "base-id",
+                    "ports": [53],
+                    "src_ports": [123],
+                    "action": "ban",
+                    "values": [10, 20],
+                });
+                if let Some(value) = &first_value {
+                    body["first"] = value.clone();
+                }
+                let result = map_payload(&adapter, &compiled, &body).remove(0);
+                assert!(
+                    matches!(
+                        result,
+                        Err(MapError::WrongType { field: got, .. }) if got == field
+                    ),
+                    "{field} {first_path} {first_value:?}: {result:?}"
+                );
             }
         }
     }

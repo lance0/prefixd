@@ -3646,8 +3646,13 @@ credential, so `Authorization` is ignored, and audit rows name
 `webhook:<adapter>`. `auth.secret_env` must name a `PREFIXD_WEBHOOK_` variable
 holding at least 32 bytes.
 
-Every `fields.*` JSONPath must select at most one value. Missing or `null` keeps
-the field's default; selecting several values rejects that event with a
+Every `fields.*` JSONPath must select at most one value. A missing path keeps
+the field's default: `ban` for action, receipt time for timestamp, absent
+rates, confidence, source ID and ports, and `unknown` or `default_vector` for
+vector. A `null` value keeps that default for action, vector, rates,
+confidence, source ID and ports; `victim_ip` is required, so a missing or null
+`victim_ip` is refused, and a null `timestamp` refuses a ban and becomes the
+receipt time for an unban. Selecting several values rejects that event with a
 `validation_failed` mapping error naming the field. Each path of a `computed`
 transform follows the same rule. An unban still reaches its rules when
 `timestamp`, `bps`, `pps`, `confidence`, `top_dst_ports` or `top_src_ports`

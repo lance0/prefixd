@@ -71,7 +71,7 @@ whichever is longer.
 | Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.90.0. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
 | GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; skip lease checks and verify namespace and routes. [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
 | several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039) | Before, during |
-| safelist entries from an earlier release | Find stored rows PostgreSQL cannot cast to `inet` and delete them by exact text; check `safelist.prefixes` for IPv6 lengths with a leading zero. [Safelist IPv6 prefix lengths](#safelist-ipv6-prefix-lengths) | Before, after |
+| safelist entries from an earlier release | Find stored rows PostgreSQL cannot cast to `inet` and delete them by exact text before upgrading; check `safelist.prefixes` for IPv6 lengths with a leading zero. [Safelist IPv6 prefix lengths](#safelist-ipv6-prefix-lengths) | Before |
 | blackhole playbooks | Review blackhole leasing and detector sources, and run the new `prefixd --check` before you stop 0.30.0. It refuses an enforced blackhole step without its own lease or a listed source, as do startup, reload and save, even if 0.30.0 runs with that step now. The copy for going back needs `blackhole.detector_sources`. [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks), [Schema 029 is one-way](#schema-029-is-one-way) | Before |
 | PostgreSQL 14 or 15 | Move to 16 or 18 first. prefixd does not check the version and still starts. [PostgreSQL 16 minimum](#postgresql-16-minimum) | Before |
 | a connection pooler or a low `max_connections` | Allow four more connections per controller for searches and observations. [Update the API clients](#update-the-api-clients) | Before |
@@ -349,15 +349,20 @@ instead of losing the port restriction. Check `results[].error` even on HTTP
 ## Check webhook field paths
 
 Every `fields.*` JSONPath in a generic webhook adapter must now select at most
-one value. Missing or `null` keeps the field's existing default; selecting
-several values rejects that event with a `validation_failed` mapping error,
-except that an unban drops several matches for `timestamp`, `bps`, `pps`,
-`confidence` or either port path as it does a bad value. Previously several
-matches were silently dropped, so a webhook that worked by accident now gets an
-error. Check every field path and every `computed` transform path against a
-real payload, and inspect `results[].error` even on HTTP 200. An `action` path
-selecting two `"unban"` values used to default to `ban`, which could create or
-extend a rule; it is now refused.
+one value. A missing path keeps the field's existing default: `ban` for action,
+receipt time for timestamp, absent rates, confidence, source ID and ports, and
+`unknown` or `default_vector` for vector. A `null` value keeps that default for
+action, vector, rates, confidence, source ID and ports; `victim_ip` is
+required, so a missing or null `victim_ip` is refused, and a null `timestamp`
+refuses a ban and becomes the receipt time for an unban. Selecting several
+values rejects that event with a `validation_failed` mapping error, except that
+an unban drops several matches for `timestamp`, `bps`, `pps`, `confidence` or
+either port path as it does a bad value. Previously several matches were
+silently dropped, so a webhook that worked by accident now gets an error. Check
+every field path and every `computed` transform path against a real payload,
+and inspect `results[].error` even on HTTP 200. An `action` path selecting two
+`"unban"` values used to default to `ban`, which could create or extend a rule;
+it is now refused.
 
 An unban still reaches its rules when `timestamp`, `bps`, `pps`, `confidence`,
 `top_dst_ports` or `top_src_ports` selects several values or a bad value: those
@@ -481,20 +486,28 @@ imports. PostgreSQL cannot parse that length as `inet`, so storing it as text
 would make every safelist overlap check fail until the row is deleted. IPv4
 lengths with a leading zero, host bits and uppercase IPv6 remain accepted.
 
-A row already stored by an earlier release stays until deleted. Startup still
-starts, logs `invalid stored safelist prefix` with the prefix hash and
-`customer protection coverage unknown`, and reports protection coverage as
-unknown; safelist checks fail until the row is removed. Find every stored row
-that PostgreSQL cannot cast:
+Delete any stored bad row before upgrading. The old release still deletes the
+exact stored spelling through the dashboard, the API or
+`prefixdctl safelist remove '<prefix>'`, and records the audit entry. Find
+every stored row PostgreSQL cannot cast:
 
 ```sql
 SELECT prefix FROM safelist WHERE NOT pg_input_is_valid(prefix, 'inet');
 ```
 
-Delete each row by its exact stored spelling through the dashboard, the API or
-`prefixdctl safelist remove '<prefix>'`; deleting through the API records the
-audit entry. Remove the same spelling from `safelist.prefixes` in every
-controller's `prefixd.yaml`, because the new release refuses that file.
+Delete each row by its exact stored spelling, and remove that spelling from
+`safelist.prefixes` in every controller's `prefixd.yaml` before upgrading. The
+new release refuses that file.
+
+If a bad row remains after upgrading, startup still starts (configuration
+validation does not read stored rows), logs `invalid stored safelist prefix`
+with the prefix hash and `customer protection coverage unknown`, and reports
+protection coverage as unknown. Until the row is deleted: safelist overlap
+checks fail; configuration reload (`POST /v1/config/reload`) fails with `503
+storage_unavailable`; adding a non-host safelist entry fails with `503
+storage_unavailable`; and renewal and ending passes for open attacks fail.
+Delete the stored row first, through the dashboard, API or `prefixdctl safelist
+remove '<prefix>'`, and reload or repair afterward.
 
 ## Time text and input
 

@@ -213,6 +213,15 @@ async fn safelist_ipv6_length_spelling_refused_and_stored_row_remains_deletable(
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["code"], "validation_failed", "{body}");
+    assert_eq!(
+        body["error"], "invalid request: IPv6 prefix length must not have a leading zero",
+        "{body}"
+    );
     assert!(ctx.repo.list_safelist().await.unwrap().is_empty());
 
     // A row stored by an earlier release reproduces the cast failure.

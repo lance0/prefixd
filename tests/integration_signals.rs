@@ -405,6 +405,73 @@ async fn webhook_refuses_several_action_matches_without_creating_a_rule() {
     );
 }
 
+/// A mixed batch keeps HTTP 200, processes the valid item and refuses only
+/// the item whose field path selects several values.
+#[tokio::test]
+async fn webhook_mixed_batch_processes_valid_item_and_refuses_several_matches() {
+    let mut adapter = webhook_adapter("mixed");
+    adapter.root_path = Some("$.events[*]".into());
+    adapter.fields.action = Some("$.actions[*]".into());
+    let speaker: Arc<dyn FlowSpecAnnouncer> = Arc::new(MockAnnouncer::new());
+    let (app, repo) = router_for(vec![adapter], speaker, None).await;
+    let body = json!({
+        "events": [
+            {
+                "id": "mixed-valid",
+                "ip": "203.0.113.10",
+                "vector": "udp_flood",
+                "bps": 100000,
+                "pps": 500,
+                "score": 0.9,
+                "actions": ["ban"]
+            },
+            {
+                "id": "mixed-ambiguous",
+                "ip": "203.0.113.11",
+                "vector": "udp_flood",
+                "bps": 100000,
+                "pps": 500,
+                "score": 0.9,
+                "actions": ["unban", "unban"]
+            }
+        ]
+    });
+    let (status, answer) = post_json(&app, "/v1/signals/webhook/mixed", &body).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["processed"], 1, "{answer}");
+    assert_eq!(answer["failed"], 1, "{answer}");
+    assert_eq!(answer["results"][0]["status"], "accepted", "{answer}");
+    assert!(
+        answer["results"][0]["mitigation_id"].is_string(),
+        "{answer}"
+    );
+    assert_eq!(answer["results"][1]["status"], "error", "{answer}");
+    assert_eq!(
+        answer["results"][1]["code"], "validation_failed",
+        "{answer}"
+    );
+    assert!(
+        answer["results"][1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("action"),
+        "{answer}"
+    );
+    assert!(
+        !repo
+            .list_mitigations_by_ip("203.0.113.10", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        repo.list_mitigations_by_ip("203.0.113.11", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
 /// An unban with several confidence values drops confidence and still reaches
 /// its rules; a ban with several confidence values stays refused.
 #[tokio::test]

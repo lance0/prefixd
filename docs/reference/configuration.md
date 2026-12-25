@@ -1346,13 +1346,18 @@ correlation:
 | `source_id_prefix` | no | string | Prefix prepended to extracted `source_id` |
 | `transforms` | no | map | Per-field transforms applied post-extraction (see below) |
 
-Every `fields.*` JSONPath must select at most one value. Missing or `null` keeps
-the field's default; selecting several values rejects the event with a mapping
-error (`validation_failed`), including each path of a `computed` transform. An
-unban still reaches its rules when `timestamp`, `bps`, `pps`, `confidence` or
-either port path selects several values: those fields are dropped as they are
-for a bad value. Several matches on `action`, `vector`, `victim_ip` or
-`source_id` refuse the event.
+Every `fields.*` JSONPath must select at most one value. A missing path keeps
+the field's default: `ban` for action, receipt time for timestamp, absent
+rates, confidence, source ID and ports, and `unknown` or `default_vector` for
+vector. A `null` value keeps that default for action, vector, rates,
+confidence, source ID and ports; `victim_ip` is required, so a missing or null
+`victim_ip` is refused, and a null `timestamp` refuses a ban and becomes the
+receipt time for an unban. Selecting several values rejects the event with a
+mapping error (`validation_failed`), including each path of a `computed`
+transform. An unban still reaches its rules when `timestamp`, `bps`, `pps`,
+`confidence` or either port path selects several values: those fields are
+dropped as they are for a bad value. Several matches on `action`, `vector`,
+`victim_ip` or `source_id` refuse the event.
 
 Untransformed `bps` and `pps` JSON integers retain their exact signed 64-bit
 values, including both endpoints. Fractional sizes round down, so a ban with

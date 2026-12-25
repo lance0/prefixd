@@ -355,7 +355,10 @@ pub async fn add_safelist(
     if let Err(error) = validate_string_len(&req.prefix, "prefix", MAX_STRING_LEN) {
         return Ok(super::AppError(error).into_response());
     }
-    let prefix = validate_cidr(&req.prefix).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let prefix = match validate_cidr(&req.prefix) {
+        Ok(prefix) => prefix,
+        Err(error) => return Ok(super::AppError(error).into_response()),
+    };
     // A mapped entry would never protect the IPv4 host it names.
     if let Err(message) = crate::domain::refuse_ipv4_mapped(&prefix) {
         return Ok(super::AppError(PrefixdError::InvalidRequest(message)).into_response());
