@@ -4,6 +4,8 @@
 #     which must then change only the prefixd entry;
 #   - point the Compose application image defaults at X.Y.Z, so a fresh install
 #     runs the release rather than main;
+#   - merge the changelog.d/ fragments into CHANGELOG.md's [Unreleased] section
+#     and delete them;
 #   - roll CHANGELOG.md's [Unreleased] entries into `## [X.Y.Z] - <UTC date>`
 #     under a fresh empty [Unreleased], and move the compare links at the end;
 #   - preview the release body with scripts/release-notes.py;
@@ -99,6 +101,7 @@ selftest() {
 [Unreleased]: https://github.com/lance0/prefixd/compare/v$cur...HEAD
 [$cur]: https://github.com/lance0/prefixd/compare/v0.0.1...v$cur
 EOF
+    find changelog.d -type f ! -name README.md -delete
     git init --quiet
     git add --all
     git -c user.name=selftest -c user.email=selftest@example.invalid commit --quiet -m base
@@ -119,6 +122,9 @@ EOF
 
     refuse "is empty" "$next"
     python3 -c 'from pathlib import Path; p=Path("CHANGELOG.md"); s=p.read_text(); old="## [Unreleased]"; assert s.count(old) == 1; p.write_text(s.replace(old, old + "\n\nA summary.\n\n### Fixed\n\n- A fix.", 1))'
+    printf '### Fixed\n\n- A fragment.\n' >changelog.d/fixed-a.md
+    printf '### Upgrade notes\n\n- A step.\n' >changelog.d/upgrade-notes-a.md
+    git add changelog.d
     commit unreleased
     refuse "not greater" "$cur"
     refuse "not greater" "0.0.1"
@@ -175,9 +181,14 @@ want = f"""# Changelog
 
 A summary.
 
+### Upgrade notes
+
+- A step.
+
 ### Fixed
 
 - A fix.
+- A fragment.
 
 ## [{cur}] - 2026-01-01
 
@@ -190,8 +201,9 @@ A summary.
 got = open("CHANGELOG.md").read()
 assert got == want, got
 EOF
+    [ "$(ls changelog.d)" = README.md ] || fail "selftest: fragments remain"
     grep -q "^A summary.$" "$tmp/out" || fail "selftest: release-notes preview missing"
-    grep -Fxq "Release notes: 32 of 120,000 characters" "$tmp/out" || fail "selftest: preview length"
+    grep -Fxq "Release notes: 76 of 120,000 characters" "$tmp/out" || fail "selftest: preview length"
     echo "ok: prepares $next"
     echo "release-prepare selftest: ok"
 }
@@ -222,6 +234,7 @@ cur, new = sys.argv[1:]
 sys.exit(0 if key(new) > key(cur) else 1)
 EOF
 
+"$scripts/assemble-changelog.py" --root .
 previous="$("$scripts/release-notes.py" --tag-info "v$new" | sed -n 's/^previous=//p')"
 python3 - "$new" "$(date -u +%F)" "$previous" <<'EOF' || exit 1
 import re, sys
