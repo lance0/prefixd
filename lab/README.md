@@ -230,36 +230,49 @@ second border router (AS 64501) over iBGP with its own unselected eBGP peer.
 IPv4 and IPv6 unicast travel over IPv4 transport on every session. Configs are
 in `interop/configs/rtbh/`.
 
-`interop/rtbh_frr.py` installs the edge and border policy in the ADR install
-order, starting from a router without any recipe bindings. It checks the edge
-router's BGP table, zebra RIB and kernel FIB for discard, inspects each
-provider's raw `received-routes` (wire communities before its own import
-policy) and stored JSON, and checks edge `advertised-routes` plus every
-receiver's JSON. Every "must not arrive" assertion follows a fresh unmarked
-control route that reached that receiver; edge-local absence follows a fresh
-speaker route. The 18 steps cover:
+`interop/rtbh_frr.py` starts from the operator's own maps (own-prefix outbound
+terms and normal inbound terms, with no permit-all) and adds the edge and border
+RTBH terms in the ADR install order. The edge and border2 keep
+`bgp ebgp-requires-policy` at the FRR 10.7.1 default (enabled) and bind explicit
+inbound and outbound maps on every eBGP neighbor. It checks the edge router's
+BGP table, zebra RIB and kernel FIB for discard, inspects each provider's raw
+`received-routes` (wire communities before its own import policy) and stored
+JSON, and checks edge `advertised-routes` plus every receiver's JSON. Every
+"must not arrive" assertion follows a fresh unmarked control route that reached
+that receiver; edge-local absence follows a fresh speaker route. The 20 steps
+cover:
 
-1. Baseline with no recipe: marked routes stay local through FRR's automatic
-   `no-export`; control routes reach every receiver.
-2. Negative control: skipping step 1 (binding only the edge import/discard
-   term) leaks marked routes to unselected and provider eBGP peers.
-3. Install order: reject marked routes toward every eBGP peer on the edge and
-   border2; permit each marker toward its provider ahead of the generic reject;
-   accept marked routes without `no-export` and discard locally.
+1. Baseline with operator maps and no RTBH terms: marked routes stay local
+   through FRR's automatic `no-export`; control routes reach every receiver.
+2. Negative control: skipping step 1 (binding only the edge speaker
+   import/discard term) leaks marked routes to unselected and provider eBGP
+   peers.
+3. Install order: refuse marked imports from every non-speaker eBGP peer and
+   reject marked routes toward every eBGP peer on the edge and border2; permit
+   each marker only toward its provider ahead of the generic reject, matching
+   the host prefix list; accept marked routes without `no-export` and discard
+   locally from the trusted speaker.
 4. Negative controls: dropping the provider B marker match, removing the import
    community removal, adding `no-export` on marked import, removing the edge
    unselected reject, and removing the border2 reject each leak or block
    delivery as expected.
-5. Marker isolation: provider A only, provider B only, both markers, and local
+5. Own-prefix outbound shape: an unmarked route outside the operator's prefixes
+   reaches no provider or peer from the edge or border2; rebinding a temporary
+   open-permit replacement map leaks it.
+6. Import marker guard: the unselected peer and provider B send marker-A routes
+   inside and outside customer space; the guard refuses them at the edge and no
+   receiver learns them. Removing the guard and the provider prefix match leaks
+   all eight to provider A as blackholes.
+7. Marker isolation: provider A only, provider B only, both markers, and local
    unmarked blackholes staying local. Removing the local `no-export` leaks the
    local blackhole to providers.
-6. Append and replace: adding marker B keeps provider A's route and reaches B;
+8. Append and replace: adding marker B keeps provider A's route and reaches B;
    replacing with marker B loses A.
-7. Withdrawal and a 3 s expiry stand-in as the speaker withdrawal; both remove
+9. Withdrawal and a 3 s expiry stand-in as the speaker withdrawal; both remove
    the route from the edge and both providers.
-8. Remove `local_ipv6_nexthop` from the speaker config and restart: IPv6 stops
-   arriving while IPv4 over the same session and edge-originated IPv6 export
-   continue; restoring it returns IPv6 delivery.
+10. Remove `local_ipv6_nexthop` from the speaker config and restart: IPv6 stops
+    arriving while IPv4 over the same session and edge-originated IPv6 export
+    continue; restoring it returns IPv6 delivery.
 
 The receipt lands in `target/interop/frr-rustbgpd-rtbh-<UTC stamp>/` with
 `receipt.json`, `summary.md`, `commands.log`, raw JSON under `frr/` and logs.

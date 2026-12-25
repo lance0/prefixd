@@ -70,6 +70,40 @@ V4_EXPIRE, V6_EXPIRE = "203.0.113.56/32", "2001:db8:113::56/128"
 V4_NH, V6_NH = "203.0.113.57/32", "2001:db8:113::57/128"
 V4_BASE, V6_BASE = "203.0.113.60/32", "2001:db8:113::60/128"
 V4_SKIP, V6_SKIP = "203.0.113.61/32", "2001:db8:113::61/128"
+V4_OUTSIDE, V6_OUTSIDE = "192.0.2.100/32", "2001:db8:200::100/128"
+V4_B2_OUTSIDE, V6_B2_OUTSIDE = "192.0.2.101/32", "2001:db8:200::101/128"
+
+# Rogue marker-carrying routes sent by a provider and the unselected peer:
+# one host inside the customer block and one outside, per family.
+ROGUE_ROUTES = (
+    ("unselected", "203.0.113.71/32"),
+    ("unselected", "192.0.2.71/32"),
+    ("unselected", "2001:db8:113::71/128"),
+    ("unselected", "2001:db8:200::71/128"),
+    ("provider-b", "203.0.113.72/32"),
+    ("provider-b", "192.0.2.72/32"),
+    ("provider-b", "2001:db8:113::72/128"),
+    ("provider-b", "2001:db8:200::72/128"),
+)
+ROGUE_PREFIXES = tuple(prefix for _, prefix in ROGUE_ROUTES)
+OUTSIDE_PREFIXES = (V4_OUTSIDE, V6_OUTSIDE)
+BORDER2_OUTSIDE_PREFIXES = (V4_B2_OUTSIDE, V6_B2_OUTSIDE)
+SENDER_EDGE_ADDRESS = {
+    "unselected": EDGE_TO_UNSELECTED,
+    "provider-b": EDGE_TO_PROVIDER_B,
+}
+EDGE_SENDER_ADDRESS = {
+    "unselected": UNSELECTED_ADDRESS,
+    "provider-b": PROVIDER_B_ADDRESS,
+}
+NODE_ASN = {
+    "edge": EDGE_ASN,
+    "border2": BORDER2_ASN,
+    "provider-a": PROVIDER_A_ASN,
+    "provider-b": PROVIDER_B_ASN,
+    "unselected": UNSELECTED_ASN,
+    "unselected2": UNSELECTED2_ASN,
+}
 
 TARGETS = [
     V4_A,
@@ -91,6 +125,17 @@ TARGETS = [
 ]
 ALL_RECEIVERS = ("provider-a", "provider-b", "unselected", "border2", "unselected2")
 EBGP_RECEIVERS = ("provider-a", "provider-b", "unselected", "unselected2")
+CHECKED_PREFIXES = [
+    *TARGETS,
+    *OUTSIDE_PREFIXES,
+    *BORDER2_OUTSIDE_PREFIXES,
+    *ROGUE_PREFIXES,
+]
+
+
+def suffix(family_name):
+    return "V4" if family_name == "ipv4" else "V6"
+
 
 RBGP = (
     "rbgp",
@@ -449,45 +494,48 @@ class RtbhLab(Lab):
             "exit-address-family",
         )
 
-    def bind_step1(self):
+    def bind_baseline(self):
+        """Bind the operator's own maps, with no RTBH terms."""
         for afi_name in ("ipv4", "ipv6"):
+            v = suffix(afi_name)
             for peer in (
                 SPEAKER_ADDRESS,
                 PROVIDER_A_ADDRESS,
                 PROVIDER_B_ADDRESS,
                 UNSELECTED_ADDRESS,
             ):
-                self.bind("edge", afi_name, peer, "RTBH-REJECT-MARKED", "out")
-            self.bind("border2", afi_name, UNSELECTED2_ADDRESS, "RTBH-REJECT-MARKED", "out")
+                self.bind("edge", afi_name, peer, f"OPERATOR-IN-{v}", "in")
+                self.bind("edge", afi_name, peer, f"OPERATOR-OWN-OUT-{v}", "out")
+            self.bind("edge", afi_name, BORDER2_ADDRESS, f"OPERATOR-OWN-OUT-{v}", "out")
+            self.bind("border2", afi_name, UNSELECTED2_ADDRESS, f"OPERATOR-IN-{v}", "in")
+            self.bind("border2", afi_name, UNSELECTED2_ADDRESS, f"OPERATOR-OWN-OUT-{v}", "out")
 
-    def bind_provider_reject(self):
+    def bind_step1(self):
         for afi_name in ("ipv4", "ipv6"):
-            self.bind("edge", afi_name, PROVIDER_A_ADDRESS, "RTBH-REJECT-MARKED", "out")
-            self.bind("edge", afi_name, PROVIDER_B_ADDRESS, "RTBH-REJECT-MARKED", "out")
+            v = suffix(afi_name)
+            for peer in (PROVIDER_A_ADDRESS, PROVIDER_B_ADDRESS, UNSELECTED_ADDRESS):
+                self.bind("edge", afi_name, peer, f"RTBH-GUARD-IN-{v}", "in")
+                self.bind("edge", afi_name, peer, f"RTBH-OWN-OUT-{v}", "out")
+            self.bind("edge", afi_name, SPEAKER_ADDRESS, f"RTBH-OWN-OUT-{v}", "out")
+            self.bind("edge", afi_name, BORDER2_ADDRESS, f"RTBH-TO-BORDER2-OUT-{v}", "out")
+            self.bind("border2", afi_name, UNSELECTED2_ADDRESS, f"RTBH-GUARD-IN-{v}", "in")
+            self.bind("border2", afi_name, UNSELECTED2_ADDRESS, f"RTBH-OWN-OUT-{v}", "out")
 
     def bind_step2(self):
         for afi_name in ("ipv4", "ipv6"):
-            self.bind("edge", afi_name, PROVIDER_A_ADDRESS, "RTBH-TO-PROVIDER-A", "out")
-            self.bind("edge", afi_name, PROVIDER_B_ADDRESS, "RTBH-TO-PROVIDER-B", "out")
+            v = suffix(afi_name)
+            self.bind("edge", afi_name, PROVIDER_A_ADDRESS, f"RTBH-TO-PROVIDER-A-OUT-{v}", "out")
+            self.bind("edge", afi_name, PROVIDER_B_ADDRESS, f"RTBH-TO-PROVIDER-B-OUT-{v}", "out")
 
     def bind_step3(self):
-        for afi_name, route_map in (("ipv4", "RTBH-IN-V4"), ("ipv6", "RTBH-IN-V6")):
-            self.bind("edge", afi_name, SPEAKER_ADDRESS, route_map, "in")
-
-    def unbind_all(self):
-        for afi_name, in_map in (("ipv4", "RTBH-IN-V4"), ("ipv6", "RTBH-IN-V6")):
-            self.unbind("edge", afi_name, SPEAKER_ADDRESS, in_map, "in")
-            for peer, out_map in (
-                (SPEAKER_ADDRESS, "RTBH-REJECT-MARKED"),
-                (PROVIDER_A_ADDRESS, "RTBH-TO-PROVIDER-A"),
-                (PROVIDER_B_ADDRESS, "RTBH-TO-PROVIDER-B"),
-                (UNSELECTED_ADDRESS, "RTBH-REJECT-MARKED"),
-            ):
-                self.unbind("edge", afi_name, peer, out_map, "out")
-            self.unbind("border2", afi_name, UNSELECTED2_ADDRESS, "RTBH-REJECT-MARKED", "out")
+        for afi_name in ("ipv4", "ipv6"):
+            self.bind("edge", afi_name, SPEAKER_ADDRESS, f"RTBH-IN-{suffix(afi_name)}", "in")
 
     def soft_in(self, prefix):
         self.vtysh("edge", f"clear bgp {family(prefix)} unicast {SPEAKER_ADDRESS} soft in")
+
+    def soft_in_peer(self, peer, family_name):
+        self.vtysh("edge", f"clear bgp {family_name} unicast {peer} soft in")
 
     def soft_out_edge(self, prefix, peer):
         self.vtysh("edge", f"clear bgp {family(prefix)} unicast {peer} soft out")
@@ -520,8 +568,21 @@ class RtbhLab(Lab):
         command = (
             "match large-community MARKER-B" if enabled else "no match large-community MARKER-B"
         )
-        self.configure("edge", "route-map RTBH-TO-PROVIDER-B permit 10", command, "exit")
+        route_map = f"RTBH-TO-PROVIDER-B-OUT-{suffix(family(prefix))}"
+        self.configure("edge", f"route-map {route_map} permit 10", command, "exit")
         self.soft_out_edge(prefix, PROVIDER_B_ADDRESS)
+
+    def edit_provider_a_prefix_match(self, prefix, enabled):
+        fam = family(prefix)
+        route_map = f"RTBH-TO-PROVIDER-A-OUT-{suffix(fam)}"
+        match = (
+            "match ip address prefix-list PREFIXD-HOST-V4"
+            if fam == "ipv4"
+            else "match ipv6 address prefix-list PREFIXD-HOST-V6"
+        )
+        command = match if enabled else "no " + match
+        self.configure("edge", f"route-map {route_map} permit 10", command, "exit")
+        self.soft_out_edge(prefix, PROVIDER_A_ADDRESS)
 
     # ---- assertion helpers ----------------------------------------------
 
@@ -562,11 +623,13 @@ class RtbhLab(Lab):
         self.write_json(label, node, prefix, captured["raw"], "-received")
         self.write_json(label, node, prefix, captured["stored"])
 
-    def expect_advertised(self, label, peer, prefix, *, communities=None, large=None, count=1):
+    def expect_advertised(
+        self, label, peer, prefix, *, communities=None, large=None, count=1, node="edge"
+    ):
         captured = {}
 
         def check():
-            data = self.advertised("edge", peer, prefix)
+            data = self.advertised(node, peer, prefix)
             problems = routes_problems(
                 data, prefix=prefix, communities=communities, large=large, count=count
             )
@@ -576,7 +639,7 @@ class RtbhLab(Lab):
             return []
 
         self.wait_until(label, check)
-        self.write_json(label, "edge", prefix, captured["data"], f"-adv-{safe(peer)}")
+        self.write_json(label, node, prefix, captured["data"], f"-adv-{safe(peer)}")
 
     def wait_edge_discard(self, label, prefix, communities, large):
         captured = {}
@@ -623,41 +686,41 @@ class RtbhLab(Lab):
         self.wait_until(label, check)
         self.write_json(label, "edge", prefix, captured["data"])
 
-    def originate_control(self, prefix):
-        edge = "edge"
-        if family(prefix) == "ipv4":
-            self.configure(edge, f"ip route {prefix} blackhole")
-            self.configure(
-                edge,
-                f"router bgp {EDGE_ASN}",
-                "address-family ipv4 unicast",
-                f"network {prefix}",
-                "exit-address-family",
-            )
+    def originate_node_route(self, node, prefix):
+        fam = family(prefix)
+        af = "ipv4" if fam == "ipv4" else "ipv6"
+        if af == "ipv4":
+            self.configure(node, f"ip route {prefix} blackhole")
         else:
-            self.configure(edge, f"ipv6 route {prefix} blackhole")
-            self.configure(
-                edge,
-                f"router bgp {EDGE_ASN}",
-                "address-family ipv6 unicast",
-                f"network {prefix}",
-                "exit-address-family",
-            )
-
-    def withdraw_control(self, prefix):
-        edge = "edge"
-        af = "ipv4" if family(prefix) == "ipv4" else "ipv6"
+            self.configure(node, f"ipv6 route {prefix} blackhole")
         self.configure(
-            edge,
-            f"router bgp {EDGE_ASN}",
+            node,
+            f"router bgp {NODE_ASN[node]}",
+            f"address-family {af} unicast",
+            f"network {prefix}",
+            "exit-address-family",
+        )
+
+    def withdraw_node_route(self, node, prefix):
+        fam = family(prefix)
+        af = "ipv4" if fam == "ipv4" else "ipv6"
+        self.configure(
+            node,
+            f"router bgp {NODE_ASN[node]}",
             f"address-family {af} unicast",
             f"no network {prefix}",
             "exit-address-family",
         )
         if af == "ipv4":
-            self.configure(edge, f"no ip route {prefix} blackhole")
+            self.configure(node, f"no ip route {prefix} blackhole")
         else:
-            self.configure(edge, f"no ipv6 route {prefix} blackhole")
+            self.configure(node, f"no ipv6 route {prefix} blackhole")
+
+    def originate_control(self, prefix):
+        self.originate_node_route("edge", prefix)
+
+    def withdraw_control(self, prefix):
+        self.withdraw_node_route("edge", prefix)
 
     def positive_probe(self, label, family_name):
         """Originate a fresh unmarked route at the edge and prove it reaches every receiver."""
@@ -702,6 +765,28 @@ class RtbhLab(Lab):
             self.write_json(label, node, prefix, data)
         if problems:
             raise AssertionError(f"{label}: {prefix} should be absent: {problems}")
+
+    def assert_absent_batch(self, label, prefixes, nodes, *, positive=True):
+        self.assert_absent_each(label, [(prefix, nodes) for prefix in prefixes], positive=positive)
+
+    def assert_absent_each(self, label, items, *, positive=True):
+        if positive:
+            probed = set()
+            for prefix, _ in items:
+                fam = family(prefix)
+                if fam not in probed:
+                    self.positive_probe(label, fam)
+                    probed.add(fam)
+        problems = []
+        for prefix, nodes in items:
+            for node in nodes:
+                data = self.bgp(node, prefix)
+                count = len(paths_of(data))
+                if count:
+                    problems.append(f"{node} has {prefix}: {count} path(s)")
+                self.write_json(label, node, prefix, data)
+        if problems:
+            raise AssertionError(f"{label}: prefixes should be absent: {problems}")
 
     def speaker_probe(self, label, family_name):
         """Inject a fresh speaker route so a later edge-absence check has a positive signal."""
@@ -785,7 +870,7 @@ class RtbhLab(Lab):
             return {"control": "dropping marker B match leaked marker A route to provider B"}
 
         def baseline(label):
-            self.unbind_all()
+            self.bind_baseline()
             self.wait_sessions(label)
             self.inject(V4_BASE, [MARKER_A])
             self.inject(V6_BASE, [MARKER_A])
@@ -838,7 +923,7 @@ class RtbhLab(Lab):
                     )
             for prefix in (V4_SKIP, V6_SKIP):
                 self.withdraw(prefix)
-            self.unbind_all()
+            self.bind_baseline()
             return {"control": "skipping step 1 leaked marked routes to edge eBGP peers"}
 
         def install_step1(label):
@@ -950,7 +1035,8 @@ class RtbhLab(Lab):
 
         def remove_edge_unselected_reject(label):
             for afi_name in ("ipv4", "ipv6"):
-                self.unbind("edge", afi_name, UNSELECTED_ADDRESS, "RTBH-REJECT-MARKED", "out")
+                v = suffix(afi_name)
+                self.bind("edge", afi_name, UNSELECTED_ADDRESS, f"OPERATOR-OWN-OUT-{v}", "out")
             for prefix in (V4_A, V6_A):
                 fam = family(prefix)
                 self.expect_present(
@@ -963,14 +1049,16 @@ class RtbhLab(Lab):
                     nexthops=["198.51.100.13" if fam == "ipv4" else "2001:db8:13::1"],
                 )
             for afi_name in ("ipv4", "ipv6"):
-                self.bind("edge", afi_name, UNSELECTED_ADDRESS, "RTBH-REJECT-MARKED", "out")
+                v = suffix(afi_name)
+                self.bind("edge", afi_name, UNSELECTED_ADDRESS, f"RTBH-OWN-OUT-{v}", "out")
             for prefix in (V4_A, V6_A):
                 self.assert_absent(label + "-restored", prefix, ["unselected"])
             return {"control": "removing the edge unselected reject leaked the marked route"}
 
         def remove_border2_reject(label):
             for afi_name in ("ipv4", "ipv6"):
-                self.unbind("border2", afi_name, UNSELECTED2_ADDRESS, "RTBH-REJECT-MARKED", "out")
+                v = suffix(afi_name)
+                self.bind("border2", afi_name, UNSELECTED2_ADDRESS, f"OPERATOR-OWN-OUT-{v}", "out")
             for prefix in (V4_A, V6_A):
                 fam = family(prefix)
                 self.expect_present(
@@ -983,11 +1071,212 @@ class RtbhLab(Lab):
                     nexthops=["198.51.100.21" if fam == "ipv4" else "2001:db8:15::1"],
                 )
             for afi_name in ("ipv4", "ipv6"):
-                self.bind("border2", afi_name, UNSELECTED2_ADDRESS, "RTBH-REJECT-MARKED", "out")
+                v = suffix(afi_name)
+                self.bind("border2", afi_name, UNSELECTED2_ADDRESS, f"RTBH-OWN-OUT-{v}", "out")
             for prefix in (V4_A, V6_A):
                 self.assert_absent(label + "-restored", prefix, ["unselected2"])
             return {
                 "control": "removing the border2 reject leaked the iBGP marked route to its eBGP peer"
+            }
+
+        def outside_own_prefix(label):
+            for prefix in (V4_A, V6_A):
+                self.withdraw(prefix)
+            for prefix in OUTSIDE_PREFIXES:
+                self.originate_node_route("edge", prefix)
+            self.assert_absent_batch(label, OUTSIDE_PREFIXES, ALL_RECEIVERS)
+            for prefix in OUTSIDE_PREFIXES:
+                for peer in (
+                    SPEAKER_ADDRESS,
+                    PROVIDER_A_ADDRESS,
+                    PROVIDER_B_ADDRESS,
+                    UNSELECTED_ADDRESS,
+                    BORDER2_ADDRESS,
+                ):
+                    self.expect_advertised(label, peer, prefix, count=0)
+            # Control: rebind an open-permit map as a replacement, which leaks
+            # the outside route to a provider and the unselected peer.
+            self.configure("edge", "route-map LAB-LEAK-OUT-V4 permit 10", "exit")
+            self.configure("edge", "route-map LAB-LEAK-OUT-V6 permit 10", "exit")
+            for afi_name in ("ipv4", "ipv6"):
+                v = suffix(afi_name)
+                self.bind("edge", afi_name, PROVIDER_A_ADDRESS, f"LAB-LEAK-OUT-{v}", "out")
+                self.bind("edge", afi_name, UNSELECTED_ADDRESS, f"LAB-LEAK-OUT-{v}", "out")
+            for prefix in OUTSIDE_PREFIXES:
+                fam = family(prefix)
+                self.expect_present(
+                    label + "-control",
+                    "provider-a",
+                    prefix,
+                    peer=EDGE_TO_PROVIDER_A,
+                    communities=[],
+                    large=[],
+                    nexthops=[EDGE_TO_PROVIDER_A if fam == "ipv4" else "2001:db8:11::1"],
+                )
+                self.expect_present(
+                    label + "-control",
+                    "unselected",
+                    prefix,
+                    peer=EDGE_TO_UNSELECTED,
+                    communities=[],
+                    large=[],
+                    nexthops=[EDGE_TO_UNSELECTED if fam == "ipv4" else "2001:db8:13::1"],
+                )
+            for afi_name in ("ipv4", "ipv6"):
+                v = suffix(afi_name)
+                sample = V4_OUTSIDE if afi_name == "ipv4" else V6_OUTSIDE
+                self.bind(
+                    "edge", afi_name, PROVIDER_A_ADDRESS, f"RTBH-TO-PROVIDER-A-OUT-{v}", "out"
+                )
+                self.bind("edge", afi_name, UNSELECTED_ADDRESS, f"RTBH-OWN-OUT-{v}", "out")
+                self.soft_out_edge(sample, PROVIDER_A_ADDRESS)
+                self.soft_out_edge(sample, UNSELECTED_ADDRESS)
+            self.configure(
+                "edge",
+                "no route-map LAB-LEAK-OUT-V4 permit 10",
+                "no route-map LAB-LEAK-OUT-V6 permit 10",
+            )
+            self.assert_absent_batch(label + "-restored", OUTSIDE_PREFIXES, ALL_RECEIVERS)
+            for prefix in OUTSIDE_PREFIXES:
+                self.withdraw_node_route("edge", prefix)
+            # The same own-prefix shape on border2: a route originated there
+            # outside its own prefixes must not reach its eBGP peer.
+            for prefix in BORDER2_OUTSIDE_PREFIXES:
+                self.originate_node_route("border2", prefix)
+            border2_receivers = [
+                (prefix, ["unselected2", "provider-a", "provider-b", "unselected"])
+                for prefix in BORDER2_OUTSIDE_PREFIXES
+            ]
+            self.assert_absent_each(label + "-border2", border2_receivers)
+            for prefix in BORDER2_OUTSIDE_PREFIXES:
+                self.expect_advertised(
+                    label + "-border2",
+                    UNSELECTED2_ADDRESS,
+                    prefix,
+                    count=0,
+                    node="border2",
+                )
+            self.configure("border2", "route-map LAB-LEAK-OUT-V4 permit 10", "exit")
+            self.configure("border2", "route-map LAB-LEAK-OUT-V6 permit 10", "exit")
+            for afi_name in ("ipv4", "ipv6"):
+                v = suffix(afi_name)
+                self.bind("border2", afi_name, UNSELECTED2_ADDRESS, f"LAB-LEAK-OUT-{v}", "out")
+            for prefix in BORDER2_OUTSIDE_PREFIXES:
+                fam = family(prefix)
+                self.expect_present(
+                    label + "-border2-control",
+                    "unselected2",
+                    prefix,
+                    peer=BORDER2_TO_UNSELECTED2,
+                    communities=[],
+                    large=[],
+                    nexthops=[BORDER2_TO_UNSELECTED2 if fam == "ipv4" else "2001:db8:15::1"],
+                )
+            for afi_name in ("ipv4", "ipv6"):
+                v = suffix(afi_name)
+                self.bind("border2", afi_name, UNSELECTED2_ADDRESS, f"RTBH-OWN-OUT-{v}", "out")
+            self.configure(
+                "border2",
+                "no route-map LAB-LEAK-OUT-V4 permit 10",
+                "no route-map LAB-LEAK-OUT-V6 permit 10",
+            )
+            self.assert_absent_each(label + "-border2-restored", border2_receivers)
+            for prefix in BORDER2_OUTSIDE_PREFIXES:
+                self.withdraw_node_route("border2", prefix)
+            return {
+                "control": "the own-prefix maps on edge and border2 block the outside control route; a replacement open permit leaks it"
+            }
+
+        def rogue_marker_guard(label):
+            for sender, prefix in ROGUE_ROUTES:
+                self.originate_node_route(sender, prefix)
+
+            def rogue_check():
+                problems = []
+                for sender, prefix in ROGUE_ROUTES:
+                    advertised = self.advertised(sender, SENDER_EDGE_ADDRESS[sender], prefix)
+                    paths = advertised_paths(advertised, prefix)
+                    if len(paths) != 1:
+                        problems.append(f"{sender} advertised {prefix}: {len(paths)} paths")
+                    else:
+                        summary = path_summary(paths[0])
+                        if summary["communities"] or summary["large"] != [MARKER_A]:
+                            problems.append(
+                                f"{sender} advertised {prefix}: {summary['communities']} {summary['large']}"
+                            )
+                    received = self.received("edge", EDGE_SENDER_ADDRESS[sender], prefix)
+                    container = received.get("receivedRoutes") or {}
+                    if prefix not in container:
+                        problems.append(f"edge did not receive {prefix} from {sender}")
+                    rpaths = received_paths(received, prefix)
+                    if rpaths:
+                        summary = path_summary(rpaths[0])
+                        if summary["communities"] or summary["large"] != [MARKER_A]:
+                            problems.append(
+                                f"edge received {prefix} from {sender}: {summary['communities']} {summary['large']}"
+                            )
+                    if paths_of(self.bgp("edge", prefix)):
+                        problems.append(f"edge accepted guarded route {prefix}")
+                return problems
+
+            self.wait_until(f"{label}-sender-and-edge-received", rogue_check)
+            for sender, prefix in ROGUE_ROUTES:
+                self.write_json(
+                    label,
+                    sender,
+                    prefix,
+                    self.advertised(sender, SENDER_EDGE_ADDRESS[sender], prefix),
+                    "-advertised",
+                )
+                self.write_json(
+                    label,
+                    "edge",
+                    prefix,
+                    self.received("edge", EDGE_SENDER_ADDRESS[sender], prefix),
+                    "-received",
+                )
+                self.write_json(label, "edge", prefix, self.bgp("edge", prefix))
+                if paths_of(self.bgp("edge", prefix)):
+                    raise AssertionError(f"{label}: edge accepted guarded route {prefix}")
+            rogue_receivers = [
+                (
+                    prefix,
+                    [node for node in ("edge", *ALL_RECEIVERS) if node != sender],
+                )
+                for sender, prefix in ROGUE_ROUTES
+            ]
+            self.assert_absent_each(label, rogue_receivers)
+            # Control: remove the import guard and the provider prefix match.
+            for prefix in (V4_OUTSIDE, V6_OUTSIDE):
+                self.edit_provider_a_prefix_match(prefix, enabled=False)
+            for afi_name in ("ipv4", "ipv6"):
+                v = suffix(afi_name)
+                for peer in (UNSELECTED_ADDRESS, PROVIDER_B_ADDRESS):
+                    self.bind("edge", afi_name, peer, f"OPERATOR-IN-{v}", "in")
+                    self.soft_in_peer(peer, afi_name)
+            for _sender, prefix in ROGUE_ROUTES:
+                fam = family(prefix)
+                self.expect_provider(
+                    label + "-control",
+                    "provider-a",
+                    EDGE_TO_PROVIDER_A,
+                    prefix,
+                    PROVIDER_A_COMMUNITIES,
+                    PROVIDER_A_STORED,
+                    [EDGE_TO_PROVIDER_A if fam == "ipv4" else "2001:db8:11::1"],
+                )
+            for prefix in (V4_OUTSIDE, V6_OUTSIDE):
+                self.edit_provider_a_prefix_match(prefix, enabled=True)
+            for afi_name in ("ipv4", "ipv6"):
+                v = suffix(afi_name)
+                for peer in (UNSELECTED_ADDRESS, PROVIDER_B_ADDRESS):
+                    self.bind("edge", afi_name, peer, f"RTBH-GUARD-IN-{v}", "in")
+                    self.soft_in_peer(peer, afi_name)
+            self.assert_absent_each(label + "-restored", rogue_receivers)
+            for sender, prefix in ROGUE_ROUTES:
+                self.withdraw_node_route(sender, prefix)
+            return {
+                "control": "non-speaker eBGP import refuses marked rogue routes; removing the guard and the provider prefix match leaks them as blackholes"
             }
 
         def local_blackhole(label):
@@ -1316,7 +1605,7 @@ class RtbhLab(Lab):
                             self.vtysh(node, f"show bgp {family_name} unicast json") or "{}"
                         )
                         routes = set((table.get("routes") or {}).keys())
-                        for prefix in TARGETS:
+                        for prefix in CHECKED_PREFIXES:
                             if family(prefix) == family_name and prefix in routes:
                                 problems.append(f"{node} still has {prefix}")
                 return problems
@@ -1344,6 +1633,8 @@ class RtbhLab(Lab):
         self.bstep("control-add-noexport-on-import", add_noexport_on_import)
         self.bstep("control-remove-edge-unselected-reject", remove_edge_unselected_reject)
         self.bstep("control-remove-border2-reject", remove_border2_reject)
+        self.bstep("case-outside-own-prefix-control", outside_own_prefix)
+        self.bstep("case-rogue-marker-import-guard", rogue_marker_guard)
         self.bstep("case-local-blackhole", local_blackhole)
         self.bstep("case-marker-b-only", marker_b_only)
         self.bstep("case-both-markers", both_markers)
