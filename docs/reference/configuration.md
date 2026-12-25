@@ -2646,8 +2646,9 @@ playbook matches, the whole event is handled exactly as `udp_flood`, including
 dropping the other rules of the step. The shipped `configs/playbooks.yaml`
 carries this playbook, and a static-list `memcached_reflection` variant, as
 commented examples: the source-port rule discards and the fragment rule
-polices. The dashboard playbook editor cannot edit multi-rule steps yet; edit
-the file and reload.
+polices. In the dashboard playbook editor, edit multi-rule steps in the YAML
+view (the form view shows them read-only and keeps them unchanged), or edit the
+file and reload.
 
 Only a fallback to a `udp_flood` action can [split destination ports](api.md#destination-ports-and-splitting)
 here. A `rules` step never multiplies source and destination chunks.

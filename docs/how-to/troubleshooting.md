@@ -389,10 +389,17 @@ FlowSpec-only Junos neighbor, configure the GoBGP neighbor with **only**
   # Do NOT add ipv4-unicast here
 ```
 
-For the compatibility profile, restart GoBGP after changing the config:
-`docker compose --profile gobgp restart gobgp`. If you recreate its container,
-recreate the namespace-sharing controller together as described in the
-[upgrade guide](upgrading.md#controller-restart).
+For the compatibility profile, do not run `docker compose --profile gobgp restart gobgp`
+alone: restarting or recreating `gobgp` replaces its network namespace and leaves
+`prefixd-gobgp` without a network until it is recreated too, and plain `up -d` does
+not notice edits to `configs/gobgp.conf`. Recreate both together after editing
+`configs/gobgp.conf` or whenever GoBGP restarts:
+
+```bash
+docker compose --profile gobgp up -d --no-build --force-recreate gobgp prefixd-gobgp
+```
+
+See the [upgrade guide](upgrading.md#controller-restart) for the restart checks.
 
 **"License key missing; requires 'BGP' license":**
 
