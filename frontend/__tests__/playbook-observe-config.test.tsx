@@ -178,7 +178,7 @@ describe("switching to observe", () => {
     const loaded = file([playbook("edge"), playbook("soft"), playbook("catch-all")])
 
     const sent = await startSwitch(loaded, (body) => {
-      if (body.check_only) return json({ ...loaded, observe_switches: [switchReport()] })
+      if (body.check_only) return json({ ...loaded, observe_switches: [switchReport()], warnings: ["playbook \"unknown\" is risky"] })
       const saved = { ...loaded, playbooks: body.playbooks, revision: "rev-2" }
       controller.route("GET", PLAYBOOKS, () => json(saved))
 
@@ -192,6 +192,7 @@ describe("switching to observe", () => {
     expect(sent[0].playbooks[0].mode).toBe("observe")
 
     const inside = within(dialog)
+    expect(inside.getByText('playbook "unknown" is risky')).toBeVisible()
     expect(inside.getByRole("region", { name: "What will be sent" })).toBeVisible()
     expect(inside.getByText('Playbook "edge" stops enforcing.')).toBeVisible()
     expect(inside.getByRole("region", { name: "Switch details" })).toBeVisible()
