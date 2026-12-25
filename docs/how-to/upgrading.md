@@ -41,7 +41,12 @@ carries both:
   `operations.incidents` (a list ordered `controller`, then `detector`, with no
   legacy `incident` field) and adds `kind` to each incident. WebSocket
   `operations_incident` frames add `kind`. Generic webhooks and PagerDuty and
-  Opsgenie details add `incident_kind`.
+  Opsgenie details add `incident_kind`. `operations.recovered` alert messages
+  now also name the ended causes (`Operations recovered at <pop>: <causes>`).
+- **Update log alerts for incident failures.** Failed incident writes now log
+  `operations incident write failed` (carrying `kind`) instead of
+  `operations incident evaluation failed`, which still logs read and evaluation
+  failures. Match both messages in log alerts for operations incident failures.
 - **Go back only by restore.** There is no down migration. Stop every writer,
   compare the restored rules and withdrawals with the live rules on the speaker,
   and follow the
@@ -1956,7 +1961,6 @@ lines carry no `operation`, `phase` or
 - `detector unban storage access failed`
 - `API token lookup failed`
 - `operations incident evaluation failed`
-- `operations incident write failed` (also carries `kind`)
 
 `prefixdctl tokens verify` reports the same text. Update alerts that match the
 SQLx text. A filter on `database work timed out before commit` now also
@@ -2050,9 +2054,16 @@ Do this only for those two causes. The controller resolves every other
 incident after recovery. Closing an incident whose cause is still live hides
 it until the controller reopens it.
 
-To close one, stop all controllers sharing the database, then resolve the row
-(filter by `kind = 'controller'` or `kind = 'detector'` to close one class).
-For a renamed POP, `<pop>` is the old POP name.
+To close every open incident for `<pop>` (for a renamed POP, `<pop>` is the old
+POP name), stop all controllers sharing the database and run:
+
+```sql
+UPDATE operations_incidents SET resolved_at = now(), updated_at = now()
+WHERE pop = '<pop>' AND resolved_at IS NULL;
+```
+
+On schema 41 and later, filter by `kind = 'controller'` (or `'detector'`) to
+close only one class:
 
 ```sql
 UPDATE operations_incidents SET resolved_at = now(), updated_at = now()

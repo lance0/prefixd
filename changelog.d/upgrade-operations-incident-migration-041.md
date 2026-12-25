@@ -12,6 +12,10 @@
   `controller`, then `detector`, with no legacy `incident` field) and adds
   `kind` (`controller` or `detector`). WebSocket `operations_incident` frames
   add `kind`; generic webhooks and PagerDuty/Opsgenie details add
-  `incident_kind`. Open mixed incidents narrow to `controller` (stripping
-  detector causes); controller-only and detector-only open incidents keep their
-  `incident_id` and `causes`.
+  `incident_kind`. `operations.recovered` alert messages now also name the
+  ended causes (`Operations recovered at <pop>: <causes>`). Failed incident
+  writes now log `operations incident write failed` (with `kind`) instead of
+  `operations incident evaluation failed`; update log alerts to match both.
+  Open mixed incidents narrow to `controller` (stripping detector causes);
+  controller-only and detector-only open incidents keep their `incident_id` and
+  `causes`.
