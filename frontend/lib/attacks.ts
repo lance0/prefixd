@@ -259,14 +259,19 @@ export function mergeRefusals(reports: Event[], refusals: ReportPage & { receive
 const ON_PURPOSE: ReadonlySet<string> = new Set(["no_playbook", "awaiting_corroboration", "not_owned", "safelisted"])
 
 /** The latest report of each open attack that should have a rule and has none. */
-export function refusedAttacks(events: Event[], liveRules: Place[], now: number, held: Event[]): Event[] {
+export function refusedAttacks(events: Event[], liveRules: (Place & Partial<Pick<Mitigation, "mitigation_id">>)[], now: number, held: Event[]): Event[] {
   const isHeld = new Set(held)
   const found = new Map<string, Event>()
+  const liveIds = new Set(liveRules.map(({ mitigation_id }) => mitigation_id))
+  // The rule that a report names need not name the kind of attack: one added by hand does not.
+  const ruled = new Set<string>()
 
   // The oldest come first, so the latest one stays.
   for (const report of openReports(events, now, held)) {
     const key = attackKey(report)
     const earlier = found.get(key)
+
+    if (report.outcome_mitigation_ids?.some((id) => liveIds.has(id))) ruled.add(key)
 
     if (isHeld.has(report) ? !ON_PURPOSE.has(report.outcome ?? "") : REFUSED.has(report.outcome ?? "")) found.set(key, report)
     // A later report of another detector does not settle what the controller still holds open.
@@ -274,7 +279,7 @@ export function refusedAttacks(events: Event[], liveRules: Place[], now: number,
   }
 
   // In a conflict another rule for the address can have the traffic already.
-  return [...found.values()].filter((report) => !liveRules.some((rule) => (report.outcome === "conflict" ? rule.victim_ip === report.victim_ip && rule.pop === report.pop : sameAttack(rule, report))))
+  return [...found.values()].filter((report) => !ruled.has(attackKey(report)) && !liveRules.some((rule) => (report.outcome === "conflict" ? rule.victim_ip === report.victim_ip && rule.pop === report.pop : sameAttack(rule, report))))
 }
 
 /** One line of the Now page: a live rule, or a waiting attack that has none. */
@@ -284,6 +289,8 @@ export interface NowRow {
   pop: string | null
   /** False for a waiting attack. */
   isRule: boolean
+  /** The keys of the attacks whose reports name this rule. Without one, it is there for its own kind of attack. */
+  attacks?: string[]
   origin: ReturnType<typeof ruleOrigin>
   group: RuleGroup
 }
@@ -322,9 +329,10 @@ const addressesOf = (keys: Iterable<string>) => new Set(Array.from(keys, (key) =
 
 /** `reported`, `sending` and `due` hold keys. An attack whose detectors are silent still counts while it has a rule or waits for one. */
 export function countAttacks({ rows, reported, sending, due }: { rows: NowRow[]; reported: ReadonlySet<string>; sending: ReadonlySet<string>; due: ReadonlySet<string> }): AttackCounts {
-  const live = rows.filter(({ group }) => group !== "ended").map((row) => ({ ...row, key: attackKey({ victim_ip: row.address, vector: row.vector, pop: row.pop }) }))
-  const on = new Set([...live.flatMap(({ key, origin }) => (origin === "detector" ? [key] : [])), ...reported])
-  const ruled = new Set(live.flatMap(({ key, isRule }) => (isRule ? [key] : [])))
+  const live = rows.filter(({ group }) => group !== "ended").map(({ address, vector, pop, attacks = [], ...row }) => ({ ...row, attacks, key: attackKey({ victim_ip: address, vector, pop }) }))
+  // A rule for attacks that are reported is not one more attack.
+  const on = new Set([...live.flatMap(({ key, attacks, origin }) => (origin === "detector" && !attacks.some((attack) => reported.has(attack)) ? [key] : [])), ...reported])
+  const ruled = new Set(live.flatMap(({ key, attacks, isRule }) => (isRule ? [key, ...attacks] : [])))
   const open = [...on].filter((key) => !ruled.has(key))
   const without = open.filter((key) => !due.has(key)).length
 
