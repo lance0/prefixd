@@ -784,27 +784,7 @@ impl IncidentEvaluator {
         }
     }
 
-    #[cfg(test)]
     pub(super) async fn step(
-        &mut self,
-        state: &AppState,
-        turn: &Turn,
-        stop: &watch::Receiver<bool>,
-    ) -> crate::error::Result<bool> {
-        self.step_inner(state, turn, stop).await
-    }
-
-    #[cfg(not(test))]
-    async fn step(
-        &mut self,
-        state: &AppState,
-        turn: &Turn,
-        stop: &watch::Receiver<bool>,
-    ) -> crate::error::Result<bool> {
-        self.step_inner(state, turn, stop).await
-    }
-
-    async fn step_inner(
         &mut self,
         state: &AppState,
         turn: &Turn,
