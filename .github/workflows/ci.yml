@@ -646,6 +646,7 @@ jobs:
         env:
           REGISTRY: ghcr.io/${{ github.repository_owner }}
           PREFIXD_TEST_QUICKSTART: "1"
+          PREFIXD_TEST_DASHBOARD_PROXY: "1"
         run: |
           set -euo pipefail
           scripts/release-join-image.sh --check-pair "$REGISTRY" arch-digests
@@ -653,7 +654,7 @@ jobs:
           dashboard=$(cat arch-digests/prefixd-dashboard-arm64)
           export PREFIXD_IMAGE="$REGISTRY/prefixd@$controller"
           export PREFIXD_DASHBOARD_IMAGE="$REGISTRY/prefixd-dashboard@$dashboard"
-          python3 scripts/test-compose.py Quickstart
+          python3 scripts/test-compose.py Quickstart DashboardProxyReconnect
 
   publish:
     name: Publish (${{ matrix.image }})
