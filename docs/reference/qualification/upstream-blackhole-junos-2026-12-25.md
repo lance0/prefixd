@@ -194,5 +194,7 @@ restored to green:
 - No physical Juniper MX hardware, line-card PFE, TCAM or scale was tested.
 - Commercial provider acceptance, provider discard, route-server membership and
   stale-route retention under Graceful Restart or LLGR were not tested.
+- All policies were set on BGP groups. Policies on single neighbors or directly
+  under `protocols bgp` were not tested.
 - Only Junos 25.4R1.12 on one virtual router was tested; other Junos releases
   and Junos Evolved were not tested here.

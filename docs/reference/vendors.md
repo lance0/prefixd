@@ -414,6 +414,16 @@ policy (`export [ PREFIXD-RTBH-TO-PROVIDER-A OPERATOR-OUT ]`) using `set` and
 `insert ... before ...`, and confirm the existing outbound policy ends with
 `then reject`. No accept-all term belongs anywhere in the recipe.
 
+**Add each policy at the level where the session's policy is set now.** Junos
+uses [only the most specific `import` or `export` statement](https://networkingdocs.hpe.com/documentation/us/en/software/junos/bgp/topics/topic-map/basic-routing-policies.html):
+a neighbor's own statement replaces the group's, and the group's replaces the
+one under `protocols bgp`. A guard on the group does nothing for a neighbor with
+its own `import` or `export`. A guard on a group whose policy came from
+`protocols bgp` switches that policy off. List every place first with
+`show configuration protocols bgp | display inheritance | display set | match "import|export"`,
+and change the paths below to match. If an `insert` command reports an error,
+do not commit. The lab tested policies on groups only.
+
 In the example below, `OPERATOR-IN`, `OPERATOR-OUT` and `OPERATOR-IBGP-OUT`
 stand for the router's existing policies (where `OPERATOR-OUT` accepts only the
 operator's exact aggregates and ends with `term reject-all then reject`), and
@@ -514,8 +524,8 @@ insert protocols bgp group PREFIXD import PREFIXD-RTBH-IN before PREFIXD-IN
 **Install order.** Run `commit check` (zero warnings) and `commit confirmed 10`,
 then `commit`, after each step; prefixd cannot check router policy.
 
-1. **On every border router, install step 1 first.** Confirm `show protocols bgp`
-   lists `PREFIXD-RTBH-GUARD-IN` ahead of `OPERATOR-IN` and
+1. **On every border router, install step 1 first.** Confirm `show bgp neighbor`
+   lists, for every eBGP neighbor, `PREFIXD-RTBH-GUARD-IN` ahead of `OPERATOR-IN` and
    `PREFIXD-RTBH-GUARD-OUT` ahead of `OPERATOR-OUT`. Check that a marked route
    stays local and does not appear in `show route advertising-protocol bgp` for
    any eBGP peer, and that a marked route from any non-speaker peer is hidden
