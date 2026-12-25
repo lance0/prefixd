@@ -377,6 +377,17 @@ export function useIpHistory(ip: string | null, limit: number) {
   return useOwnRead(ip ? ["ip-history", ip, limit] : null, ip ? () => api.getIpHistory(ip, limit) : null, refreshInterval(limit))
 }
 
+const OUTGOING_INTERVAL = 60_000
+
+/** Which own addresses sent attacks in the last `days`. Each read costs the controller the whole period, and little changes. */
+export function useOutgoingReport(days: number | null) {
+  return useOwnRead(days === null ? null : ["outgoing-attacks", days], days === null ? null : () => {
+    const end = controllerNow()
+
+    return api.getOutgoingReport({ start: new Date(end - days * 86_400_000).toISOString(), end: new Date(end).toISOString() })
+  }, OUTGOING_INTERVAL)
+}
+
 export function useNotificationPreferences() {
   return useSWR(
     "notification-preferences",

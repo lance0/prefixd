@@ -53,6 +53,7 @@ describe("where an address is in the menu", () => {
     ["/events", null, "History", "Reports"],
     ["/audit-log", null, "History", "Changes"],
     ["/ip-history", null, "History", "One address"],
+    ["/outgoing-attacks", null, "History", "Outgoing attacks"],
     ["/config", null, "Playbooks", "Playbooks"],
     ["/config", "playbooks", "Playbooks", "Playbooks"],
     ["/config", "alerting", "Settings", "Alerts"],

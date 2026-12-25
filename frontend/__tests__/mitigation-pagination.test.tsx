@@ -323,9 +323,9 @@ describe("complete CSV input", () => {
       fireEvent.click(screen.getByRole("button", { name: "Export CSV" }))
       await waitFor(() => expect(blobs).toHaveLength(1))
       const [header, withPorts, withoutPorts] = (await blobs[0].text()).split("\n").map((line) => line.split(","))
-      expect(header.slice(-2)).toEqual(["dst_ports", "src_ports"])
-      expect(withPorts.slice(-2)).toEqual(["53 123 389", "123"])
-      expect(withoutPorts.slice(-2)).toEqual(["", ""])
+      expect(header.slice(-2)).toEqual(['"dst_ports"', '"src_ports"'])
+      expect(withPorts.slice(-2)).toEqual(['"53 123 389"', '"123"'])
+      expect(withoutPorts.slice(-2)).toEqual(['""', '""'])
     } finally {
       URL.createObjectURL = original.create
       URL.revokeObjectURL = original.revoke

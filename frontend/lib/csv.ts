@@ -1,24 +1,19 @@
-const CSV_FORMULA_RE = /^[\t\r\n ]*[=+\-@]/
+const FORMULA = String.raw`[=+\-@＝＋－＠]`
+/** What a spreadsheet can take for a formula, and white space that hides one. */
+const UNSAFE_START = new RegExp(String.raw`^(?:[\t\r\n]|\s*${FORMULA})`)
+/** Where the list separator is a semicolon, one inside a cell begins a new cell in spite of the quotes, and so does a line break. */
+const UNSAFE_WITHIN = new RegExp(String.raw`([;\r\n]\s*)(?=${FORMULA})`, "g")
 
-function escapeCsvField(field: string | null | undefined): string {
-  if (!field) return ""
-  let safe = field
+/** An apostrophe makes a cell text. Without the quotes, some characters would end it. */
+function csvCell(field: string | null | undefined): string {
+  const text = field ?? ""
+  const safe = `${UNSAFE_START.test(text) ? "'" : ""}${text.replaceAll(UNSAFE_WITHIN, "$1'")}`
 
-  if (CSV_FORMULA_RE.test(safe)) {
-    safe = "'" + safe
-  }
-
-  if (safe.includes(",") || safe.includes('"') || safe.includes("\n") || safe.includes("\r")) {
-    return `"${safe.replaceAll('"', '""')}"`
-  }
-
-  return safe
+  return `"${safe.replaceAll('"', '""')}"`
 }
 
 export function downloadCsv(filename: string, headers: string[], rows: (string | null | undefined)[][]) {
-  const headerLine = headers.map(escapeCsvField).join(",")
-  const dataLines = rows.map((row) => row.map(escapeCsvField).join(","))
-  const csv = [headerLine, ...dataLines].join("\n")
+  const csv = [headers, ...rows].map((row) => row.map(csvCell).join(",")).join("\n")
 
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
   const url = URL.createObjectURL(blob)

@@ -2101,7 +2101,8 @@ snapshot: status changes during export may change which rows match, and new rows
 above a visited cursor require a fresh listing. A failed page produces an error
 and no partial CSV. CSV timestamps remain UTC. CSV output has fixed columns and
 does not include `withdrawal_pending`; use the list or detail response for that
-state.
+state. In every dashboard CSV each cell is in quotes, and text that a spreadsheet
+could take for a formula has a `'` in front of it.
 
 **Response:**
 
@@ -7239,7 +7240,8 @@ Authorization: Bearer <token>
 
 Which of your own addresses sent attacks, usually because a device was infected,
 so that you can tell the customer. prefixd makes no rule for these reports and
-contacts nobody. Only [outgoing reports](#outgoing-reports) that pass the
+contacts nobody. The dashboard shows the list under **History > Outgoing attacks**
+([guide](../how-to/outgoing-attacks.md)). Only [outgoing reports](#outgoing-reports) that pass the
 one-tenth test count, also those stored during a pause.
 
 `start` (inclusive) and `end` (exclusive) are RFC3339 timestamps. `end` defaults

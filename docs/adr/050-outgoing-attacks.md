@@ -1,7 +1,7 @@
 # ADR 050: Record which customer address sent an attack
 
-**Accepted, 2026-12-25.** The record and the endpoint that lists it are built. The
-dashboard page is planned.
+**Accepted, 2026-12-25.** The record, the endpoint that lists it and the dashboard
+page are built.
 
 ## Context
 
@@ -41,6 +41,10 @@ the documented cleanup deletes all of it after seven days.
   events for 7. They are addresses of customers, so an operator may choose less.
 - **Nothing from the past.** Attacks reported before the upgrade are not in the
   list: migration 042 fills no old rows, and the cleanup deletes them after 7 days.
+
+- **The text and the CSV are about one address.** The dashboard makes both from one
+  entry, without its customer, detectors and POPs, so nothing about others can get
+  into what an operator passes on. A partial list gives neither.
 
 prefixd makes no rule against outgoing attacks and contacts no customer.
 
