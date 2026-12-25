@@ -84,16 +84,17 @@ function around({ prefixes, lengths }: Ownership, { ipv6, bits, length }: Networ
 export function ownerOf(ownership: Ownership, asked: Network): Owner {
   const network = withoutMapping(asked)
   const listed = around(ownership, network)
+  const closestFirst = listed.toSorted((a, b) => b.network.length - a.network.length || a.place - b.place)
 
   if (network.length === widthOf(network)) {
     const own = ownership.assets.get(keyOf(network.ipv6, network.bits, network.length))
-    const customer = own?.customer ?? listed[0]?.customer
+    const customer = own?.customer ?? closestFirst[0]?.customer
 
     if (!customer) return { kind: "none" }
 
     return {
       kind: "one", customer, service: own?.service ?? null, asset: own?.asset ?? null,
-      prefix: listed.find((entry) => entry.customer === customer)?.text ?? null,
+      prefix: closestFirst.find((entry) => entry.customer === customer)?.text ?? null,
       others: unique(listed.map((entry) => entry.customer)).filter((other) => other !== customer),
     }
   }

@@ -420,6 +420,174 @@ async fn a_thousand_endings_leave_room_for_other_alerts() {
     }
 }
 
+fn owner(id: &str, prefix: &str) -> crate::config::Customer {
+    crate::config::Customer {
+        customer_id: id.into(),
+        name: id.into(),
+        prefixes: vec![prefix.into()],
+        services: vec![],
+    }
+}
+
+fn endings_here(alerts: &[Alert]) -> Vec<&Alert> {
+    alerts
+        .iter()
+        .filter(|alert| alert.event_type == AlertEventType::AttackEnding)
+        .collect()
+}
+
+fn unprotected_here(alerts: &[Alert]) -> Vec<&Alert> {
+    alerts
+        .iter()
+        .filter(|alert| alert.event_type == AlertEventType::AttackUnprotected)
+        .collect()
+}
+
+pub(super) async fn a_host_owner_change_warns_before_stop_and_recovers_under_the_new_owner(db: Db) {
+    let w = World::new(&db, alerting);
+    *w.state.inventory.write().await = Inventory::new(vec![owner("owner-a", "203.0.113.0/24")]);
+    let victim = "203.0.113.200";
+    let (status, answer) = w.event(ban_for("once", victim)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let before = w.rules().await;
+    assert_eq!(before.len(), 1);
+    let original_id = before[0].mitigation_id;
+    assert_eq!(before[0].customer_id.as_deref(), Some("owner-a"));
+    assert_eq!(w.speaker.inner.announced_count().await, 1);
+    assert_eq!(w.speaker.flowspec_adds.load(SeqCst), 1);
+
+    // A more specific customer now owns the host.
+    *w.state.inventory.write().await = Inventory::new(vec![
+        owner("owner-a", "203.0.113.0/24"),
+        owner("owner-b", "203.0.113.128/25"),
+    ]);
+    crate::scheduler::ReconciliationLoop::new(
+        w.state.repo.clone(),
+        w.state.announcer.clone(),
+        30,
+        w.state.is_dry_run(),
+        w.state.fence.clone(),
+    )
+    .with_app_state(w.state.clone())
+    .sync_announcements()
+    .await
+    .unwrap();
+    assert_eq!(w.rules().await, before);
+    assert_eq!(w.speaker.flowspec_adds.load(SeqCst), 1);
+    let mut window = AttackWindow::default();
+    w.pass(&mut window).await;
+    assert!(w.attack_alerts().await.is_empty());
+    assert_eq!(w.rules().await, before);
+    assert_eq!(w.speaker.flowspec_adds.load(SeqCst), 1);
+    assert_eq!(w.speaker.inner.announced_count().await, 1);
+
+    w.advance(60);
+    assert_eq!(
+        crate::scheduler::renewal::renew_due(&w.state, &w.turn())
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(w.rules().await, before);
+    assert_eq!(w.speaker.flowspec_adds.load(SeqCst), 1);
+    w.pass(&mut window).await;
+    let alerts = w.attack_alerts().await;
+    let warnings = endings_here(&alerts);
+    assert_eq!(warnings.len(), 1, "{alerts:?}");
+    assert!(
+        warnings[0].message.contains(
+            "Current policy no longer selects this rule. Check the playbook and inventory."
+        ),
+        "{}",
+        warnings[0].message
+    );
+    assert!(
+        warnings[0]
+            .message
+            .contains(&format!("Review rule {original_id}")),
+        "{}",
+        warnings[0].message
+    );
+    assert!(unprotected_here(&alerts).is_empty(), "{alerts:?}");
+    let event_id = w.attack("once").await.unwrap().event_id;
+    let (status, detail) = w
+        .call("GET", &format!("/v1/events/{event_id}"), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["attack"]["rules"][0]["renewal_blocked_reason"],
+        "policy_changed"
+    );
+
+    // The rule reaches its deadline; the open attack still has no rule.
+    w.advance(60);
+    w.sweep().await;
+    assert!(w.rules().await.iter().all(|rule| !rule.is_active()));
+    w.pass(&mut window).await;
+    let alerts = w.attack_alerts().await;
+    let open = unprotected_here(&alerts);
+    assert_eq!(open.len(), 1, "{alerts:?}");
+    assert!(open[0].message.contains(victim), "{}", open[0].message);
+    let attack = w.attack("once").await.unwrap();
+    assert_eq!(attack.ended_by, None);
+    assert_eq!(attack.rules_live, 0);
+
+    // The next report protects the host under the new owner.
+    let (status, answer) = w.event(ban_for("again", victim)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let rules = w.rules().await;
+    let active: Vec<_> = rules.iter().filter(|rule| rule.is_active()).collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].customer_id.as_deref(), Some("owner-b"));
+    assert_ne!(active[0].mitigation_id, original_id);
+    assert_eq!(w.speaker.inner.announced_count().await, 1);
+    assert_eq!(w.speaker.flowspec_adds.load(SeqCst), 2);
+}
+
+pub(super) async fn a_host_owner_change_keeps_unban_and_withdrawal_working(db: Db) {
+    let w = World::new(&db, |_| {});
+    *w.state.inventory.write().await = Inventory::new(vec![owner("owner-a", "203.0.113.0/24")]);
+    let (status, answer) = w.event(ban_for("unban-me", "203.0.113.200")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let (status, answer) = w.event(ban_for("withdraw-me", "203.0.113.201")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let rules = w.rules().await;
+    assert_eq!(rules.len(), 2);
+    assert!(
+        rules
+            .iter()
+            .all(|rule| rule.customer_id.as_deref() == Some("owner-a"))
+    );
+    assert_eq!(w.speaker.flowspec_adds.load(SeqCst), 2);
+
+    *w.state.inventory.write().await = Inventory::new(vec![
+        owner("owner-a", "203.0.113.0/24"),
+        owner("owner-b", "203.0.113.128/25"),
+    ]);
+    let mut end = report("unban-me", "unban");
+    end["victim_ip"] = json!("203.0.113.200");
+    let (status, answer) = w.event(end).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    let rules = w.rules().await;
+    let unbanned = rules
+        .iter()
+        .find(|rule| rule.victim_ip == "203.0.113.200")
+        .unwrap();
+    assert!(!unbanned.is_active());
+    let target = rules
+        .iter()
+        .find(|rule| rule.victim_ip == "203.0.113.201" && rule.is_active())
+        .expect("one active rule");
+    assert_eq!(target.customer_id.as_deref(), Some("owner-a"));
+    let path = format!("/v1/mitigations/{}/withdraw", target.mitigation_id);
+    let (status, answer) = w
+        .call("POST", &path, json!({"reason": "owner changed"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(w.rules().await.iter().all(|rule| !rule.is_active()));
+    assert_eq!(w.speaker.flowspec_adds.load(SeqCst), 2);
+}
+
 #[tokio::test]
 async fn observe_trials_warn_for_no_rule() {
     let _metrics = crate::observability::metrics::METRICS_TEST_LOCK
