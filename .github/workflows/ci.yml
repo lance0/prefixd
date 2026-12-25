@@ -63,22 +63,25 @@ jobs:
       - run: just check-leases
 
   # The two feature sets build different artifacts, so each runs in parallel
-  # with its own cache. Main pushes also run the all-features suite natively on
-  # arm64; pull requests stay amd64 only.
+  # with its own cache, split into library and binary tests (unit) and
+  # integration targets. The Lint job checks that no target is left out. Main
+  # pushes also run the all-features suite natively on arm64; pull requests stay
+  # amd64 only.
   test-suite:
-    name: Test (${{ matrix.suite.name }}, ${{ matrix.arch }})
+    name: Test (${{ matrix.suite.name }}, ${{ matrix.part }}, ${{ matrix.arch }})
     timeout-minutes: 45
     needs: scope
     if: ${{ always() && !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.docs_only != 'true') }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     strategy:
-      # Each feature set reports on its own; one failure must not hide the other.
+      # Every part reports on its own; one failure must not hide the others.
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(github.event_name == 'push' && '["amd64","arm64"]' || '["amd64"]') }}
         suite:
           - { name: GoBGP only, step: Test GoBGP fallback, recipe: test-gobgp, postgres: 16 }
           - { name: all features, step: Test all backend features, recipe: test-all, postgres: 18 }
+        part: [unit, integration]
         exclude:
           - arch: arm64
             suite: { recipe: test-gobgp }
@@ -101,23 +104,24 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Both parts build the same dependencies, so one of them saves.
           key: ${{ matrix.suite.recipe }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part == 'integration' }}
 
       - name: ${{ matrix.suite.step }} (PostgreSQL ${{ matrix.suite.postgres }})
         env:
           PREFIXD_TEST_POSTGRES_TAG: ${{ matrix.suite.postgres }}-alpine
-        run: just ${{ matrix.suite.recipe }}
+        run: just ${{ matrix.suite.recipe }}-${{ matrix.part }}
 
       - name: Install cosign for recorded release checks
-        if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
+        if: matrix.suite.recipe == 'test-all' && matrix.part == 'unit' && matrix.arch == 'amd64'
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
 
       # Fail if a rename leaves a filter matching nothing.
       - name: Verify recorded release, trust failures and report privacy
-        if: matrix.suite.recipe == 'test-all' && matrix.arch == 'amd64'
+        if: matrix.suite.recipe == 'test-all' && matrix.part == 'unit' && matrix.arch == 'amd64'
         run: |
           set -o pipefail
           cargo test --locked --all-features --bin prefixdctl --test integration_update_verify -- --ignored \
@@ -266,6 +270,9 @@ jobs:
 
       - name: Check formatting
         run: just fmt
+
+      - name: Check that the test parts cover every target
+        run: just test-parts
 
       - name: Check pinned rustbgpd proto
         run: just proto

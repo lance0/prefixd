@@ -96,6 +96,26 @@ test-gobgp:
 test-all:
     cargo test --locked --all-features
 
+# CI runs each feature set in two parallel parts, split where the measured run
+# time is about even. `just test-parts` checks that together they run every target.
+test-gobgp-unit:
+    cargo test --locked --no-default-features --features test-utils --lib --bins
+
+test-gobgp-integration:
+    cargo test --locked --no-default-features --features test-utils --test '*'
+    cargo test --locked --no-default-features --features test-utils --doc
+
+test-all-unit:
+    cargo test --locked --all-features --lib --bins
+
+test-all-integration:
+    cargo test --locked --all-features --test '*'
+    cargo test --locked --all-features --doc
+
+# Check that the CI test parts cover every target cargo knows exactly once.
+test-parts:
+    scripts/check-test-parts.py
+
 # Exclude the PostgreSQL row fixture here; full test recipes still run it.
 # Focused library and CLI tests for the optional push hook; no Docker fixtures.
 test-fast:
