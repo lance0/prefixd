@@ -73,10 +73,11 @@ alerting:
       replacement: '$1'
 ```
 
-A label that an attack rule already sets stays as it is. For an IPv6 `instance`, set `victim_ip` explicitly in the rule. Move the route
-off `severity` to an operator-owned label, and on that route
-group by `victim_ip` and `vector` with short `group_wait` and `group_interval`; the defaults can hold a second
-victim's alert back for up to five minutes.
+A label that an attack rule already sets stays as it is. For an IPv6
+`instance`, set `victim_ip` explicitly in the rule. Move the route off
+`severity` to an operator-owned label. On that route, group by `victim_ip` and
+`vector` with a short `group_wait` and `group_interval`; the defaults can hold a
+second victim's alert back for up to five minutes.
 
 A resolved alert that lacks `labels.victim_ip` or `labels.vector` reads the
 missing values from its stored firing, found by `fingerprint` and `startsAt`.
