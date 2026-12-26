@@ -2772,27 +2772,56 @@ providers. prefixd does not confirm the drop. Everything about a manual blackhol
 ```
 
 The answer, the [mitigation detail](#get-mitigation) and the created message of the
-WebSocket list every configured provider, as long as the rule is live and belongs to
-this controller's POP. Other answers list only the selected ones, and the field is
+WebSocket have a line for every configured provider, as long as the rule is live and
+belongs to this controller's POP. The [withdraw](#withdraw-mitigation) answer lists only
+the selected ones, with the `warning` of the end. The [list](#list-mitigations) and the
+[IP history](#ip-history) list the selected ones without `state` and `warning`. The
+answers of [bulk withdraw](#bulk-withdraw-mitigations) and the
+[safelist](#add-to-safelist) have only IDs: read the detail for the warning. The field is
 absent for a local blackhole:
 
 ```json
 {
   "upstreams": [
-    { "name": "transit-a", "selected": true },
-    { "name": "transit-b", "selected": true },
-    { "name": "transit-c", "selected": false }
+    { "name": "transit-a", "selected": true, "state": "sent_to_edge_router",
+      "warning": "Drop not confirmed." },
+    { "name": "transit-b", "selected": true, "state": "waiting_for_session" },
+    { "name": "transit-c", "selected": false, "state": "not_selected",
+      "warning": "The attack can still fill this link." }
   ]
 }
 ```
 
-`selected` is the saved request, not proof that a router or a provider got the
-route. Compare the names with your request. The markers of the providers are
-internal: no answer shows them, also not `blackhole.large_communities`.
+| `state` | Meaning |
+| --- | --- |
+| `sent_to_edge_router` | In the last reconciliation pass the speaker held exactly the saved route, and every edge router of the provider was Established and committed |
+| `waiting_for_session` | The speaker held the route and at least one edge router of the provider was not Established. Nothing else was wrong |
+| `unknown` | Everything else. `warning` gives the reason: not checked since the last change of the rule, a controller in standby, a failed check, a missing or different route, an edge router that was not sent the route, is no peer or shares its link-local address with another peer, or a changed provider |
+| `not_selected` | The request left this provider out |
+
+`unknown` wins over `waiting_for_session`, which wins over `sent_to_edge_router`. A new
+rule is `unknown` until the next pass has checked it. A route that a pass had to add
+again is `unknown` until the pass after it. A standby controller checks nothing, so there
+it is always `unknown`. `state` is absent for a dry-run rule, for a rule of another POP and
+after the end. No state proves that a router installed the route, or that a provider got it
+or drops anything; see
+[what each line means](../how-to/transit-blackhole.md#what-each-line-means).
+
+`warning` also says when the address is no longer in inventory or in the provider's
+`prefixes`; the rule stays until its end. After the end, it names each edge router that
+was not connected at that moment and may still have the route, or says that prefixd
+could not check them. It always says so for an enforced rule that ended while prefixd ran
+in dry-run mode. No warning is no proof that the route is gone: a broken connection
+can look connected for one [hold time](../how-to/transit-blackhole.md#after-it-ended). The text can change; use `state` in programs.
+
+`selected` is the saved request. Compare the names with your request. The markers of the
+providers are internal: no answer shows them, also not `blackhole.large_communities`.
 
 Only an operator's withdrawal, the safelist or its end stops such a blackhole. A
 detector ban on it is [`covered`](#event-outcomes) and changes neither its end nor
-anything else; a detector unban answers [`rule_kept`](#event-outcomes).
+anything else. This applies to a ban whose playbook asks for a blackhole of this address.
+A playbook step that drops or limits a port still makes its own FlowSpec rule next to the
+blackhole. A detector unban answers [`rule_kept`](#event-outcomes).
 
 `blackhole` is present only on blackholes, in every mitigation response and
 WebSocket message. It is the next hop and communities frozen at admission, not
@@ -5350,6 +5379,7 @@ credentials or URLs. Stable codes:
 | `blackhole_export_historical` | Blackhole export evidence is historical or stale because a listed peer left Established after it was read. |
 | `blackhole_export_error` | A blackhole export read failed or was incomplete; see `speaker.blackhole_exports.errors`. |
 | `blackhole_export_unexported` | An active blackhole is committed to no Established peer; see `speaker.blackhole_exports.unexported`. |
+| `upstream_blackhole_not_sent` | A live blackhole with [transit providers](#blackhole-at-transit-providers) was not `sent_to_edge_router` for every selected provider in the last pass, or that pass could not read it; see `upstreams` in the mitigation detail. A rule that no pass has seen yet does not count. The reason is as of the last pass, so it can stay for one reconciliation interval after the rule ended. |
 | `flowspec_export_historical` | FlowSpec export evidence is historical or stale because a listed peer left Established after it was read. |
 | `flowspec_export_error` | A FlowSpec export read failed or was incomplete; see `speaker.flowspec_exports.errors`. |
 | `flowspec_export_no_local_route` | The speaker holds no local FlowSpec route for an active rule; see `speaker.flowspec_exports.no_local_route`. |

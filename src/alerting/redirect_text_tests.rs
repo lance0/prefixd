@@ -543,7 +543,7 @@ fn longest_alerts() -> Vec<(AlertEventType, Alert)> {
                 vector: long.clone(),
                 action: crate::domain::ActionType::Police,
                 stop: now,
-                closes_at: now,
+                closes_at: Some(now),
                 blocked: Some(Paused),
                 lifetime_capped: false,
             }],

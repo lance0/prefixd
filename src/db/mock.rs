@@ -3416,6 +3416,7 @@ impl RepositoryTrait for MockRepository {
     async fn finish_withdrawal(
         &self,
         request: &WithdrawalRequest,
+        unreached: &[crate::domain::UnreachedRouter],
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<Option<Mitigation>> {
         let mut mitigations = self.mitigations.lock().unwrap();
@@ -3447,6 +3448,11 @@ impl RepositoryTrait for MockRepository {
             mitigation.expire();
         } else {
             mitigation.withdraw(Some(pending.reason.clone()));
+        }
+        if let Some(upstreams) = &mut mitigation.upstreams
+            && !unreached.is_empty()
+        {
+            upstreams.withdrawn_not_established = unreached.to_vec();
         }
         audit.push(pending.audit_entry(mitigation));
         pending.completed_at = Some(Timestamp::now());
@@ -4301,6 +4307,28 @@ impl RepositoryTrait for MockRepository {
                 m.is_active()
                     && m.expires_at <= now
                     && pop.is_none_or(|pop| m.pop == pop)
+                    && !withdrawals
+                        .iter()
+                        .any(|r| r.mitigation_id == m.mitigation_id && r.completed_at.is_none())
+            })
+            .cloned()
+            .collect())
+    }
+
+    async fn ending_upstream_blackholes(
+        &self,
+        pop: &str,
+        until: jiff::Timestamp,
+    ) -> Result<Vec<Mitigation>> {
+        let mitigations = self.mitigations.lock().unwrap();
+        let withdrawals = self.withdrawals.lock().unwrap();
+        Ok(mitigations
+            .iter()
+            .filter(|m| {
+                m.is_active()
+                    && m.upstreams.is_some()
+                    && m.expires_at <= until
+                    && m.pop == pop
                     && !withdrawals
                         .iter()
                         .any(|r| r.mitigation_id == m.mitigation_id && r.completed_at.is_none())
@@ -5536,7 +5564,7 @@ mod unban_plan_tests {
         );
         // The pending request still completes under its stored version token.
         let completed = repo
-            .finish_withdrawal(&commit.requests[0], None)
+            .finish_withdrawal(&commit.requests[0], &[], None)
             .await
             .unwrap()
             .expect("pending intent must still complete");

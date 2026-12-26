@@ -173,7 +173,7 @@ async fn every_read_and_write_keeps_the_providers() {
         WithdrawalRequest::new(&row, false, "operator", "alice", "over".into(), false).unwrap();
     let request = repo.begin_withdrawal(&request, None).await.unwrap();
     let ended = repo
-        .finish_withdrawal(&request, None)
+        .finish_withdrawal(&request, &[], None)
         .await
         .unwrap()
         .unwrap();

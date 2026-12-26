@@ -109,8 +109,8 @@ complete and is not kept current, so check the vendor's page:
 
 We publish configuration to paste only for a router we have tested:
 
-- **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([recipe receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end with prefixd](qualification/junos-end-to-end-2026-12-20.md)). Hardware is unproven. The [Juniper guide](../how-to/juniper.md) has the steps around it. The [Junos upstream-blackhole recipe](#juniper-junos--guarded-upstream-blackhole-recipe) was tested on a virtual router running Junos 25.4R1.12 with rustbgpd 0.90.1 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-junos-2026-12-25.md)); **prefixd cannot send marked routes yet**.
-- **[FRR](#frr--guarded-upstream-blackhole-recipe):** the marked upstream-blackhole recipe for FRR 10.7.1, tested with rustbgpd 0.90.0, 0.90.1 and 0.90.2 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)). **prefixd cannot send marked routes yet**; this is not an installable prefixd feature.
+- **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([recipe receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end with prefixd](qualification/junos-end-to-end-2026-12-20.md)). Hardware is unproven. The [Juniper guide](../how-to/juniper.md) has the steps around it. The [Junos upstream-blackhole recipe](#juniper-junos--guarded-upstream-blackhole-recipe) was tested on a virtual router running Junos 25.4R1.12 with rustbgpd 0.90.1 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-junos-2026-12-25.md)). [Blackhole at transit providers](../how-to/transit-blackhole.md) has the steps around it.
+- **[FRR](#frr--guarded-upstream-blackhole-recipe):** the marked upstream-blackhole recipe for FRR 10.7.1, tested with rustbgpd 0.90.0, 0.90.1 and 0.90.2 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)). [Blackhole at transit providers](../how-to/transit-blackhole.md) has the steps around it.
 - **[Cisco IOS XR](#cisco-ios-xr--import-checklist-no-tested-recipe)** and **[Arista EOS](#arista-eos--import-checklist-no-tested-recipe):** a checklist only, not tested.
 - **[Nokia SR OS](#nokia-sr-os--no-recipe-provided-untestable):** no recipe.
 
@@ -376,9 +376,9 @@ show route advertising-protocol bgp 198.51.100.50
 | Evidence | [Marked upstream-blackhole recipe receipt](qualification/upstream-blackhole-junos-2026-12-25.md), 2026-12-25. Control plane and router RIB/FIB on a virtual router only; no forwarded packets, MX hardware, or real provider acceptance or discard |
 | Reference docs | [Routing policy chains](https://networkingdocs.hpe.com/documentation/us/en/software/junos/routing-policy/topics/concept/policy-routing-policies-chain-evaluation-method.html), [`community` policy options](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/statement/community-edit-policy-options.html), [`insert`](https://networkingdocs.hpe.com/documentation/us/en/software/junos/cli-reference/topics/ref/command/insert.html), [BGP policy hierarchy](https://networkingdocs.hpe.com/documentation/us/en/software/junos/bgp/topics/topic-map/basic-routing-policies.html) |
 
-> **prefixd cannot send marked routes yet.** The ADR 029 upstream slice has no
-> configuration, admission or TTL worker; the receipt injected routes directly
-> at rustbgpd.
+> **The receipt did not use prefixd.** It injected the marked routes directly at
+> rustbgpd. See [blackhole at transit providers](../how-to/transit-blackhole.md) for the
+> whole setup with its practice test.
 
 One route per victim carries `65535:666`, standard communities and one
 large-community marker per chosen provider. The edge discards it locally and
@@ -594,10 +594,12 @@ Read-back: **+13 lines** (**74 total**). Check `show bgp neighbor <ibgp-peer> | 
 lists `[ PREFIXD-RTBH-IBGP-OUT PREFIXD-RTBH-GUARD-OUT OPERATOR-IBGP-OUT ]` and
 no border advertises marked routes to unselected eBGP peers, then `commit`.
 
-Step 4 (`blackhole.upstreams` in prefixd) is not implemented yet; when it
-lands, raise provider prefix limits above normal routes plus
-`blackhole.max_active_per_pop` and disable Graceful Restart and LLGR where
-allowed.
+**Step 4 — Add the providers to prefixd.** First raise the provider prefix limits
+above normal routes plus `blackhole.max_active_per_pop`, and
+[decide about Graceful Restart](../how-to/transit-blackhole.md#graceful-restart-on-or-off);
+keep LLGR off on this path. Then add
+[`blackhole.upstreams`](configuration.md#transit-providers) and run the
+[practice test](../how-to/transit-blackhole.md#practice-test).
 
 **Rollback, in reverse order.** Withdraw every marked route at its source and
 confirm none remain on the edge, borders or providers, then paste and commit one
@@ -719,10 +721,10 @@ Send us a dated receipt from your router and we will add a tested recipe; see
 | Evidence | [Marked upstream-blackhole recipe receipt](qualification/upstream-blackhole-frr-2026-12-25.md), 2026-12-25. Control-plane, zebra RIB and kernel FIB only; no packet forwarding, provider acceptance or provider discard result |
 | Exact lab files | [`lab/interop/configs/rtbh/`](../../lab/interop/configs/rtbh/) and [`lab/interop/rtbh_frr.py`](../../lab/interop/rtbh_frr.py); `just interop-frr-rtbh` |
 
-> **prefixd cannot send marked routes yet.** The ADR 029 upstream slice has no
-> configuration, admission or TTL worker; the receipt injected routes directly
-> at rustbgpd with `rbgp`. Do not install this recipe expecting a working prefixd
-> feature. It defines the router side for the later implementation; see also the
+> **The receipt did not use prefixd.** It injected the marked routes directly at
+> rustbgpd with `rbgp`. See
+> [blackhole at transit providers](../how-to/transit-blackhole.md) for the whole setup
+> with its practice test, and the
 > [Junos upstream-blackhole recipe](#juniper-junos--guarded-upstream-blackhole-recipe).
 
 One route per victim carries `65535:666`, the standard communities and one
@@ -832,19 +834,23 @@ check any of it.
    blackhole term, remove `65535:666` with `set community none`, and set the
    static discard next hop. Check the edge table has no `no-export`, zebra and
    the kernel show a blackhole route, and no unselected peer receives it.
-4. **Add `blackhole.upstreams` in prefixd.** Not implemented yet, so there is no
-   step 4 to install now. When it lands, verify provider session prefix limits
-   exceed normal announcements plus `blackhole.max_active_per_pop`, and turn
-   Graceful Restart and LLGR off where allowed. Provider acceptance, discard
-   and stale retention are not proven by this recipe or by prefixd.
+4. **Add [`blackhole.upstreams`](configuration.md#transit-providers) in prefixd.**
+   First verify that provider session prefix limits exceed normal announcements plus
+   `blackhole.max_active_per_pop`, and
+   [decide about Graceful Restart](../how-to/transit-blackhole.md#graceful-restart-on-or-off);
+   keep LLGR off on this path. Then run the
+   [practice test](../how-to/transit-blackhole.md#practice-test): provider acceptance,
+   discard and stale retention are not proven by this recipe or by prefixd. A
+   [lab with prefixd](qualification/upstream-blackhole-controller-frr-2026-12-25.md)
+   measured how long FRR routers keep a route.
 
 **To add a provider later,** add its marker to `MARKERS` on every other border
 router first and on the edge last (the lab did not run this order). The edge uses the same list to accept marked
 routes from the speaker, so an edge that knows the new marker too early can send
 such a route to a border router that does not refuse it yet.
 
-**Rollback, in reverse order.** prefixd config is not available yet; remove
-router steps only after no marked route exists.
+**Rollback, in reverse order.** Remove the provider from `blackhole.upstreams`
+last-added first, and router steps only after no marked route exists.
 
 1. Withdraw every marked route at its source; verify the edge, every border
    router and every provider Adj-RIB-Out has none.
@@ -964,7 +970,7 @@ The [upstream-blackhole recipe receipt](qualification/upstream-blackhole-frr-202
 qualifies the [guarded FRR upstream recipe](#frr--guarded-upstream-blackhole-recipe)
 with routes injected directly at rustbgpd 0.90.0, 0.90.1 and 0.90.2. It covers IPv4 and
 IPv6 over IPv4 transport, provider marker isolation, an iBGP second border,
-withdrawal and a simulated expiry; prefixd cannot send marked routes yet.
+withdrawal and a simulated expiry. It did not use prefixd.
 
 Amplification rules ([ADR 028](../adr/028-amplification-matches.md)) have a
 separate [FRR amplification receipt](qualification/amplification-frr-2026-10-19.md):

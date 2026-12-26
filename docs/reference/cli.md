@@ -844,6 +844,10 @@ report export evidence)` for an active non-dry-run rule; dry-run and terminal
 rows omit the line. A null field prints `Export:         unavailable (the
 controller sent no export evidence)`.
 
+For a blackhole with [transit providers](../how-to/transit-blackhole.md), `get` prints a
+`Providers:` line for each provider, with the state and its text, and `withdraw` prints
+the edge routers that may still have the route. `-f json` keeps `upstreams` as sent.
+
 ```bash
 prefixdctl mitigations get <id>
 

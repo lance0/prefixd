@@ -857,6 +857,9 @@ struct MitigationResponse {
     /// Present only for a blackhole, which drops all traffic to the victim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blackhole: Option<BlackholeRoute>,
+    /// Transit providers of a blackhole, kept as sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    upstreams: Vec<serde_json::Value>,
     /// Absent when the controller did not read the withdrawal ledger,
     /// `null` when the ledger was read and nothing is pending, or the durable
     /// withdrawal that is still pending completion.
@@ -2930,6 +2933,9 @@ async fn cmd_mitigations(
                             println!("Large comms:    {}", route.large_communities.join(" "));
                         }
                     }
+                    for line in upstream_lines(&m.upstreams) {
+                        println!("{line}");
+                    }
                     println!(
                         "Customer:       {}",
                         human_text(m.customer_id.as_deref().unwrap_or("N/A"))
@@ -2994,6 +3000,39 @@ async fn cmd_mitigations(
     }
 
     Ok(())
+}
+
+/// One line per transit provider of a blackhole, in the words of ADR 029. None
+/// says that a provider got the route or discards the traffic.
+fn upstream_lines(upstreams: &[serde_json::Value]) -> Vec<String> {
+    let mut lines: Vec<_> = (upstreams.iter())
+        .map(|line| {
+            let state = match (line["state"].as_str(), line["selected"].as_bool()) {
+                (Some("sent_to_edge_router"), _) => "sent to edge router",
+                (Some("waiting_for_session"), _) => "waiting for session",
+                (Some("not_selected"), _) | (None, Some(false)) => "not selected",
+                (Some(other), _) => other,
+                (None, _) => "selected",
+            };
+            let warning = line["warning"]
+                .as_str()
+                .map_or_else(String::new, |warning| format!(". {warning}"));
+            let name = line["name"].as_str().unwrap_or("?");
+            human_text(&format!("{name}: {state}{warning}"))
+        })
+        .collect();
+    if upstreams.iter().any(|line| line["state"].is_string()) {
+        lines.push(
+            "This address is offline for its users too. Less traffic in your detector does not \
+             prove that the attack has ended."
+                .into(),
+        );
+    }
+    for (index, line) in lines.iter_mut().enumerate() {
+        let label = if index == 0 { "Providers:" } else { "" };
+        *line = format!("{label:<16}{line}");
+    }
+    lines
 }
 
 /// Table lines for one mitigation. Detector and operator text is escaped.
@@ -3117,6 +3156,10 @@ async fn cmd_withdraw_mitigation(
                     }
                     OutputFormat::Table => {
                         println!("Withdrawn mitigation {}", human_text(id));
+                        let upstreams = answer["upstreams"].as_array();
+                        for line in upstream_lines(upstreams.map_or(&[], Vec::as_slice)) {
+                            println!("{line}");
+                        }
                     }
                 }
                 return Ok(());
@@ -4603,6 +4646,36 @@ mod tests {
                 .unwrap()["192.0.2.1"],
             "operator_disabled"
         );
+    }
+
+    #[test]
+    fn provider_lines_use_the_exact_words() {
+        let text =
+            |upstreams: serde_json::Value| upstream_lines(upstreams.as_array().unwrap()).join("\n");
+        assert_eq!(
+            text(serde_json::json!([
+                {"name": "a", "selected": true, "state": "sent_to_edge_router", "warning": "Drop not confirmed."},
+                {"name": "b", "selected": true, "state": "waiting_for_session"},
+                {"name": "c", "selected": true, "state": "unknown", "warning": "Not checked yet."},
+                {"name": "d", "selected": false, "state": "not_selected", "warning": "The attack can still fill this link."},
+                {"name": "e", "selected": true, "state": "later\u{1b}"},
+            ])),
+            "Providers:      a: sent to edge router. Drop not confirmed.
+                b: waiting for session
+                c: unknown. Not checked yet.
+                d: not selected. The attack can still fill this link.
+                e: later\\u{1b}
+                This address is offline for its users too. Less traffic in your detector does not prove that the attack has ended."
+        );
+        // A simulation or an ended rule says nothing about delivery.
+        assert_eq!(
+            text(serde_json::json!([
+                {"name": "a", "selected": true, "warning": "withdrawn here."},
+                {"name": "b", "selected": false},
+            ])),
+            "Providers:      a: selected. withdrawn here.\n                b: not selected"
+        );
+        assert!(upstream_lines(&[]).is_empty());
     }
 
     fn mitigation_with_export(export: Option<serde_json::Value>) -> MitigationResponse {

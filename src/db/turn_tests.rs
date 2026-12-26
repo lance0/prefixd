@@ -671,7 +671,10 @@ async fn no_wait_before_commit_outlives_its_limit() {
         let started = tokio::time::Instant::now();
         let outcome = match write {
             "begin withdrawal" => starved.begin_withdrawal(&request, None).await.map(|_| ()),
-            "finish withdrawal" => starved.finish_withdrawal(&request, None).await.map(|_| ()),
+            "finish withdrawal" => starved
+                .finish_withdrawal(&request, &[], None)
+                .await
+                .map(|_| ()),
             _ => prepared.write(&starved, write, None).await,
         };
         let waited = started.elapsed();
@@ -696,7 +699,7 @@ async fn no_wait_before_commit_outlives_its_limit() {
         .unwrap();
     let outcome = tokio::time::timeout(
         Duration::from_secs(8),
-        repo.finish_withdrawal(&request, None),
+        repo.finish_withdrawal(&request, &[], None),
     )
     .await
     .expect("the wait is bounded");
