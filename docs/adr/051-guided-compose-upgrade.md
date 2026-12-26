@@ -62,8 +62,10 @@ new file and a rename. Everything else must fit the new images as it is:
 
 - **Compose files.** `release/upgrades.json` says `images_only` or `files` for each source
   version. `files` is refused with the guide link. The rendered services that the command
-  touches or needs must match a known layout and the running containers. An own override
-  file, another database address or a published PostgreSQL port is refused.
+  replaces must match a known layout and the running containers. PostgreSQL and the speaker
+  keep running and may be older, as after an upgrade by the guide: only their version, their
+  data volume or socket and their network are checked. An own override file, another database
+  address or a published PostgreSQL port is refused.
 - **Images.** Environment, volumes, entrypoint, command and user must be equal in the old
   and new image, for controller and dashboard. A difference is refused.
 - **Configuration.** The new and the old `--check` pass on the files. The new one runs in the
@@ -126,12 +128,18 @@ latest time. Rules without a lease stay until a controller withdraws them.
 - **The speaker says what is true.** The command prints only an end time that it has just
   read from the speaker. A missing answer is an error, not "no rules".
 - With leased rules, `lease_seconds` must be at least 10. The old version renews every third
-  of it, so at least two thirds are left when it exits, and the handover may take 5 seconds.
+  of it, so normally two thirds are left when it exits, and the handover may take 5 seconds.
+  Right before the stop, the speaker must report at least half of it as left. The command
+  waits up to one lease for that and otherwise refuses. A speaker that fails its renewals
+  only during the stop is not covered.
 - A held rule past its own end is removed as soon as a controller works again, also by an old
   version that starts on the way back and then fails. That is its normal end, not a loss.
 - The command never shortens a lease, never renews for less than 5 or more than 3,600
   seconds (the rustbgpd limits) and never while a withdrawal is pending. If the latest time
-  is further away, a later renewal covers the rest.
+  is further away, a later renewal covers the rest. A renewal carries a duration, and the
+  speaker counts from when it handles it. So each request asks for 5 seconds, its own time
+  limit, less than what is left. One that the speaker handles even later can end later by
+  that delay.
 - **A controller that is not ready yet never shortens the lease it adopts.** It renews only
   when less than its own `lease_seconds` is left. So a new version that dies or hangs does
   not cut the hold. When it is ready, it renews to its own `lease_seconds`. From then on,
@@ -240,7 +248,7 @@ the state file stay. After `down`, `apply` and `back` first start PostgreSQL and
 | Checks, backup, rehearsal | Old version runs; scratch files may be left | Old runs | No change | `up -d` starts the old | `apply` cleans up |
 | Stop, hold, copy | Old images and data, stopped; rules end at the latest time, before the first renewal with the old lease | **Stays stopped** | Starts the old | `up -d` starts the old | `apply` or `up -d` |
 | Start, migration | New images, final copy; new version starting or failing | New starts | Starts the new | `up -d` starts the new | `apply` waits for it or goes back |
-| Going back, before the swap | Old images, new data; new version failing or stopped | New starts, or **stays stopped** | Old refuses newer data, no change | The same | `back` |
+| Going back, before the swap | Old images, new data; new version failing or stopped | New starts, or **stays stopped** | Old refuses newer data; if nothing was migrated yet, it starts with the current data | The same | `back`, not `up -d` |
 | Going back, after the swap | Old images and data, stopped or starting | Stopped or old runs | Starts the old | `up -d` starts the old | `back` or `up -d` |
 | Dashboard | New version runs | New runs | Replaces the dashboard | `up -d` starts the new | `apply` finishes |
 
