@@ -248,7 +248,7 @@ class UpstreamTests(unittest.TestCase):
         check_change_reply(reply(expires_at=before["expires_at"]), before, (A,), "same")
         for defect in (
             {"mitigation_id": "mid-2"},
-            {"created_at": "other"},
+            {"created_at": "2026-12-26T00:00:01Z"},
             {"status": "withdrawn"},
             {"announcement_outcome": "unconfirmed"},
             {"updated_at": before["updated_at"]},

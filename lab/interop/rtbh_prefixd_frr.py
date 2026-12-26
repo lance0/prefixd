@@ -103,7 +103,8 @@ def state_problems(row, providers):
 
 def check_change_reply(reply, before, providers, end):
     assert reply["mitigation_id"] == before["mitigation_id"], reply
-    assert reply["created_at"] == before["created_at"], reply
+    # A create answers in nanoseconds; PostgreSQL keeps microseconds.
+    assert parse_time(reply["created_at"]) == parse_time(before["created_at"]), (before, reply)
     assert reply["status"] == "active" and not reply.get("announcement_outcome"), reply
     assert parse_time(reply["updated_at"]) > parse_time(before["updated_at"]), (before, reply)
     if end == "later":
