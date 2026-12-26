@@ -293,6 +293,22 @@ async fn before_ready_a_lease_shortened_by_another_process_is_renewed_at_once() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_standby_checks_an_adopted_longer_lease_before_a_normal_one_would_end() {
+    let speaker = LostRenewal::new().inner;
+    let standby =
+        LeaseKeeper::new(OWNER.into(), 60).with_fence(Arc::new(ControllerFence::new(false)));
+    standby.recover(&speaker).await.unwrap();
+    standby.seed_from_active_rows(&[leased_rule(600)]);
+    // The active controller renews to its own duration and then exits.
+    assert!(speaker.renew_lease(OWNER, PAIR, 60).await.unwrap());
+    let mut wake = std::pin::pin!(standby.renew_requested.notified());
+    assert!(futures_util::poll!(&mut wake).is_pending());
+    advance(LEASE / 3).await;
+    standby.confirm_lapse(&speaker).await;
+    assert!(futures_util::poll!(&mut wake).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
 async fn before_ready_restart_skips_immediately_then_ready_wakes_renewal() {
     let speaker = Arc::new(LostRenewal::new().inner);
     let end = *speaker.deadline.lock().unwrap();

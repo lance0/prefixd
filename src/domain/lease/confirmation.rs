@@ -118,8 +118,14 @@ impl LeaseKeeper {
         if held.lost.is_some() {
             return Some(now);
         }
+        // An adopted lease is not renewed while it is long. Another process can
+        // shorten it to a normal one, so look before that one would end.
+        let wait = match held.adopted_until {
+            Some(_) => self.renew_interval(),
+            None => self.lease_duration(),
+        };
         held.live
-            .map(|sample| sample.deadline.min(sample.at + self.lease_duration()))
+            .map(|sample| sample.deadline.min(sample.at + wait))
     }
 
     /// One owner read, only when due. The owner and speaker binding are fixed
