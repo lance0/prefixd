@@ -146,7 +146,7 @@ function What({ entry }: { entry: Entry }) {
   return (
     <span className="flex items-center gap-2.5">
       <Icon aria-hidden="true" className={cn("size-4 shrink-0", !isRule(entry) && "text-muted-foreground")} />
-      <span className="truncate"><span className="font-medium">{isRule(entry) ? "Rule" : "Report"}</span> <span className="text-muted-foreground">{vectorName(isRule(entry) ? entry.mitigation.vector : entry.vector)}</span></span>
+      <span className="truncate"><span className="font-medium">{isRule(entry) ? "Rule" : "Report"}</span> <span className="text-muted-foreground">{isRule(entry) ? entry.attack : vectorName(entry.vector)}</span></span>
     </span>
   )
 }

@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
 import { Dialog } from "@/components/ui/dialog"
 import { FENCE_LOST_MESSAGE, STANDBY_MESSAGE, type Mitigation } from "@/lib/api"
+import { formatTimestamp } from "@/lib/format"
 import { deferred, failure, json, operatorResponse, renderApp, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
@@ -117,9 +118,11 @@ describe("operator lifetime extension", () => {
     fireEvent.click(confirm)
     await waitFor(() => expect(controller.calls("POST", "/v1/mitigations/rule-1/extend")).toHaveLength(1))
     expect(JSON.parse(controller.calls("POST", "/v1/mitigations/rule-1/extend")[0].body!)).toEqual({ ttl_seconds: 600, reason: "attack continues" })
-    response.resolve(json({ extended: true, previous_expires_at: mitigation.expires_at, mitigation: { ...mitigation, expires_at: new Date(now + 600000).toISOString() } }))
+    const extendedUntil = new Date(now + 600000).toISOString()
+    response.resolve(json({ extended: true, previous_expires_at: mitigation.expires_at, mitigation: { ...mitigation, expires_at: extendedUntil } }))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
     expect(refresh).toHaveBeenCalledOnce()
+    expect(await screen.findByText(`The rule was extended to ${formatTimestamp(extendedUntil)}`)).toBeVisible()
   })
 
   it("keeps the extension open on Escape and outside press until the request finishes", async () => {

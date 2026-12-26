@@ -150,13 +150,14 @@ export function Sidebar({ collapsed, onToggle, onShortcuts }: Omit<MenuProps, "o
     onToggle()
   }
 
+  // The width changes at once: labels show in the same frame that the sidebar fits them, never clipped during a transition.
   return (
     <aside
       aria-label="Menu"
       id="sidebar"
       onPointerDown={({ clientX, clientY }) => { pressed.current = { x: clientX, y: clientY } }}
       onClick={onClick}
-      className={cn("sticky top-0 flex h-dvh shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[width,border-color] duration-150 hover:not-has-[:is(a,button):hover]:border-foreground/30 max-md:hidden", collapsed ? "w-13 cursor-e-resize" : "w-58 cursor-w-resize")}
+      className={cn("sticky top-0 flex h-dvh shrink-0 flex-col border-r border-sidebar-border bg-sidebar transition-[border-color] duration-150 hover:not-has-[:is(a,button):hover]:border-foreground/30 max-md:hidden", collapsed ? "w-13 cursor-e-resize" : "w-58 cursor-w-resize")}
     >
       <MainMenu collapsed={collapsed} onShortcuts={onShortcuts} />
     </aside>

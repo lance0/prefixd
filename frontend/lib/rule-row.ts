@@ -47,6 +47,8 @@ export interface RuleRow {
   id: string
   /** What the rule is for, to show. A rule that matches only a source has no destination address. */
   address: string
+  /** Its kind of attack, or "Added by hand" for a rule a person added. */
+  attack: string
   mitigation: Mitigation
   state: RuleState
   tone: Tone
@@ -81,7 +83,7 @@ export function ruleRow(mitigation: Mitigation, state: RuleState, names: Names):
   const own = names.byAddress.get(mitigation.victim_ip)
 
   const row: RuleRow = {
-    id: mitigation.mitigation_id, address: ruleAddress(mitigation), mitigation, state, tone: toneOf(state), label: LABELS[state.id],
+    id: mitigation.mitigation_id, address: ruleAddress(mitigation), attack: ruleAttackWords(mitigation), mitigation, state, tone: toneOf(state), label: LABELS[state.id],
     customer: names.byId.get(mitigation.customer_id ?? "") ?? own?.customer ?? null,
     service: names.byId.get(`${mitigation.customer_id} ${mitigation.service_id}`) ?? own?.service ?? null,
     start: Date.parse(mitigation.created_at),
@@ -114,6 +116,21 @@ const VECTORS = new Map([
 export const VECTOR_OPTIONS = [{ value: "", label: "All attacks" }, ...Array.from(VECTORS, ([value, label]) => ({ value, label }))]
 
 export const vectorName = (vector: string) => VECTORS.get(vector) ?? vector.replaceAll("_", " ")
+
+type AddedBy = Pick<Mitigation, "vector" | "policy_decision" | "correlation" | "reason">
+
+/**
+ * A rule a person added by hand. Without a detector decision, a rule has no
+ * vector and every detector rule since the first release names its playbook in
+ * the reason; a detector rule without a decision keeps today's text. As
+ * `manual` in src/api/handlers/observe.rs. A withdrawal replaces the reason, so
+ * a detector rule is then known by its group of reports.
+ */
+export const addedByHand = ({ vector, policy_decision, correlation, reason }: AddedBy) =>
+  vector === "unknown" && !policy_decision && !correlation && !reason.includes("(playbook: ")
+
+/** What a rule is for: its kind of attack, or that a person added it. */
+export const ruleAttackWords = (rule: AddedBy) => addedByHand(rule) ? "Added by hand" : vectorName(rule.vector)
 
 const PROTOCOLS = new Map([[1, "ICMP"], [6, "TCP"], [17, "UDP"], [47, "GRE"], [50, "ESP"], [58, "ICMPv6"]])
 
