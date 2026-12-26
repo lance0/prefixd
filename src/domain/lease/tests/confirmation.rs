@@ -271,22 +271,25 @@ async fn before_ready_a_slow_read_does_not_let_the_lease_run_out() {
 
 #[tokio::test(start_paused = true)]
 async fn before_ready_a_lease_shortened_by_another_process_is_renewed_at_once() {
-    let speaker = LostRenewal::new().inner;
-    let keeper =
-        LeaseKeeper::new(OWNER.into(), 60).with_fence(Arc::new(ControllerFence::new(false)));
-    keeper.recover(&speaker).await.unwrap();
-    keeper.seed_from_active_rows(&[leased_rule(600)]);
-    advance(LEASE).await;
-    keeper.confirm_lapse(&speaker).await;
-    let mut wake = std::pin::pin!(keeper.renew_requested.notified());
-    assert!(
-        futures_util::poll!(&mut wake).is_pending(),
-        "still long enough"
-    );
-    advance(LEASE).await;
-    assert!(speaker.renew_lease(OWNER, PAIR, 5).await.unwrap());
-    keeper.confirm_lapse(&speaker).await;
-    assert!(futures_util::poll!(&mut wake).is_ready());
+    // In the second case the old end already ran below one lease by itself.
+    for wait in [60, 65] {
+        let speaker = LostRenewal::new().inner;
+        let keeper =
+            LeaseKeeper::new(OWNER.into(), 60).with_fence(Arc::new(ControllerFence::new(false)));
+        keeper.recover(&speaker).await.unwrap();
+        keeper.seed_from_active_rows(&[leased_rule(600)]);
+        advance(LEASE).await;
+        keeper.confirm_lapse(&speaker).await;
+        let mut wake = std::pin::pin!(keeper.renew_requested.notified());
+        assert!(
+            futures_util::poll!(&mut wake).is_pending(),
+            "still long enough"
+        );
+        advance(Duration::from_secs(wait)).await;
+        assert!(speaker.renew_lease(OWNER, PAIR, 5).await.unwrap());
+        keeper.confirm_lapse(&speaker).await;
+        assert!(futures_util::poll!(&mut wake).is_ready(), "{wait}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

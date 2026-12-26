@@ -166,10 +166,9 @@ impl LeaseKeeper {
                 // Failed reads leave the previous monotonic countdown running.
                 let lease = self.lease_duration();
                 if let Some(end) = &mut held.adopted_until {
-                    let was_long = *end >= now + lease;
                     *end = started + Duration::from_millis(u64::from(row.remaining_ms));
-                    // Somebody shortened it: the next tick can be too late.
-                    if was_long && *end < now + lease {
+                    // The last tick may have skipped it, and the next one can be too late.
+                    if *end < now + lease {
                         self.renew_requested.notify_one();
                     }
                 }
