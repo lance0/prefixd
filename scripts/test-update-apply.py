@@ -887,8 +887,9 @@ class Stack:
         self.owned_ids = [item["Id"] for item in self.containers().values()]
         self.log_ids("core")
         edge = self.project / "edge.toml"
+        self.speaker_ip = self.container_ip("rustbgpd")
         edge.write_text(
-            template.replace("192.0.2.1", self.container_ip("rustbgpd"))
+            template.replace("192.0.2.1", self.speaker_ip)
             .replace("asn = 65010", "asn = 65001")
             .replace("remote_asn = 65001", "remote_asn = 65010")
             .replace("10.10.0.10", "192.0.2.2")
@@ -1246,6 +1247,17 @@ class Stack:
             log.write(f"--- exit {result.returncode}\n{result.stdout}\n{result.stderr}\n")
         return result
 
+    def reconnect_lab(self):
+        # Docker assigns new bridge addresses in start order. Refresh only
+        # the lab endpoints, never the deployment configuration.
+        self.ingress = "http://" + self.container_ip("nginx")
+        address = self.container_ip("rustbgpd")
+        if address != self.speaker_ip:
+            edge = self.project / "edge.toml"
+            edge.write_text(edge.read_text().replace(self.speaker_ip, address))
+            docker("restart", "-t", "2", self.edge, timeout=30)
+            self.speaker_ip = address
+
     def simulate_reboot(self):
         """Abrupt power-off then daemon start of containers that were running."""
         containers = self.containers()
@@ -1270,8 +1282,8 @@ class Stack:
         wait_for("containers stopped for reboot", stopped, timeout=30)
         time.sleep(0.5)
         for cid in running:
-            docker("start", cid, timeout=30, check=False)
-        time.sleep(1)
+            docker("start", cid, timeout=30)
+        self.reconnect_lab()
         wait_for(
             "PostgreSQL accepts queries after reboot",
             lambda: self.sql("SELECT 1", check=False) == "1",
@@ -3177,6 +3189,7 @@ def assert_reboot_state(stack, before, row):
     new_image = stack.ctx.lab.new_controller_id
     if row in ("rehearsal", "waiting"):
         wait_old_running(stack, timeout=150)
+        stack.wait_healthy()
         require(pins == "old", f"reboot-{row}: old pins expected")
     elif row == "dashboard":
         wait_new_running(stack, timeout=150)
@@ -3256,6 +3269,7 @@ def assert_up_state(stack, before, row):
     if row in ("rehearsal", "waiting", "stopped", "copied", "final", "oldpins"):
         require(pins == "old", f"up-{row}: old pins expected")
         wait_old_running(stack, timeout=150)
+        stack.wait_healthy()
     elif row in ("pinned", "starting", "swapped", "dashboard"):
         require(pins == "new", f"up-{row}: new pins expected")
         # A plain up -d must actually start the new controller and let it
@@ -3560,7 +3574,9 @@ def kill_row_case(ctx, major, row, mechanism="next"):
                 result.returncode == 0,
                 f"plain up -d after down failed ({result.returncode}): {result.stderr}",
             )
-            time.sleep(1.0)
+            # The controller can be replaced again by the next command.
+            stack.compose("run", "-d", "--no-deps", "nginx", timeout=60)
+            stack.reconnect_lab()
             if row == "rollback":
                 post = stack.service_container("prefixd-rustbgpd")
                 require(
