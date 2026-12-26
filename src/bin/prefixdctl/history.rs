@@ -169,7 +169,7 @@ pub(super) enum SignalGroupCommands {
 }
 
 pub(super) struct Page<T> {
-    rows: Vec<T>,
+    pub(super) rows: Vec<T>,
     count: usize,
     paging: Paging,
 }
@@ -245,7 +245,7 @@ pub(super) fn parse_unpaged_mitigations(
 impl<T> Page<T> {
     /// Only cursor-aware listings can continue. Refuse contradictory pages
     /// before printing them because they may be missing rows.
-    fn next(&self) -> Result<Option<&str>, CliError> {
+    pub(super) fn next(&self) -> Result<Option<&str>, CliError> {
         let Paging::Cursor {
             has_more,
             next_cursor,
