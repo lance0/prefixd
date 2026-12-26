@@ -3421,10 +3421,10 @@ another context or SELinux enforcing mode, install cosign 3.1.6 on the host.
 See [Verify an upgrade](../reference/cli.md#verify-an-upgrade).
 
 ```sh
-sh /path/to/first-download.sh v0.31.1
+sh /path/to/first-download.sh v0.32.0
 ```
 
-Replace `v0.31.1` with the exact target tag. The script checks the release
+Replace `v0.32.0` with the exact target tag. The script checks the release
 signature, workflow, version and architecture-specific archive digest before
 extracting `./prefixdctl`. It never runs the download or replaces an existing
 `prefixdctl`. Use a new directory or move the previous binary aside first.
