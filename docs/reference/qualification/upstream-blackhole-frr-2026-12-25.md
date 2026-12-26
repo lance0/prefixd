@@ -11,6 +11,7 @@ retention.
 
 A repeat with rustbgpd 0.90.1 passed 22 of 22 steps at 2026-12-25T18:23:53Z
 in the same topology and driver; the run below is the 0.90.0 qualification.
+Another repeat with rustbgpd 0.90.2 passed 22 of 22 steps at 2026-12-26T02:36:17Z.
 
 ## Setup
 
@@ -200,6 +201,7 @@ received-routes checks in this run close both gaps.
 - Provider acceptance, provider discard, provider FIB installation, route-server
   membership and stale-route retention after session loss were not tested.
   Graceful Restart and LLGR were not configured or measured.
+  The later [controller run](upstream-blackhole-controller-frr-2026-12-25.md#session-loss-and-withdrawal) measured stale-route retention after silent session loss with Graceful Restart on and off.
 - Only FRR 10.7.1 is tested. The Junos recipe is a separate part of the
   delivery.
 - The lab permits unmarked control routes originated at the edge for positive

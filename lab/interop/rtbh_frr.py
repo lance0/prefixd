@@ -412,7 +412,7 @@ class RtbhLab(Lab):
     TITLE = "Upstream blackhole recipe interop (FRR)"
     SCOPE = (
         "FRR 10.7.1 edge and border recipe for marked upstream blackholes, "
-        "driven by routes injected directly at rustbgpd 0.90.1 (no prefixd "
+        "driven by routes injected directly at rustbgpd 0.90.2 (no prefixd "
         "code; prefixd cannot send marked routes yet). Control-plane, zebra "
         "RIB and container kernel FIB evidence; no packet forwarding, provider "
         "acceptance or controller expiry."
@@ -2211,7 +2211,7 @@ class RtbhLab(Lab):
         (self.receipt / "summary.md").write_text("\n".join(lines) + "\n")
 
 
-def main():
+def parser_for_lab():
     if __doc__ is None:  # stripped by python -OO
         raise SystemExit("rtbh_frr.py needs its docstring; do not run it with -OO")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -2230,7 +2230,11 @@ def main():
     ):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--speaker", default="rustbgpd")
-    raise SystemExit(0 if RtbhLab(parser.parse_args()).main() else 1)
+    return parser
+
+
+def main():
+    raise SystemExit(0 if RtbhLab(parser_for_lab().parse_args()).main() else 1)
 
 
 if __name__ == "__main__":
