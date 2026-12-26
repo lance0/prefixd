@@ -777,6 +777,8 @@ export interface Mitigation {
   correlation?: CorrelationContext | null
   /** Present only for a blackhole, which drops all traffic to the victim. */
   blackhole?: BlackholeRoute | null
+  /** The transit providers of a blackhole; absent for a local one. No ban extends such a blackhole. */
+  upstreams?: { name: string; selected: boolean }[]
   /** Detail endpoint only, on active mitigations excluding those recorded as dry-run. */
   export_evidence?: BlackholeExportEvidence | null
 }
