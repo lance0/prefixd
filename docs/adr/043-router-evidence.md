@@ -110,9 +110,10 @@ unknown; if its destination is unreadable, the whole family is unknown.
 
 "Installed" needs three answers that agree: the only path, active and from
 the expected peer; `KRT in dfwd` with the expected action; and the entry in
-the dynamic filter, with its policer for a rate limit. A [container that showed
-a limit in the route but policed nothing](../reference/qualification/junos-import-recipe-2026-12-20.md)
-had an empty filter, so its rule is unknown.
+the dynamic filter, with its policer for a rate limit. Read only the `tsi` block
+that starts with `KRT`; re-advertising adds another. Junos Evolved, tested in a
+container, [left the filter empty](../reference/qualification/junos-named-reads-2026-12-26.md#second-build)
+even for a limit it did not enforce. Every accepted rule there is unknown.
 
 **These answers do not prove a drop.** In a [2022 report about physical MX
 routers](https://puck.nether.net/pipermail/juniper-nsp/2022-September/038959.html)
@@ -131,9 +132,8 @@ suggested. So the page never says applied, working or blocked:
 A [standard policer limits each forwarding engine](https://apps.juniper.net/feature-explorer/feature/5404),
 so a bundle across several can pass more. FlowSpec policers were not measured.
 
-There is no self-check command. It would read the same three answers and turn
-them into a false "verified". The operator test stays the
-[test with a receiver](../how-to/router-test-junos.md).
+There is no self-check command: the same three answers would become a false
+"verified". The operator test stays the [test with a receiver](../how-to/router-test-junos.md).
 
 ### What keeps an old or foreign answer off the page
 
@@ -150,14 +150,18 @@ them into a false "verified". The operator test stays the
 
 ### Load
 
-One open NETCONF session per router; check rights and version when it opens.
-Each read makes seven requests, not 24: the speaker's session before and after,
-the `master` instance, and route table and dynamic filter per family. Always
-name the neighbor, instance, table and filter: without names, an edge router
-returns all of them. The next read confirms the last one and replaces the
-second pass. Wait 30 seconds after each read (operator: 10 to 300) and at least
-nine times as long as it took, so reads fill at most a tenth of the time.
-Double the wait on failure, up to 300 seconds. Hardware load is unmeasured.
+One open NETCONF session per router; check rights and version when it opens. If
+the router closes it while idle, open another; that is not a failed read. Each
+read makes seven requests, not 24: the speaker's session before and after, the
+`master` instance, and route table and filter per family. Name each one, or an
+edge router returns all of them; `master` also matches longer names. Wait 30
+seconds after each read (operator: 10 to 300) and at least nine times as long
+as it took. Double the wait on failure, up to 300 seconds.
+
+[In the lab](../reference/qualification/junos-named-reads-2026-12-26.md#cost) a
+read of 500 rules per family took 4.7 s, used 4 to 10 points of router CPU and
+did not slow new rules. Hardware is unmeasured. Reads can write 30,000 lines a
+day to the router's command log; the setup guide must show how to exclude them.
 
 ### Packaging and limits
 
@@ -166,6 +170,5 @@ runs it with its own user and network and one configuration file per router.
 Only this container mounts the key. The controller mounts the reports read-only.
 
 Direct eBGP sessions and global tables first. Not covered: route reflectors,
-VPN tables and Junos Evolved. The format is vendor-neutral, but no second
-vendor is planned. A missing-rule alert needs its own 24-hour lab proof. Until
-then a report changes no health state.
+VPN tables and Junos Evolved. No second vendor is planned. A missing-rule alert
+needs its own 24-hour lab proof. Until then a report changes no health state.
