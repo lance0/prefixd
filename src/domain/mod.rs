@@ -18,6 +18,7 @@ mod outgoing;
 mod policy_decision;
 mod rates;
 mod renewal;
+pub mod router_report;
 mod secret;
 mod speaker_target;
 mod unban;

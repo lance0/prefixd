@@ -1,0 +1,467 @@
+use serde_json::{Value, json};
+
+use super::*;
+
+/// The times of a test: minutes and seconds after 20:00.
+fn at(text: &str) -> Timestamp {
+    format!("2026-12-26T20:{text}Z").parse().unwrap()
+}
+
+fn row(dst: &str, protocol: Option<u8>, port: Option<u16>, rate: u64, state: &str) -> Value {
+    json!({
+        "dst": dst, "rate": rate, "state": state,
+        "match": {"protocol": protocol, "dst_ports": Vec::from_iter(port)},
+    })
+}
+
+fn hit() -> Value {
+    row("203.0.113.31/32", Some(17), Some(9001), 0, "installed")
+}
+
+fn report(ipv4: Value) -> Value {
+    json!({
+        "schema": "prefixd-router-report-v1", "router": "edge-1",
+        "local": "198.51.100.9", "peer": "198.51.100.10", "version": "25.4R1.12",
+        "started_at": at("10:00"), "finished_at": at("10:02"), "interval_seconds": 32,
+        "families": {"ipv4": {"rows": ipv4}, "ipv6": {"error": "counts_differ"}},
+    })
+}
+
+fn parse(report: &Value) -> Result<RouterReport, &'static str> {
+    RouterReport::parse(report.to_string().as_bytes())
+}
+
+/// A controller with both of its clocks. It started before every report.
+struct Page {
+    reports: RouterReports,
+    wall: Timestamp,
+    mono: Instant,
+}
+
+impl Page {
+    fn new(wall: Timestamp) -> Self {
+        let mut reports = RouterReports::default();
+        reports.load(vec![], wall, Instant::now());
+        let mono = Instant::now();
+        Self {
+            reports,
+            wall,
+            mono,
+        }
+    }
+
+    fn of(report: &Value) -> Self {
+        let mut page = Self::new(at("10:05"));
+        page.load(&[("edge-1", report)]);
+        page
+    }
+
+    fn pass(&mut self, seconds: u64) {
+        self.wall += Duration::from_secs(seconds);
+        self.mono += Duration::from_secs(seconds);
+    }
+
+    fn load(&mut self, files: &[(&str, &Value)]) {
+        let file =
+            |(name, report): &(&str, &Value)| ((*name).to_owned(), report.to_string().into_bytes());
+        let files = files.iter().map(file).collect();
+        self.reports.load(files, self.wall, self.mono);
+    }
+
+    fn ask(&self, rule: &Rule) -> RouterVerdict {
+        let rule = ExportedRule {
+            criteria: &rule.criteria,
+            action_type: rule.action,
+            rate_bps: rule.bps,
+            created_at: rule.created,
+            first_exported_at: rule.exported,
+            peer: "198.51.100.9".parse().unwrap(),
+            session_age_seconds: rule.session_age,
+        };
+        self.reports.verdict(&rule, self.wall, self.mono)
+    }
+}
+
+#[derive(Clone)]
+struct Rule {
+    criteria: MatchCriteria,
+    action: ActionType,
+    bps: Option<u64>,
+    created: Timestamp,
+    exported: Option<Timestamp>,
+    session_age: Option<f64>,
+}
+
+fn rule(changes: Value) -> Rule {
+    let mut criteria = json!({
+        "dst_prefix": "203.0.113.31/32", "protocol": 17, "dst_ports": [9001],
+    });
+    for (field, value) in changes.as_object().unwrap() {
+        criteria[field] = value.clone();
+    }
+    Rule {
+        criteria: serde_json::from_value(criteria).unwrap(),
+        action: ActionType::Discard,
+        bps: None,
+        created: at("05:00"),
+        exported: Some(at("05:01")),
+        session_age: Some(3600.0),
+    }
+}
+
+fn plain() -> Rule {
+    rule(json!({}))
+}
+
+fn matching() -> RouterVerdict {
+    RouterVerdict::Matching {
+        router: name(),
+        version: JunosVersion::try_from("25.4R1.12".to_owned()).unwrap(),
+    }
+}
+
+fn name() -> RouterName {
+    RouterName::try_from("edge-1".to_owned()).unwrap()
+}
+
+use RouterVerdict::{NotChecked, NotSeen, Unknown};
+use UnknownReason::*;
+
+#[test]
+fn an_entry_speaks_for_its_rule() {
+    let ask = |row: Value| Page::of(&report(json!([row]))).ask(&plain());
+    let state = |state| row("203.0.113.31/32", Some(17), Some(9001), 0, state);
+    assert_eq!(ask(state("installed")), matching());
+    assert_eq!(ask(state("adding")), RouterVerdict::Adding(name()));
+    assert_eq!(ask(state("refused")), RouterVerdict::Refused(name()));
+    let mut unclear = state("unclear");
+    assert_eq!(ask(unclear.clone()), Unknown(Entry(UnclearReason::Route)));
+    unclear["reason"] = json!("second_path");
+    unclear["rate"] = json!(null);
+    assert_eq!(ask(unclear), Unknown(Entry(UnclearReason::SecondPath)));
+    // The current rate counts, not the one the rule had when it was added.
+    for state in ["installed", "adding", "refused"] {
+        let old = row("203.0.113.31/32", Some(17), Some(9001), 625_000, state);
+        assert_eq!(ask(old), Unknown(OtherRate));
+    }
+    assert_eq!(
+        ask(row("203.0.113.31/32", Some(17), Some(9002), 0, "installed")),
+        NotSeen(name())
+    );
+    let twice = Page::of(&report(json!([hit(), hit()]))).ask(&plain());
+    assert_eq!(twice, Unknown(Entry(UnclearReason::SecondPath)));
+}
+
+#[test]
+fn an_overlap_matters_only_when_it_cannot_be_read() {
+    let wide = |state| row("203.0.113.0/24", None, None, 625_000, state);
+    let page = Page::of(&report(json!([hit(), wide("installed"), wide("adding")])));
+    assert_eq!(page.ask(&plain()), matching());
+    let page = Page::of(&report(json!([wide("installed")])));
+    assert_eq!(page.ask(&plain()), NotSeen(name()));
+
+    let unread = |dst: &str| json!({"dst": dst, "match": null, "rate": null, "state": "unclear", "reason": "match"});
+    for (dst, hides) in [
+        ("203.0.113.31/32", true),
+        ("203.0.113.0/24", true),
+        ("0.0.0.0/0", true),
+        ("203.0.113.32/32", false),
+        ("198.51.100.0/24", false),
+    ] {
+        for rows in [json!([unread(dst)]), json!([hit(), unread(dst)])] {
+            let verdict = Page::of(&report(rows)).ask(&plain());
+            assert_eq!(verdict == Unknown(UnreadEntry), hides, "{dst}: {verdict:?}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_read_or_family_says_nothing_about_absence() {
+    let mut failed = report(json!([]));
+    failed["families"] = json!(null);
+    failed["error"] = json!("session_down");
+    failed["version"] = json!(null);
+    failed["interval_seconds"] = json!(330);
+    assert_eq!(
+        Page::of(&failed).ask(&plain()),
+        Unknown(Read(ReadError::SessionDown))
+    );
+    let ipv6 = rule(json!({"dst_prefix": "2001:db8:113::31/128"}));
+    let page = Page::of(&report(json!([hit()])));
+    assert_eq!(page.ask(&ipv6), Unknown(Read(ReadError::CountsDiffer)));
+    assert_eq!(page.ask(&plain()), matching());
+}
+
+#[test]
+fn only_the_report_of_this_session_counts() {
+    let mut other = report(json!([hit()]));
+    other["local"] = json!("198.51.100.8");
+    assert_eq!(
+        Page::of(&other).ask(&plain()),
+        NotChecked(NotCheckedReason::NoReport)
+    );
+    let mut page = Page::of(&report(json!([hit()])));
+    let mut second = report(json!([hit()]));
+    second["router"] = json!("edge-2");
+    page.load(&[("edge-1", &report(json!([hit()]))), ("edge-2", &second)]);
+    assert_eq!(page.ask(&plain()), Unknown(TwoReports));
+    // The name inside a report is the name of its file.
+    page.load(&[("edge-3", &second)]);
+    assert_eq!(page.ask(&plain()), NotChecked(NotCheckedReason::NoReport));
+}
+
+#[test]
+fn a_read_counts_only_from_after_the_rule_and_the_session() {
+    let page = Page::of(&report(json!([hit()])));
+    let created = |time| Rule {
+        created: at(time),
+        ..plain()
+    };
+    assert_eq!(page.ask(&created("09:59")), matching());
+    assert_eq!(page.ask(&created("10:00")), Unknown(WaitingForRead));
+    let session = |age| Rule {
+        session_age: age,
+        ..plain()
+    };
+    assert_eq!(page.ask(&session(Some(6.0))), matching());
+    assert_eq!(page.ask(&session(Some(5.0))), Unknown(WaitingForRead));
+    for unusable in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+        assert_eq!(page.ask(&session(unusable)), Unknown(SessionAge));
+    }
+}
+
+#[test]
+fn absence_needs_time_for_the_router() {
+    let page = Page::of(&report(json!([])));
+    assert_eq!(page.ask(&plain()), NotSeen(name()));
+    let base = plain();
+    for (early, enough) in [
+        (
+            Rule {
+                created: at("09:46"),
+                ..base.clone()
+            },
+            Rule {
+                created: at("09:45"),
+                ..base.clone()
+            },
+        ),
+        (
+            Rule {
+                exported: Some(at("09:46")),
+                ..base.clone()
+            },
+            Rule {
+                exported: Some(at("09:45")),
+                ..base.clone()
+            },
+        ),
+        // The session is as old as at 10:05 minus its age.
+        (
+            Rule {
+                session_age: Some(19.0),
+                ..base.clone()
+            },
+            Rule {
+                session_age: Some(20.0),
+                ..base.clone()
+            },
+        ),
+        (
+            Rule {
+                exported: None,
+                ..base.clone()
+            },
+            base.clone(),
+        ),
+    ] {
+        assert_eq!(page.ask(&early), Unknown(WaitingForRead));
+        assert_eq!(page.ask(&enough), NotSeen(name()));
+    }
+}
+
+#[test]
+fn a_report_from_the_future_stays_refused() {
+    let early = report(json!([hit()]));
+    let mut page = Page::new(at("10:01"));
+    page.load(&[("edge-1", &early)]);
+    assert_eq!(page.ask(&plain()), Unknown(Clock));
+    page.pass(10);
+    page.load(&[("edge-1", &early)]);
+    assert_eq!(page.ask(&plain()), Unknown(Clock));
+    let mut next = report(json!([hit()]));
+    next["finished_at"] = json!(at("10:03"));
+    page.load(&[("edge-1", &next)]);
+    assert_eq!(page.ask(&plain()), matching());
+}
+
+#[test]
+fn a_report_from_before_the_start_does_not_count() {
+    let old = report(json!([hit()]));
+    let mut page = Page::new(at("10:05"));
+    page.reports = RouterReports::default();
+    page.load(&[("edge-1", &old)]);
+    assert_eq!(page.ask(&plain()), Unknown(WaitingForRead));
+    page.pass(5);
+    page.load(&[("edge-1", &old)]);
+    assert_eq!(page.ask(&plain()), Unknown(WaitingForRead));
+    let mut next = report(json!([hit()]));
+    next["finished_at"] = json!(at("10:03"));
+    page.load(&[("edge-1", &next)]);
+    assert_eq!(page.ask(&plain()), matching());
+}
+
+#[test]
+fn a_report_expires_by_either_clock() {
+    // Twice the interval of 32 s and 30 s more, from 10:02 and from 10:05.
+    let fresh = Page::of(&report(json!([hit()])));
+    let ask = |wall: u64, mono: u64| {
+        let page = Page {
+            reports: Page::of(&report(json!([hit()]))).reports,
+            wall: fresh.wall + Duration::from_secs(wall),
+            mono: fresh.mono + Duration::from_secs(mono),
+        };
+        page.ask(&Rule {
+            session_age: Some(3600.0),
+            ..plain()
+        })
+    };
+    assert_eq!(ask(91, 91), matching());
+    assert_eq!(ask(92, 0), Unknown(Expired));
+    let mut page = Page::of(&report(json!([hit()])));
+    page.mono += Duration::from_secs(95);
+    assert_eq!(page.ask(&plain()), Unknown(Expired));
+    // The wall clock was set back behind the read.
+    let mut page = Page::of(&report(json!([hit()])));
+    page.wall = at("10:01");
+    assert_eq!(page.ask(&plain()), Unknown(Expired));
+}
+
+#[test]
+fn a_clock_set_back_does_not_make_a_rule_older_than_the_read() {
+    // Read at 10:00 and seen at 10:05. Then the clock goes back 60 s, a rule is
+    // created at 09:15 and the clock passes the time of the read again.
+    let mut page = Page::of(&report(json!([hit()])));
+    page.pass(10);
+    page.wall = at("09:15");
+    let new = Rule {
+        created: at("09:15"),
+        exported: Some(at("09:15")),
+        ..plain()
+    };
+    page.pass(50);
+    assert_eq!(page.wall, at("10:05"));
+    assert_eq!(page.ask(&new), Unknown(WaitingForRead));
+    assert_eq!(page.ask(&plain()), matching());
+}
+
+#[test]
+fn rules_are_compared_by_meaning() {
+    let shuffled = Page::of(&report(json!([
+        row("203.0.113.31/32", Some(6), Some(443), 625_000, "installed"),
+        row("203.0.113.31/32", Some(1), None, 0, "installed"),
+        row("203.0.113.31/32", None, None, 1_250_000, "installed"),
+    ])));
+    let mut tcp = rule(json!({"protocol": 6, "dst_ports": [443, 443]}));
+    tcp.action = ActionType::Police;
+    tcp.bps = Some(5_000_000);
+    assert_eq!(shuffled.ask(&tcp), matching());
+    tcp.bps = Some(10_000_000);
+    assert_eq!(shuffled.ask(&tcp), Unknown(OtherRate));
+    let icmp = rule(json!({"protocol": 1, "dst_ports": []}));
+    assert_eq!(shuffled.ask(&icmp), matching());
+    let mut all = rule(json!({"protocol": null, "dst_ports": []}));
+    all.action = ActionType::Police;
+    all.bps = Some(10_000_000);
+    assert_eq!(shuffled.ask(&all), matching());
+}
+
+#[test]
+fn other_kinds_of_rules_are_not_checked() {
+    let page = Page::of(&report(json!([hit()])));
+    let mut rules: Vec<_> = [
+        json!({"dst_prefix": "203.0.113.0/24"}),
+        json!({"dst_ports": [9001, 9002]}),
+        json!({"protocol": 47, "dst_ports": []}),
+        json!({"protocol": 58, "dst_ports": []}),
+        json!({"protocol": null}),
+        json!({"protocol": 1}),
+        json!({"src_prefix": "192.0.2.0/24"}),
+        json!({"src_ports": [53]}),
+        json!({"fragment": "non_first"}),
+        json!({"packet_length": {"min": 104, "max": 1500}}),
+        json!({"tcp_flags": {"set": ["syn"]}, "protocol": 6}),
+    ]
+    .map(rule)
+    .into();
+    rules.push(Rule {
+        action: ActionType::Police,
+        bps: Some(2_000_000),
+        ..plain()
+    });
+    rules.push(Rule {
+        action: ActionType::Blackhole,
+        ..plain()
+    });
+    for rule in rules {
+        let verdict = page.ask(&rule);
+        assert_eq!(
+            verdict,
+            NotChecked(NotCheckedReason::RuleKind),
+            "{:?}",
+            rule.criteria
+        );
+    }
+}
+
+#[test]
+fn the_format_takes_nothing_else() {
+    let good = report(json!([hit()]));
+    let read = parse(&good).unwrap();
+    let again = RouterReport::parse(&serde_json::to_vec(&read).unwrap()).unwrap();
+    assert_eq!(read, again);
+    let long = "1".repeat(49);
+    for (field, value) in [
+        ("schema", json!("prefixd-router-report-v2")),
+        ("extra", json!(1)),
+        ("router", json!("Edge")),
+        ("router", json!("../edge")),
+        ("version", json!("25.4<b>")),
+        ("version", json!("25.4\n1")),
+        ("version", json!("")),
+        ("version", json!(long)),
+        ("version", json!(null)),
+        ("error", json!("timeout")),
+        ("families", json!(null)),
+        ("interval_seconds", json!(0)),
+        ("interval_seconds", json!(141)),
+        ("started_at", json!(at("10:03"))),
+        ("local", json!("edge")),
+    ] {
+        let mut bad = good.clone();
+        bad[field] = value.clone();
+        assert!(parse(&bad).is_err(), "{field}: {value}");
+    }
+    for bad in [
+        row("203.0.113.31/24", None, None, 0, "installed"),
+        row("2001:db8::1/128", None, None, 0, "installed"),
+        row("203.0.113.31/32", Some(17), Some(0), 0, "installed"),
+        row("203.0.113.31/32", Some(17), Some(9001), 0, "active"),
+        json!({"dst": "203.0.113.31/32", "match": {"protocol": 17, "dst_ports": [2, 1]}, "rate": 0, "state": "installed"}),
+        json!({"dst": "203.0.113.31/32", "match": {"protocol": 17, "dst_ports": [1, 1]}, "rate": 0, "state": "installed"}),
+    ] {
+        assert!(parse(&report(json!([bad]))).is_err(), "{bad}");
+    }
+    let mut bytes = good.to_string().into_bytes();
+    bytes.resize(MAX_REPORT_BYTES, b' ');
+    RouterReport::parse(&bytes).unwrap();
+    bytes.push(b' ');
+    assert_eq!(RouterReport::parse(&bytes), Err("report too large"));
+}
+
+#[test]
+fn only_the_measured_version_has_no_label() {
+    let tested = |v: &str| JunosVersion::try_from(v.to_owned()).unwrap().is_tested();
+    assert!(tested("25.4R1.12"));
+    assert!(!tested("25.4R1.1"));
+}
