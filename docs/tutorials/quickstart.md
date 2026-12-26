@@ -507,12 +507,16 @@ Add the file to `COMPOSE_FILE` in `.env`; if that line already exists, append
 COMPOSE_FILE=docker-compose.yml:docker-compose.router.yml
 ```
 
-Then recreate the speaker and look at the session:
+With or without the overlay, recreate the speaker now; it does not notice a
+changed file by itself. Then look at the session:
 
 ```bash
-docker compose up -d --no-build rustbgpd
+docker compose up -d --no-build --force-recreate rustbgpd
 docker compose exec rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock neighbor
 ```
+
+For GoBGP, the first command is
+`docker compose --profile gobgp up -d --no-build --force-recreate gobgp`.
 
 On the router, the neighbor address is the host's own address on that subnet.
 Recreating the speaker ends its BGP sessions and withdraws its rules; prefixd

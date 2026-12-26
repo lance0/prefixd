@@ -62,12 +62,19 @@ Remove the example neighbor from the active speaker config:
    announces active mitigations again](../tutorials/quickstart.md#peer-with-a-router).
    Rules added by another tool do not come back.
 
-If Git refuses to replace an edited speaker config, preserve the real neighbor
-blocks instead of discarding them. Save a copy of the file, restore the release
-version, and copy the real `[[neighbors]]` blocks back by hand. If the local
-file held only the old example neighbor, leave the new commented example in
-place instead of restoring it. Check the result with `git diff` and the
-`rustbgpd --check --strict` command above before recreating the speaker.
+If Git refuses to replace an edited speaker config, keep your own file. It also
+holds your AS number, router ID and policies, not only the neighbors. For
+rustbgpd (for GoBGP, use `configs/gobgp.conf`):
+
+```bash
+cp configs/rustbgpd.toml ../rustbgpd.toml.mine
+git restore configs/rustbgpd.toml
+# check out the release here, as the upgrade steps say
+cp ../rustbgpd.toml.mine configs/rustbgpd.toml
+```
+
+Then remove only the example neighbor from it, as above. The release changes
+nothing else in these files.
 
 Existing installs that keep the old example neighbor keep its old behavior:
 the speaker reports the peer as Idle, `prefixdctl doctor` fails on it, and an
