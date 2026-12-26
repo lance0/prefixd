@@ -3109,8 +3109,8 @@ export interface ConfigPlaybooksResponse {
 // Editors save against these answers, so a read must not join one that started before a save.
 const UNSHARED: RequestInit = { cache: "no-store" }
 
-export async function getConfigSettings(): Promise<ConfigSettingsResponse> {
-  return fetchApi<ConfigSettingsResponse>("/v1/config/settings")
+export async function getConfigSettings(cache?: RequestCache): Promise<ConfigSettingsResponse> {
+  return fetchApi<ConfigSettingsResponse>("/v1/config/settings", { cache })
 }
 
 export async function getConfigInventory(): Promise<ConfigInventoryResponse> {

@@ -17,7 +17,7 @@ import { useConfigSettings } from "@/hooks/use-api"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { ApiError, apiErrorMessage, createBlackhole, readBlackholeSettings, requestOutcomeUnknown } from "@/lib/api"
 import { Field, Submitting } from "./form-parts"
-import { Consequence, END_GONE, EndChoice, EndTime, goneOf, goneWords, listWords, minuteWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, untestedOf, UntestedProviders, type End } from "./provider-form"
+import { Consequence, END_GONE, EndChoice, EndTime, goneOf, goneWords, listWords, minuteWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, SettingsNotRead, untestedOf, UntestedProviders, useSettingsAgain, type End } from "./provider-form"
 
 interface BlackholeDialogProps {
   open: boolean
@@ -45,6 +45,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
   const [isUnknown, setIsUnknown] = useState(false)
   // A second click comes before the first one is drawn.
   const inFlight = useRef(false)
+  const again = useSettingsAgain()
 
   const victim = form.victim.trim()
   const isSent = form.providers.length > 0
@@ -62,9 +63,14 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
   const refusal = [error, blocked].filter(Boolean).join(" ")
   const isReady = blocked === null && confirmed && seconds !== null && needsAnswer.every((name) => untested.includes(name))
 
-  const change = (values: Partial<typeof EMPTY>) => setForm({ ...form, ...values })
+  const change = (values: Partial<typeof EMPTY>) => {
+    // What was checked for the confirmation is not what the form says now.
+    again.cancel()
+    setForm({ ...form, ...values })
+  }
 
   const goTo = (step: "form" | "confirm") => {
+    if (step === "form") again.cancel()
     setIsConfirming(step === "confirm")
     setTyped("")
     setUntested([])
@@ -85,14 +91,12 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
   const handleContinue = (event: FormEvent) => {
     event.preventDefault()
 
-    if (blocked) return
+    if (blocked || again.isReading) return
 
     if (victim === "" || form.reason.trim() === "") return setError("Enter the address and a reason.")
 
     if (seconds === null) return setError("Choose when it ends.")
-    goTo("confirm")
-    // The operator decides on what the configuration says now.
-    void readSettings()
+    void again.read(() => goTo("confirm"))
   }
 
   const handleSubmit = async (event: FormEvent) => {
@@ -182,7 +186,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
             {refusal ? <Refusal>{refusal}</Refusal> : null}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={close}>Cancel</Button>
-              <Button type="submit" disabled={blocked !== null}>Continue</Button>
+              <Button type="submit" focusableWhenDisabled={again.isReading} disabled={blocked !== null || again.isReading}>{again.isReading ? "Checking…" : "Continue"}</Button>
             </DialogFooter>
           </form>
         ) : (
@@ -200,6 +204,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
               <p>Good traffic is lost too.{isSent ? " Your own routers get the route as well." : ""}</p>
               <p className="text-muted-foreground">{isSent ? "prefixd sends the route to your edge routers. It cannot see whether a provider drops anything." : "prefixd cannot see whether a router drops anything."}</p>
             </Consequence>}
+            {again.hasFailed && !isUnknown ? <SettingsNotRead /> : null}
             {isUnknown ? <OutcomeUnknown address={victim} onLeave={close} /> : (
               <>
                 <UntestedProviders names={blocked ? [] : needsAnswer} address={victim} confirmed={untested} onChange={setUntested} />

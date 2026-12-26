@@ -12,9 +12,11 @@ import { usePermissions } from "@/hooks/use-permissions"
 import { ApiError, apiErrorMessage, apiErrorRefused, changeUpstreams, getMitigation, readBlackholeSettings, requestOutcomeUnknown, type Mitigation } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { Field, Submitting } from "./form-parts"
-import { Consequence, END_GONE, EndChoice, EndTime, goneOf, goneWords, listWords, minuteWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, untestedOf, UntestedProviders, type End } from "./provider-form"
+import { Consequence, END_GONE, EndChoice, EndTime, goneOf, goneWords, listWords, minuteWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, SettingsNotRead, untestedOf, UntestedProviders, useSettingsAgain, type End } from "./provider-form"
 
 const EMPTY = { added: [] as string[], end: null as End, minutes: "", reason: "" }
+
+const RULE_ENDED = "The rule has ended."
 
 const isLive = (rule: Mitigation, now: number) => rule.status === "active" && !rule.withdrawn_at && !rule.withdrawal_pending && Date.parse(rule.expires_at) > now
 
@@ -35,6 +37,7 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
   const [isUnknown, setIsUnknown] = useState(false)
   // A second click comes before the first one is drawn.
   const inFlight = useRef(false)
+  const again = useSettingsAgain()
   const shown = rule ?? mitigation
   // As far as the clock moves here, an end is not offered that the controller refuses.
   const left = useEverySecond((now) => Math.max(0, Math.ceil((Date.parse(shown.expires_at) - now) / 1000)))
@@ -60,19 +63,28 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
   const isEarlier = isFirst && seconds !== null && seconds < left
   const needsAnswer = untestedOf(added, providers, shown.victim_ip)
 
+  // The controller keeps the route of such a rule as it is, whatever is added.
+  const lost = goneOf(current, providers)
+
   // Any of it can change while the form is open.
   const blocked = !isAdmin ? "Only an Admin can change a blackhole."
-    : hasEnded ? "The rule has ended."
+    : hasEnded ? RULE_ENDED
     : !isAllowed ? "The configuration does not allow this change any more."
+    : lost.length > 0 ? `This rule cannot be changed: ${listWords(lost)} ${lost.length === 1 ? "is" : "are"} not in the configuration any more. Withdraw the rule instead.`
     : goneWords(goneOf(added, providers)) ?? (isConfirming && seconds === null ? END_GONE : null)
 
-  const refusal = [error, blocked].filter(Boolean).join(" ")
+  const refusal = [...new Set([error, blocked])].filter(Boolean).join(" ")
   const isReady = blocked === null && seconds !== null && needsAnswer.every((name) => untested.includes(name))
   const end = formatTick(shown.expires_at)
 
-  const change = (values: Partial<typeof EMPTY>) => setForm({ ...form, ...values })
+  const change = (values: Partial<typeof EMPTY>) => {
+    // What was checked for the confirmation is not what the form says now.
+    again.cancel()
+    setForm({ ...form, ...values })
+  }
 
   const goTo = (step: "form" | "confirm") => {
+    if (step === "form") again.cancel()
     setIsConfirming(step === "confirm")
     setUntested([])
     setError(null)
@@ -88,16 +100,14 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
   const handleContinue = (event: FormEvent) => {
     event.preventDefault()
 
-    if (blocked) return
+    if (blocked || again.isReading) return
 
     if (form.reason.trim() === "") return setError("Enter a reason.")
 
     if (seconds === null) return setError("Choose when it ends.")
 
     if (seconds === 0 && added.length === 0) return setError("Nothing changes. Choose a provider or a later end.")
-    goTo("confirm")
-    // The operator decides on what the configuration says now.
-    void readSettings()
+    void again.read(() => goTo("confirm"))
   }
 
   /** The rule is another one than the operator saw. What was typed stays, and nothing is sent until they decide again. */
@@ -122,7 +132,10 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
 
-    if (!isReady || inFlight.current || isUnknown || !isLive(shown, controllerNow())) return
+    if (!isReady || inFlight.current || isUnknown) return
+
+    // The clock above moves once a second.
+    if (!isLive(shown, controllerNow())) return setError(RULE_ENDED)
     inFlight.current = true
     setIsSubmitting(true)
     setError(null)
@@ -212,7 +225,7 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
             {refusal ? <Refusal>{refusal}</Refusal> : null}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => show(null)}>Cancel</Button>
-              <Button type="submit" disabled={blocked !== null}>Continue</Button>
+              {lost.length > 0 ? null : <Button type="submit" focusableWhenDisabled={again.isReading} disabled={blocked !== null || again.isReading}>{again.isReading ? "Checking…" : "Continue"}</Button>}
             </DialogFooter>
           </form>
         ) : (
@@ -231,6 +244,7 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
               <p>Good traffic is lost too.</p>
               <p className="text-muted-foreground">prefixd sends the route to your edge routers. It cannot see whether a provider drops anything.</p>
             </Consequence>}
+            {again.hasFailed && !isUnknown ? <SettingsNotRead /> : null}
             {isUnknown ? <OutcomeUnknown address={shown.victim_ip} onLeave={() => show(null)} /> : <UntestedProviders names={blocked ? [] : needsAnswer} address={shown.victim_ip} confirmed={untested} onChange={setUntested} />}
             {refusal && !isUnknown ? <Refusal>{refusal}</Refusal> : null}
             <DialogFooter>

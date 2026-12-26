@@ -205,6 +205,7 @@ describe("a blackhole at transit providers", () => {
     click("radio", "30 minutes")
     type(/^Reason/, "attack")
     click("button", "Continue")
+    await settle()
     expect(await screen.findByRole("alert")).toHaveTextContent("transit-a is not in the configuration any more.")
   })
 
@@ -229,6 +230,7 @@ describe("a blackhole at transit providers", () => {
     click("radio", "10 minutes")
     type(/^Reason/, "attack")
     click("button", "Continue")
+    await settle()
     type(/to confirm/, HOST)
     click("button", "Blackhole it")
     await waitFor(() => expect(bodies(CREATE)).toEqual([{ action: "blackhole", victim_ip: HOST, confirm_victim_ip: HOST, reason: "attack", ttl_seconds: 600 }]))
@@ -271,6 +273,7 @@ describe("a change of a live blackhole", () => {
     expect(within(screen.getByRole("dialog")).getByRole("status")).toHaveTextContent(/^It ends at \d\d:\d\d UTC instead of \d\d:\d\d\. With a provider a blackhole lasts at most 1 hour\.$/)
     type(/^Reason/, "transit is full")
     click("button", "Continue")
+    await settle()
     expect(screen.getByRole("dialog")).toHaveTextContent(/It ends at \d\d:\d\d UTC instead of \d\d:\d\d\./)
     click("button", "Save change")
     await waitFor(() => expect(bodies(CHANGE)).toEqual([{ upstreams: ["transit-a"], ttl_seconds: 600, expected_updated_at: "2026-12-26T00:00:00.000001Z", reason: "transit is full" }]))
@@ -293,6 +296,7 @@ describe("a change of a live blackhole", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Nothing changes.")
     click("checkbox", /^transit-b/)
     click("button", "Continue")
+    await settle()
     expect(screen.getByRole("button", { name: "Save change" })).toBeDisabled()
     click("checkbox", "Use transit-b without a test")
     click("button", "Save change")
@@ -306,6 +310,7 @@ describe("a change of a live blackhole", () => {
     click("radio", "1 hour")
     type(/^Reason/, "transit is full")
     click("button", "Continue")
+    await settle()
     hold(rule({ updated_at: "2026-12-26T00:00:09.000002Z", upstreams: [{ name: "transit-c", selected: true, state: "unknown" }] }))
     click("button", "Save change")
     expect(await screen.findByRole("alert")).toHaveTextContent("The rule was changed since you opened this. Nothing of yours was saved.")
@@ -317,6 +322,7 @@ describe("a change of a live blackhole", () => {
     expect(controller.calls("POST", CHANGE)).toHaveLength(1)
     controller.route("POST", CHANGE, () => json(rule({ announcement_outcome: "unconfirmed" }), 202))
     click("button", "Continue")
+    await settle()
     click("button", "Save change")
     expect(await screen.findAllByText("Change saved, not confirmed yet")).not.toHaveLength(0)
     expect(bodies(CHANGE).map((body) => body.expected_updated_at)).toEqual(["2026-12-26T00:00:00.000001Z", "2026-12-26T00:00:09.000002Z"])
@@ -329,11 +335,115 @@ describe("a change of a live blackhole", () => {
     click("radio", "1 hour")
     type(/^Reason/, "transit is full")
     click("button", "Continue")
+    await settle()
     click("button", "Save change")
     expect(await screen.findByText("Nobody knows whether this was saved.")).toBeInTheDocument()
     expect(screen.queryByRole("button", { name: "Save change" })).not.toBeInTheDocument()
     await settle()
     expect(controller.calls("POST", CHANGE)).toHaveLength(1)
+  })
+})
+
+describe("the settings before the confirmation", () => {
+  const SETTINGS = "/v1/config/settings"
+  const without = (name: string) => json({ settings: { pop: "test-pop", mode: "enforced", blackhole: { enabled: true, leased: true, max_ttl_seconds: 7200, upstreams: PROVIDERS.filter((provider) => provider.name !== name) } }, loaded_at: ago(1) })
+
+  const fillForm = () => {
+    click("checkbox", /^transit-a/)
+    click("radio", "1 hour")
+    type(/^Reason/, "transit is full")
+  }
+
+  const FORMS = [
+    ["create", CREATE, "Blackhole it", async () => {
+      renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+      await screen.findByRole("group", { name: "Transit providers" })
+      type(/^Address/, HOST)
+      fillForm()
+    }],
+    ["change", CHANGE, "Save change", async () => {
+      await openRule()
+      fireEvent.click(await screen.findByRole("button", { name: "Change" }))
+      await screen.findByRole("dialog", { name: "Change the blackhole" })
+      fillForm()
+    }],
+  ] as const
+
+  const finish = async (path: string, send: string) => {
+    if (path === CREATE) type(/to confirm/, HOST)
+    click("button", send)
+    await waitFor(() => expect(controller.calls("POST", path)).toHaveLength(1))
+  }
+
+  describe.each(FORMS)("of a %s", (_, path, send, fill) => {
+    beforeEach(() => controller.route("POST", path, () => json(rule(), path === CREATE ? 201 : 200)))
+
+    it("are waited for", async () => {
+      await fill()
+      const answer = deferred<Response>()
+      controller.route("GET", SETTINGS, () => answer.promise)
+      click("button", "Continue")
+      await settle()
+      expect(screen.getByRole("button", { name: "Checking…" })).toHaveAttribute("aria-disabled", "true")
+      expect(screen.queryByRole("button", { name: send })).not.toBeInTheDocument()
+      answer.resolve(without("transit-a"))
+      await waitFor(() => expect(screen.getByRole("button", { name: send })).toBeDisabled())
+      expect(screen.getByRole("alert")).toHaveTextContent("transit-a is not in the configuration any more.")
+      expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument()
+    })
+
+    it("do not hold back an answer to an attack when they fail", async () => {
+      await fill()
+      controller.route("GET", SETTINGS, () => failure(500))
+      click("button", "Continue")
+      expect(await screen.findByText("The configuration could not be read again. The controller still checks this request.")).toBeInTheDocument()
+      await finish(path, send)
+    })
+
+    it("do not hold it back for more than 3 seconds, and still count when they come late", async () => {
+      await fill()
+      const answer = deferred<Response>()
+      controller.route("GET", SETTINGS, () => answer.promise)
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+
+      try {
+        click("button", "Continue")
+        await act(() => vi.advanceTimersByTimeAsync(2_900))
+        expect(screen.queryByRole("button", { name: send })).not.toBeInTheDocument()
+        await act(() => vi.advanceTimersByTimeAsync(200))
+      } finally {
+        vi.useRealTimers()
+      }
+
+      expect(screen.getByRole("button", { name: send })).toBeInTheDocument()
+      expect(screen.getByText(/could not be read again/)).toBeInTheDocument()
+      answer.resolve(without("transit-a"))
+      expect(await screen.findByRole("alert")).toHaveTextContent("transit-a is not in the configuration any more.")
+      expect(screen.queryByText(/could not be read again/)).not.toBeInTheDocument()
+    })
+
+    it.each([
+      ["the form changed", () => type(/^Reason/, "another one")],
+      ["it was closed", () => click("button", "Cancel")],
+    ])("change nothing after %s", async (_, leave) => {
+      await fill()
+      const answer = deferred<Response>()
+      controller.route("GET", SETTINGS, () => answer.promise)
+      click("button", "Continue")
+      await settle()
+      leave()
+      // The form of a change is opened again before the answer comes.
+      const opener = screen.queryByRole("button", { name: "Change" })
+
+      if (opener) fireEvent.click(opener)
+      await settle()
+      expect(screen.getByRole("button", { name: "Continue" })).toBeInTheDocument()
+      answer.resolve(without("transit-a"))
+      await settle()
+      await settle()
+      expect(screen.queryByRole("button", { name: send })).not.toBeInTheDocument()
+      expect(screen.queryByText(/not in the configuration any more/)).not.toBeInTheDocument()
+    })
   })
 })
 
@@ -391,7 +501,26 @@ describe("a change that is not possible any more", () => {
     click("radio", "1 hour")
     type(/^Reason/, "transit is full")
     click("button", "Continue")
+    await settle()
     expect(await screen.findByRole("alert")).toHaveTextContent("transit-a is not in the configuration any more.")
+  })
+
+  it("is said at once when a provider of the rule is gone", async () => {
+    configure({ ...on, upstreams: PROVIDERS.slice(1) })
+    hold(rule({ upstreams: [{ name: "transit-a", selected: true, state: "sent_to_edge_router" }] }))
+    await openRule()
+    fireEvent.click(await screen.findByRole("button", { name: "Change" }))
+    expect(await screen.findByRole("alert")).toHaveTextContent("This rule cannot be changed: transit-a is not in the configuration any more. Withdraw the rule instead.")
+    expect(screen.queryByRole("button", { name: "Continue" })).not.toBeInTheDocument()
+  })
+
+  it("says that the rule has ended when it ended since the last second", async () => {
+    await confirmChange()
+    // No tick of the clock comes between the end and the click.
+    recordControllerTime(ago(-1300), performance.now())
+    click("button", "Save change")
+    expect(screen.getByRole("alert")).toHaveTextContent(/^The rule has ended\.$/)
+    expect(controller.calls("POST", CHANGE)).toHaveLength(0)
   })
 
   it("is not offered after the end of the rule, whatever its status says", async () => {

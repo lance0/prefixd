@@ -1,12 +1,13 @@
-import { useEffect, useId, useRef, type ReactNode } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import Link from "next/link"
 import { TriangleAlert } from "lucide-react"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import { useConfigSettings } from "@/hooks/use-api"
 import { useEverySecond } from "@/hooks/use-controller-now"
-import type { TransitProvider } from "@/lib/api"
+import { getConfigSettings, type TransitProvider } from "@/lib/api"
 
 // What the two dialogs for a blackhole share: which transit providers, until when, and what to know before.
 
@@ -14,6 +15,55 @@ import type { TransitProvider } from "@/lib/api"
 export const PROVIDER_MAX_SECONDS = 3600
 
 const ENDS = [600, 1800, 3600]
+
+/** An attack does not wait longer for the settings. The controller checks each request anyway. */
+const SETTINGS_WAIT_MS = 3_000
+
+/**
+ * Reads the settings again before `next`, which is the confirmation, so that the operator decides on
+ * what they say now. It goes on without them when they do not come. After `cancel` nothing happens.
+ */
+export function useSettingsAgain() {
+  const { mutate } = useConfigSettings()
+  const [state, setState] = useState<"idle" | "reading" | "failed">("idle")
+  const turn = useRef(0)
+
+  useEffect(() => () => { turn.current++ }, [])
+
+  const cancel = () => {
+    turn.current++
+    setState("idle")
+  }
+
+  const read = async (next: () => void) => {
+    const own = ++turn.current
+    let isWaiting = true
+
+    const goOn = (result: "idle" | "failed") => {
+      if (own !== turn.current) return
+      setState(result)
+
+      if (isWaiting) next()
+      isWaiting = false
+    }
+
+    setState("reading")
+    const timer = setTimeout(() => goOn("failed"), SETTINGS_WAIT_MS)
+
+    try {
+      const answer = await getConfigSettings("no-store")
+
+      if (own === turn.current) await mutate(answer, { revalidate: false })
+      goOn("idle")
+    } catch {
+      goOn("failed")
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  return { isReading: state === "reading", hasFailed: state === "failed", read, cancel }
+}
 
 /** Another number of minutes than those. */
 export type End = number | "other" | null
@@ -171,6 +221,8 @@ export function UntestedProviders({ names, address, confirmed, onChange }: { nam
     </div>
   ))
 }
+
+export const SettingsNotRead = () => <p role="status" className="text-pretty text-warning">The configuration could not be read again. The controller still checks this request.</p>
 
 /** A button that can no longer be used loses the focus, and a keyboard would be outside of the dialog. */
 export function Refusal({ children }: { children: ReactNode }) {
