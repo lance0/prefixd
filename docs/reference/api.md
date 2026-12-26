@@ -1417,7 +1417,7 @@ Authorization: Bearer <token>
 | `source` | string | Exact case-sensitive source, 1–256 UTF-8 bytes without NUL; omit for all sources. `All` and `all` are literal identifiers. |
 | `vector` | string | Exact case-sensitive vector, 1–256 UTF-8 bytes without NUL; omit for all vectors. |
 | `outcome` | string | Comma-separated exact [outcomes](#event-outcomes); every token must be valid and nonempty. `not_recorded` matches events without a recorded outcome. Omit for every outcome. |
-| `attack` | string | Only [open attacks](#open-attacks) of this POP with one of these comma-separated coverages: `all`, `some`, `none`, `unknown`; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule. |
+| `attack` | string | Only [open attacks](#open-attacks) of this POP with one of these comma-separated coverages: `all`, `some`, `none`, `unknown`; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule. `covered` adds what a live [blackhole at transit providers](#blackhole-at-transit-providers) of this POP covers: the latest ban of each source, vector and victim that its source has not ended since, however old it is and also without `reports_end`. |
 | `mitigation_id` | UUID | Only bans whose `outcome_mitigation_ids` contains this rule. Unbans, duplicates and refused bans never match. That includes a refused ban that renewed this rule as the earned smaller one: only its `outcome_reason` names the rule, as `renewed <id> instead`. An unknown UUID returns an empty list. |
 | `limit` | integer | Max results (default 100, max 1000) |
 | `cursor` | string | Opaque `e1` continuation from the previous `next_cursor` (maximum 128 bytes) |
@@ -5981,6 +5981,7 @@ Returns the running daemon configuration with sensitive fields redacted (allowli
     "http": { "listen": "0.0.0.0:8080", "auth": { "mode": "credentials" }, "rate_limit": { "events_per_second": 100, "burst": 500 } },
     "bgp": { "mode": "sidecar", "local_asn": 65010, "default_scope": "global", "vpn_scopes": { "TRANSIT": { "family": "ipv4", "rd": "64500:40", "route_targets": ["64500:777"], "allow_source_only": false } }, "neighbors": [{ "name": "172.30.30.3", "address": "172.30.30.3", "peer_asn": 65001, "afi_safi": ["ipv4-flowspec"] }] },
     "guardrails": { "require_ttl": true, "dst_prefix_minlen": 32, "dst_prefix_maxlen": 32, "max_ports": 5 },
+    "blackhole": { "enabled": true, "leased": true, "max_ttl_seconds": 3600, "upstreams": [{ "name": "transit-a", "tested_ipv4": "2026-12-20", "tested_ipv6": null }] },
     "quotas": { "max_active_per_customer": 20, "max_active_global": 500 },
     "timers": { "default_ttl_seconds": 120, "min_ttl_seconds": 30, "max_ttl_seconds": 1800, "reconciliation_interval_seconds": 30 },
     "storage": { "connection_string": "[redacted]" },
@@ -5992,7 +5993,7 @@ Returns the running daemon configuration with sensitive fields redacted (allowli
 }
 ```
 
-> **Note:** TLS paths, bearer token env vars, BGP passwords, gRPC endpoints, router ID, and safelist prefixes are omitted. `bgp.default_scope` and `bgp.vpn_scopes` are included for authenticated readers; RD, route-target and infrastructure-prefix selectors are routing configuration, not credentials.
+> **Note:** TLS paths, bearer token env vars, BGP passwords, gRPC endpoints, router ID, and safelist prefixes are omitted. `bgp.default_scope` and `bgp.vpn_scopes` are included for authenticated readers; RD, route-target and infrastructure-prefix selectors are routing configuration, not credentials. `blackhole` lists the names and test dates of the [transit providers](configuration.md#transit-providers); their markers, networks and edge routers, and the blackhole communities and next hops, are omitted.
 
 ### Config Inventory
 

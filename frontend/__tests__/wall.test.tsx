@@ -302,6 +302,20 @@ describe("what it shows", () => {
       expect(screen.getByRole("main")).not.toHaveTextContent(/No attacks reported|sent no rate/)
     })
 
+    it("shows one that a blackhole at a transit provider covers, however old its report is", async () => {
+      live = [{ ...rule("203.0.113.9"), action_type: "blackhole", vector: "unknown", policy_decision: null, protocol: null, dst_ports: [], upstreams: [{ name: "transit-a", selected: true }] }]
+      const { mitigation_id } = live[0]
+      const covered: Event = { ...report("203.0.113.9", "covered"), ingested_at: at(-1800), outcome_mitigation_ids: [mitigation_id] }
+      controller.route("GET", `/v1/mitigations/${mitigation_id}`, () => json(live[0]))
+      controller.route("GET", "/v1/events", ({ query }) => list("events", query.get("attack")?.split(",").includes("covered") ? [covered] : []))
+      open(WALL.href)
+      await settled()
+      await waitFor(() => expect(title()).toHaveTextContent("An attack is reported on 1 address."))
+      const attacks = screen.getByRole("region", { name: "Attacks" })
+      expect(attacks).toHaveTextContent("203.0.113.9")
+      expect(attacks).not.toHaveTextContent("No rule")
+    })
+
     it("is quiet again when the controller has closed it", async () => {
       hold([hours(2, "guardrail_rejected")])
       open(WALL.href)

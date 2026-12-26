@@ -402,12 +402,16 @@ fn is_live(rule: &Mitigation, withdrawals: &[WithdrawalRequest], now: Timestamp)
         })
 }
 
-fn is_incoming(event: &AttackEvent) -> bool {
+fn has_direction(event: &AttackEvent, direction: &str) -> bool {
     event
         .raw_details
         .as_ref()
         .and_then(|v| v.pointer("/_prefixd/direction"))
-        .is_some_and(|d| d == "incoming")
+        .is_some_and(|d| d == direction)
+}
+
+fn is_incoming(event: &AttackEvent) -> bool {
+    has_direction(event, "incoming")
 }
 
 fn record_ban_mitigation(events: &mut [AttackEvent], event_id: Uuid, mitigation_id: Uuid) {
@@ -2161,6 +2165,42 @@ impl RepositoryTrait for MockRepository {
         pause_once(&self.after_attack_read).await;
         rows.sort_by_key(|row| (row.ingested_at, row.event_id));
         Ok(rows)
+    }
+
+    async fn covered_bans(&self, pop: &str, now: Timestamp) -> Result<Vec<Uuid>> {
+        let live: Vec<_> = {
+            let mitigations = self.mitigations.lock().unwrap();
+            let withdrawals = self.withdrawals.lock().unwrap();
+            (mitigations.iter())
+                .filter(|m| m.pop == pop && m.upstreams.is_some() && is_live(m, &withdrawals, now))
+                .map(|m| m.mitigation_id)
+                .collect()
+        };
+        let events = self.events.lock().unwrap();
+        let unbans = self.unban_replays.lock().unwrap();
+        let ends = |unban: &AttackEvent, ban: &AttackEvent| {
+            unban.action == "unban"
+                && unbans.contains_key(&unban.event_id)
+                && unban.source == ban.source
+                && unban.victim_ip == ban.victim_ip
+                && unban.ingested_at >= ban.ingested_at
+                && (unban.attack_vector().unban_selects(ban.attack_vector())
+                    || (ban.external_event_id.is_some()
+                        && unban.external_event_id == ban.external_event_id))
+                && !(has_direction(unban, "outgoing") && is_incoming(ban))
+        };
+        let mut covered: Vec<_> = (events.iter())
+            .filter(|ban| {
+                ban.action == "ban"
+                    && ban.outcome.outcome == crate::domain::EventOutcome::Covered
+                    && (ban.outcome.outcome_mitigation_ids.iter()).any(|id| live.contains(id))
+                    && !events.iter().any(|unban| ends(unban, ban))
+            })
+            .collect();
+        covered.sort_by_key(|ban| std::cmp::Reverse(ban.ingested_at));
+        let mut seen = std::collections::HashSet::new();
+        covered.retain(|ban| seen.insert((&ban.source, &ban.vector, &ban.victim_ip)));
+        Ok(covered.into_iter().map(|ban| ban.event_id).collect())
     }
 
     async fn end_attacks(

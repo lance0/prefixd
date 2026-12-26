@@ -181,6 +181,15 @@ async fn a_marker_stays_inside(db: Db) {
         if path == format!("{CREATE}/{id}") {
             assert_eq!(names_of(&answer), both, "{answer}");
         }
+        if path == "/v1/config/settings" {
+            assert_eq!(
+                answer["settings"]["blackhole"],
+                json!({"enabled": true, "leased": false, "max_ttl_seconds": 3600, "upstreams": [
+                    {"name": "transit-b", "tested_ipv4": null, "tested_ipv6": "2026-12-01"},
+                    {"name": "transit-a", "tested_ipv4": "2026-12-01", "tested_ipv6": null}
+                ]})
+            );
+        }
         if path.starts_with("/v1/audit?") {
             let entries = answer["entries"].as_array().unwrap();
             let entry = (entries.iter())
@@ -424,6 +433,65 @@ async fn a_ban_that_is_covered_changes_no_rule(db: Db) {
     let rules = w.rules().await;
     assert_eq!(rules.len(), 2);
     assert!(rules[1].is_active() && rules[1].upstreams.is_none());
+}
+
+/// A hand-made rule names no attack, so the ban is the only sign that one goes on. It
+/// is listed until its source ends it or the rule is gone, however old it is and
+/// also with `reports_end` off.
+async fn a_covered_attack_stays_listed_as_long_as_the_rule(db: Db) {
+    let from_other = |id: &str, action: &str| {
+        let mut report = at_host(id, action);
+        report["source"] = json!("alertmanager");
+        report
+    };
+    for on in [&[FNM, "alertmanager"][..], &[]] {
+        let db = db.fresh().await;
+        let w = World::with_playbooks(&db, HOLE, |settings| {
+            providers(settings);
+            settings.correlation = correlation(on);
+        });
+        let covered = async || {
+            let listed = w.listed("?attack=none,unknown,covered").await;
+            listed.into_iter().map(|(id, _)| id).collect::<Vec<_>>()
+        };
+        let mut request = hole(HOST, &["transit-a"]);
+        request["ttl_seconds"] = json!(3000);
+        let (status, answer) = w.call("POST", CREATE, request).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert!(covered().await.is_empty());
+        let mut incoming = at_host("b2", "ban");
+        incoming["direction"] = json!("incoming");
+        for report in [at_host("b1", "ban"), incoming, from_other("x1", "ban")] {
+            w.advance(1);
+            assert_eq!(send(&w, report).await["status"], "covered", "{on:?}");
+        }
+        // Longer than a report counts by itself.
+        w.advance(1200);
+        assert_eq!(w.listed("?attack=none,unknown").await, []);
+        assert_eq!(covered().await, ["b2", "x1"], "{on:?}: the latest of each");
+        assert_eq!(
+            w.listed("?attack=covered&source=alertmanager").await.len(),
+            1
+        );
+        let mut other = at_host("b3", "unban");
+        other["vector"] = json!("syn_flood");
+        send(&w, other).await;
+        assert_eq!(
+            covered().await,
+            ["b2", "x1"],
+            "{on:?}: another kind of attack"
+        );
+        let mut other = at_host("b4", "unban");
+        other["direction"] = json!("outgoing");
+        send(&w, other).await;
+        assert_eq!(covered().await, ["b2", "x1"], "{on:?}: another direction");
+        w.advance(1);
+        send(&w, at_host("b2", "unban")).await;
+        assert_eq!(covered().await, ["x1"], "{on:?}: its source ended it");
+        assert_eq!(withdraw(&w, &only(&w).await).await, StatusCode::OK);
+        let gone = w.listed("?attack=covered").await;
+        assert!(gone.is_empty(), "{on:?}: {gone:?}");
+    }
 }
 
 /// Whatever the source and vector, and also with `reports_end` off.
@@ -697,6 +765,7 @@ super::crossings::stores!(
     a_marker_stays_inside,
     a_request_with_providers_is_exact,
     a_ban_that_is_covered_changes_no_rule,
+    a_covered_attack_stays_listed_as_long_as_the_rule,
     no_unban_ends_a_rule_with_providers,
     an_unban_ends_its_own_rule_and_keeps_the_providers,
     a_pending_withdrawal_wins_over_an_unban,

@@ -176,7 +176,8 @@ const lastOpen = new WeakMap<Event[], { now: number; held: Event[]; open: Event[
 /**
  * The reports of open attacks, the oldest first.
  *
- * `held` are those that the controller holds open without a certain rule. They count
+ * `held` are those that the controller holds open without a certain rule, or that a
+ * blackhole at transit providers covers. They count
  * whatever their age: some detectors report an attack once and are silent until its end.
  * Of the others, and for detectors that never report an end, it is what a detector
  * reported in the last 15 minutes and has not called off since. A report counts whatever

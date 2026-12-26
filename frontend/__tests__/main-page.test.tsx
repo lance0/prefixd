@@ -655,6 +655,8 @@ describe.each(views)("a rule added by hand, which names no kind of attack, on th
       report("203.0.113.1", { event_id: "over", action: "unban", outcome: "rule_kept", ingested_at: at(-50) }),
       report("203.0.113.1", { ...linked, ...change }),
     ]
+    // The detector ended it, so the controller does not hold it open.
+    controller.route("GET", "/v1/events", ({ query }) => list("events", query.has("attack") ? [] : events))
     await open(view)
     const needs = await screen.findByRole("region", { name: "Needs you" })
     await waitFor(() => expect(needs).toHaveTextContent(/203\.0\.113\.1.*No rule\./))

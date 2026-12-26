@@ -596,6 +596,10 @@ pub trait RepositoryTrait: Send + Sync {
         scope: crate::domain::AttackScope<'_>,
         now: Timestamp,
     ) -> Result<Vec<crate::domain::AttackRow>>;
+    /// The latest ban of each source, vector and victim that a live blackhole of
+    /// `pop` at transit providers covers (ADR 029) and that its source has not
+    /// ended since. `reports_end` does not matter. Rules are judged live at `now`.
+    async fn covered_bans(&self, pop: &str, now: Timestamp) -> Result<Vec<Uuid>>;
     /// Store these ends. The earliest end of an attack counts, so storing one
     /// twice is harmless. COMMIT has no deadline here.
     async fn end_attacks(
