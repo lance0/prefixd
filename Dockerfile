@@ -25,6 +25,7 @@ RUN cargo build --locked --release --bins && rm -rf src
 # Copy actual source code
 COPY src ./src
 COPY migrations ./migrations
+COPY release ./release
 
 # Stamp only the application layer. Git metadata is not in this build context.
 ARG PREFIXD_BUILD_REF

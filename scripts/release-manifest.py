@@ -35,9 +35,11 @@ refused. The install contract never falls back to an unsigned release.
 from __future__ import annotations
 
 import argparse
+import difflib
 import hashlib
 import json
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -69,7 +71,7 @@ REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 PLATFORM_RE = re.compile(r"^linux/[a-z0-9]+$")
 GUIDE_RE = re.compile(r"^(docs/[A-Za-z0-9._/-]+)#([A-Za-z0-9_-]+)$")
 MIGRATION_RE = re.compile(r"^migrations/(\d{3})_\w+\.sql$", re.ASCII)
-HEADING_RE = re.compile(r"^#{3,6}\s+(.+?)\s*$")
+HEADING_RE = re.compile(r"^#{2,6}\s+(.+?)\s*$")
 RUSTBGPD_MINIMUM_RE = re.compile(
     r"const\s+MINIMUM_DAEMON_VERSION:\s*\[u64;\s*3\]\s*=\s*"
     r"\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\];"
@@ -361,7 +363,9 @@ def load_policy(path: Path, source_root: Path) -> dict:
         for index, upgrade in enumerate(upgrades):
             where = f"policy.releases.{target}.upgrades[{index}]"
             upgrade = require_object(upgrade, where)
-            require_keys(upgrade, {"from", "guide", "migration"}, where)
+            require_keys(
+                upgrade, {"from", "guide", "migration"}, where, {"compose", "points", "not_shown"}
+            )
             source = parse_version(upgrade["from"], f"{where}.from")
             if source == target:
                 fail(f"{where}.from must differ from the target release")
@@ -377,6 +381,119 @@ def load_policy(path: Path, source_root: Path) -> dict:
                 fail(f"{where}.migration.kind must be none or one_way")
             require_int(migration["schema_before"], f"{where}.migration.schema_before")
     return policy
+
+
+def note_coverage(root: Path, policy: dict, version: str, *, pending: bool):
+    """Use the same bullets before assembly, after the roll and across skipped releases."""
+    changelog = runpy.run_path(str(Path(__file__).with_name("assemble-changelog.py")))
+    try:
+        text = changelog["assemble"](
+            (root / "CHANGELOG.md").read_text(encoding="utf-8"), changelog["load_fragments"](root)
+        )
+        sections = changelog["released_sections"](text)
+        unreleased = changelog["split_unreleased"](text)[1]
+    except (ValueError, OSError) as error:
+        fail(f"cannot check upgrade notes: {error}")
+
+    def notes(section):
+        for line in section.splitlines():
+            if not line.lstrip().startswith("#") or line.rstrip() == "### Upgrade notes":
+                continue
+            title = re.sub("[^a-z]", "", line.lower())
+            if title.startswith("upgrade") or difflib.get_close_matches(
+                title, ["upgradenotes"], cutoff=0.8
+            ):
+                fail(f"Use the exact heading '### Upgrade notes' instead of {line!r}.")
+        for category, body in changelog["subsections"](section)[1]:
+            if category == "Upgrade notes":
+                try:
+                    bullets = changelog["bullets"](body, strict=True)
+                except ValueError as error:
+                    fail(f"Upgrade notes: {error}")
+                for bullet in bullets:
+                    # Later links can cross-reference another change.
+                    prose = changelog["FRAGMENT_RELATIVE_LINK"].sub(
+                        lambda m: "code" if m.group("tick") else m.group(), bullet
+                    )
+                    link = re.search(
+                        r"(?<!!)\[[^]]+\]\(docs/how-to/upgrading\.md#([A-Za-z0-9_-]+)\)", prose
+                    )
+                    if not link:
+                        fail(
+                            "Link this Upgrade notes bullet to docs/how-to/upgrading.md#<section>: "
+                            + bullet[:90]
+                        )
+                    anchor = link[1]
+                    guide_heading(root, "docs/how-to/upgrading.md", anchor, "Upgrade notes")
+                    yield anchor, bullet
+
+    def add_notes(expected, section):
+        for anchor, bullet in notes(section):
+            if anchor in expected:
+                fail(
+                    f"Two Upgrade notes link first to #{anchor}; give each its own section: {bullet[:90]}"
+                )
+            expected[anchor] = bullet
+
+    releases = policy["releases"]
+    current = {}
+    add_notes(current, unreleased)
+    if pending:
+        targets = [v for v in releases if version_key(v) > version_key(version)]
+        if not targets and current:
+            fail("uncovered upgrade note: add the next release to release/upgrades.json")
+    else:
+        targets = [version]
+    for target in targets:
+        hops = releases[target]["upgrades"]
+        if pending and not hops and current:
+            fail(f"uncovered upgrade note: no source for {target}")
+        for hop in hops:
+            source = hop["from"]
+            where = f"release/upgrades.json {source} -> {target}"
+            path, anchor = parse_guide(hop["guide"], f"{where}.guide")
+            heading, _ = guide_heading(root, path, anchor, f"{where}.guide")
+            check_guide_target(heading, source, target, f"{where}.guide")
+            expected = current.copy()
+            for name, section in sections.items():
+                if VERSION_RE.fullmatch(name) and version_key(source) < version_key(
+                    name
+                ) <= version_key(target):
+                    add_notes(expected, section)
+            if hop.get("compose") not in ("images_only", "files"):
+                fail(f"{where}.compose must be images_only or files")
+            points = hop.get("points")
+            if not isinstance(points, list):
+                fail(f"{where}.points must be a list")
+            covered = set()
+            for point in points:
+                require_object(point, f"{where}.points item")
+                require_keys(point, {"when", "text", "guide"}, where)
+                if point["when"] not in ("check", "before", "after"):
+                    fail(f"{where}: point must be check, before or after")
+                text = require_string(point["text"], f"{where} point text")
+                if not text.strip() or "\n" in text:
+                    fail(f"{where}: write a one-line sentence for the point")
+                path, anchor = parse_guide(point["guide"], where)
+                guide_heading(root, path, anchor, where)
+                if path == "docs/how-to/upgrading.md":
+                    covered.add(anchor)
+            for key, reason in require_object(hop.get("not_shown"), f"{where}.not_shown").items():
+                if key not in expected:
+                    fail(f"{where}: no upgrade note for not_shown anchor {key}")
+                if not require_string(reason, f"{where} not_shown reason").strip():
+                    fail(f"{where}: note {key} needs a reason")
+                if key in covered:
+                    fail(f"{where}: note {key} appears more than once")
+                covered.add(key)
+            missing = [
+                f"{key}: {bullet[:90]}" for key, bullet in expected.items() if key not in covered
+            ]
+            if missing:
+                fail(
+                    f"{where}: uncovered upgrade note(s); add points or not_shown:\n"
+                    + "\n".join(missing)
+                )
 
 
 def parse_digests(path: Path, images: dict) -> dict:
@@ -501,6 +618,7 @@ def qualify(args):
 
     migrations = migration_entries(source_root, "HEAD")
     upgrades = build_upgrades(policy, version, migrations, source_root)
+    note_coverage(source_root, policy, version, pending=False)
     validate_upgrades(
         {"upgrades": upgrades, "release": {"repository": DEFAULT_REPOSITORY, "tag": f"v{version}"}},
         version,
@@ -516,6 +634,7 @@ def check_policy(args):
     version = tomllib.loads(cargo)["package"]["version"]
     if version == version_at(source_root, args.base):
         verify_unpublished(policy)
+        note_coverage(source_root, policy, version, pending=True)
         print(f"release policy ok; version {version} is unchanged from {args.base}")
         return
     args.version = version

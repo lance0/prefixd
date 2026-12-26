@@ -505,7 +505,7 @@ pub struct MitigationResponse {
     pub last_event_id: Uuid,
     /// Scope hash for deduplication
     pub scope_hash: String,
-    /// Current lifecycle reason, replaced on withdrawal.
+    /// Current lifecycle reason. Below Operator, empty for operator or unverified withdrawals.
     pub reason: String,
     /// Omitted for manual and pre-migration mitigations.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -572,9 +572,18 @@ pub struct UpstreamResponse {
     pub warning: Option<String>,
 }
 
+fn blackhole_scope_warning(settings: &crate::config::Settings) -> Option<&'static str> {
+    (!settings.bgp.default_scope.is_global()).then_some(
+        "This blackhole goes into the global routing table and may not stop traffic in a VRF unless the router imports the route into that VRF.",
+    )
+}
+
 /// Next hop and communities frozen into a blackhole at admission (ADR 027).
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct BlackholeRouteResponse {
+    /// Manual creation only, when automatic FlowSpec uses a VPN scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
     /// Discard next hop, in the victim's address family.
     #[schema(example = "192.0.2.66")]
     pub next_hop: String,
@@ -591,6 +600,7 @@ impl BlackholeRouteResponse {
         upstreams: Option<&crate::domain::UpstreamIntent>,
     ) -> Self {
         Self {
+            warning: None,
             next_hop: rule.next_hop.to_string(),
             communities: rule
                 .communities
@@ -682,8 +692,72 @@ impl MitigationResponse {
     }
 }
 
+/// Shared frames have no principal. Only a role check or positive evidence
+/// from the ledger can release a withdrawn row's replacement reason.
+#[derive(Default)]
+struct WithdrawalVisibility {
+    operator: bool,
+    automatic: Vec<Uuid>,
+}
+
+impl WithdrawalVisibility {
+    async fn load<'a>(
+        state: &AppState,
+        principal: &AuthPrincipal,
+        rows: impl Iterator<Item = &'a Mitigation>,
+    ) -> Self {
+        let operator = principal.has_role(crate::domain::OperatorRole::Operator);
+        let mut automatic = Vec::new();
+        if !operator {
+            let ids: Vec<_> = rows
+                .filter(|m| m.status == MitigationStatus::Withdrawn)
+                .map(|m| m.mitigation_id)
+                .collect();
+            if !ids.is_empty() {
+                match state.repo.automatic_withdrawals(&ids).await {
+                    Ok(mut found) => {
+                        found.sort_unstable();
+                        automatic = found;
+                    }
+                    Err(error) => log_server_error(
+                        &error,
+                        "withdrawal origin unavailable; hiding withdrawn reasons",
+                    ),
+                }
+            }
+        }
+        Self {
+            operator,
+            automatic,
+        }
+    }
+
+    fn reason<'a>(&self, m: &'a Mitigation) -> Option<&'a str> {
+        (self.operator
+            || m.status != MitigationStatus::Withdrawn
+            || self.automatic.binary_search(&m.mitigation_id).is_ok())
+        .then_some(&m.reason)
+    }
+}
+
 impl From<&Mitigation> for MitigationResponse {
     fn from(m: &Mitigation) -> Self {
+        Self::visible(m, &WithdrawalVisibility::default())
+    }
+}
+
+impl MitigationResponse {
+    fn for_operator(m: &Mitigation) -> Self {
+        Self::visible(
+            m,
+            &WithdrawalVisibility {
+                operator: true,
+                automatic: Vec::new(),
+            },
+        )
+    }
+
+    fn visible(m: &Mitigation, visibility: &WithdrawalVisibility) -> Self {
         Self {
             announcement_outcome: None,
             withdrawal_pending: None,
@@ -713,7 +787,7 @@ impl From<&Mitigation> for MitigationResponse {
             triggering_event_id: m.triggering_event_id,
             last_event_id: m.last_event_id,
             scope_hash: m.scope_hash.clone(),
-            reason: m.reason.clone(),
+            reason: visibility.reason(m).unwrap_or_default().to_owned(),
             policy_decision: m
                 .policy_decision
                 .as_ref()
@@ -5212,7 +5286,12 @@ pub async fn list_mitigations(
         None
     };
     let count = mitigations.len();
-    let include_withdrawal_details = principal.has_role(crate::domain::OperatorRole::Operator);
+    let visibility = WithdrawalVisibility::load(
+        &state,
+        &principal,
+        mitigations.iter().map(|r| &r.mitigation),
+    )
+    .await;
 
     // Only legacy rows need a live group lookup.
     let mut group_map = std::collections::HashMap::new();
@@ -5230,11 +5309,9 @@ pub async fn list_mitigations(
         .iter()
         .map(|row| {
             let m = &row.mitigation;
-            let mut resp = MitigationResponse::from(m);
-            resp.withdrawal_pending = withdrawal_pending_field(
-                row.withdrawal_pending.as_ref(),
-                include_withdrawal_details,
-            );
+            let mut resp = MitigationResponse::visible(m, &visibility);
+            resp.withdrawal_pending =
+                withdrawal_pending_field(row.withdrawal_pending.as_ref(), visibility.operator);
             // Add lightweight correlation summary for correlated mitigations
             if m.policy_decision.is_none()
                 && let Some(group_id) = m.signal_group_id
@@ -5299,12 +5376,12 @@ pub async fn get_mitigation(
         withdrawal_pending,
     } = row;
 
-    let mut response = MitigationResponse::from(&mitigation);
+    let visibility =
+        WithdrawalVisibility::load(&state, &principal, std::iter::once(&mitigation)).await;
+    let mut response = MitigationResponse::visible(&mitigation, &visibility);
     response.show_upstreams(&mitigation, &state).await;
-    response.withdrawal_pending = withdrawal_pending_field(
-        withdrawal_pending.as_ref(),
-        principal.has_role(crate::domain::OperatorRole::Operator),
-    );
+    response.withdrawal_pending =
+        withdrawal_pending_field(withdrawal_pending.as_ref(), visibility.operator);
     if mitigation.is_active() && !mitigation.is_dry_run_origin() {
         use crate::domain::{BlackholeExportEvidence, ExportObservation};
         // The reconciler's last snapshot; this request never reads the speaker.
@@ -5701,6 +5778,9 @@ async fn create_blackhole(
     let mut response = MitigationResponse::from(&mitigation);
     response.show_upstreams(&mitigation, state).await;
     publish_mitigation_created(state, &mitigation, &actor, response.clone(), turn).await;
+    if let Some(route) = &mut response.blackhole {
+        route.warning = blackhole_scope_warning(&state.settings);
+    }
     tracing::info!(mitigation_id = %mitigation.mitigation_id, victim_ip = %mitigation.victim_ip,
         providers = ?req.upstreams, unconfirmed = admission.unconfirmed, "created manual blackhole");
     let status = if admission.unconfirmed {
@@ -5780,7 +5860,7 @@ pub async fn withdraw_mitigation(
     Ok(
         match withdraw_one(&state, id, &operator_id, &req.reason, &turn, &sessions).await {
             Ok((row, None)) => {
-                let mut response = MitigationResponse::from(&row);
+                let mut response = MitigationResponse::for_operator(&row);
                 response.show_upstreams(&row, &state).await;
                 Json(response).into_response()
             }
@@ -7068,6 +7148,67 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        #[tokio::test]
+        async fn manual_blackhole_warns_only_with_a_vpn_default() {
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            for vpn in [false, true] {
+                let mut state = state(
+                    OperationMode::Enforced,
+                    Arc::new(MockRepository::new()),
+                    Arc::new(FaultyBlackholes::default()),
+                    AuthMode::None,
+                );
+                let settings = &mut Arc::get_mut(&mut state).unwrap().settings;
+                if vpn {
+                    settings.bgp.default_scope = "TRANSIT".into();
+                    settings.bgp.vpn_scopes = crate::config::parse_yaml(
+                        "TRANSIT: {family: ipv4, rd: '64500:40', route_targets: ['64500:777']}",
+                    )
+                    .unwrap();
+                }
+                settings.blackhole.leased = true;
+                settings.blackhole.upstreams = crate::config::parse_yaml(
+                    "[{name: transit-a, marker: '64500:900:1', prefixes: [203.0.113.0/24],\
+                      edge_routers: [198.51.100.9], tested_ipv4: 2026-12-01}]",
+                )
+                .unwrap();
+                let app = crate::api::create_test_router(
+                    state
+                        .with_lease(Arc::new(crate::domain::LeaseKeeper::new("test".into(), 60)))
+                        .unwrap(),
+                );
+                let answer = app
+                    .clone()
+                    .oneshot(
+                        Request::get("/v1/config/settings")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(answer.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let config: Value = serde_json::from_slice(&bytes).unwrap();
+                let warning = config["settings"]["blackhole"].get("warning");
+                for (host, provider) in [("203.0.113.10", false), ("203.0.113.11", true)] {
+                    let mut body = create(host, Some(host));
+                    if provider {
+                        body["upstreams"] = json!(["transit-a"]);
+                    }
+                    let (status, row) = send(&app, "/v1/mitigations", None, body).await;
+                    assert_eq!(status, StatusCode::CREATED, "{row}");
+                    assert_eq!(row["blackhole"].get("warning"), warning);
+                }
+                assert_eq!(warning.is_some(), vpn);
+                if let Some(text) = warning {
+                    let text = text.as_str().unwrap();
+                    assert!(text.contains("global") && text.contains("VRF"), "{text}");
+                }
+            }
         }
 
         /// A provider blackhole is an Admin's in every auth mode, and only its
