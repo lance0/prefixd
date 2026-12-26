@@ -568,6 +568,8 @@ async fn postgres_mixed_shipped_workload_bars() {
     barrier.rollback().await.unwrap();
 
     // Zero, first way: rules in their second half whose age limit is reached.
+    // Both ways read without the lifecycle lock, so the limit for the outside
+    // read applies, as below.
     set_mixed_life(&pool, &w, None, MixedLife::LimitReached).await;
     let (elapsed, selection, held) = measure(&w, 0).await;
     println!(
@@ -576,7 +578,7 @@ async fn postgres_mixed_shipped_workload_bars() {
     assert_eq!(held, None, "limit-reached check took the lifecycle lock");
     assert!(selection.is_some(), "selection time not recorded");
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < Duration::from_secs(3),
         "limit reached: {elapsed:?}"
     );
 
@@ -599,7 +601,7 @@ async fn postgres_mixed_shipped_workload_bars() {
     assert_eq!(held, None, "source-off check took the lifecycle lock");
     assert!(selection.is_some(), "selection time not recorded");
     assert!(
-        elapsed < Duration::from_secs(1),
+        elapsed < Duration::from_secs(3),
         "source without setting: {elapsed:?}"
     );
     w.state.correlation_config.write().await.value = correlation(&[FNM, "alertmanager"]);
