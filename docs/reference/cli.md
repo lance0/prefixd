@@ -557,8 +557,11 @@ version than the release. Do not downgrade based on this check.
 ### Verify an upgrade
 
 Run a trusted host copy of `prefixdctl` from the deployment checkout.
-Install [cosign 3.1.6](https://docs.sigstore.dev/cosign/system_config/installation/)
-independently on `PATH`. Other versions are refused. For example:
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) checks
+the release signature. The command selects one verifier for both releases
+and reports it on stderr. Install cosign 3.1.6 on `PATH` or leave it absent
+to use the official image by digest. A broken installation or another version
+stops the check. For example:
 
 ```bash
 prefixdctl --token-file .prefixd/cli.token update verify \
@@ -578,12 +581,24 @@ and a `plan` array. No commands in the plan run. The plan pins the signed
 image digests and names each step with a link to the guide section for that
 step. It prints no preflight, backup or container command, because those
 depend on the deployment. Confirm that any database dump you take covers the
-database your controller actually uses. The verifier never pulls or
-replaces images, changes `.env`, starts containers or connects to PostgreSQL.
+database your controller actually uses. The verifier leaves deployment images,
+containers and `.env` alone and does not connect to PostgreSQL.
+
+The Docker verifier uses the default local socket (`/var/run/docker.sock`).
+It ignores `DOCKER_HOST`, Docker contexts and the Docker login. For rootless
+Docker, other contexts or SELinux enforcing mode, install cosign 3.1.6 on
+the host. Online, Docker has five minutes to pull the missing image from
+GHCR (about 70 MB) and keeps it in the local cache.
+
+Each temporary container runs as the calling UID and GID with a read-only
+root, no capabilities and no Docker socket. Only fetching Sigstore's public
+trust keys (`cosign initialize`) needs network access and a writable private
+directory. The signature check (`cosign verify-blob`) reads a private copy of
+the evidence and trusted root mounted read-only, with networking disabled.
 Online verification needs direct HTTPS access to GitHub and Sigstore, and
 to GHCR for signed source images. Proxy variables such as `HTTPS_PROXY` are
-ignored. Use offline verification on a proxy-only host. Online verification
-writes only private temporary files. Each run fetches fresh Sigstore TUF
+ignored. Use offline verification on a proxy-only host. Each online run
+fetches fresh Sigstore TUF
 metadata once with `cosign initialize` in a temporary home, then verifies every
 signature against that trusted root. It never reads or changes `~/.sigstore`,
 including a custom mirror set there.
@@ -623,6 +638,13 @@ including a custom mirror set there.
   `unverified source` alone does not mean the host has drifted.
 
 #### Offline verification
+
+Without host cosign, cache the pinned image on the verifying host before
+disconnecting. Offline checks never pull an image.
+
+```bash
+docker pull ghcr.io/sigstore/cosign/cosign@sha256:7d08ec40d6f6fd9ced81a498c367ee6d4dd90d73218f58a791f78661bdbef769
+```
 
 On a trusted connected machine, obtain the two release files and separately
 provision the trust material. Use the Sigstore public-good `trusted_root.json`
@@ -1956,11 +1978,12 @@ for operational errors, 2 for usage and 3 for a release download transport
 failure. Read the report on stdout: 7 with `refused` means stop; 7 with
 `manual only` includes the guide and digest pins, not replacement commands.
 A definite tag mismatch or a signature that fails against the supplied
-trust material is a refusal (7). An unconfirmed tag, missing or wrong cosign
-version, unreachable Sigstore TUF repository or malformed offline root means
-incomplete verification (8). Offline, 7 can also mean cosign could not use a
-supplied trusted root that passed the shape check. A verifier crash or verification timeout is an operational
-error (1). Neither a refusal nor incomplete verification produces a plan.
+trust material is a refusal (7). An unconfirmed tag, wrong cosign version,
+unavailable verifier, failed image pull, container crash or timeout, unreachable
+Sigstore TUF repository or malformed offline root means incomplete verification
+(8). Offline, 7 can also mean cosign could not use a supplied trusted root that
+passed the shape check. A host cosign crash or verification timeout is an
+operational error (1). Neither a refusal nor incomplete verification produces a plan.
 Controller observation errors appear in the report rather than using codes 4
 through 6.
 

@@ -131,7 +131,7 @@ pub(super) async fn source(args: &Args, deployment: &Deployment) -> &'static str
         bundle_dir: dir.clone(),
         trusted_root: args.trusted_root.clone(),
         tags: args.tags.clone(),
-        trust_home: args.trust_home.clone(),
+        trust: args.trust.clone(),
     };
     let Ok(source) = authenticate(&source_args, &tag, &mut Report::new()).await else {
         return "unknown: cannot verify signed source release";
