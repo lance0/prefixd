@@ -5659,10 +5659,11 @@ Expect `rustbgpd:0.90.2` in the image list, `config OK` from the strict check an
 
 ```bash
 dc exec -T postgres psql -X -U prefixd -d prefixd -c \
-  "SELECT mitigation_id, victim_ip, created_at FROM mitigations WHERE status IN ('active','escalated') AND created_at > (SELECT applied_at FROM schema_migrations WHERE version = 46);"
+  "SELECT mitigation_id, victim_ip, created_at FROM mitigations WHERE status IN ('active','escalated') AND created_at > (SELECT applied_at FROM schema_migrations WHERE version = 46);" \
+  -c "SELECT id, victim, status FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing') AND created_at > (SELECT applied_at FROM schema_migrations WHERE version = 46);"
 ```
 
-Withdraw each rule the query lists (dashboard, `ctl mitigations withdraw <id> --reason "before restore"`, or API). Stop every controller: `dc stop "prefixd-$profile"`. Restore the dump into a fresh database on the running server and check schema 39:
+Withdraw each rule the query lists (dashboard, `ctl mitigations withdraw <id> --reason "before restore"`, or API). An Admin must also withdraw each diversion listed, under **Scrubbers** in the dashboard or with an Admin token; wait until each one is `withdrawn`, which can take two minutes. Continue only when both queries return no rows. Stop every controller: `dc stop "prefixd-$profile"`. Restore the dump into a fresh database on the running server and check schema 39:
 
 ```bash
 dc exec -T postgres createdb -U prefixd prefixd_restored &&
