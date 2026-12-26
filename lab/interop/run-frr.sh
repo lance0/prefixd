@@ -172,7 +172,6 @@ while read -r image; do
 done < <(awk '$1 == "image:" { print $2 }' "$topology" | sort -u)
 
 $clab deploy -t "$topology"
-if [ "$scenario" = rtbh-prefixd ]; then ssh -G github.com >/dev/null; fi
 # Containers do not inherit this script's affinity, and `sudo containerlab`
 # drops the environment, so pin them here rather than in the topology.
 cpus="$(taskset -pc $$ 2>/dev/null | sed 's/.*: //' || true)"

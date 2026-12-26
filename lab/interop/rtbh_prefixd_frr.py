@@ -152,6 +152,11 @@ def check_lapse(times, limit):
     assert not late, f"lease did not lapse within {limit}s at {late}: {times}"
 
 
+def check_outage_loss(times, limit):
+    late = [node for node in BOTH if times.get(node) is None or times[node] > limit]
+    assert not late, f"provider kept the route beyond {limit}s at {late}: {times}"
+
+
 class PrefixdLab(router.RtbhLab, BlackholeLab):
     TITLE = "Upstream blackholes through prefixd (FRR)"
     SCOPE = "Lab control plane, edge zebra and kernel routes only; no traffic or real transit."
@@ -165,6 +170,9 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
             **super().versions(),
             "controller": self.run(
                 "docker", "exec", self.args.controller, "prefixd", "--version"
+            ).strip(),
+            "controller_image_id": self.run(
+                "docker", "inspect", "-f", "{{.Image}}", self.args.controller
             ).strip(),
         }
 
@@ -342,6 +350,7 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
         self.end(mid)
         remaining = [node for node in BOTH if node not in absent_at]
         absent_at.update(self.loss_times(prefix, remaining, start, 60))
+        check_outage_loss(absent_at, 60)
         self.session(False)
         self.gone(label + "-withdrawn", prefix)
         return {

@@ -12,6 +12,7 @@ from rtbh_prefixd_frr import (
     check_intent,
     check_lapse,
     check_local,
+    check_outage_loss,
     check_refusal,
     check_repair,
     dropped_packets,
@@ -107,6 +108,12 @@ class UpstreamTests(unittest.TestCase):
             check_edge_loss(134.726, 30, 0)
         with self.assertRaises(AssertionError):
             check_edge_loss(None, 30, 120)
+
+    def test_session_outage_requires_every_provider_within_limit(self):
+        check_outage_loss({A: 12, B: 44}, 60)
+        for times in ({A: 12, B: None}, {A: 12}, {A: 12, B: 60.01}):
+            with self.assertRaisesRegex(AssertionError, B):
+                check_outage_loss(times, 60)
 
     def test_session_notice_uses_first_change_not_last_retry(self):
         timeline = []
