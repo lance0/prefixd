@@ -293,6 +293,32 @@ async fn before_ready_a_lease_shortened_by_another_process_is_renewed_at_once() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn before_ready_a_longer_read_does_not_hide_an_unfinished_renewal() {
+    let speaker = LostRenewal {
+        before_apply: Some(Notify::new()),
+        ..LostRenewal::new()
+    };
+    let keeper =
+        LeaseKeeper::new(OWNER.into(), 60).with_fence(Arc::new(ControllerFence::new(false)));
+    keeper.recover(&speaker).await.unwrap();
+    keeper.seed_from_active_rows(&[leased_rule(600)]);
+    advance(Duration::from_secs(125)).await;
+    let mut renewal = std::pin::pin!(keeper.renew_once(&speaker));
+    assert!(futures_util::poll!(&mut renewal).is_pending());
+    // Another process holds the lease longer, then the first renewal lands.
+    assert!(speaker.inner.renew_lease(OWNER, PAIR, 300).await.unwrap());
+    keeper.confirm_lapse(&speaker).await;
+    speaker.before_apply.as_ref().unwrap().notify_one();
+    speaker.release.notify_one();
+    renewal.await;
+    assert_eq!(keeper.health().last_renewal_result, Some("error"));
+    advance(LEASE / 3).await;
+    keeper.renew_once(&speaker.inner).await;
+    let left = speaker.observe_lease(OWNER).await.unwrap().unwrap();
+    assert_eq!(left.remaining_ms, 60_000);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_standby_checks_an_adopted_longer_lease_before_a_normal_one_would_end() {
     let speaker = LostRenewal::new().inner;
     let standby =

@@ -171,8 +171,11 @@ impl LeaseKeeper {
                 // Only a new positive observation revises the protected end.
                 // Failed reads leave the previous monotonic countdown running.
                 let lease = self.lease_duration();
+                let cap = held.renewal_cap;
                 if let Some(end) = &mut held.adopted_until {
-                    *end = started + Duration::from_millis(u64::from(row.remaining_ms));
+                    let seen = started + Duration::from_millis(u64::from(row.remaining_ms));
+                    // An unfinished renewal can still shorten what this read saw.
+                    *end = cap.map_or(seen, |cap| seen.min(cap));
                     // The last tick may have skipped it, and the next one can be too late.
                     if *end < now + lease {
                         self.renew_requested.notify_one();
@@ -181,7 +184,7 @@ impl LeaseKeeper {
                 // The wire value rounds up to ms. Use the lower edge and
                 // charge transit to the sample, never to the next retry.
                 let deadline = started + Duration::from_millis(u64::from(row.remaining_ms - 1));
-                let deadline = held.renewal_cap.map_or(deadline, |cap| deadline.min(cap));
+                let deadline = cap.map_or(deadline, |cap| deadline.min(cap));
                 if let (Some(_), Some(sample)) = (held.generation, held.live.as_mut()) {
                     if deadline <= now {
                         Answer::Unknown("consumed")
