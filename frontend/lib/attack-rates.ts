@@ -34,8 +34,10 @@ export interface Attack {
   reports: number
   /** As `openReports` says. */
   open: boolean
-  /** The IDs of the rules that its reports made, extended or were covered by. */
+  /** The IDs of the rules that its open reports made, extended or were covered by. None when it is over. */
   rules: string[]
+  /** Those of all its reports. A rule of a report that is over need not cover what is reported now. */
+  everyRule: string[]
 }
 
 export interface AttackRates {
@@ -44,23 +46,26 @@ export interface AttackRates {
   /** The loaded reports do not reach back over the whole window, so the span is shorter than it. */
   shortened: boolean
   attacks: Attack[]
+  /** The attack that a rule is or was there for. */
+  attackOf: (rule: Mitigation) => Attack | null
 }
 
 export { attackKey }
 
 /**
- * The attack that a rule is there for. The reports name their rule. A rule that was added by
- * hand has no kind of attack, so its own fields do not find one. Of more than one, it is an
+ * Finds the attack that a rule is there for. The reports name their rule. A rule that was added
+ * by hand has no kind of attack, so its own fields do not find one. Of more than one, it is an
  * open one with the highest rate.
  */
-export function attackOfRule(rule: Mitigation, attacks: Attack[]): Attack | null {
-  const key = attackKey(rule)
-  const own = attacks.find((attack) => attack.key === key)
+function finderOf(attacks: Attack[]): AttackRates["attackOf"] {
+  const byKey = new Map(attacks.map((attack) => [attack.key, attack]))
+  const byRule = new Map<string, Attack>()
 
-  if (own) return own
-  const [first = null] = attacks.filter(({ rules }) => rules.includes(rule.mitigation_id)).toSorted((a, b) => Number(b.open) - Number(a.open) || rateNow(b) - rateNow(a))
+  for (const attack of attacks.toSorted((a, b) => Number(b.open) - Number(a.open) || rateNow(b) - rateNow(a))) {
+    for (const id of attack.everyRule) if (!byRule.has(id)) byRule.set(id, attack)
+  }
 
-  return first
+  return (rule) => byKey.get(attackKey(rule)) ?? byRule.get(rule.mitigation_id) ?? null
 }
 
 /** A point for every whole minute, and one for each end. */
@@ -97,6 +102,7 @@ interface Built {
   start: number
   end: number
   reports: Event[]
+  open: Event[]
   attack: Attack
 }
 
@@ -106,6 +112,10 @@ interface Built {
  * open page adds up for days.
  */
 const built = new Map<number, Map<string, Built>>()
+
+const NO_EVENTS: Event[] = []
+
+const rulesOf = (reports: Event[]) => [...new Set(reports.flatMap(({ action, outcome_mitigation_ids: ids }) => (action === "ban" && ids ? ids : [])))]
 
 /** The last result for each window, since more than one part of a page asks for the same. */
 const results = new WeakMap<ReportPage, Map<number, { held: Event[]; rates: AttackRates }>>()
@@ -150,21 +160,22 @@ function addUp(page: ReportPage, end: number, windowMs: number, held: Event[]): 
     else groups.set(key, [event])
   }
 
-  const open = new Set(openReports(page.events, end, held).map(attackKey))
+  const openOf = Map.groupBy(openReports(page.events, end, held), attackKey)
   const before = built.get(windowMs)
   const now = new Map<string, Built>()
   built.set(windowMs, now)
 
   const attacks = Array.from(groups).flatMap(([key, group]): Attack[] => {
+    const open = openOf.get(key) ?? NO_EVENTS
     // The first point looks back too.
     const bans = group.filter(({ action, ingested_at }) => action === "ban" && Date.parse(ingested_at) > start - REPORT_HOLDS_MS)
     // An open attack stays, however long ago it was reported.
-    const last = bans[0] ?? (open.has(key) ? group.find(({ action }) => action === "ban") : undefined)
+    const last = bans[0] ?? (open.length > 0 ? group.find(({ action }) => action === "ban") : undefined)
 
     if (!last) return []
     const earlier = before?.get(key)
 
-    if (earlier && earlier.start === start && earlier.end === end && earlier.attack.open === open.has(key) && sameList(earlier.reports, group)) {
+    if (earlier && earlier.start === start && earlier.end === end && sameList(earlier.open, open) && sameList(earlier.reports, group)) {
       now.set(key, earlier)
 
       return [earlier.attack]
@@ -179,16 +190,17 @@ function addUp(page: ReportPage, end: number, windowMs: number, held: Event[]): 
       detectors: [...new Set((bans.length > 0 ? bans : [last]).map(({ source }) => source))].toSorted(),
       peak: rates.length > 0 ? rates.reduce((highest, bps) => Math.max(highest, bps)) : null,
       reports: bans.length,
-      open: open.has(key),
-      rules: [...new Set(group.flatMap(({ action, outcome_mitigation_ids: ids }) => (action === "ban" && ids ? ids : [])))],
+      open: open.length > 0,
+      rules: rulesOf(open),
+      everyRule: rulesOf(group),
     }
 
-    now.set(key, { start, end, reports: group, attack })
+    now.set(key, { start, end, reports: group, open, attack })
 
     return [attack]
   })
 
-  return { span: [start, end], shortened, attacks }
+  return { span: [start, end], shortened, attacks, attackOf: finderOf(attacks) }
 }
 
 export const rateNow = (attack: Attack | null | undefined) => attack?.bps.at(-1) ?? 0

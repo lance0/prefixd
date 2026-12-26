@@ -641,6 +641,31 @@ describe.each(views)("a rule added by hand, which names no kind of attack, on th
     expect(panel).toHaveTextContent(/5(\.0)? ?Gbps/)
   })
 
+  it.each<[string, Partial<Event>, Partial<Mitigation>, RegExp]>([
+    ["covered", { outcome: "covered" }, {}, /^1.*1 without/],
+    // The attack that it was extended for counts as long as the rule is there, as with every rule of a detector.
+    ["was extended for", { outcome: "extended" }, { last_event_id: "event-203.0.113.1" }, /^2.*1 without/],
+  ])("is not the rule of a new attack of the kind that it %s before", async (_, change, more, number) => {
+    live = [{ ...byHand(), ...more }]
+    events = [
+      report("203.0.113.1", { event_id: "again", outcome: "paused", ingested_at: at(-40) }),
+      report("203.0.113.1", { event_id: "over", action: "unban", outcome: "rule_kept", ingested_at: at(-50) }),
+      report("203.0.113.1", { ...linked, ...change }),
+    ]
+    await open(view)
+    const needs = await screen.findByRole("region", { name: "Needs you" })
+    await waitFor(() => expect(needs).toHaveTextContent(/203\.0\.113\.1.*No rule\./))
+
+    if (view === "overview") expect(screen.getByText("Attacks", { selector: "dt" }).nextElementSibling).toHaveTextContent(number)
+    else expect(within(screen.getByRole("region", { name: "Attacks" })).getByRole("listitem")).toHaveTextContent(/No rule/)
+
+    // The rule still shows the reports that it was there for.
+    fireEvent.click(within(await screen.findByRole("region", { name: "Rules" })).getByRole("button", { name: "203.0.113.1" }))
+    const panel = await details()
+    expect(panel).toHaveTextContent("Drop everything")
+    expect(panel).toHaveTextContent("Reported byedge-sflow")
+  })
+
   it("is not the rule of an attack that it does not cover", async () => {
     live = [byHand()]
     events = [report("203.0.113.1", { ...linked, outcome: "covered", outcome_mitigation_ids: ["gone"] })]

@@ -15,7 +15,6 @@ import { useMitigation } from "@/hooks/use-api"
 import { HOUR, useAttackRates } from "@/hooks/use-attack-rates"
 import { useEverySecond } from "@/hooks/use-controller-now"
 import { apiErrorMessage, isNotFound, type Mitigation } from "@/lib/api"
-import { attackOfRule } from "@/lib/attack-rates"
 import { mitigationTargetHref } from "@/lib/destination"
 import { vectorName } from "@/lib/rule-row"
 
@@ -26,7 +25,7 @@ function Rule({ mitigation, isOld, onRetry }: { mitigation: Mitigation; isOld: b
   const row = useRuleRow(mitigation, isOld)
   const history = mitigationTargetHref(mitigation)
   const refresh = useRefreshRule(mitigation.mitigation_id)
-  const attack = attackOfRule(mitigation, useAttackRates(HOUR).attacks)
+  const attack = useAttackRates(HOUR).attackOf(mitigation)
 
   return (
     <div className="grid grid-cols-[minmax(0,1fr)] gap-4">

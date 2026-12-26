@@ -289,7 +289,7 @@ export interface NowRow {
   pop: string | null
   /** False for a waiting attack. */
   isRule: boolean
-  /** The keys of the attacks whose reports name this rule. Without one, it is there for its own kind of attack. */
+  /** The keys of the attacks whose open reports name this rule. Without one, it is there for its own kind of attack. */
   attacks?: string[]
   origin: ReturnType<typeof ruleOrigin>
   group: RuleGroup
