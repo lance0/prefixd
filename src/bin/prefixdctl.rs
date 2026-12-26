@@ -1938,7 +1938,8 @@ fn secrets(token: Option<&str>, cookie: Option<&str>) -> Vec<String> {
         .into_iter()
         .flat_map(|header| header.split(';'))
         .filter_map(|pair| pair.split_once('='))
-        .map(|(_, value)| value.trim())
+        // Without its quotes: JSON output escapes them.
+        .map(|(_, value)| value.trim().trim_matches('"'))
         .filter(|value| value.len() >= 8);
     let mut secrets: Vec<String> = token
         .into_iter()
@@ -5967,6 +5968,14 @@ mod tests {
             let args = command.iter().copied().chain(["--reason", "attack ended"]);
             assert!(Cli::try_parse_from(args).is_ok(), "{command:?}");
         }
+    }
+
+    #[test]
+    fn a_quoted_cookie_value_is_redacted_from_json() {
+        let cookie = "session=\"secret_value_888888\"";
+        let echoed = serde_json::json!({ "error": format!("bad cookie {cookie}") }).to_string();
+        let shown = redact(&echoed, &secrets(None, Some(cookie)));
+        assert!(!shown.contains("secret_value_888888"), "{shown}");
     }
 
     #[tokio::test]
