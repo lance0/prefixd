@@ -328,7 +328,7 @@ async fn the_end_saves_the_routers_that_were_down(db: Db) {
                 }
                 _ => {
                     w.advance(600);
-                    w.sweep().await;
+                    reconciler(&w).expiry_tick().await.unwrap();
                     (StatusCode::OK, Value::Null)
                 }
             };
@@ -497,7 +497,7 @@ async fn five(w: &World) {
 #[tokio::test(start_paused = true)]
 async fn a_batch_waits_for_the_sessions_once() {
     let _metrics = METRICS_TEST_LOCK.lock().await;
-    for how in ["pass", "sweep", "bulk", "safelist"] {
+    for how in ["pass", "tick", "bulk", "safelist"] {
         for hang in [true, false] {
             let w = world(&Db::mock());
             five(&w).await;
@@ -511,9 +511,9 @@ async fn a_batch_waits_for_the_sessions_once() {
                     reconcile(&w).await;
                     1
                 }
-                "sweep" => {
+                "tick" => {
                     w.advance(600);
-                    w.sweep().await;
+                    reconciler(&w).expiry_tick().await.unwrap();
                     0
                 }
                 "bulk" => {
