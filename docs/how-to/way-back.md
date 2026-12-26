@@ -86,47 +86,62 @@ prefixdctl diversions list
 
 ## 4. prefixd, its database or the dashboard does not answer
 
-Check this table first to judge urgency ([controller stop and failure behavior](../reference/speaker-backends.md#controller-stop-and-failure-behavior)).
+**Only the dashboard is down:** steps 1 to 3 still work with `prefixdctl`.
+
+**PostgreSQL is down, prefixd runs:** nothing can be changed; prefixd answers `503`.
+Diversions end within 30 seconds. Leased rules are renewed only up to their TTL.
+Unleased rules stay. If the rules must go now, continue below.
+
+**prefixd is down:** first look at what ends by itself.
 
 | Rule kind | Speaker and setting | When prefixd stops |
 | --- | --- | --- |
-| FlowSpec | rustbgpd, shipped (`leased_flowspec: true`) | Ends within one lease (60 s default) |
-| FlowSpec | rustbgpd (`leased_flowspec: false` or omitted) or GoBGP | Stays announced |
-| Local blackhole | rustbgpd (`blackhole.leased: false`, default) | Stays announced |
-| Local blackhole | rustbgpd (`blackhole.leased: true`) | Ends within one lease (60 s default) |
-| Provider blackhole | rustbgpd (requires `blackhole.leased: true`) | Ends within one lease (60 s default) |
-| Scrubber diversion | rustbgpd (always guarded) | Ends within 30 s |
+| FlowSpec | rustbgpd as shipped (`leased_flowspec: true`) | Ends within one lease (60 s default) |
+| FlowSpec | GoBGP, or rustbgpd without `leased_flowspec: true` | Stays |
+| Local blackhole | rustbgpd as shipped (`blackhole.leased: false`) | Stays |
+| Local blackhole | rustbgpd with `blackhole.leased: true` | Ends within one lease (60 s default) |
+| Provider blackhole | rustbgpd | Ends within one lease (60 s default) |
+| Scrubber diversion | rustbgpd | Ends within 30 s |
 
-- **Dashboard down only:** run steps 1–3 with `prefixdctl`.
-- **Database down, prefixd running:** writes return `503` and diversions drop within 30 seconds.
-- Leased FlowSpec and leased blackholes renew until the TTL bound; unleased rules stay.
-- **Stop prefixd and any standby before touching the speaker.**
-- A running controller puts deleted FlowSpec and blackhole routes back on reconciliation (30 s default).
-- **At the speaker:** stop prefixd (`docker compose stop prefixd-rustbgpd`) so leased rules lapse within one lease.
-- Stop the speaker (`docker compose stop rustbgpd` or `gobgp`) to drop unleased blackholes and GoBGP rules too.
-- With Graceful Restart off, routers drop routes at session close, or within one hold time (30 s default).
-- With Graceful Restart on, a silent break can hold routes for hold plus restart time (150 s default).
-- Long-lived Graceful Restart can hold routes even longer; Junos Graceful Restart retention was not tested.
-- To delete one leftover speaker rule while controllers are stopped, see [Possible late FlowSpec add](troubleshooting.md#possible-late-flowspec-add).
-- Do not delete rules on the router that another tool put there.
-- **At the router:** shut down only the BGP session to the prefixd speaker.
-- On FRR, session shutdown cleared routes at edge and providers in 0.2–0.3 seconds ([upstream-blackhole lab](../reference/qualification/upstream-blackhole-controller-frr-2026-12-25.md)).
-- Replace the AS, speaker address and group name with your own:
+A router can keep a route longer than the speaker does. See
+[controller stop and failure behavior](../reference/speaker-backends.md#controller-stop-and-failure-behavior).
 
-FRR (run on FRR 10.7.1):
-```text
-configure terminal
-router bgp 64500
- neighbor 198.51.100.1 shutdown
-end
-```
-Junos (not run by this project; [Remove the route by hand](transit-blackhole.md#remove-the-route-by-hand)):
-```junos
-configure
-deactivate protocols bgp group PREFIXD
-commit and-quit
-```
-Bring the session or controller back only after unwanted rules are withdrawn or expired.
+### If the rules must go now
+
+1. **Stop prefixd and every standby.** A running controller puts deleted rules back.
+   ```bash
+   docker compose stop prefixd-rustbgpd   # GoBGP: prefixd-gobgp
+   ```
+   Leased rules now end by themselves within one lease.
+2. **Rules that stay: stop the speaker.** This ends every rule it announces.
+   ```bash
+   docker compose stop rustbgpd           # GoBGP: gobgp
+   ```
+   Without Graceful Restart, a router drops the routes when the session closes.
+   With it, a router can keep them for the restart time, or longer with
+   long-lived Graceful Restart. Keeping routes on Junos was not tested.
+3. **Rules still on the router: shut down its session to the speaker.** Use your own
+   AS, address and group name. Leave rules from other tools alone.
+
+   FRR (run on FRR 10.7.1; routes were gone in [under 0.5 seconds](../reference/qualification/upstream-blackhole-controller-frr-2026-12-25.md)):
+   ```text
+   configure terminal
+   router bgp 64500
+    neighbor 198.51.100.1 shutdown
+   end
+   ```
+   Junos (not run by this project; see [Remove the route by hand](transit-blackhole.md#remove-the-route-by-hand)):
+   ```junos
+   configure
+   deactivate protocols bgp group PREFIXD
+   commit and-quit
+   ```
+4. **Check the router** (step 5).
+5. **Before you start again:** rules that are still active in the database are announced
+   again. Wait until they have expired, or withdraw them right after the start.
+
+To delete a single leftover rule at the speaker instead, see
+[Possible late FlowSpec add](troubleshooting.md#possible-late-flowspec-add).
 
 ## 5. Check that the router is clean
 
