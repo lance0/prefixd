@@ -24,7 +24,6 @@ import { usePermissions } from "@/hooks/use-permissions"
 import { useUrlFilters } from "@/hooks/use-url-filters"
 import { openAddRule } from "@/lib/add-rule"
 import { apiErrorMessage, formatRoutingScope, getAllMitigations, getMitigations, isNotFound, type Mitigation } from "@/lib/api"
-import { attackOfRule } from "@/lib/attack-rates"
 import { matchWords, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { forRecord } from "@/lib/rule-state"
 
@@ -133,7 +132,7 @@ function Rules() {
   const { canWithdraw, isAdmin, role } = usePermissions()
   const { context } = useNowView()
   const names = useNames()
-  const { attacks } = useAttackRates(HOUR)
+  const { attackOf } = useAttackRates(HOUR)
   const { data: inventory, error: inventoryError } = useConfigInventory()
   const { data: popRows, error: popsError } = usePops()
   const query = { ...values, isByEnd }
@@ -166,7 +165,7 @@ function Rules() {
       onOpenPage={() => router.push(`/mitigations/${selected}`)}
       onOtherKey={onRuleKey}
       panel={selected === null ? null : (props) => (open
-        ? <RulePanel key={open.id} row={open} attack={attackOfRule(open.mitigation, attacks)} {...props} />
+        ? <RulePanel key={open.id} row={open} attack={attackOf(open.mitigation)} {...props} />
         : <UnloadedPanel name="rule" id={selected} isMissing={isMissing} missing="It can have been removed from the records." error={isMissing ? undefined : linked.error ?? (list.rows ? undefined : list.error)} onRetry={() => { void linked.mutate(); list.retry() }} {...props} />)}
     >
       <PageHeader

@@ -91,6 +91,8 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
   const { data: config } = useConfigSettings()
   const dryRun = mitigation.origin_mode === "dry-run" || report?.outcome === "dry_run"
   const ending = live?.automatic_stop_at ? endingOf(live, dryRun, atLifetimeLimit(mitigation, config?.settings)) : null
+  // The attack can go on with reports that this rule is not for.
+  const isExtendedByReports = !mitigation.upstreams && attack?.rules.includes(row.id)
 
   return (
     <dl>
@@ -105,7 +107,7 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
         {isOver
           ? formatMoment(row.end)
           : ending?.isExtended ? <>Extended automatically<span className="block text-muted-foreground">Until <StopTime at={ending.at} /> if the attack stays open</span></>
-          : <><RuleEnd row={row} /><span className="block text-pretty text-muted-foreground">{ending ? `At ${formatTick(mitigation.expires_at)}. ${ending.note ?? ""}` : attack?.open ? `At ${formatTick(mitigation.expires_at)} if reports stop` : `At ${formatTick(mitigation.expires_at)}`}</span></>}
+          : <><RuleEnd row={row} /><span className="block text-pretty text-muted-foreground">{ending ? `At ${formatTick(mitigation.expires_at)}. ${ending.note ?? ""}` : isExtendedByReports ? `At ${formatTick(mitigation.expires_at)} if reports stop` : `At ${formatTick(mitigation.expires_at)}`}</span></>}
       </Fact>
     </dl>
   )

@@ -25,7 +25,6 @@ import { useNames } from "@/hooks/use-overview"
 import { useUrlFilters } from "@/hooks/use-url-filters"
 import { steadyState } from "@/hooks/use-now"
 import { apiErrorCode, apiErrorMessage, apiErrorStatus, getIncidentReport, isNotFound, liveMitigationStatus, type Event, type IpHistoryEvent, type IpHistoryResponse, type Mitigation } from "@/lib/api"
-import { attackOfRule } from "@/lib/attack-rates"
 import { controllerNow } from "@/lib/controller-clock"
 import { actionWords, ENDED, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { forRecord } from "@/lib/rule-state"
@@ -216,7 +215,7 @@ function History() {
   const router = useRouter()
   const { data, list, rule, active, looking, resultsFailed } = useHistory(address, show, selected)
   const onRuleKey = useRuleKeys(rule)
-  const { attacks } = useAttackRates(HOUR)
+  const { attackOf } = useAttackRates(HOUR)
   const about = [data?.service?.name, data?.customer?.name].filter(Boolean).join(" · ")
   const isOther = rule !== undefined && data !== undefined && !isSameAddress(rule.mitigation.victim_ip, data.ip)
   const showAll = show === "" ? null : () => change({ show: "" })
@@ -227,7 +226,7 @@ function History() {
       onSelect={select}
       onOpenPage={rule && !isOther ? () => router.push(`/mitigations/${rule.id}`) : undefined}
       onOtherKey={isOther ? undefined : onRuleKey}
-      panel={selected === null ? null : (props) => (rule && isOther ? <OtherAddressPanel id={selected} name="rule" address={rule.mitigation.victim_ip} {...props} /> : rule ? <RulePanel key={selected} row={rule} attack={attackOfRule(rule.mitigation, attacks)} {...props} />
+      panel={selected === null ? null : (props) => (rule && isOther ? <OtherAddressPanel id={selected} name="rule" address={rule.mitigation.victim_ip} {...props} /> : rule ? <RulePanel key={selected} row={rule} attack={attackOf(rule.mitigation)} {...props} />
         : looking ? <UnloadedPanel name="entry" id={selected} isMissing={false} missing="" error={looking.error} onRetry={looking.retry} {...props} />
           : <EventPanelById key={selected} id={selected} address={data?.ip} {...props} />)}
     >

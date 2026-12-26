@@ -38,6 +38,13 @@ export function ruleOrigin(
   return reportsCover(reports, Date.parse(rule.created_at) - ONE_REQUEST_MS) ? "hand" : "unknown"
 }
 
+/**
+ * Whether a rule was added by hand, so that it names no kind of attack. A detector can report
+ * `unknown` too, but its rule has a decision, or its playbook in the reason. As `manual` in
+ * src/api/handlers/observe.rs.
+ */
+export const namesNoAttack = ({ vector, policy_decision, reason }: Pick<Mitigation, "vector" | "policy_decision" | "reason">) => vector === "unknown" && !policy_decision && !reason.includes("(playbook: ")
+
 export interface WaitingAttack {
   /** What is missing. */
   problem: string
@@ -289,8 +296,10 @@ export interface NowRow {
   pop: string | null
   /** False for a waiting attack. */
   isRule: boolean
-  /** The keys of the attacks whose reports name this rule. Without one, it is there for its own kind of attack. */
+  /** The keys of the attacks whose open reports name this rule. Without one, it is there for its own kind of attack. */
   attacks?: string[]
+  /** As `namesNoAttack` says. */
+  isUnnamed?: boolean
   origin: ReturnType<typeof ruleOrigin>
   group: RuleGroup
 }
@@ -330,8 +339,8 @@ const addressesOf = (keys: Iterable<string>) => new Set(Array.from(keys, (key) =
 /** `reported`, `sending` and `due` hold keys. An attack whose detectors are silent still counts while it has a rule or waits for one. */
 export function countAttacks({ rows, reported, sending, due }: { rows: NowRow[]; reported: ReadonlySet<string>; sending: ReadonlySet<string>; due: ReadonlySet<string> }): AttackCounts {
   const live = rows.filter(({ group }) => group !== "ended").map(({ address, vector, pop, attacks = [], ...row }) => ({ ...row, attacks, key: attackKey({ victim_ip: address, vector, pop }) }))
-  // A rule for attacks that are reported is not one more attack.
-  const on = new Set([...live.flatMap(({ key, attacks, origin }) => (origin === "detector" && !attacks.some((attack) => reported.has(attack)) ? [key] : [])), ...reported])
+  // A rule that names no attack is there for those that are reported, so it is not one more.
+  const on = new Set([...live.flatMap(({ key, attacks, isUnnamed, origin }) => (origin === "detector" && !(isUnnamed && attacks.some((attack) => reported.has(attack))) ? [key] : [])), ...reported])
   const ruled = new Set(live.flatMap(({ key, attacks, isRule }) => (isRule ? [key, ...attacks] : [])))
   const open = [...on].filter((key) => !ruled.has(key))
   const without = open.filter((key) => !due.has(key)).length

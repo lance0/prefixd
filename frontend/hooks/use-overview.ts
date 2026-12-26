@@ -7,8 +7,8 @@ import { useConfigInventory, useMitigations } from "@/hooks/use-api"
 import { HOUR, useAttackRates, useTick, type AttackRatesView } from "@/hooks/use-attack-rates"
 import { addressesInNeed, type NowView } from "@/hooks/use-now"
 import type { Event, HealthResponse, Mitigation } from "@/lib/api"
-import { assignSlots, attackKey, attackOfRule, rateNow, type Attack, type Slot } from "@/lib/attack-rates"
-import { countAttacks, needWords, nowTitle, placeOf, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type ReportPage } from "@/lib/attacks"
+import { assignSlots, attackKey, rateNow, type Attack, type Slot } from "@/lib/attack-rates"
+import { countAttacks, namesNoAttack, needWords, nowTitle, placeOf, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type ReportPage } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { highestTotal } from "@/lib/rates-chart"
 import { byUrgency, ENDED, noRuleWords, ruleRow, type Names, type RuleRow } from "@/lib/rule-row"
@@ -164,7 +164,7 @@ export function useOverview(): OverviewData {
   const names = useNames()
   const { formatClock } = useTimeFormat()
   const { status, waiting, refused, healthIsCurrent, context: { speakerEvidence: { speaker, controllerPop }, health: detail } } = view
-  const { attacks: found, page, held, span: [, end] } = rates
+  const { attacks: found, attackOf, page, held, span: [, end] } = rates
   // Not `end`, which stands still when no reports arrive.
   const tick = useTick()
 
@@ -192,7 +192,7 @@ export function useOverview(): OverviewData {
     .filter((row) => row.end > tick - HOUR)
     .toSorted((a, b) => b.end - a.end), [past, names, tick])
 
-  const { attacks, attackOf, slotOf, total, highest } = useMemo(() => {
+  const { attacks, slotOf, total, highest } = useMemo(() => {
     slots = assignSlots(slots, found.filter(({ peak }) => peak !== null))
     const colors = slots
     const place = ({ key }: Attack) => colors.get(key) ?? colors.size
@@ -201,7 +201,6 @@ export function useOverview(): OverviewData {
     return {
       slotOf: ({ key }: Pick<Attack, "key">): Slot => colors.get(key) ?? null,
       attacks: found.toSorted((a, b) => Number(b.open) - Number(a.open) || place(a) - place(b) || (b.peak ?? 0) - (a.peak ?? 0) || a.key.localeCompare(b.key)),
-      attackOf: (rule: Mitigation) => attackOfRule(rule, found),
       total: open.length === 0 || open.some(({ isUnrated }) => !isUnrated) ? found.reduce((sum, attack) => sum + rateNow(attack), 0) : null,
       highest: highestTotal(found),
     }
@@ -233,7 +232,7 @@ export function useOverview(): OverviewData {
   const attacksOf = useMemo(() => Map.groupBy(found.flatMap(({ key, rules: ids }) => ids.map((id) => ({ id, key }))), ({ id }) => id), [found])
 
   const lines: NowRow[] = [
-    ...rules.map(({ mitigation, state }) => ({ attacks: attacksOf.get(mitigation.mitigation_id)?.map(({ key }) => key), address: mitigation.victim_ip, vector: mitigation.vector, pop: mitigation.pop, isRule: true, origin: originOf(mitigation, page), group: state.group })),
+    ...rules.map(({ mitigation, state }) => ({ attacks: attacksOf.get(mitigation.mitigation_id)?.map(({ key }) => key), isUnnamed: namesNoAttack(mitigation), address: mitigation.victim_ip, vector: mitigation.vector, pop: mitigation.pop, isRule: true, origin: originOf(mitigation, page), group: state.group })),
     ...waiting.map(({ group }): NowRow => ({ address: group.victim_ip, vector: group.vector, pop: placeOf(group, reported).pop, isRule: false, origin: "detector", group: "needs_you" })),
     ...refused.map(({ victim_ip, vector, pop }): NowRow => ({ address: victim_ip, vector, pop, isRule: false, origin: "detector", group: "needs_you" })),
   ]
