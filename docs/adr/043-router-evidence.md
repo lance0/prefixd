@@ -3,7 +3,7 @@
 ## Status
 
 Accepted 2026-12-22. The one-shot check exists as `prefixd-router-check`. The
-amendment of 2026-12-26 is proposed. See the [Junos qualification](../reference/qualification/junos-router-evidence-2026-12-22.md).
+amendment of 2026-12-26 is accepted, not built yet. See the [Junos qualification](../reference/qualification/junos-router-evidence-2026-12-22.md).
 
 ## Context
 
@@ -85,7 +85,7 @@ reannouncement, deletion or a change to lease renewal.
 
 ## Amendment 2026-12-26: router reports in the dashboard
 
-**Proposed.** A separate process reads each router and writes one report file.
+**Accepted, not built yet.** A separate process reads each router and writes one report file.
 The controller only reads that file and compares it with its own rules.
 
 ```text
@@ -95,9 +95,10 @@ router <--SSH, read-only-- reader (holds the key) --file--> controller (no key) 
 It replaces these older statements: the vJunos-only and discard-only limits; the
 two-pass read, boot identity, full inventory and hidden-route views; "an unbound
 entry invalidates the table"; "do not report police installation"; "do not carry
-evidence into a new rule incarnation"; and all of "Later slices", with its socket
-and 40-second goal. The rules on writes, logins, failed reads and overlapping
-active rules stay.
+evidence into a new rule incarnation"; "an overlapping active rule makes the
+answer unknown regardless of term order"; and all of "Later slices", with its
+socket and 40-second goal. The rules on writes, logins and failed reads stay. The
+one-shot command keeps its own stricter answers.
 
 The reader gets no rule list, token, database or speaker access. The controller
 loads reports every five seconds in its own task and compares in memory when a
@@ -123,6 +124,8 @@ Compare parsed prefixes, port sets and rates, never text, and always with the
 current rule. An extra community, a second path or a part that cannot be read
 gives unknown, never "not seen", to every rule that can overlap that row. If
 its destination is unreadable, the whole family is unknown. Judge each family alone.
+A rule that overlaps others keeps its claim while every overlapping row can be
+read in full: the claim is about the entry, not about its effect.
 
 **These answers do not prove a drop.** In a [2022 report about physical MX
 routers](https://puck.nether.net/pipermail/juniper-nsp/2022-September/038959.html)
@@ -183,7 +186,8 @@ The released image gains the reader and an SSH client. An optional Compose file
 runs it with its own user and network and one configuration file per router.
 Only this container mounts the key. The controller mounts the reports read-only.
 
-One direct eBGP session per router and global tables first. Not covered: GoBGP,
+One direct eBGP session per router and global tables first. A router with
+separate IPv4 and IPv6 sessions is not covered for now. Also not covered: GoBGP,
 which cannot report what each peer was sent; route reflectors; VPN tables; and
 Junos Evolved. A missing-rule alert needs its own 24-hour lab proof. Until then a
 report changes no health state.
