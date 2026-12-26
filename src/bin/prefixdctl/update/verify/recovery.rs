@@ -606,7 +606,7 @@ impl Attempt {
             self.from
         );
         match dashboard {
-            Ok(()) => retry(false),
+            Ok(()) => self.retry(false),
             Err(reason) => {
                 say!("The dashboard could not be restored: {reason}");
                 say!("Next: docker compose up -d --no-deps dashboard");

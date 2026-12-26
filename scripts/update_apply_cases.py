@@ -232,11 +232,11 @@ def _journal_unwritable_goback(h, ctx, major):
             f"journal-unwritable go back did not name space or permissions\n{out}",
         )
         h.require(
-            "Next: prefixdctl update back" in out,
+            f"Next: prefixdctl --token-file '{stack.cli_token_path()}' update back" in out,
             f"journal-unwritable go back did not name back as next\n{out}",
         )
         h.require(
-            "Next: prefixdctl update apply" not in out,
+            "update apply" not in out,
             f"journal-unwritable go back named apply as next\n{out}",
         )
         controller = stack.container_snapshot("prefixd-rustbgpd")
@@ -763,7 +763,7 @@ def _source_0310(h, ctx, major):
             f"source-0310 refusal linked the wrong guide section\n{out}",
         )
         h.require(
-            not re.search(r"Next:\s*prefixdctl update apply 0\.32\.0", out),
+            not re.search(r"Next:.*update apply 0\.32\.0", out),
             f"source-0310 refused but printed a non-working next apply\n{out}",
         )
         h.require(

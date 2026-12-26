@@ -602,6 +602,9 @@ Both commands continue a recorded return unless the restored database has
 already migrated again or the new controller became ready.
 In either case they continue forward. A proxy warning after completion means
 you should check nginx and your public `/v1/ready` endpoint, not repeat the upgrade.
+With no recorded attempt, `back` reports the running version from public
+health and makes no changes to the deployment. Recovery commands repeat
+`--token-file` with the supplied path, never the token.
 Use text output for `apply` and `back`. Only the preview accepts `-f json`.
 Neither command restores a dump. The controller and dashboard never need the
 Docker socket.

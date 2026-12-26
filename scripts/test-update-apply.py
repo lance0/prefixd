@@ -2197,6 +2197,13 @@ def apply_happy(ctx, major):
             final_deadline_ms=final_deadline_ms,
         )
         assert_storage_and_rules_after_happy(stack, before, seed, out)
+        back = ApplyRun(stack, [], command="back")
+        back.check_exit(0)
+        require(
+            back.stdout.strip() == f"Nothing to take back. prefixd {stack.target} is running.",
+            back.stdout,
+        )
+        assert_no_secrets(stack, back.stdout + back.stderr, "finished back")
         stack.note(f"happy upgraded in {((ready_ms - stop_ms) / 1000):.1f}s")
 
 
@@ -2501,7 +2508,8 @@ def back_failure_case(ctx, major, mode):
             "rollback output misses named result",
         )
         require(
-            re.search(r"Next:.*prefixdctl update (apply|back)", out),
+            f"Next: prefixdctl --token-file '{stack.cli_token_path()}' update apply {stack.target}"
+            in out,
             "rollback output misses the next command",
         )
         assert_no_secrets(stack, out, "rollback output")
@@ -2605,7 +2613,11 @@ def both_fail_case(ctx, major, *, late=False):
             )
             stack.note(f"lease remaining at exit {remaining} ms; lowest since old startup {low} ms")
             require(10000 <= remaining <= 305000 and 0 < low <= 305000, out)
-            require("Next: prefixdctl update back" in out and "Speaker:" in out, out)
+            require(
+                f"Next: prefixdctl --token-file '{stack.cli_token_path()}' update back" in out
+                and "Speaker:" in out,
+                out,
+            )
         require(code == 14, f"both-fail exited {code}\n{out}")
         require("PREFIXD IS NOT RUNNING" in out, "both-fail output misses not-running state")
         require(

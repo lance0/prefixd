@@ -2060,7 +2060,7 @@ async fn main() -> ExitCode {
     let verifying = matches!(
         command,
         Commands::Update(UpdateCommands::Verify(_))
-            | Commands::Update(UpdateCommands::Apply { .. })
+            | Commands::Update(UpdateCommands::Apply { .. } | UpdateCommands::Back)
             | Commands::Inventory(inventory::Command::Import(_))
     );
     let client = |api| {
@@ -2082,7 +2082,14 @@ async fn main() -> ExitCode {
         match command {
             Commands::UpgradeHelper(command) => return Ok(command.run().await),
             Commands::Update(UpdateCommands::Back) => {
-                return Ok(update::verify::apply::run(None, None, None, format).await);
+                return Ok(update::verify::apply::run(
+                    None,
+                    None,
+                    client(cli.api).ok(),
+                    cli.token_file,
+                    format,
+                )
+                .await);
             }
             Commands::Update(UpdateCommands::Apply {
                 target,
@@ -2094,6 +2101,7 @@ async fn main() -> ExitCode {
                     Some(target),
                     confirm,
                     client(cli.api).ok(),
+                    cli.token_file,
                     format,
                 )
                 .await);

@@ -29,7 +29,11 @@ def _pg_down_past_start_timeout(h, ctx, major):
         stack.note(f"PostgreSQL down for {elapsed:.1f}s; apply exited {code}")
         h.require(elapsed >= 25 and code == 14, f"exit {code} after {elapsed:.1f}s\n{out}")
         h.require("PREFIXD IS NOT RUNNING" in out and "Controller running" not in out, out)
-        h.require("Next: prefixdctl update apply 0.32.0" in out, out)
+        h.require(
+            f"Next: prefixdctl --token-file '{stack.cli_token_path()}' update apply {stack.target}"
+            in out,
+            out,
+        )
         stopped = controller and not controller["running"] and controller["status"] != "restarting"
         h.require(stopped, f"start timeout left controller active: {controller}")
         h.wait_for(
@@ -81,7 +85,9 @@ def _helper_dies_before_finish(h, ctx, major):
             code == 1 and "Controller running. Upgrade incomplete." in out, f"exit {code}\n{out}"
         )
         h.require(
-            "PREFIXD IS NOT RUNNING" not in out and "Next: prefixdctl update apply 0.32.0" in out,
+            "PREFIXD IS NOT RUNNING" not in out
+            and f"Next: prefixdctl --token-file '{stack.cli_token_path()}' update apply {stack.target}"
+            in out,
             out,
         )
         h.assert_no_secrets(stack, out, "helper-dies-before-finish")

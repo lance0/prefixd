@@ -64,6 +64,9 @@ impl Handoff {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Attempt {
+    // Use this invocation's path for recovery advice, never the journal's.
+    #[serde(skip)]
+    token_file: Option<PathBuf>,
     from: String,
     target: String,
     build: Option<String>,
@@ -180,11 +183,39 @@ fn confirm(plan: &Plan, confirmation: Option<&str>, request: &HelperRequest) -> 
         && line.trim() == target
 }
 
-fn retry(back: bool) {
+fn retry_command(back: bool, token_file: Option<&std::path::Path>) -> String {
+    let mut command = String::from("prefixdctl");
+    if let Some(path) = token_file {
+        command.push_str(" --token-file ");
+        match path.to_str().filter(|s| !s.chars().any(char::is_control)) {
+            Some(s) => command.push_str(&crate::shell_quote(s)),
+            None => command.push_str("\"${TOKEN_FILE:?Set TOKEN_FILE to the original path}\""),
+        }
+    }
     if back {
-        say!("Next: prefixdctl update back");
+        command.push_str(" update back");
     } else {
-        say!("Next: prefixdctl update apply {}", plan::target_version());
+        command.push_str(" update apply ");
+        command.push_str(plan::target_version());
+    }
+    command
+}
+
+async fn nothing_to_restore(client: Option<&crate::Client>) -> ExitCode {
+    // Public liveness needs no credentials. Never forward a token or cookie.
+    let running = async {
+        let client = client?;
+        let url = format!("{}/v1/health", client.base_url.trim_end_matches('/'));
+        let bytes = crate::update::get(&client.http, &url).await.ok()?;
+        let health: crate::update::Health = serde_json::from_slice(&bytes).ok()?;
+        super::super::version(&health.version)
+    };
+    if let Ok(Some([major, minor, patch])) = timeout(READ, running).await {
+        say!("Nothing to take back. prefixd {major}.{minor}.{patch} is running.");
+        ExitCode::SUCCESS
+    } else {
+        say!("Nothing to take back. Could not confirm the running version.");
+        ExitCode::from(14)
     }
 }
 
@@ -192,6 +223,7 @@ pub(crate) async fn run(
     target: Option<String>,
     confirm: Option<String>,
     client: Option<crate::Client>,
+    mut token_file: Option<PathBuf>,
     format: OutputFormat,
 ) -> ExitCode {
     let back = target.is_none();
@@ -201,14 +233,14 @@ pub(crate) async fn run(
         || matches!(format, OutputFormat::Json)
     {
         say!(
-            "Refused. Use the target release's prefixdctl and text output. {GUIDE}#docker-compose-upgrade"
+            "Refused. Use the target release's prefixdctl and text output. {GUIDE}#upgrade-the-bundled-compose-installation"
         );
         return ExitCode::from(7);
     }
     let _lock = match journal::lock() {
         Ok(lock) => lock,
         Err(msg) => {
-            say!("Refused. {msg} {GUIDE}#docker-compose-upgrade");
+            say!("Refused. {msg} {GUIDE}#upgrade-the-bundled-compose-installation");
             return ExitCode::from(7);
         }
     };
@@ -217,7 +249,10 @@ pub(crate) async fn run(
             if confirm.is_some() {
                 return Err("Do not pass --confirm when recovering an interrupted upgrade.");
             }
-            if let Some(code) = state.resume(back).await? {
+            state.token_file = token_file.take();
+            let resumed = state.resume(back).await;
+            token_file = state.token_file.take();
+            if let Some(code) = resumed? {
                 return Ok(code);
             }
             if let Some(client) = &client {
@@ -225,13 +260,14 @@ pub(crate) async fn run(
             }
         }
         if back {
-            return Err("There is no interrupted upgrade to take back. Follow the rollback guide.");
+            return Ok(nothing_to_restore(client.as_ref()).await);
         }
         start(
             client
                 .as_ref()
                 .ok_or("Cannot initialize the controller client.")?,
             confirm.as_deref(),
+            token_file.as_deref(),
         )
         .await
     }
@@ -241,7 +277,10 @@ pub(crate) async fn run(
         Err(reason) => {
             say!("{reason}");
             match journal::load::<Attempt>() {
-                Ok(Some(state)) => state.failure(None).await,
+                Ok(Some(mut state)) => {
+                    state.token_file = token_file;
+                    state.failure(None).await
+                }
                 Err(_) => {
                     say!(
                         "Cannot establish upgrade state. Keep both databases. Check .prefixd/update.json and its permissions. {GUIDE}#one-way-restore-drill"
@@ -250,7 +289,7 @@ pub(crate) async fn run(
                     ExitCode::from(14)
                 }
                 Ok(None) => {
-                    say!("{PRE_STOP} {GUIDE}#docker-compose-upgrade");
+                    say!("{PRE_STOP} {GUIDE}#upgrade-the-bundled-compose-installation");
                     ExitCode::from(7)
                 }
             }
@@ -258,7 +297,11 @@ pub(crate) async fn run(
     }
 }
 
-async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<ExitCode> {
+async fn start(
+    client: &crate::Client,
+    confirmation: Option<&str>,
+    token_file: Option<&std::path::Path>,
+) -> Result<ExitCode> {
     // A stale scratch database itself fails inventory. Check the speaker before
     // cleaning it up, then assess the deployment again with a fresh inventory.
     if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty())
@@ -289,7 +332,7 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
         if needs_patch {
             say!("Upgrade to 0.31.1 first.");
         }
-        say!("{PRE_STOP} {GUIDE}#docker-compose-upgrade");
+        say!("{PRE_STOP} {GUIDE}#upgrade-the-bundled-compose-installation");
         return Ok(code);
     };
     if !automated(&plan, confirmation) {
@@ -364,7 +407,7 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
             for reason in fresh.refusals.iter().chain(&fresh.unverified) {
                 say!("{reason}");
             }
-            say!("{PRE_STOP} {GUIDE}#docker-compose-upgrade");
+            say!("{PRE_STOP} {GUIDE}#upgrade-the-bundled-compose-installation");
             return Ok(ExitCode::from(if fresh.refusals.is_empty() {
                 8
             } else {
@@ -405,6 +448,7 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
             return Err(UNKNOWN);
         }
         let mut state = Attempt {
+            token_file: token_file.map(PathBuf::from),
             from: from.to_owned(),
             target: target.into(),
             build: option_env!("PREFIXD_BUILD_SHA").map(str::to_owned),
@@ -447,6 +491,10 @@ async fn cleanup(rt: &Runtime, helper: &super::runtime::Helper) {
 }
 
 impl Attempt {
+    fn retry(&self, back: bool) {
+        say!("Next: {}", retry_command(back, self.token_file.as_deref()));
+    }
+
     async fn status(&self, pg: &str) -> Result<Status> {
         let status = rollback::status(pg, &self.copy, &self.failed).await?;
         if status.cluster != self.cluster {
@@ -481,7 +529,7 @@ impl Attempt {
             "Tested backup: {}\n{GUIDE}#one-way-restore-drill",
             self.backup.display()
         );
-        retry(matches!(self.phase, Phase::Returning | Phase::Restored));
+        self.retry(matches!(self.phase, Phase::Returning | Phase::Restored));
         ExitCode::from(if running { 1 } else { 14 })
     }
 
@@ -645,6 +693,21 @@ impl Attempt {
         hold.release(READ).await?;
         barrier("pinned")
     }
+}
+
+#[test]
+fn retry_preserves_the_token_file_as_one_shell_argument() {
+    use std::path::Path;
+    assert_eq!(retry_command(true, None), "prefixdctl update back");
+    assert_eq!(
+        retry_command(false, Some(Path::new("operator's key/$file"))),
+        format!(
+            "prefixdctl --token-file {} update apply {}",
+            crate::shell_quote("operator's key/$file"),
+            plan::target_version()
+        )
+    );
+    assert!(!retry_command(true, Some(Path::new("path\ninjected"))).contains("injected"));
 }
 
 #[test]

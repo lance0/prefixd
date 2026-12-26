@@ -8,11 +8,34 @@ For releases that support both commands, use one controller, rustbgpd and the bu
 PostgreSQL 16 or 18 on the same host. For GoBGP, separate hosts, custom overrides
 or older versions, follow the [manual checklist](#upgrade-checklist).
 
-From the deployment directory, with Docker access and a token that can read health:
+### Get the target command on the host
+
+From a trusted checkout, use the [first download script](../../scripts/first-download.sh),
+not a script from the unverified archive. On Linux x86_64 or arm64, install
+`curl`, `jq`, GNU coreutils, `tar` and gzip. Use cosign 3.1.6 or leave cosign
+off `PATH` to use its pinned image with local Docker. See
+[first download requirements](#first-download-of-prefixdctl) for network and Docker details.
+
+Replace `X.Y.Z` with the target version. Run these commands from the trusted
+checkout on the Compose host. The script verifies the signed manifest and archive
+digest before extracting `prefixdctl` into a fresh private directory.
 
 ```bash
-prefixdctl --token-file .prefixd/cli.token update apply X.Y.Z --plan
-prefixdctl --token-file .prefixd/cli.token update apply X.Y.Z
+version=X.Y.Z
+script="$PWD/scripts/first-download.sh"
+bindir=$(mktemp -d "$HOME/prefixdctl.XXXXXXXX") &&
+  (cd "$bindir" && sh "$script" "v$version") &&
+  export PATH="$bindir:$PATH" &&
+  prefixdctl --version
+```
+
+Stop if verification fails or the version differs. Keep that directory on `PATH`
+for recovery. In the same shell, change to the deployment directory. With Docker
+access and a token that can read health, run:
+
+```bash
+prefixdctl --token-file .prefixd/cli.token update apply "$version" --plan
+prefixdctl --token-file .prefixd/cli.token update apply "$version"
 ```
 
 The first command checks the installation. The second verifies both releases,
