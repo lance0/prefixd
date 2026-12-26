@@ -192,6 +192,25 @@ esac
         }
     }
 
+    /// Docker without an answer is no missing image: do not wait for a download.
+    #[test]
+    fn only_a_missing_image_is_pulled() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = verify("0.29.1").env("PATH", dir.path()).output().unwrap();
+        assert_eq!(out.status.code(), Some(8));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(IMAGE) && !err.contains("pulling"), "{err}");
+    }
+
+    #[test]
+    fn a_workflow_name_is_no_docker_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "echo 'expected GithubWorkflowName, got \"Docker: Release\"' >&2; exit 1";
+        fake(dir.path(), "docker", "v3.1.6", name);
+        let r = run(&mut offline(Path::new(RELEASE)), dir.path(), 7, IMAGE);
+        assert_eq!(r["status"], "refused");
+    }
+
     #[test]
     fn unsafe_mount_paths_never_reach_docker() {
         for ch in [',', '"', '\n', '\r'] {
