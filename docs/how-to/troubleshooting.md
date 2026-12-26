@@ -709,17 +709,23 @@ ORDER BY pg_total_relation_size(relid) DESC;
 
 This keeps active mitigations, pending withdrawals, recent history and audit logs.
 Old terminal mitigations referenced by legacy announcement rows remain for review.
-Events referenced by retained mitigations or signal groups remain available for
+Events that retained mitigations or signal groups refer to, and events whose
+`outcome_mitigation_ids` name a retained mitigation, remain available for
 correlation, detector unbans and incident history. Events that a pause still in
-force recorded remain for the review before resume. A paused event is deleted
-only when it is linked to a pause that has ended, so an old event that a resend
-turns into `paused` while the transaction runs is kept.
+force recorded, or whose pause record is missing, remain for the review before
+resume. A paused event is deleted only when every pause linked to it has ended,
+so an old event that a resend turns into `paused` while the transaction runs is
+kept.
 
 Reports of attacks that one of your own addresses sent
 ([outgoing reports](../reference/api.md#outgoing-reports)) stay for 90 days
 if they were stored at schema 42 or later, and 7 days otherwise. They
 name addresses of your customers, so choose a shorter time where your rules on
 personal data ask for one.
+
+Deleting a report also forgets its event ID. A detector that sends the same ban
+or unban again after more than 7 days is treated as reporting something new: the
+ban can create a rule, and the unban can end a newer one.
 
 <!-- database-retention-prune -->
 ```sql
@@ -753,6 +759,7 @@ WHERE event.ingested_at < NOW() - CASE
     WHERE mitigation.triggering_event_id = event.event_id
        OR mitigation.last_event_id = event.event_id
        OR mitigation.deferred_unban_event_id = event.event_id
+       OR mitigation.mitigation_id = ANY(event.outcome_mitigation_ids)
   )
   AND NOT EXISTS (
     SELECT 1 FROM signal_group_events AS membership
@@ -760,12 +767,20 @@ WHERE event.ingested_at < NOW() - CASE
   )
   AND (
     event.outcome IS DISTINCT FROM 'paused'
-    OR EXISTS (
-      SELECT 1 FROM automation_paused_events AS paused
-      LEFT JOIN automation_controls AS control
-        ON control.pop = paused.pop AND control.revision = paused.revision
-       AND control.paused
-      WHERE paused.event_id = event.event_id AND control.pop IS NULL
+    OR (
+      EXISTS (
+        SELECT 1 FROM automation_paused_events AS paused
+        WHERE paused.event_id = event.event_id
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM automation_paused_events AS paused
+        WHERE paused.event_id = event.event_id
+          AND NOT EXISTS (
+            SELECT 1 FROM automation_controls AS control
+            WHERE control.pop = paused.pop
+              AND control.revision > paused.revision
+          )
+      )
     )
   );
 
