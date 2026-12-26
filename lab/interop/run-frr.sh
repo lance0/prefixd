@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deploy, drive and destroy the prefixd -> speaker -> FRR interop lab.
 #
-#   lab/interop/run-frr.sh rustbgpd|gobgp [flowspec|blackhole|amplification|rtbh]
+#   lab/interop/run-frr.sh rustbgpd|gobgp [flowspec|blackhole|amplification|rtbh|rtbh-prefixd]
 #
 # The default scenario is FlowSpec (flowspec_frr.py). The blackhole scenario
 # (blackhole_frr.py, rustbgpd only) qualifies ADR 027 host routes at FRR. The
@@ -9,6 +9,10 @@
 # packet-length and fragment rules. The rtbh scenario (rtbh_frr.py, rustbgpd
 # only) qualifies the ADR 029 FRR upstream-blackhole router recipe with no
 # prefixd code; it needs no prefixd:interop image.
+# rtbh-prefixd runs the same recipe from the API (PREFIXD_IMAGE overrides the tag).
+# RTBH_NO_GR=1 disables Graceful Restart on the rtbh-prefixd speaker neighbor.
+# RTBH_SKIP_TIMINGS=1 omits outage and lease measurements. RTBH_LEASE_CONTROL=1
+# runs only the lease negative control: renewals continue, so it must fail.
 #
 # Every scenario except rtbh needs Docker, containerlab and python3, and an
 # image tagged prefixd:interop (`just interop-frr` builds it). CLAB selects the
@@ -22,17 +26,24 @@
 # a flaky attempt here should stay visible.
 set -euo pipefail
 
-speaker="${1:?usage: run-frr.sh rustbgpd|gobgp [flowspec|blackhole|amplification|rtbh]}"
+umask 022
+speaker="${1:?usage: run-frr.sh rustbgpd|gobgp [flowspec|blackhole|amplification|rtbh|rtbh-prefixd]}"
 scenario="${2:-flowspec}"
 case "$speaker" in rustbgpd | gobgp) ;; *) echo "unknown speaker: $speaker" >&2; exit 2 ;; esac
-case "$speaker/$scenario" in */flowspec | */amplification | rustbgpd/blackhole | rustbgpd/rtbh) ;;
+case "$speaker/$scenario" in */flowspec | */amplification | rustbgpd/blackhole | rustbgpd/rtbh | rustbgpd/rtbh-prefixd) ;;
     *) echo "unsupported scenario for $speaker: $scenario" >&2; exit 2 ;; esac
 
 cd "$(dirname "$0")/../.."
 clab="${CLAB:-containerlab}"
-if [ "$scenario" = rtbh ]; then
-    lab="prefixd-frr-rtbh"
+controller_image=prefixd:interop
+api_host=postgres
+if [[ "$scenario" = rtbh* ]]; then
+    lab="prefixd-frr-${scenario}"
     topology="lab/interop/rtbh-frr.clab.yml"
+    if [ "$scenario" = rtbh-prefixd ]; then
+        controller_image="${PREFIXD_IMAGE:-prefixd:interop}"
+        api_host="speaker-host"
+    fi
 else
     lab="prefixd-frr-${speaker}"
     topology="lab/interop/frr-${speaker}.clab.yml"
@@ -44,22 +55,37 @@ receipt="${PREFIXD_INTEROP_RECEIPTS:-target/interop}/frr-${speaker}${suffix:+-$s
 node() { echo "clab-${lab}-$1"; }
 
 if [ "$scenario" != rtbh ]; then
-    docker image inspect prefixd:interop >/dev/null \
-        || { echo "prefixd:interop image missing; run: just interop-frr" >&2; exit 2; }
+    docker image inspect "$controller_image" >/dev/null \
+        || { echo "$controller_image image missing; run: just interop-frr" >&2; exit 2; }
+fi
+
+if [ "$scenario" = rtbh-prefixd ]; then
+    # Share the entire router topology. Add the database and controller to
+    # the speaker namespace, keeping relative bind paths valid under .run/.
+    generated="lab/interop/.run/${lab}.clab.yml"
+    mkdir -p lab/interop/.run
+    sed '/^  nodes:$/r lab/interop/configs/rtbh/controller.yml' "$topology" |
+        sed -e "s/prefixd-frr-rtbh/$lab/g" -e 's/172\.31\.233\./172.31.235./' \
+            -e 's| - configs/| - ../configs/|g' -e 's| - \.run/| - ./|g' \
+            -e "s|image: prefixd:interop|image: $controller_image|" >"$generated"
+    topology="$generated"
 fi
 
 destroy() { $clab destroy -t "$topology" --cleanup >/dev/null 2>&1 || true; }
 
 collect() {
     mkdir -p "$receipt/logs"
-    if [ "$scenario" = rtbh ]; then
+    if [ "$scenario" != rtbh ]; then
+        docker exec "$(node controller)" cat /tmp/prefixd.log >"$receipt/logs/prefixd.log" 2>&1 || true
+        docker logs "$(node postgres)" >"$receipt/logs/postgres.log" 2>&1 || true
+    fi
+    if [[ "$scenario" = rtbh* ]]; then
         for name in speaker speaker-host edge provider-a provider-b unselected border2 unselected2; do
             docker logs "$(node "$name")" >"$receipt/logs/${name}.log" 2>&1 || true
         done
-        return
+        return 0
     fi
-    docker exec "$(node controller)" cat /tmp/prefixd.log >"$receipt/logs/prefixd.log" 2>&1 || true
-    for name in speaker frr postgres; do
+    for name in speaker frr; do
         docker logs "$(node "$name")" >"$receipt/logs/${name}.log" 2>&1 || true
     done
 }
@@ -69,6 +95,7 @@ finish() {
     trap - EXIT
     collect
     destroy
+    if [ "$scenario" = rtbh-prefixd ]; then rm -f "$topology"; fi
     rm -rf "$run"
     # The receipt is uploaded from CI: refuse it if any per-run secret leaked.
     # API tokens exist only once minted, so match only the secrets that do.
@@ -122,20 +149,27 @@ else
     # The blackhole scenario rewrites the speaker's export policy for its
     # negative control, so the topology mounts a per-run copy instead of the
     # repository file.
-    install -m 0644 lab/interop/configs/rustbgpd.toml "$run/rustbgpd.toml"
+    if [ "$scenario" = rtbh-prefixd ]; then
+        install -m 0644 lab/interop/configs/rtbh/rustbgpd.toml "$run/rustbgpd.toml"
+        if [ "${RTBH_NO_GR:-0}" = 1 ]; then
+            sed -i '/^\[\[neighbors\]\]$/a graceful_restart = false' "$run/rustbgpd.toml"
+        fi
+    else
+        install -m 0644 lab/interop/configs/rustbgpd.toml "$run/rustbgpd.toml"
+    fi
 fi
 trap finish EXIT
 
 # Pull missing pinned images with bounded retries before deploy.
-for image in $(awk '$1 == "image:" { print $2 }' "$topology" | sort -u); do
-    [ "$image" = prefixd:interop ] && continue
+while read -r image; do
+    [ "$image" = "$controller_image" ] && continue
     docker image inspect "$image" >/dev/null 2>&1 && continue
     for attempt in 1 2 3; do
         timeout 180 docker pull -q "$image" >/dev/null && break
         [ "$attempt" = 3 ] && { echo "pull failed: $image" >&2; exit 1; }
         sleep $((attempt * 10))
     done
-done
+done < <(awk '$1 == "image:" { print $2 }' "$topology" | sort -u)
 
 $clab deploy -t "$topology"
 # Containers do not inherit this script's affinity, and `sudo containerlab`
@@ -146,20 +180,15 @@ if [ -z "$cpus" ]; then
 fi
 docker ps -q --filter "label=containerlab=${lab}" | xargs docker update --cpuset-cpus "$cpus" >/dev/null
 
+extra=()
+if [[ "$scenario" = rtbh* ]]; then
+    extra=(--speaker-config "$run/rustbgpd.toml" --edge "$(node edge)"
+        --provider-a "$(node provider-a)" --provider-b "$(node provider-b)"
+        --unselected "$(node unselected)" --border2 "$(node border2)"
+        --unselected2 "$(node unselected2)")
+fi
 if [ "$scenario" = rtbh ]; then
-    python3 -I lab/interop/rtbh_frr.py \
-        --speaker "$speaker" \
-        --speaker-container "$(node speaker)" \
-        --token-file "$run/rustbgpd.token" \
-        --speaker-config "$run/rustbgpd.toml" \
-        --edge "$(node edge)" \
-        --provider-a "$(node provider-a)" \
-        --provider-b "$(node provider-b)" \
-        --unselected "$(node unselected)" \
-        --border2 "$(node border2)" \
-        --unselected2 "$(node unselected2)" \
-        --topology "$topology" \
-        --receipt "$receipt"
+    extra+=(--token-file "$run/rustbgpd.token")
 else
     for _ in $(seq 60); do
         docker exec "$(node postgres)" pg_isready -q -h 127.0.0.1 -U prefixd && break
@@ -183,22 +212,23 @@ else
     printf '%s\n' "$api_token" >"$run/api.token"
     printf '%s\n' "$ingest_token" >"$run/ingest.token"
 
-    extra=()
+    extra+=(--api "http://$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(node "$api_host")"):8080"
+        --token-file "$run/api.token" --ingest-token-file "$run/ingest.token")
+    if [ "$scenario" != rtbh-prefixd ]; then extra+=(--frr "$(node frr)"); fi
     case "$scenario" in
+        rtbh-prefixd)
+            extra+=(--controller "$(node controller)" --admin-password-file "$run/admin.password")
+            if [ "${RTBH_NO_GR:-0}" = 1 ]; then extra+=(--no-gr); fi
+            if [ "${RTBH_SKIP_TIMINGS:-0}" = 1 ]; then extra+=(--skip-timings); fi
+            if [ "${RTBH_LEASE_CONTROL:-0}" = 1 ]; then extra+=(--lease-control); fi
+            ;;
         blackhole)
-            extra=(--controller "$(node controller)" --admin-password-file "$run/admin.password"
+            extra+=(--controller "$(node controller)" --admin-password-file "$run/admin.password"
                 --speaker-config "$run/rustbgpd.toml")
             ;;
-        amplification) extra=(--controller "$(node controller)") ;;
+        amplification) extra+=(--controller "$(node controller)") ;;
     esac
-    python3 -I "lab/interop/${scenario}_frr.py" \
-        --speaker "$speaker" \
-        --api "http://$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$(node postgres)"):8080" \
-        --token-file "$run/api.token" \
-        --ingest-token-file "$run/ingest.token" \
-        --frr "$(node frr)" \
-        --speaker-container "$(node speaker)" \
-        --topology "$topology" \
-        --receipt "$receipt" \
-        "${extra[@]}"
 fi
+python3 -I "lab/interop/${scenario//-/_}_frr.py" \
+    --speaker "$speaker" --speaker-container "$(node speaker)" \
+    --topology "$topology" --receipt "$receipt" "${extra[@]}"

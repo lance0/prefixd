@@ -2211,7 +2211,7 @@ class RtbhLab(Lab):
         (self.receipt / "summary.md").write_text("\n".join(lines) + "\n")
 
 
-def main():
+def parser_for_lab():
     if __doc__ is None:  # stripped by python -OO
         raise SystemExit("rtbh_frr.py needs its docstring; do not run it with -OO")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -2230,7 +2230,11 @@ def main():
     ):
         parser.add_argument(f"--{name}", required=True)
     parser.add_argument("--speaker", default="rustbgpd")
-    raise SystemExit(0 if RtbhLab(parser.parse_args()).main() else 1)
+    return parser
+
+
+def main():
+    raise SystemExit(0 if RtbhLab(parser_for_lab().parse_args()).main() else 1)
 
 
 if __name__ == "__main__":
