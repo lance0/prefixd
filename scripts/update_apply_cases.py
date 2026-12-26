@@ -806,12 +806,18 @@ def _pg_restart_starting(h, ctx, major):
             ctx.lab.wait_reached("unavailable", timeout=15)
         finally:
             stack.compose("start", "postgres", timeout=60)
+        h.wait_for(
+            "PostgreSQL accepts queries after restart",
+            lambda: stack.sql("SELECT 1", check=False) == "1",
+            timeout=15,
+        )
         ctx.lab.release("unavailable")
         code = run.wait(timeout=360)
         out = run.stdout + run.stderr
         h.require(code == 0, f"pg-restart-starting exited {code}\n{out}")
         h.require(
-            "PostgreSQL state could not be read" not in out,
+            "PostgreSQL state could not be read" not in out
+            and "The controller exited twice" not in out,
             f"pg-restart-starting failed on the transient read\n{out}",
         )
         h.require(

@@ -250,6 +250,9 @@ start: configured safelist entries, the end of open attacks they cover, the spea
 and missing origin labels with their audit entry. A controller from before migration 46
 can acknowledge work without a ready row. An absent row alone cannot authorize a swap.
 
+After a failed PostgreSQL probe, count exits from the first successful read.
+Neither failed reads nor recovery extend the startup deadlines.
+
 **Failed** means: the container exited twice, there is no progress for 30 seconds, or it is
 not ready 30 seconds + 3`M` after its start. A higher schema version or a working migration
 session is progress; a restart is not. Without leased rules it is 60 seconds and ten minutes

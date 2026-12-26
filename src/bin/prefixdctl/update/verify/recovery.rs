@@ -237,6 +237,7 @@ impl Attempt {
         timeout(absolute, async {
             let mut progress = Instant::now();
             let mut schema = self.schema;
+            let mut restart_base = Some(0);
             loop {
                 let ready = matches!(self.runtime.ready(Role::Controller, image).await, Ok(true));
                 if ready && !new {
@@ -267,6 +268,10 @@ impl Attempt {
                             true
                         }
                         Err(_) => {
+                            // Docker may have restarted the controller repeatedly
+                            // while PostgreSQL was down. Count fresh exits after
+                            // recovery without moving either deadline.
+                            restart_base = None;
                             barrier("unavailable")?;
                             false
                         }
@@ -274,10 +279,11 @@ impl Attempt {
                 } else {
                     true
                 };
-                if readable && let Ok(Some(c)) = self.runtime.container(Role::Controller).await
-                    && (c.restart_count >= 2 || (c.restart_count == 1 && c.status == "exited"))
-                {
-                    return Err("The controller exited twice.");
+                if readable && let Ok(Some(c)) = self.runtime.container(Role::Controller).await {
+                    let restarts = c.restart_count.saturating_sub(*restart_base.get_or_insert(c.restart_count));
+                    if restarts >= 2 || (restarts == 1 && c.status == "exited") {
+                        return Err("The controller exited twice.");
+                    }
                 }
                 if progress.elapsed() >= idle {
                     return Err(NOT_READY);
