@@ -875,17 +875,15 @@ async fn readiness_reports_standby_before_draining_before_ready() {
     }
 }
 
-/// A port claimed between the choice and the bind makes the controller exit
-/// with the bind error, and the wait says so at once instead of timing out.
+/// A port that is already in use makes the controller exit with the bind
+/// error, and the wait says so at once instead of timing out.
 #[tokio::test]
-async fn a_port_claimed_after_the_probe_reports_the_bind_error_before_the_ready_wait() {
+async fn a_port_in_use_reports_the_bind_error_before_the_ready_wait() {
     let ctx = TestContext::new().await;
     let directory = tempfile::tempdir().unwrap();
     let mut settings = ctx.state.settings.clone();
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = probe.local_addr().unwrap();
-    drop(probe);
-    let _competitor = std::net::TcpListener::bind(address).unwrap();
+    let competitor = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = competitor.local_addr().unwrap();
     settings.http.listen = address.to_string();
     let mut controller =
         common::controller::Controller::spawn(&mut daemon(directory.path(), &settings));
