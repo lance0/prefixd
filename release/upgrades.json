@@ -13,7 +13,7 @@
     "minimum": "0.88.0",
     "qualified": [
       "0.88.0",
-      "0.90.2"
+      "0.90.3"
     ]
   },
   "releases": {
@@ -104,8 +104,8 @@
             },
             {
               "when": "after",
-              "text": "Move rustbgpd to 0.90.2 when a BGP session restart is safe.",
-              "guide": "docs/how-to/upgrading.md#move-rustbgpd-to-0902"
+              "text": "Move rustbgpd to 0.90.3 when a BGP session restart is safe.",
+              "guide": "docs/how-to/upgrading.md#move-rustbgpd-to-0903"
             },
             {
               "when": "after",
