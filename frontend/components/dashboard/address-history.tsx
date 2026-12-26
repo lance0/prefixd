@@ -26,7 +26,7 @@ import { useUrlFilters } from "@/hooks/use-url-filters"
 import { steadyState } from "@/hooks/use-now"
 import { apiErrorCode, apiErrorMessage, apiErrorStatus, getIncidentReport, isNotFound, liveMitigationStatus, type Event, type IpHistoryEvent, type IpHistoryResponse, type Mitigation } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
-import { actionWords, ENDED, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
+import { actionWords, ENDED, isNewer, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { forRecord } from "@/lib/rule-state"
 import { cn } from "@/lib/utils"
 
@@ -78,7 +78,7 @@ function useHistory(address: string, show: string, selected: string | null) {
     const known = live.get(listed.mitigation_id)
 
     // Either read can be the older one. For the same time the live list knows more: also that a rule is being removed.
-    if (known && Date.parse(known.mitigation.updated_at) >= Date.parse(listed.updated_at)) return ruleRow(known.mitigation, known.state, names)
+    if (known && !isNewer(listed, known.mitigation)) return ruleRow(known.mitigation, known.state, names)
 
     // The history does not say whether the removal of an ended rule is still pending.
     const isOver = (listed.status === "withdrawn" || listed.status === "expired") && listed.withdrawal_pending === undefined
