@@ -43,7 +43,7 @@
     "oxlint": "1.99.0",
     "playwright": "^1.66.1",
     "postcss": "^8.5.35",
-    "rollup": "^5.2.0",
+    "rollup": "^5.2.1",
     "tailwindcss": "^4.3.5",
     "tsrs": "7.1.0",
     "tw-animate-css": "1.5.0",
