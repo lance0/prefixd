@@ -188,6 +188,6 @@ Only this container mounts the key. The controller mounts the reports read-only.
 
 One direct eBGP session per router and global tables first. A router with
 separate IPv4 and IPv6 sessions is not covered for now. Also not covered: GoBGP,
-which cannot report what each peer was sent; route reflectors; VPN tables; and
-Junos Evolved. A missing-rule alert needs its own 24-hour lab proof. Until then a
-report changes no health state.
+which cannot report what each peer was sent; route reflectors; and VPN tables.
+A missing-rule alert needs its own 24-hour lab proof. Until then a report
+changes no health state.

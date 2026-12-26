@@ -20,9 +20,9 @@ does not show a router enforcing a rule.
 ## Start
 
 Start from a fresh stack as in the [quickstart](../tutorials/quickstart.md),
-with the [FRR lab overlay](../how-to/frr-lab.md) so the shipped documentation
-peer is Established. With a router of your own, use that peer instead of the
-overlay and skip the FRR commands.
+with the [FRR lab overlay](../how-to/frr-lab.md) so the FRR lab peer is
+Established. With a router of your own, use that peer instead of the overlay
+and skip the FRR commands.
 
 The page needs a release newer than v0.30.0, whose `prefixdctl` has no
 `events list` or `audit list`. Before that release,
@@ -138,11 +138,11 @@ mean the peer received or accepted it, installed it or enforces it. FRR's
 received table shows a BGP speaker took the update, still without dataplane
 filtering; prefixd never observes router installation or traffic.
 
-Without an Established peer, as on the plain quickstart stack with the sample
-peer, `prefixdctl status` is `degraded` with
+Without an Established peer, as on the plain quickstart stack before a router
+is configured, `prefixdctl status` is `degraded` with
 `flowspec_export_unexported` and `no_established_peer`, and `mitigations get`
-lists the configured peer as `not Established (...); sent nothing`. That means
-no peer was sent the rule.
+reports the rule in the outgoing table (Adj-RIB-Out) of `0 of 0` Established
+peers. That means no peer was sent the rule.
 
 ## 4. Extend the rule while the attack lasts
 
