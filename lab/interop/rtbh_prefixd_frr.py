@@ -3,6 +3,7 @@
 import datetime
 import json
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -31,6 +32,17 @@ PROVIDERS = {
 REPAIRS = 'prefixd_reconciliation_repairs_total{status="success"}'
 # A sample includes the 0.5 s poll interval and sequential reads on four nodes.
 SAMPLE_MARGIN_S = 3
+V4_B_ONLY, V6_B_ONLY = "203.0.113.80/32", "2001:db8:113::80/128"
+V4_CHANGE = "203.0.113.81/32"
+V4_END = "203.0.113.82/32"
+# Sleep between change-continuity polling rounds; node reads add to each round.
+CHANGE_SAMPLE_INTERVAL_S = 0.2
+CHANGE_FIRST_TTL_S = 120
+CHANGE_SECOND_TTL_S = 300
+SHORT_LOCAL_TTL_S = 60
+# timers.min_ttl_seconds is 10; the old end uses it, the new end is 10 s later.
+MIN_END_TTL_S = 10
+LATER_END_TTL_S = 20
 
 
 def request(prefix, providers, ttl=600):
@@ -44,6 +56,23 @@ def request(prefix, providers, ttl=600):
     )
     if providers:
         body["upstreams"] = list(providers)
+    if B in providers:
+        body["confirm_untested_providers"] = [B]
+    return body
+
+
+def parse_time(value):
+    return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def change_request(providers, expected_updated_at, ttl=None):
+    body = {
+        "upstreams": list(providers),
+        "expected_updated_at": expected_updated_at,
+        "reason": "interop provider change",
+    }
+    if ttl is not None:
+        body["ttl_seconds"] = ttl
     if B in providers:
         body["confirm_untested_providers"] = [B]
     return body
@@ -72,6 +101,48 @@ def state_problems(row, providers):
     return [] if shown == expected else [f"provider states {shown}, expected {expected}"]
 
 
+def check_change_reply(reply, before, providers, end):
+    assert reply["mitigation_id"] == before["mitigation_id"], reply
+    assert reply["created_at"] == before["created_at"], reply
+    assert reply["status"] == "active" and not reply.get("announcement_outcome"), reply
+    assert parse_time(reply["updated_at"]) > parse_time(before["updated_at"]), (before, reply)
+    if end == "later":
+        assert parse_time(reply["expires_at"]) > parse_time(before["expires_at"]), (before, reply)
+    elif end == "earlier":
+        assert parse_time(reply["expires_at"]) < parse_time(before["expires_at"]), (before, reply)
+    else:
+        assert end == "same", end
+        assert parse_time(reply["expires_at"]) == parse_time(before["expires_at"]), (before, reply)
+    check_intent(reply, before["dst_prefix"], providers)
+
+
+def check_conflict(reply):
+    assert reply.get("code") == "conflict_lifetime_state", reply
+
+
+def check_detail_unchanged(before, after):
+    for field in (
+        "mitigation_id",
+        "status",
+        "action_type",
+        "dst_prefix",
+        "victim_ip",
+        "reason",
+        "blackhole",
+        "created_at",
+        "updated_at",
+        "expires_at",
+    ):
+        assert before.get(field) == after.get(field), (field, before.get(field), after.get(field))
+
+    def selected(row):
+        return sorted(
+            provider["name"] for provider in row.get("upstreams") or [] if provider.get("selected")
+        )
+
+    assert selected(before) == selected(after), (before.get("upstreams"), after.get("upstreams"))
+
+
 def check_refusal(reply, code):
     assert reply["code"] == code, reply
     if code == "invalid_blackhole":
@@ -88,6 +159,10 @@ def check_event(reply, action, mid):
     else:
         assert reply["status"] == "rule_kept" and reply["kept_mitigation_ids"] == [mid], reply
         assert not reply.get("mitigation_ids"), reply
+
+
+def check_no_repair(before, after):
+    assert before == after, (before, after)
 
 
 def check_repair(before, after, outcomes):
@@ -167,6 +242,50 @@ def check_outage_loss(times, limit):
     assert not late, f"provider kept the route beyond {limit}s at {late}: {times}"
 
 
+def check_lease_generation(*routes):
+    assert len(routes) >= 2, routes
+    generations = []
+    for route in routes:
+        lease = route.get("lease")
+        assert isinstance(lease, dict), route
+        generation = lease.get("generation")
+        assert isinstance(generation, dict), route
+        incarnation = generation.get("incarnation")
+        sequence = generation.get("sequence")
+        assert isinstance(incarnation, str) and incarnation, route
+        assert isinstance(sequence, int) and not isinstance(sequence, bool) and sequence > 0, route
+        generations.append((incarnation, sequence))
+    assert len(set(generations)) == 1, generations
+    return generations[0]
+
+
+def check_continuity(samples, *, always, gaining=()):
+    assert isinstance(samples, list) and samples, samples
+    for index, sample in enumerate(samples):
+        assert isinstance(sample.get("seconds"), (int, float)), sample
+        for node in always:
+            assert sample.get(node) is True, (node, index, sample)
+        for node in gaining:
+            assert isinstance(sample.get(node), bool), (node, index, sample)
+    for node in gaining:
+        seen = False
+        for index, sample in enumerate(samples):
+            if sample[node]:
+                seen = True
+            else:
+                assert not seen, (node, index, sample)
+        assert seen, (node, samples)
+
+
+def check_end_kept(old_end, new_end, checked_at):
+    assert old_end < new_end, (old_end, new_end)
+    assert old_end < checked_at < new_end, (old_end, new_end, checked_at)
+
+
+def check_gone_after(end, checked_at):
+    assert checked_at > end, (end, checked_at)
+
+
 class PrefixdLab(router.RtbhLab, BlackholeLab):
     TITLE = "Upstream blackholes through prefixd (FRR)"
     SCOPE = "Lab control plane, edge zebra and kernel routes only; no traffic or real transit."
@@ -209,6 +328,70 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
             assert present, prefix
             check_local(data[0], prefix, providers)
         return present
+
+    def local_route(self, prefix):
+        data = self.rbgp(
+            "rib", "received", "0.0.0.0", "-a", router.family(prefix) + "_unicast", "-p", prefix
+        )
+        assert local_present(data, prefix), prefix
+        return data[0]
+
+    def change(self, mid, providers, expected_updated_at, ttl=None, expect=(200,)):
+        return self.api(
+            "POST",
+            f"/v1/mitigations/{mid}/upstreams",
+            change_request(providers, expected_updated_at, ttl),
+            expect=expect,
+        )
+
+    def route_present(self, node, prefix):
+        if node == "edge":
+            return bool(router.edge_absent_problems(prefix, *self.edge_discard_views(prefix)))
+        assert node in BOTH, node
+        return self.provider_present(node, prefix)
+
+    def sample_route_change(self, prefix, nodes, action):
+        samples = []
+        errors = []
+        stop = threading.Event()
+        first = threading.Event()
+        started = time.monotonic()
+
+        def take_sample():
+            record = {"seconds": round(time.monotonic() - started, 3)}
+            for node in nodes:
+                record[node] = self.route_present(node, prefix)
+            return record
+
+        def loop():
+            while not stop.is_set():
+                try:
+                    samples.append(take_sample())
+                except Exception as error:
+                    errors.append(repr(error))
+                    first.set()
+                    return
+                first.set()
+                stop.wait(CHANGE_SAMPLE_INTERVAL_S)
+
+        thread = threading.Thread(target=loop, name="route-sampler", daemon=True)
+        thread.start()
+        try:
+            first.wait(timeout=30)
+            if errors:
+                raise AssertionError(f"route sampler failed: {errors}")
+            if not samples:
+                raise AssertionError("route sampler produced no sample")
+            result = action()
+        finally:
+            stop.set()
+            thread.join(timeout=60)
+        if thread.is_alive():
+            raise AssertionError("route sampler did not stop")
+        if errors:
+            raise AssertionError(f"route sampler failed: {errors}")
+        samples.append(take_sample())
+        return result, samples
 
     def installed(self, label, prefix, providers):
         self.local(prefix, providers)
@@ -525,6 +708,136 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
             time.sleep(0.5)
         return times
 
+    def b_only(self, label):
+        for prefix in (V4_B_ONLY, V6_B_ONLY):
+            mid = self.create(prefix, (B,))
+            self.installed(label, prefix, (B,))
+            self.end(mid)
+            self.gone(label + "-withdrawn", prefix)
+
+    def local_change(self, label):
+        prefix = V4_CHANGE
+        created = self.api("POST", "/v1/mitigations", request(prefix, ()), expect=(201,))
+        check_intent(created, prefix, ())
+        mid = created["mitigation_id"]
+        self.installed(label + "-local", prefix, ())
+        route_local = self.local_route(prefix)
+        check_local(route_local, prefix, ())
+        repairs = self.metric(REPAIRS)
+
+        def change_both():
+            first = self.change(mid, (A,), created["updated_at"], CHANGE_FIRST_TTL_S)
+            check_change_reply(first, created, (A,), "earlier")
+            self.installed(label + "-a", prefix, (A,))
+            route_a = self.local_route(prefix)
+            check_local(route_a, prefix, (A,))
+            second = self.change(mid, (B,), first["updated_at"], CHANGE_SECOND_TTL_S)
+            check_change_reply(second, first, BOTH, "later")
+            self.installed(label + "-both", prefix, BOTH)
+            route_both = self.local_route(prefix)
+            check_local(route_both, prefix, BOTH)
+            return first, second, route_a, route_both
+
+        (first, second, route_a, route_both), samples = self.sample_route_change(
+            prefix, ("edge", A), change_both
+        )
+        check_continuity(samples, always=("edge",), gaining=(A,))
+        incarnation, sequence = check_lease_generation(route_local, route_a, route_both)
+        repairs_after = self.metric(REPAIRS)
+        check_no_repair(repairs, repairs_after)
+        max_gap = max(
+            (
+                samples[index]["seconds"] - samples[index - 1]["seconds"]
+                for index in range(1, len(samples))
+            ),
+            default=0.0,
+        )
+        return {
+            "mitigation_id": mid,
+            "prefix": prefix,
+            "stale_expected_updated_at": first["updated_at"],
+            "updated_expires_at": second["expires_at"],
+            "sample_interval_s": CHANGE_SAMPLE_INTERVAL_S,
+            "sample_max_gap_s": round(max_gap, 3),
+            "sample_count": len(samples),
+            "samples": samples,
+            "lease_generation": {"incarnation": incarnation, "sequence": sequence},
+            "repairs_before": repairs,
+            "repairs_after": repairs_after,
+        }
+
+    def new_end_kept(self, label):
+        prefix = V4_END
+        created = self.api(
+            "POST", "/v1/mitigations", request(prefix, (), SHORT_LOCAL_TTL_S), expect=(201,)
+        )
+        check_intent(created, prefix, ())
+        mid = created["mitigation_id"]
+        self.installed(label + "-local", prefix, ())
+        first = self.change(mid, (A,), created["updated_at"], MIN_END_TTL_S)
+        check_change_reply(first, created, (A,), "earlier")
+        second = self.change(mid, (B,), first["updated_at"], LATER_END_TTL_S)
+        check_change_reply(second, first, BOTH, "later")
+        self.installed(label + "-both", prefix, BOTH)
+        old_end = parse_time(first["expires_at"])
+        new_end = parse_time(second["expires_at"])
+        target = old_end + datetime.timedelta(seconds=1)
+        delay = (target - datetime.datetime.now(datetime.UTC)).total_seconds()
+        if delay > 0:
+            time.sleep(delay)
+        self.installed(label + "-past-old-end", prefix, BOTH)
+        checked_at = datetime.datetime.now(datetime.UTC)
+        check_end_kept(old_end, new_end, checked_at)
+        self.wait_until(
+            label + "-expired",
+            lambda: [] if self.status(mid) == "expired" else ["still active"],
+            seconds=60,
+            interval=0.5,
+        )
+        gone_at = datetime.datetime.now(datetime.UTC)
+        check_gone_after(new_end, gone_at)
+        self.gone(label + "-expired", prefix)
+        return {
+            "mitigation_id": mid,
+            "old_expires_at": first["expires_at"],
+            "new_expires_at": second["expires_at"],
+            "checked_seconds_after_old_end": round((checked_at - old_end).total_seconds(), 3),
+            "checked_seconds_before_new_end": round((new_end - checked_at).total_seconds(), 3),
+            "gone_seconds_after_new_end": round((gone_at - new_end).total_seconds(), 3),
+        }
+
+    def stale_change(self, label, state):
+        prefix = state["prefix"]
+        mid = state["mitigation_id"]
+        stale = state["stale_expected_updated_at"]
+        before = self.api("GET", f"/v1/mitigations/{mid}")
+        self.installed(label + "-before", prefix, BOTH)
+        route_before = self.local_route(prefix)
+        check_local(route_before, prefix, BOTH)
+        repairs = self.metric(REPAIRS)
+        reply = self.change(mid, (), stale, 600, expect=(409,))
+        check_conflict(reply)
+        after = self.api("GET", f"/v1/mitigations/{mid}")
+        check_detail_unchanged(before, after)
+        route_after = self.local_route(prefix)
+        check_local(route_after, prefix, BOTH)
+        incarnation, sequence = check_lease_generation(route_before, route_after)
+        self.installed(label + "-after", prefix, BOTH)
+        check_no_repair(repairs, self.metric(REPAIRS))
+        return {
+            "mitigation_id": mid,
+            "stale_expected_updated_at": stale,
+            "error_code": reply["code"],
+            "lease_generation": {"incarnation": incarnation, "sequence": sequence},
+        }
+
+    def changed_withdraw(self, label, state):
+        prefix = state["prefix"]
+        mid = state["mitigation_id"]
+        self.end(mid)
+        self.gone(label + "-withdrawn", prefix)
+        return {"mitigation_id": mid, "prefix": prefix}
+
     def stop(self, label):
         prefix = router.V4_NH
         self.create(prefix, BOTH)
@@ -557,6 +870,12 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
         self.bstep("detector", lambda label: self.detector(label, mid))
         self.bstep("controller-restart", lambda label: self.controller_restart(label, mid))
         self.bstep("speaker-repair", lambda label: self.speaker_restart(label, mid))
+        self.bstep("b-only-and-withdraw", self.b_only)
+        changed = self.bstep("local-change", self.local_change)
+        if not self.args.skip_timings:
+            self.bstep("new-end-kept", self.new_end_kept)
+        self.bstep("stale-change-refused", lambda label: self.stale_change(label, changed))
+        self.bstep("changed-withdraw", lambda label: self.changed_withdraw(label, changed))
         if not self.args.skip_timings:
             self.bstep("session-outage", self.session_outage)
             self.bstep("silent-speaker", lambda label: self.silent_loss(label, "speaker"))

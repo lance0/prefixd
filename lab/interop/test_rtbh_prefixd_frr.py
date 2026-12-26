@@ -7,11 +7,20 @@ from rtbh_prefixd_frr import (
     BOTH,
     A,
     B,
+    change_request,
+    check_change_reply,
+    check_conflict,
+    check_continuity,
+    check_detail_unchanged,
     check_edge_loss,
+    check_end_kept,
     check_event,
+    check_gone_after,
     check_intent,
     check_lapse,
+    check_lease_generation,
     check_local,
+    check_no_repair,
     check_outage_loss,
     check_refusal,
     check_repair,
@@ -203,3 +212,167 @@ class UpstreamTests(unittest.TestCase):
         for data in (None, {}, [{"prefix": router.V4_LOCAL}]):
             with self.assertRaises(AssertionError):
                 local_present(data, router.V4_A)
+
+    def test_change_reply_keeps_id_and_end_relation(self):
+        before = {
+            "mitigation_id": "mid-1",
+            "dst_prefix": router.V4_A,
+            "created_at": "2026-12-26T00:00:00Z",
+            "updated_at": "2026-12-26T00:00:01Z",
+            "expires_at": "2026-12-26T00:10:00Z",
+        }
+
+        def reply(**changes):
+            row = {
+                "mitigation_id": "mid-1",
+                "action_type": "blackhole",
+                "dst_prefix": router.V4_A,
+                "blackhole": {
+                    "next_hop": router.SPEAKER_NEXTHOPS["ipv4"],
+                    "communities": router.STANDARD_COMMUNITIES,
+                },
+                "status": "active",
+                "created_at": before["created_at"],
+                "updated_at": "2026-12-26T00:00:02Z",
+                "expires_at": "2026-12-26T00:02:00Z",
+                "upstreams": [
+                    {"name": A, "selected": True},
+                    {"name": B, "selected": False},
+                ],
+            }
+            row.update(changes)
+            return row
+
+        check_change_reply(reply(), before, (A,), "earlier")
+        check_change_reply(reply(expires_at="2026-12-26T00:20:00Z"), before, (A,), "later")
+        check_change_reply(reply(expires_at=before["expires_at"]), before, (A,), "same")
+        for defect in (
+            {"mitigation_id": "mid-2"},
+            {"created_at": "other"},
+            {"status": "withdrawn"},
+            {"announcement_outcome": "unconfirmed"},
+            {"updated_at": before["updated_at"]},
+        ):
+            with self.assertRaises(AssertionError):
+                check_change_reply(reply(**defect), before, (A,), "earlier")
+        with self.assertRaises(AssertionError):
+            check_change_reply(reply(expires_at="2026-12-26T00:20:00Z"), before, (A,), "earlier")
+        with self.assertRaises(AssertionError):
+            check_change_reply(reply(), before, BOTH, "earlier")
+
+    def test_stale_change_requires_lifetime_conflict_code(self):
+        check_conflict({"code": "conflict_lifetime_state"})
+        for reply in ({}, {"code": "conflict"}, {"code": "validation_failed"}):
+            with self.assertRaises(AssertionError):
+                check_conflict(reply)
+
+    def test_detail_unchanged_compares_intent_and_selection_not_display_state(self):
+        base = {
+            "mitigation_id": "mid-1",
+            "status": "active",
+            "action_type": "blackhole",
+            "dst_prefix": router.V4_A,
+            "victim_ip": "203.0.113.50",
+            "reason": "interop",
+            "blackhole": {"next_hop": "192.0.2.66"},
+            "created_at": "2026-12-26T00:00:00Z",
+            "updated_at": "2026-12-26T00:00:02Z",
+            "expires_at": "2026-12-26T00:02:00Z",
+            "upstreams": [
+                {"name": A, "selected": True, "state": "unknown"},
+                {"name": B, "selected": True, "state": "unknown"},
+            ],
+        }
+        check_detail_unchanged(base, dict(base))
+        display_moved = base | {
+            "upstreams": [
+                {"name": A, "selected": True, "state": "sent_to_edge_router"},
+                {"name": B, "selected": True, "state": "sent_to_edge_router"},
+            ]
+        }
+        check_detail_unchanged(base, display_moved)
+        for field, value in (
+            ("updated_at", "2026-12-26T00:00:03Z"),
+            ("expires_at", "2026-12-26T00:03:00Z"),
+            ("status", "withdrawn"),
+            ("blackhole", {"next_hop": "192.0.2.1"}),
+        ):
+            with self.assertRaises(AssertionError):
+                check_detail_unchanged(base, base | {field: value})
+        changed_selection = base | {
+            "upstreams": [
+                {"name": A, "selected": True},
+                {"name": B, "selected": False},
+            ]
+        }
+        with self.assertRaises(AssertionError):
+            check_detail_unchanged(base, changed_selection)
+
+    def test_repair_counter_must_not_move_during_change(self):
+        check_no_repair(7, 7)
+        for before, after in ((7, 8), (8, 7), (0, 1)):
+            with self.assertRaises(AssertionError):
+                check_no_repair(before, after)
+
+    def test_change_lease_generation_keeps_both_halves(self):
+        def route(incarnation="42", sequence=3):
+            return {
+                "lease": {
+                    "generation": {"incarnation": incarnation, "sequence": sequence},
+                    "remaining_ms": 1000,
+                }
+            }
+
+        self.assertEqual(check_lease_generation(route(), route(), route()), ("42", 3))
+        for later in (route("43", 3), route("42", 4)):
+            with self.assertRaises(AssertionError):
+                check_lease_generation(route(), later)
+        with self.assertRaises(AssertionError):
+            check_lease_generation(route())
+        for defect in (
+            {"lease": {"remaining_ms": 1}},
+            {"lease": {"generation": None}},
+            {"lease": {"generation": {"incarnation": 42, "sequence": 3}}},
+            {"lease": {"generation": {"incarnation": "42", "sequence": 0}}},
+            {"lease": {"generation": {"incarnation": "42", "sequence": True}}},
+        ):
+            with self.assertRaises(AssertionError):
+                check_lease_generation(route(), route() | defect)
+
+    def test_change_continuity_requires_edge_throughout_and_a_once_gained(self):
+        samples = [
+            {"seconds": 0.0, "edge": True, A: False},
+            {"seconds": 0.3, "edge": True, A: True},
+            {"seconds": 0.6, "edge": True, A: True},
+        ]
+        check_continuity(samples, always=("edge",), gaining=(A,))
+        for defect in (
+            [],
+            [{"seconds": 0.0, "edge": False, A: True}],
+            [{"seconds": 0.0, "edge": True, A: False}],
+            [{"seconds": 0.0, "edge": True, A: True}, {"seconds": 0.3, "edge": True, A: False}],
+            [{"seconds": 0.0, "edge": True}],
+            [{"edge": True, A: True}],
+        ):
+            with self.assertRaises(AssertionError):
+                check_continuity(defect, always=("edge",), gaining=(A,))
+
+    def test_new_end_window_and_after_end_check(self):
+        check_end_kept(100, 120, 110)
+        for checked in (100, 99, 120, 121):
+            with self.assertRaises(AssertionError):
+                check_end_kept(100, 120, checked)
+        with self.assertRaises(AssertionError):
+            check_end_kept(120, 100, 110)
+        check_gone_after(120, 121)
+        for checked in (119, 120):
+            with self.assertRaises(AssertionError):
+                check_gone_after(120, checked)
+
+    def test_change_request_confirms_only_added_untested_provider(self):
+        added_b = change_request((B,), "2026-12-26T00:00:00Z", 20)
+        self.assertEqual(added_b["confirm_untested_providers"], [B])
+        self.assertEqual(added_b["ttl_seconds"], 20)
+        added_a = change_request((A,), "2026-12-26T00:00:00Z")
+        self.assertNotIn("confirm_untested_providers", added_a)
+        self.assertNotIn("ttl_seconds", added_a)
