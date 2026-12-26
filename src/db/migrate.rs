@@ -247,6 +247,11 @@ pub const MIGRATIONS: &[(i32, &str, &str)] = &[
         "provider_blackholes",
         include_str!("../../migrations/045_provider_blackholes.sql"),
     ),
+    (
+        46,
+        "controller_ready",
+        include_str!("../../migrations/046_controller_ready.sql"),
+    ),
 ];
 
 /// The highest version this binary knows. A database recording a higher
