@@ -284,15 +284,77 @@ async fn get_json(
     serde_json::from_slice(&bytes).map_err(|err| CliError::failure(format!("parse error: {err}")))
 }
 
+fn is_optional_string(value: &Value, key: &str) -> bool {
+    value
+        .get(key)
+        .is_none_or(|field| field.is_null() || field.is_string())
+}
+
+fn valid_review_items(value: &Value, key: &str, required_strings: &[&str]) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().all(|item| {
+                item.is_object()
+                    && required_strings
+                        .iter()
+                        .all(|field| item[*field].is_string())
+            })
+        })
+}
+
+fn is_complete_review(value: &Value) -> bool {
+    let Some(state) = value.as_object().and_then(|_| value["state"].as_str()) else {
+        return false;
+    };
+    if !matches!(state, "active" | "paused") {
+        return true;
+    }
+    value["revision"].is_i64()
+        && is_optional_string(value, "paused_at")
+        && is_optional_string(value, "paused_by")
+        && is_optional_string(value, "reason")
+        && value["paused_events_total"].is_u64()
+        && valid_review_items(
+            value,
+            "paused_events",
+            &["event_id", "victim_ip", "vector", "source"],
+        )
+        && value["active_mitigations"].is_u64()
+        && valid_review_items(
+            value,
+            "expiring_soon",
+            &["mitigation_id", "victim_ip", "expires_at"],
+        )
+        && valid_review_items(
+            value,
+            "deferred_unbans",
+            &["mitigation_id", "victim_ip", "expires_at"],
+        )
+        && value["unprotected_attacks_total"].is_u64()
+        && valid_review_items(
+            value,
+            "unprotected_attacks",
+            &[
+                "victim_ip",
+                "vector",
+                "action_type",
+                "rule_ended_at",
+                "mitigation_id",
+            ],
+        )
+        && value["notice"].is_string()
+}
+
 async fn fetch_review(client: &Client) -> Result<Value, CliError> {
     let value = get_json(client, "/v1/automation/review", "read review", None).await?;
-    let valid = value["state"].is_string()
-        && value["paused_events_total"].is_u64()
-        && value["unprotected_attacks_total"].is_u64();
-    if valid {
+    if is_complete_review(&value) {
         Ok(value)
     } else {
-        Err(CliError::failure("unexpected automation review response"))
+        Err(CliError::failure(
+            "the review is incomplete; refusing to resume",
+        ))
     }
 }
 

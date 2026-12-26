@@ -883,6 +883,9 @@ struct MitigationResponse {
     mitigation_id: String,
     status: String,
     customer_id: Option<String>,
+    /// POP where mitigation is active; omitted from JSON to preserve the existing subset.
+    #[serde(default, skip_serializing)]
+    pop: String,
     victim_ip: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dst_prefix: Option<String>,
@@ -3314,6 +3317,110 @@ fn unreadable_withdrawal_answer(
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WithdrawalErrorKind {
+    NotSaved,
+    AuthRefusal,
+    Unknown,
+}
+
+fn classify_withdrawal_error(
+    failure: &HttpFailure,
+    body: &serde_json::Value,
+) -> WithdrawalErrorKind {
+    match body["withdrawal"].as_str() {
+        Some("not_saved") if failure.confirms_refusal() => WithdrawalErrorKind::NotSaved,
+        None if failure.auth_refusal() => WithdrawalErrorKind::AuthRefusal,
+        _ => WithdrawalErrorKind::Unknown,
+    }
+}
+
+fn format_withdrawal_http_error(
+    status: reqwest::StatusCode,
+    body: &serde_json::Value,
+    credential: Option<&str>,
+    include_role_hint: bool,
+) -> (CliError, bool) {
+    let failure = HttpFailure::new(status, body);
+    let detail = body["error"]
+        .as_str()
+        .map(human_text)
+        .filter(|text| !text.trim().is_empty());
+    let retry_after = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+        .then(|| body["retry_after_seconds"].as_u64())
+        .flatten()
+        .map(|seconds| format!(" Retry after {seconds}s."));
+    let retry = retry_after.as_deref().unwrap_or("");
+    match classify_withdrawal_error(&failure, body) {
+        WithdrawalErrorKind::AuthRefusal => {
+            let err = if include_role_hint && status == reqwest::StatusCode::FORBIDDEN {
+                automation::role_error(
+                    status,
+                    body,
+                    credential,
+                    "withdraw mitigations",
+                    "Operator or Admin",
+                )
+            } else {
+                format_http_error(failure, detail, credential)
+            };
+            (err, true)
+        }
+        WithdrawalErrorKind::NotSaved => {
+            if include_role_hint
+                && status == reqwest::StatusCode::FORBIDDEN
+                && failure.auth_refusal()
+            {
+                let err = automation::role_error(
+                    status,
+                    body,
+                    credential,
+                    "withdraw mitigations",
+                    "Operator or Admin",
+                );
+                return (err, true);
+            }
+            let message = match detail.as_deref() {
+                Some(text) if text.ends_with('.') => {
+                    format!(
+                        "withdrawal not saved: {text}{retry} This attempt saved nothing and sent no delete."
+                    )
+                }
+                Some(text) => {
+                    format!(
+                        "withdrawal not saved: {text}.{retry} This attempt saved nothing and sent no delete."
+                    )
+                }
+                None => format!(
+                    "withdrawal not saved.{retry} This attempt saved nothing and sent no delete."
+                ),
+            };
+            (format_http_error(failure, Some(message), credential), true)
+        }
+        WithdrawalErrorKind::Unknown => {
+            let message = match detail.as_deref() {
+                Some(text) if text.ends_with('.') => {
+                    format!(
+                        "withdrawal outcome unknown: {text} Check pending withdrawals and audit before retrying; do not recreate the rule."
+                    )
+                }
+                Some(text) => {
+                    format!(
+                        "withdrawal outcome unknown: {text}. Check pending withdrawals and audit before retrying; do not recreate the rule."
+                    )
+                }
+                None => "withdrawal outcome unknown. Check pending withdrawals and audit before retrying; do not recreate the rule.".to_owned(),
+            };
+            (format_http_error(failure, Some(message), credential), false)
+        }
+    }
+}
+
+fn valid_pending_withdrawal(mitigation_status: Option<&str>, operation_id: Option<&str>) -> bool {
+    matches!(mitigation_status, Some("active" | "escalated"))
+        && operation_id.is_some_and(|op| uuid::Uuid::parse_str(op).is_ok())
+}
+
 async fn cmd_withdraw_mitigation(
     client: &Client,
     id: &str,
@@ -3329,20 +3436,8 @@ async fn cmd_withdraw_mitigation(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.json::<serde_json::Value>().await.unwrap_or_default();
-        let failure = HttpFailure::new(status, &body);
-        let detail = body["error"].as_str().map(human_text);
-        let message = match body["withdrawal"].as_str() {
-            Some("not_saved") if failure.confirms_refusal() => Some(format!(
-                "withdrawal not saved: {} This attempt saved nothing and sent no delete.",
-                detail.as_deref().unwrap_or_default()
-            )),
-            None if failure.auth_refusal() => detail,
-            _ => Some(format!(
-                "withdrawal outcome unknown: {} Check pending withdrawals and audit before retrying; do not recreate the rule.",
-                detail.as_deref().unwrap_or_default()
-            )),
-        };
-        return Err(format_http_error(failure, message, client.credential()));
+        let (err, _) = format_withdrawal_http_error(status, &body, client.credential(), false);
+        return Err(err);
     }
     let answer: serde_json::Value = response_json(resp).await.map_err(|error| {
         unreadable_withdrawal_answer(MITIGATION_WITHDRAWAL, Some(status), error)
@@ -3371,11 +3466,10 @@ async fn cmd_withdraw_mitigation(
                 }
                 return Ok(());
             }
-            (
-                reqwest::StatusCode::ACCEPTED,
-                Some(last @ ("active" | "escalated")),
-                Some(operation),
-            ) if answer["withdrawal"] == "pending" && uuid::Uuid::parse_str(operation).is_ok() => {
+            (reqwest::StatusCode::ACCEPTED, Some(last), Some(operation))
+                if answer["withdrawal"] == "pending"
+                    && valid_pending_withdrawal(Some(last), Some(operation)) =>
+            {
                 if matches!(format, OutputFormat::Json) {
                     println_redacted(&serde_json::to_string_pretty(&answer).unwrap());
                 }

@@ -2,10 +2,9 @@
 
 use super::{
     CliError, Client, ExitCategory, HttpFailure, MitigationResponse, OutputFormat, automation,
-    diagnostic, format_http_error, history, human_text, mitigation_row, println_redacted,
-    response_body, same_mitigation_id,
+    diagnostic, format_http_error, format_withdrawal_http_error, history, human_text,
+    mitigation_row, println_redacted, response_body, same_mitigation_id, valid_pending_withdrawal,
 };
-use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::io::Write as _;
@@ -54,63 +53,6 @@ fn pop_error(category: ExitCategory, cause: impl std::fmt::Display) -> CliError 
     )
 }
 
-fn format_bulk_error(
-    status: StatusCode,
-    body: &Value,
-    credential: Option<&str>,
-) -> (CliError, bool) {
-    let failure = HttpFailure::new(status, body);
-    if status == StatusCode::FORBIDDEN && failure.auth_refusal() {
-        let err = automation::role_error(
-            status,
-            body,
-            credential,
-            "withdraw mitigations",
-            "Operator or Admin",
-        );
-        return (err, true);
-    }
-    let detail = body["error"]
-        .as_str()
-        .map(human_text)
-        .filter(|text| !text.trim().is_empty());
-    if failure.auth_refusal() || matches!(status.as_u16(), 400 | 404 | 422) {
-        return (format_http_error(failure, detail, credential), true);
-    }
-    let not_saved = body["withdrawal"] == "not_saved" && failure.confirms_refusal();
-    let retry_after = (status == StatusCode::TOO_MANY_REQUESTS)
-        .then(|| body["retry_after_seconds"].as_u64())
-        .flatten()
-        .map(|seconds| format!(" Retry after {seconds}s."));
-    let retry = retry_after.as_deref().unwrap_or("");
-    let message = match (not_saved, detail.as_deref()) {
-        (true, Some(text)) if text.ends_with('.') => {
-            format!(
-                "withdrawal not saved: {text}{retry} This attempt saved nothing and sent no delete."
-            )
-        }
-        (true, Some(text)) => {
-            format!(
-                "withdrawal not saved: {text}.{retry} This attempt saved nothing and sent no delete."
-            )
-        }
-        (true, None) => {
-            format!("withdrawal not saved.{retry} This attempt saved nothing and sent no delete.")
-        }
-        (false, Some(text)) if text.ends_with('.') => {
-            format!("withdrawal outcome unknown: {text} {UNKNOWN_CHECK_HINT}")
-        }
-        (false, Some(text)) => {
-            format!("withdrawal outcome unknown: {text}. {UNKNOWN_CHECK_HINT}")
-        }
-        (false, None) => format!("withdrawal outcome unknown. {UNKNOWN_CHECK_HINT}"),
-    };
-    (
-        format_http_error(failure, Some(message), credential),
-        not_saved,
-    )
-}
-
 async fn fetch_controller_pop(client: &Client) -> Result<String, CliError> {
     let response = client
         .request(reqwest::Method::GET, "/v1/config/settings")
@@ -150,7 +92,6 @@ async fn fetch_controller_pop(client: &Client) -> Result<String, CliError> {
         .map_err(|err| pop_error(ExitCategory::Failure, format!("parse error: {err}")))?;
     value["settings"]["pop"]
         .as_str()
-        .map(str::trim)
         .filter(|pop| !pop.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| pop_error(ExitCategory::Failure, "missing settings.pop"))
@@ -217,7 +158,8 @@ async fn fetch_all_active(client: &Client, pop: &str) -> Result<Vec<MitigationRe
         {
             return Err(list_error(ExitCategory::Failure, "repeated cursor"));
         }
-        all_active.extend(page.rows);
+        // A location can be called `all`, and `pop=all` makes the server list every POP.
+        all_active.extend(page.rows.into_iter().filter(|row| row.pop == pop));
         let Some(next_cursor) = next else {
             break;
         };
@@ -394,7 +336,8 @@ async fn send_chunk(
     let status = response.status();
     if !status.is_success() {
         let error_body = response.json::<Value>().await.unwrap_or_default();
-        let (error, not_saved) = format_bulk_error(status, &error_body, client.credential());
+        let (error, not_saved) =
+            format_withdrawal_http_error(status, &error_body, client.credential(), true);
         return Err(ChunkError::Failed {
             error,
             not_saved,
@@ -445,7 +388,22 @@ fn record_items(summary: &mut BulkSummary, chunk: &[String], results: Vec<Value>
         };
         match item["status"].as_str().unwrap_or("") {
             "withdrawn" => summary.withdrawn += 1,
-            "pending" => summary.pending += 1,
+            "pending" => {
+                if valid_pending_withdrawal(
+                    item["mitigation_status"].as_str(),
+                    item["operation_id"].as_str(),
+                ) {
+                    summary.pending += 1;
+                } else {
+                    summary.unknown += 1;
+                    item = local_item(
+                        id,
+                        "unknown",
+                        item["code"].as_str(),
+                        "incomplete pending withdrawal response",
+                    );
+                }
+            }
             "not_saved" => {
                 summary.failed += 1;
                 fill_default_error(&mut item, "not saved");

@@ -429,7 +429,8 @@ async fn cli_automation_resume_reviews_allows_growing_counts_and_checks_same_pau
                             "expiring_soon": [],
                             "deferred_unbans": [],
                             "unprotected_attacks_total": 0,
-                            "unprotected_attacks": []
+                            "unprotected_attacks": [],
+                            "notice": "Resume does not create rules for the events listed here."
                         }),
                         _ => review_json(3, 2, 0),
                     };
@@ -1263,6 +1264,7 @@ async fn cli_mitigations_withdraw_all_active_lists_requires_yes_and_warns_when_a
                     None => json!({
                         "mitigations": [{
                             "mitigation_id": ID1,
+                            "pop": "iad1",
                             "status": "active",
                             "victim_ip": "203.0.113.10",
                             "dst_prefix": "203.0.113.10/32",
@@ -1281,6 +1283,7 @@ async fn cli_mitigations_withdraw_all_active_lists_requires_yes_and_warns_when_a
                     Some("page-2") => json!({
                         "mitigations": [{
                             "mitigation_id": ID2,
+                            "pop": "iad1",
                             "status": "escalated",
                             "victim_ip": "203.0.113.11",
                             "dst_prefix": "203.0.113.11/32",
@@ -1489,6 +1492,7 @@ async fn cli_mitigations_withdraw_all_active_list_errors_say_nothing_withdrawn()
                             Json(json!({
                                 "mitigations": [{
                                     "mitigation_id": ID1,
+                                    "pop": "iad1",
                                     "status": "active",
                                     "victim_ip": "203.0.113.10",
                                     "dst_prefix": "203.0.113.10/32",
@@ -1820,6 +1824,7 @@ async fn cli_mitigations_withdraw_all_active_filters_to_own_pop_and_handles_pop_
                             "iad/1",
                             json!({
                                 "mitigation_id": ID1,
+                                "pop": "iad/1",
                                 "status": "active",
                                 "victim_ip": "203.0.113.10",
                                 "dst_prefix": "203.0.113.10/32",
@@ -1836,6 +1841,7 @@ async fn cli_mitigations_withdraw_all_active_filters_to_own_pop_and_handles_pop_
                             "fra1",
                             json!({
                                 "mitigation_id": ID2,
+                                "pop": "fra1",
                                 "status": "active",
                                 "victim_ip": "203.0.113.20",
                                 "dst_prefix": "203.0.113.20/32",
@@ -2388,6 +2394,660 @@ async fn cli_automation_review_lists_deferred_unbans_and_truncation_counts() {
         stdout.contains("  ... and 4 more unprotected attack(s)"),
         "{stdout}"
     );
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_automation_resume_refuses_incomplete_review_without_posting() {
+    let payload: Arc<tokio::sync::Mutex<Value>> =
+        Arc::new(tokio::sync::Mutex::new(review_json(3, 1, 0)));
+    let second_payload: Arc<tokio::sync::Mutex<Option<Value>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let review_calls = Arc::new(AtomicUsize::new(0));
+    let post_calls = Arc::new(AtomicUsize::new(0));
+
+    let p_read = Arc::clone(&payload);
+    let p_second = Arc::clone(&second_payload);
+    let r_calls = Arc::clone(&review_calls);
+    let p_calls = Arc::clone(&post_calls);
+
+    let app = Router::new()
+        .route(
+            "/v1/automation/review",
+            get(move || {
+                let p_read = Arc::clone(&p_read);
+                let p_second = Arc::clone(&p_second);
+                let r_calls = Arc::clone(&r_calls);
+                async move {
+                    let n = r_calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 1
+                        && let Some(override_body) = p_second.lock().await.clone()
+                    {
+                        return (StatusCode::OK, Json(override_body));
+                    }
+                    (StatusCode::OK, Json(p_read.lock().await.clone()))
+                }
+            }),
+        )
+        .route(
+            "/v1/automation/resume",
+            post(move || {
+                let p_calls = Arc::clone(&p_calls);
+                async move {
+                    p_calls.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "state": "active",
+                            "revision": 4,
+                            "changed": true,
+                            "durable": true
+                        })),
+                    )
+                }
+            }),
+        );
+    let (api, server) = serve(app).await;
+
+    let mut incomplete_cases: Vec<(&str, Value)> = Vec::new();
+    for field in [
+        "revision",
+        "paused_events_total",
+        "paused_events",
+        "active_mitigations",
+        "expiring_soon",
+        "deferred_unbans",
+        "unprotected_attacks_total",
+        "unprotected_attacks",
+        "notice",
+    ] {
+        let mut body = review_json(3, 1, 0);
+        body.as_object_mut().unwrap().remove(field);
+        incomplete_cases.push((field, body));
+    }
+    let mut wrong_count_type = review_json(3, 1, 0);
+    wrong_count_type["active_mitigations"] = json!("1");
+    incomplete_cases.push(("active_mitigations-string", wrong_count_type));
+
+    let mut wrong_list_type = review_json(3, 1, 0);
+    wrong_list_type["expiring_soon"] = json!(null);
+    incomplete_cases.push(("expiring_soon-null", wrong_list_type));
+
+    let mut bad_item = review_json(3, 1, 0);
+    bad_item["paused_events"] = json!([{ "event_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" }]);
+    incomplete_cases.push(("paused_events-missing-item-field", bad_item));
+
+    let mut bad_optional_type = review_json(3, 1, 0);
+    bad_optional_type["reason"] = json!(42);
+    incomplete_cases.push(("reason-wrong-type", bad_optional_type));
+
+    for (label, body) in incomplete_cases {
+        *payload.lock().await = body;
+        *second_payload.lock().await = None;
+        review_calls.store(0, Ordering::SeqCst);
+        post_calls.store(0, Ordering::SeqCst);
+        let (code, _, stderr) = run(&api, "table", &["automation", "resume", "--yes"]).await;
+        assert_eq!(code, Some(1), "{label}: {stderr}");
+        assert!(
+            stderr.contains("the review is incomplete"),
+            "{label}: {stderr}"
+        );
+        assert_eq!(
+            post_calls.load(Ordering::SeqCst),
+            0,
+            "{label}: must not POST resume on incomplete review"
+        );
+    }
+
+    // Second review (right before POST) incomplete -> also refuses and sends nothing
+    *payload.lock().await = review_json(3, 1, 0);
+    let mut second_missing = review_json(3, 1, 0);
+    second_missing
+        .as_object_mut()
+        .unwrap()
+        .remove("deferred_unbans");
+    *second_payload.lock().await = Some(second_missing);
+    review_calls.store(0, Ordering::SeqCst);
+    post_calls.store(0, Ordering::SeqCst);
+    let (code, _, stderr) = run(&api, "json", &["automation", "resume", "--yes"]).await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("the review is incomplete"), "{stderr}");
+    assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+
+    // Optional metadata (paused_at, paused_by, reason) may be omitted (e.g. Viewer role)
+    let mut optional_omitted = review_json(3, 1, 0);
+    for optional in ["paused_at", "paused_by", "reason"] {
+        optional_omitted.as_object_mut().unwrap().remove(optional);
+    }
+    *payload.lock().await = optional_omitted;
+    *second_payload.lock().await = None;
+    review_calls.store(0, Ordering::SeqCst);
+    post_calls.store(0, Ordering::SeqCst);
+    let (code, _, stderr) = run(&api, "table", &["automation", "resume", "--yes"]).await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_mitigations_withdraw_bulk_treats_untrusted_400_404_422_as_unknown() {
+    let app = Router::new().route(
+        "/v1/mitigations/withdraw",
+        post(|Json(body): Json<Value>| async move {
+            match body["reason"].as_str().unwrap_or_default() {
+                "bare-400" => (StatusCode::BAD_REQUEST, "proxy bad request").into_response(),
+                "bare-404" => (StatusCode::NOT_FOUND, "not found").into_response(),
+                "bare-422" => (StatusCode::UNPROCESSABLE_ENTITY, "unprocessable").into_response(),
+                "plain-json-400" => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "missing withdrawal marker" })),
+                )
+                    .into_response(),
+                "untrusted-code-422" => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "withdrawal": "not_saved",
+                        "code": "unrecognized_future_code",
+                        "error": "bad payload"
+                    })),
+                )
+                    .into_response(),
+                "mismatched-code-400" => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "withdrawal": "not_saved",
+                        "code": "standby",
+                        "error": "wrong status for standby"
+                    })),
+                )
+                    .into_response(),
+                "trusted-400" => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "withdrawal": "not_saved",
+                        "code": "invalid_reason",
+                        "error": "Invalid reason."
+                    })),
+                )
+                    .into_response(),
+                "trusted-404" => (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "withdrawal": "not_saved",
+                        "code": "not_found",
+                        "error": "Mitigation not found."
+                    })),
+                )
+                    .into_response(),
+                _ => (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({
+                        "withdrawal": "not_saved",
+                        "code": "invalid_body",
+                        "error": "Invalid withdrawal body."
+                    })),
+                )
+                    .into_response(),
+            }
+        }),
+    );
+    let (api, server) = serve(app).await;
+
+    for case in [
+        "bare-400",
+        "bare-404",
+        "bare-422",
+        "plain-json-400",
+        "untrusted-code-422",
+        "mismatched-code-400",
+    ] {
+        let (code, stdout, stderr) = run(
+            &api,
+            "json",
+            &["mitigations", "withdraw", ID1, ID2, "--reason", case],
+        )
+        .await;
+        assert_eq!(code, Some(1), "{case}: {stderr}");
+        let v: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["unknown"], 2, "{case}: {v}");
+        assert_eq!(v["failed"], 0, "{case}: {v}");
+        assert_eq!(v["results"][0]["status"], "unknown", "{case}: {v}");
+        assert!(
+            v["results"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("withdrawal outcome unknown"),
+            "{case}: {v}"
+        );
+        assert!(
+            stderr.contains("withdrawal outcome unknown"),
+            "{case}: {stderr}"
+        );
+    }
+
+    for (case, expected_exit) in [("trusted-400", 6), ("trusted-404", 5), ("trusted-422", 6)] {
+        let (code, stdout, stderr) = run(
+            &api,
+            "json",
+            &["mitigations", "withdraw", ID1, ID2, "--reason", case],
+        )
+        .await;
+        assert_eq!(code, Some(expected_exit), "{case}: {stderr}");
+        let v: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["failed"], 2, "{case}: {v}");
+        assert_eq!(v["unknown"], 0, "{case}: {v}");
+        assert_eq!(v["results"][0]["status"], "not_saved", "{case}: {v}");
+        assert!(stderr.contains("withdrawal not saved"), "{case}: {stderr}");
+    }
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_mitigations_withdraw_all_active_keeps_pop_untrimmed_and_rejects_empty() {
+    let settings_pop = Arc::new(tokio::sync::Mutex::new(" iad1 ".to_owned()));
+    let seen_query_pops = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let sent_ids = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+
+    let s_pop = Arc::clone(&settings_pop);
+    let q_pops = Arc::clone(&seen_query_pops);
+    let s_ids = Arc::clone(&sent_ids);
+
+    let app = Router::new()
+        .route(
+            "/v1/config/settings",
+            get(move || {
+                let s_pop = Arc::clone(&s_pop);
+                async move {
+                    let pop = s_pop.lock().await.clone();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "settings": { "pop": pop },
+                            "loaded_at": "2026-12-26T12:00:00Z"
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/mitigations",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let q_pops = Arc::clone(&q_pops);
+                async move {
+                    let pop = params.get("pop").cloned().unwrap_or_default();
+                    q_pops.lock().await.push(pop.clone());
+                    let all_rows = vec![
+                        (
+                            " iad1 ",
+                            json!({
+                                "mitigation_id": ID1,
+                                "pop": " iad1 ",
+                                "status": "active",
+                                "victim_ip": "203.0.113.10",
+                                "dst_prefix": "203.0.113.10/32",
+                                "vector": "udp_flood",
+                                "action_type": "discard",
+                                "expires_at": "2099-12-26T12:00:00Z",
+                                "created_at": "2026-12-26T11:50:00Z",
+                                "origin_mode": "enforced",
+                                "dst_ports": [53],
+                                "scope_hash": "hash-1"
+                            }),
+                        ),
+                        (
+                            "iad1",
+                            json!({
+                                "mitigation_id": ID2,
+                                "pop": "iad1",
+                                "status": "active",
+                                "victim_ip": "203.0.113.11",
+                                "dst_prefix": "203.0.113.11/32",
+                                "vector": "syn_flood",
+                                "action_type": "discard",
+                                "expires_at": "2099-12-26T12:00:00Z",
+                                "created_at": "2026-12-26T11:50:00Z",
+                                "origin_mode": "enforced",
+                                "dst_ports": [80],
+                                "scope_hash": "hash-2"
+                            }),
+                        ),
+                    ];
+                    let filtered: Vec<Value> = all_rows
+                        .into_iter()
+                        .filter(|(row_pop, _)| *row_pop == pop)
+                        .map(|(_, row)| row)
+                        .collect();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "mitigations": filtered,
+                            "count": filtered.len(),
+                            "next_cursor": null,
+                            "has_more": false
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/mitigations/withdraw",
+            post(move |Json(body): Json<Value>| {
+                let s_ids = Arc::clone(&s_ids);
+                async move {
+                    let ids: Vec<String> =
+                        serde_json::from_value(body["mitigation_ids"].clone()).unwrap();
+                    s_ids.lock().await.extend(ids.clone());
+                    let results: Vec<Value> = ids
+                        .iter()
+                        .map(|id| json!({ "mitigation_id": id, "status": "withdrawn" }))
+                        .collect();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "withdrawn": ids.len(), "pending": 0, "failed": 0, "unknown": 0,
+                            "results": results
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/automation",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({ "state": "paused", "revision": 1 })),
+                )
+            }),
+        );
+    let (api, server) = serve(app).await;
+
+    // Padded POP is sent verbatim (not trimmed) and only its row is withdrawn
+    let (code, _, stderr) = run(
+        &api,
+        "json",
+        &[
+            "mitigations",
+            "withdraw",
+            "--all-active",
+            "--yes",
+            "--reason",
+            "untrimmed-pop",
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(*seen_query_pops.lock().await, vec![" iad1 ".to_owned()]);
+    assert_eq!(*sent_ids.lock().await, vec![ID1.to_owned()]);
+
+    // Empty POP stays an error before listing or withdrawing
+    *settings_pop.lock().await = String::new();
+    seen_query_pops.lock().await.clear();
+    sent_ids.lock().await.clear();
+    let (code, _, stderr) = run(
+        &api,
+        "table",
+        &[
+            "mitigations",
+            "withdraw",
+            "--all-active",
+            "--yes",
+            "--reason",
+            "empty-pop",
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("controller POP could not be read")
+            && stderr.contains("nothing was withdrawn"),
+        "{stderr}"
+    );
+    assert!(seen_query_pops.lock().await.is_empty());
+    assert!(sent_ids.lock().await.is_empty());
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_mitigations_withdraw_all_active_filters_rows_when_pop_is_all() {
+    let sent_ids = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let s_ids = Arc::clone(&sent_ids);
+
+    let app = Router::new()
+        .route(
+            "/v1/config/settings",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "settings": { "pop": "all" },
+                        "loaded_at": "2026-12-26T12:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/v1/mitigations",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                // Mirrors server behavior: pop=all lists every POP.
+                assert_eq!(params.get("pop").map(String::as_str), Some("all"));
+                let page = match params.get("cursor").map(String::as_str) {
+                    None => json!({
+                        "mitigations": [
+                            {
+                                "mitigation_id": ID1,
+                                "pop": "all",
+                                "status": "active",
+                                "victim_ip": "203.0.113.10",
+                                "dst_prefix": "203.0.113.10/32",
+                                "vector": "udp_flood",
+                                "action_type": "discard",
+                                "expires_at": "2099-12-26T12:00:00Z",
+                                "created_at": "2026-12-26T11:50:00Z",
+                                "origin_mode": "enforced",
+                                "dst_ports": [53],
+                                "scope_hash": "hash-1"
+                            },
+                            {
+                                "mitigation_id": ID2,
+                                "pop": "fra1",
+                                "status": "active",
+                                "victim_ip": "203.0.113.20",
+                                "dst_prefix": "203.0.113.20/32",
+                                "vector": "syn_flood",
+                                "action_type": "discard",
+                                "expires_at": "2099-12-26T12:00:00Z",
+                                "created_at": "2026-12-26T11:50:00Z",
+                                "origin_mode": "enforced",
+                                "dst_ports": [80],
+                                "scope_hash": "hash-2"
+                            }
+                        ],
+                        "count": 2,
+                        "next_cursor": "page-2",
+                        "has_more": true
+                    }),
+                    Some("page-2") => json!({
+                        "mitigations": [
+                            {
+                                "mitigation_id": ID3,
+                                "pop": "all",
+                                "status": "escalated",
+                                "victim_ip": "203.0.113.30",
+                                "dst_prefix": "203.0.113.30/32",
+                                "vector": "udp_flood",
+                                "action_type": "blackhole",
+                                "expires_at": "2099-12-26T12:05:00Z",
+                                "created_at": "2026-12-26T11:55:00Z",
+                                "origin_mode": "enforced",
+                                "dst_ports": [],
+                                "scope_hash": "hash-3"
+                            }
+                        ],
+                        "count": 1,
+                        "next_cursor": null,
+                        "has_more": false
+                    }),
+                    other => panic!("unexpected cursor {other:?}"),
+                };
+                (StatusCode::OK, Json(page))
+            }),
+        )
+        .route(
+            "/v1/mitigations/withdraw",
+            post(move |Json(body): Json<Value>| {
+                let s_ids = Arc::clone(&s_ids);
+                async move {
+                    let ids: Vec<String> =
+                        serde_json::from_value(body["mitigation_ids"].clone()).unwrap();
+                    s_ids.lock().await.extend(ids.clone());
+                    let results: Vec<Value> = ids
+                        .iter()
+                        .map(|id| json!({ "mitigation_id": id, "status": "withdrawn" }))
+                        .collect();
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "withdrawn": ids.len(), "pending": 0, "failed": 0, "unknown": 0,
+                            "results": results
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/automation",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(json!({ "state": "paused", "revision": 1 })),
+                )
+            }),
+        );
+    let (api, server) = serve(app).await;
+
+    let (code, stdout, stderr) = run(
+        &api,
+        "table",
+        &["mitigations", "withdraw", "--all-active", "--reason", "all"],
+    )
+    .await;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stdout.contains(ID1) && stdout.contains(ID3), "{stdout}");
+    assert!(
+        !stdout.contains(ID2),
+        "foreign POP row must be filtered out when POP is named `all`:\n{stdout}"
+    );
+
+    let (code, _, stderr) = run(
+        &api,
+        "json",
+        &[
+            "mitigations",
+            "withdraw",
+            "--all-active",
+            "--yes",
+            "--reason",
+            "all",
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(*sent_ids.lock().await, vec![ID1.to_owned(), ID3.to_owned()]);
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_mitigations_withdraw_bulk_marks_incomplete_pending_as_unknown() {
+    let app = Router::new().route(
+        "/v1/mitigations/withdraw",
+        post(|Json(body): Json<Value>| async move {
+            let pending_item = match body["reason"].as_str().unwrap_or_default() {
+                "missing-op" => json!({
+                    "mitigation_id": ID2,
+                    "status": "pending",
+                    "mitigation_status": "active"
+                }),
+                "invalid-op" => json!({
+                    "mitigation_id": ID2,
+                    "status": "pending",
+                    "mitigation_status": "active",
+                    "operation_id": "not-a-uuid"
+                }),
+                "missing-status" => json!({
+                    "mitigation_id": ID2,
+                    "status": "pending",
+                    "operation_id": OP1
+                }),
+                "wrong-status" => json!({
+                    "mitigation_id": ID2,
+                    "status": "pending",
+                    "mitigation_status": "withdrawn",
+                    "operation_id": OP1
+                }),
+                _ => json!({
+                    "mitigation_id": ID2,
+                    "status": "pending",
+                    "mitigation_status": "escalated",
+                    "operation_id": OP1
+                }),
+            };
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "withdrawn": 1, "pending": 1, "failed": 0, "unknown": 0,
+                    "results": [
+                        { "mitigation_id": ID1, "status": "withdrawn" },
+                        pending_item
+                    ]
+                })),
+            )
+        }),
+    );
+    let (api, server) = serve(app).await;
+
+    for case in ["missing-op", "invalid-op", "missing-status", "wrong-status"] {
+        let (code, stdout, stderr) = run(
+            &api,
+            "json",
+            &["mitigations", "withdraw", ID1, ID2, "--reason", case],
+        )
+        .await;
+        assert_eq!(code, Some(1), "{case}: {stderr}");
+        let v: Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["withdrawn"], 1, "{case}: {v}");
+        assert_eq!(v["pending"], 0, "{case}: {v}");
+        assert_eq!(v["unknown"], 1, "{case}: {v}");
+        assert_eq!(v["results"][1]["status"], "unknown", "{case}: {v}");
+        assert!(
+            stderr.contains("withdrawal outcome unknown"),
+            "{case}: {stderr}"
+        );
+    }
+
+    // Valid pending with UUID operation_id and active/escalated status stays pending (exit 9)
+    let (code, stdout, stderr) = run(
+        &api,
+        "json",
+        &["mitigations", "withdraw", ID1, ID2, "--reason", "valid"],
+    )
+    .await;
+    assert_eq!(code, Some(9), "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["withdrawn"], 1, "{v}");
+    assert_eq!(v["pending"], 1, "{v}");
+    assert_eq!(v["unknown"], 0, "{v}");
+    assert_eq!(v["results"][1]["status"], "pending", "{v}");
 
     server.abort();
     let _ = server.await;
