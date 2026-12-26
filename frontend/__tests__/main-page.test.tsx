@@ -103,7 +103,7 @@ describe.each(views)("the %s", (view) => {
   it("shows the location that still has no rule for a waiting attack", async () => {
     live = [rule("one", "203.0.113.1"), rule("two", "203.0.113.2"), rule("at-iad", "198.51.100.40", { pop: "iad1" })]
     held = [...held, "198.51.100.40"]
-    groups = [{ ...group("198.51.100.40"), primary_dimensions: { pops: ["ams1", "iad1"] } }]
+    groups = [{ ...group("198.51.100.40"), primary_dimensions: { pops: ["iad1", "ams1"] } }]
     events.push(
       report("198.51.100.40", { event_id: "event-ams", pop: "ams1", outcome: "awaiting_corroboration" }),
       report("198.51.100.40", { event_id: "event-iad", outcome: "mitigated", ingested_at: at(-1) }),
