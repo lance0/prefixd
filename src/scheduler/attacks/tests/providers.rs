@@ -4,7 +4,7 @@ use super::renewal::{only, past, send};
 use super::renewal_lease::leased_with;
 use super::*;
 use crate::config::{Customer, UpstreamConfig};
-use crate::domain::{ActionType, Mitigation};
+use crate::domain::{ActionType, Mitigation, WithdrawalRequest};
 use crate::observability::metrics::METRICS_TEST_LOCK;
 use crate::scheduler::renewal::renew_due;
 use crate::test_support::{CapturedLogs, capture};
@@ -581,6 +581,88 @@ async fn an_unconfirmed_or_simulated_create_says_so(db: Db) {
     assert_eq!(w.speaker.inner.mutation_calls(), 0);
 }
 
+/// A pending withdrawal with a damaged route stops new rules. No answer, log line
+/// or startup error quotes the part that serde does not accept.
+async fn a_damaged_withdrawal_shows_no_marker(db: Db) {
+    let w = World::with_playbooks(&db, HOLE, providers);
+    let rule = create(&w).await;
+    let logs = CapturedLogs::default();
+    let _guard = capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish(),
+    );
+    let reason = "done".to_string();
+    let mut request =
+        WithdrawalRequest::new(&rule, false, "operator", "alice", reason, true).unwrap();
+    let damaged = (request.rule_json).replace("[64500,4142001,1]", "\"64500:4142001:1\"");
+    assert_ne!(request.rule_json, damaged);
+    request.rule_json = damaged;
+    w.state.repo.begin_withdrawal(&request, None).await.unwrap();
+
+    let mut said = vec![request.ownership_key().unwrap_err().to_string()];
+    let path = format!("/v1/mitigations/{}/withdraw", rule.mitigation_id);
+    for (path, body, expected) in [
+        (CREATE, hole("203.0.113.41", &["transit-a"]), 500),
+        (path.as_str(), json!({"reason": "done"}), 202),
+        ("/v1/events", report("d1", "ban"), 500),
+    ] {
+        let (status, answer) = w.call("POST", path, body).await;
+        assert_eq!(status, expected, "{path}: {answer}");
+        said.push(answer.to_string());
+    }
+    let _ = reconciler(&w).reconcile().await;
+    let mut settings = w.state.settings.clone();
+    settings.bgp.rustbgpd = Some(Default::default());
+    let owner = &rule.action_params.injection_owner;
+    let started = crate::guardrails::check_lease_startup(
+        &settings,
+        w.state.announcer.as_ref(),
+        w.state.repo.as_ref(),
+        owner,
+    );
+    let started = started.await.unwrap_err().to_string();
+    assert!(started.contains("unreadable recorded rule"), "{started}");
+    said.push(started);
+    for text in &said {
+        assert!(!text.contains(SEEDED), "{text}");
+    }
+    let operation = request.operation_id.to_string();
+    assert!(said[0].contains(&operation), "{}", said[0]);
+    let logs = logs.text();
+    assert!(logs.contains("invalid rule_json"), "{logs}");
+    let leaked: Vec<_> = logs.lines().filter(|line| line.contains(SEEDED)).collect();
+    assert!(leaked.is_empty(), "{leaked:#?}");
+}
+
+/// Which providers a rule left out is known only while it lives, and only at its POP.
+async fn only_a_live_rule_of_this_pop_lists_what_it_left_out(db: Db) {
+    let w = World::new(&db, providers);
+    let rule = create(&w).await;
+    let other = World::at(&db, w.clock.clone(), |settings| {
+        providers(settings);
+        settings.pop = "ams1".into();
+    });
+    let path = format!("{CREATE}/{}", rule.mitigation_id);
+    let selected = json!({"name": "transit-a", "selected": true});
+    let text = "Not checked yet. The next check starts within 30 seconds.";
+    let checked = json!([
+        {"name": "transit-a", "selected": true, "state": "unknown", "warning": text},
+        {"name": "transit-b", "selected": false, "state": "not_selected",
+            "warning": "The attack can still fill this link."},
+    ]);
+    for (world, lines) in [(&w, checked), (&other, json!([selected]))] {
+        let (status, answer) = world.call("GET", &path, Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["upstreams"], lines, "{}", world.state.settings.pop);
+    }
+    assert_eq!(withdraw(&w, &rule).await, StatusCode::OK);
+    let answer = w.call("GET", &path, Value::Null).await.1;
+    assert_eq!(names_of(&answer), json!([selected]));
+}
+
 /// A trial of a blackhole never selects a provider, and reads as covered where an
 /// Admin has one.
 async fn a_trial_reads_as_covered_and_creates_nothing(db: Db) {
@@ -620,5 +702,7 @@ super::crossings::stores!(
     a_pending_withdrawal_wins_over_an_unban,
     the_controller_repairs_the_frozen_route_and_obeys_the_safelist,
     an_unconfirmed_or_simulated_create_says_so,
+    a_damaged_withdrawal_shows_no_marker,
+    only_a_live_rule_of_this_pop_lists_what_it_left_out,
     a_trial_reads_as_covered_and_creates_nothing,
 );

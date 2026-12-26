@@ -1,4 +1,4 @@
-import type { Event } from "./api"
+import type { Event, Mitigation } from "./api"
 import { attackKey, openReports, reportsCover, type ReportPage } from "./attacks"
 
 export const MINUTE = 60_000
@@ -34,6 +34,8 @@ export interface Attack {
   reports: number
   /** As `openReports` says. */
   open: boolean
+  /** The IDs of the rules that its reports made, extended or were covered by. */
+  rules: string[]
 }
 
 export interface AttackRates {
@@ -45,6 +47,21 @@ export interface AttackRates {
 }
 
 export { attackKey }
+
+/**
+ * The attack that a rule is there for. The reports name their rule. A rule that was added by
+ * hand has no kind of attack, so its own fields do not find one. Of more than one, it is an
+ * open one with the highest rate.
+ */
+export function attackOfRule(rule: Mitigation, attacks: Attack[]): Attack | null {
+  const key = attackKey(rule)
+  const own = attacks.find((attack) => attack.key === key)
+
+  if (own) return own
+  const [first = null] = attacks.filter(({ rules }) => rules.includes(rule.mitigation_id)).toSorted((a, b) => Number(b.open) - Number(a.open) || rateNow(b) - rateNow(a))
+
+  return first
+}
 
 /** A point for every whole minute, and one for each end. */
 function timesOf(start: number, end: number): number[] {
@@ -163,6 +180,7 @@ function addUp(page: ReportPage, end: number, windowMs: number, held: Event[]): 
       peak: rates.length > 0 ? rates.reduce((highest, bps) => Math.max(highest, bps)) : null,
       reports: bans.length,
       open: open.has(key),
+      rules: [...new Set(group.flatMap(({ action, outcome_mitigation_ids: ids }) => (action === "ban" && ids ? ids : [])))],
     }
 
     now.set(key, { start, end, reports: group, attack })

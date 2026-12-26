@@ -27,9 +27,9 @@ never do.
    [Junos](../reference/vendors.md#juniper-junos--guarded-upstream-blackhole-recipe) or
    [FRR](../reference/vendors.md#frr--guarded-upstream-blackhole-recipe). Keep the
    order of the steps. There is no recipe for other routers yet.
-3. **Turn Graceful Restart and long-lived Graceful Restart off** on the sessions of
-   this path where you can. With them, a router or provider can keep the route after
-   the session is gone. How long was not tested.
+3. **Decide about Graceful Restart** on the session between the speaker and the edge
+   router. [Both choices have a price](#graceful-restart-on-or-off). Turn long-lived
+   Graceful Restart (LLGR) off on this session: with it, a route can stay far longer.
 4. **Add the provider to prefixd** in
    [`blackhole.upstreams`](../reference/configuration.md#transit-providers), without a
    `tested_ipv4` or `tested_ipv6` date. Check the file with `prefixd --check`, then
@@ -88,8 +88,8 @@ Do this before you need it, once for each provider and address family.
    on, create a new blackhole after the old one ended. A running one cannot be
    extended.
 
-> Less traffic in your detector does not prove that the attack has ended. The provider
-> now drops the traffic before your detector can see it.
+> This address is offline for its users too. Less traffic in your detector does not prove
+> that the attack has ended: the traffic can be gone before your detector sees it.
 
 ## What each line means
 
@@ -104,7 +104,8 @@ Do this before you need it, once for each provider and address family.
 its session stays up until the BGP hold timer ends. Until then `sent to edge router`
 can be wrong. You set the timer with `hold_time` of the neighbor in
 [`rustbgpd.toml`](../../configs/rustbgpd.toml) (30 seconds in the shipped file); the
-lower value of both sides counts.
+lower value of both sides counts. The same is true for a withdrawal: see
+[after it ended](#after-it-ended).
 
 | Text after `unknown` | What to do |
 | --- | --- |
@@ -133,25 +134,57 @@ withdrawn here. 198.51.100.9 was not connected and may still send this route to 
 ```
 
 The router normally drops the route together with the session. With Graceful Restart it
-can keep it. Look on the router; if the route is still there, remove it by hand as
-described below. `prefixd could not check the edge routers` means the same check, for
-every edge router of this provider. The warning stays on the rule as a record; it does
-not go away when you have checked.
+keeps it for a while. Look on the router; if the route is still there and you cannot
+wait, [remove it by hand](#remove-the-route-by-hand). `prefixd could not check the edge
+routers` means the same check, for every edge router of this provider. The warning stays
+on the rule as a record; it does not go away when you have checked.
+
+**No warning is no proof that the route is gone.** If the connection broke without a
+sign, the session still looks connected for up to one hold time. prefixd then saves no
+warning, although the router and the providers still have the route. "Withdrawn" and
+"expired" say what prefixd did, not that the address works again. Test the address
+itself.
 
 ## How long a blackhole can stay
 
-| What happens | How long the route stays at the speaker |
-| --- | --- |
-| Normal end or withdrawal | Gone within seconds. A failed delete is repeated until it works |
-| prefixd stops | At most one lease (`blackhole.lease_seconds`, 60 seconds by default) plus the time rustbgpd needs to work |
-| The database is down, prefixd runs | Until the latest end of **any** leased rule of this controller, plus one margin and one lease. A blackhole of one hour that ends last stays about 62 minutes with the default settings. A leased FlowSpec rule that ends later keeps it longer. See the [formula](failover-and-backup.md#how-long-can-a-rule-remain) |
-| Your edge router or the provider uses Graceful Restart | Longer than all of the above. Not tested |
+| What happens | How long the route stays | Measured in a lab |
+| --- | --- | --- |
+| Normal end or withdrawal | Seconds. A failed delete is repeated until it works | |
+| prefixd stops for good | At most one lease (`blackhole.lease_seconds`, 60 seconds by default) plus the time rustbgpd needs to work | 58 to 59 s at the speaker, the edge router and both providers |
+| The session between speaker and edge router is closed properly | Gone at once | 0.2 to 0.3 s at the providers |
+| That session breaks without a sign, Graceful Restart off | Up to one hold time | 15 s |
+| That session breaks without a sign, Graceful Restart on | Up to the hold time plus the restart time | 135 s at the edge router and **both** providers |
+| The session between edge router and provider breaks without a sign | At this provider up to the hold time of that session, longer if Graceful Restart is on there. The others lose it as usual | 30 s, the other provider at once |
+| The database is down, prefixd runs | Until the latest end of **any** leased rule of this controller, plus one margin and one lease. A blackhole of one hour that ends last stays about 62 minutes with the default settings. A leased FlowSpec rule that ends later keeps it longer. See the [formula](failover-and-backup.md#how-long-can-a-rule-remain) | |
+
+The three rows about a session that breaks without a sign start with a withdrawal right
+after the break. The numbers are one run each with rustbgpd 0.90.1, an FRR 10.7.1 edge
+router, two FRR routers as providers, a hold time of 30 seconds and a lease of 60
+seconds ([receipt](../reference/qualification/upstream-blackhole-controller-frr-2026-12-25.md)).
+Real providers and other routers were not tested.
+
+### Graceful Restart on or off
+
+rustbgpd turns Graceful Restart on for a neighbor unless you set
+`graceful_restart = false`. Its restart time is `gr_restart_time`, 120 seconds by default.
+
+| | Graceful Restart on | Off, or a short `gr_restart_time` |
+| --- | --- | --- |
+| The connection to the edge router breaks | An address that you unblock stays blocked for up to the hold time plus the restart time: 30 + 120 = 150 seconds with the default values | It stays blocked for up to the hold time, plus the short restart time if there is one |
+| rustbgpd restarts | The edge router keeps blackholes and FlowSpec rules meanwhile | The edge router drops **all** blackholes and FlowSpec rules of this session until rustbgpd is back and prefixd has added them again. The attack comes through in that time |
+
+Choose what hurts more: an address that stays offline for two minutes longer, or no
+protection while rustbgpd restarts. With Graceful Restart on, removing the route by hand
+is the faster way out.
 
 ## Remove the route by hand
 
-Use this if prefixd cannot withdraw the route and you need the address back. The tests
-of the recipes covered a lost speaker session and, on Junos, the rollback. They did not
-cover the commands below.
+Use this if prefixd cannot withdraw the route, or if the edge router still has it after a
+withdrawal, and you need the address back. A proper close of the session removed the
+route from both providers within 0.3 seconds in the
+[FRR lab](../reference/qualification/upstream-blackhole-controller-frr-2026-12-25.md).
+The commands below for a route that is already stale, and those for Junos, were not
+tested.
 
 1. **If prefixd still answers, withdraw the rule first.** Otherwise the route comes back
    with the session.
@@ -176,8 +209,8 @@ cover the commands below.
    it as stale: clear it there.
 4. Check with the provider that the route is gone.
 5. Turn the session on again (`activate protocols bgp group PREFIXD` or
-   `no neighbor 198.51.100.10 shutdown`) only after prefixd works and the rule is withdrawn or
-   expired.
+   `no neighbor 198.51.100.10 shutdown`) only after prefixd works and the rule is
+   withdrawn or expired.
 
 To stop one provider only and keep everything else, take back the step of the recipe
 that permits its marker. The guard then refuses the route toward that provider. The edge

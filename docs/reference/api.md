@@ -881,7 +881,7 @@ the explicit-port intersection.
 ```
 
 `mitigation_ids` lists every mitigation the request created, extended or
-withdrew, in admission priority order; it is `[]` when there are none.
+withdrew, or that covers it, in admission priority order; it is `[]` when there are none.
 `mitigation_id` is its first entry, or `null` when the list is empty (unowned
 victim, unmet corroboration, or no playbook). `rules` reports each rule a ban
 evaluated, in admission priority order; it is omitted when no rule was
@@ -897,7 +897,7 @@ rejected rule carries `reason`; an active-quota refusal also carries
 `blackhole_global`). See
 [destination ports and splitting](#destination-ports-and-splitting).
 
-`warning` appears only if at least one rule was created or extended. It combines
+`warning` appears only if at least one rule was created, extended or covered. It combines
 [omitted ports or partial destination coverage](#destination-ports-and-splitting)
 with the count of rules affected by server errors, and the count of rules that a
 [pause](#automation-pause) that began during the event refused, as applicable.
@@ -1042,8 +1042,8 @@ response is `202` when at least one rule was created, extended or covered; when 
 rule is refused, the response is the ranked error: the first `503`, else the
 first other 5xx, else the first 4xx, in admission order. Error responses carry
 no `warning`. Each rule outcome includes
-`scope_hash`, the canonical `scope`, `action_type` and, on created or extended
-rules, `mitigation_id`; a successful `police` rule includes its actual
+`scope_hash`, the canonical `scope`, `action_type` and, on created, extended or
+covered rules, `mitigation_id`; a successful `police` rule includes its actual
 `rate_bps`, and a quota refusal also includes `quota_type` (`customer`, `pop`,
 `global`, `blackhole_pop` or `blackhole_global`). `status` is `accepted` when any
 rule was created, else `extended` when any was extended, else `covered`, and `announcement_outcome` is
@@ -1261,8 +1261,9 @@ Common status values:
   `"accepted_no_mitigation"` or `"awaiting_corroboration"`.
   `"accepted"` means this request created at least one mitigation and
   `"extended"` means it only extended existing ones. `"covered"` means that a
-  [blackhole at transit providers](#blackhole-at-transit-providers) already
-  drops all traffic to the victim, and nothing about it changed. `mitigation_id`,
+  live [blackhole at transit providers](#blackhole-at-transit-providers) covers
+  the victim already, and nothing about it changed; prefixd does not confirm the
+  drop. `mitigation_id`,
   `mitigation_ids` and `rules` identify the local intent, which is not proof of
   speaker acceptance or router enforcement. `"accepted_no_mitigation"` means
   the victim is outside the effective inventory; `"accepted_no_playbook"` means
@@ -1388,7 +1389,7 @@ uses `validation_failed`; admission failures carry the same cause as
 status of their own: the item code identifies the cause, and the aggregate
 status stays `200`, `202`, `207` or `503` as documented for each route.
 
-A result whose event created or extended several rules also lists them in
+A result whose event created, extended or was covered by several rules also lists them in
 `mitigation_ids` (omitted when empty). An `awaiting_corroboration` item counts
 in `accepted` because the event was recorded, not because a rule was created.
 It has a `reason` but no rules. Batch and generic webhook results use the
@@ -1563,7 +1564,7 @@ reads bans by `outcome_mitigation_ids` only.
 `outcome_reason` is `null` for a clean admission or
 withdrawal. For `awaiting_corroboration`, and for a ban that only renewed an
 earned rule, it matches the response `reason`; a renewal's `warning` follows it.
-For `mitigated`, `extended` and `dry_run` it names the first refused rule of a
+For `mitigated`, `extended`, `covered` and `dry_run` it names the first refused rule of a
 partial admission and includes any destination coverage or omissions from
 `warning`. When a different playbook extends a recorded owner, the extended
 rule's `reason` names both playbooks. `outcome_reason` includes that notice
@@ -2387,8 +2388,8 @@ no source, customer, service or size matcher, and posts no event, so the rule is
 | `tcp_flags` | object | no | `{"set": [...], "not_set": [...]}`; needs `"protocol": "tcp"` and `guardrails.allow_tcp_flags_match`. See [TCP flags matches](#tcp-flags-matches) |
 | `action` | string | yes | `"discard"`, `"police"` or `"blackhole"` (Admin only, see [manual blackhole](#manual-blackhole)) |
 | `confirm_victim_ip` | string | conditional | Required for `"blackhole"`: must exactly equal `victim_ip` |
-| `upstreams` | array | no | Names of transit providers (default `[]`, a local blackhole). Refused for other actions; see [blackhole at transit providers](#blackhole-at-transit-providers) |
-| `confirm_untested_providers` | array | conditional | Exactly the selected providers without a recorded test for the victim's address family. Refused for other actions |
+| `upstreams` | array | no | Names of transit providers (default `[]`, a local blackhole). A nonempty list is refused for other actions; see [blackhole at transit providers](#blackhole-at-transit-providers) |
+| `confirm_untested_providers` | array | conditional | Exactly the selected providers without a recorded test for the victim's address family. A nonempty list is refused for other actions |
 | `rate_bps` | integer | conditional | Positive, exactly representable traffic rate for `"police"`; omit or use `null` for `"discard"` |
 | `ttl_seconds` | integer | yes | Requested time-to-live; subject to configured minimum and maximum |
 | `expires_at_cap` | RFC 3339 timestamp | no | Initial creation's absolute expiry ceiling, for maintenance recreation |
@@ -2741,9 +2742,9 @@ A field that prefixd does not know returns `400` and is named, so that a misspel
 ##### Blackhole at transit providers
 
 `upstreams` names [transit providers](configuration.md#transit-providers) from the
-configuration. The operator's edge router then passes the route to them, and they
-drop all traffic to the victim: the address is offline for everyone behind these
-providers. Everything about a manual blackhole above applies, and also:
+configuration. It asks your edge router to pass the route to them, so that they drop
+all traffic to the victim: the address is then offline for everyone behind these
+providers. prefixd does not confirm the drop. Everything about a manual blackhole above applies, and also:
 
 - **At most one hour.** `ttl_seconds` can be at most 3600, or
   `blackhole.max_ttl_seconds` if that is lower. Otherwise `422`
@@ -2770,10 +2771,10 @@ providers. Everything about a manual blackhole above applies, and also:
 }
 ```
 
-The answer, the answer to a withdrawal, the [mitigation detail](#get-mitigation) and
-the created message of the WebSocket have a line for every configured provider. Other
-answers list only the names of the selected ones, and the field is absent for a local
-blackhole:
+The answer, the [mitigation detail](#get-mitigation) and the created message of the
+WebSocket have a line for every configured provider, as long as the rule is live and
+belongs to this controller's POP. Other answers list only the selected ones, and the
+field is absent for a local blackhole:
 
 ```json
 {
@@ -2796,22 +2797,25 @@ blackhole:
 
 `unknown` wins over `waiting_for_session`, which wins over `sent_to_edge_router`. A new
 rule is `unknown` until the next pass has checked it. A route that a pass had to add
-again is `unknown` until the pass after it. `state` is absent for a dry-run rule and
-after the end. No state proves that a router installed the route, or that a provider
+again is `unknown` until the pass after it. `state` is absent for a dry-run rule, for a
+rule of another POP and after the end. No state proves that a router installed the route, or that a provider
 got it or drops anything; see
 [what each line means](../how-to/transit-blackhole.md#what-each-line-means).
 
 `warning` also says when the address is no longer in inventory or in the provider's
 `prefixes`; the rule stays until its end. After the end, it names each edge router that
 was not connected at that moment and may still have the route, or says that prefixd
-could not check them. The text can change; use `state` in programs.
+could not check them. No warning is no proof that the route is gone: a broken connection
+can look connected for one [hold time](../how-to/transit-blackhole.md#after-it-ended). The text can change; use `state` in programs.
 
-`selected` is the saved request. Compare the names with your request. The markers of the providers are
-internal: no answer shows them, also not `blackhole.large_communities`.
+`selected` is the saved request. Compare the names with your request. The markers of the
+providers are internal: no answer shows them, also not `blackhole.large_communities`.
 
 Only an operator's withdrawal, the safelist or its end stops such a blackhole. A
 detector ban on it is [`covered`](#event-outcomes) and changes neither its end nor
-anything else; a detector unban answers [`rule_kept`](#event-outcomes).
+anything else. This applies to a ban whose playbook asks for a blackhole of this address.
+A playbook step that drops or limits a port still makes its own FlowSpec rule next to the
+blackhole. A detector unban answers [`rule_kept`](#event-outcomes).
 
 `blackhole` is present only on blackholes, in every mitigation response and
 WebSocket message. It is the next hop and communities frozen at admission, not
@@ -7979,7 +7983,7 @@ safeguards refuse with `400` (scope not opted in, wrong address family, own or
 infrastructure address space, too broad a source, TTL) increments
 `prefixd_guardrail_rejections_total` with `reason` `InvalidSourceOnly`. VPN
 destination and source-only creation use the same five-second lifecycle
-database budget and `500` storage behavior as
+database budget, `500` storage behavior and `503` `creation_unknown` as
 [Create Mitigation](#create-mitigation). Preview is available to Operators;
 creation requires Administrator. See the
 [VPN procedure](../how-to/vpn-flowspec.md) for complete examples and boundaries.

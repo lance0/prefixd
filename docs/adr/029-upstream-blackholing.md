@@ -455,6 +455,7 @@ FlowSpec-only.
 Manual `action: blackhole` create takes optional `upstreams` names (empty local). Blackhole
 create/change refuse unknown fields with `400`; `upstreams`/`confirm_untested_providers` with
 another action, unknown or duplicate provider names are `400`; clients compare returned names.
+An empty list on another action names no provider and equals an omitted field.
 Reason, `confirm_victim_ip` and positive TTL stay required. Upstream TTL is at most
 `min(blackhole.max_ttl_seconds, 3600)`.
 An untested provider for the victim's family warns red and needs `confirm_untested_providers`
@@ -521,7 +522,8 @@ Create/change and withdrawal responses, rule details and mitigation WebSocket me
 `upstreams` lines `{name, selected, state, warning}`; the CLI prints them. Markers and
 provider community lists are not returned. `state` is a code (`sent_to_edge_router`,
 `waiting_for_session`, `unknown`, `not_selected`) and `warning` the text after it. Lists,
-dry-run rows and ended rows have no `state`; messages with only an ID stay as they are. For
+dry-run rows, rows of another POP and ended rows have no `state`, and only a live row of its own
+POP lists what it left out; messages with only an ID stay as they are. For
 each selected provider on a live enforced row:
 
 | Line | Condition |
@@ -542,7 +544,12 @@ the router.` The sessions are read after the delete and before the end is saved,
 seconds and once per request or pass; a failed read is not repeated for that batch and never
 stops a withdrawal. If the read failed or the provider left the configuration, `router` is
 absent and the text is `withdrawn here. prefixd could not check the edge routers for
-{provider}. Check the router.` Turn GR/LLGR off where allowed; unknown retention is untested, not blocking.
+{provider}. Check the router.`
+
+An empty list is no proof that the route is gone: after a silent loss the session reads Established for up to one hold
+time. Measured: with Graceful Restart the edge and the providers keep the route for the rest of
+the hold time plus the restart time, without it for the rest of the hold time. Graceful Restart
+on the speaker session is the operator's choice, and LLGR stays off; the guide has both sides.
 Show: `This address is offline for its users too. Less traffic in your detector does not prove
 that the attack has ended.` Never write "exported to provider" or "dropped".
 
@@ -560,7 +567,7 @@ open-attack warning. A dry-run row sends none of its own.
 ### Lifecycle, outage and inventory limits
 
 When prefixd stops, rustbgpd removes the local route within one lease plus RIB lag;
-router/provider may retain it via GR or LLGR, unmeasured. During a database outage rustbgpd
+router/provider may retain it via GR or LLGR, measured with FRR only. During a database outage rustbgpd
 removes it only after the latest end of any leased rule of this controller, plus one margin
 and one lease. A 3600-second blackhole with 60-second settings ending last lasts about 62
 minutes; a later leased FlowSpec extends it. The guide shows manual edge-router removal.

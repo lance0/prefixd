@@ -340,7 +340,7 @@ async fn the_end_saves_the_routers_that_were_down(db: Db) {
             if let Some(warning) = &warning {
                 line["warning"] = json!(warning);
             }
-            let shown = json!([line, {"name": "transit-b", "selected": false}]);
+            let shown = json!([line]);
             assert_eq!(detail(&w, &rule).await["upstreams"], shown, "{how}");
             if how == "withdraw" {
                 assert_eq!(answer.1["upstreams"], shown);

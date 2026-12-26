@@ -156,6 +156,12 @@ pub struct UnreachedRouter {
     pub router: Option<IpAddr>,
 }
 
+/// Where a stored blackhole route cannot be read. serde quotes the value that it
+/// does not accept, which can be the marker of a provider.
+pub(crate) fn stored_route_error(error: &serde_json::Error) -> String {
+    format!("invalid value at column {}", error.column())
+}
+
 impl UpstreamIntent {
     /// Freezes the selected providers and puts their markers on the route.
     /// `None` without a provider: the blackhole is local.

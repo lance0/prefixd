@@ -595,8 +595,9 @@ lists `[ PREFIXD-RTBH-IBGP-OUT PREFIXD-RTBH-GUARD-OUT OPERATOR-IBGP-OUT ]` and
 no border advertises marked routes to unselected eBGP peers, then `commit`.
 
 **Step 4 — Add the providers to prefixd.** First raise the provider prefix limits
-above normal routes plus `blackhole.max_active_per_pop`, and disable Graceful
-Restart and LLGR where allowed. Then add
+above normal routes plus `blackhole.max_active_per_pop`, and
+[decide about Graceful Restart](../how-to/transit-blackhole.md#graceful-restart-on-or-off);
+keep LLGR off on this path. Then add
 [`blackhole.upstreams`](configuration.md#transit-providers) and run the
 [practice test](../how-to/transit-blackhole.md#practice-test).
 
@@ -835,10 +836,13 @@ check any of it.
    the kernel show a blackhole route, and no unselected peer receives it.
 4. **Add [`blackhole.upstreams`](configuration.md#transit-providers) in prefixd.**
    First verify that provider session prefix limits exceed normal announcements plus
-   `blackhole.max_active_per_pop`, and turn Graceful Restart and LLGR off where
-   allowed. Then run the
+   `blackhole.max_active_per_pop`, and
+   [decide about Graceful Restart](../how-to/transit-blackhole.md#graceful-restart-on-or-off);
+   keep LLGR off on this path. Then run the
    [practice test](../how-to/transit-blackhole.md#practice-test): provider acceptance,
-   discard and stale retention are not proven by this recipe or by prefixd.
+   discard and stale retention are not proven by this recipe or by prefixd. A
+   [lab with prefixd](qualification/upstream-blackhole-controller-frr-2026-12-25.md)
+   measured how long FRR routers keep a route.
 
 **To add a provider later,** add its marker to `MARKERS` on every other border
 router first and on the edge last (the lab did not run this order). The edge uses the same list to accept marked

@@ -272,7 +272,14 @@ impl WithdrawalRequest {
                 (PersistedRoute::FlowSpec(rule), identity)
             }
             BLACKHOLE_KIND => {
-                let rule: super::BlackholeRule = serde_json::from_str(&self.rule_json)?;
+                let rule: super::BlackholeRule =
+                    serde_json::from_str(&self.rule_json).map_err(|e| {
+                        PrefixdError::Internal(format!(
+                            "invalid rule_json for withdrawal {}: {}",
+                            self.operation_id,
+                            super::blackhole::stored_route_error(&e)
+                        ))
+                    })?;
                 let identity = rule.identity();
                 (PersistedRoute::Blackhole(rule), identity)
             }
