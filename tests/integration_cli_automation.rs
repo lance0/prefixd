@@ -376,7 +376,7 @@ async fn cli_automation_pause_handles_done_already_paused_partial_refused_and_lo
 }
 
 #[tokio::test]
-async fn cli_automation_resume_always_reviews_and_blocks_changed_review() {
+async fn cli_automation_resume_reviews_allows_growing_counts_and_checks_same_pause() {
     let review_calls = Arc::new(AtomicUsize::new(0));
     let post_calls = Arc::new(AtomicUsize::new(0));
     let change_on_second = Arc::new(AtomicUsize::new(0));
@@ -394,10 +394,22 @@ async fn cli_automation_resume_always_reviews_and_blocks_changed_review() {
                     let n = r_calls.fetch_add(1, Ordering::SeqCst);
                     let mode = change_mode.load(Ordering::SeqCst);
                     let body = match (mode, n) {
-                        // Changed held-event count on re-check
-                        (1, k) if k % 2 == 1 => review_json(3, 5, 0),
-                        // Changed revision on re-check
+                        // Same pause (rev 3), held events grow 2 -> 5 between reads
+                        (1, k) if k % 2 == 1 => review_json(3, 5, 1),
+                        // Replaced by another pause (rev 3 -> rev 4)
                         (2, k) if k % 2 == 1 => review_json(4, 2, 0),
+                        // Someone else resumed meanwhile (paused -> active)
+                        (3, k) if k % 2 == 1 => json!({
+                            "state": "active",
+                            "revision": 4,
+                            "paused_events_total": 0,
+                            "paused_events": [],
+                            "active_mitigations": 1,
+                            "expiring_soon": [],
+                            "deferred_unbans": [],
+                            "unprotected_attacks_total": 0,
+                            "unprotected_attacks": []
+                        }),
                         _ => review_json(3, 2, 0),
                     };
                     (StatusCode::OK, Json(body))
@@ -436,31 +448,73 @@ async fn cli_automation_resume_always_reviews_and_blocks_changed_review() {
     assert_eq!(post_calls.load(Ordering::SeqCst), 0);
     assert_eq!(review_calls.load(Ordering::SeqCst), 1);
 
-    // Changed review (held events changed between review and confirm): exits 1, no POST
-    review_calls.store(0, Ordering::SeqCst);
+    // Held events grow on the SAME pause (rev 3): prints updated numbers in one line and resumes
     change_on_second.store(1, Ordering::SeqCst);
     for format in ["table", "json"] {
         review_calls.store(0, Ordering::SeqCst);
+        let before_posts = post_calls.load(Ordering::SeqCst);
         let (code, stdout, stderr) = run(&api, format, &["automation", "resume", "--yes"]).await;
-        assert_eq!(code, Some(1), "{format}: {stderr}");
-        assert!(stderr.contains("review changed"), "{format}: {stderr}");
-        assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(code, Some(0), "{format}: {stderr}");
+        assert_eq!(post_calls.load(Ordering::SeqCst), before_posts + 1);
         if format == "json" {
             let v: Value = serde_json::from_str(&stdout).unwrap();
-            assert_eq!(v["review"]["paused_events_total"], 2);
-            assert_eq!(v["updated_review"]["paused_events_total"], 5);
+            assert_eq!(v["review"]["paused_events_total"], 5);
+            assert_eq!(v["result"]["state"], "active");
+            assert!(
+                stderr.contains("Updated since review: 5 held events, 1 unprotected attacks"),
+                "{stderr}"
+            );
+        } else {
+            assert!(
+                stdout.contains("Updated since review: 5 held events, 1 unprotected attacks"),
+                "{stdout}"
+            );
+            assert!(
+                stdout.contains("Automation resumed (revision 4)."),
+                "{stdout}"
+            );
+            assert!(stderr.is_empty(), "{stderr}");
         }
     }
 
-    // Changed revision between review and confirm: exits 1, no POST
-    review_calls.store(0, Ordering::SeqCst);
+    // Pause replaced by another pause (rev 3 -> rev 4): refused, exit 1, zero POSTs
     change_on_second.store(2, Ordering::SeqCst);
-    let (code, _, stderr) = run(&api, "table", &["automation", "resume", "--yes"]).await;
-    assert_eq!(code, Some(1), "{stderr}");
-    assert!(stderr.contains("revision changed"), "{stderr}");
-    assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+    for format in ["table", "json"] {
+        review_calls.store(0, Ordering::SeqCst);
+        let before_posts = post_calls.load(Ordering::SeqCst);
+        let (code, stdout, stderr) = run(&api, format, &["automation", "resume", "--yes"]).await;
+        assert_eq!(code, Some(1), "{format}: {stderr}");
+        assert!(stderr.contains("revision 3 -> 4"), "{format}: {stderr}");
+        assert_eq!(post_calls.load(Ordering::SeqCst), before_posts);
+        if format == "json" {
+            let v: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(v["review"]["revision"], 3);
+            assert_eq!(v["updated_review"]["revision"], 4);
+        }
+    }
 
-    // Unchanged review with --yes: calls review twice then POST, exits 0
+    // Someone else resumed meanwhile (paused -> active): "already active", exit 0, zero POSTs
+    change_on_second.store(3, Ordering::SeqCst);
+    for format in ["table", "json"] {
+        review_calls.store(0, Ordering::SeqCst);
+        let before_posts = post_calls.load(Ordering::SeqCst);
+        let (code, stdout, stderr) = run(&api, format, &["automation", "resume", "--yes"]).await;
+        assert_eq!(code, Some(0), "{format}: {stderr}");
+        assert!(stderr.is_empty(), "{format}: {stderr}");
+        assert_eq!(post_calls.load(Ordering::SeqCst), before_posts);
+        if format == "json" {
+            let v: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(v["changed"], false);
+            assert_eq!(v["updated_review"]["state"], "active");
+        } else {
+            assert!(
+                stdout.contains("Automation is already active (revision 4)."),
+                "{stdout}"
+            );
+        }
+    }
+
+    // Unchanged review with --yes: calls review twice then POST, exits 0, no "Updated since review"
     review_calls.store(0, Ordering::SeqCst);
     change_on_second.store(0, Ordering::SeqCst);
     for format in ["table", "json"] {
@@ -479,6 +533,8 @@ async fn cli_automation_resume_always_reviews_and_blocks_changed_review() {
         .await;
         assert_eq!(code, Some(0), "{format}: {stderr}");
         assert_eq!(post_calls.load(Ordering::SeqCst), before_posts + 1);
+        assert!(!stdout.contains("Updated since review"), "{stdout}");
+        assert!(!stderr.contains("Updated since review"), "{stderr}");
         if format == "json" {
             let v: Value = serde_json::from_str(&stdout).unwrap();
             assert_eq!(v["review"]["paused_events_total"], 2);
@@ -927,9 +983,11 @@ async fn cli_mitigations_withdraw_splits_101_ids_into_100_and_1() {
 }
 
 #[tokio::test]
-async fn cli_mitigations_withdraw_all_active_lists_requires_yes_without_tty_and_withdraws() {
+async fn cli_mitigations_withdraw_all_active_lists_requires_yes_and_warns_when_active() {
     let post_calls = Arc::new(AtomicUsize::new(0));
+    let auto_mode = Arc::new(AtomicUsize::new(0));
     let p_calls = Arc::clone(&post_calls);
+    let a_mode = Arc::clone(&auto_mode);
     let app = Router::new()
         .route(
             "/v1/mitigations",
@@ -1001,6 +1059,27 @@ async fn cli_mitigations_withdraw_all_active_lists_requires_yes_without_tty_and_
                     )
                 }
             }),
+        )
+        .route(
+            "/v1/automation",
+            get(move || {
+                let a_mode = Arc::clone(&a_mode);
+                async move {
+                    match a_mode.load(Ordering::SeqCst) {
+                        0 => (
+                            StatusCode::OK,
+                            Json(json!({ "state": "active", "revision": 0 })),
+                        )
+                            .into_response(),
+                        1 => (
+                            StatusCode::OK,
+                            Json(json!({ "state": "paused", "revision": 2 })),
+                        )
+                            .into_response(),
+                        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    }
+                }
+            }),
         );
     let (api, server) = serve(app).await;
 
@@ -1016,7 +1095,8 @@ async fn cli_mitigations_withdraw_all_active_lists_requires_yes_without_tty_and_
     assert!(stderr.contains("--yes"), "{stderr}");
     assert_eq!(post_calls.load(Ordering::SeqCst), 0);
 
-    // With --yes -> withdraws both, exits 0
+    // With --yes and automation active -> withdraws both, exits 0, prints one-line reminder on stderr
+    auto_mode.store(0, Ordering::SeqCst);
     let (code, stdout, stderr) = run(
         &api,
         "json",
@@ -1034,6 +1114,155 @@ async fn cli_mitigations_withdraw_all_active_lists_requires_yes_without_tty_and_
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["withdrawn"], 2);
     assert_eq!(post_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("still active"), "{stderr}");
+    assert!(stderr.contains("add rules again"), "{stderr}");
+
+    // With automation paused -> withdraws both, exits 0, no reminder on stderr
+    auto_mode.store(1, Ordering::SeqCst);
+    let (code, _, stderr) = run(
+        &api,
+        "table",
+        &[
+            "mitigations",
+            "withdraw",
+            "--all-active",
+            "--yes",
+            "--reason",
+            "all",
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(post_calls.load(Ordering::SeqCst), 2);
+
+    // When /v1/automation cannot be read (500) -> says nothing, never blocks or changes exit code
+    auto_mode.store(2, Ordering::SeqCst);
+    let (code, _, stderr) = run(
+        &api,
+        "table",
+        &[
+            "mitigations",
+            "withdraw",
+            "--all-active",
+            "--yes",
+            "--reason",
+            "all",
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    assert_eq!(post_calls.load(Ordering::SeqCst), 3);
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_mitigations_withdraw_all_active_list_errors_say_nothing_withdrawn() {
+    let fail_mode = Arc::new(AtomicUsize::new(0));
+    let post_calls = Arc::new(AtomicUsize::new(0));
+    let f_mode = Arc::clone(&fail_mode);
+    let p_calls = Arc::clone(&post_calls);
+    let app = Router::new()
+        .route(
+            "/v1/mitigations",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let f_mode = Arc::clone(&f_mode);
+                async move {
+                    let cursor = params.get("cursor").map(String::as_str);
+                    match (f_mode.load(Ordering::SeqCst), cursor) {
+                        // Page 1 returns 503
+                        (0, None) => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "database temporarily unavailable" })),
+                        )
+                            .into_response(),
+                        // Page 1 returns 500
+                        (1, None) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        // Page 1 succeeds with next_cursor, page 2 fails with 503 / 500
+                        (2 | 3, None) => (
+                            StatusCode::OK,
+                            Json(json!({
+                                "mitigations": [{
+                                    "mitigation_id": ID1,
+                                    "status": "active",
+                                    "victim_ip": "203.0.113.10",
+                                    "dst_prefix": "203.0.113.10/32",
+                                    "vector": "udp_flood",
+                                    "action_type": "discard",
+                                    "expires_at": "2099-12-26T12:00:00Z",
+                                    "created_at": "2026-12-26T11:50:00Z",
+                                    "origin_mode": "enforced",
+                                    "dst_ports": [53],
+                                    "scope_hash": "hash-1"
+                                }],
+                                "count": 1,
+                                "next_cursor": "page-2",
+                                "has_more": true
+                            })),
+                        )
+                            .into_response(),
+                        (2, Some("page-2")) => (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({ "error": "standby failover" })),
+                        )
+                            .into_response(),
+                        (3, Some("page-2")) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                        other => panic!("unexpected state {other:?}"),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/mitigations/withdraw",
+            post(move || {
+                let p_calls = Arc::clone(&p_calls);
+                async move {
+                    p_calls.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+    let (api, server) = serve(app).await;
+
+    for (mode, label) in [
+        (0, "page1-503"),
+        (1, "page1-500"),
+        (2, "page2-503"),
+        (3, "page2-500"),
+    ] {
+        fail_mode.store(mode, Ordering::SeqCst);
+        let (code, _, stderr) = run(
+            &api,
+            "table",
+            &[
+                "mitigations",
+                "withdraw",
+                "--all-active",
+                "--yes",
+                "--reason",
+                "list-fail",
+            ],
+        )
+        .await;
+        assert_eq!(code, Some(1), "{label}: {stderr}");
+        assert!(
+            stderr.contains("active mitigations list could not be read"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            stderr.contains("nothing was withdrawn"),
+            "{label}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("outcome unknown") && !stderr.contains("recreate"),
+            "{label}: read error must not claim withdrawal outcome unknown: {stderr}"
+        );
+        assert_eq!(post_calls.load(Ordering::SeqCst), 0, "{label}");
+    }
 
     server.abort();
     let _ = server.await;

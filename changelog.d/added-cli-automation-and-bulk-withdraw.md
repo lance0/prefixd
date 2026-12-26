@@ -1,5 +1,7 @@
 ### Added
 
-- Added `prefixdctl automation status|pause|resume` (with mandatory review
-  before resume) and multi-ID / `--all-active` bulk withdrawal on
-  `prefixdctl mitigations withdraw` ([CLI reference](../docs/reference/cli.md)).
+- Operators can now pause and resume automatic mitigations from the command
+  line with `prefixdctl automation status|pause|resume`, for example when the
+  dashboard is down, and withdraw several or all active rules at once with
+  `prefixdctl mitigations withdraw` after reviewing the target list and
+  confirming ([CLI reference](docs/reference/cli.md)).

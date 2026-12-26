@@ -1096,9 +1096,12 @@ single-rule output and exit codes: exit 0 on `200`, exit 1 on `202` pending or
 Two or more IDs, or `--all-active`, call `POST /v1/mitigations/withdraw` in
 chunks of at most 100 IDs. `--all-active` reads every page of active and
 escalated mitigations, lists what it will withdraw and asks for confirmation;
-without a terminal it refuses with exit 2 unless `--yes` is given. Each rule is
-printed with its outcome and reason; `-f json` prints the aggregated summary
-and per-rule `results`. Exit codes:
+without a terminal it refuses with exit 2 unless `--yes` is given. If reading
+the list fails, nothing is withdrawn. After `--all-active`, if `/v1/automation`
+reports `active`, stderr prints a one-line reminder that new detector reports
+can add rules again; a failed check says nothing and never blocks withdrawal.
+Each rule is printed with its outcome and reason; `-f json` prints the
+aggregated summary and per-rule `results`. Exit codes:
 
 - `0`: every requested mitigation was withdrawn.
 - `9`: partial success (at least one withdrawn, others pending, refused or not
@@ -1146,8 +1149,11 @@ prefixdctl automation resume --yes --reason "detector fixed"
   `GET /v1/automation/review` before resuming; it never skips the review.
   Without `--yes` it prompts on a terminal and exits 2 without a terminal.
   Immediately before `POST /v1/automation/resume`, it reads the review again and
-  refuses with exit 1 if the state, revision, held-event count, unprotected
-  attacks, expiring rules or deferred unbans changed while reviewing.
+  checks that it is still the same pause (state and revision): if someone else
+  already resumed, it prints that automation is active and exits 0 without
+  posting; if another pause replaced it, it refuses with exit 1. If the counts
+  grew during the same pause, it prints the updated counts in one line and
+  continues.
 
 All three subcommands support `-f json` and redact configured credentials from
 both stdout and stderr.
