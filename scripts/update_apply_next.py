@@ -567,6 +567,7 @@ def _https_case(h, ctx, major, *, success):
         )
         status, _body = stack.ingress_get("/v1/ready", timeout=5)
         h.require(status == 200, f"{case} ingress not ready after command: {status}")
+        h.require("Check docker compose ps nginx" not in out, f"{case} proxy probe failed\n{out}")
         h.assert_no_secrets(stack, out, case)
         h.assert_active_rules_survive(stack, before, seed)
 
