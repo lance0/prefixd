@@ -21,6 +21,7 @@ from rtbh_prefixd_frr import (
     negotiated_restart,
     record_state,
     session_down,
+    state_problems,
 )
 
 
@@ -34,7 +35,15 @@ class UpstreamTests(unittest.TestCase):
                     "next_hop": router.SPEAKER_NEXTHOPS[router.family(prefix)],
                     "communities": router.STANDARD_COMMUNITIES,
                 },
-                "upstreams": [{"name": A, "selected": True}, {"name": B, "selected": False}],
+                "upstreams": [
+                    {
+                        "name": A,
+                        "selected": True,
+                        "state": "unknown",
+                        "warning": "Not checked yet.",
+                    },
+                    {"name": B, "selected": False, "state": "not_selected"},
+                ],
             }
             check_intent(row, prefix, (A,))
             with self.assertRaises(AssertionError):
@@ -44,6 +53,17 @@ class UpstreamTests(unittest.TestCase):
             row["blackhole"]["large_communities"] = [router.MARKER_A]
             with self.assertRaises(AssertionError):
                 check_intent(row, prefix, (A,))
+
+    def test_display_needs_the_sent_and_the_left_out_provider(self):
+        def row(a, b):
+            return {"upstreams": [{"name": A, "state": a}, {"name": B, "state": b}]}
+
+        sent, out = "sent_to_edge_router", "not_selected"
+        self.assertEqual(state_problems(row(sent, out), (A,)), [])
+        self.assertEqual(state_problems(row(sent, sent), BOTH), [])
+        for a, b in (("unknown", out), ("waiting_for_session", out), (sent, sent), (out, sent)):
+            self.assertTrue(state_problems(row(a, b), (A,)), (a, b))
+        self.assertTrue(state_problems({"upstreams": [{"name": A, "selected": True}]}, (A,)))
 
     def test_detector_must_keep_the_same_rule(self):
         check_event({"status": "covered", "mitigation_ids": ["first"]}, "ban", "first")

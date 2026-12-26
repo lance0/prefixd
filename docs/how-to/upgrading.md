@@ -2615,8 +2615,8 @@ their routes, for how long, and why the others do not, and says when the daemon
 must be back. It closes static neighbors with plain Graceful Restart without a
 NOTIFICATION so they keep the routes until it is back. It lasts five minutes
 unless run again, and `rbgp prepare-restart --cancel` ends it. It does not help
-on the way from 0.88.0 or 0.90.0, because the old version does the stop. A
-listed neighbor can still drop FlowSpec rules: FRR 10.7.1 did so at the stop in
+on the way from 0.88.0 or 0.90.0, because the old version does the stop; from
+0.90.1 it does. A listed neighbor can still drop FlowSpec rules: FRR 10.7.1 did so at the stop in
 a test, with and without the command, and had them again once the session was back.
 
 **Graceful Restart rank:** since 0.90.1, ordinary Graceful Restart no longer
@@ -2696,9 +2696,9 @@ loopback-only, so no change is needed.
   `max_prefix_action`, `discard_path_attributes`,
   `accept_origin_validation_state` or `next_hop_ownership`; reload the
   authentication edit separately. If the speaker is also an EVPN VTEP, 0.90.2 no
-  longer forwards to Type 5 prefixes with an ESI, and the `--check --strict`
-  below fails while the config sets `overlay_index_mode = "esi"`: set
-  `"interface_less"` on the senders first. Three 0.89.0 changes can affect a
+  longer installs Type 5 routes with an ESI: set `overlay_index_mode =
+  "interface_less"` on the senders first. In the speaker's own config, `"esi"`
+  makes the `--check --strict` below fail; change it there too. Three 0.89.0 changes can affect a
   prefixd speaker:
   - `metric = 0` in `[[fib_tables]]` is refused.
   - On IPv4 sessions with Extended Next Hop, blackholes now carry the speaker's

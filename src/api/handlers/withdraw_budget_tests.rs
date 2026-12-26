@@ -811,7 +811,8 @@ async fn finish_case(f: &Fixture, pool: &PgPool, route: Route, finish: Finish, h
         // Reconciliation retries the same durable operation, not a replacement.
         let turn = f.state.fence.begin_turn().unwrap();
         let _guard = f.state.mitigation_lock.lock().await;
-        complete_withdrawal(&f.state, f.repo.as_ref(), &pending, &turn)
+        let sessions = SessionRead::new(&f.state.settings.blackhole);
+        complete_withdrawal(&f.state, f.repo.as_ref(), &pending, &turn, &sessions)
             .await
             .unwrap();
     }
