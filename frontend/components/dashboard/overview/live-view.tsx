@@ -5,6 +5,7 @@ import Link from "next/link"
 import { ShieldCheck, ShieldOff } from "lucide-react"
 import { Legend } from "@/components/dashboard/overview/legend"
 import { BigRate, canDraw, endedNote, figuresOf, NothingDrawn, RatesChart, useCoverage, type Figures, type Selection } from "@/components/dashboard/overview/parts"
+import { Match } from "@/components/dashboard/provider-status"
 import { Address, Ago, RouterNote, RuleEnd, Spark, StatusDot, StatusIcon, StatusWord } from "@/components/dashboard/rule-parts"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -13,7 +14,7 @@ import type { OverviewData } from "@/hooks/use-overview"
 import { attackKey, MINUTE, rateNow, slotColor, type Attack } from "@/lib/attack-rates"
 import { formatBps } from "@/lib/format"
 import { clockTicks, seriesOf } from "@/lib/rates-chart"
-import { actionWords, matchWords, noRuleWords, RULE_UNKNOWN, vectorName, type RuleRow, type Tone } from "@/lib/rule-row"
+import { actionWords, noRuleWords, RULE_UNKNOWN, vectorName, type RuleRow, type Tone } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 import { Setup } from "./setup"
 
@@ -85,7 +86,7 @@ const AttackCard = memo(function AttackCard({ attack, rule, rulesAreKnown, isRul
         {rule ? (
           <>
             {rule.tone === "ok" ? <ShieldCheck aria-hidden="true" className="size-3.5 shrink-0 text-success" /> : <StatusIcon tone={rule.tone} className="size-3.5" />}
-            <span className="truncate">{rule.tone === "ok" ? actionWords(rule.mitigation) : <StatusWord row={rule} />}</span>
+            <span className="truncate">{rule.mitigation.upstreams && (rule.tone === "ok" || rule.tone === "muted") ? <>{actionWords(rule.mitigation)}, <Match row={rule} /></> : rule.tone === "ok" ? actionWords(rule.mitigation) : <StatusWord row={rule} />}</span>
             <span className="ml-auto text-muted-foreground"><RuleEnd row={rule} /></span>
           </>
         ) : !rulesAreKnown ? <><StatusIcon tone="warn" className="size-3.5" /><span className="truncate text-muted-foreground">{RULE_UNKNOWN}</span></> : <><ShieldOff aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" /><span className="truncate text-muted-foreground">{isRuleDue ? null : <span className="sr-only">No rule. </span>}{noRuleWords(attack, isRuleDue)}</span></>}
@@ -185,7 +186,7 @@ const LaneLine = memo(function LaneLine({ lane: { shown, rows }, start, end, isS
     <li onClick={() => onSelect(shown.id)} className={cn("grid cursor-pointer grid-cols-[1fr_auto] items-center gap-x-6 gap-y-2 border-t px-2 py-2.5 hover:bg-foreground/3 @max-3xs:grid-cols-1 @2xl:h-13 @2xl:py-0", GRID, isSelected && "bg-foreground/5")}>
       <div className="min-w-0">
         <span className="flex items-center gap-2"><StatusDot tone={shown.tone} /><button type="button" data-item={shown.id} aria-current={isSelected || undefined} title={shown.address} className="min-w-0 truncate rounded-sm text-left"><Address className={isLive ? "" : "font-normal text-muted-foreground"}>{shown.address}</Address></button></span>
-        <span className="block truncate pl-4 text-xs text-muted-foreground">{actionWords(shown.mitigation)} {matchWords(shown.mitigation)}</span>
+        <span className="block truncate pl-4 text-xs text-muted-foreground">{actionWords(shown.mitigation)}{shown.mitigation.upstreams ? "," : ""} <Match row={shown} /></span>
       </div>
       <LaneBars rows={rows} start={start} end={end} className="@max-2xl:order-last @max-2xl:col-span-full @max-2xl:h-4" />
       <div className="text-right whitespace-nowrap @max-3xs:pl-4 @max-3xs:text-left">
