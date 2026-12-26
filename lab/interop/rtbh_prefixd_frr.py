@@ -346,10 +346,16 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
         )
 
     def route_present(self, node, prefix):
+        """Whether the route works at this node. A leftover in one view is not enough."""
         if node == "edge":
-            return bool(router.edge_absent_problems(prefix, *self.edge_discard_views(prefix)))
+            # The markers change under the sample, so communities are not compared.
+            state, _ = router.classify_discard(
+                prefix, *self.edge_discard_views(prefix), communities=None, large=None
+            )
+            return state == "discard"
         assert node in BOTH, node
-        return self.provider_present(node, prefix)
+        paths = router.paths_of(self.bgp(node, prefix))
+        return any(router.path_summary(path)["valid"] for path in paths)
 
     def sample_route_change(self, prefix, nodes, action):
         samples = []
