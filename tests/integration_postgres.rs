@@ -2910,6 +2910,130 @@ async fn stale_signal_group_writer(gated: bool) {
 }
 
 #[tokio::test]
+async fn signal_group_refresh_allows_referencing_inserts() {
+    use prefixd::correlation::CorrelationEngine;
+
+    let ctx = TestContext::new().await;
+    let group = CorrelationEngine::create_group("203.0.113.90", "udp_flood", 300);
+    ctx.repo.insert_signal_group(&group, None).await.unwrap();
+    let id = group.group_id;
+    let event = group_member(ctx.repo.as_ref(), "one", 0.75).await;
+    let mut rule = inventory_mitigation(
+        "203.0.113.90/32",
+        "east",
+        jiff::Timestamp::now(),
+        MitigationStatus::Active,
+    );
+    rule.signal_group_id = Some(id);
+    rule.triggering_event_id = event;
+    rule.last_event_id = event;
+    sqlx::raw_sql(
+        "CREATE FUNCTION hold_refresh() RETURNS trigger LANGUAGE plpgsql AS $$
+           BEGIN PERFORM pg_advisory_xact_lock(743, 19); RETURN NEW; END $$;
+         CREATE TRIGGER hold_refresh BEFORE UPDATE ON signal_groups
+           FOR EACH ROW EXECUTE FUNCTION hold_refresh();",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    for whole in [false, true] {
+        let mut held = ctx.pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(743, 19)")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let repo = ctx.repo.clone();
+        let snapshot = ctx.repo.get_signal_group(id).await.unwrap().unwrap();
+        let refresh = tokio::spawn(async move {
+            repo.corroborate_signal_group(&snapshot, 0, &[1; 32], &[], whole, None)
+                .await
+        });
+        wait_for_group_writers(&ctx, 1).await;
+        // Both foreign keys take KEY SHARE. Neither may queue behind the refresh.
+        let (member, inserted) = tokio::join!(
+            ctx.repo.add_event_to_group(id, event, 1.0, None),
+            ctx.repo.insert_mitigation(&rule)
+        );
+        assert!(member.unwrap());
+        inserted.unwrap();
+        assert!(!refresh.is_finished());
+        held.rollback().await.unwrap();
+        refresh.await.unwrap().unwrap();
+        if !whole {
+            sqlx::query("DELETE FROM mitigations WHERE mitigation_id = $1")
+                .bind(rule.mitigation_id)
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM signal_group_events WHERE group_id = $1")
+                .bind(id)
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn signal_group_decay_skips_unchanged_rows() {
+    use prefixd::correlation::CorrelationEngine;
+    use prefixd::scheduler::ReconciliationLoop;
+
+    let ctx = TestContext::new().await;
+    ctx.state
+        .correlation_config
+        .write()
+        .await
+        .confidence_decay_half_life_seconds = 60;
+    let mut ids = Vec::new();
+    for (vector, confidence) in [
+        ("empty", None),
+        ("steady", Some(0.7501)),
+        ("changed", Some(0.25)),
+    ] {
+        let mut group = CorrelationEngine::create_group("203.0.113.90", vector, 300);
+        group.derived_confidence = confidence.unwrap_or_default();
+        ctx.repo.insert_signal_group(&group, None).await.unwrap();
+        if confidence.is_some() {
+            let event = group_member(ctx.repo.as_ref(), vector, 0.75).await;
+            ctx.repo
+                .add_event_to_group(group.group_id, event, 1.0, None)
+                .await
+                .unwrap();
+        }
+        ids.push(group.group_id);
+    }
+    // xmin detects a rewrite; xmax also catches a needless locking read.
+    let versions = async || {
+        sqlx::query_as::<_, (String, String)>(
+        "SELECT xmin::text, xmax::text FROM signal_groups WHERE group_id = ANY($1) ORDER BY group_id",
+    ).bind(&ids[..2]).fetch_all(&ctx.pool).await.unwrap()
+    };
+    let before = versions().await;
+    ReconciliationLoop::new(
+        ctx.repo.clone(),
+        ctx.state.announcer.clone(),
+        30,
+        false,
+        ctx.state.fence.clone(),
+    )
+    .with_app_state(ctx.state.clone())
+    .reconcile()
+    .await
+    .unwrap();
+    assert_eq!(versions().await, before);
+    assert_eq!(
+        ctx.repo
+            .get_signal_group(ids[2])
+            .await
+            .unwrap()
+            .unwrap()
+            .derived_confidence,
+        0.75
+    );
+}
+
+#[tokio::test]
 async fn signal_group_decay_only_changes_confidence() {
     use prefixd::correlation::CorrelationEngine;
     use prefixd::db::{GroupRefresh, MockRepository, RepositoryTrait};

@@ -1182,7 +1182,7 @@ async fn pop_that_joins_after_the_read_keeps_its_place_and_holds_the_group() {
     .await;
     let mut call = std::pin::pin!(post(&ban.app, "/v1/signals/corroborator", corroborator()));
     // The signal read the group without pop-c and now waits to write it.
-    until_blocked(&ban, &mut call, pid, "%primary_dimensions%").await;
+    until_blocked(&ban, &mut call, pid, GROUP_REFRESH_LOCK).await;
     joined.commit().await.unwrap();
     let (status, answer) = finish(&mut call).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -1215,8 +1215,7 @@ async fn paused_fallback_keeps_a_pop_that_joined_after_the_read() {
     .await;
     let mut call = std::pin::pin!(post(&ban.app, "/v1/signals/corroborator", corroborator()));
     // Refused at budget-pop, the signal writes the group it read without pop-c.
-    // Match the fallback UPDATE itself: pg_stat_activity truncates long queries.
-    until_blocked(&ban, &mut call, pid, "%UPDATE signal_groups SET%").await;
+    until_blocked(&ban, &mut call, pid, GROUP_REFRESH_LOCK).await;
     joined.commit().await.unwrap();
     let (status, answer) = finish(&mut call).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
@@ -1249,7 +1248,7 @@ async fn dimension_that_joins_after_the_read_keeps_its_place(
     let (joined, pid) = hold(&ban.pool, sql).await;
     let mut call = std::pin::pin!(post(&ban.app, "/v1/signals/corroborator", corroborator()));
     // The signal read the group without the added value and now waits to write it.
-    until_blocked(ban, &mut call, pid, "%primary_dimensions%").await;
+    until_blocked(ban, &mut call, pid, GROUP_REFRESH_LOCK).await;
     joined.commit().await.unwrap();
     let (status, answer) = finish(&mut call).await;
     assert_eq!(status, StatusCode::OK, "{answer}");

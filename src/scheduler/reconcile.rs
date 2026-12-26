@@ -1268,8 +1268,20 @@ impl ReconciliationLoop {
                 continue;
             }
 
+            // Avoid a write transaction and tuple lock on idle groups. The
+            // writer re-reads membership after locking; this is only a filter.
+            let events = self
+                .pass_repo()?
+                .list_signal_group_events(group.group_id)
+                .await?;
+            let refresh = crate::db::GroupRefresh::Decay(half_life);
+            if events.is_empty()
+                || (refresh.aggregate(&events).0 - group.derived_confidence).abs() < 0.0005
+            {
+                continue;
+            }
             self.pass_repo()?
-                .update_signal_group(&group, crate::db::GroupRefresh::Decay(half_life), None)
+                .update_signal_group(&group, refresh, None)
                 .await?;
         }
 

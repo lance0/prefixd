@@ -969,7 +969,7 @@ impl Repository {
                         let covered: Option<bool> = sqlx::query_scalar(
                             "SELECT $2::text[] IS NULL OR COALESCE(primary_dimensions->'pops', '[]'::jsonb)
                                  <@ to_jsonb($2::text[])
-                             FROM signal_groups WHERE group_id = $1 AND status = 'open' FOR UPDATE",
+                             FROM signal_groups WHERE group_id = $1 AND status = 'open' FOR NO KEY UPDATE",
                         ).bind(group.group_id).bind(pops).fetch_optional(&mut *tx).await?;
                         match covered {
                             None => return Ok(tx),

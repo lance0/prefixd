@@ -38,7 +38,10 @@ pub enum GroupRefresh {
 }
 
 impl GroupRefresh {
-    fn aggregate(self, events: &[crate::correlation::SignalGroupEvent]) -> (f32, Option<i32>) {
+    pub(crate) fn aggregate(
+        self,
+        events: &[crate::correlation::SignalGroupEvent],
+    ) -> (f32, Option<i32>) {
         use crate::correlation::CorrelationEngine;
         let half_life = match self {
             Self::Members(seconds) | Self::Decay(seconds) => seconds,
