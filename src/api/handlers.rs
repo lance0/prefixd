@@ -146,8 +146,8 @@ use crate::config::EventScope;
 use crate::db::{ListCursor, ListParams, MitigationListParams, MitigationSort};
 use crate::domain::{
     ActionParams, ActionType, AdmissionCorrelation, AttackCoverage, AttackEvent, AttackEventInput,
-    AttackView, DecisionVersion, EventOutcome, EventOutcomeRecord, FlowSpecAction, FragmentMatch,
-    MatchCriteria, Mitigation, MitigationIntent, MitigationRoute, MitigationStatus,
+    AttackView, Checks, DecisionVersion, EventOutcome, EventOutcomeRecord, FlowSpecAction,
+    FragmentMatch, MatchCriteria, Mitigation, MitigationIntent, MitigationRoute, MitigationStatus,
     PacketLengthRange, PolicyDecisionRecord, PolicySelection, PortCoverage, SessionRead,
     StoredPolicyDecision, TcpFlagsMatch, UpstreamState, find_mitigation_owner, mitigation_rule,
 };
@@ -560,10 +560,11 @@ pub struct UpstreamResponse {
     pub name: String,
     pub selected: bool,
     /// How far the route got by the last reconciliation pass. Only on a live
-    /// enforced rule, in its detail, its create answer and its messages.
+    /// enforced rule, in its detail, its create answer and its created message.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<UpstreamState>,
     /// Text that belongs to `state`, or what to check after the rule ended.
+    /// Absent, like `state`, in the list and the IP history.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(example = "Drop not confirmed.")]
     pub warning: Option<String>,
@@ -634,9 +635,15 @@ impl MitigationResponse {
         if row.is_dry_run_origin() {
             return;
         }
-        let evidence = state
-            .fence
-            .with_observation_epoch(|epoch| state.export_evidence.get(row.mitigation_id, epoch));
+        let (active, evidence) = state.fence.with_observation_epoch(|epoch| {
+            let evidence = state.export_evidence.get(row.mitigation_id, epoch);
+            (epoch.is_some(), evidence)
+        });
+        let checks = match (active, state.is_dry_run()) {
+            (false, _) => Checks::Standby,
+            (true, true) => Checks::DryRun,
+            (true, false) => Checks::Every(state.settings.timers.reconciliation_interval_seconds),
+        };
         let owned = (state.inventory.read().await)
             .lookup_ip(&row.victim_ip)
             .is_some();
@@ -648,13 +655,8 @@ impl MitigationResponse {
                 line.warning = Some("The attack can still fill this link.".into());
                 continue;
             };
-            let (known, text) = crate::domain::upstream_line(
-                provider,
-                row,
-                config,
-                evidence.as_ref(),
-                state.settings.timers.reconciliation_interval_seconds,
-            );
+            let (known, text) =
+                crate::domain::upstream_line(provider, row, config, evidence.as_ref(), checks);
             let accepted = (config.upstreams.iter())
                 .find(|upstream| upstream.name == line.name)
                 .is_none_or(|upstream| {

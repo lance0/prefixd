@@ -916,7 +916,7 @@ async fn complete_request(
     // owner of the same key during those reads.
     ensure_held()?;
     let route = request.persisted_route()?;
-    let start = std::time::Instant::now();
+    let start = tokio::time::Instant::now();
     let mut unreached = Vec::new();
     let mut rpc_seconds = 0.0;
     if request.speaker_delete_required
@@ -957,8 +957,20 @@ async fn complete_request(
         deleted?;
         rpc_seconds = start.elapsed().as_secs_f64();
         if let (Some(sessions), Some(upstreams)) = (sessions, &current.upstreams) {
-            unreached = sessions.unreached(announcer, upstreams).await;
+            // An interactive caller waits for the speaker once: the delete used
+            // a part of its deadline.
+            let budget = if bounded {
+                crate::bgp::GUARDED_RPC_DEADLINE.saturating_sub(start.elapsed())
+            } else {
+                crate::bgp::GUARDED_RPC_DEADLINE
+            };
+            unreached = sessions.unreached(announcer, upstreams, budget).await;
         }
+    } else if let (Some(sessions), Some(upstreams)) = (sessions, &current.upstreams)
+        && !current.is_dry_run_origin()
+    {
+        // Ended in dry-run mode: the route may still be at the speaker and beyond.
+        unreached = sessions.unchecked(upstreams);
     }
     let mitigation = repo
         .finish_withdrawal(&request, &unreached, fence)

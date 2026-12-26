@@ -14,8 +14,19 @@ use super::{
     BlackholeExportEvidence, ExportObservation, LargeCommunity, Mitigation, UnreachedRouter,
     UpstreamIntent, UpstreamProvider,
 };
-use crate::bgp::{ExportDisposition, FlowSpecAnnouncer, GUARDED_RPC_DEADLINE, PeerStatus};
+use crate::bgp::{ExportDisposition, FlowSpecAnnouncer, PeerStatus};
 use crate::config::{BlackholeConfig, UpstreamConfig};
+
+/// What this controller does for a rule until the next answer.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Checks {
+    /// Another controller holds the fence. No pass runs here.
+    Standby,
+    /// Passes read, but add no route.
+    DryRun,
+    /// Seconds between two reconciliation passes.
+    Every(u32),
+}
 
 /// The path of a blackhole to one provider, as the last reconciliation pass saw it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
@@ -99,9 +110,6 @@ fn path(
     let Some(evidence) = evidence else {
         return Path::Unknown(Cause::NotChecked);
     };
-    if evidence.status == ExportObservation::Error {
-        return Path::Unknown(Cause::ReadFailed);
-    }
     // PostgreSQL keeps microseconds; a row just created can carry more.
     let seen = evidence.row.as_ref().filter(|row| {
         !evidence.historical && row.updated_at.as_microsecond() == updated_at.as_microsecond()
@@ -110,7 +118,9 @@ fn path(
         return Path::Unknown(Cause::NotChecked);
     };
     match (seen.local, evidence.status) {
-        (LocalRoute::Unread, _) => return Path::Unknown(Cause::ReadFailed),
+        (LocalRoute::Unread, _) | (_, ExportObservation::Error) => {
+            return Path::Unknown(Cause::ReadFailed);
+        }
         (LocalRoute::Missing, _) | (_, ExportObservation::NoLocalRoute) => {
             return Path::Unknown(Cause::RouteMissing);
         }
@@ -149,13 +159,12 @@ pub(crate) fn not_sent(evidence: &BlackholeExportEvidence, config: &BlackholeCon
 }
 
 /// State and text for a selected provider of a live enforced blackhole.
-/// `interval` is the time between two reconciliation passes, in seconds.
 pub(crate) fn upstream_line(
     provider: &UpstreamProvider,
     row: &Mitigation,
     config: &BlackholeConfig,
     evidence: Option<&BlackholeExportEvidence>,
-    interval: u32,
+    checks: Checks,
 ) -> (UpstreamState, Option<String>) {
     let cause = match path(provider, row.updated_at, config, evidence) {
         Path::Sent => {
@@ -166,20 +175,26 @@ pub(crate) fn upstream_line(
         Path::Unknown(cause) => cause,
     };
     let text = match cause {
-        Cause::NotChecked => {
-            format!("Not checked yet. The next check starts within {interval} seconds.")
-        }
+        Cause::NotChecked => match checks {
+            Checks::Standby => "This controller is in standby and does not check rules.".into(),
+            Checks::DryRun => "Not checked yet. This controller is in dry-run mode.".into(),
+            Checks::Every(seconds) => {
+                format!("Not checked yet. The next check starts within {seconds} seconds.")
+            }
+        },
         Cause::ProviderChanged => format!(
             "Provider {} is no longer in the configuration, or its marker changed. \
              prefixd cannot check its edge routers.",
             provider.name
         ),
-        Cause::ReadFailed => {
-            "The last check could not read the speaker. See the controller log.".into()
+        Cause::ReadFailed => "The last check failed. See the controller log.".into(),
+        Cause::RouteMissing => {
+            let next = match checks {
+                Checks::DryRun => "This controller is in dry-run mode and does not add it.",
+                _ => "prefixd adds it again and checks it in the next pass.",
+            };
+            format!("The speaker did not have the route at the last check. {next}")
         }
-        Cause::RouteMissing => "The speaker did not have the route at the last check. \
-             prefixd adds it again and checks it in the next pass."
-            .into(),
         Cause::RouteDifferent => "The speaker had a different route for this address at the last \
              check. See the controller log."
             .into(),
@@ -204,7 +219,7 @@ pub(crate) fn withdrawn_warning(upstreams: &UpstreamIntent, provider: &str) -> O
                  {provider}. Check the router."
             ),
             None => format!(
-                "withdrawn here. prefixd could not check the edge routers for {provider}. \
+                "The rule ended. prefixd could not check the edge routers for {provider}. \
                  Check the router."
             ),
         })
@@ -231,12 +246,19 @@ impl<'a> SessionRead<'a> {
         }
     }
 
-    /// The edge routers that may still have the route of `upstreams`. A failed
-    /// read is not repeated for the batch, and never stops the withdrawal.
+    /// Every provider of `upstreams` as not checked, without a speaker call.
+    pub(crate) fn unchecked(&self, upstreams: &UpstreamIntent) -> Vec<UnreachedRouter> {
+        unreached(upstreams, self.config, None)
+    }
+
+    /// The edge routers that may still have the route of `upstreams`. A read that
+    /// fails or takes longer than `budget` is not repeated for the batch, and
+    /// never stops the withdrawal.
     pub(crate) async fn unreached(
         &self,
         speaker: &dyn FlowSpecAnnouncer,
         upstreams: &UpstreamIntent,
+        budget: Duration,
     ) -> Vec<UnreachedRouter> {
         let mut last = self.last.lock().await;
         let reuse = last
@@ -246,9 +268,7 @@ impl<'a> SessionRead<'a> {
             let sessions = match speaker.peer_observer() {
                 None => None,
                 Some(observer) => {
-                    match tokio::time::timeout(GUARDED_RPC_DEADLINE, observer.session_status())
-                        .await
-                    {
+                    match tokio::time::timeout(budget, observer.session_status()).await {
                         Ok(Ok(sessions)) => Some(sessions),
                         Ok(Err(error)) => {
                             tracing::warn!(%error, "peer sessions could not be read at withdrawal");
@@ -406,6 +426,17 @@ mod tests {
         }
     }
 
+    /// A failed pass says something about the rows that it read, not about later ones.
+    #[test]
+    fn a_failed_pass_did_not_see_a_new_row() {
+        let mut failed = BlackholeExportEvidence::unobserved(ExportObservation::Error);
+        assert_eq!(seen(&failed), Path::Unknown(Cause::NotChecked));
+        failed.row = evidence(&[]).row;
+        assert_eq!(seen(&failed), Path::Unknown(Cause::ReadFailed));
+        failed.row.as_mut().unwrap().updated_at -= jiff::SignedDuration::from_micros(1);
+        assert_eq!(seen(&failed), Path::Unknown(Cause::NotChecked));
+    }
+
     /// The store keeps the rows of a failed read, but not as an answer.
     #[test]
     fn a_failed_read_keeps_the_row_and_loses_the_answer() {
@@ -443,7 +474,7 @@ mod tests {
             let sessions = SessionRead::new(&config);
             for (seconds, reads) in [(0, 1), (2, 1), (1, if fail { 1 } else { 2 })] {
                 tokio::time::advance(Duration::from_secs(seconds)).await;
-                let missing = sessions.unreached(&speaker, &intent).await;
+                let missing = (sessions.unreached(&speaker, &intent, SessionRead::REUSE)).await;
                 assert_eq!(missing.len(), if fail { 1 } else { 2 });
                 assert_eq!(
                     speaker.session_reads.load(SeqCst),

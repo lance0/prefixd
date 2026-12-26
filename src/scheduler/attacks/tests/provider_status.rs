@@ -2,6 +2,7 @@
 //! it ended, the health reason and the warning before the end.
 use super::providers::*;
 use super::renewal::{only, send};
+use super::renewal_lease::leased_with;
 use super::*;
 use crate::bgp::{BlackholeSpeaker as _, PeerStatus, SessionState};
 use crate::domain::Mitigation;
@@ -10,6 +11,11 @@ use crate::observability::metrics::METRICS_TEST_LOCK;
 const EDGE: &str = "198.51.100.9";
 const OTHER: &str = "198.51.100.10";
 const NOT_CHECKED: &str = "Not checked yet. The next check starts within 30 seconds.";
+const FAILED: &str = "The last check failed. See the controller log.";
+const MISSING: &str = "The speaker did not have the route at the last check. prefixd adds it \
+                       again and checks it in the next pass.";
+const DIFFERENT: &str = "The speaker had a different route for this address at the last check. \
+                         See the controller log.";
 const LEFT_OUT: &str = "The attack can still fill this link.";
 
 fn peers(up: &[&str], down: &[&str]) -> Vec<PeerStatus> {
@@ -134,17 +140,16 @@ async fn the_line_follows_the_last_pass(db: Db) {
         reconcile(&w).await;
         assert_eq!(line().await, a("unknown", Some(text)));
     }
-    let failed = "The last check could not read the speaker. See the controller log.";
     w.speaker.inner.set_exports(prefix, Err("seeded".into()));
     reconcile(&w).await;
-    assert_eq!(line().await, a("unknown", Some(failed)));
+    assert_eq!(line().await, a("unknown", Some(FAILED)));
     let all = vec![export(EDGE, Committed), export(OTHER, Committed)];
     w.speaker.inner.set_exports(prefix, Ok(all));
     reconcile(&w).await;
     assert_eq!(line().await, sent);
     w.speaker.fail_reads.store(true, SeqCst);
     reconcile(&w).await;
-    assert_eq!(line().await, a("unknown", Some(failed)));
+    assert_eq!(line().await, a("unknown", Some(FAILED)));
     w.speaker.fail_reads.store(false, SeqCst);
 
     // A route that this pass puts back counts from the next one.
@@ -155,9 +160,7 @@ async fn the_line_follows_the_last_pass(db: Db) {
         .await
         .unwrap();
     reconcile(&w).await;
-    let missing = "The speaker did not have the route at the last check. prefixd adds it again \
-                   and checks it in the next pass.";
-    assert_eq!(line().await, a("unknown", Some(missing)));
+    assert_eq!(line().await, a("unknown", Some(MISSING)));
     reconcile(&w).await;
     assert_eq!(line().await, sent);
 
@@ -168,9 +171,7 @@ async fn the_line_follows_the_last_pass(db: Db) {
         .await
         .unwrap();
     reconcile(&w).await;
-    let different = "The speaker had a different route for this address at the last check. See \
-                     the controller log.";
-    assert_eq!(line().await, a("unknown", Some(different)));
+    assert_eq!(line().await, a("unknown", Some(DIFFERENT)));
     reconcile(&w).await;
     assert_eq!(line().await, sent);
 }
@@ -236,6 +237,7 @@ async fn a_down_router_makes_the_rule_wait(db: Db) {
         assert!(not_sent(&w).await, "{before:?}");
         w.speaker.inner.clear_exports();
     }
+    let mut created = 1;
     // Its rows are unknown, not gone.
     if let Db::Mock(repo) = &db {
         w.speaker.inner.set_peers(peers(&[EDGE, OTHER], &[]));
@@ -245,6 +247,16 @@ async fn a_down_router_makes_the_rule_wait(db: Db) {
         reconcile(&w).await;
         assert!(not_sent(&w).await);
         repo.fail_pending_reads.store(false, SeqCst);
+        // The speaker answered; only the pass failed. It did not see a later rule.
+        assert_eq!(
+            detail(&w, &rule).await["upstreams"],
+            a("unknown", Some(FAILED))
+        );
+        let later = hole("203.0.113.41", &["transit-a"]);
+        let (status, answer) = w.call("POST", CREATE, later).await;
+        assert_eq!(status, StatusCode::CREATED, "{answer}");
+        assert_eq!(answer["upstreams"], a("unknown", Some(NOT_CHECKED)));
+        created += 1;
     }
     // No metric and no alert of its own.
     let metrics = w.state.fence.with_observation_epoch(|epoch| {
@@ -256,7 +268,64 @@ async fn a_down_router_makes_the_rule_wait(db: Db) {
     assert!(own.is_empty(), "{own:?}");
     let alerts = std::mem::take(&mut *w.state.alerting.read().await.lock_notified());
     let kinds: Vec<_> = alerts.iter().map(|alert| alert.event_type).collect();
-    assert_eq!(kinds, [AlertEventType::MitigationCreated]);
+    assert_eq!(kinds, vec![AlertEventType::MitigationCreated; created]);
+}
+
+/// A standby checks nothing, whatever it saw while it was active. A controller in
+/// dry-run mode checks an enforced rule, but adds nothing.
+async fn a_controller_that_cannot_act_promises_nothing(db: Db) {
+    let w = world(&db);
+    let rule = create(&w).await;
+    let standby = "This controller is in standby and does not check rules.";
+    for fail in [None, Some(false), Some(true)] {
+        if let Some(fail) = fail {
+            w.speaker.fail_reads.store(fail, SeqCst);
+            reconcile(&w).await;
+        }
+        w.state.fence.set(false);
+        let line = detail(&w, &rule).await["upstreams"].take();
+        assert_eq!(line, a("unknown", Some(standby)), "{fail:?}");
+        w.state.fence.set(true);
+    }
+
+    let dry = World::at(&db, w.clock.clone(), |settings| {
+        two_routers(settings);
+        settings.mode = OperationMode::DryRun;
+    });
+    dry.speaker.inner.set_peers(peers(&[EDGE, OTHER], &[]));
+    let line = async || detail(&dry, &rule).await["upstreams"].take();
+    let unchecked = "Not checked yet. This controller is in dry-run mode.";
+    assert_eq!(line().await, a("unknown", Some(unchecked)));
+    reconcile(&dry).await;
+    let missing = "The speaker did not have the route at the last check. This controller is in \
+                   dry-run mode and does not add it.";
+    assert_eq!(line().await, a("unknown", Some(missing)));
+    assert_eq!(dry.speaker.inner.mutation_calls(), 0);
+}
+
+/// Our own route whose lease ran out is gone, not another one. That of another
+/// owner is another one.
+async fn a_lapsed_lease_is_a_missing_route(db: Db) {
+    let w = leased_with(&db, Arc::new(ManualClock::new(now())), HOLE, |settings| {
+        two_routers(settings);
+        settings.blackhole.leased = true;
+    });
+    w.speaker.inner.set_peers(peers(&[EDGE, OTHER], &[]));
+    let rule = create(&w).await;
+    let route = w.speaker.routes().await.pop().unwrap();
+    assert!(!route.owner().is_empty());
+    for (owner, text) in [(route.owner(), MISSING), ("other.owner", DIFFERENT)] {
+        (w.speaker.inner)
+            .withdraw_blackhole(&route.prefix(), route.owner(), &w.turn())
+            .await
+            .unwrap();
+        *w.speaker.expired.lock().unwrap() = vec![route.clone().with_owner(owner)];
+        reconcile(&w).await;
+        let line = detail(&w, &rule).await["upstreams"].take();
+        assert_eq!(line, a("unknown", Some(text)), "{owner}");
+        w.speaker.expired.lock().unwrap().clear();
+        reconcile(&w).await;
+    }
 }
 
 /// A simulation stores the selection and says nothing about delivery.
@@ -283,7 +352,7 @@ fn not_connected(router: &str) -> String {
     )
 }
 
-const NOT_READ: &str = "withdrawn here. prefixd could not check the edge routers for transit-a. \
+const NOT_READ: &str = "The rule ended. prefixd could not check the edge routers for transit-a. \
                         Check the router.";
 
 /// Withdrawal, expiry and the safelist each save the routers that may still have
@@ -349,6 +418,104 @@ async fn the_end_saves_the_routers_that_were_down(db: Db) {
             let next = World::at(&db, w.clock.clone(), two_routers);
             assert_eq!(detail(&next, &rule).await["upstreams"], shown, "{how}");
         }
+    }
+}
+
+/// A rule of the enforced mode that ends in dry-run mode: the route may be at the
+/// speaker and at the routers. Also if the enforced mode completes the end later.
+async fn an_end_in_dry_run_mode_checks_nothing_and_warns(db: Db) {
+    for how in ["withdraw", "expire", "later"] {
+        let db = db.fresh().await;
+        let w = world(&db);
+        let rule = create(&w).await;
+        let dry = World::at(&db, w.clock.clone(), |settings| {
+            two_routers(settings);
+            settings.mode = OperationMode::DryRun;
+        });
+        match how {
+            "withdraw" => {
+                let path = format!("{CREATE}/{}/withdraw", rule.mitigation_id);
+                let (status, answer) = dry.call("POST", &path, json!({"reason": "done"})).await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+            }
+            "expire" => {
+                dry.advance(600);
+                reconciler(&dry).expiry_tick().await.unwrap();
+            }
+            _ => {
+                let repo = w.state.repo.as_ref();
+                let end = crate::domain::request_withdrawal;
+                end(
+                    repo,
+                    &rule,
+                    false,
+                    "system",
+                    "test",
+                    "done".into(),
+                    false,
+                    None,
+                )
+                .await
+                .unwrap();
+                reconcile(&w).await;
+            }
+        }
+        assert_eq!(dry.speaker.inner.mutation_calls(), 0, "{how}");
+        assert_eq!(dry.speaker.inner.session_reads.load(SeqCst), 0, "{how}");
+        let ended = only_ended(&w, &rule).await;
+        assert_eq!(ended, NOT_READ, "{how}");
+    }
+}
+
+/// The warning of a rule with one provider that ended.
+async fn only_ended(w: &World, rule: &Mitigation) -> Value {
+    let row = w.state.repo.get_mitigation(rule.mitigation_id).await;
+    assert!(!row.unwrap().unwrap().is_active());
+    detail(w, rule).await["upstreams"][0]["warning"].take()
+}
+
+/// An end that finds every router connected removes no router saved before.
+async fn a_clean_end_keeps_a_saved_router(db: Db) {
+    let w = world(&db);
+    let mut rule = create(&w).await;
+    let saved = crate::domain::UnreachedRouter {
+        provider: "transit-a".into(),
+        router: Some(OTHER.parse().unwrap()),
+    };
+    let upstreams = rule.upstreams.as_mut().unwrap();
+    upstreams.withdrawn_not_established = vec![saved];
+    w.state.repo.update_mitigation(&rule).await.unwrap();
+    assert_eq!(withdraw(&w, &rule).await, StatusCode::OK);
+    assert_eq!(only_ended(&w, &rule).await, not_connected(OTHER));
+}
+
+/// A request waits for the speaker once, the delete and the session read
+/// together. The scheduler has more time.
+#[tokio::test(start_paused = true)]
+async fn the_session_read_gets_the_rest_of_the_interactive_deadline() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    for (how, seconds) in [("withdraw", 3), ("expire", 5)] {
+        let w = world(&Db::mock());
+        let rule = create(&w).await;
+        w.speaker.block_deletes.store(true, SeqCst);
+        w.speaker.inner.stall_sessions.store(true, SeqCst);
+        let started = tokio::time::Instant::now();
+        let end = async {
+            if how == "withdraw" {
+                assert_eq!(withdraw(&w, &rule).await, StatusCode::OK);
+            } else {
+                w.advance(600);
+                reconciler(&w).expiry_tick().await.unwrap();
+            }
+        };
+        let speaker = async {
+            w.speaker.delete_entered.notified().await;
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
+            w.speaker.release_delete.notify_one();
+        };
+        tokio::join!(end, speaker);
+        assert_eq!(started.elapsed().as_secs(), seconds, "{how}");
+        assert_eq!(only_ended(&w, &rule).await, NOT_READ, "{how}");
     }
 }
 
@@ -477,9 +644,13 @@ async fn no_warning_for_an_end_that_is_not_ours(db: Db) {
 super::crossings::stores!(
     the_line_follows_the_last_pass,
     a_changed_provider_is_unknown,
+    a_controller_that_cannot_act_promises_nothing,
+    a_lapsed_lease_is_a_missing_route,
     a_down_router_makes_the_rule_wait,
     a_simulation_has_no_delivery_line,
     the_end_saves_the_routers_that_were_down,
+    an_end_in_dry_run_mode_checks_nothing_and_warns,
+    a_clean_end_keeps_a_saved_router,
     a_lost_address_warns_and_stays,
     the_end_is_announced_once,
     no_warning_for_an_end_that_is_not_ours,
