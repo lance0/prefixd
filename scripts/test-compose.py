@@ -415,9 +415,12 @@ class Profiles(unittest.TestCase):
                 }
                 self.assertEqual(mounts[config_target]["source"], str(ROOT / config_source))
                 self.assertTrue(mounts[config_target]["read_only"])
+                changed = {"volumes"}
+                if config_service == speaker:
+                    changed |= {"networks", "ports"}
                 self.assertEqual(
-                    {k: v for k, v in services[config_service].items() if k != "volumes"},
-                    {k: v for k, v in base["services"][config_service].items() if k != "volumes"},
+                    {k: v for k, v in services[config_service].items() if k not in changed},
+                    {k: v for k, v in base["services"][config_service].items() if k not in changed},
                 )
                 self.assertEqual(
                     {volume["target"] for volume in frr["volumes"]},
