@@ -1,9 +1,9 @@
 # Watch a FlowSpec rule at FRR
 
 Add one FRR router to the local Compose stack and watch a manual FlowSpec rule
-arrive in its BGP table and leave again. This uses the shipped speaker
-configuration, the `rustbgpd` or `gobgp` profile, and a single override file.
-Containerlab is not needed.
+arrive in its BGP table and leave again. This uses a lab speaker configuration,
+the `rustbgpd` or `gobgp` profile, and a single override file. Containerlab is
+not needed.
 
 FRR stores received FlowSpec routes in its BGP table. It does not program a
 dataplane or filter traffic here, so the output is control-plane evidence only.
@@ -28,9 +28,11 @@ scripts/compose-bootstrap.sh rustbgpd
 ```
 
 The overlay adds `frr` at `192.0.2.1` on a private lab network and places the
-selected speaker at `192.0.2.2`; it removes the speaker's host port 179. The
-shipped speaker configs already name `192.0.2.1` (AS 65001) as the peer, so no
-config file changes. For GoBGP, use `scripts/compose-bootstrap.sh env gobgp`
+selected speaker at `192.0.2.2`; it removes the speaker's host port 179. It
+mounts `lab/compose/rustbgpd.toml` or `lab/compose/gobgp.conf`, which keep the
+peer `192.0.2.1` (AS 65001) active, so no config file changes are needed. The
+shipped speaker configs comment out that example neighbor. For GoBGP, use
+`scripts/compose-bootstrap.sh env gobgp`
 and `scripts/compose-bootstrap.sh gobgp`, and replace `--profile rustbgpd`
 with `--profile gobgp` and `prefixd-rustbgpd` with `prefixd-gobgp` below,
 including the teardown command.
