@@ -2638,8 +2638,8 @@ idle HTTP/2 pings at the interval for the configured lease. A proxy that
 closes connections for `too_many_pings` can interrupt lease renewal.
 
 Compose now ships rustbgpd 0.90.3. **The minimum stays 0.88.0**, and prefixd
-still accepts 0.90.0 and 0.90.1. No prefixd release shipped 0.89.1 or 0.90.1;
-the qualified releases are 0.88.0 and 0.90.3.
+still accepts 0.90.0, 0.90.1 and 0.90.2. No prefixd release shipped 0.89.1,
+0.90.1 or 0.90.2; the qualified releases are 0.88.0 and 0.90.3.
 
 **Who needs it:** deployments with `graceful_restart` on for any neighbor.
 rustbgpd turns it on unless the neighbor sets `graceful_restart = false`, as
@@ -2660,10 +2660,12 @@ tables could keep a withdrawn route; the withdrawal of a blackhole that was
 deleted, or whose lease expired, could fail to reach a router until the wait
 ended if a policy reload ran first; and with `[flowspec] validation = "rfc9117"`
 a restart helper could drop FlowSpec rules before they were sent again.
-0.90.2 fixes two more: after an export policy change during the wait, a deleted
+0.90.2 fixed two more: after an export policy change during the wait, a deleted
 blackhole could stay at a router until the wait ended if rustbgpd had no space
 left to record what it had sent there, or if a learned route had taken the
-blackhole's place.
+blackhole's place. 0.90.3 fixes another: a Graceful Restart router could keep a
+deleted blackhole or FlowSpec rule until End-of-RIB if its session ended before
+it had read an End-of-RIB that rustbgpd had already queued for it.
 Check the router's stale routes after
 a withdrawal and after a restart. With Graceful Restart off everywhere, move when
 it suits you.
@@ -2697,8 +2699,9 @@ must be back. It closes static neighbors with plain Graceful Restart without a
 NOTIFICATION so they keep the routes until it is back. It lasts five minutes
 unless run again, and `rbgp prepare-restart --cancel` ends it. It does not help
 on the way from 0.88.0 or 0.90.0, because the old version does the stop; from
-0.90.1 it does. A listed neighbor can still drop FlowSpec rules: FRR 10.7.1 did so at the stop in
-a test, with and without the command, and had them again once the session was back.
+0.90.1 or 0.90.2 it does. A listed neighbor can still drop FlowSpec rules: FRR
+10.7.1 did so at the stop in a test, with and without the command, and had them
+again once the session was back.
 
 **Graceful Restart rank:** since 0.90.1, ordinary Graceful Restart no longer
 lowers a route's best-path rank. A route from a neighbor that never returns can
@@ -2764,6 +2767,8 @@ loopback-only, so no change is needed.
 - Withdraw active [scrubber diversions](#scrubber-diversion-and-downgrade). A
   speaker restart ends them.
 - Read the
+  [0.90.3 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.90.3),
+  the
   [0.90.2 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.90.2),
   the
   [0.90.1 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.90.1),
@@ -2776,11 +2781,11 @@ loopback-only, so no change is needed.
   edit with an import policy change and a change of an inbound prefix limit,
   `max_prefix_action`, `discard_path_attributes`,
   `accept_origin_validation_state` or `next_hop_ownership`; reload the
-  authentication edit separately. If the speaker is also an EVPN VTEP, 0.90.3 no
-  longer installs Type 5 routes with an ESI: set `overlay_index_mode =
-  "interface_less"` on the senders first. In the speaker's own config, `"esi"`
-  makes the `--check --strict` below fail; change it there too. Three 0.89.0 changes can affect a
-  prefixd speaker:
+  authentication edit separately. If the speaker is also an EVPN VTEP, 0.90.2
+  and later no longer install Type 5 routes with an ESI: set
+  `overlay_index_mode = "interface_less"` on the senders first. In the speaker's
+  own config, `"esi"` makes the `--check --strict` below fail; change it there
+  too. Three 0.89.0 changes can affect a prefixd speaker:
   - `metric = 0` in `[[fib_tables]]` is refused.
   - On IPv4 sessions with Extended Next Hop, blackholes now carry the speaker's
     IPv4 address as next hop, not `local_ipv6_nexthop`. Check any router policy
