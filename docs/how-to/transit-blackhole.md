@@ -65,7 +65,7 @@ Do this before you need it, once for each provider and address family.
    ```text
    Providers:      transit-a: sent to edge router. Drop not confirmed.
                    transit-b: not selected. The attack can still fill this link.
-                   This address is offline for its users too. Less traffic in your detector does not prove that the attack has ended.
+                   This address can be offline for its users too. Less traffic in your detector does not prove that the attack has ended.
    ```
 
 5. On the edge router, check that the route goes to this provider with the right
@@ -85,6 +85,9 @@ Do this before you need it, once for each provider and address family.
    test after a change at the provider or on the edge router.
 
 ## During an attack
+
+You can do all of this [in the dashboard](#in-the-dashboard) or with the API and
+`prefixdctl`:
 
 1. Find the links that are full. Choose the providers behind them.
 2. Create the blackhole. Put the real address into both address fields, and use the
@@ -115,10 +118,33 @@ Do this before you need it, once for each provider and address family.
    on, [add a provider or set a later end](#change-a-running-blackhole) on the running
    rule; otherwise create a new blackhole after the old one ended.
 
-> This address is offline for its users too. Less traffic in your detector does not prove
-> that the attack has ended: the traffic can be gone before your detector sees it.
+> This address can be offline for its users too. Less traffic in your detector does not
+> prove that the attack has ended: the traffic can be gone before your detector sees it.
+
+### In the dashboard
+
+An Admin opens **Rules → Add by hand → Blackhole an address**.
+
+1. Type the address, tick the providers, and choose when it ends. Nothing is chosen in
+   advance. With no provider ticked, only your own routers get the route.
+2. The next step says what is lost and until when. Type the address again. A provider
+   without a test for this address family has a red warning and needs its own tick.
+3. The page of the rule has the line of each provider, with the
+   [same words as below](#what-each-line-means). The lists show the worst line in short.
+
+**Change** on the page of the rule adds providers or sets a new end. If somebody else
+changed the rule in the meantime, it shows the new state, keeps what you typed and asks
+again. If your role, the configuration or the end of the rule no longer allows the change,
+it says why. If the controller did not confirm that it saved, the dashboard says so and
+has no button to send again: look at the rules for the address and at **Changes** first.
+
+As long as such a blackhole runs, the Overview, the Live view and the wall say that the
+address has a blackhole at transit providers and that the attack can still go on. The attack
+itself can leave the list: your detector may not see it any more.
 
 ## Change a running blackhole
+
+In the dashboard, use [**Change**](#in-the-dashboard) on the page of the rule.
 
 A live rule can be changed without a withdrawal: add one or more providers, set a later
 end, or both. The rule keeps its ID, key, owner, next hop and standard communities. The
