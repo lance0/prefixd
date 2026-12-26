@@ -1000,7 +1000,7 @@ Table output prints the mitigation ID, status, victim, action, `Updated:`,
 response body with `upstreams`, `updated_at` and any `announcement_outcome`.
 A `200` means the change was saved, or that an existing provider and unchanged
 end made a no-op. A `202` means the change was saved but the speaker add is not
-confirmed. The command exits 0 and warns on stderr. Prefixd retries the add
+confirmed. The command exits 0 and warns on stderr. The controller retries the add
 automatically while the rule is live. If it was withdrawn or expired, the
 warning says so and prefixd does not add it again. Neither answer proves
 router delivery.

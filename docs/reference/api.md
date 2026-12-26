@@ -2991,7 +2991,7 @@ lists the sorted untested names for this victim's family.
   local add returns `200` with the new `updated_at` and, for a rule with
   providers, `upstreams` lines. If the save succeeded but the add was not
   confirmed, the answer is `202` with `"announcement_outcome": "unconfirmed"`.
-  Prefixd retries automatically while the rule is live. Check `status` and
+  The controller retries automatically while the rule is live. Check `status` and
   `expires_at`: a safelist withdrawal or expiry before the add also returns
   `202`, but prefixd does not add an ended rule again. Neither answer proves
   delivery.

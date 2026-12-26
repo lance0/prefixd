@@ -159,7 +159,7 @@ prefixdctl mitigations upstreams "$ID" \
   `unban_deferral_cleared` to the audit log.
 - **Answers.** `200` means the change was saved and the speaker accepted the route, or
   nothing changed. `202` with `announcement_outcome: "unconfirmed"` means the change
-  was saved but the speaker add is not confirmed. Prefixd retries automatically
+  was saved but the speaker add is not confirmed; prefixd retries automatically
   while the rule is live. Check `status` and `expires_at`: a withdrawn or expired
   rule will not be added again. Neither answer proves delivery.
 - **Alert.** Ten minutes before the rule ends, `attack.ending` warns once for each
