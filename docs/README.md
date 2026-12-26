@@ -20,6 +20,7 @@ covers the daemon.
 |------------|-----------|
 | Run prefixd and rustbgpd on my machine | [Quickstart](tutorials/quickstart.md) |
 | Mitigate a target by hand and withdraw it | [Manual mitigation and withdrawal](cookbook/manual-mitigation.md) |
+| Undo a rule, pause automation, recover or remove prefixd | [The way back](how-to/way-back.md) |
 | Follow one attack from detector report to review | [Attack walkthrough](cookbook/attack-to-review.md) |
 | Manually divert a host through a configured scrubber | [Scrubber diversion](how-to/scrubber-diversion.md) |
 | Configure scoped IPv4/IPv6 mitigation, automatic defaults and source-only authorization | [VPN FlowSpec](how-to/vpn-flowspec.md) |
@@ -79,6 +80,7 @@ Follow a procedure for a specific task.
 | [Failover, backup and restore](how-to/failover-and-backup.md) | Run a standby, test database recovery and compare restored intent with the speaker. |
 | [Upgrading and rollback](how-to/upgrading.md) | Back up state and apply version-specific upgrade procedures. |
 | [Troubleshooting](how-to/troubleshooting.md) | Diagnose API, mitigation and BGP problems. |
+| [The way back](how-to/way-back.md) | Undo one rule, pause automation, withdraw everything, recover when prefixd is down and remove prefixd. |
 | [Grafana and monitoring](how-to/grafana.md) | Set up dashboards and investigate operational metrics. |
 | [Alerting](how-to/alerting.md) | Send mitigation alerts to chat, paging or a webhook, and test delivery. |
 | [Outgoing attacks](how-to/outgoing-attacks.md) | See which of your own addresses sent attacks, what the list leaves out, and what to pass on to the customer. |

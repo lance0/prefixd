@@ -586,7 +586,9 @@ That recipe covers the router side only; see
 
 ## Take it out again
 
-Keep this order. Do not start by stopping prefixd.
+Keep this order. Do not start by stopping prefixd. For pausing automation, bulk
+withdrawal, emergency recovery or removing provider blackholes and scrubber
+diversions, see [The way back](way-back.md).
 
 1. Stop your detector from sending events.
 2. Withdraw every active rule:
