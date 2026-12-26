@@ -1732,6 +1732,9 @@ error: 422 Unprocessable Entity: reload failed: playbooks.yaml is invalid: <load
 prefixdctl migrations
 ```
 
+If the database has no `schema_migrations` table, the command exits 1, writes
+the error to stderr and leaves stdout empty, including with `-f json`.
+
 ### Roll back a database
 
 `prefixdctl rollback` prepares a restored copy of the final 0.29.1 (schema 027)

@@ -787,6 +787,10 @@ class CheckPolicyTests(ManifestFixture):
             hop["not_shown"] = {"second": "Only affects standalone installs."}
         result = self.check("1.1.0", policy)
         self.assertEqual(result.returncode, 0, result.stderr)
+        path = hops[0]["guide"]
+        hops[0]["guide"] = "docs/how-to/upgrading.md#first"
+        self.assert_refused(self.check("1.1.0", policy), "does not name v")
+        hops[0]["guide"] = path
         first = hops[0]["points"][0]
         first["note"] = "old-hash"
         self.assert_refused(self.check("1.1.0", policy), "unknown field note")
