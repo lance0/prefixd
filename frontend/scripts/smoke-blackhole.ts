@@ -113,14 +113,24 @@ try {
   assert.equal(between.upstreams.find(({ name }) => name === "transit-a")?.selected, false, "a refused change must not be sent again by itself")
   assert.equal(await change.getByLabel("Reason").inputValue(), "still full")
   await change.getByRole("button", { name: "Continue" }).click()
-  await change.getByRole("button", { name: "Save change" }).click()
+  let changes = 0
+  phone.on("request", (request) => { if (request.method() === "POST" && request.url().endsWith("/upstreams")) changes++ })
+  // Both clicks of a double click before the button can show that it is disabled.
+  await change.getByRole("button", { name: "Save change" }).evaluate((button: HTMLButtonElement) => { button.click(); button.click() })
   await change.waitFor({ state: "hidden" })
+  assert.equal(changes, 1, "a double click must send one request")
   const saved = await read(phone, id)
   assert.deepEqual(saved.upstreams.map(({ name, selected }) => [name, selected]), [["transit-a", true], ["transit-b", true]])
   assert(Date.parse(saved.expires_at) > Date.parse(between.expires_at), "the end is later")
 
   await page.goto(`${origin}/mitigations`)
   await page.getByText("2 providers: unknown").filter({ visible: true }).waitFor()
+
+  // The attack can go on where the detector does not see it.
+  for (const path of ["/", "/?view=live", "/?view=live&wall=1"]) {
+    await page.goto(`${origin}${path}`)
+    await page.getByText(`${ADDRESS} is offline at transit providers. The attack can still go on.`).waitFor()
+  }
 
   const over = await page.request.post(`${api}/mitigations/${id}/withdraw`, { data: { reason: "browser check over" } })
   assert.equal(over.status(), 200)

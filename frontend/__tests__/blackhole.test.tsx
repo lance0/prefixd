@@ -49,6 +49,7 @@ beforeEach(() => {
     disconnect = vi.fn()
   })
   controller.route("GET", "/v1/config/inventory", () => json({ customers: [], total_customers: 0, total_services: 0, total_assets: 0, loaded_at: createdAt }))
+  controller.route("GET", "/v1/config/settings", () => json({ settings: { pop: "test-pop", mode: "enforced", blackhole: { enabled: true, leased: false, max_ttl_seconds: 3600, upstreams: [] } }, loaded_at: createdAt }))
   controller.route("GET", "/v1/mitigations", () => json({ mitigations: [blackhole], count: 1, next_cursor: null, has_more: false }))
   controller.route("GET", `/v1/mitigations/${blackhole.mitigation_id}`, () => json(blackhole))
 })

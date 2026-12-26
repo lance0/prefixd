@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, type FormEvent } from "react"
+import { useRef, useState, type FormEvent } from "react"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
@@ -12,7 +12,7 @@ import { usePermissions } from "@/hooks/use-permissions"
 import { ApiError, apiErrorMessage, apiErrorRefused, changeUpstreams, getMitigation, readBlackholeSettings, requestOutcomeUnknown, type Mitigation } from "@/lib/api"
 import { controllerNow } from "@/lib/controller-clock"
 import { Field, Submitting } from "./form-parts"
-import { Consequence, EndChoice, EndTime, listWords, minuteWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, untestedOf, UntestedProviders, type End } from "./provider-form"
+import { Consequence, END_GONE, EndChoice, EndTime, goneOf, goneWords, listWords, minuteWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, untestedOf, UntestedProviders, type End } from "./provider-form"
 
 const EMPTY = { added: [] as string[], end: null as End, minutes: "", reason: "" }
 
@@ -33,13 +33,19 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [isUnknown, setIsUnknown] = useState(false)
+  // A second click comes before the first one is drawn.
+  const inFlight = useRef(false)
   const shown = rule ?? mitigation
   // As far as the clock moves here, an end is not offered that the controller refuses.
   const left = useEverySecond((now) => Math.max(0, Math.ceil((Date.parse(shown.expires_at) - now) / 1000)))
 
-  const canChange = isAdmin && mitigation.action_type === "blackhole" && isLive(mitigation, 0)
-    && config?.settings.mode === "enforced" && mitigation.origin_mode === "enforced" && config.settings.pop === mitigation.pop
+  // Of both, because the page can know of the end before this form does.
+  const hasEnded = useEverySecond((now) => (isLive(mitigation, now) && isLive(shown, now) ? "no" : "yes")) === "yes"
+
+  const isAllowed = config?.settings.mode === "enforced" && mitigation.origin_mode === "enforced" && config.settings.pop === mitigation.pop
     && settings?.enabled === true && settings.leased && (providers.length > 0 || (mitigation.upstreams?.length ?? 0) > 0)
+
+  const canChange = isAdmin && mitigation.action_type === "blackhole" && !hasEnded && isAllowed
 
   if (!canChange && !rule) return null
 
@@ -53,9 +59,16 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
   const seconds = isFirst && form.end === 0 ? null : secondsOf(form.end, form.minutes, over, most)
   const isEarlier = isFirst && seconds !== null && seconds < left
   const needsAnswer = untestedOf(added, providers, shown.victim_ip)
-  const isReady = seconds !== null && needsAnswer.every((name) => untested.includes(name))
+
+  // Any of it can change while the form is open.
+  const blocked = !isAdmin ? "Only an Admin can change a blackhole."
+    : hasEnded ? "The rule has ended."
+    : !isAllowed ? "The configuration does not allow this change any more."
+    : goneWords(goneOf(added, providers)) ?? (isConfirming && seconds === null ? END_GONE : null)
+
+  const refusal = [error, blocked].filter(Boolean).join(" ")
+  const isReady = blocked === null && seconds !== null && needsAnswer.every((name) => untested.includes(name))
   const end = formatTick(shown.expires_at)
-  const isOver = rule !== null && !isLive(rule, 0)
 
   const change = (values: Partial<typeof EMPTY>) => setForm({ ...form, ...values })
 
@@ -75,12 +88,16 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
   const handleContinue = (event: FormEvent) => {
     event.preventDefault()
 
+    if (blocked) return
+
     if (form.reason.trim() === "") return setError("Enter a reason.")
 
     if (seconds === null) return setError("Choose when it ends.")
 
     if (seconds === 0 && added.length === 0) return setError("Nothing changes. Choose a provider or a later end.")
     goTo("confirm")
+    // The operator decides on what the configuration says now.
+    void readSettings()
   }
 
   /** The rule is another one than the operator saw. What was typed stays, and nothing is sent until they decide again. */
@@ -90,7 +107,7 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
     try {
       const fresh = await getMitigation(shown.mitigation_id, "no-store")
 
-      note = !isLive(fresh, controllerNow()) ? "The rule has ended. Nothing was changed."
+      note = !isLive(fresh, controllerNow()) ? "Nothing was changed."
         : fresh.updated_at !== shown.updated_at ? "The rule was changed since you opened this. Nothing of yours was saved. This is how it is now: check it and continue."
         : `Nothing was changed. ${apiErrorMessage(refusal)}`
       setRule(fresh)
@@ -105,7 +122,8 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
 
-    if (!isReady || isSubmitting || isUnknown) return
+    if (!isReady || inFlight.current || isUnknown || !isLive(shown, controllerNow())) return
+    inFlight.current = true
     setIsSubmitting(true)
     setError(null)
 
@@ -144,12 +162,14 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
         }
       }
     } finally {
+      inFlight.current = false
       setIsSubmitting(false)
     }
   }
 
   const address = <span className="font-mono">{shown.victim_ip}</span>
   const until = seconds ? <><EndTime seconds={seconds} /> ({minuteWords(seconds)})</> : end
+  const earlier = <>It ends at <EndTime seconds={seconds ?? 0} /> instead of {end}. With a provider a blackhole lasts at most 1 hour.</>
 
   return (
     <Dialog
@@ -185,14 +205,14 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
               keep={isFirst ? undefined : `Keep ${end}`}
               help={isEarlier ? undefined : "Counted from now, at most 1 hour with a provider."}
             />
-            {isEarlier ? <p role="status" className="text-pretty text-warning">It then ends at <EndTime seconds={seconds} /> and not at {end}. With a provider a blackhole lasts at most 1 hour.</p> : null}
+            {isEarlier ? <p role="status" className="text-pretty text-warning">{earlier}</p> : null}
             <Field id="cb-reason" label="Reason">
               <Input id="cb-reason" required value={form.reason} onChange={(e) => change({ reason: e.target.value })} />
             </Field>
-            {error ? <Refusal>{error}</Refusal> : null}
+            {refusal ? <Refusal>{refusal}</Refusal> : null}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => show(null)}>Cancel</Button>
-              <Button type="submit" disabled={isOver}>Continue</Button>
+              <Button type="submit" disabled={blocked !== null}>Continue</Button>
             </DialogFooter>
           </form>
         ) : (
@@ -201,18 +221,18 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
               <DialogTitle>Change the blackhole of <span className="font-mono wrap-anywhere">{shown.victim_ip}</span>?</DialogTitle>
               <DialogDescription className="sr-only">Read what it does, then save it.</DialogDescription>
             </DialogHeader>
-            <Consequence>
+            {seconds === null ? null : <Consequence>
               <p className="font-medium">
                 {all.length > 0
                   ? <>{address} will be unreachable from everywhere for traffic through {listWords(all)}, until {until}.</>
                   : <>Your own routers are asked to drop all traffic to {address}, until {until}.</>}
               </p>
-              {isEarlier ? <p className="font-medium text-warning">That is earlier than now: it would end at {end}.</p> : null}
+              {isEarlier ? <p className="font-medium text-warning">{earlier}</p> : null}
               <p>Good traffic is lost too.</p>
               <p className="text-muted-foreground">prefixd sends the route to your edge routers. It cannot see whether a provider drops anything.</p>
-            </Consequence>
-            {isUnknown ? <OutcomeUnknown address={shown.victim_ip} onLeave={() => show(null)} /> : <UntestedProviders names={needsAnswer} address={shown.victim_ip} confirmed={untested} onChange={setUntested} />}
-            {error ? <Refusal>{error}</Refusal> : null}
+            </Consequence>}
+            {isUnknown ? <OutcomeUnknown address={shown.victim_ip} onLeave={() => show(null)} /> : <UntestedProviders names={blocked ? [] : needsAnswer} address={shown.victim_ip} confirmed={untested} onChange={setUntested} />}
+            {refusal && !isUnknown ? <Refusal>{refusal}</Refusal> : null}
             <DialogFooter>
               {isUnknown ? <Button type="button" variant="outline" onClick={() => show(null)}>Close</Button> : (
                 <>

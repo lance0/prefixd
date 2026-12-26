@@ -186,7 +186,7 @@ export function WithdrawnRule({ rule }: { rule: Mitigation }) {
           ? `The attack was last reported ${durationWords(now - Date.parse(report.ingested_at))} ago${size ? ` at ${size}` : ""}, so expect that traffic again.`
           : "If the attack goes on, expect that traffic again."}
       </p>
-      {rule.upstreams ? <p>prefixd confirms the withdrawal only at its own speaker. An edge router or a provider can keep the route longer, so test the address itself.</p> : null}
+      {rule.upstreams && rule.origin_mode !== "dry-run" ? <p>prefixd confirms the withdrawal only at its own speaker. An edge router or a provider can keep the route longer, so test the address itself.</p> : null}
       {rule.vpn_scope ? <p className="wrap-anywhere">{formatRoutingScope(rule.vpn_scope)}</p> : null}
       <p>
         The rule may still be active on the router until the deletion is confirmed. Router convergence and traffic filtering are not verified here.

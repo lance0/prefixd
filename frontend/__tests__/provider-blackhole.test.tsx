@@ -6,7 +6,8 @@ import { BlackholeDialog } from "@/components/dashboard/blackhole-dialog"
 import { RulesView } from "@/components/dashboard/rules-view"
 import { WithdrawnRule } from "@/components/dashboard/withdraw-confirm-dialog"
 import type { Mitigation, UpstreamLine } from "@/lib/api"
-import { json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
+import { recordControllerTime } from "@/lib/controller-clock"
+import { deferred, failure, json, operatorResponse, renderApp, settle, signIn, useFakeController } from "./support/fake-controller"
 
 const controller = useFakeController()
 
@@ -48,6 +49,12 @@ function hold(row: Mitigation, inList: Mitigation = row) {
 
 const bodies = (path: string) => controller.calls("POST", path).map(({ body }) => JSON.parse(body ?? ""))
 const click = (role: "button" | "checkbox" | "radio", name: string | RegExp) => fireEvent.click(screen.getByRole(role, { name }))
+/** Both before the button can show that it is disabled. */
+const clickTwice = async (name: string) => {
+  const button = screen.getByRole("button", { name })
+  act(() => { button.click(); button.click() })
+  await settle()
+}
 const type = (label: RegExp, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } })
 
 beforeEach(() => {
@@ -69,6 +76,8 @@ describe("a blackhole at transit providers", () => {
     click("radio", "30 minutes")
     type(/^Reason/, "attack")
     click("button", "Continue")
+    // The settings are read again here.
+    await settle()
 
     return view
   }
@@ -158,15 +167,81 @@ describe("a blackhole at transit providers", () => {
     await settle()
     expect(controller.calls("POST", CREATE)).toHaveLength(1)
   })
+
+  it("sends one request for a double click", async () => {
+    controller.route("POST", CREATE, () => deferred<Response>().promise)
+    await describeIt()
+    click("checkbox", "Use transit-b without a test")
+    type(/to confirm/, HOST)
+    await clickTwice("Blackhole it")
+    expect(controller.calls("POST", CREATE)).toHaveLength(1)
+  })
+
+  it.each([
+    ["blackholes are off", { enabled: false }, "Blackholes are off in the configuration now."],
+    ["a chosen provider is gone", { upstreams: PROVIDERS.slice(1) }, "transit-a is not in the configuration any more. Choose again without it."],
+    ["the chosen end is too late", { max_ttl_seconds: 600 }, "The chosen end is not possible any more. Go back and choose again."],
+  ])("says why it cannot be sent when %s in the meantime", async (_, change, reason) => {
+    const { mutate } = await describeIt()
+    click("checkbox", "Use transit-b without a test")
+    type(/to confirm/, HOST)
+    configure({ enabled: true, leased: true, max_ttl_seconds: 7200, upstreams: PROVIDERS, ...change })
+    await act(async () => { await mutate()("config-settings") })
+    expect(await screen.findByRole("alert")).toHaveTextContent(reason)
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("(0 minutes)")
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Blackhole it" })).toBeDisabled()
+    fireEvent.submit(screen.getByLabelText(/to confirm/).closest("form")!)
+    await settle()
+    expect(controller.calls("POST", CREATE)).toHaveLength(0)
+  })
+
+  it("reads the configuration again before the operator confirms", async () => {
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await screen.findByRole("group", { name: "Transit providers" })
+    configure({ enabled: true, leased: true, max_ttl_seconds: 7200, upstreams: PROVIDERS.slice(1) })
+    type(/^Address/, HOST)
+    click("checkbox", /^transit-a/)
+    click("radio", "30 minutes")
+    type(/^Reason/, "attack")
+    click("button", "Continue")
+    expect(await screen.findByRole("alert")).toHaveTextContent("transit-a is not in the configuration any more.")
+  })
+
+  it("lets the operator take out a provider that is gone", async () => {
+    const { mutate } = await describeIt()
+    configure({ enabled: true, leased: true, max_ttl_seconds: 7200, upstreams: [] })
+    await act(async () => { await mutate()("config-settings") })
+    click("button", "Back")
+    expect(screen.getByRole("button", { name: "Continue" })).toBeDisabled()
+    click("checkbox", "transit-a is not in the configuration any more")
+    click("checkbox", "transit-b is not in the configuration any more")
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "Continue" })).toBeEnabled()
+  })
+
+  it("still reaches the own routers when the settings cannot be read, and says what is missing", async () => {
+    controller.route("GET", "/v1/config/settings", () => failure(500))
+    controller.route("POST", CREATE, () => json(rule(), 201))
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    expect(await screen.findByText(/^The settings could not be read, so transit providers cannot be shown\./)).toBeInTheDocument()
+    type(/^Address/, HOST)
+    click("radio", "10 minutes")
+    type(/^Reason/, "attack")
+    click("button", "Continue")
+    type(/to confirm/, HOST)
+    click("button", "Blackhole it")
+    await waitFor(() => expect(bodies(CREATE)).toEqual([{ action: "blackhole", victim_ip: HOST, confirm_victim_ip: HOST, reason: "attack", ttl_seconds: 600 }]))
+  })
 })
 
 async function openRule(role: "admin" | "operator" = "admin") {
   signIn(controller, "credentials", operatorResponse(role))
-  await act(async () => {
-    renderApp(<Suspense fallback={null}><MitigationDetailPage params={Promise.resolve({ id: ID })} /></Suspense>, { url: `/mitigations/${ID}` })
-  })
+  const view = await act(async () => renderApp(<Suspense fallback={null}><MitigationDetailPage params={Promise.resolve({ id: ID })} /></Suspense>, { url: `/mitigations/${ID}` }))
   await screen.findByRole("button", { name: "Withdraw" })
   await settle()
+
+  return view
 }
 
 describe("a change of a live blackhole", () => {
@@ -193,10 +268,10 @@ describe("a change of a live blackhole", () => {
     // The first provider needs an end of its own.
     expect(screen.queryByRole("radio", { name: /^Keep/ })).not.toBeInTheDocument()
     click("radio", "10 minutes")
-    expect(within(screen.getByRole("dialog")).getByRole("status")).toHaveTextContent(/^It then ends at \d\d:\d\d UTC and not at \d\d:\d\d\. With a provider a blackhole lasts at most 1 hour\.$/)
+    expect(within(screen.getByRole("dialog")).getByRole("status")).toHaveTextContent(/^It ends at \d\d:\d\d UTC instead of \d\d:\d\d\. With a provider a blackhole lasts at most 1 hour\.$/)
     type(/^Reason/, "transit is full")
     click("button", "Continue")
-    expect(screen.getByRole("dialog")).toHaveTextContent("That is earlier than now")
+    expect(screen.getByRole("dialog")).toHaveTextContent(/It ends at \d\d:\d\d UTC instead of \d\d:\d\d\./)
     click("button", "Save change")
     await waitFor(() => expect(bodies(CHANGE)).toEqual([{ upstreams: ["transit-a"], ttl_seconds: 600, expected_updated_at: "2026-12-26T00:00:00.000001Z", reason: "transit is full" }]))
     expect(await screen.findAllByText("The blackhole was changed")).not.toHaveLength(0)
@@ -262,6 +337,70 @@ describe("a change of a live blackhole", () => {
   })
 })
 
+describe("a change that is not possible any more", () => {
+  /** At the button that saves, with a provider and an hour. */
+  const confirmChange = async () => {
+    const view = await openRule()
+    fireEvent.click(await screen.findByRole("button", { name: "Change" }))
+    await screen.findByRole("dialog", { name: "Change the blackhole" })
+    click("checkbox", /^transit-a/)
+    click("radio", "1 hour")
+    type(/^Reason/, "transit is full")
+    click("button", "Continue")
+    // The settings are read again here.
+    await settle()
+
+    return view
+  }
+
+  it("is one request for a double click", async () => {
+    controller.route("POST", CHANGE, () => deferred<Response>().promise)
+    await confirmChange()
+    await clickTwice("Save change")
+    expect(controller.calls("POST", CHANGE)).toHaveLength(1)
+  })
+
+  const on = { enabled: true, leased: true, max_ttl_seconds: 7200, upstreams: PROVIDERS }
+
+  it.each<[string, () => void, string]>([
+    ["the role", () => signIn(controller, "credentials", operatorResponse("operator")), "Only an Admin can change a blackhole."],
+    ["the configuration", () => configure({ ...on, enabled: false, leased: false, upstreams: [] }), "The configuration does not allow this change any more."],
+    ["the list of providers", () => configure({ ...on, upstreams: PROVIDERS.slice(1) }), "transit-a is not in the configuration any more. Choose again without it."],
+    ["the longest time", () => configure({ ...on, max_ttl_seconds: 600 }), "The chosen end is not possible any more. Go back and choose again."],
+    ["the rule", () => hold(rule({ status: "withdrawn", withdrawn_at: ago(1) })), "The rule has ended."],
+    ["the clock of the controller", () => recordControllerTime(ago(-1300), performance.now()), "The rule has ended."],
+  ])("says so when %s changed", async (_, change, reason) => {
+    const { mutate } = await confirmChange()
+    change()
+    fireEvent(window, new Event("focus"))
+    await act(async () => { await mutate()(() => true) })
+    expect(await screen.findByText(reason, undefined, { timeout: 3000 })).toBeInTheDocument()
+    expect(screen.getByRole("dialog")).not.toHaveTextContent("(0 minutes)")
+    expect(screen.getByRole("button", { name: "Save change" })).toBeDisabled()
+    fireEvent.submit(screen.getByRole("dialog").querySelector("form")!)
+    await settle()
+    expect(controller.calls("POST", CHANGE)).toHaveLength(0)
+  })
+
+  it("reads the configuration again before the operator confirms", async () => {
+    await openRule()
+    fireEvent.click(await screen.findByRole("button", { name: "Change" }))
+    await screen.findByRole("dialog", { name: "Change the blackhole" })
+    configure({ ...on, upstreams: PROVIDERS.slice(1) })
+    click("checkbox", /^transit-a/)
+    click("radio", "1 hour")
+    type(/^Reason/, "transit is full")
+    click("button", "Continue")
+    expect(await screen.findByRole("alert")).toHaveTextContent("transit-a is not in the configuration any more.")
+  })
+
+  it("is not offered after the end of the rule, whatever its status says", async () => {
+    hold(rule({ expires_at: ago(5) }))
+    await openRule()
+    expect(screen.queryByRole("button", { name: "Change" })).not.toBeInTheDocument()
+  })
+})
+
 describe("the state of the transit providers", () => {
   it("names each with its reason, and never says that one of them drops anything", async () => {
     hold(rule({ upstreams: LINES }))
@@ -288,6 +427,41 @@ describe("the state of the transit providers", () => {
     expect(section).toHaveTextContent("prefixd confirms a withdrawal only at its own speaker.")
     expect(section).not.toHaveTextContent(/Sent|Unknown/)
     expect(screen.queryByRole("button", { name: "Change" })).not.toBeInTheDocument()
+  })
+
+  it("is unknown when it could not be read again", async () => {
+    hold(rule({ upstreams: LINES }))
+    const { mutate } = await openRule()
+    controller.route("GET", DETAIL, () => failure(500))
+    await act(async () => { await mutate()(["mitigation", ID]) })
+    const section = screen.getByRole("region", { name: "Transit providers" })
+    await waitFor(() => expect(section).toHaveTextContent("Could not be read now"))
+    expect(within(section).getAllByRole("listitem").map((line) => line.textContent)).toEqual(["transit-a Unknown", "transit-b Unknown", "transit-c Unknown", "transit-d Not selectedThe attack can still fill this link."])
+    expect(section.querySelector("[data-tone='ok']")).toBeNull()
+  })
+
+  it("is unknown when the controller sends none", async () => {
+    hold(rule({ upstreams: [{ name: "transit-a", selected: true }] }))
+    await openRule()
+    expect(screen.getByRole("region", { name: "Transit providers" })).toHaveTextContent("transit-a Unknown")
+  })
+
+  it("says for a dry run that nothing was sent", async () => {
+    hold(rule({ origin_mode: "dry-run", upstreams: [{ name: "transit-a", selected: true }, { name: "transit-b", selected: false }] }))
+    await openRule()
+    const section = screen.getByRole("region", { name: "Transit providers" })
+    expect(within(section).getAllByRole("listitem").map((line) => line.textContent)).toEqual(["transit-a Not sent", "transit-b Not selected"])
+    expect(section).toHaveTextContent("nothing was sent to a provider")
+    expect(section).not.toHaveTextContent("This address is offline")
+  })
+
+  it("is being checked until the first answer is there", async () => {
+    hold(rule({ upstreams: [{ name: "transit-a", selected: true }] }))
+    controller.route("GET", DETAIL, () => deferred<Response>().promise)
+    signIn(controller, "credentials", operatorResponse("operator"))
+    renderApp(<RulesView />, { url: `/mitigations?id=${ID}` })
+    expect(await screen.findByRole("region", { name: "Transit providers" })).toHaveTextContent("transit-a Checking")
+    expect(screen.getAllByText(/^transit-a:/)[0]).toHaveTextContent("transit-a: checking")
   })
 
   it("stands shortly in the list, the worst one first", async () => {

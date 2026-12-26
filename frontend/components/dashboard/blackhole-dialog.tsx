@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, type FormEvent } from "react"
+import { useRef, useState, type FormEvent } from "react"
 import { useRouter } from "next/navigation"
 import { toast } from "@/components/ui/toast"
 import {
@@ -17,7 +17,7 @@ import { useConfigSettings } from "@/hooks/use-api"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { ApiError, apiErrorMessage, createBlackhole, readBlackholeSettings, requestOutcomeUnknown } from "@/lib/api"
 import { Field, Submitting } from "./form-parts"
-import { Consequence, EndChoice, EndTime, listWords, minuteWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, untestedOf, UntestedProviders, type End } from "./provider-form"
+import { Consequence, END_GONE, EndChoice, EndTime, goneOf, goneWords, listWords, minuteWords, OutcomeUnknown, PROVIDER_MAX_SECONDS, ProviderChoice, Refusal, secondsOf, untestedOf, UntestedProviders, type End } from "./provider-form"
 
 interface BlackholeDialogProps {
   open: boolean
@@ -33,7 +33,7 @@ const EMPTY = { victim: "", providers: [] as string[], end: null as End, minutes
  */
 export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
   const router = useRouter()
-  const { data: config, mutate: readSettings } = useConfigSettings()
+  const { data: config, error: settingsError, mutate: readSettings } = useConfigSettings()
   const settings = readBlackholeSettings(config?.settings)
   const providers = settings?.upstreams ?? []
   const [form, setForm] = useState(EMPTY)
@@ -43,6 +43,8 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [isUnknown, setIsUnknown] = useState(false)
+  // A second click comes before the first one is drawn.
+  const inFlight = useRef(false)
 
   const victim = form.victim.trim()
   const isSent = form.providers.length > 0
@@ -51,7 +53,14 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
   const needsAnswer = untestedOf(form.providers, providers, victim)
   const confirmed = typed === victim
   const mismatch = typed !== "" && !confirmed
-  const isReady = confirmed && seconds !== null && needsAnswer.every((name) => untested.includes(name))
+
+  // The configuration can change while the form is open.
+  const blocked = settings?.enabled === false
+    ? "Blackholes are off in the configuration now."
+    : goneWords(goneOf(form.providers, providers)) ?? (isConfirming && seconds === null ? END_GONE : null)
+
+  const refusal = [error, blocked].filter(Boolean).join(" ")
+  const isReady = blocked === null && confirmed && seconds !== null && needsAnswer.every((name) => untested.includes(name))
 
   const change = (values: Partial<typeof EMPTY>) => setForm({ ...form, ...values })
 
@@ -76,16 +85,21 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
   const handleContinue = (event: FormEvent) => {
     event.preventDefault()
 
+    if (blocked) return
+
     if (victim === "" || form.reason.trim() === "") return setError("Enter the address and a reason.")
 
     if (seconds === null) return setError("Choose when it ends.")
     goTo("confirm")
+    // The operator decides on what the configuration says now.
+    void readSettings()
   }
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault()
 
-    if (!isReady || isSubmitting || isUnknown) return
+    if (!isReady || inFlight.current || isUnknown) return
+    inFlight.current = true
     setIsSubmitting(true)
     setError(null)
 
@@ -120,6 +134,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
         void readSettings()
       }
     } finally {
+      inFlight.current = false
       setIsSubmitting(false)
     }
   }
@@ -149,7 +164,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
             <Field id="bh-ip" label="Address">
               <Input id="bh-ip" required placeholder="203.0.113.10" value={form.victim} onChange={(e) => change({ victim: e.target.value })} className="font-mono" spellCheck={false} autoComplete="off" autoCapitalize="off" />
             </Field>
-            {providers.length > 0 ? (
+            {providers.length > 0 || isSent ? (
               <ProviderChoice
                 providers={providers}
                 value={form.providers}
@@ -157,15 +172,17 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
                 address={victim}
                 help={isSent ? "Your own routers get it too." : "With none, only your own routers drop it, and your links to the providers stay full."}
               />
+            ) : settingsError && !config ? (
+              <p role="status" className="text-pretty text-warning">The settings could not be read, so transit providers cannot be shown. This form reaches only your own routers.</p>
             ) : null}
             <EndChoice legend="Ends in" value={form.end} minutes={form.minutes} onChange={(end, minutes) => change({ end, minutes })} most={most} help={isSent ? "At most 1 hour with a provider. You can move the end later." : undefined} />
             <Field id="bh-reason" label="Reason">
               <Input id="bh-reason" required placeholder="For example: the attack fills transit" value={form.reason} onChange={(e) => change({ reason: e.target.value })} />
             </Field>
-            {error ? <Refusal>{error}</Refusal> : null}
+            {refusal ? <Refusal>{refusal}</Refusal> : null}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={close}>Cancel</Button>
-              <Button type="submit">Continue</Button>
+              <Button type="submit" disabled={blocked !== null}>Continue</Button>
             </DialogFooter>
           </form>
         ) : (
@@ -174,18 +191,18 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
               <DialogTitle>Blackhole <span className="font-mono wrap-anywhere">{victim}</span>?</DialogTitle>
               <DialogDescription className="sr-only">Read what it does, then type the address again.</DialogDescription>
             </DialogHeader>
-            <Consequence>
+            {seconds === null ? null : <Consequence>
               <p className="font-medium">
                 {isSent
-                  ? <>{address} will be unreachable from everywhere for traffic through {listWords(form.providers)}, until <EndTime seconds={seconds ?? 0} /> ({minuteWords(seconds ?? 0)}).</>
-                  : <>Your own routers are asked to drop all traffic to {address}, until <EndTime seconds={seconds ?? 0} /> ({minuteWords(seconds ?? 0)}).</>}
+                  ? <>{address} will be unreachable from everywhere for traffic through {listWords(form.providers)}, until <EndTime seconds={seconds} /> ({minuteWords(seconds)}).</>
+                  : <>Your own routers are asked to drop all traffic to {address}, until <EndTime seconds={seconds} /> ({minuteWords(seconds)}).</>}
               </p>
               <p>Good traffic is lost too.{isSent ? " Your own routers get the route as well." : ""}</p>
               <p className="text-muted-foreground">{isSent ? "prefixd sends the route to your edge routers. It cannot see whether a provider drops anything." : "prefixd cannot see whether a router drops anything."}</p>
-            </Consequence>
+            </Consequence>}
             {isUnknown ? <OutcomeUnknown address={victim} onLeave={close} /> : (
               <>
-                <UntestedProviders names={needsAnswer} address={victim} confirmed={untested} onChange={setUntested} />
+                <UntestedProviders names={blocked ? [] : needsAnswer} address={victim} confirmed={untested} onChange={setUntested} />
                 <Field
                   id="bh-confirm"
                   label="Type the address again to confirm"
@@ -206,7 +223,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
                 </Field>
               </>
             )}
-            {error ? <Refusal>{error}</Refusal> : null}
+            {refusal && !isUnknown ? <Refusal>{refusal}</Refusal> : null}
             <DialogFooter>
               {isUnknown ? <Button type="button" variant="outline" onClick={close}>Close</Button> : (
                 <>

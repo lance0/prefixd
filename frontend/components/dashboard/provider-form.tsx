@@ -27,6 +27,14 @@ const isTested = (provider: TransitProvider | undefined, address: string) => (fa
 /** Those of `names` that need a confirmation of their own. One that is not in the settings any more has no known test either. */
 export const untestedOf = (names: string[], providers: TransitProvider[], address: string) => names.filter((name) => !isTested(providers.find((provider) => provider.name === name), address))
 
+/** Those of `names` that the configuration does not have any more. */
+export const goneOf = (names: string[], providers: TransitProvider[]) => names.filter((name) => !providers.some((provider) => provider.name === name))
+
+/** Why those cannot be used, or null. */
+export const goneWords = (gone: string[]) => (gone.length === 0 ? null : `${listWords(gone)} ${gone.length === 1 ? "is" : "are"} not in the configuration any more. Choose again without ${gone.length === 1 ? "it" : "them"}.`)
+
+export const END_GONE = "The chosen end is not possible any more. Go back and choose again."
+
 /** "transit-a, transit-b and transit-c" */
 export const listWords = (names: string[]) => (names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`)
 
@@ -63,7 +71,9 @@ interface ProviderChoiceProps {
 
 export function ProviderChoice({ providers, fixed = [], value, onChange, address, help }: ProviderChoiceProps) {
   const id = useId()
-  const names = [...fixed, ...providers.map(({ name }) => name).filter((name) => !fixed.includes(name))]
+  const gone = goneOf(value, providers)
+  // One that is chosen and gone stays, so that it can be taken out.
+  const names = [...new Set([...fixed, ...providers.map(({ name }) => name), ...gone])]
 
   return (
     <fieldset aria-describedby={`${id}-help`} className="grid min-w-0 gap-2.5">
@@ -74,7 +84,7 @@ export function ProviderChoice({ providers, fixed = [], value, onChange, address
         return (
           <Tick key={name} checked={isFixed || value.includes(name)} disabled={isFixed} onChange={(checked) => onChange(checked ? [...value, name] : value.filter((other) => other !== name))}>
             <span className="font-mono text-[0.8125rem]">{name}</span>{" "}
-            {isFixed || (address && untestedOf([name], providers, address).length > 0) ? <span className="text-muted-foreground">{isFixed ? "is on the rule" : `was never tested with ${familyOf(address)}`}</span> : null}
+            {isFixed || gone.includes(name) || (address && untestedOf([name], providers, address).length > 0) ? <span className="text-muted-foreground">{isFixed ? "is on the rule" : gone.includes(name) ? "is not in the configuration any more" : `was never tested with ${familyOf(address)}`}</span> : null}
           </Tick>
         )
       })}
@@ -162,8 +172,15 @@ export function UntestedProviders({ names, address, confirmed, onChange }: { nam
   ))
 }
 
+/** A button that can no longer be used loses the focus, and a keyboard would be outside of the dialog. */
 export function Refusal({ children }: { children: ReactNode }) {
-  return <div role="alert" className="rounded-lg bg-destructive/10 p-3 text-pretty wrap-anywhere text-destructive">{children}</div>
+  const box = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (document.activeElement === document.body || document.activeElement?.matches(":disabled")) box.current?.focus()
+  }, [])
+
+  return <div ref={box} role="alert" tabIndex={-1} className="outline-none rounded-lg bg-destructive/10 p-3 text-pretty wrap-anywhere text-destructive">{children}</div>
 }
 
 /** Nobody knows whether it was saved, so it must not be sent a second time from here. */
