@@ -136,8 +136,10 @@ is killed while the new version fails again and again, the last sentence of
 That is 160 s + `lease_seconds` + 2`C` + 3`M`; `C` and `M` count as at least 5 seconds. With
 leased rules active, a plan that ends after the latest time is refused, so if 2`C` + 3`M` is
 over 80 s with any `lease_seconds`; the message names both times. A minute less would leave
-only 20 s. A step that takes longer than allowed is stopped. Without leased rules there is no
-latest time. Rules without a lease stay until a controller withdraws them.
+only 20 s. These are planning allowances, not the sum of all subprocess timeouts.
+Slow Docker calls, a database restart or a slow return can exhaust the hold before
+a controller is ready. Without leased rules there is no latest time. Rules without
+a lease stay until a controller withdraws them.
 
 - **The speaker says what is true.** The command prints only an end time that it has just
   read from the speaker. A missing answer is an error, not "no rules".
@@ -164,10 +166,11 @@ latest time. Rules without a lease stay until a controller withdraws them.
   `lease_seconds` left, never less. The helper repairs the shorter hold.
   When it is ready, the controller renews to its own `lease_seconds`. From then on,
   [ADR 003](003-fail-open-ttl.md#amendment-the-lease-is-bounded-by-leased-ttls) and
-  [ADR 036](036-unban-hold.md#5-bounds) limit the lease as before. One exception: if all
-  leased rules are past their own end by then, it sends no renewal, also none that would
-  shorten the hold, and its first reconciliation removes them. If it dies before that, they
-  stay until the hold ends.
+  [ADR 036](036-unban-hold.md#5-bounds) limit the lease as before. If all leased
+  rules have expired at startup, the startup snapshot alone permits no renewal.
+  Reconciliation reads active rows before removing expired rules. That read can
+  grant the runtime margin and a renewal after readiness can shorten the hold
+  to the configured lease. An empty read alone cannot lift the startup stop.
 - If a withdrawal or diversion appeared during the stop, or the renewal fails, the old
   version starts again.
 
@@ -183,7 +186,12 @@ input or sending ready before the copy completes is an error. After `copied`, th
 finishes `release` before processing the next line. Ready or EOF stops the watch; other
 input fails it. The fence expires at the boot deadline. Without leased rules the helper
 allows at most 10 minutes overall. In both modes it allows at most 10 seconds from
-`copied` to release.
+`copied` to release. The host has eight seconds total to check the database,
+configuration, layout and stopped controller and publish the pins. If that
+window closes before the rename, it restarts the original controller and
+archives the copy. The helper waits 80 seconds for the fence, longer than
+the host's 75-second stop limit. Host handshakes allow 25 seconds plus any
+lease sampling period; the speaker report allows 30 seconds.
 
 After interruption, `watch` can resume the hold on the way back without taking the
 fence or making a second copy. It checks the database binding, speaker generation and
@@ -217,11 +225,11 @@ Bound the statement on the server. The statement timeout and the helper's own wa
 capped to the time left before the boot deadline, at most 10 minutes and at most
 PostgreSQL's 32-bit millisecond limit. On timeout or a lost reply, close the session. A
 new read-only session on the same cluster must see the creating backend gone before a
-fresh catalog read can say `copied` or `not copied`. Otherwise the outcome is `unknown`.
-A copy name that already exists is also `unknown`, never `not copied`. Never start a
-controller on `unknown` or during recovery. Rerun to resolve the state. Even `copied`
-after losing the fence records a fact, not permission to start: the host must see a
-normal handoff or rerun.
+fresh catalog read can say `copied without fence` or `not copied`. Otherwise the
+outcome is `unknown`. A copy name that already exists is also `unknown`, never
+`not copied`. Never start a controller on `unknown` or during recovery. Rerun
+to resolve the state. A copy confirmed without the fence is archived, never
+used for handoff. The original controller restarts with the old pins.
 
 ### 5. Going back
 
@@ -249,18 +257,27 @@ session is progress; a restart is not. Without leased rules it is 60 seconds and
 ready row, so for it "ready" means that `/v1/ready` answers 200 from a container with the old
 image digest. The row only decides whether the command may go back.
 
-1. Keep the new pins. Sync the intent to go back, both database OIDs and the failed
-   database name. Stop the controller with 10 seconds of grace. Check readiness again
+1. Keep the new pins. Stop the controller with 10 seconds of grace, then sync the
+   intent to go back, both database OIDs and the failed database name. Check readiness again
    after it stops. If it became ready, restart the new version, never the old one.
 2. If the old version knows every committed migration, keep the live data. No swap.
 3. Otherwise check for work accepted after the copy, under the same connection guard
-   as the swap. Compare the latest receipt and change times and counts on the large
-   tables and PostgreSQL digests of durable fields on the small ones. Ignore the
-   startup audit entry and configured safelist refreshes, not operator actions.
+   as the swap. Compare latest event receipt, mitigation update and acknowledgement,
+   acknowledgement count, withdrawal request and completion times, and latest audit
+   time except startup origin tagging. Compare PostgreSQL digests of operators, tokens,
+   notification preferences, OIDC identities and nonzero automation revisions.
+   Signal groups and membership, corroboration, observations, incidents, paused events
+   and attack ends are derived or short-lived; safelist, diversion and speaker changes
+   have transactional audit entries or repeat from startup configuration.
+   Comparison and rename have separate ten-second limits.
    This checks for intervening writes, not arbitrary database corruption. A difference
    or an unreadable column refuses the swap and names the table, never its contents.
 4. Swap in one transaction: `prefixd` becomes `prefixd_failed_<time>`, the copy becomes
    `prefixd`. Nothing is deleted. Only now pin the old images and start the old version.
+
+Both commands continue a recorded return. A proven mismatch disqualifies the
+copy and leaves `apply` to continue forward. After restoring the old controller,
+restore its dashboard too; a dashboard failure does not undo the return.
 
 On a rerun the OIDs distinguish an interrupted swap from a completed one. Never swap
 twice. If the promoted database has already been migrated by a plain `up`, continue
@@ -295,7 +312,7 @@ One lock on the directory covers `apply` and `back`. After the stop, the command
 Ctrl-C and a closed terminal until it reaches a named state.
 
 Exit codes: 0 done, 7 refused, 8 not verified, 1 failed and the old or new version runs, and
-a new code 14 for "prefixd is not running".
+14 when readiness or the upgrade state cannot be established.
 
 ## After an interruption
 
@@ -307,7 +324,8 @@ the state file stay. After `down`, `apply` and `back` first start PostgreSQL and
 |---|---|---|---|---|---|
 | Checks, backup, rehearsal | Old version runs; scratch files may be left | Old runs | No change | `up -d` starts the old | `apply` cleans up |
 | Stop, hold, copy | Old images and data, stopped; rules end at the latest time, before the first renewal with the old lease | **Stays stopped** | Starts the old | `up -d` starts the old | `apply` or `up -d` |
-| Start, migration or before swap | New pins and final copy | New starts or stays stopped | Starts the new | `up -d` starts the new | `apply` waits or goes back |
+| Start or migration | New pins and final copy | New starts or stays stopped | Starts the new | `up -d` starts the new | `apply` waits or goes back |
+| Return recorded, before swap | New pins, final copy, stopped | Stays stopped | Starts the new | `up -d` starts the new | `back` or `apply` resumes the return unless the new version reached ready |
 | After swap, before old pins | New pins, old data | Stopped | Can migrate again | Same | `back` checks OIDs; `apply` if migrated |
 | After old pins | Old images and data | Stopped or old runs | Starts the old | `up -d` starts the old | `back` or `up -d` |
 | Dashboard | New version runs | New runs | Replaces the dashboard | `up -d` starts the new | `apply` finishes |
@@ -326,7 +344,8 @@ Release verified. Both versions accept the configuration.
 Backup tested: /home/ops/prefixd-backup/prefixd-rehearsal-<id>/prefixd.dump
 Database change: 39 to 46, 2000 ms on the copy.
 Active rules: 3 with a lease, 1 without.
-For about a minute nobody can withdraw a rule or protect a new attack. Allow up to four minutes for both starts.
+For about a minute nobody can withdraw a rule or protect a new attack.
+With leased rules, allow up to four minutes for both starts under normal conditions.
 If neither version starts, leased rules end between 240 and 300 seconds after the stop. A slow stop or late renewal can delay that planned latest end.
 If this command is killed and the new version keeps failing, the limit is not enforced. Run the command again.
 If 0.32.0 never becomes ready, prefixd goes back by itself only if the old configuration passes and no accepted work would be lost.

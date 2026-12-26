@@ -26,6 +26,9 @@ stays up. A rule can stay past its own end. With the default lease, if neither
 version starts, expect leased rules to end about four to five minutes after
 the stop. A late renewal or a stalled Docker stop can delay that. Rely on the
 reported speaker observation, not a countdown. Unleased rules can stay longer.
+Without leased rules each start can wait ten minutes, plus three times the
+measured migration time for the new version. A minute without progress ends
+the wait. A lease with no rules does not prevent a quiet upgrade.
 
 If the new controller never became ready, the command tries the old version once
 when safe. It keeps the live database if the old version can read it. Otherwise
@@ -37,7 +40,11 @@ database. It never restores the dump. After readiness use the
 
 Use the same binary and directory. Follow the last command printed. If killed
 during the forward upgrade, repeat `update apply 0.32.0` with the same token.
-If interrupted while going back, run `prefixdctl update back`. Do not run
+If interrupted while going back, run `prefixdctl update back`. A recorded return
+also continues on `apply`. If the command could not save that decision, fix disk
+space or permissions and use `back`. If the state file cannot be read, keep both
+databases and the tested backup. Restore the original private state file or
+follow the [one-way restore drill](#one-way-restore-drill). Do not run
 `docker compose down`: it stops the speaker and drops the routes. If the command
 is killed while the new controller keeps restarting, nothing enforces the hold
 limit. Resume promptly, even if the lease has already expired.

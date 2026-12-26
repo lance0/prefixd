@@ -33,6 +33,7 @@ pub(super) const MIN_LEASE: u32 = 20;
 pub(super) const MAX_LEASE: u32 = 3600 - 240;
 const LOST_FENCE: &str = "controller fence lost; do not start a controller";
 const EARLY: &str = "caller closed or sent input before the copy completed";
+pub(super) const DIAGNOSTIC: &str = "prefixd upgrade helper: ";
 type Result<T, E = &'static str> = std::result::Result<T, E>;
 const INPUT: &str = "invalid upgrade helper input";
 const DB: &str = "database not eligible for upgrade";
@@ -74,7 +75,7 @@ impl Command {
         match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(reason) => {
-                eprintln!("{reason}");
+                eprintln!("{DIAGNOSTIC}{reason}");
                 ExitCode::FAILURE
             }
         }
@@ -152,6 +153,8 @@ impl RequestLease {
 #[serde(deny_unknown_fields)]
 struct ReportRequest {
     owner: String,
+    #[serde(default)]
+    check_intent: bool,
 }
 
 #[derive(Serialize)]
@@ -196,15 +199,12 @@ async fn report() -> Result<()> {
     .map_err(|_| SPEAKER)?
     .map_err(|_| SPEAKER)?;
     let leases = speaker.injection_leases().ok_or(SPEAKER)?;
-    let flows = timeout(lease::READ, speaker.reader().ok_or(SPEAKER)?.list_active())
-        .await
-        .map_err(|_| SPEAKER)?
-        .map_err(|_| SPEAKER)?;
-    let blackhole = speaker.blackhole().ok_or(SPEAKER)?;
-    let inventory = timeout(lease::READ, blackhole.list_blackholes())
-        .await
-        .map_err(|_| SPEAKER)?
-        .map_err(|_| SPEAKER)?;
+    let (leased_rules, unleased_rules, expired_rules) = inventory(
+        speaker.as_ref(),
+        &request.owner,
+        request.check_intent.then_some(settings.pop.as_str()),
+    )
+    .await?;
     let boot_ms = clock::now_ms()?;
     let lease = timeout(lease::READ, leases.observe_lease(&request.owner))
         .await
@@ -215,27 +215,11 @@ async fn report() -> Result<()> {
             sequence: observation.generation.sequence,
             remaining_ms: observation.remaining_ms,
         });
-    let leased_rules = inventory
-        .routes
-        .iter()
-        .filter(|route| route.owner() == request.owner.as_str())
-        .count() as u64;
-    let unleased_rules = inventory
-        .routes
-        .iter()
-        .filter(|route| route.owner().is_empty())
-        .count() as u64;
-    let expired_rules = inventory
-        .expired
-        .iter()
-        .filter(|route| route.owner() == request.owner.as_str())
-        .count() as u64;
     let report = SpeakerReport {
         lease,
         boot_ms,
-        leased_rules: leased_rules
-            + flows.iter().filter(|r| r.owner == request.owner).count() as u64,
-        unleased_rules: unleased_rules + flows.iter().filter(|r| r.owner.is_empty()).count() as u64,
+        leased_rules,
+        unleased_rules,
         expired_rules,
     };
     let encoded = serde_json::to_string(&report).map_err(|_| INPUT)?;
@@ -329,7 +313,7 @@ async fn run(command: Command) -> Result<()> {
                 ));
             }
             None => {
-                check_unleased(leases, &request.owner).await?;
+                check_unleased(speaker.as_ref(), &request.owner).await?;
                 return emit("prepared");
             }
         }
@@ -369,7 +353,7 @@ async fn run(command: Command) -> Result<()> {
     let result = tokio::select! {
         biased;
         expired = limit.expired() => expired,
-        result = hold_and_copy(&mut plan, leases, keeper.as_ref(), limit, options, &mut lines) => result,
+        result = hold_and_copy(&mut plan, speaker.as_ref(), keeper.as_ref(), limit, options, &mut lines) => result,
     };
     // Dropping the copy future on EOF or a failed lease watch closes the
     // socket too. Resolve a dispatched statement even on those paths.
@@ -381,14 +365,78 @@ async fn run(command: Command) -> Result<()> {
     result
 }
 
-async fn check_unleased(leases: &dyn prefixd::bgp::InjectionLeases, owner: &str) -> Result<()> {
-    if timeout(lease::READ, leases.observe_lease(owner))
-        .await
-        .map_err(|_| SPEAKER)?
-        .map_err(|_| SPEAKER)?
-        .is_some()
-    {
-        return Err("unexpected lease for unleased intent");
+async fn inventory(
+    speaker: &dyn prefixd::bgp::FlowSpecAnnouncer,
+    owner: &str,
+    check_pop: Option<&str>,
+) -> Result<(u64, u64, u64)> {
+    let reader = speaker.reader().ok_or(SPEAKER)?;
+    let blackhole = speaker.blackhole().ok_or(SPEAKER)?;
+    let (flows, routes) = timeout(lease::READ, async {
+        tokio::try_join!(reader.list_active(), blackhole.list_blackholes())
+    })
+    .await
+    .map_err(|_| SPEAKER)?
+    .map_err(|_| SPEAKER)?;
+    if let Some(pop) = check_pop {
+        // Read after the speaker: equal counts can hide an unknown route
+        // paired with a missing one. Reports during recovery need no database.
+        let keys = timeout(lease::READ, leased_keys(pop, owner))
+            .await
+            .map_err(|_| DB)??;
+        if flows
+            .iter()
+            .any(|r| r.owner == owner && !keys.contains(&r.nlri_hash()))
+            || routes
+                .routes
+                .iter()
+                .any(|r| r.owner() == owner && !keys.contains(&r.prefix().to_string()))
+        {
+            return Err(
+                "The speaker has leased rules not in the database. Reconcile them before upgrading.",
+            );
+        }
+    }
+    let leased = flows.iter().filter(|r| r.owner == owner).count()
+        + routes.routes.iter().filter(|r| r.owner() == owner).count();
+    let unleased = flows.iter().filter(|r| r.owner.is_empty()).count()
+        + routes
+            .routes
+            .iter()
+            .filter(|r| r.owner().is_empty())
+            .count();
+    let expired = routes.expired.iter().filter(|r| r.owner() == owner).count();
+    Ok((leased as u64, unleased as u64, expired as u64))
+}
+
+async fn leased_keys(pop: &str, owner: &str) -> Result<std::collections::HashSet<String>> {
+    use prefixd::domain::{FlowSpecNlri, MatchCriteria};
+
+    // The source schema predates the current Repository row projection.
+    let url = std::env::var("DATABASE_URL").map_err(|_| DB)?;
+    let mut session = PgConnection::connect(&url).await.map_err(|_| DB)?;
+    let rows: Vec<(bool, String)> = sqlx::query_as(
+        "SELECT action_type = 'blackhole', match_json FROM public.mitigations
+         WHERE pop = $1 AND status IN ('active','escalated') AND origin_mode IS DISTINCT FROM 'dry-run'
+         AND CASE WHEN action_type = 'blackhole' THEN action_params_json::jsonb -> 'blackhole' ->> 'owner'
+                  ELSE action_params_json::jsonb ->> 'injection_owner' END = $2"
+    ).bind(pop).bind(owner).fetch_all(&mut session).await.map_err(|_| DB)?;
+    rows.into_iter()
+        .map(|(blackhole, text)| {
+            let criteria: MatchCriteria = serde_json::from_str(&text).map_err(|_| DB)?;
+            Ok(if blackhole {
+                criteria.dst_prefix
+            } else {
+                FlowSpecNlri::from(&criteria).compute_hash()
+            })
+        })
+        .collect()
+}
+
+async fn check_unleased(speaker: &dyn prefixd::bgp::FlowSpecAnnouncer, owner: &str) -> Result<()> {
+    // After the last withdrawal a live generation can outlast all its rules.
+    if inventory(speaker, owner, None).await?.0 != 0 {
+        return Err("speaker has leased rules not in the database");
     }
     Ok(())
 }
@@ -516,7 +564,7 @@ async fn ping(session: &mut PgConnection) -> Result<()> {
 
 async fn hold_and_copy(
     plan: &mut CopyPlan<'_>,
-    leases: &dyn prefixd::bgp::InjectionLeases,
+    speaker: &dyn prefixd::bgp::FlowSpecAnnouncer,
     keeper: Option<&Keeper<'_>>,
     limit: Deadline,
     options: PgConnectOptions,
@@ -529,7 +577,7 @@ async fn hold_and_copy(
         // blocking admission of the next upgrade while that controller runs.
         let fence = options.clone().options([
             ("client_connection_check_interval", "250ms"),
-            ("statement_timeout", "65s"),
+            ("statement_timeout", "80s"),
         ]);
         let mut session = timeout(lease::READ, PgConnection::connect_with(&fence))
             .await
@@ -546,7 +594,7 @@ async fn hold_and_copy(
         .map_err(|_| LOST_FENCE)?;
         emit("waiting")?;
         timeout(
-            Duration::from_secs(65),
+            Duration::from_secs(80),
             sqlx::query("SELECT pg_advisory_lock($1)")
                 .bind(key)
                 .execute(&mut session),
@@ -562,7 +610,7 @@ async fn hold_and_copy(
             if let Some(k) = keeper {
                 k.first(limit, ping(&mut session)).await?;
             } else {
-                check_unleased(leases, plan.owner).await?;
+                check_unleased(speaker, plan.owner).await?;
             }
             let (pid, backend_start): (i32, i64) = sqlx::query_as(
                 "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint

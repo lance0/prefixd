@@ -40,7 +40,8 @@ fn wrong_apply_binary_refuses_and_preview_reports_unavailable_verification() {
             if !preview {
                 let text = String::from_utf8(out.stdout).unwrap();
                 assert!(text.contains("Refused."));
-                assert!(text.contains("Next: prefixdctl update apply"));
+                assert!(text.contains("target release's prefixdctl"));
+                assert!(!text.contains("Next:"));
             } else if options.contains(&"json") {
                 let report: Value = serde_json::from_slice(&out.stdout).unwrap();
                 if target != SECRET {

@@ -19,8 +19,8 @@ async fn stop_watch(watch: &mut Option<Hold>) {
 }
 
 impl Attempt {
-    async fn report(&self, helper: &str) {
-        match bridge::report(helper, &self.request.owner, Duration::from_secs(22)).await {
+    pub(super) async fn report(&self, helper: &str) {
+        match bridge::report(helper, &self.request.owner, false, REPORT).await {
             Ok(report) => {
                 say!(
                     "Speaker: {} leased rules, {} unleased, {} expired blackholes.",
@@ -41,7 +41,7 @@ impl Attempt {
                     say!("No live lease observed.");
                 }
             }
-            Err(_) => say!("Speaker rules and lease end: unknown."),
+            Err(_) => say!("{NO_REPORT}"),
         }
     }
 
@@ -54,7 +54,7 @@ impl Attempt {
             say!("The original hold cannot be extended. Starting a controller without it.");
             return None;
         }
-        match Hold::resume(helper, &self.request, READ).await {
+        match Hold::resume(helper, &self.request, HANDSHAKE).await {
             Ok(watch) => Some(watch),
             Err(_) => {
                 say!(
@@ -110,7 +110,11 @@ impl Attempt {
             .id;
         let helper = self.runtime.launch_helper().await?;
         let result = self.recover(&pg, &helper.id, new, back).await;
-        self.runtime.remove_helper(&helper).await?;
+        let result = match result {
+            Err(reason) => self.outcome(Err(reason), &helper.id).await.map(Some),
+            ok => ok,
+        };
+        cleanup(&self.runtime, &helper).await;
         result
     }
 
@@ -191,7 +195,7 @@ impl Attempt {
             return Err(UNKNOWN);
         }
         let mut watch = self.watch(helper).await;
-        if back {
+        if back || self.phase == Phase::Returning {
             return self.go_back(pg, helper, &mut watch).await.map(Some);
         }
         configuration::check_new(&self.runtime).await?;
@@ -234,7 +238,8 @@ impl Attempt {
             let mut progress = Instant::now();
             let mut schema = self.schema;
             loop {
-                if self.runtime.ready(Role::Controller, image).await? {
+                let ready = matches!(self.runtime.ready(Role::Controller, image).await, Ok(true));
+                if ready && !new {
                     return Ok(());
                 }
                 if let Some(hold) = watch {
@@ -247,17 +252,32 @@ impl Attempt {
                         }
                     }
                 }
-                if let Some(c) = self.runtime.container(Role::Controller).await?
+                // A probe failure is neither progress nor evidence that a
+                // controller failed. Require the ready record in the same wait.
+                let readable = if new {
+                    match self.status(pg).await {
+                        Ok(db) => {
+                            if ready && db.ready {
+                                return Ok(());
+                            }
+                            if db.migrating || db.schema > schema {
+                                progress = Instant::now();
+                                schema = db.schema;
+                            }
+                            true
+                        }
+                        Err(_) => {
+                            barrier("unavailable")?;
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if readable && let Ok(Some(c)) = self.runtime.container(Role::Controller).await
                     && (c.restart_count >= 2 || (c.restart_count == 1 && c.status == "exited"))
                 {
                     return Err("The controller exited twice.");
-                }
-                if new {
-                    let db = self.status(pg).await?;
-                    if db.migrating || db.schema > schema {
-                        progress = Instant::now();
-                        schema = db.schema;
-                    }
                 }
                 if progress.elapsed() >= idle {
                     return Err(NOT_READY);
@@ -318,7 +338,6 @@ impl Attempt {
                     say!("The restored database was migrated again. No unused copy remains.");
                 }
                 stop_watch(watch).await;
-                self.report(helper).await;
                 return Err(RETURNING);
             }
             return self.go_back(pg, helper, watch).await;
@@ -333,9 +352,6 @@ impl Attempt {
         watch: &mut Option<Hold>,
     ) -> Result<ExitCode> {
         stop_watch(watch).await;
-        if !self.status(pg).await?.ready {
-            return Err(UNKNOWN);
-        }
         self.phase = Phase::Ready;
         journal::save(self)?;
         say!("{} ready at {}.", self.target, Timestamp::now());
@@ -393,10 +409,20 @@ impl Attempt {
         helper: &str,
         watch: &mut Option<Hold>,
     ) -> Result<ExitCode> {
-        self.phase = Phase::Returning;
-        journal::save(self)?;
         self.runtime.stop_controller_quick().await?;
+        self.phase = Phase::Returning;
+        journal::save(self).map_err(|_| "prefixd is stopped. Cannot save the return to the old version. Check free space and permissions before running back.")?;
         barrier("rollback")?;
+        // A scheduled Compose up may have restarted the failed image while
+        // the return was being recorded. The swap guard still checks for writers.
+        if self
+            .runtime
+            .container(Role::Controller)
+            .await?
+            .is_some_and(|c| c.running || c.restarting)
+        {
+            self.runtime.stop_controller_quick().await?;
+        }
         let db = self.status(pg).await?;
         if db.ready {
             self.pins.set(&self.runtime.new, true)?;
@@ -416,7 +442,7 @@ impl Attempt {
         self.runtime.verify_config_in(helper).await?;
         self.runtime.verify_layout().await?;
         timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             configuration::check_old(&self.runtime),
         )
         .await
@@ -425,7 +451,14 @@ impl Attempt {
             if !self.pins.new_active()? {
                 return Err(CHANGED);
             }
-            rollback::swap(pg, &self.copy, &self.failed, &db).await?;
+            if let Err(reason) = rollback::swap(pg, &self.copy, &self.failed, &db).await {
+                if rollback::newer_work(reason) {
+                    // The copy is stale. An explicit apply must continue forward.
+                    self.phase = Phase::Final;
+                    journal::save(self)?;
+                }
+                return Err(reason);
+            }
             barrier("swapped")?;
             let after = self.status(pg).await?;
             if !promoted(self, &after) || after.schema != self.schema {
@@ -471,16 +504,22 @@ impl Attempt {
             journal::save(self)?;
             self.archive(pg, &db).await?;
         }
-        self.restored()
+        self.restored(Ok(()))
     }
 
-    fn restored(&self) -> Result<ExitCode> {
+    fn restored(&self, dashboard: Result<()>) -> Result<ExitCode> {
         journal::clear()?;
         say!(
             "prefixd {} is running again with your data. The upgrade was not done.",
             self.from
         );
-        retry(false);
+        match dashboard {
+            Ok(()) => retry(false),
+            Err(reason) => {
+                say!("The dashboard could not be restored: {reason}");
+                say!("Next: docker compose up -d --no-deps dashboard");
+            }
+        }
         Ok(ExitCode::FAILURE)
     }
 
@@ -506,11 +545,10 @@ impl Attempt {
             if let Some(hold) = watch.take() {
                 let _ = hold.close(READ).await;
             }
-            self.report(helper).await;
             return Err(FAILED);
         }
         stop_watch(watch).await;
         self.report(helper).await;
-        self.restored()
+        self.restored(self.runtime.up_dashboard().await)
     }
 }

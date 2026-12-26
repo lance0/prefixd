@@ -87,6 +87,7 @@ pub(crate) enum HoldEvent {
     Held,
     Space { required: u64 },
     Copied,
+    UnfencedCopy,
     NotCopied,
     Released,
 }
@@ -120,7 +121,7 @@ fn command(container: &str, args: &[&str]) -> Result<Command, &'static str> {
         .args(args);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     Ok(cmd)
 }
@@ -137,6 +138,23 @@ impl Protocol {
         let mut child = cmd.spawn().map_err(|_| SPAWN)?;
         let stdin = child.stdin.take().ok_or(SPAWN)?;
         let stdout = child.stdout.take().ok_or(SPAWN)?;
+        let stderr = child.stderr.take().ok_or(SPAWN)?;
+        // Only the helper's fixed error boundary is safe to relay. Docker
+        // diagnostics can contain endpoint credentials and environment data.
+        let diagnostic = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut last = None;
+            while let Ok(Some(line)) = lines.next_line().await {
+                last = Some(line);
+            }
+            if let Some(reason) = last
+                .as_deref()
+                .and_then(|s| s.strip_prefix(helper::DIAGNOSTIC))
+            {
+                use std::io::Write;
+                let _ = writeln!(std::io::stderr().lock(), "Upgrade helper: {reason}");
+            }
+        });
         let (tx, lines) = mpsc::channel(16);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
@@ -154,6 +172,7 @@ impl Protocol {
                     Err(_) => break,
                 }
             }
+            let _ = diagnostic.await;
         });
         Ok(Self {
             child,
@@ -329,6 +348,7 @@ impl Hold {
             "fenced" => Ok(HoldEvent::Fenced),
             "held" => Ok(HoldEvent::Held),
             "copied" => Ok(HoldEvent::Copied),
+            "copied without fence" => Ok(HoldEvent::UnfencedCopy),
             "not copied" => Ok(HoldEvent::NotCopied),
             "unknown" => Err("Copy outcome unknown. Do not start a controller; rerun apply."),
             "released" => Ok(HoldEvent::Released),
@@ -406,6 +426,7 @@ impl Hold {
 pub(crate) async fn report(
     container: &str,
     owner: &str,
+    check_intent: bool,
     limit: Duration,
 ) -> Result<SpeakerReport, &'static str> {
     if owner.is_empty() {
@@ -413,7 +434,8 @@ pub(crate) async fn report(
     }
     let mut protocol = Protocol::spawn(container, &["report"])?;
     let result = async {
-        let encoded = serde_json::json!({ "owner": owner }).to_string();
+        let encoded =
+            serde_json::json!({ "owner": owner, "check_intent": check_intent }).to_string();
         protocol.write(&encoded).await?;
         let line = protocol.line(limit).await?;
         let body = line.strip_prefix("report ").ok_or(PROTOCOL)?;

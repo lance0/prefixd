@@ -594,14 +594,18 @@ on the Docker host. `apply` tests a backup, then asks for the exact target
 version before stopping the controller. `--confirm X.Y.Z` replaces typing only
 when there are no active rules and no manual steps before the upgrade.
 The command changes only the two image pins in `.env`. Keep `.prefixd/update.json`
-for recovery. `back` resumes a failed start; it is not a downgrade command.
+for recovery. `back` resumes the recorded attempt, not a downgrade. It restores
+the old version before handoff or continues the new version after readiness.
+Both commands continue a recorded return unless the restored database has
+already migrated again or the new controller became ready.
 Use text output for `apply` and `back`. Only the preview accepts `-f json`.
 Neither command restores a dump. The controller and dashboard never need the
 Docker socket.
 
-Exit 0 means done, 1 means the upgrade failed with a controller running,
-7 means refused, 8 means verification was incomplete and 14 means no running
-controller could be confirmed. Follow the printed recovery command.
+Exit 0 means done, 1 means the upgrade failed but a controller answered ready,
+7 means refusal or a failure before recording the attempt (including rehearsal),
+8 means verification was incomplete and 14 means readiness or upgrade state
+could not be confirmed. Follow the printed recovery instructions.
 
 ### Verify an upgrade
 

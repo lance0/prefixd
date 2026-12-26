@@ -22,6 +22,10 @@ use uuid::Uuid;
 
 type Result<T, E = &'static str> = std::result::Result<T, E>;
 const READ: Duration = Duration::from_secs(6);
+const HANDSHAKE: Duration = Duration::from_secs(25);
+const REPORT: Duration = Duration::from_secs(30);
+const NO_REPORT: &str = "Speaker rules and lease end: unknown.";
+const PRE_STOP: &str = "Upgrade not started. Correct the problem before trying again.";
 const UNKNOWN: &str = "Cannot confirm the upgrade state. Keep both databases.";
 const CHANGED: &str = "The deployment changed after the checks. Restore the checked files.";
 const GUIDE: &str = "https://github.com/lance0/prefixd/blob/main/docs/how-to/upgrading.md";
@@ -126,16 +130,21 @@ fn confirm(plan: &Plan, confirmation: Option<&str>, request: &HelperRequest) -> 
         plan.leased.unwrap_or_default(),
         plan.unleased.unwrap_or_default()
     );
-    say!(
-        "For about a minute nobody can withdraw a rule or protect a new attack. Allow up to four minutes for both starts."
-    );
+    say!("For about a minute nobody can withdraw a rule or protect a new attack.");
     if let Some(lease) = &request.lease {
+        say!(
+            "With leased rules, allow up to four minutes for both starts under normal conditions."
+        );
         say!(
             "If neither version starts, leased rules end between 240 and {} seconds after the stop. A slow stop or late renewal can delay that planned latest end.",
             240 + lease.seconds
         );
         say!(
             "If this command is killed and the new version keeps failing, the limit is not enforced. Run the command again."
+        );
+    } else {
+        say!(
+            "Without leased rules, allow up to ten minutes per start plus three times the measured migration time. A minute without progress ends a start."
         );
     }
     say!(
@@ -178,15 +187,15 @@ pub(crate) async fn run(
         .is_some_and(|s| s != plan::target_version())
         || matches!(format, OutputFormat::Json)
     {
-        say!("Refused. Use the target release's prefixdctl and text output. {GUIDE}");
-        retry(back);
+        say!(
+            "Refused. Use the target release's prefixdctl and text output. {GUIDE}#docker-compose-upgrade"
+        );
         return ExitCode::from(7);
     }
     let _lock = match journal::lock() {
         Ok(lock) => lock,
         Err(msg) => {
-            say!("Refused. {msg}");
-            retry(back);
+            say!("Refused. {msg} {GUIDE}#docker-compose-upgrade");
             return ExitCode::from(7);
         }
     };
@@ -218,12 +227,20 @@ pub(crate) async fn run(
         Ok(code) => code,
         Err(reason) => {
             say!("{reason}");
-            if let Ok(Some(state)) = journal::load::<Attempt>() {
-                return state.failure().await;
+            match journal::load::<Attempt>() {
+                Ok(Some(state)) => state.failure(None).await,
+                Err(_) => {
+                    say!(
+                        "Cannot establish upgrade state. Keep both databases. Check .prefixd/update.json and its permissions. {GUIDE}#one-way-restore-drill"
+                    );
+                    say!("{NO_REPORT}");
+                    ExitCode::from(14)
+                }
+                Ok(None) => {
+                    say!("{PRE_STOP} {GUIDE}#docker-compose-upgrade");
+                    ExitCode::from(7)
+                }
             }
-            say!("Upgrade not started. {GUIDE}#rollback");
-            retry(false);
-            ExitCode::from(7)
         }
     }
 }
@@ -242,9 +259,12 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
     let target = plan::target_version();
     let (plan, admission) = plan::assess(target.into(), Some(client)).await;
     let Some(admission) = admission else {
+        let needs_patch = plan.from.as_deref() == Some("0.31.0");
         let code = plan.print(OutputFormat::Table, false);
-        say!("Upgrade not started. {GUIDE}#docker-compose-upgrade");
-        retry(false);
+        if needs_patch {
+            say!("Upgrade to 0.31.1 first.");
+        }
+        say!("{PRE_STOP} {GUIDE}#docker-compose-upgrade");
         return Ok(code);
     };
     if !automated(&plan, confirmation) {
@@ -268,6 +288,8 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
     let helper = rt.launch_helper().await?;
     let result = async {
         let pg = &deployment.postgres_id;
+        let owner = plan.database_owner.as_deref().ok_or(UNKNOWN)?;
+        bridge::report(&helper.id, owner, true, REPORT).await?;
         barrier("rehearsal")?;
         let rehearsal = bridge::rehearse(pg, &parent, &helper.id).await?;
         let backup = parent.join(rehearsal.backup);
@@ -313,7 +335,7 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
             for reason in fresh.refusals.iter().chain(&fresh.unverified) {
                 say!("{reason}");
             }
-            retry(false);
+            say!("{PRE_STOP} {GUIDE}#docker-compose-upgrade");
             return Ok(ExitCode::from(if fresh.refusals.is_empty() {
                 8
             } else {
@@ -367,18 +389,25 @@ async fn start(client: &crate::Client, confirmation: Option<&str>) -> Result<Exi
             request,
             latest: None,
         };
-        state
+        let result = state
             .forward(
                 pg,
                 &helper.id,
                 plan.postgres_major.ok_or(UNKNOWN)?,
                 &current.controller_id,
             )
-            .await
+            .await;
+        state.outcome(result, &helper.id).await
     }
     .await;
-    rt.remove_helper(&helper).await?;
+    cleanup(&rt, &helper).await;
     result
+}
+
+async fn cleanup(rt: &Runtime, helper: &super::runtime::Helper) {
+    if let Err(reason) = rt.remove_helper(helper).await {
+        say!("Helper cleanup failed: {reason} The upgrade result is unchanged.");
+    }
 }
 
 impl Attempt {
@@ -390,22 +419,33 @@ impl Attempt {
         Ok(status)
     }
 
-    async fn failure(&self) -> ExitCode {
-        let running = self
-            .runtime
-            .container(Role::Controller)
-            .await
-            .is_ok_and(|c| c.is_some_and(|c| c.running && !c.restarting));
+    async fn outcome(&self, result: Result<ExitCode>, helper: &str) -> Result<ExitCode> {
+        match result {
+            Err(reason) if matches!(journal::load::<Attempt>(), Ok(Some(_))) => {
+                say!("{reason}");
+                Ok(self.failure(Some(helper)).await)
+            }
+            other => other,
+        }
+    }
+
+    async fn failure(&self, helper: Option<&str>) -> ExitCode {
+        let running = self.runtime.controller_ready().await;
         if running {
             say!("Controller running. Upgrade incomplete.");
         } else {
             say!("PREFIXD IS NOT RUNNING OR COULD NOT BE REACHED. New attacks may get no rule.");
+            if let Some(id) = helper {
+                self.report(id).await;
+            } else {
+                say!("{NO_REPORT}");
+            }
         }
         say!(
             "Tested backup: {}\n{GUIDE}#one-way-restore-drill",
             self.backup.display()
         );
-        retry(self.phase == Phase::Restored);
+        retry(matches!(self.phase, Phase::Returning | Phase::Restored));
         ExitCode::from(if running { 1 } else { 14 })
     }
 
@@ -420,7 +460,7 @@ impl Attempt {
         let prepared = bridge::prepare(
             helper,
             &self.request,
-            Duration::from_secs(u64::from(seconds) + 10),
+            Duration::from_secs(u64::from(seconds)) + HANDSHAKE,
         )
         .await?;
         if let Some(lease) = &mut self.request.lease {
@@ -435,7 +475,7 @@ impl Attempt {
         protect()?;
         journal::save(self)?;
         let mut hold = Hold::start(helper, &self.request).await?;
-        if hold.next(READ).await? != HoldEvent::Waiting {
+        if hold.next(HANDSHAKE).await? != HoldEvent::Waiting {
             return Err(UNKNOWN);
         }
         barrier("waiting")?;
@@ -478,7 +518,7 @@ impl Attempt {
         hold: &mut Hold,
         handoff: &mut Handoff,
     ) -> Result<()> {
-        if hold.next(READ).await? != HoldEvent::Fenced
+        if hold.next(Duration::from_secs(85)).await? != HoldEvent::Fenced
             || (self.request.lease.is_some() && hold.next(READ).await? != HoldEvent::Held)
         {
             return Err(UNKNOWN);
@@ -501,6 +541,9 @@ impl Attempt {
             if attempt == 0 && free < required {
                 return Err("Insufficient space for the database copy.");
             }
+            if attempt == 0 {
+                barrier("space-checked")?;
+            }
             if hold.try_wait()? {
                 return Err("The helper stopped before the space check completed.");
             }
@@ -508,12 +551,18 @@ impl Attempt {
             hold.space(free).await?;
             event = hold
                 .next(Duration::from_millis(
-                    2 * self.request.copy_ms.max(5000) + 6000,
+                    2 * self.request.copy_ms.max(5000) + 15_000,
                 ))
                 .await?;
             if event == HoldEvent::NotCopied {
                 *handoff = Handoff::BeforeCopy;
                 return Err("PostgreSQL did not make the copy.");
+            }
+            if event == HoldEvent::UnfencedCopy {
+                *handoff = Handoff::Copied;
+                return Err(
+                    "The database copy was confirmed only after the controller fence was lost.",
+                );
             }
             if event == HoldEvent::Copied {
                 break;
@@ -523,19 +572,41 @@ impl Attempt {
             return Err(UNKNOWN);
         }
         *handoff = Handoff::Copied;
-        barrier("copied")?;
-        let db = self.status(pg).await?;
-        if db.live != self.live_oid || db.ready || db.schema != self.schema || db.failed.is_some() {
-            return Err(UNKNOWN);
-        }
-        self.copy_oid = Some(db.copy.ok_or(UNKNOWN)?);
-        self.runtime.verify_config_in(helper).await?;
-        self.runtime.verify_layout().await?;
-        self.phase = Phase::Final;
-        journal::save(self)?;
-        say!("Database copied.");
-        barrier("final")?;
-        self.pins.set(&self.runtime.new, true)?;
+        // The helper accepts release for ten seconds. Leave time for the
+        // write, and recheck the deadline after the synchronous file sync.
+        let until = Instant::now() + Duration::from_secs(8);
+        tokio::time::timeout_at(until, async {
+            barrier("copied")?;
+            let db = self.status(pg).await?;
+            if db.live != self.live_oid
+                || db.ready
+                || db.schema != self.schema
+                || db.failed.is_some()
+            {
+                return Err(UNKNOWN);
+            }
+            self.copy_oid = Some(db.copy.ok_or(UNKNOWN)?);
+            self.runtime.verify_config_in(helper).await?;
+            self.runtime.verify_layout().await?;
+            self.phase = Phase::Final;
+            journal::save(self)?;
+            say!("Database copied.");
+            barrier("final")?;
+            if self
+                .runtime
+                .container(Role::Controller)
+                .await?
+                .is_some_and(|c| c.running || c.restarting)
+            {
+                return Err("A controller started during the copy. Keeping the old version.");
+            }
+            if hold.try_wait()? {
+                return Err("The helper stopped before handoff.");
+            }
+            self.pins.set_before(&self.runtime.new, until)
+        })
+        .await
+        .map_err(|_| journal::TOO_LATE)??;
         *handoff = Handoff::Pinned;
         hold.release(READ).await?;
         barrier("pinned")

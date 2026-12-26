@@ -196,8 +196,7 @@ impl Attempt {
         }
         match result {
             Ok(true) => {
-                emit("copied")?;
-                eprintln!("fence lost; do not start a controller; rerun the upgrade");
+                emit("copied without fence")?;
             }
             Ok(false) => emit("not copied")?,
             Err(_) => {

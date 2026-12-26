@@ -43,6 +43,8 @@ import uuid
 from pathlib import Path
 from types import SimpleNamespace
 
+import update_apply_cases
+
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "0.32.0"
 SOURCE = "0.31.1"
@@ -262,6 +264,24 @@ def http_post_json(url, payload, token=None, timeout=15):
     with urllib.request.urlopen(request, timeout=timeout) as response:
         body = response.read().decode()
         return response.status, json.loads(body) if body.strip() else {}
+
+
+def http_try_post_json(url, payload, token=None, timeout=15):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    request = urllib.request.Request(url, json.dumps(payload).encode(), headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8", "replace")
+            return response.status, json.loads(body) if body.strip() else {}
+    except urllib.error.HTTPError as error:
+        body = error.read().decode("utf-8", "replace")
+        try:
+            parsed = json.loads(body) if body.strip() else {}
+        except ValueError:
+            parsed = body
+        return error.code, parsed
 
 
 def find_uuid(value):
@@ -591,7 +611,8 @@ class ContainerMonitor(threading.Thread):
 
 
 class Stack:
-    def __init__(self, ctx, major, case, *, tmpfs_mb=None):
+    def __init__(self, ctx, major, case, *, tmpfs_mb=None, source=SOURCE):
+        self.source = source
         self.ctx = ctx
         self.major = major
         self.case = case
@@ -783,16 +804,22 @@ class Stack:
 
     def setup(self):
         self.project.mkdir(mode=0o700, parents=True)
-        archive = self.logs / "v0.31.1.tar"
+        archive = self.logs / f"v{self.source}.tar"
         run(
-            ["git", "-C", str(ROOT), "archive", "-o", str(archive), "v0.31.1"],
+            ["git", "-C", str(ROOT), "archive", "-o", str(archive), f"v{self.source}"],
             timeout=120,
         )
         run(["tar", "-xf", str(archive), "-C", str(self.project)], timeout=120)
         archive.unlink()
         password = secrets.token_hex(32)
         self.secrets.add(password)
-        old = PUBLISHED_SOURCE["images"]
+
+        def source_image(role):
+            image = PUBLISHED_SOURCE["images"][role]
+            if self.source != SOURCE:
+                return f"{image['repository']}:{self.source}"
+            return f"{image['repository']}@{image['index_digest']}"
+
         env_text = (
             "# operator deployment notes: keep this comment and order\n"
             "COMPOSE_PROFILES=rustbgpd\n"
@@ -801,8 +828,8 @@ class Stack:
             "# speaker on the qualified 0.90.2 build\n"
             f"PREFIXD_RUSTBGPD_IMAGE={RUSTBGPD}\n"
             "# published release images; updated by prefixdctl update apply\n"
-            f"PREFIXD_IMAGE={old['controller']['repository']}@{old['controller']['index_digest']}\n"
-            f"PREFIXD_DASHBOARD_IMAGE={old['dashboard']['repository']}@{old['dashboard']['index_digest']}\n"
+            f"PREFIXD_IMAGE={source_image('controller')}\n"
+            f"PREFIXD_DASHBOARD_IMAGE={source_image('dashboard')}\n"
             "\n# end of operator notes\n"
         )
         self.env_path().write_text(env_text)
@@ -1793,6 +1820,7 @@ def assert_samples(
     start_ms,
     ready_ms=None,
     max_lease_seconds=60,
+    final_deadline_ms=None,
 ):
     samples = [s for s in samples if s.time_ms >= start_ms]
     require(len(samples) >= 10, f"too few speaker samples: {len(samples)}")
@@ -1814,8 +1842,16 @@ def assert_samples(
         for route in sample.routes.values():
             require(route["remaining_ms"] > 0, "route without a live lease")
             deadline = sample.time_ms + route["remaining_ms"]
-            limit = stop_ms + (240 + max_lease_seconds) * 1000 + 3000
-            require(deadline <= limit, f"lease deadline {deadline} exceeds latest {limit}")
+            if final_deadline_ms is not None:
+                # A late helper renewal reply can pass the stored final
+                # deadline by its short RPC allowance, never by a renewal
+                # window.
+                limit = final_deadline_ms + 10_000
+                label = "stored final deadline"
+            else:
+                limit = stop_ms + (240 + max_lease_seconds) * 1000 + 3000
+                label = "latest"
+            require(deadline <= limit, f"lease deadline {deadline} exceeds {label} {limit}")
     # Owner and lease generation stay constant across the whole window.
     owners = {r["owner"] for s in samples for r in s.routes.values()}
     require(len(owners) == 1, f"lease owner changed across stop: {owners}")
@@ -1859,6 +1895,17 @@ def apply_happy(ctx, major):
         require(state_now is not None, "state file missing at pinned barrier")
         latest_text = state_now.get("latest")
         require(latest_text, "planned lease end missing")
+        lease = state_now.get("request", {}).get("lease") or {}
+        final_deadline_ms = lease.get("latest_boot_ms")
+        require(
+            isinstance(final_deadline_ms, int),
+            f"stored final deadline missing: {state_now.get('request')}",
+        )
+        stopped_at = stop_ms
+        require(
+            stopped_at - 60_000 <= final_deadline_ms <= stopped_at + 303_000,
+            f"final deadline {final_deadline_ms} is outside the confirmed window from {stopped_at}",
+        )
         if latest_text:
             match = re.match(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", str(latest_text))
             require(match, f"unexpected stored latest timestamp: {latest_text!r}")
@@ -1928,6 +1975,7 @@ def apply_happy(ctx, major):
             stop_ms=stop_ms,
             ready_ms=ready_ms,
             start_ms=sample_start,
+            final_deadline_ms=final_deadline_ms,
         )
         assert_storage_and_rules_after_happy(stack, before, seed, out)
         stack.note(f"happy upgraded in {((ready_ms - stop_ms) / 1000):.1f}s")
@@ -1941,9 +1989,19 @@ def plan_case(ctx, major):
         code = run.wait(timeout=120)
         out = run.stdout + run.stderr
         require(code == 0, f"plan exit {code}\n{out}")
+        require("ready for rehearsal" in out.lower(), "plan output missing status")
+        require("Release signature and tag: verified" in out, "plan did not verify the release")
         require(
-            "ready for rehearsal" in out.lower() or "plan" in out.lower(),
-            "plan output missing status",
+            re.search(r"signed source images match|image settings compatible", out),
+            "plan did not verify the images",
+        )
+        require(
+            "Configuration: accepted by the running and target controllers" in out,
+            "plan did not verify both configurations",
+        )
+        require(
+            re.search(r"Database schema: 39 to 46", out),
+            "plan did not show the database migration evidence",
         )
         assert_no_secrets(stack, out, "plan output")
         require(stack.env_path().read_text() == before["env"], "plan changed .env")
@@ -1952,6 +2010,51 @@ def plan_case(ctx, major):
         require(
             stack.container_snapshot("prefixd-rustbgpd")["id"] == before["controller"]["id"],
             "preview replaced the old controller",
+        )
+        manifest = stack.ctx.lab.dir / f"v{TARGET}.json"
+        original = manifest.read_text()
+        try:
+            data = json.loads(original)
+            data["images"]["controller"]["index_digest"] = "sha256:" + "0" * 64
+            manifest.write_text(json.dumps(data, indent=2) + "\n")
+            bad_image = ApplyRun(stack, [], command="plan")
+            code = bad_image.wait(timeout=120)
+            out = bad_image.stdout + bad_image.stderr
+            require(code == 8, f"plan with an unknown target image exited {code}\n{out}")
+            require(
+                "Not verified" in out and re.search(r"controller image metadata", out),
+                "plan with an unknown target image did not name the image",
+            )
+            assert_no_secrets(stack, out, "negative image plan output")
+            require(
+                stack.env_path().read_text() == before["env"], "negative image plan changed .env"
+            )
+            require(not stack.state_path().exists(), "negative image plan wrote state file")
+            require(COPY not in stack.db_oids(), "negative image plan made a database copy")
+            data = json.loads(original)
+            data["signing"]["issuer"] = "https://example.invalid"
+            manifest.write_text(json.dumps(data, indent=2) + "\n")
+            bad_signature = ApplyRun(stack, [], command="plan")
+            code = bad_signature.wait(timeout=120)
+            out = bad_signature.stdout + bad_signature.stderr
+            require(code == 7, f"plan with an unverified manifest exited {code}\n{out}")
+            require(
+                "Refused: The target release failed authentication" in out
+                and "Release signature and tag: not verified" in out,
+                "plan with an unverified manifest did not refuse the signature",
+            )
+            assert_no_secrets(stack, out, "negative signature plan output")
+            require(
+                stack.env_path().read_text() == before["env"],
+                "negative signature plan changed .env",
+            )
+            require(not stack.state_path().exists(), "negative signature plan wrote state file")
+            require(COPY not in stack.db_oids(), "negative signature plan made a database copy")
+        finally:
+            manifest.write_text(original)
+        require(
+            stack.container_snapshot("prefixd-rustbgpd")["id"] == before["controller"]["id"],
+            "a refused preview replaced the old controller",
         )
         wait_old_running(stack)
 
@@ -2347,20 +2450,27 @@ def ready_then_dies_case(ctx, major):
             "rules lost after ready-then-dies",
         )
         # `update back` must not roll back a ready new version either.
-        # `update back` after ready may restart the new version but never roll
-        # the database or pins back to the old release.
+        # It finishes the recorded upgrade and leaves the new version serving.
         back = ApplyRun(stack, [], command="back")
         back_code = back.wait(timeout=240)
-        require(back_code in (0, 1, 14), f"back after ready exited {back_code}\n{back.stdout}")
+        back_out = back.stdout + back.stderr
+        require(back_code == 0, f"back after ready exited {back_code}\n{back_out}")
+        wait_new_running(stack, timeout=180)
+        require(not stack.state_path().exists(), "back after ready left the journal")
+        require(
+            not re.search(r"running again with your data|Going back to 0\.31\.1", back_out),
+            "back after ready went back to the old version",
+        )
+        require(
+            stack.container_snapshot("dashboard")["image_id"] == stack.ctx.lab.new_dashboard_id,
+            "back after ready did not finish the new dashboard",
+        )
         require(
             not any(name.startswith("prefixd_failed_") for name in stack.db_oids()),
             "back after ready swapped the database",
         )
         require(stack.schema() == 46, "back after ready changed the migrated schema")
-        require(
-            pins_kind(stack, before) in ("new", "other") and pins_kind(stack, before) != "old",
-            "back after ready restored old pins",
-        )
+        require(pins_kind(stack, before) == "new", "back after ready restored old pins")
 
 
 def concurrent_case(ctx, major):
@@ -2442,27 +2552,37 @@ def disk_full_case(ctx, major):
         seed = stack.seed()
         before = base_before(stack, seed)
         lab = stack.ctx.lab
-        run = ApplyRun(stack, [], barrier="waiting")
-        lab.wait_reached("waiting")
-        stack.fill_disk(leave_mb=64)
-        lab.release("waiting")
+        # Race the real measurement: consume free space after df but before
+        # the helper dispatches CREATE DATABASE.
+        db_mb = max(
+            1,
+            int(stack.sql("SELECT pg_database_size('prefixd')") or "0") // (1024 * 1024),
+        )
+        leave_mb = max(4, min(32, db_mb // 2))
+        require(leave_mb < db_mb, f"database is too small for the disk-full copy test: {db_mb}MB")
+        run = ApplyRun(stack, [], barrier="space-checked")
+        lab.wait_reached("space-checked")
+        stack.fill_disk(leave_mb=leave_mb)
+        lab.release("space-checked")
         code = run.wait(timeout=360)
         out = run.stdout + run.stderr
         stack.free_disk()
-        # A full database volume before the copy must not lose the rules or
-        # silently swap; it names the free and required bytes and starts the
-        # old version again.
-        require(code in (1, 7, 14), f"disk-full exited {code}\n{out}")
+        require("PostgreSQL did not make the copy" in out, f"missing negative copy result: {out}")
+        require(code == 1, f"disk-full after space check exited {code}\n{out}")
+        measurements = re.findall(r"(\d+) bytes free, (\d+) (?:bytes )?(?:required|needed)", out)
         require(
-            re.search(r"\d+ bytes free, \d+ required", out),
-            "disk-full output misses free and required bytes",
+            any(int(free) < int(required) for free, required in measurements),
+            f"disk-full output misses the actual free and required bytes: {out[-1200:]}",
         )
         require(stack.schema() == 39, "disk-full changed the live schema")
+        oids = stack.db_oids()
+        require(COPY not in oids, "disk-full kept a copy after the copy failed")
         require(
-            not any(name.startswith("prefixd_failed_") for name in stack.db_oids()),
+            not any(name.startswith("prefixd_failed_") for name in oids),
             "disk-full swapped the database",
         )
         require(pins_kind(stack, before) == "old", "disk-full changed pins")
+        require(not stack.state_path().exists(), "disk-full left the journal after restoring old")
         wait_old_running(stack, timeout=150)
         assert_active_rules_survive(stack, before, seed)
         # Next command works once space is free.
@@ -2696,8 +2816,24 @@ def old_session_write(stack, kind):
         cookie,
     ) as response:
         require(response.status == 204, "password not changed")
-    with request("/v1/auth/login", {"username": "admin", "password": password}) as response:
-        require(json.load(response)["operator_id"] == operator, "new password not usable")
+
+    def verify_password():
+        status, body = http_try_post_json(
+            stack.api_base + "/v1/auth/login",
+            {"username": "admin", "password": password},
+        )
+        require(
+            status == 200 and body.get("operator_id") == operator,
+            "new password is not usable",
+        )
+        status, _body = http_try_post_json(
+            stack.api_base + "/v1/auth/login",
+            {"username": "admin", "password": stack.admin_password},
+        )
+        require(status == 401, "the old admin password is still accepted")
+
+    stack.old_secret_verify = verify_password
+    verify_password()
     return f"SELECT count(*) FROM operators WHERE operator_id='{operator}'"
 
 
@@ -2738,9 +2874,36 @@ def old_write(stack, seed, kind):
         )
         return "SELECT count(*) FROM api_tokens WHERE name='after-copy'"
     if kind == "revoke":
+        token = stack.token("fastnetmon.token")
         name = stack.sql("SELECT name FROM api_tokens WHERE scope='ingest' LIMIT 1")
         require(re.fullmatch("[a-z0-9-]+", name), "missing ingest token")
         stack.ctl("tokens", "revoke", name)
+
+        def verify_revoked():
+            status, _body = http_try_post_json(
+                stack.api_base + "/v1/events",
+                {
+                    "timestamp": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "source": "fastnetmon",
+                    "victim_ip": "203.0.113.16",
+                    "vector": "icmp_flood",
+                    "bps": 1200000000,
+                    "pps": 800000,
+                    "confidence": 0.95,
+                    "action": "ban",
+                },
+                token=token,
+            )
+            require(status == 401, f"revoked ingest token returned {status}")
+            require(
+                stack.sql(
+                    f"SELECT count(*) FROM api_tokens WHERE name='{name}' AND revoked_at IS NOT NULL"
+                )
+                == "1",
+                f"token {name} is no longer marked revoked",
+            )
+
+        stack.old_secret_verify = verify_revoked
         return f"SELECT count(*) FROM api_tokens WHERE name='{name}' AND revoked_at IS NOT NULL"
     return old_session_write(stack, kind)
 
@@ -2760,6 +2923,8 @@ def old_write_case(ctx, major, kind):
         wait_old_running(stack)
         evidence = old_write(stack, seed, kind)
         require(stack.sql(evidence) == "1", f"old version did not commit {kind}")
+        if getattr(stack, "old_secret_verify", None):
+            stack.old_secret_verify()
         stack.compose("stop", "prefixd-rustbgpd")
         stack.env_path().write_text(new)
         inject_migration_failure(stack)
@@ -2774,6 +2939,8 @@ def old_write_case(ctx, major, kind):
         wait_new_running(stack)
         require(stack.db_oids()["prefixd"] == oids["prefixd"], "live OID changed")
         require(stack.sql(evidence) == "1", f"lost {kind} on retry")
+        if getattr(stack, "old_secret_verify", None):
+            stack.old_secret_verify()
 
 
 def env_live_data_case(ctx, major):
@@ -3006,20 +3173,80 @@ def assert_killed_state(stack, before, seed, row):
 def assert_reboot_state(stack, before, row):
     controller = stack.container_snapshot("prefixd-rustbgpd")
     pins = pins_kind(stack, before)
+    old_image = before["controller"]["image_id"]
+    new_image = stack.ctx.lab.new_controller_id
     if row in ("rehearsal", "waiting"):
         wait_old_running(stack, timeout=150)
         require(pins == "old", f"reboot-{row}: old pins expected")
     elif row == "dashboard":
         wait_new_running(stack, timeout=150)
         require(pins == "new", "reboot-dashboard: new pins expected")
-    elif row in ("stopped", "copied", "final", "pinned", "swapped"):
+    elif row in ("stopped", "copied", "final"):
+        require(pins == "old", f"reboot-{row}: old pins expected")
         require(
-            controller is None or not controller["running"],
-            f"reboot-{row}: explicitly stopped controller should stay stopped",
+            controller is not None
+            and not controller["running"]
+            and controller["image_id"] == old_image,
+            f"reboot-{row}: old controller should stay explicitly stopped",
         )
+        require(stack.schema() == 39, f"reboot-{row}: live schema changed")
+    elif row == "pinned":
+        require(pins == "new", "reboot-pinned: new pins expected")
+        require(
+            controller is not None
+            and not controller["running"]
+            and controller["image_id"] == old_image,
+            "reboot-pinned: stopped old container was lost or started",
+        )
+    elif row == "swapped":
+        require(pins == "new", "reboot-swapped: new pins expected")
+        require(
+            controller is not None
+            and not controller["running"]
+            and controller["image_id"] == new_image,
+            "reboot-swapped: stopped new container was lost or started",
+        )
+        require(stack.schema() == 39, "reboot-swapped: promoted schema changed")
+    elif row == "starting":
+        require(pins == "new", "reboot-starting: new pins expected")
+        require(
+            controller is not None and controller["image_id"] == new_image,
+            "reboot-starting: new controller container missing or wrong image",
+        )
+        if controller["running"] or controller["status"] == "restarting":
+            wait_new_running(stack, timeout=180)
+        else:
+            require(
+                controller["status"] in ("created", "exited", "dead"),
+                f"reboot-starting: controller has unexpected status {controller['status']}",
+            )
+    elif row == "rollback":
+        require(pins == "new", "reboot-rollback: new pins expected")
+        require(
+            controller is not None
+            and controller["image_id"] == new_image
+            and not controller["running"],
+            "reboot-rollback: stopped new controller was lost or started",
+        )
+        require(stack.schema() == 40, "reboot-rollback: lost the migration before the failed 041")
+    elif row == "oldpins":
+        require(pins == "old", "reboot-oldpins: old pins expected")
+        require(stack.schema() == 39, "reboot-oldpins: schema is not 39")
+        if controller is not None and controller["running"]:
+            require(
+                controller["image_id"] == old_image,
+                "reboot-oldpins: wrong image is running",
+            )
+            wait_old_running(stack, timeout=150)
+        else:
+            require(
+                controller is not None
+                and not controller["running"]
+                and controller["image_id"] == new_image,
+                "reboot-oldpins: expected the stopped new container before old launch",
+            )
     else:
-        # starting / rollback / oldpins: new starts or stays stopped; old runs or stays stopped.
-        pass
+        raise ValueError(row)
 
 
 def assert_up_state(stack, before, row):
@@ -3029,18 +3256,27 @@ def assert_up_state(stack, before, row):
     if row in ("rehearsal", "waiting", "stopped", "copied", "final", "oldpins"):
         require(pins == "old", f"up-{row}: old pins expected")
         wait_old_running(stack, timeout=150)
-    elif row in ("pinned", "starting", "rollback", "swapped", "dashboard"):
+    elif row in ("pinned", "starting", "swapped", "dashboard"):
         require(pins == "new", f"up-{row}: new pins expected")
-        if row == "swapped":
-            # The promoted copy has the old schema; up -d migrates it again.
-            wait_new_running(stack, timeout=180)
-        elif row == "dashboard":
-            wait_new_running(stack, timeout=180)
-        else:
-            require(
-                controller["image_id"] == stack.ctx.lab.new_controller_id,
-                f"up-{row}: new controller image not selected",
-            )
+        # A plain up -d must actually start the new controller and let it
+        # migrate and become ready, not merely select the new image.
+        wait_new_running(stack, timeout=180)
+    elif row == "rollback":
+        require(pins == "new", f"up-{row}: new pins expected")
+        # The injected migration failure keeps the new controller from ready.
+        # Require that plain up -d selected a new container on the new image.
+        require(
+            controller["image_id"] == stack.ctx.lab.new_controller_id,
+            "up-rollback: new controller image not selected",
+        )
+        require(
+            controller["id"] != before["controller"]["id"],
+            "up-rollback: controller container was not recreated",
+        )
+        require(
+            controller["status"] != "created",
+            "up-rollback: recreated controller was never started",
+        )
     else:
         raise ValueError(row)
 
@@ -3069,7 +3305,25 @@ def next_back(stack, *, expected_codes=(0, 1), timeout=420):
 
 def next_command_for_row(stack, before, seed, row, mechanism):
     """Run the table's Next command and assert the resulting state."""
-    if row in ("rehearsal", "waiting", "stopped", "copied", "pinned", "starting"):
+
+    def assert_archived_fresh_copy(old_copy_oid, label):
+        oids = stack.db_oids()
+        archived = [
+            oid
+            for name, oid in oids.items()
+            if re.fullmatch(COPY + r"_\d{8}_\d{6}_[0-9a-f]{8}", name)
+        ]
+        require(
+            old_copy_oid in archived,
+            f"{label}: the confirmed copy was not archived with its OID: {oids}",
+        )
+        require(COPY in oids, f"{label}: fresh copy missing after the new attempt")
+        require(
+            oids[COPY] not in (old_copy_oid, before["oids"]["prefixd"]),
+            f"{label}: the fresh attempt reused the old copy or the former live database",
+        )
+
+    if row in ("rehearsal", "waiting", "stopped", "pinned", "starting"):
         run, code = next_apply(stack, expected_codes=(0,))
         require(code == 0, "next apply failed")
         wait_new_running(stack)
@@ -3083,27 +3337,53 @@ def next_command_for_row(stack, before, seed, row, mechanism):
             "next apply lost copy/archive",
         )
         assert_active_rules_survive(stack, before, seed)
-    elif row == "final":
+    elif row in ("copied", "final"):
+        old_copy_oid = stack.db_oids()[COPY]
         run, code = next_apply(stack, expected_codes=(0,))
-        require(code == 0, "final+old pins did not finish the new attempt")
-        wait_new_running(stack)
-        require(stack.schema() == 46, "final next apply did not migrate")
-        oids = stack.db_oids()
+        require(code == 0, f"{row} rerun did not finish the new attempt\n{run.stdout}")
         require(
-            any(re.fullmatch(COPY + r"_\d{8}_\d{6}_[0-9a-f]{8}", name) for name in oids),
-            "final+old pins did not archive the old copy under a unique name",
+            "Type 0.32.0 to start" in run.stdout,
+            f"{row} rerun did not require fresh confirmation",
         )
-        require(COPY in oids, "fresh copy missing after new attempt")
+        require(
+            re.search(r"running again with your data|Going back to 0\.31\.1", run.stdout),
+            f"{row} rerun did not restore the old version before the fresh attempt",
+        )
+        assert_confirmation(run.stdout, stack)
+        wait_new_running(stack)
+        require(stack.schema() == 46, f"{row} next apply did not migrate")
+        require(pins_kind(stack, before) == "new", f"{row} next apply pins missing")
+        assert_archived_fresh_copy(old_copy_oid, row)
         assert_active_rules_survive(stack, before, seed)
     elif row == "rollback":
-        run, code = next_apply(stack, expected_codes=(1, 0))
+        run, code = next_apply(stack, expected_codes=(1,))
         require(code == 1, f"rollback resume apply exited {code}\n{run.stdout}")
+        require(
+            re.search(r"going back|running again with your data", run.stdout, re.I),
+            f"returning apply did not report the way back: {run.stdout[-800:]}",
+        )
+        require(
+            not re.search(r"0\.32\.0 failed|prefixd 0\.32\.0 is running|ready at", run.stdout),
+            "returning apply restarted the failed new version instead of going back",
+        )
         wait_old_running(stack)
         require(stack.schema() == 39, "rollback resume did not restore old schema")
         require(pins_kind(stack, before) == "old", "rollback resume pins missing")
+        oids = stack.db_oids()
         require(
-            any(name.startswith("prefixd_failed_") for name in stack.db_oids()),
+            any(name.startswith("prefixd_failed_") for name in oids),
             "rollback resume did not keep the failed database",
+        )
+        require(
+            stack.sql("SELECT count(*) FROM schema_migrations WHERE version > 39") == "0",
+            "rollback resume left a newer migration in the live database",
+        )
+        dashboard = stack.container_snapshot("dashboard")
+        require(
+            dashboard is not None
+            and dashboard["running"]
+            and dashboard["image_id"] == before["dashboard"]["image_id"],
+            "rollback resume did not restore the old dashboard",
         )
         assert_active_rules_survive(stack, before, seed)
     elif row == "swapped":
@@ -3139,16 +3419,11 @@ def next_command_for_row(stack, before, seed, row, mechanism):
                 wait_new_running(stack)
             assert_active_rules_survive(stack, before, seed)
     elif row == "oldpins":
-        controller = stack.container_snapshot("prefixd-rustbgpd")
-        if not (
-            controller
-            and controller["running"]
-            and controller["image_id"] == before["controller"]["image_id"]
-        ):
-            if mechanism in ("next",):
-                run, code = next_back(stack, expected_codes=(0, 1))
-            else:
-                run, code = next_apply(stack, expected_codes=(0, 1, 14))
+        if mechanism == "next":
+            run, code = next_back(stack, expected_codes=(0, 1))
+        else:
+            run, code = next_apply(stack, expected_codes=(0, 1))
+        require(code in (0, 1), f"oldpins next command exited {code}\n{run.stdout}")
         wait_old_running(stack)
         require(pins_kind(stack, before) == "old", "oldpins next command did not keep old pins")
         require(
@@ -3156,6 +3431,10 @@ def next_command_for_row(stack, before, seed, row, mechanism):
             "oldpins lost the failed database",
         )
         require(stack.schema() == 39, "oldpins schema is not 39")
+        require(
+            not stack.state_path().exists(),
+            "oldpins next command left the journal behind",
+        )
         assert_active_rules_survive(stack, before, seed)
     elif row == "dashboard":
         # If a plain up -d already replaced the dashboard, apply finishes/cleans.
@@ -3176,6 +3455,10 @@ def next_command_for_row(stack, before, seed, row, mechanism):
         assert_active_rules_survive(stack, before, seed)
     else:
         raise ValueError(row)
+    require(
+        not stack.state_path().exists(),
+        f"{row}: the next command left the journal behind",
+    )
 
 
 def late_resume_case(ctx, major, back):
@@ -3238,11 +3521,23 @@ def kill_row_case(ctx, major, row, mechanism="next"):
             stack.simulate_reboot()
             assert_reboot_state(stack, before, row)
         elif mechanism == "up":
+            pre = stack.service_container("prefixd-rustbgpd")
             result = stack.plain_up()
             require(
                 result.returncode == 0, f"plain up -d failed ({result.returncode}): {result.stderr}"
             )
             time.sleep(1.0)
+            if row == "rollback":
+                post = stack.service_container("prefixd-rustbgpd")
+                require(
+                    pre is not None
+                    and post is not None
+                    and (
+                        post["Id"] != pre["Id"]
+                        or post["State"].get("StartedAt") != pre["State"].get("StartedAt")
+                    ),
+                    "plain up -d did not start or recreate the new controller",
+                )
             assert_up_state(stack, before, row)
         elif mechanism == "down":
             result = stack.compose_down()
@@ -3266,6 +3561,14 @@ def kill_row_case(ctx, major, row, mechanism="next"):
                 f"plain up -d after down failed ({result.returncode}): {result.stderr}",
             )
             time.sleep(1.0)
+            if row == "rollback":
+                post = stack.service_container("prefixd-rustbgpd")
+                require(
+                    post is not None
+                    and post["Image"] == stack.ctx.lab.new_controller_id
+                    and post["State"].get("StartedAt"),
+                    "plain up -d after down did not start the new controller",
+                )
             assert_up_state(stack, before, row)
         else:
             raise ValueError(mechanism)
@@ -3296,6 +3599,7 @@ CASES = {
     "late-apply": lambda ctx, major: late_resume_case(ctx, major, False),
     "late-back": lambda ctx, major: late_resume_case(ctx, major, True),
 }
+CASES.update(update_apply_cases.register(sys.modules[__name__]))
 OLD_WRITES = ("withdraw", "create", "extend", "ban", "token", "revoke", "password", "pause")
 for _kind in OLD_WRITES:
     CASES["old-" + _kind] = lambda ctx, major, kind=_kind: old_write_case(ctx, major, kind)

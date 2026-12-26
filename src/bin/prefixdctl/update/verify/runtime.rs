@@ -35,7 +35,7 @@ const HELPER_LIMIT: Duration = Duration::from_secs(60);
 const HELPER_REMOVE_LIMIT: Duration = Duration::from_secs(30);
 const STOP_LIMIT: Duration = Duration::from_secs(75);
 const QUICK_STOP_LIMIT: Duration = Duration::from_secs(25);
-const UP_LIMIT: Duration = Duration::from_secs(60);
+const UP_LIMIT: Duration = Duration::from_secs(90);
 const SUPPORT_LIMIT: Duration = Duration::from_secs(120);
 const PROBE_LIMIT: Duration = Duration::from_secs(10);
 
@@ -290,6 +290,16 @@ impl Runtime {
         Ok(container.image_id == expected)
     }
 
+    pub(super) async fn controller_ready(&self) -> bool {
+        if let Ok(Some(c)) = self.container(Role::Controller).await
+            && c.running
+            && !c.restarting
+        {
+            return matches!(self.probe_controller(&c.id).await, Ok(true));
+        }
+        false
+    }
+
     async fn probe_controller(&self, id: &str) -> Result<bool, &'static str> {
         let mut cmd = compose::docker();
         cmd.args(["exec", id, "bash", "-c", CONTROLLER_PROBE]);
@@ -529,10 +539,10 @@ impl Runtime {
         }
         let mut cmd = compose::docker();
         cmd.args(["rm", "-f", &helper.id]);
-        match capture_with(cmd, HELPER_REMOVE_LIMIT, None).await {
-            Ok(_) | Err(CommandError::Exited(_)) => Ok(()),
-            Err(_) => Err(HELPER_REMOVE),
-        }
+        capture_with(cmd, HELPER_REMOVE_LIMIT, None)
+            .await
+            .map(|_| ())
+            .map_err(|_| HELPER_REMOVE)
     }
 
     /// Remove only helper containers created for this Compose project.

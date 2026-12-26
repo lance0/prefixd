@@ -2248,8 +2248,8 @@ def run_tests(ctx):
             ("hold_pending_withdrawal", test_pending_withdrawal),
             ("hold_recheck", test_recheck),
             ("lost_before_create", lambda: test_unclear_copy("before", "not copied")),
-            ("lost_after_commit", lambda: test_unclear_copy("after", "copied")),
-            ("timeout_after_commit", lambda: test_unclear_copy("timeout", "copied")),
+            ("lost_after_commit", lambda: test_unclear_copy("after", "copied without fence")),
+            ("timeout_after_commit", lambda: test_unclear_copy("timeout", "copied without fence")),
             ("backend_still_present", lambda: test_unclear_copy("unknown", "unknown")),
             (
                 "hold_enforced_diversion_and_dry_run_control",

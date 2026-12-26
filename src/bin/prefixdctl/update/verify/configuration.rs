@@ -46,7 +46,7 @@ const EXTRA_LEASE_INTENT: &str = "The controller reports leased intent but the d
 // Docker can also exit 1 before it starts the process. Reserve 42 for a
 // rejection from prefixd itself; a failed pull or launch is missing evidence.
 // The time limit runs inside: killing the client does not stop a container.
-const CHECK: &str = "timeout -k 5 60 /usr/local/bin/prefixd --check --config /etc/prefixd; case $? in 0) exit 0;; 1) exit 42;; *) exit 125;; esac";
+const CHECK: &str = "timeout -k 3 12 /usr/local/bin/prefixd --check --config /etc/prefixd; case $? in 0) exit 0;; 1) exit 42;; *) exit 125;; esac";
 
 enum ReadFile {
     Present(Vec<u8>),
@@ -267,7 +267,7 @@ async fn run_image_check(runtime: &Runtime, reference: &str) -> ImageCheck {
         return ImageCheck::Unavailable;
     }
     cmd.arg(image).args(["-c", CHECK]);
-    match super::capture_with(cmd, Duration::from_secs(300), None).await {
+    match capture(cmd).await {
         Ok(_) => ImageCheck::Valid,
         Err(super::CommandError::Exited(42)) => ImageCheck::Rejected,
         Err(_) => ImageCheck::Unavailable,

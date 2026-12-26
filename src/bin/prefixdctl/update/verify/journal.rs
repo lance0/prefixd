@@ -48,7 +48,14 @@ pub(super) fn load<T: DeserializeOwned>() -> Result<Option<T>> {
     }
 }
 
-fn replace(path: &Path, bytes: &[u8], original: Option<&str>) -> Result<()> {
+pub(super) const TOO_LATE: &str = "The copy handoff took too long. Keeping the old pins.";
+
+fn replace(
+    path: &Path,
+    bytes: &[u8],
+    original: Option<&str>,
+    deadline: Option<tokio::time::Instant>,
+) -> Result<()> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -62,6 +69,9 @@ fn replace(path: &Path, bytes: &[u8], original: Option<&str>) -> Result<()> {
     {
         return Err(CHANGED);
     }
+    if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+        return Err(TOO_LATE);
+    }
     temp.persist(path).map_err(|_| DISK)?;
     File::open(dir).and_then(|f| f.sync_all()).map_err(|_| DISK)
 }
@@ -70,6 +80,7 @@ pub(super) fn save(state: &impl Serialize) -> Result<()> {
     replace(
         Path::new(FILE),
         &serde_json::to_vec(state).map_err(|_| DISK)?,
+        None,
         None,
     )
 }
@@ -165,6 +176,19 @@ impl Pins {
     }
 
     pub fn set(&self, images: &[String; 2], new: bool) -> Result<()> {
+        self.write(images, new, None)
+    }
+
+    pub fn set_before(&self, images: &[String; 2], end: tokio::time::Instant) -> Result<()> {
+        self.write(images, true, Some(end))
+    }
+
+    fn write(
+        &self,
+        images: &[String; 2],
+        new: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<()> {
         let text = environment()?;
         self.classify(&text)?;
         let next = render(&text, images)?;
@@ -172,7 +196,7 @@ impl Pins {
             return Err(CHANGED);
         }
         if next != text {
-            replace(Path::new(".env"), next.as_bytes(), Some(&text))?;
+            replace(Path::new(".env"), next.as_bytes(), Some(&text), deadline)?;
         }
         Ok(())
     }

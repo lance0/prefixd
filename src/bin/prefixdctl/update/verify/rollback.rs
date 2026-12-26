@@ -19,6 +19,8 @@ const LIVE: &str = "prefixd";
 const STATUS_LIMIT: Duration = Duration::from_secs(20);
 const QUERY_LIMIT: Duration = Duration::from_secs(120);
 const TRANSACTION_LIMIT: Duration = Duration::from_secs(30);
+// Reading the compared tables is bounded apart from the rename.
+const CHECK_LIMIT: Duration = Duration::from_secs(10);
 const SWAP_LIMIT: Duration = Duration::from_secs(10);
 const ARCHIVED_MARK: &str = "prefixd_upgrade_archive:";
 const FAILED_MARK: &str = "prefixd_upgrade_failed:";
@@ -42,8 +44,6 @@ const STATE: &str = "PostgreSQL database state differs from the recorded upgrade
 const BUSY: &str = "A database migration or another database session is active";
 const READY: &str = "The new controller recorded that it became ready; do not go back";
 const RECOVERING: &str = "PostgreSQL is recovering or read-only; do not go back or swap databases";
-const NO_ARCHIVE: &str =
-    "The copy database cannot be archived while the live database schema differs from it";
 const UNSAFE_NAME: &str = "Invalid database or container name for going back";
 const SWAP_FAILED: &str = "The database swap failed or its outcome is unknown; inspect the recorded database OIDs before continuing";
 const ARCHIVE_FAILED: &str = "The copy archive rename failed or its outcome is unknown; inspect the database names before continuing";
@@ -129,6 +129,14 @@ impl PgSession {
             stdin,
             lines: BufReader::new(stdout).lines(),
         })
+    }
+
+    async fn pid(&mut self) -> Result<u32> {
+        self.query("SELECT pg_backend_pid();")
+            .await?
+            .trim()
+            .parse()
+            .map_err(|_| SERVER)
     }
 
     async fn send(&mut self, script: &str) -> Result<()> {
@@ -324,8 +332,11 @@ async fn read_catalog(pg: &str, copy: &str, other: &str) -> Result<Catalog> {
 }
 
 fn state_sql() -> String {
+    // Comparison sessions run under an exclusive pg_database lock. A parallel
+    // scan would wait for workers that need that same catalog to attach.
     format!(
         "SET lock_timeout = '2s'; SET statement_timeout = '10s'; {SESSION_SETUP} \
+         SET max_parallel_workers_per_gather = 0; \
          SELECT json_build_object(\
          'recovering', pg_is_in_recovery(), \
          'schema', (SELECT max(version) FROM public.schema_migrations), \
@@ -367,6 +378,17 @@ async fn read_state(pg: &str, database: &str) -> Result<State> {
     .map_err(|_| SERVER)?
 }
 
+const COMPARE_PREFIX: &str = "Cannot confirm the copy matches live data in ";
+const COMPARE_SUFFIX: &str = ". No swap.";
+
+/// True only for a definite post-copy write found by `nothing_newer`.
+pub(super) fn newer_work(reason: &str) -> bool {
+    reason
+        .strip_prefix(COMPARE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(COMPARE_SUFFIX))
+        .is_some_and(|table| !table.is_empty())
+}
+
 fn ready_proof(live: &State, copy: Option<&State>) -> Result<bool> {
     if copy.is_some_and(|c| c.schema > live.schema) {
         return Err(SCHEMA);
@@ -378,9 +400,10 @@ fn ready_proof(live: &State, copy: Option<&State>) -> Result<bool> {
     Ok(live.ready.iter().any(|row| !copy_rows.contains(row)))
 }
 
-// No data rows cross the psql pipe. Compare the high-water marks including
-// receipt counts (ties and backdated receipts), and digest only stable fields
-// on the smaller mutable tables. The guard keeps new sessions out throughout.
+// Compare only promised state: receipts, rules, acks, operator settings, audit.
+// Derived/short-lived tables (signals, observed rules, incidents, pause events,
+// attack ends) are rebuilt or expire; safelist, scrubber, and speaker writes are
+// audited in the same transaction or repeat from the same files at startup.
 async fn nothing_newer(copy: &mut PgSession, live: &mut PgSession) -> Result<()> {
     macro_rules! compare {
         ($table:literal, $sql:expr) => {{
@@ -389,9 +412,18 @@ async fn nothing_newer(copy: &mut PgSession, live: &mut PgSession) -> Result<()>
                 $table,
                 ". No swap."
             );
+            let unreadable = concat!(
+                "Cannot read the copy or live data in ",
+                $table,
+                ". No swap."
+            );
             let sql = $sql;
-            let (a, b) = tokio::try_join!(copy.query(sql), live.query(sql)).map_err(|_| reason)?;
-            if a.is_empty() || a != b {
+            let (a, b) =
+                tokio::try_join!(copy.query(sql), live.query(sql)).map_err(|_| unreadable)?;
+            if a.is_empty() || b.is_empty() {
+                return Err(unreadable);
+            }
+            if a != b {
                 return Err(reason);
             }
         }};
@@ -409,33 +441,23 @@ async fn nothing_newer(copy: &mut PgSession, live: &mut PgSession) -> Result<()>
                 $table, $(" WHERE ", $filter,)? ") entries;"))
         };
     }
-    // Retrying a failed ban can change the outcome without another receipt.
-    // Fold updates into a bounded aggregate, including ties on wall clocks.
-    check!("events", "count(*), max(ingested_at), bit_xor(hash_record_extended(
-        ROW(event_id,outcome,outcome_reason,outcome_mitigation_ids,port_coverage,attack_rules_refused),0))");
+    check!("events", "coalesce(max(ingested_at)::text, 'none')");
     check!(
         "mitigations",
-        "count(*), max(created_at), max(updated_at), max(withdrawn_at),
-        max(acknowledged_at), count(acknowledged_at), bit_xor(hash_record_extended(
-        ROW(mitigation_id,updated_at,expires_at,status,last_event_id),0))"
+        "max(updated_at), max(acknowledged_at), count(acknowledged_at)"
     );
     check!(
         "withdrawal_requests",
-        "count(*), max(requested_at), max(completed_at), count(completed_at)"
+        "max(requested_at), max(completed_at)"
     );
     check!(
         "audit_log",
-        "count(*), max(timestamp)",
+        "coalesce(max(timestamp)::text, 'none')",
         "(actor_type,actor_id,action) IS DISTINCT FROM ('system','startup','tag_origin_mode')"
     );
     exact!("operators", "operator_id, username, password_hash, role");
     exact!("api_tokens", "token_id, revoked_at");
-    exact!(
-        "safelist",
-        "prefix, added_at, added_by, reason, expires_at",
-        "(added_by, reason) IS DISTINCT FROM ('config', 'from prefixd.yaml')"
-    );
-    exact!("automation_controls", "pop, revision");
+    exact!("automation_controls", "pop, revision", "revision > 0");
     exact!(
         "notification_preferences",
         "operator_id, muted_events, quiet_hours_start, quiet_hours_end"
@@ -444,34 +466,6 @@ async fn nothing_newer(copy: &mut PgSession, live: &mut PgSession) -> Result<()>
         "oidc_identities",
         "identity_id, display_name, deleted_at, sign_in_cutoff"
     );
-    exact!(
-        "speaker_targets",
-        "target_id, backend, endpoint, routing_namespace"
-    );
-    exact!("speaker_pop_bindings", "pop, target_id");
-    check!(
-        "attack_ends",
-        "count(*), max(ended_at)",
-        "ended_by <> 'safelist'"
-    );
-    check!(
-        "corroborating_signals",
-        "count(*), max(ingested_at),
-        bit_xor(hash_record_extended(ROW(signal_id,attached_group_ids),0))"
-    );
-    check!("signal_group_events", "count(*)");
-    check!("signal_groups", "count(*), max(created_at), bit_xor(hash_record_extended(
-        ROW(group_id,status,derived_confidence,source_count,corroboration_met,primary_dimensions,pass_stamp),0))");
-    check!(
-        "observed_rules",
-        "count(*), max(sequence), max(unban_reported_at), count(unban_reported_at)"
-    );
-    check!(
-        "operations_incidents",
-        "count(*), max(updated_at), max(resolved_at)"
-    );
-    check!("automation_paused_events", "count(*), max(revision)");
-    exact!("scrubber_diversions", "id, admission_revision, status");
     Ok(())
 }
 
@@ -534,25 +528,12 @@ fn swap_guard_sql(
 
 fn swap_finish_sql(copy: &str, failed: &str, expected: &Status) -> Result<String> {
     let copy_oid = expected.copy.ok_or(STATE)?;
-    let cluster = &expected.cluster;
-    if !valid_cluster(cluster) {
-        return Err(CLUSTER);
-    }
     let mark = format!("{FAILED_MARK}{failed}");
     Ok(format!(
         "SET search_path = pg_catalog; \
          DO $check$ \
-         DECLARE \
-           cluster text; live_oid oid; copy_oid oid; failed_oid oid; busy bigint; \
+         DECLARE busy bigint; \
          BEGIN \
-           SELECT system_identifier::text INTO cluster FROM pg_control_system(); \
-           IF cluster IS DISTINCT FROM {} THEN RAISE EXCEPTION 'cluster'; END IF; \
-           SELECT oid INTO live_oid FROM pg_catalog.pg_database WHERE datname = {}; \
-           IF live_oid IS DISTINCT FROM {}::oid THEN RAISE EXCEPTION 'live'; END IF; \
-           SELECT oid INTO copy_oid FROM pg_catalog.pg_database WHERE datname = {}; \
-           IF copy_oid IS DISTINCT FROM {}::oid THEN RAISE EXCEPTION 'copy'; END IF; \
-           SELECT oid INTO failed_oid FROM pg_catalog.pg_database WHERE datname = {}; \
-           IF failed_oid IS NOT NULL THEN RAISE EXCEPTION 'failed'; END IF; \
            FOR i IN 1..40 LOOP \
              PERFORM pg_stat_clear_snapshot(); \
              SELECT count(*) INTO busy FROM pg_catalog.pg_stat_activity \
@@ -580,12 +561,6 @@ fn swap_finish_sql(copy: &str, failed: &str, expected: &Status) -> Result<String
          $verify$; \
          COMMIT; \
          SELECT 'SWAPPED';",
-        literal(cluster),
-        literal(LIVE),
-        expected.live,
-        literal(copy),
-        copy_oid,
-        literal(failed),
         literal(LIVE),
         literal(copy),
         ident(LIVE),
@@ -756,32 +731,18 @@ pub(super) async fn swap(pg: &str, copy: &str, failed: &str, expected: &Status) 
     if expected.migrating {
         return Err(BUSY);
     }
-    let attempt = timeout(SWAP_LIMIT, async {
-        let mut maintenance = PgSession::open(pg, "postgres").await?;
-        let mut live = PgSession::open(pg, LIVE).await?;
-        let mut copy_session = PgSession::open(pg, copy).await?;
-        let maintenance_pid: u32 = maintenance
-            .query("SELECT pg_backend_pid();")
-            .await?
-            .trim()
-            .parse()
-            .map_err(|_| SERVER)?;
-        let live_pid: u32 = live
-            .query("SELECT pg_backend_pid();")
-            .await?
-            .trim()
-            .parse()
-            .map_err(|_| SERVER)?;
-        let copy_pid: u32 = copy_session
-            .query("SELECT pg_backend_pid();")
-            .await?
-            .trim()
-            .parse()
-            .map_err(|_| SERVER)?;
+    let mut maintenance = timeout(CHECK_LIMIT, async {
+        let (mut maintenance, mut live, mut copy_session) = tokio::try_join!(
+            PgSession::open(pg, "postgres"),
+            PgSession::open(pg, LIVE),
+            PgSession::open(pg, copy)
+        )?;
+        let (maintenance_pid, live_pid, copy_pid) =
+            tokio::try_join!(maintenance.pid(), live.pid(), copy_session.pid())?;
         let guard = swap_guard_sql(copy, failed, expected, live_pid, copy_pid, maintenance_pid)?;
         maintenance.query(&guard).await.map_err(|_| SWAP_FAILED)?;
-        let live_state = session_state(&mut live).await?;
-        let copy_state = session_state(&mut copy_session).await?;
+        let (live_state, copy_state) =
+            tokio::try_join!(session_state(&mut live), session_state(&mut copy_session))?;
         if live_state.recovering || copy_state.recovering {
             return Err(RECOVERING);
         }
@@ -795,21 +756,22 @@ pub(super) async fn swap(pg: &str, copy: &str, failed: &str, expected: &Status) 
             return Err(READY);
         }
         nothing_newer(&mut copy_session, &mut live).await?;
-        copy_session.close().await?;
-        live.close().await?;
+        tokio::try_join!(copy_session.close(), live.close())?;
+        Ok::<_, &'static str>(maintenance)
+    })
+    .await
+    .map_err(|_| "Checking for newer work timed out. No swap.")??;
+    timeout(SWAP_LIMIT, async {
         let finish = swap_finish_sql(copy, failed, expected)?;
         let output = maintenance.query(&finish).await.map_err(|_| SWAP_FAILED)?;
         if !output.lines().any(|line| line.trim() == "SWAPPED") {
             return Err(SWAP_FAILED);
         }
         let _ = maintenance.close().await;
-        Ok::<(), &'static str>(())
+        Ok(())
     })
-    .await;
-    match attempt {
-        Ok(result) => result,
-        Err(_) => Err(SWAP_FAILED),
-    }
+    .await
+    .map_err(|_| SWAP_FAILED)?
 }
 
 pub(super) async fn archive(pg: &str, copy: &str, archive: &str, expected: &Status) -> Result<()> {
@@ -824,50 +786,6 @@ pub(super) async fn archive(pg: &str, copy: &str, archive: &str, expected: &Stat
         || !valid_archive_name(copy, archive)
     {
         return Err(UNSAFE_NAME);
-    }
-    if !valid_cluster(&expected.cluster) {
-        return Err(CLUSTER);
-    }
-    if expected.ready {
-        return Err(READY);
-    }
-    let expected_copy = expected.copy.ok_or(STATE)?;
-    if expected.live == expected_copy {
-        return Err(STATE);
-    }
-    let catalog = read_catalog(pg, copy, archive).await?;
-    if catalog.recovering {
-        return Err(RECOVERING);
-    }
-    if catalog.cluster != expected.cluster {
-        return Err(CLUSTER);
-    }
-    let live = parse_oid(catalog.live)?.ok_or(SERVER)?;
-    let copy_oid = parse_oid(catalog.copy)?.ok_or(STATE)?;
-    if parse_oid(catalog.failed)?.is_some() {
-        return Err(STATE);
-    }
-    if live != expected.live || copy_oid != expected_copy {
-        return Err(STATE);
-    }
-    let live_state = read_state(pg, LIVE).await?;
-    let copy_state = read_state(pg, copy).await?;
-    if live_state.recovering || copy_state.recovering {
-        return Err(RECOVERING);
-    }
-    if live_state.migrating || copy_state.migrating {
-        return Err(BUSY);
-    }
-    let live_schema = live_state.schema;
-    let copy_schema = copy_state.schema;
-    if live_schema == 0 || copy_schema == 0 || live_schema != copy_schema {
-        return Err(NO_ARCHIVE);
-    }
-    if live_schema != expected.schema {
-        return Err(STATE);
-    }
-    if ready_proof(&live_state, Some(&copy_state))? {
-        return Err(READY);
     }
     archive_transaction(pg, copy, archive, expected).await
 }
@@ -950,6 +868,13 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        let million = std::env::var_os("PREFIXD_TEST_MILLION_EVENTS").is_some();
+        let seed_events: i64 = if million { 1_000_000 } else { 1_000 };
+        sqlx::query("INSERT INTO events (event_id, external_event_id, source, event_timestamp, ingested_at, victim_ip, vector, top_dst_ports_json) SELECT gen_random_uuid(), 'seed-' || g, 'seed', now() - (g || ' seconds')::interval, now() - (g || ' seconds')::interval, '192.0.2.' || ((g % 250) + 1), 'udp_flood', '[]' FROM generate_series(1, $1::bigint) AS g")
+            .bind(seed_events)
+            .execute(&pool)
+            .await
+            .unwrap();
         pool.close().await;
         run_psql(
             pg.id(),
@@ -994,27 +919,95 @@ mod tests {
             i64::from(session_state(&mut live).await.unwrap().schema),
             i64::from(migrate::LATEST_VERSION)
         );
-        nothing_newer(&mut copy, &mut live).await.unwrap();
-        sqlx::query("UPDATE mitigations SET acknowledged_at = now()")
-            .execute(&pool)
+        for session in [&mut live, &mut copy] {
+            let count = session
+                .query("SELECT count(*) FROM public.events;")
+                .await
+                .unwrap();
+            assert_eq!(count.trim(), seed_events.to_string());
+        }
+        // Reproduce the connection guard, including on tables large enough
+        // for PostgreSQL to choose a parallel scan.
+        let mut guard = PgSession::open(pg.id(), "postgres").await.unwrap();
+        guard
+            .query("BEGIN; LOCK pg_catalog.pg_database IN ACCESS EXCLUSIVE MODE;")
             .await
             .unwrap();
-        assert!(
-            nothing_newer(&mut copy, &mut live)
-                .await
-                .unwrap_err()
-                .contains("mitigations")
-        );
-        sqlx::query("ALTER TABLE events RENAME COLUMN ingested_at TO missing")
-            .execute(&pool)
+        let started = std::time::Instant::now();
+        timeout(CHECK_LIMIT, nothing_newer(&mut copy, &mut live))
             .await
+            .unwrap()
             .unwrap();
-        assert!(
-            nothing_newer(&mut copy, &mut live)
-                .await
-                .unwrap_err()
-                .contains("events")
-        );
+        let elapsed = started.elapsed();
+        guard.query("ROLLBACK;").await.unwrap();
+        if million {
+            eprintln!("nothing_newer with 1,000,000 events: {elapsed:?}");
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "nothing_newer with 1,000,000 events took {elapsed:?}"
+            );
+        }
+
+        // Derived and background rows pass; receipts and promises still refuse.
+        for (sql, table) in [
+            (
+                "INSERT INTO signal_groups (group_id, victim_ip, vector, window_expires_at,
+                    derived_confidence)
+                 VALUES (gen_random_uuid(), '192.0.2.90', 'udp_flood',
+                    now() + interval '1 hour', 0.1)",
+                "",
+            ),
+            (
+                "UPDATE events SET outcome = 'failed'
+                 WHERE event_id = (SELECT event_id FROM events LIMIT 1)",
+                "",
+            ),
+            (
+                "INSERT INTO automation_controls (pop) VALUES ('harmless-pop')",
+                "",
+            ),
+            (
+                "UPDATE automation_controls SET revision = 1 WHERE pop = 'harmless-pop'",
+                "automation_controls",
+            ),
+            (
+                "UPDATE audit_log SET actor_type = 'operator' WHERE action = 'tag_origin_mode'",
+                "audit_log",
+            ),
+            (
+                "UPDATE mitigations SET acknowledged_at = now()",
+                "mitigations",
+            ),
+            (
+                "INSERT INTO events (event_id, external_event_id, source, event_timestamp,
+                    ingested_at, victim_ip, vector, top_dst_ports_json)
+                 VALUES (gen_random_uuid(), 'future-event', 'seed',
+                    now() + interval '1 hour', now() + interval '1 hour',
+                    '192.0.2.91', 'udp_flood', '[]')",
+                "events",
+            ),
+            (
+                "ALTER TABLE events RENAME COLUMN ingested_at TO missing",
+                "events",
+            ),
+        ] {
+            // Keep the harmless rows. Roll each conflicting write back so
+            // that it cannot mask the next one. A failed query ends psql.
+            if table.is_empty() {
+                sqlx::query(sql).execute(&pool).await.unwrap();
+                nothing_newer(&mut copy, &mut live).await.unwrap();
+            } else {
+                live.query(&format!("BEGIN; SET LOCAL search_path = public; {sql};"))
+                    .await
+                    .unwrap();
+                let reason = nothing_newer(&mut copy, &mut live).await.unwrap_err();
+                assert!(reason.contains(table), "{table}: {reason}");
+                assert_eq!(newer_work(reason), !sql.starts_with("ALTER"));
+                if !sql.starts_with("ALTER") {
+                    live.query("ROLLBACK;").await.unwrap();
+                }
+            }
+        }
     }
 
     #[test]
