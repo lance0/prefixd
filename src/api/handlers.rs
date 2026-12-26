@@ -3431,11 +3431,16 @@ async fn admit_ban(
         if playbook_changed {
             group.playbook_name = matching_playbook.map(|p| p.name.clone());
         }
+        let half_life = correlation_config.effective_decay_half_life(playbook_override);
         if dims_changed || playbook_changed {
             turn.ensure().map_err(AppError)?;
-            repo.update_signal_group(&group, Some(turn.held()))
-                .await
-                .map_err(AppError)?;
+            repo.update_signal_group(
+                &group,
+                crate::db::GroupRefresh::Members(half_life),
+                Some(turn.held()),
+            )
+            .await
+            .map_err(AppError)?;
         }
 
         let is_new_group = group.group_id == new_group.group_id;
@@ -3496,7 +3501,6 @@ async fn admit_ban(
                 .map(|ge| (ge.confidence, ge.source_weight, ge.ingested_at))
                 .collect(),
         );
-        let half_life = correlation_config.effective_decay_half_life(playbook_override);
         let gate_at = jiff::Timestamp::now();
         let derived_confidence = CorrelationEngine::compute_derived_confidence_decayed(
             &confidence_triples,
@@ -3541,7 +3545,14 @@ async fn admit_ban(
                 revision: Some(automation.revision),
             };
             match repo
-                .corroborate_signal_group(&updated_group, &key, &[gate], false, Some(turn.held()))
+                .corroborate_signal_group(
+                    &updated_group,
+                    half_life,
+                    &key,
+                    &[gate],
+                    false,
+                    Some(turn.held()),
+                )
                 .await
             {
                 Err(PrefixdError::AutomationPaused) => {
@@ -3550,9 +3561,13 @@ async fn admit_ban(
                 result => result.map_err(AppError)?,
             }
         } else {
-            repo.update_signal_group(&updated_group, Some(turn.held()))
-                .await
-                .map_err(AppError)?;
+            repo.update_signal_group(
+                &updated_group,
+                crate::db::GroupRefresh::Members(half_life),
+                Some(turn.held()),
+            )
+            .await
+            .map_err(AppError)?;
         }
 
         // Record correlation metrics
@@ -4237,7 +4252,14 @@ async fn admit_ban(
             match repo.get_signal_group(group_id).await {
                 Ok(Some(mut group)) if turn.ensure().is_ok() => {
                     group.status = crate::correlation::SignalGroupStatus::Resolved;
-                    if let Err(e) = repo.update_signal_group(&group, Some(turn.held())).await {
+                    if let Err(e) = repo
+                        .update_signal_group(
+                            &group,
+                            crate::db::GroupRefresh::Members(0),
+                            Some(turn.held()),
+                        )
+                        .await
+                    {
                         tracing::warn!(error = %e, group_id = %group.group_id, "failed to mark signal group resolved");
                     }
                 }

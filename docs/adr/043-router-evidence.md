@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted 2026-12-22. Design only. See the [Junos qualification](../reference/qualification/junos-router-evidence-2026-12-22.md).
+Accepted 2026-12-22. The one-shot check exists as `prefixd-router-check`. The
+amendment of 2026-12-26 is accepted, not built yet. See the [Junos qualification](../reference/qualification/junos-router-evidence-2026-12-22.md).
 
 ## Context
 
@@ -81,3 +82,112 @@ reannouncement, deletion or a change to lease renewal.
 - Before any alert, qualify both families, churn, outages and recovery. Measure
   a 40-second detection goal. Only a confirmed gap should trigger a gap alert
   and degrade authenticated health.
+
+## Amendment 2026-12-26: router reports in the dashboard
+
+**Accepted, not built yet.** A separate process reads each router and writes one report file.
+The controller only reads that file and compares it with its own rules.
+
+```text
+router <--SSH, read-only-- reader (holds the key) --file--> controller (no key) --> rule page
+```
+
+It replaces these older statements: the vJunos-only and discard-only limits; the
+two-pass read, boot identity, full inventory and hidden-route views; "an unbound
+entry invalidates the table"; "do not report police installation"; "do not carry
+evidence into a new rule incarnation"; "an overlapping active rule makes the
+answer unknown regardless of term order"; and all of "Later slices", with its
+socket and 40-second goal. The rules on writes, logins and failed reads stay. The
+one-shot command keeps its own stricter answers.
+
+The reader gets no rule list, token, database or speaker access. The controller
+loads reports every five seconds in its own task and compares in memory when a
+page asks. Bans, withdrawals, expiry, renewal, reconciliation and readiness never
+use a report or wait for one. A report cannot cause a write.
+
+### Any Junos version, with a label
+
+Accept every Junos version whose replies parse completely and agree. Outside
+the tested list the page says: "Junos X was not tested with prefixd." No result
+on the operator's router removes that label. Reader and controller both require
+1 to 48 letters, digits, dots, hyphens or underscores as the version, or the
+result is unknown. No other router text reaches a page or a log.
+
+"Installed" needs three answers that agree: the only path, active and from
+the expected peer; `KRT in dfwd` with the expected action; and the entry in
+the dynamic filter, with its policer for a rate limit. Read only the `tsi` block
+that starts with `KRT`; re-advertising adds another. Junos Evolved, tested in a
+container, [left the filter empty](../reference/qualification/junos-named-reads-2026-12-26.md#second-build)
+even for a limit it did not enforce. Every accepted rule there is unknown.
+
+Compare parsed prefixes, port sets and rates, never text, and always with the
+current rule. An extra community, a second path or a part that cannot be read
+gives unknown, never "not seen", to every rule that can overlap that row. If
+its destination is unreadable, the whole family is unknown. Judge each family alone.
+A rule that overlaps others keeps its claim while every overlapping row can be
+read in full: the claim is about the entry, not about its effect.
+
+**These answers do not prove a drop.** In a [2022 report about physical MX
+routers](https://puck.nether.net/pipermail/juniper-nsp/2022-September/038959.html)
+all three agreed, the counter was rising, and the attack still arrived. The
+cause was not settled. So the page never says applied, working or blocked:
+
+| Page text | Condition |
+| --- | --- |
+| "edge-1 reports a matching rule" + "Does not prove that traffic is dropped." | Three answers agree |
+| "edge-1 reports a matching limit of 5 Mbit/s" + "More can pass in total." | The same, with rate and policer |
+| "edge-1 is still adding it" / "edge-1 refused it: import policy" | Queued / hidden by policy |
+| "Not seen in the latest read" | Absent from one complete read that began at least 15 s after the latest of: rule created, session up, first seen as exported to this peer |
+| "Unknown" + the reason | Anything else |
+| "Not checked" | No report for this peer, a kind of rule not supported yet, or a standby controller |
+
+"Not on edge-1", after two such reads in a row in one session, comes later.
+A [standard policer limits each forwarding engine](https://apps.juniper.net/feature-explorer/feature/5404),
+so a bundle across several can pass more. There is no self-check command. The
+operator test stays the [test with a receiver](../how-to/router-test-junos.md).
+
+### What keeps an old or foreign answer off the page
+
+- A report names both BGP addresses and counts only for the exported peer with
+  that router address. Two reports for one peer make both unknown. The reader
+  refuses two configurations for one router address.
+- A read must begin after the rule was created and the session came up. The
+  controller must also have first seen the report after the rule was created,
+  by its monotonic clock.
+- A report from the future when first seen is rejected for good. One already
+  there when the controller starts does not count until the next one replaces it.
+- A report expires after two of its own intervals plus 30 seconds, by its time
+  stamp or by the monotonic clock, whichever is first. A failed read replaces
+  the last good one. A pending withdrawal ends the claim.
+- Claims are about a matching rule, not about who installed it. After a new ban
+  with the same match and action, an old entry is still a matching rule.
+- Reports live in a small tmpfs volume. The reader empties it at start, renames
+  complete files into place, and removes a report when it stops or cannot write.
+  A report has a schema version and a size limit.
+
+### Load
+
+One open NETCONF session per router; check rights and version when it opens. If
+the router closes it while idle, open another; that is not a failed read. Each
+read makes seven requests, not 24: the speaker's session before and after, the
+`master` instance, and route table and filter per family. Name each one, or an
+edge router returns all of them; `master` also matches longer names. After a
+good read wait nine times as long as it took, but 30 to 120 seconds; an operator
+may raise the 30. Double the wait on failure, up to 300 seconds.
+
+[In the lab](../reference/qualification/junos-named-reads-2026-12-26.md#cost) a
+read of 500 rules per family took 4.7 s, used 4 to 10 points of router CPU and
+did not slow new rules. Hardware is unmeasured. Reads can write 30,000 lines a
+day to the router's command log; the setup guide must show how to exclude them.
+
+### Packaging and limits
+
+The released image gains the reader and an SSH client. An optional Compose file
+runs it with its own user and network and one configuration file per router.
+Only this container mounts the key. The controller mounts the reports read-only.
+
+One direct eBGP session per router and global tables first. A router with
+separate IPv4 and IPv6 sessions is not covered for now. Also not covered: GoBGP,
+which cannot report what each peer was sent; route reflectors; and VPN tables.
+A missing-rule alert needs its own 24-hour lab proof. Until then a report
+changes no health state.

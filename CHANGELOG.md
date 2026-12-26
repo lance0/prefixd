@@ -7,6 +7,256 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-26
+
+prefixd 0.32.0 can blackhole an address at transit providers, records attacks
+sent by customers, accepts Grafana Alerting webhooks and lets Admins pause and
+resume automation in the dashboard. It needs PostgreSQL 16 or later. The
+database upgrade is one-way: back up first, and upgrade all controllers together
+with the dashboard. Read the upgrade notes before starting, especially with
+overlapping customer networks, GoBGP on Compose or the FastNetMon notify script.
+
+### Upgrade notes
+
+- **[Database upgrade: PostgreSQL 16 or later and one-way migrations 040 to
+  046](docs/how-to/upgrading.md#database-migrations-040-to-046).** Schema 39
+  moves to 46 in one start; older binaries refuse schema 46, and prefixd now
+  refuses PostgreSQL older than 16 before changing the database (16 and 18 are
+  tested). Stop every controller sharing the database, verify a schema 39
+  backup, and upgrade all controllers with the dashboard using the
+  [0.31.1 to 0.32.0 guide](docs/how-to/upgrading.md#v0311--0320). Migrations
+  040, 041, and 045 lock `mitigations`, `operations_incidents`, and
+  `observed_rules` briefly; 042 and 044 lock `events` for a full read (0.1 to
+  10 s for 042 and under 1 s for 044 on 1 million events in tests); 043 and 046
+  lock no existing tables.
+- **[Shorten any `customer_id` or `pop` over 255 UTF-8
+  bytes](docs/how-to/upgrading.md#length-limits-for-customer-ids-and-the-pop).**
+  Startup, reload, and `prefixd --check` now refuse longer values; run the new
+  `--check` first, and do not rename `pop` in place. The corroborator route now
+  returns `400` instead of `500` when `vector`, `customer_id`, `pop`,
+  `service_id`, or `interface` exceeds 255 bytes.
+- **[Check overlapping customer prefixes before
+  upgrading](docs/how-to/upgrading.md#inventory-ownership-by-longest-prefix).**
+  Host reports now go to the longest containing prefix instead of the first
+  customer in `inventory.yaml`. Run `prefixd --check`: duplicate networks or
+  assets across customers are refused, and nested networks can change ownership.
+  Affected live host rules stop renewing; adjust overlaps with no live rule.
+- **[Update clients for separate controller and detector
+  incidents](docs/how-to/upgrading.md#separate-detector-incidents-and-migration-041).**
+  `GET /v1/health/detail` replaces `operations.incident` with
+  `operations.incidents` and adds `kind`. WebSocket `operations_incident` frames
+  add `kind`; webhooks, PagerDuty, and Opsgenie add `incident_kind`.
+  `operations.recovered` now names ended causes in plain text. Match both
+  `operations incident write failed` and `operations incident evaluation failed`
+  in log alerts.
+- **[Update SQL reports reading
+  `mitigations.unban_hold_until`](docs/how-to/upgrading.md#unban-hold-and-migration-040).**
+  Migration 040 renames the column to `unban_hold_requested_until`, which can
+  exceed `expires_at`; cap SQL reads with `CASE WHEN unban_hold_requested_until
+  IS NOT NULL THEN LEAST(unban_hold_requested_until, expires_at) END`. In the
+  API, `unban_hold_until` can now rise with `expires_at`.
+- **[Update scripts that create mitigations by
+  hand](docs/how-to/upgrading.md#changed-answers-when-creating-mitigations-by-hand).**
+  When a database COMMIT gets no reply on manual mitigation, VPN, or
+  upstream-change routes, prefixd now returns `503` `creation_unknown` instead
+  of `500` `internal_error`; check whether the rule exists before retrying.
+  `POST /v1/mitigations` with `"action": "blackhole"` now refuses unknown
+  fields with `400`.
+- **[Replace copied event cleanup SQL and review custom `events`
+  autovacuum](docs/how-to/upgrading.md#attacks-sent-by-customers-and-migration-042).**
+  The retention query now keeps customer outgoing attacks for 90 days instead of
+  7, and migration 044 resets `autovacuum_vacuum_insert_*` on `events` (every
+  10,000 inserts). Check filters on `event.outgoing_only` alerts (native
+  FastNetMon outgoing vectors can change); `reject` audits add `customer_id`.
+- **[Update scripts that parse dashboard CSV exports by splitting on
+  commas](docs/how-to/upgrading.md#dashboard-csv-exports).** Every dashboard
+  CSV export now quotes every cell and prefixes formula-like cells (including
+  leading tabs, line breaks, full-width `＝`, `＋`, `－`, `＠`, or formulas
+  after semicolons or line breaks) so spreadsheets keep them as text. Use a real
+  CSV parser.
+- **[GoBGP on Compose: move `ports` and `networks` overrides from `gobgp` to
+  `gobgp-net`](docs/how-to/upgrading.md#gobgp-network-service).** A leftover
+  `ports: !reset []` on `gobgp` publishes port 179 again without a warning;
+  verify `gobgp-net` ports first and repeat any `logging` override there. Stop
+  `prefixd-gobgp` in a quiet window and run `docker compose --profile gobgp up
+  -d --no-build`. GoBGP recreates once, dropping BGP sessions briefly.
+- **[Move the speaker to rustbgpd
+  0.90.3](docs/how-to/upgrading.md#move-rustbgpd-to-0903).** Compose and CI
+  now pin 0.90.3; the minimum stays 0.88.0, and 0.90.0 to 0.90.2 remain
+  accepted. Restarting the speaker drops BGP sessions, so pick a quiet window
+  and settle pending confirmed config changes first. `rbgp prepare-restart`
+  helps only on later restarts, because the old binary performs this stop.
+- **[Replace installed copies of `prefixd-fastnetmon.sh` and check the
+  `ack_flood`
+  playbook](docs/how-to/upgrading.md#fastnetmon-syn-and-ack-floods-in-the-notify-script).**
+  Incoming TCP reports with a SYN rate at or below 60% of TCP (including zero
+  SYN with both counters present) or no higher than UDP or ICMP now select
+  `ack_flood` instead of `syn_flood` when traffic-share checks pass. The native
+  JSON endpoint is unchanged.
+
+### Known limitations
+
+- **Do not count Junos FlowSpec rules over SNMP.** On a virtual router the count
+  was far too low, or zero, while rules changed, although the rules were
+  installed and the query succeeded. Use the
+  [`show firewall filter` commands](docs/how-to/is-my-rule-working.md#junos)
+  instead. The
+  [receipt](docs/reference/qualification/junos-snmp-rule-count-2026-12-25.md)
+  has the measurements.
+
+### Security
+
+- **Withdrawn operator names and notes are hidden from Viewers.** Mitigation
+  lists, details, IP history, and incident reports now hide operator text in
+  `reason` from Viewers after withdrawal;
+  [verified automatic reasons](docs/reference/api.md#route-access) remain
+  visible. Diversion lists and details also hide creator names and manual
+  withdrawal notes from Viewers. The live feed leaves names and notes out for
+  everyone; Operators and Admins see them in the API and dashboard.
+
+### Added
+
+- **[Blackhole at transit providers](docs/how-to/transit-blackhole.md).**
+  Admins can send a manual blackhole (maximum one hour) to chosen providers in
+  [`blackhole.upstreams`](docs/reference/configuration.md#transit-providers)
+  via the [dashboard](docs/how-to/transit-blackhole.md#in-the-dashboard) or
+  [API](docs/reference/api.md#blackhole-at-transit-providers), taking the
+  address offline behind those providers. Untested providers need confirmation;
+  detector bans answer `covered`. Lab only, no real traffic or provider: tested
+  on FRR and as a speaker-only
+  [Junos recipe](docs/reference/vendors.md#juniper-junos--guarded-upstream-blackhole-recipe)
+  ([receipt](docs/reference/qualification/upstream-blackhole-junos-2026-12-25.md)).
+- **Change live provider blackholes and view edge status.** Admins can add
+  providers or extend expiry (up to one hour) via
+  [`POST /v1/mitigations/{id}/upstreams`](docs/reference/api.md#change-upstream-blackhole),
+  `prefixdctl mitigations upstreams`, or the dashboard without withdrawing. API
+  `upstreams` and `prefixdctl mitigations get` report edge status (not provider
+  drop); health adds `upstream_blackhole_not_sent`, and
+  [`attack.ending`](docs/how-to/alerting.md#blackholes-at-transit-providers)
+  warns 10 minutes before expiry in enforced mode.
+- **VPN scope warning and blackhole settings.** With a VPN default scope, the
+  dashboard, `GET /v1/config/settings`, and
+  [manual blackhole](docs/reference/api.md#manual-blackhole) creation
+  responses warn that the global route may not affect VRF traffic.
+  `GET /v1/config/settings` adds `blackhole` (`enabled`, `leased`,
+  `max_ttl_seconds`, provider names and test dates, and any warning), omitting
+  markers, networks, and edge routers.
+- **Track and report customer outgoing attacks.** prefixd now records the
+  customer on every ban report and keeps both outgoing rates for
+  [attacks sent by owned addresses](docs/reference/api.md#outgoing-reports)
+  (including during pauses; 90-day retention in the documented cleanup;
+  pre-upgrade attacks are not recorded).
+  [`GET /v1/reports/outgoing`](docs/reference/api.md#list-addresses-that-sent-attacks)
+  and **History > Outgoing attacks** provide customer text and a CSV to
+  [pass on](docs/how-to/outgoing-attacks.md); prefixd contacts nobody.
+- **Direct Grafana Alerting webhook support.** `POST /v1/signals/alertmanager`
+  now accepts Grafana Alerting version `"1"` webhooks alongside Alertmanager v4
+  (`"4"`). Resolved v1 alerts close earlier open firings of the same fingerprint
+  at or before `endsAt` (bounded by `startsAt` and now); Grafana
+  `DatasourceNoData`/`DatasourceError` alerts and outage or rule-edit state
+  reasons are ignored with HTTP `200` and `validation_failed`
+  ([guide](docs/how-to/detectors/grafana.md),
+  [API](docs/reference/api.md#alertmanager-webhook)).
+- **Pause and resume automation in the dashboard.** Admins can pause and resume
+  under **Settings > System**. Both require a reason for the audit log, and
+  resuming first shows what the pause held back. The warning banner on other
+  pages links Admins there. The [API](docs/reference/api.md#automation-pause)
+  is unchanged.
+- `prefixdctl update apply X.Y.Z --plan` [previews a Compose upgrade](docs/reference/cli.md#preview-a-compose-upgrade), including manual steps and reasons to stop. It caches the target controller image for the configuration check without changing the deployment.
+- `scripts/first-download.sh` verifies a signed Linux release and its archive
+  before extracting `prefixdctl`. It leaves an existing binary untouched.
+- [Is my rule working?](docs/how-to/is-my-rule-working.md) shows how to check
+  a live FlowSpec rule on a Junos or IOS XR router and in customer traffic, with
+  a table of what each result means.
+- **Warn on `vector: unknown` playbooks that drop an address.** Startup, reload,
+  `prefixd --check`, and playbook saves (including `check_only`) warn when an
+  enforced `vector: unknown` playbook's first step is `blackhole`, or `discard`
+  without `require_top_ports: true`. Use `police` instead; the playbook still
+  loads unchanged
+  ([configuration reference](docs/reference/configuration.md#playbooks-that-can-never-be-selected)).
+
+### Changed
+
+- The dashboard manual local blackhole form now uses a two-step confirmation
+  showing impact and expiry, and no longer pre-fills the duration.
+- FastNetMon Community 1.2.10 is qualified and used by the starter kit; 1.2.10
+  itself needs no extra notify-script change beyond the 0.32 SYN/ACK update. See
+  the [tested versions](docs/how-to/detectors/fastnetmon.md#tested-versions).
+- The native FastNetMon endpoint now classifies
+  [attacks sent by owned addresses](docs/how-to/detectors/fastnetmon.md#outgoing-reports)
+  from outgoing counters instead of return traffic, so a sent SYN flood with
+  returned ACKs is no longer stored as `ack_flood`. Incoming reports and
+  outgoing reports that create rules are unchanged.
+- **Separate controller and detector operations incidents.** Each POP now tracks
+  open `controller` and `detector` incidents independently, so a silent detector
+  no longer holds open the PagerDuty or Opsgenie page for a later controller
+  failure. The dashboard shows both classes in the warning strip, wall display,
+  **Settings > System**, and live toasts; see Upgrade notes for API, WebSocket,
+  and webhook field changes.
+- `prefixdctl update verify` uses the pinned cosign 3.1.6 Docker image when
+  cosign is absent from `PATH`. Cache the image before verifying offline.
+
+### Fixed
+
+- **Alertmanager v4 resolves close earlier firings of the same fingerprint.** A
+  resolved v4 alert now closes every open firing of the same source, POP,
+  fingerprint, and address started at or before `startsAt`, even when its own
+  firing is not stored. Grafana outage and rule-edit alerts forwarded via
+  Alertmanager are ignored with HTTP `200` and `validation_failed`
+  ([Grafana guide](docs/how-to/detectors/grafana.md)).
+- **Dashboard proxy recovers promptly after controller container recreation.**
+  Requests no longer hang trying a recreated controller's old IP address: the
+  proxy bounds header waits, aborts upstream calls on browser disconnect,
+  retries safe reads once on a new connection without repeating writes, and
+  re-resolves DNS immediately
+  ([deployment guide](docs/how-to/deployment.md#https-via-nginx-recommended-for-production)).
+- Overview and Live now show manual rules covering an active attack instead of
+  reading "Its rule has ended" and double-counting an attack that extended a
+  manual blackhole as unprotected.
+- On the Compose `gobgp` profile, restarting or crashing GoBGP no longer cuts
+  the controller off from PostgreSQL, GoBGP, and clients. The controller stays
+  up and re-announces active rules within one reconciliation interval with the
+  same IDs and deadlines. `prefixdctl update verify` accepts both the old and
+  new [layouts](docs/how-to/deployment.md#docker-gobgp-profile).
+- A failed controller start no longer shortens a longer rustbgpd lease to
+  `blackhole.lease_seconds` or changes rules when the HTTP port is busy. A
+  standby also preserves a longer lease until takeover; normal renewal and rule
+  mutations begin only after the controller binds its port and records
+  readiness.
+- **Unbans no longer fail with `503` on PostgreSQL 16 parallel plans.**
+  Migration 043 replaces `prefixd_victim_inet` with a parallel-safe function so
+  bursts or missing `events` statistics no longer fail (PostgreSQL 17+ was
+  unaffected; 0.31.0 and 0.31.1 have a
+  [one-statement workaround](docs/how-to/troubleshooting.md#unbans-answer-503-on-postgresql-16)).
+- **Unbans stay fast during large attack bursts.** Unban, open-attack, and
+  lost-rule lookups now disable PostgreSQL JIT compilation, cutting average
+  unban time in a 200,000-attack burst test from over 3 seconds to under 1
+  second on PostgreSQL 16 and 18.
+- PostgreSQL now detects abandoned pool sessions after a controller network
+  loss in about 25 seconds on idle Linux TCP connections, rather than up to
+  two hours. [Deployment limits](docs/how-to/deployment.md) distinguish
+  idle connections, unacknowledged replies and active queries.
+  The same limit now covers the connection that holds the controller lock, so
+  a standby no longer waits up to about 15 minutes when the network fails just
+  as PostgreSQL answers.
+- Compose setup no longer leaves partial default files on a full disk. After a
+  full disk, check `correlation.yaml` for empty or truncated content, restore or
+  remove it, and run `docker compose --profile <profile> up -d` (`restart` does
+  not install defaults).
+- `prefixdctl migrations` now exits 1 and writes to stderr when
+  `schema_migrations` is missing, including with `-f json`.
+- Forgotten passwords have a linked recovery path in the sign-in page and
+  deployment guide. A rule added by hand says "Added by hand." with its reason
+  instead of "Unknown attack" or a missing decision; a lifetime extension toast
+  names the new end; blackholes that are off in `prefixd.yaml` show as a
+  disabled entry in "Add by hand"; and the sidebar no longer clips its labels
+  while its width changes.
+- **Renewed rules keep their full unban hold.** A hold longer than `ttl_seconds`
+  was previously cut to the first expiry and stayed cut after renewal, allowing
+  immediate withdrawal on unban. The hold now runs from the latest ban up to the
+  rule's current expiry without adding time, so `ttl_seconds` no longer needs to
+  cover the hold for [renewed attacks](docs/reference/configuration.md#timers).
+
 ## [0.31.1] - 2026-12-25
 
 This release fixes detector rules that missed their attack, open attacks that the
@@ -5953,7 +6203,8 @@ Startup now refuses the configuration keys removed in 0.20.0, and requires
 - Safelist prevents mitigation of protected infrastructure
 - Guardrails block overly broad mitigations
 
-[Unreleased]: https://github.com/lance0/prefixd/compare/v0.31.1...HEAD
+[Unreleased]: https://github.com/lance0/prefixd/compare/v0.32.0...HEAD
+[0.32.0]: https://github.com/lance0/prefixd/compare/v0.31.1...v0.32.0
 [0.31.1]: https://github.com/lance0/prefixd/compare/v0.31.0...v0.31.1
 [0.31.0]: https://github.com/lance0/prefixd/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/lance0/prefixd/compare/v0.29.1...v0.30.0

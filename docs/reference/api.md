@@ -2367,7 +2367,8 @@ Content-Type: application/json
 Directly create a mitigation with the exact parameters provided, skipping playbook
 evaluation. The dashboard's "Add rule" and "Custom rule" forms post here; "Add
 rule" is filled in from the first playbook for the chosen attack vector that sets
-no source, customer, service or size matcher, and posts no event, so the rule is audited under the operator who submitted it.
+no source, customer, service or size matcher, apart from its TTL, and posts no
+event, so the rule is audited under the operator who submitted it.
 
 **Request:**
 
@@ -3480,6 +3481,10 @@ Authorization: Bearer <token>
 ```
 
 Returns group metadata and all contributing events with source, confidence, and source weight. When `correlation.confidence_decay_half_life_seconds` (or the playbook override) is non-zero, `derived_confidence` is computed with exponential time decay applied — older events contribute proportionally less weight. See [ADR 022](../adr/022-confidence-decay.md).
+
+When reports arrive together, each group refresh counts distinct sources and
+computes confidence from the reports stored at that refresh. Periodic decay
+updates confidence only. It does not change the source count or undo a pass.
 
 `corroboration_met: true` means the group passed at least once. It stays true
 after decay or a policy change. It does not mean the next event will be admitted.

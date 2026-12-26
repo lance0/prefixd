@@ -4,3 +4,5 @@
   after testing a backup. If the new controller never becomes ready, it tries
   the old version once if the database checks pass. `prefixdctl update back`
   resumes an interrupted return. Neither command restores a dump.
+  With active leased rules, `--plan` and `apply` require `blackhole.lease_seconds`
+  from 20 through 3,360.
