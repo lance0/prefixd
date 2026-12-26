@@ -44,7 +44,7 @@ detector reports need a check first: follow the
 0.30.0 the upgrade is one-way and needs a short stop of every controller that
 shares a database: follow the
 [0.30.0 → 0.31.1 upgrade guide](docs/how-to/upgrading.md#v0300--0311).
-rustbgpd v0.88.0 is the minimum; Compose pins v0.90.2.
+rustbgpd v0.88.0 is the minimum; Compose pins v0.90.3.
 
 ## Choose your path
 
@@ -257,9 +257,9 @@ owns the BGP sessions. The two meet at a narrow, tested boundary:
   state, and the next reconciliation poll (every 30 seconds in the shipped
   config) re-adds missing rules.
 - **Qualified versions:** prefixd needs rustbgpd v0.88.0 or later, including
-  for VPN FlowSpec, and Compose pins v0.90.2. prefixd refuses to start against
+  for VPN FlowSpec, and Compose pins v0.90.3. prefixd refuses to start against
   an older daemon. CI runs the lifecycle, TTL and restart suite against the
-  immutable pins of both qualified releases, v0.88.0 and v0.90.2, and checks
+  immutable pins of both qualified releases, v0.88.0 and v0.90.3, and checks
   that startup refuses v0.87.0.
 
 This qualifies the controller-to-speaker boundary on Linux amd64. It says
