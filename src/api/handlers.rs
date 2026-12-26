@@ -695,7 +695,7 @@ impl WithdrawalVisibility {
         state: &AppState,
         principal: &AuthPrincipal,
         rows: impl Iterator<Item = &'a Mitigation>,
-    ) -> crate::error::Result<Self> {
+    ) -> Self {
         let operator = principal.has_role(crate::domain::OperatorRole::Operator);
         let mut automatic = Vec::new();
         if !operator {
@@ -704,14 +704,22 @@ impl WithdrawalVisibility {
                 .map(|m| m.mitigation_id)
                 .collect();
             if !ids.is_empty() {
-                automatic = state.repo.automatic_withdrawals(&ids).await?;
-                automatic.sort_unstable();
+                match state.repo.automatic_withdrawals(&ids).await {
+                    Ok(mut found) => {
+                        found.sort_unstable();
+                        automatic = found;
+                    }
+                    Err(error) => log_server_error(
+                        &error,
+                        "withdrawal origin unavailable; hiding withdrawn reasons",
+                    ),
+                }
             }
         }
-        Ok(Self {
+        Self {
             operator,
             automatic,
-        })
+        }
     }
 
     fn reason<'a>(&self, m: &'a Mitigation) -> Option<&'a str> {
@@ -5273,8 +5281,7 @@ pub async fn list_mitigations(
         &principal,
         mitigations.iter().map(|r| &r.mitigation),
     )
-    .await
-    .map_err(internal_error)?;
+    .await;
 
     // Only legacy rows need a live group lookup.
     let mut group_map = std::collections::HashMap::new();
@@ -5359,9 +5366,8 @@ pub async fn get_mitigation(
         withdrawal_pending,
     } = row;
 
-    let visibility = WithdrawalVisibility::load(&state, &principal, std::iter::once(&mitigation))
-        .await
-        .map_err(AppError)?;
+    let visibility =
+        WithdrawalVisibility::load(&state, &principal, std::iter::once(&mitigation)).await;
     let mut response = MitigationResponse::visible(&mitigation, &visibility);
     response.show_upstreams(&mitigation, &state).await;
     response.withdrawal_pending =

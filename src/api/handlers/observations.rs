@@ -516,9 +516,8 @@ pub async fn get_ip_history(
         })
         .collect();
 
-    let visibility = super::WithdrawalVisibility::load(&state, &principal, mitigations.iter())
-        .await
-        .map_err(super::internal_error)?;
+    let visibility =
+        super::WithdrawalVisibility::load(&state, &principal, mitigations.iter()).await;
     let mitigation_responses: Vec<MitigationResponse> = mitigations
         .iter()
         .map(|m| MitigationResponse::visible(m, &visibility))
@@ -654,10 +653,7 @@ pub async fn generate_incident_report(
         }
     };
     let visibility =
-        match super::WithdrawalVisibility::load(&state, &principal, mitigations.iter()).await {
-            Ok(visibility) => visibility,
-            Err(error) => return incident_report_internal(error),
-        };
+        super::WithdrawalVisibility::load(&state, &principal, mitigations.iter()).await;
     let include_operator_details = visibility.operator;
     let mitigations_truncated = mitigations.len() == MITIGATION_LIMIT as usize
         && match state

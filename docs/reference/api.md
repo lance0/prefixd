@@ -205,7 +205,8 @@ in `reason` on lists, details and IP history. Viewers get an empty string for
 operator withdrawals and for old rows with no reliable record of who withdrew
 the rule. The completed request identifies automatic withdrawals; for older
 rows a matching withdrawal audit entry can identify them. Detector, safelist
-and expiry reasons remain visible. The live feed sends only the mitigation ID
+and expiry reasons remain visible. If the origin lookup fails, Viewers still
+get the rules with withdrawn reasons hidden. The live feed sends only the mitigation ID
 on withdrawal. Ingest tokens have no read role. With authentication disabled,
 the anonymous principal has Admin privileges.
 `GET /v1/automation` and `/v1/automation/review` return `paused_by` and
@@ -7985,6 +7986,13 @@ playbook requests cannot choose a scrubber target.
 | `GET /v1/diversions` | Outstanding intent, including pending withdrawals |
 | `GET /v1/diversions/{id}` | Saved match/action/profile, revision and timestamped export observation |
 | `POST /v1/diversions/{id}/withdraw` | Retain withdrawal until authorization expiry and confirmed local absence; required `reason` |
+
+The list and detail show the creation `reason` to all readers, like manual
+mitigations. Below Operator, `actor` is empty and both `withdrawal_actor` and
+`withdrawal_reason` are null for a manual withdrawal. A controller withdrawal
+has no requester and keeps its automatic reason. Shared `diversion_updated`
+frames use the Viewer rules. The dashboard refreshes the list with the
+session's own permissions.
 
 Creation takes `profile`, `scope` (a complete host FlowSpec match), bounded
 `ttl_seconds`, `reason` and the exact `confirmation` returned by preview.
