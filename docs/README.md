@@ -73,6 +73,7 @@ Follow a procedure for a specific task.
 | [NetBox import](how-to/netbox.md) | Preview tagged inventory, schedule additions and review removals. |
 | [Directory sign-in](how-to/oidc.md) | Optional. Set up an OIDC issuer and role mappings, remove access, and match audit IDs to people. |
 | [Scrubber diversion](how-to/scrubber-diversion.md) | Configure disabled-by-default profiles, symmetric return legs, readiness, re-arm and guarded withdrawal. |
+| [Blackhole at transit providers](how-to/transit-blackhole.md) | Set up providers behind your edge router, run a practice test, read each line, and remove a route by hand. |
 | [VPN FlowSpec](how-to/vpn-flowspec.md) | Configure scopes, automatic defaults and guarded VPN diversion. |
 | [Extending mitigations](how-to/extending-mitigations.md) | Keep an existing FlowSpec rule for longer. |
 | [Failover, backup and restore](how-to/failover-and-backup.md) | Run a standby, test database recovery and compare restored intent with the speaker. |

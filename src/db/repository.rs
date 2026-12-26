@@ -4533,6 +4533,7 @@ impl RepositoryTrait for Repository {
     async fn finish_withdrawal(
         &self,
         request: &WithdrawalRequest,
+        unreached: &[crate::domain::UnreachedRouter],
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<Option<Mitigation>> {
         // Bound preparation, but never cancel an in-flight COMMIT. Until then a
@@ -4554,7 +4555,9 @@ impl RepositoryTrait for Repository {
             let now = Timestamp::now();
             let row = sqlx::query_as::<_, MitigationRow>(
                 r#"UPDATE mitigations SET status = $3, withdrawn_at = $4, updated_at = $4,
-                    reason = CASE WHEN $3 = 'expired' THEN reason ELSE $5 END
+                    reason = CASE WHEN $3 = 'expired' THEN reason ELSE $5 END,
+                    upstreams = CASE WHEN $7::jsonb = '[]'::jsonb THEN upstreams
+                        ELSE jsonb_set(upstreams, '{withdrawn_not_established}', $7::jsonb) END
                    WHERE mitigation_id = $1 AND updated_at = $2 AND pop = $6
                      AND status IN ('active', 'escalated') RETURNING *"#,
             )
@@ -4564,6 +4567,7 @@ impl RepositoryTrait for Repository {
             .bind(now.to_sqlx())
             .bind(&pending.reason)
             .bind(&pending.pop)
+            .bind(sqlx::types::Json(unreached))
             .fetch_optional(&mut *transaction)
             .await?;
             let Some(row) = row else { return Ok(None) };
@@ -4863,6 +4867,100 @@ impl RepositoryTrait for Repository {
             }
             error => error,
         })
+    }
+
+    async fn change_upstreams(
+        &self,
+        change: &crate::domain::UpstreamChange<'_>,
+        guard: &crate::domain::UnbanCommitGuard<'_>,
+    ) -> Result<Option<Mitigation>> {
+        use crate::domain::upstream_conflict;
+
+        let expected = change.expected;
+        let id = expected.mitigation_id;
+        let mut tx = self.write_transaction(3000, 4000).await?;
+        sqlx::query("LOCK TABLE speaker_pop_bindings IN SHARE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let target: Option<Uuid> =
+            sqlx::query_scalar("SELECT target_id FROM speaker_pop_bindings WHERE pop = $1")
+                .bind(&expected.pop)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if target != change.target_id {
+            return Err(crate::domain::binding_mismatch());
+        }
+        let row = sqlx::query_as::<_, MitigationRow>(
+            "/* upstream change */ SELECT * FROM mitigations WHERE mitigation_id = $1 FOR UPDATE",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(upstream_conflict)?;
+        let mut row = Mitigation::from_row(row)?;
+        // Use the same clock as creation, the speaker add and expiry. Sample after the lock.
+        let now = change.clock.now();
+        // Each call sees withdrawals, safelist entries and an end that passed during a wait.
+        let check = async |tx: &mut PgConnection| -> Result<()> {
+            let (pending, safelisted): (bool, bool) = sqlx::query_as(
+                "SELECT EXISTS (SELECT FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL),
+                    EXISTS (SELECT FROM safelist WHERE $2::inet && prefix::inet)",
+            ).bind(id).bind(&expected.victim_ip).fetch_one(tx).await?;
+            if pending || change.clock.now() >= expected.expires_at {
+                return Err(upstream_conflict());
+            }
+            if safelisted {
+                return Err(crate::domain::extension_safelisted(&expected.victim_ip));
+            }
+            Ok(())
+        };
+        check(&mut tx).await?;
+        if !change.apply(&mut row, now)? {
+            guard.ensure_held()?;
+            return Ok(None);
+        }
+        let saved = sqlx::query_as::<_, MitigationRow>(
+            r#"UPDATE mitigations SET updated_at = $4, expires_at = $5,
+                   action_params_json = $6, upstreams = $7,
+                   deferred_unban_operation_id = NULL, deferred_unban_event_id = NULL,
+                   deferred_unban_source = NULL, deferred_unban_actor_type = NULL,
+                   deferred_unban_actor = NULL, deferred_unban_reason = NULL, deferred_unban_at = NULL
+               WHERE mitigation_id = $1 AND updated_at = $2 AND expires_at = $3
+                 AND pop = $8 AND status IN ('active','escalated') AND origin_mode = 'enforced'
+                 AND action_type = 'blackhole' AND withdrawn_at IS NULL AND expires_at > $10
+                 AND NOT EXISTS (SELECT FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL)
+                 AND NOT EXISTS (SELECT FROM safelist WHERE $9::inet && prefix::inet)
+               RETURNING *"#,
+        ).bind(id).bind(expected.updated_at.to_sqlx()).bind(expected.expires_at.to_sqlx())
+            .bind(row.updated_at.to_sqlx()).bind(row.expires_at.to_sqlx())
+            .bind(serde_json::to_string(&row.action_params)?)
+            .bind(row.upstreams.as_ref().map(sqlx::types::Json))
+            .bind(&expected.pop).bind(&expected.victim_ip).bind(now.to_sqlx())
+            .fetch_optional(&mut *tx).await?.ok_or_else(upstream_conflict)?;
+        let saved = Mitigation::from_row(saved)?;
+        for entry in change.audits(&saved) {
+            Self::insert_audit_on(&mut tx, &entry).await?;
+        }
+        let active = if saved.expires_at < expected.expires_at {
+            sqlx::query_as::<_, MitigationRow>(ACTIVE_MITIGATIONS)
+                .bind(&expected.pop)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .map(Mitigation::from_row)
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        check(&mut tx).await?;
+        if change.clock.now() >= saved.expires_at {
+            return Err(upstream_conflict());
+        }
+        guard.enter_commit(active, change.deadline)?;
+        tx.commit()
+            .await
+            .map_err(PrefixdError::CreationCommitUnknown)?;
+        Ok(Some(saved))
     }
 
     async fn extend_flowspec_lifetime(
@@ -5384,6 +5482,27 @@ impl RepositoryTrait for Repository {
                 .fetch_all(&mut *connection)
                 .await?;
             rows.into_iter().map(Mitigation::from_row).collect()
+        })
+        .await
+    }
+
+    async fn ending_upstream_blackholes(
+        &self,
+        pop: &str,
+        until: Timestamp,
+    ) -> Result<Vec<Mitigation>> {
+        self.read_phase("ending_upstream_blackholes", async |db| {
+            let mut connection = db.bounded_read_connection().await?;
+            sqlx::query_as::<_, MitigationRow>(sqlx::AssertSqlSafe(format!(
+                "{DUE_MITIGATIONS_SQL} AND m.upstreams IS NOT NULL"
+            )))
+            .bind(until.to_sqlx())
+            .bind(pop)
+            .fetch_all(&mut *connection)
+            .await?
+            .into_iter()
+            .map(Mitigation::from_row)
+            .collect()
         })
         .await
     }
@@ -8375,7 +8494,7 @@ mod unban_plan_under_lock {
         );
         // The retried intent still completes under its stored version token.
         let completed = repo
-            .finish_withdrawal(&commit.requests[0], None)
+            .finish_withdrawal(&commit.requests[0], &[], None)
             .await
             .unwrap()
             .expect("pending intent must still complete");

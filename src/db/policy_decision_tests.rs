@@ -292,7 +292,7 @@ async fn policy_decision_survives_reads_extension_and_withdrawal() {
         Some(request.operation_id)
     );
     let completed = repo
-        .finish_withdrawal(&request, None)
+        .finish_withdrawal(&request, &[], None)
         .await
         .unwrap()
         .expect("pending withdrawal completes");
@@ -507,7 +507,7 @@ async fn migration_032_upgrades_031_with_active_pending_and_legacy_rows() {
     .await
     .unwrap();
     let completed = repo
-        .finish_withdrawal(&request, None)
+        .finish_withdrawal(&request, &[], None)
         .await
         .unwrap()
         .expect("legacy pending withdrawal completes after the upgrade");

@@ -602,7 +602,7 @@ prefixd-test = "operator"
             .expect("bounded secure controller readiness");
             return;
         }
-        tokio::time::timeout(Duration::from_secs(15), async {
+        let ready = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 let endpoint = tonic::transport::Endpoint::from_shared(self.endpoint.clone())
                     .unwrap()
@@ -626,8 +626,11 @@ prefixd-test = "operator"
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         })
-        .await
-        .expect("bounded authenticated daemon readiness");
+        .await;
+        if ready.is_err() {
+            Self::print_startup_logs(&self.container).await;
+        }
+        ready.expect("bounded authenticated daemon readiness (daemon logs printed above)");
     }
 
     async fn raw_injection(

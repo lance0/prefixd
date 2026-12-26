@@ -18,8 +18,9 @@ pub(crate) struct EndingWarning {
     pub stop: Timestamp,
     pub blocked: Option<crate::domain::RenewalBlockedReason>,
     pub lifetime_capped: bool,
-    /// When the attack closes if no end arrives.
-    pub closes_at: Timestamp,
+    /// When the attack closes if no end arrives. `None` for a blackhole with
+    /// transit providers: its end does not depend on any attack.
+    pub closes_at: Option<Timestamp>,
 }
 
 /// The rules already warned for, per POP and controller tenure. A new stop
@@ -72,16 +73,52 @@ impl EndingWindow {
 }
 
 fn warning_alert(pop: &str, warning: &EndingWarning, dry_run: bool) -> Alert {
+    let message = match warning.closes_at {
+        Some(closes_at) => attack_message(pop, warning, closes_at, dry_run),
+        None => format!(
+            "prefixd withdraws this blackhole at {}. Traffic to the address can return after \
+             that. We cannot see if the attack has ended.",
+            warning.stop.strftime("%H:%M UTC")
+        ),
+    };
+    let hash = Sha256::new()
+        .chain_update(pop)
+        .chain_update([0])
+        .chain_update(warning.mitigation_id.as_bytes())
+        .chain_update([0])
+        .chain_update(warning.stop.to_string())
+        .finalize();
+    Alert {
+        event_type: AlertEventType::AttackEnding,
+        severity: AlertSeverity::Warning,
+        title: "Mitigation Ending".into(),
+        message,
+        mitigation_id: Some(warning.mitigation_id.to_string()),
+        victim_ip: Some(warning.victim_ip.clone()),
+        vector: Some(warning.vector.clone()),
+        action_type: Some(warning.action.to_string()),
+        pop: Some(pop.into()),
+        incident_id: Some(format!("attack-ending-{}", hex::encode(hash))),
+        ..Alert::empty()
+    }
+}
+
+fn attack_message(
+    pop: &str,
+    warning: &EndingWarning,
+    closes_at: Timestamp,
+    dry_run: bool,
+) -> String {
     use crate::domain::RenewalBlockedReason::*;
     let stop = utc(warning.stop);
-    let closes = utc(warning.closes_at);
+    let closes = utc(closes_at);
     let mut message = format!(
         "Mitigation for {} ({}) at {pop}: {}, automatic stop {stop}.\n",
         warning.victim_ip,
         clip(&warning.vector),
         warning.action,
     );
-    if warning.closes_at <= warning.stop {
+    if closes_at <= warning.stop {
         write!(message, "The attack closes at {closes}; after that time prefixd treats the attack as over and sends no further alert. A continuing attack needs a fresh event ID. ").unwrap();
     } else {
         write!(
@@ -125,26 +162,7 @@ fn warning_alert(pop: &str, warning: &EndingWarning, dry_run: bool) -> Alert {
     } else {
         write!(message, "If protection is still needed, extend rule {id} before expiry with a reason and an allowed remaining TTL that moves the deadline forward.").unwrap();
     }
-    let hash = Sha256::new()
-        .chain_update(pop)
-        .chain_update([0])
-        .chain_update(warning.mitigation_id.as_bytes())
-        .chain_update([0])
-        .chain_update(warning.stop.to_string())
-        .finalize();
-    Alert {
-        event_type: AlertEventType::AttackEnding,
-        severity: AlertSeverity::Warning,
-        title: "Mitigation Ending".into(),
-        message,
-        mitigation_id: Some(warning.mitigation_id.to_string()),
-        victim_ip: Some(warning.victim_ip.clone()),
-        vector: Some(warning.vector.clone()),
-        action_type: Some(warning.action.to_string()),
-        pop: Some(pop.into()),
-        incident_id: Some(format!("attack-ending-{}", hex::encode(hash))),
-        ..Alert::empty()
-    }
+    message
 }
 
 fn utc(at: Timestamp) -> impl std::fmt::Display {
@@ -173,7 +191,7 @@ mod tests {
             vector: "udp_flood".into(),
             action: ActionType::Police,
             stop: at(stop),
-            closes_at: at(closes_at),
+            closes_at: Some(at(closes_at)),
             blocked: None,
             lifetime_capped: false,
         }
