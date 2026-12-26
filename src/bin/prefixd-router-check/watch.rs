@@ -90,15 +90,34 @@ pub fn empty(dir: &Path) -> io::Result<()> {
     let mut old = Vec::new();
     for file in fs::read_dir(dir)? {
         let file = file?;
-        let name = file.file_name();
-        let report = name.to_str().and_then(|n| n.strip_suffix(".json"));
-        let report = report.map(|n| n.strip_prefix('.').unwrap_or(n).to_owned());
-        if !report.is_some_and(|n| RouterName::try_from(n).is_ok()) {
-            return Err(io::Error::other("the folder holds other files"));
+        if !file.file_type()?.is_file() || !left_by_a_reader(&file.path()) {
+            return Err(io::Error::other(format!(
+                "{:?} in it is not a report",
+                file.file_name()
+            )));
         }
         old.push(file.path());
     }
     old.iter().try_for_each(fs::remove_file)
+}
+
+/// Settings and many other files are also called NAME.json, so a finished report
+/// must say what it is, in this version or another. A temporary file may be cut
+/// off, so for that one the name must do.
+fn left_by_a_reader(path: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Head {
+        schema: String,
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let stem = name.strip_suffix(".json").unwrap_or("");
+    let temporary = stem.strip_prefix('.');
+    if RouterName::try_from(temporary.unwrap_or(stem).to_owned()).is_err() {
+        return false;
+    }
+    temporary.is_some()
+        || super::input::<Head>(path.to_owned())
+            .is_some_and(|head| head.schema.starts_with("prefixd-router-report-"))
 }
 
 /// Read until `stop` completes, then remove every report.

@@ -69,7 +69,11 @@ async fn watching_ends_on_a_signal_and_leaves_no_report() {
             "user": "observer", "key": settings.path().join("none"), "known_hosts": "/pins",
         });
         std::fs::write(settings.path().join("edge-1.json"), router.to_string()).unwrap();
-        std::fs::write(out.path().join("edge-9.json"), "old").unwrap();
+        std::fs::write(
+            out.path().join("edge-9.json"),
+            r#"{"schema":"prefixd-router-report-v1"}"#,
+        )
+        .unwrap();
         let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd-router-check"))
             .arg("--watch")
             .arg("--config-dir")

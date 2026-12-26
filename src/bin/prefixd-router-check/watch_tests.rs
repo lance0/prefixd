@@ -571,17 +571,46 @@ fn a_report_that_is_too_large_becomes_an_error() {
 fn a_start_removes_old_reports_and_nothing_else() {
     let out = tempfile::tempdir().unwrap();
     let out = out.path();
-    for name in ["edge-1.json", ".edge-2.json"] {
-        fs::write(out.join(name), "").unwrap();
-    }
+    let newer = r#"{"schema":"prefixd-router-report-v9","new":[1]}"#;
+    fs::write(out.join("edge-1.json"), newer).unwrap();
+    fs::write(out.join(".edge-2.json"), r#"{"schema":"pre"#).unwrap();
+    publish(
+        out,
+        &mut RouterReport {
+            router: RouterName::try_from("edge-3".to_owned()).unwrap(),
+            ..report()
+        },
+    )
+    .unwrap();
     empty(out).unwrap();
     assert_eq!(names(out), [""; 0]);
-    for other in ["notes.txt", ".bashrc", "Edge.json", ".x.y.json"] {
-        fs::write(out.join("edge-1.json"), "").unwrap();
-        fs::write(out.join(other), "").unwrap();
+
+    let settings = r#"{"router":"192.0.2.1","user":"observer"}"#;
+    for (other, content) in [
+        ("edge-1.json", settings),
+        ("package.json", r#"{"name":"x"}"#),
+        ("config.json", r#"{"schema":"other"}"#),
+        ("cut-off.json", r#"{"schema":"prefixd-router-report-v1""#),
+        ("notes.txt", newer),
+        (".bashrc", newer),
+        ("Edge.json", newer),
+        (".x.y.json", newer),
+    ] {
+        fs::write(out.join("old.json"), newer).unwrap();
+        fs::write(out.join(other), content).unwrap();
         empty(out).unwrap_err();
+        assert_eq!(fs::read_to_string(out.join(other)).unwrap(), content);
         assert_eq!(names(out).len(), 2, "{other}");
         fs::remove_file(out.join(other)).unwrap();
+    }
+    // A link could lead out of the folder, whatever it is called.
+    let elsewhere = tempfile::NamedTempFile::new().unwrap();
+    fs::write(elsewhere.path(), newer).unwrap();
+    for link in ["edge-1.json", ".edge-1.json"] {
+        symlink(elsewhere.path(), out.join(link)).unwrap();
+        empty(out).unwrap_err();
+        assert_eq!(names(out), [link, "old.json"]);
+        fs::remove_file(out.join(link)).unwrap();
     }
 }
 
