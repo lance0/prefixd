@@ -8,6 +8,24 @@ without the controls. Both use the [pinned TLC launcher](../tlc.sh) and the same
 [requirements](../rule-ownership/README.md) as the ownership check. Set
 `TMPDIR` for state files or `SHOW_TRACES=1` to print expected failures.
 
+## Helper and old controller as two senders
+
+The [helper model](Helper.tla) checks the lease rule of the guided upgrade:
+one old controller renewal and any number of helper renewals can reach the
+speaker in either order, with the helper's duration chosen each time.
+`Lease` is 20 seconds, the minimum `lease_seconds` for leased upgrades, and
+`Answer` is 5 seconds. The helper asks for durations at least `Lease` and
+keeps `Answer` seconds of room before `Latest`; it sends nothing once less
+than `Lease + Answer` remains. `Protected` forbids a helper renewal from
+lowering a fresh controller lease, `Floor` forbids a duration below `Lease`,
+and `LatestBound` forbids an end after `Latest`.
+
+The seeded controls are `floor` (a 5-second renewal cuts a fresh
+20-second lease, violating `Protected`) and `cutoff` (a renewal starts too
+near `Latest`, violating `LatestBound`). Without them the check requires
+histories with both arrival orders (`NoOrderCH`, `NoOrderHC`), a duration
+above the floor (`NoLong`) and the cutoff (`NoCutoff`).
+
 ## Which deadline counts?
 
 One rustbgpd injection lease covers the owner's leased FlowSpec and blackhole

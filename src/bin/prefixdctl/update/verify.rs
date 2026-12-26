@@ -16,6 +16,8 @@ mod compose;
 mod configuration;
 #[path = "verify/database.rs"]
 mod database;
+#[path = "verify/helper.rs"]
+pub(crate) mod helper;
 #[path = "verify/host.rs"]
 mod host;
 #[path = "verify/images.rs"]

@@ -127,16 +127,18 @@ latest time. Rules without a lease stay until a controller withdraws them.
 
 - **The speaker says what is true.** The command prints only an end time that it has just
   read from the speaker. A missing answer is an error, not "no rules".
-- With leased rules, `lease_seconds` must be at least 10. The old version renews every third
+- With leased rules, `lease_seconds` must be at least 20. The old version renews every third
   of it, so normally two thirds are left when it exits, and the handover may take 5 seconds.
   Right before the stop, the speaker must report at least half of it as left. The command
   waits up to one lease for that and otherwise refuses. A speaker that fails its renewals
   only during the stop is not covered.
 - A held rule past its own end is removed as soon as a controller works again, also by an old
   version that starts on the way back and then fails. That is its normal end, not a loss.
-- The command never shortens a lease, never renews for less than 5 or more than 3,600
-  seconds (the rustbgpd limits) and never while a withdrawal is pending. If the latest time
-  is further away, a later renewal covers the rest. A renewal carries a duration, and the
+- Under the fence the command checks for pending withdrawals before it renews and
+  refuses if there is one. It never cuts a longer lease. Every renewal asks for at least
+  the configured `lease_seconds`, even under the fence: a controller renewal still in
+  flight can arrive first. Both versions use the same configuration. The speaker accepts
+  5 to 3,600 seconds; a later renewal covers the rest. A renewal carries a duration, and the
   speaker counts from when it handles it. So each request asks for 5 seconds, its own time
   limit, less than what is left. One that the speaker handles even later can end later by
   that delay.
@@ -149,15 +151,19 @@ latest time. Rules without a lease stay until a controller withdraws them.
   version starts again.
 
 **One helper, one fence.** A helper container from the new image is created before the stop
-and waits for the controller fence. It gets it when the old process is gone, renews at once,
+and waits for the controller fence. It gets it when the old process is gone, checks and renews,
 and makes the copy in the same session. When `.env` is written and the new version may
 start, or when the command dies, it closes that session and with it the fence.
 
-It keeps watching the lease: every 2 seconds it reads it and renews if it got shorter,
-because a last renewal of the old process can arrive late, also during the migration or the
-way back. This ends when a version is ready, or at the latest time. Before that no
-controller answers requests, so no new withdrawal can appear. If a version becomes ready
-between two reads, the helper can lengthen its lease once more, never past the latest time.
+The helper watches for a late renewal from the old process, even during migration or
+the way back. It starts a read every 2 seconds, allows 5 seconds for the answer and
+5 for repair. A controller can renew just after a repair lands. The helper must allow
+up to 5 seconds for that repair's reply before it can trust a fresh read. The 20-second
+minimum leaves 3 seconds to spare (5 + 2 + 5 + 5). It stops when a version
+is ready or less than `lease_seconds` + 5 seconds remain. It checks for ready after
+each read and before each send. After fence release one last renewal can race readiness
+and a pending withdrawal. It cannot block the delete. The ready controller renews at
+once and every third of the lease; if it dies too, the hold can last to the confirmed limit.
 
 ### 4. The database copy
 

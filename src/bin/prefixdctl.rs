@@ -73,6 +73,8 @@ enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Commands {
+    #[command(subcommand, hide = true)]
+    UpgradeHelper(update::verify::helper::Command),
     /// Inspect or explicitly re-arm configured scrubber profiles
     #[command(subcommand)]
     Scrubbers(ScrubberCommands),
@@ -1947,6 +1949,9 @@ async fn main() -> ExitCode {
     let mut cli = Cli::try_parse().unwrap_or_else(|error| {
         // Clap normally echoes unexpected arguments. Never echo a misplaced
         // database URL, including when the caller used an unsupported flag.
+        if error.use_stderr() && std::env::args_os().skip(1).any(|a| a == "upgrade-helper") {
+            clap::Error::raw(clap::error::ErrorKind::InvalidValue, "invalid upgrade helper arguments\n").exit();
+        }
         if error.use_stderr() && std::env::args_os().skip(1).any(|a| a == "rollback") {
             clap::Error::raw(
                 clap::error::ErrorKind::InvalidValue,
@@ -2016,6 +2021,7 @@ async fn main() -> ExitCode {
             | Commands::Version
             | Commands::Rollback { .. }
             | Commands::Update(UpdateCommands::Check)
+            | Commands::UpgradeHelper(_)
     );
     let no_token = no_token
         || matches!(
@@ -2074,6 +2080,7 @@ async fn main() -> ExitCode {
 
     let result = async {
         match command {
+            Commands::UpgradeHelper(command) => return Ok(command.run().await),
             Commands::Update(UpdateCommands::Apply {
                 target, verbose, ..
             }) => {

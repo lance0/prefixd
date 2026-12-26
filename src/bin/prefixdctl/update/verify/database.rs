@@ -18,7 +18,7 @@ const READ_ONLY: &str = "SET default_transaction_read_only = on; \
 // The guide's PostgreSQL 16 to 18 query plus the connection limit, together
 // with the schema, target binding, sessions, route intent and database size.
 // Tables are qualified so a non-default search path cannot change the read.
-const READ: &str = r#"
+pub(super) const READ: &str = r#"
 SELECT json_build_object(
   'major', current_setting('server_version_num')::int / 10000,
   'extras', (
@@ -100,6 +100,8 @@ SELECT json_build_object(
           AND coalesce(d.snapshot_json::jsonb ->> 'dry_run', 'false') <> 'true'
       ),
       'leased', count(owner),
+      'first_owner', min(owner),
+      'last_owner', max(owner),
       'last_end_seconds', floor(extract(epoch FROM (
           max(expires_at) FILTER (WHERE owner IS NOT NULL) - statement_timestamp()
       )))::bigint,
@@ -323,7 +325,7 @@ fn apply_space(
     }
 }
 
-async fn psql(postgres_id: &str) -> Option<Value> {
+pub(super) async fn psql(postgres_id: &str) -> Option<Value> {
     let mut cmd = compose::docker();
     cmd.args([
         "exec",
