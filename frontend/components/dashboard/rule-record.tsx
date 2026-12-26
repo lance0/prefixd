@@ -22,7 +22,7 @@ import { useNames } from "@/hooks/use-overview"
 import { apiErrorMessage, getEvents, type Event, type Mitigation } from "@/lib/api"
 import { formatConfidence } from "@/lib/confidence"
 import { decisionReason } from "@/lib/decision"
-import { ruleRow } from "@/lib/rule-row"
+import { addedByHand, ruleRow } from "@/lib/rule-row"
 import { exportIsEarlier, forRecord } from "@/lib/rule-state"
 import { cn } from "@/lib/utils"
 
@@ -237,6 +237,7 @@ function ReportsThatKeptRule({ mitigation }: Pick<PartProps, "mitigation">) {
 }
 
 function Records({ mitigation, level }: PartProps) {
+  const byHand = addedByHand(mitigation)
   const report = (id: string) => <Link href={`/events?id=${encodeURIComponent(id)}`} className={REPORT}>{id}</Link>
 
   return (
@@ -244,8 +245,8 @@ function Records({ mitigation, level }: PartProps) {
       <Heading level={level} aside={<CopyButton text={JSON.stringify(mitigation, null, 2)} label="Copy the whole record as JSON" />}>Records</Heading>
       <dl>
         {mitigation.reason ? <Fact icon={ScrollText} label="Reason">{mitigation.reason}</Fact> : null}
-        <Fact icon={Radar} label="First report">{report(mitigation.triggering_event_id)}</Fact>
-        {mitigation.last_event_id === mitigation.triggering_event_id ? null : <Fact icon={FileClock} label="Last report">{report(mitigation.last_event_id)}</Fact>}
+        {byHand ? null : <Fact icon={Radar} label="First report">{report(mitigation.triggering_event_id)}</Fact>}
+        {byHand || mitigation.last_event_id === mitigation.triggering_event_id ? null : <Fact icon={FileClock} label="Last report">{report(mitigation.last_event_id)}</Fact>}
         <Fact icon={Fingerprint} label="Rule ID"><Id name="the rule ID">{mitigation.mitigation_id}</Id></Fact>
         <Fact icon={Hash} label="Scope hash"><Id name="the scope hash">{mitigation.scope_hash}</Id></Fact>
       </dl>

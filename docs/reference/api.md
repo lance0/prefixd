@@ -199,8 +199,17 @@ tokens, `mtls` and `none` are refused. `POST /v1/auth/login`,
 | `/v1/events`, `/v1/events/batch`, `/v1/signals/fastnetmon`, `/v1/signals/alertmanager`, `/v1/signals/corroborator` | POST | Ingest token bound to the route's source, or Admin; Operator and Viewer get `403` |
 | `/v1/signals/webhook/{name}` | POST | HMAC adapter signature, or for `auth.type: bearer` an ingest token bound to the adapter name or Admin |
 
-Mitigation lists and details return withdrawal actor and reason to Operator and
-above. `GET /v1/automation` and `/v1/automation/review` return `paused_by` and
+Mitigation lists and details return the pending withdrawal actor and reason only
+to Operator and above. After withdrawal, the same rule protects operator text
+in `reason` on lists, details and IP history. Viewers get an empty string for
+operator withdrawals and for old rows with no reliable record of who withdrew
+the rule. The completed request identifies automatic withdrawals; for older
+rows a matching withdrawal audit entry can identify them. Detector, safelist
+and expiry reasons remain visible. If the origin lookup fails, Viewers still
+get the rules with withdrawn reasons hidden. The live feed sends only the mitigation ID
+on withdrawal. Ingest tokens have no read role. With authentication disabled,
+the anonymous principal has Admin privileges.
+`GET /v1/automation` and `/v1/automation/review` return `paused_by` and
 `reason` to Operator and above.
 
 > Unless explicitly marked "Public", `/v1/*` endpoints require authentication.
@@ -2674,6 +2683,13 @@ the original rule, action and TTL. Detector events extend a single existing owne
 ambiguous legacy ownership is rejected before consuming the external event ID.
 
 #### Manual blackhole
+
+With a VPN default scope, `GET /v1/config/settings` includes
+`settings.blackhole.warning` for the dashboard confirmation. Manual creation
+returns the same `blackhole.warning` for local and provider blackholes.
+Both omit the field with a global default. The warning does not block creation:
+
+This blackhole goes into the global routing table and may not stop traffic in a VRF unless the router imports the route into that VRF.
 
 `"action": "blackhole"` requests a remotely triggered blackhole (RTBH) host
 route ([ADR 027](../adr/027-blackhole-mitigations.md)). It drops **all**
@@ -7419,7 +7435,8 @@ that limit do not affect the selection.
 The report requires only authentication and stays available to every role.
 Operator and Admin reports include audit actors and withdrawal reasons. Below
 Operator, audit actors are omitted from the timeline and audit trail, and
-withdrawal reasons are omitted from the timeline; audit timestamps, actions and
+operator and unverified withdrawal reasons are omitted from the timeline;
+automatic reasons remain visible. Audit timestamps, actions and
 targets remain.
 
 **Response:** `200 OK` with `Content-Type: text/markdown`
@@ -7976,6 +7993,13 @@ playbook requests cannot choose a scrubber target.
 | `GET /v1/diversions` | Outstanding intent, including pending withdrawals |
 | `GET /v1/diversions/{id}` | Saved match/action/profile, revision and timestamped export observation |
 | `POST /v1/diversions/{id}/withdraw` | Retain withdrawal until authorization expiry and confirmed local absence; required `reason` |
+
+The list and detail show the creation `reason` to all readers, like manual
+mitigations. Below Operator, `actor` is empty and both `withdrawal_actor` and
+`withdrawal_reason` are null for a manual withdrawal. A controller withdrawal
+has no requester and keeps its automatic reason. Shared `diversion_updated`
+frames use the Viewer rules. The dashboard refreshes the list with the
+session's own permissions.
 
 Creation takes `profile`, `scope` (a complete host FlowSpec match), bounded
 `ttl_seconds`, `reason` and the exact `confirmation` returned by preview.

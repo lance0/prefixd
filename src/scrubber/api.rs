@@ -398,10 +398,13 @@ pub async fn list(
     principal: AuthPrincipal,
 ) -> std::result::Result<Response, StatusCode> {
     reader(&principal)?;
-    Ok(response(
-        state.repo.list_diversions(&state.settings.pop).await,
-        StatusCode::OK,
-    ))
+    let mut result = state.repo.list_diversions(&state.settings.pop).await;
+    if !principal.has_role(OperatorRole::Operator)
+        && let Ok(rows) = &mut result
+    {
+        rows.iter_mut().for_each(Diversion::redact_for_viewer);
+    }
+    Ok(response(result, StatusCode::OK))
 }
 #[utoipa::path(get,path="/v1/diversions/{id}",tag="scrubbers",params(("id"=Uuid,Path)),responses(
     (status=200,body=Diversion,description="Immutable diversion snapshot and local lifecycle state"),
@@ -414,7 +417,7 @@ pub async fn get(
     Path(id): Path<Uuid>,
 ) -> std::result::Result<Response, StatusCode> {
     reader(&principal)?;
-    let result = async {
+    let mut result = async {
         state
             .repo
             .get_diversion(id)
@@ -423,6 +426,11 @@ pub async fn get(
             .ok_or_else(|| PrefixdError::NotFound("unknown diversion".into()))
     }
     .await;
+    if !principal.has_role(OperatorRole::Operator)
+        && let Ok(row) = &mut result
+    {
+        row.redact_for_viewer();
+    }
     Ok(response(result, StatusCode::OK))
 }
 #[utoipa::path(post,path="/v1/diversions/{id}/withdraw",tag="scrubbers",params(("id"=Uuid,Path)),request_body=WithdrawDiversion,responses(

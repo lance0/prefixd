@@ -558,11 +558,119 @@ async fn incident_report_states_when_audit_limit_cuts_it_short_on_postgres() {
     assert!(!text.contains("oldest-actor"), "{text}");
 }
 
+async fn diversion_fixture(ctx: &common::TestContext) -> (prefixd::scrubber::Diversion, Uuid) {
+    let mut bgp = ctx.state.settings.bgp.clone();
+    bgp.mode = prefixd::config::BgpMode::Sidecar;
+    let binding = ctx
+        .repo
+        .register_speaker_target(
+            "test-pop",
+            &prefixd::domain::SpeakerTarget::from_config(&bgp).unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+    let row: prefixd::scrubber::Diversion = serde_json::from_value(json!({
+        "id":Uuid::new_v4(), "controller_incarnation":Uuid::new_v4(), "controller_epoch":1,
+        "pop":"test-pop", "customer_id":"customer", "profile":{
+            "id":"scrubber-a","revision":"rev-1","router_peers":["192.0.2.1"],
+            "policy_binding":"binding","qualification_receipt":"receipt","destinations":["203.0.113.0/24"]
+        },
+        "rule":{"nlri":{"dst_prefix":"203.0.113.42/32","protocol":17,"dst_ports":[53]},
+            "owner":"scrubber-a","revision":1,"target":"192.0.2.99"},
+        "created_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-01T00:01:00Z",
+        "actor":"private-creator","reason":"public creation", "dry_run":false,
+        "withdrawal_actor":"private-requester","withdrawal_reason":"private withdrawal",
+        "status":"withdrawing","windows":[]
+    })).unwrap();
+    for (index, mut saved) in [(1, row.clone()), (2, row.clone())] {
+        if index == 2 {
+            saved.id = Uuid::new_v4();
+            saved.rule.nlri.dst_prefix = "203.0.113.43/32".into();
+            saved.withdrawal_actor = None;
+            saved.withdrawal_reason = Some("automatic expiry".into());
+        }
+        sqlx::query("INSERT INTO scrubber_diversions (id,pop,victim,customer_id,profile_id,profile_revision,admission_revision,status,created_at,snapshot_json) VALUES ($1,'test-pop',$2::inet,'customer','scrubber-a','rev-1',$3,'withdrawing',now(),$4)")
+            .bind(saved.id).bind(saved.victim()).bind(index).bind(serde_json::to_string(&saved).unwrap())
+            .execute(&ctx.pool).await.unwrap();
+    }
+    (row, binding.target_id())
+}
+
+async fn read_frame(stream: &mut tokio::net::TcpStream) -> Value {
+    use tokio::io::AsyncReadExt;
+    assert_eq!(stream.read_u8().await.unwrap(), 0x81);
+    let len = match stream.read_u8().await.unwrap() {
+        126 => usize::from(stream.read_u16().await.unwrap()),
+        n @ 0..=125 => usize::from(n),
+        n => panic!("unexpected frame length: {n}"),
+    };
+    let mut frame = vec![0; len];
+    stream.read_exact(&mut frame).await.unwrap();
+    serde_json::from_slice(&frame).unwrap()
+}
+
+async fn check_feed(
+    app: &axum::Router,
+    feed: &tokio::sync::broadcast::Sender<prefixd::ws::WsMessage>,
+    credential: &str,
+    id: Uuid,
+    diversion: &prefixd::scrubber::Diversion,
+    failures: &mut Vec<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.clone();
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        stream.write_all(format!("GET /v1/ws/feed HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{credential}\r\n\r\n").as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+            assert!(head.len() < 16_384);
+        }
+        if credential.starts_with("Authorization:") {
+            assert!(head.starts_with(b"HTTP/1.1 401"));
+            return;
+        }
+        assert!(head.starts_with(b"HTTP/1.1 101"));
+        while feed.receiver_count() == 0 {
+            tokio::task::yield_now().await;
+        }
+        feed.send(prefixd::ws::WsMessage::MitigationWithdrawn { mitigation_id: id.to_string() }).unwrap();
+        assert_eq!(read_frame(&mut stream).await, json!({"type":"mitigation_withdrawn","mitigation_id":id}));
+        feed.send(prefixd::ws::WsMessage::DiversionUpdated { diversion: Box::new(diversion.clone()) }).unwrap();
+        let frame = read_frame(&mut stream).await;
+        assert_eq!(frame["diversion"]["reason"], "public creation");
+        if frame.to_string().contains("private") {
+            failures.push("diversion frame exposed operator details".into());
+        }
+        let mut automatic = diversion.clone();
+        automatic.withdrawal_actor = None;
+        automatic.withdrawal_reason = Some("automatic expiry".into());
+        feed.send(prefixd::ws::WsMessage::DiversionUpdated { diversion: Box::new(automatic) }).unwrap();
+        assert_eq!(read_frame(&mut stream).await["diversion"]["withdrawal_reason"], "automatic expiry");
+        drop(stream);
+        while feed.receiver_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    }).await;
+    server.abort();
+    let _ = server.await;
+    result.unwrap();
+}
+
 #[tokio::test]
 async fn incident_report_role_matrix_limits_actor_and_reason_details() {
     use argon2::{Argon2, PasswordHasher};
 
     let ctx = common::TestContext::new().await;
+    let (diversion, target_id) = diversion_fixture(&ctx).await;
+    let mut live = dated_mitigation("203.0.113.21", Timestamp::now());
+    live.reason = "active control".into();
+    ctx.repo.insert_mitigation(&live).await.unwrap();
     let created: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
     let mut mitigation = dated_mitigation("203.0.113.10", created);
     mitigation.status = MitigationStatus::Withdrawn;
@@ -589,6 +697,57 @@ async fn incident_report_role_matrix_limits_actor_and_reason_details() {
         ))
         .await
         .unwrap();
+
+    let mut automatic = dated_mitigation("203.0.113.10", created);
+    automatic.withdraw(Some("automatic control".into()));
+    ctx.repo.insert_mitigation(&automatic).await.unwrap();
+    ctx.repo
+        .insert_audit(&prefixd::observability::AuditEntry::mitigation_withdrawn(
+            automatic.mitigation_id,
+            &automatic.reason,
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut unknown = dated_mitigation("203.0.113.10", created);
+    unknown.withdraw(Some("Detector unban: private".into()));
+    ctx.repo.insert_mitigation(&unknown).await.unwrap();
+    let mut expired = dated_mitigation("203.0.113.10", created);
+    expired.reason = "ttl control".into();
+    expired.expire();
+    ctx.repo.insert_mitigation(&expired).await.unwrap();
+
+    for (actor_type, reason, source) in [
+        ("operator", "private note", None),
+        ("operator", "detector control", Some("fastnetmon")),
+        ("system", "safelist control", None),
+    ] {
+        let row = dated_mitigation("203.0.113.10", created);
+        ctx.repo.insert_mitigation(&row).await.unwrap();
+        let row = ctx
+            .repo
+            .get_mitigation(row.mitigation_id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut withdrawal = prefixd::domain::WithdrawalRequest::new(
+            &row,
+            false,
+            actor_type,
+            "alice",
+            reason.into(),
+            false,
+        )
+        .unwrap();
+        withdrawal.target_id = Some(target_id);
+        withdrawal.detector_source = source.map(str::to_owned);
+        let saved = ctx.repo.begin_withdrawal(&withdrawal, None).await.unwrap();
+        ctx.repo
+            .finish_withdrawal(&saved, &[], None)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 
     let hash = Argon2::default()
         .hash_password_with_salt(b"report-role-password", b"report-role-salt")
@@ -628,12 +787,65 @@ async fn incident_report_role_matrix_limits_actor_and_reason_details() {
         false,
     )
     .await;
+    let feed = state.ws_broadcast.clone();
     let app = prefixd::api::create_router(state, auth);
 
     let uri = format!(
         "/v1/reports/incident?mitigation_id={}",
         mitigation.mitigation_id
     );
+    let detail = format!("/v1/mitigations/{}", mitigation.mitigation_id);
+    let paths = [
+        "/v1/mitigations",
+        &detail,
+        "/v1/ip/203.0.113.10/history",
+        &uri,
+        "/v1/reports/incident?ip=203.0.113.10",
+    ];
+    let detector = common::mint_token(
+        ctx.repo.as_ref(),
+        "reader",
+        prefixd::domain::TokenScope::Ingest,
+        Some("fastnetmon"),
+    )
+    .await;
+    let mut failures = Vec::new();
+    let diversion_detail = format!("/v1/diversions/{}", diversion.id);
+    let diversion_paths = ["/v1/diversions", &diversion_detail];
+    check_feed(
+        &app,
+        &feed,
+        &format!("Authorization: Bearer {detector}"),
+        mitigation.mitigation_id,
+        &diversion,
+        &mut failures,
+    )
+    .await;
+    for path in paths.into_iter().chain(diversion_paths) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header("authorization", format!("Bearer {detector}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    let mut ended = mitigation.clone();
+    ended.reason = "private note".into();
+    let frame = prefixd::ws::WsMessage::MitigationUpdated {
+        mitigation: prefixd::api::handlers::MitigationResponse::from(&ended),
+    };
+    if serde_json::to_string(&frame)
+        .unwrap()
+        .contains("private note")
+    {
+        failures.push("shared WebSocket frame exposed operator text".to_string());
+    }
     for (username, expect_details) in [
         ("report-viewer", false),
         ("report-operator", true),
@@ -662,6 +874,77 @@ async fn incident_report_role_matrix_limits_actor_and_reason_details() {
             .next()
             .unwrap()
             .to_owned();
+        check_feed(
+            &app,
+            &feed,
+            &format!("Cookie: {cookie}"),
+            mitigation.mitigation_id,
+            &diversion,
+            &mut failures,
+        )
+        .await;
+        for path in diversion_paths {
+            let (status, _, body) = get_with_cookie(&app, path, Some(&cookie)).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+            assert!(body.contains("public creation"));
+            if path == "/v1/diversions" {
+                assert!(body.contains("automatic expiry"));
+            }
+            for secret in ["private-creator", "private-requester", "private withdrawal"] {
+                if body.contains(secret) != expect_details {
+                    failures.push(format!("{username}: {path} wrong visibility for {secret}"));
+                }
+            }
+        }
+        if !expect_details {
+            sqlx::query("ALTER TABLE audit_log RENAME TO offline_audit")
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+            let (status, _, body) = get_with_cookie(&app, "/v1/mitigations", Some(&cookie)).await;
+            sqlx::query("ALTER TABLE offline_audit RENAME TO audit_log")
+                .execute(&ctx.pool)
+                .await
+                .unwrap();
+            if status != StatusCode::OK
+                || !body.contains("active control")
+                || !body.contains("ttl control")
+                || body.contains("private")
+                || body.contains("attack over")
+                || body.contains("automatic control")
+            {
+                failures.push(format!(
+                    "origin lookup failure: {status}, expected a redacted list"
+                ));
+            }
+        }
+        for path in paths {
+            let (status, _, body) = get_with_cookie(&app, path, Some(&cookie)).await;
+            assert_eq!(status, StatusCode::OK, "{username}: {path}");
+            for secret in [
+                "alice: attack over",
+                "private note",
+                "Detector unban: private",
+            ] {
+                if (path != detail || secret == "alice: attack over")
+                    && body.contains(secret) != expect_details
+                {
+                    failures.push(format!("{username}: {path} wrong visibility for {secret}"));
+                }
+            }
+            if path != detail {
+                for public in [
+                    "automatic control",
+                    "ttl control",
+                    "detector control",
+                    "safelist control",
+                ] {
+                    if !body.contains(public) {
+                        failures.push(format!("{username}: {path} missing {public}"));
+                    }
+                }
+            }
+        }
         let (status, _, text) = get_with_cookie(&app, &uri, Some(&cookie)).await;
         assert_eq!(status, StatusCode::OK, "{username}: {text}");
         assert!(text.contains("## Audit Trail"), "{username}: {text}");
@@ -686,6 +969,7 @@ async fn incident_report_role_matrix_limits_actor_and_reason_details() {
             );
         }
     }
+    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 #[tokio::test]

@@ -317,7 +317,7 @@ pub async fn get_config_settings(
 
     // Allowlist: only expose operationally useful, non-sensitive fields.
     // New fields must be explicitly added here to avoid accidental leaks.
-    let settings = serde_json::json!({
+    let mut settings = serde_json::json!({
         "pop": s.pop,
         "mode": s.mode,
         "http": {
@@ -370,6 +370,10 @@ pub async fn get_config_settings(
         "safelist": { "count": s.safelist.prefixes.len() },
         "shutdown": s.shutdown,
     });
+
+    if let Some(warning) = super::blackhole_scope_warning(s) {
+        settings["blackhole"]["warning"] = warning.into();
+    }
 
     // Settings are immutable after startup; compute startup wall-clock time
     let started_at = jiff::Timestamp::now() - state.start_time.elapsed();

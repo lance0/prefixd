@@ -39,13 +39,6 @@ export function ruleOrigin(
   return reportsCover(reports, Date.parse(rule.created_at) - ONE_REQUEST_MS) ? "hand" : "unknown"
 }
 
-/**
- * Whether a rule was added by hand, so that it names no kind of attack. A detector can report
- * `unknown` too, but its rule has a decision, or its playbook in the reason. As `manual` in
- * src/api/handlers/observe.rs.
- */
-export const namesNoAttack = ({ vector, policy_decision, reason }: Pick<Mitigation, "vector" | "policy_decision" | "reason">) => vector === "unknown" && !policy_decision && !reason.includes("(playbook: ")
-
 export interface WaitingAttack {
   /** What is missing. */
   problem: string
@@ -299,7 +292,7 @@ export interface NowRow {
   isRule: boolean
   /** The keys of the attacks whose open reports name this rule. Without one, it is there for its own kind of attack. */
   attacks?: string[]
-  /** As `namesNoAttack` says. */
+  /** As `addedByHand` says. */
   isUnnamed?: boolean
   origin: ReturnType<typeof ruleOrigin>
   group: RuleGroup

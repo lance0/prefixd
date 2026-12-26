@@ -110,7 +110,7 @@ complete and is not kept current, so check the vendor's page:
 We publish configuration to paste only for a router we have tested:
 
 - **[Juniper Junos](#juniper-junos--guarded-recipe):** tested on virtual routers with rustbgpd 0.88.0 ([recipe receipt](qualification/junos-import-recipe-2026-12-20.md), [end to end with prefixd](qualification/junos-end-to-end-2026-12-20.md)). Hardware is unproven. The [Juniper guide](../how-to/juniper.md) has the steps around it. The [Junos upstream-blackhole recipe](#juniper-junos--guarded-upstream-blackhole-recipe) was tested on a virtual router running Junos 25.4R1.12 with rustbgpd 0.90.1 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-junos-2026-12-25.md)). [Blackhole at transit providers](../how-to/transit-blackhole.md) has the steps around it.
-- **[FRR](#frr--guarded-upstream-blackhole-recipe):** the marked upstream-blackhole recipe for FRR 10.7.1, tested with rustbgpd 0.90.0, 0.90.1 and 0.90.2 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)). [Blackhole at transit providers](../how-to/transit-blackhole.md) has the steps around it.
+- **[FRR](#frr--guarded-upstream-blackhole-recipe):** the marked upstream-blackhole recipe for FRR 10.7.1, tested with rustbgpd 0.90.0 to 0.90.3 and routes injected directly at the speaker ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)). [Blackhole at transit providers](../how-to/transit-blackhole.md) has the steps around it.
 - **[Cisco IOS XR](#cisco-ios-xr--import-checklist-no-tested-recipe)** and **[Arista EOS](#arista-eos--import-checklist-no-tested-recipe):** a checklist only, not tested.
 - **[Nokia SR OS](#nokia-sr-os--no-recipe-provided-untestable):** no recipe.
 
@@ -123,6 +123,8 @@ All addresses and ASNs in these sections use documentation ranges ([RFC 5398](ht
 - **Keep management interfaces out of FlowSpec.** Exclude management (and scrubber-return) interfaces so a misdirected rule cannot cut off router access or loop scrubbed traffic ([M3AAWG](https://www.m3aawg.org/sites/default/files/doc_files/m3aawg-flowspec-bp-2019-02.pdf)).
 - **Global IPv4 and IPv6 FlowSpec validation.** A dedicated speaker that does not originate the best-match unicast route can fail [RFC 8955 §6](https://www.rfc-editor.org/info/rfc8955) validation. [RFC 9117](https://www.rfc-editor.org/info/rfc9117) relaxes this for centralized intra-AS controllers. If you need an exception, restrict it to the trusted speaker's dedicated session. Never disable validation on transit or customer peers. Do not assume VPN FlowSpec needs the same exception.
 - **Keep blackhole (RTBH) import host-only.** Match the well-known `BLACKHOLE` community `65535:666` ([RFC 7999](https://www.rfc-editor.org/info/rfc7999)) **and** exact `/32` or `/128` host prefixes inside your own space, add `no-export` or `no-advertise` per RFC 7999, and rewrite the next hop to a discard route.
+  With a VPN default scope, check the forwarding table before relying on a manual blackhole.
+  This blackhole goes into the global routing table and may not stop traffic in a VRF unless the router imports the route into that VRF.
 - **Widening the host-only default for prefix, source-only and scrubber return rules:**
   - *Source-port amplification rules* ([ADR 028](../adr/028-amplification-matches.md)) still carry a `/32` or `/128` destination prefix, so the host-only destination filter accepts them unchanged (keep `guardrails.max_ports` at `5` or lower if peering with FRR).
   - *Manual destination CIDRs and detector prefix rules* (`guardrails.allow_detector_prefix: true`, `dst_prefix_minlen < 32` or `dst_prefix_minlen_v6 < 128`): widen only the FlowSpec destination prefix-length range to match your configured minimum prefix length (for example `prefix-length-range /24-/32` on Junos), still scoped to owned customer prefixes. **Never** widen the RTBH blackhole import policy past `/32` or `/128`; prefixd keeps blackholes host-only.
@@ -717,7 +719,7 @@ Send us a dated receipt from your router and we will add a tested recipe; see
 
 | Detail | Value |
 | --- | --- |
-| Status | FRR 10.7.1 with rustbgpd 0.90.0, 0.90.1 and 0.90.2 in an isolated lab ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)); IPv4 and IPv6 unicast over IPv4 transport, two provider receivers, unselected eBGP peers, and a second border over iBGP with its own unselected eBGP peer |
+| Status | FRR 10.7.1 with rustbgpd 0.90.0 to 0.90.3 in an isolated lab ([receipt](qualification/upstream-blackhole-frr-2026-12-25.md)); IPv4 and IPv6 unicast over IPv4 transport, two provider receivers, unselected eBGP peers, and a second border over iBGP with its own unselected eBGP peer |
 | Evidence | [Marked upstream-blackhole recipe receipt](qualification/upstream-blackhole-frr-2026-12-25.md), 2026-12-25. Control-plane, zebra RIB and kernel FIB only; no packet forwarding, provider acceptance or provider discard result |
 | Exact lab files | [`lab/interop/configs/rtbh/`](../../lab/interop/configs/rtbh/) and [`lab/interop/rtbh_frr.py`](../../lab/interop/rtbh_frr.py); `just interop-frr-rtbh` |
 
@@ -968,7 +970,7 @@ Invalid export filter, FRR rates it Invalid, and an FRR Invalid filter drops
 it unless BLACKHOLE is matched first.
 The [upstream-blackhole recipe receipt](qualification/upstream-blackhole-frr-2026-12-25.md)
 qualifies the [guarded FRR upstream recipe](#frr--guarded-upstream-blackhole-recipe)
-with routes injected directly at rustbgpd 0.90.0, 0.90.1 and 0.90.2. It covers IPv4 and
+with routes injected directly at rustbgpd 0.90.0 to 0.90.3. It covers IPv4 and
 IPv6 over IPv4 transport, provider marker isolation, an iBGP second border,
 withdrawal and a simulated expiry. It did not use prefixd.
 

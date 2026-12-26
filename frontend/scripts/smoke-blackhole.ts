@@ -53,6 +53,9 @@ const sent: string[] = []
 
 try {
   const page = await open(1440, 900)
+  const config = await page.request.get(`${api}/config/settings`)
+  assert.equal(config.status(), 200)
+  const { settings } = await config.json() as { settings: { blackhole: { warning?: string } } }
   page.on("request", (request) => { if (request.method() === "POST" && request.url().includes("/v1/mitigations")) sent.push(request.url().replace(/.*\/v1/, "")) })
   await page.goto(`${origin}/mitigations`)
   await page.getByRole("button", { name: "Add by hand" }).focus()
@@ -71,6 +74,11 @@ try {
   await page.keyboard.press("Enter")
 
   await dialog.getByText(new RegExp(`^${ADDRESS.replaceAll(".", String.raw`\.`)} will be unreachable from everywhere for traffic through transit-b, until .+ \\(10 minutes\\)\\.$`)).waitFor()
+  if (settings.blackhole.warning) {
+    await dialog.getByText(settings.blackhole.warning, { exact: true }).waitFor()
+  } else {
+    assert.doesNotMatch(await dialog.innerText(), /global routing table/)
+  }
   assert.equal(sent.length, 0, "nothing is sent before the confirmation")
   await tabTo(page, /^Use transit-b without a test/)
   await page.keyboard.press("Space")

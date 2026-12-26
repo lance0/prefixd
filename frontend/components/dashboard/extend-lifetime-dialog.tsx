@@ -103,7 +103,7 @@ export function ExtendLifetimeDialog({ mitigation, now, onUpdated }: {
     try {
       const result = await extendMitigation(mitigation.mitigation_id, ttl, reason.trim())
       await refresh()
-      toast.success(result.extended ? "The rule was extended" : "The rule already lasts that long. Nothing was changed.")
+      toast.success(result.extended ? `The rule was extended to ${formatTime(result.mitigation.expires_at)}` : "The rule already lasts that long. Nothing was changed.")
       setOpen(false)
     } catch (error_) {
       await refresh()

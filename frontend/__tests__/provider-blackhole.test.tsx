@@ -91,6 +91,23 @@ describe("a blackhole at transit providers", () => {
     return view
   }
 
+  it.each([false, true])("shows the current scope warning before confirmation without another checkbox (provider: %s)", async (provider) => {
+    const warning = "The global table is separate from the VRF."
+    renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
+    await screen.findByRole("group", { name: "Transit providers" })
+    type(/^Address/, HOST)
+    if (provider) click("checkbox", /^transit-a/)
+    click("radio", "30 minutes")
+    type(/^Reason/, "attack")
+    configure({ enabled: true, leased: true, max_ttl_seconds: 7200, upstreams: PROVIDERS, warning })
+    click("button", "Continue")
+    expect(await screen.findByText(warning)).toBeVisible()
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument()
+    expect(bodies(CREATE)).toEqual([])
+    type(/to confirm/, HOST)
+    expect(screen.getByRole("button", { name: "Blackhole it" })).toBeEnabled()
+  })
+
   it("chooses nothing by itself and gives a provider at most an hour", async () => {
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
     const group = await screen.findByRole("group", { name: "Transit providers" })
@@ -708,11 +725,14 @@ describe("the state of the transit providers", () => {
   })
 })
 
-it("offers no blackhole where the settings have them off", async () => {
+it("shows blackholes as off in a disabled entry where the settings have them off", async () => {
   configure({ enabled: false, leased: false, max_ttl_seconds: 3600, upstreams: [] })
   signIn(controller, "credentials", operatorResponse("admin"))
   renderApp(<RulesView />, { url: "/mitigations" })
   fireEvent.click(await screen.findByRole("button", { name: "Add by hand" }))
   expect(await screen.findByRole("menuitem", { name: /^Custom rule/ })).toBeInTheDocument()
-  await waitFor(() => expect(screen.queryByRole("menuitem", { name: /^Blackhole/ })).not.toBeInTheDocument())
+  const item = await screen.findByRole("menuitem", { name: /^Blackhole an address/ })
+  expect(item).toHaveAttribute("aria-disabled", "true")
+  expect(item).toHaveTextContent("Off in prefixd.yaml")
+  expect(within(item).getByRole("link", { name: /How to turn it on/ })).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/reference/configuration.md#blackhole")
 })

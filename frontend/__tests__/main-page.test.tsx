@@ -649,7 +649,8 @@ describe.each(views)("a rule added by hand, which names no kind of attack, on th
     await open(view)
     const count = await screen.findByText("Attacks", { selector: "dt" })
     await waitFor(() => expect(count.nextElementSibling).toHaveTextContent(view === "overview" ? /^2All have a rule$/ : /^2$/))
-    expect(document.body).not.toHaveTextContent(/Its rule has ended|has no rule|No rule|without/)
+    expect(document.body).not.toHaveTextContent(/Its rule has ended|has no rule|No rule|without|Unknown attack/)
+    if (view === "overview") expect(within(screen.getByRole("region", { name: "Rules" })).getAllByText("Added by hand").length).toBeGreaterThan(0)
 
     if (view === "live") {
       const cards = within(screen.getByRole("region", { name: "Attacks" })).getAllByRole("listitem")

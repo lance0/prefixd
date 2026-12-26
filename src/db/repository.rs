@@ -5127,6 +5127,30 @@ impl RepositoryTrait for Repository {
         .await
     }
 
+    async fn automatic_withdrawals(&self, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        self.read_phase("automatic_withdrawals", async |db| {
+            // The immutable request takes precedence. For pre-ledger rows require
+            // at least one matching audit and no conflicting actor, without a
+            // report's pagination or time window.
+            Ok(sqlx::query_scalar(
+                r#"SELECT i.id FROM unnest($1::uuid[]) AS i(id)
+                   LEFT JOIN withdrawal_requests w ON w.mitigation_id = i.id
+                   WHERE CASE WHEN w.operation_id IS NOT NULL THEN
+                       w.completed_at IS NOT NULL AND w.terminal_status = 'withdrawn'
+                       AND (w.actor_type IN ('system', 'detector') OR w.detector_source IS NOT NULL)
+                   ELSE (
+                       SELECT bool_and(a.actor_type IN ('system', 'detector'))
+                       FROM audit_log a WHERE a.target_type = 'mitigation'
+                       AND a.target_id = i.id::text AND a.action = 'withdraw'
+                   ) END"#,
+            )
+            .bind(ids)
+            .fetch_all(&mut *db.bounded_read_connection().await?)
+            .await?)
+        })
+        .await
+    }
+
     async fn get_mitigation_with_pending(&self, id: Uuid) -> Result<Option<MitigationListRow>> {
         self.read_phase("get_mitigation_with_pending", async |db| {
             let mut connection = db.bounded_read_connection().await?;

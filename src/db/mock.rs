@@ -4030,6 +4030,37 @@ impl RepositoryTrait for MockRepository {
         Ok(mitigations.iter().find(|m| m.mitigation_id == id).cloned())
     }
 
+    async fn automatic_withdrawals(&self, ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        use crate::observability::ActorType;
+        self.pending_ledger_available()?;
+        let requests = self.withdrawals.lock().unwrap();
+        let audit = self.audit.lock().unwrap();
+        Ok(ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                if let Some(w) = requests.iter().find(|w| w.mitigation_id == *id) {
+                    return w.completed_at.is_some()
+                        && w.terminal_status == "withdrawn"
+                        && (matches!(w.actor_type.as_str(), "system" | "detector")
+                            || w.detector_source.is_some());
+                }
+                let target = id.to_string();
+                let mut entries = audit
+                    .iter()
+                    .filter(|a| {
+                        a.target_type.as_deref() == Some("mitigation")
+                            && a.target_id.as_deref() == Some(&target)
+                            && a.action == "withdraw"
+                    })
+                    .peekable();
+                entries.peek().is_some()
+                    && entries
+                        .all(|a| matches!(a.actor_type, ActorType::System | ActorType::Detector))
+            })
+            .collect())
+    }
+
     async fn get_mitigation_with_pending(&self, id: Uuid) -> Result<Option<MitigationListRow>> {
         let mitigation = self
             .mitigations

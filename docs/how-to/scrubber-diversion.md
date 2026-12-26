@@ -151,7 +151,7 @@ Bind `inbound-only` with `export_policy_chain` on router A and `return-only` on
 router B. Both peer lists may name the same router when it carries both legs on
 different interfaces; prefixd cannot observe interface scope, so the receipt
 must cover that topology. The released fixtures prove this export isolation on
-rustbgpd 0.88.0 and 0.90.2, and the exact return-leg bytes received by a peer.
+rustbgpd 0.88.0 and 0.90.3, and the exact return-leg bytes received by a peer.
 They do not prove that router B installs a rule without a destination: RFC 8955
 §6 and RFC 9117 validation differ by receiver. Qualify router B's acceptance,
 installed rules and counters, and precedence against an overlapping

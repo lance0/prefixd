@@ -600,6 +600,9 @@ docker compose exec prefixd-rustbgpd prefixdctl operators create --username admi
 These setup commands use the container's `DATABASE_URL` directly. Native
 installations must set that variable for the deployment's database.
 
+**Forgot the password?** An Admin can set it under **Settings → Access**. For
+the only Admin, follow [Forgotten password](deployment.md#forgotten-password).
+
 **Check session cookies:**
 - Browser: Check Developer Tools > Application > Cookies
 - Ensure the `id` session cookie is set after login

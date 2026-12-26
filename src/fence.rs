@@ -37,10 +37,12 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 const READY_RECORD_LIMIT: Duration = Duration::from_secs(15);
 
 /// Server-side keepalives bound how long PostgreSQL keeps a crashed host's
-/// session, and so its lock: about 10 s idle plus three 5 s probes.
+/// session, and so its lock: about 10 s idle plus three 5 s probes. Keepalives
+/// do not run while a reply is unacknowledged; the user timeout bounds that.
 const FENCE_SESSION_SETUP: &str = "SELECT set_config('tcp_keepalives_idle', '10', false), \
      set_config('tcp_keepalives_interval', '5', false), \
-     set_config('tcp_keepalives_count', '3', false)";
+     set_config('tcp_keepalives_count', '3', false), \
+     set_config('tcp_user_timeout', '25000', false)";
 
 /// First 8 bytes, big-endian, of SHA-256 over the fence tag and the owner.
 /// Used with the single-bigint advisory lock form, which cannot overlap the

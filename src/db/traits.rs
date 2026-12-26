@@ -761,6 +761,9 @@ pub trait RepositoryTrait: Send + Sync {
     /// One mitigation row and its incomplete withdrawal request, if any, in one
     /// read so a completion between two reads cannot look like no pending request.
     async fn get_mitigation_with_pending(&self, id: Uuid) -> Result<Option<MitigationListRow>>;
+
+    /// Only withdrawals with affirmative evidence of automatic origin.
+    async fn automatic_withdrawals(&self, ids: &[Uuid]) -> Result<Vec<Uuid>>;
     async fn find_active_by_scope(&self, scope_hash: &str, pop: &str)
     -> Result<Option<Mitigation>>;
     /// Live mitigations for any spelling of `victim_ip` on `pop` whose triggering

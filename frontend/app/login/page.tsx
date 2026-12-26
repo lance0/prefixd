@@ -172,6 +172,13 @@ function LoginForm() {
               </Button>
             </form>
           )}
+          {!apiOnly && settled && !authDisabled && !isAuthenticated && !showSignedInError ? (
+            <p className="text-center text-sm text-muted-foreground">
+              <a href="https://github.com/lance0/prefixd/blob/main/docs/how-to/deployment.md#forgotten-password" target="_blank" rel="noopener noreferrer" className="rounded-sm underline underline-offset-4 hover:text-foreground">
+                Forgot your password?<span className="sr-only"> (opens in a new tab)</span>
+              </a>
+            </p>
+          ) : null}
         </CardContent>
       </Card>
     </main>

@@ -126,6 +126,18 @@ describe("login authentication mode", () => {
     await waitFor(() => expect(router.push).toHaveBeenCalledWith("/"))
   })
 
+  it("shows one quiet forgotten-password link under the credentials form", async () => {
+    session({ mode: "credentials" })
+    renderApp(<LoginPage />)
+    const link = await screen.findByRole("link", { name: /^Forgot your password\?/ })
+    expect(link).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/how-to/deployment.md#forgotten-password")
+    expect(link).toHaveAttribute("target", "_blank")
+    expect(link.closest("p")).toHaveTextContent(/^Forgot your password\?? \(opens in a new tab\)$/)
+    expect(screen.getAllByRole("link", { name: /Forgot your password/ })).toHaveLength(1)
+    // Nothing about accounts: no hint whether a username exists or how many.
+    expect(document.body).not.toHaveTextContent(/account.*(exist|found|unknown)/i)
+  })
+
   it.each([
     {
       label: "invalid credentials",

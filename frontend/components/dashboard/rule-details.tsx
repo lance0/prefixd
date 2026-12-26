@@ -100,7 +100,7 @@ function RuleFacts({ row, attack }: { row: RuleRow; attack: Attack | null }) {
   return (
     <dl>
       <Fact icon={Zap} label="Rule">{ruleWords(mitigation)}</Fact>
-      <Fact icon={Crosshair} label="Attack">{vectorName(mitigation.vector)}</Fact>
+      <Fact icon={Crosshair} label="Attack">{row.attack}</Fact>
       {row.service || row.customer ? <Fact icon={Server} label="Service">{row.service ?? null}{row.customer ? <span className={cn(row.service && "block text-muted-foreground")}>{mitigation.customer_id ? <Link href={`/inventory?id=${encodeURIComponent(mitigation.customer_id)}`} className="rounded-sm hover:underline">{row.customer}</Link> : row.customer}</span> : null}</Fact> : null}
       {attack ? <Fact icon={Radar} label="Reported by">{attack.detectors.join(", ")}<span className="block text-muted-foreground">Last report <Ago at={attack.last.ingested_at} /></span></Fact> : null}
       {playbook ? <Fact icon={NotebookText} label="Playbook"><Link href={playbookHref(playbook)} className="rounded-sm font-mono text-[0.8125rem] hover:underline">{playbook}</Link></Fact> : null}
@@ -271,7 +271,7 @@ export function RulePanel({ row: listed, attack, Title, onClose }: PanelProps & 
       onClose={onClose}
       title={row.address}
       href={`/mitigations/${listed.id}`}
-      note={[vectorName(mitigation.vector), row.service ?? row.customer].filter(Boolean).join(" on ")}
+      note={[row.attack, row.service ?? row.customer].filter(Boolean).join(" on ")}
       actions={<RuleActions row={row} onChanged={refresh} hasKeys />}
     >
       {error ? <StaleState title="This rule could not be read again." readAt={null} onRetry={() => { void mutate() }} /> : null}

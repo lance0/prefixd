@@ -1,4 +1,4 @@
 ### Changed
 
-- The dashboard form for a local blackhole has the same two steps. The time is not filled
-  in any more: choose it each time.
+- The dashboard manual local blackhole form now uses a two-step confirmation
+  showing impact and expiry, and no longer pre-fills the duration.

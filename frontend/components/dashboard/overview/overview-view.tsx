@@ -14,7 +14,7 @@ import { useAttackRates } from "@/hooks/use-attack-rates"
 import type { OverviewData } from "@/hooks/use-overview"
 import { MINUTE, rateNow, slotColor, type Attack } from "@/lib/attack-rates"
 import { seriesOf } from "@/lib/rates-chart"
-import { vectorName, type RuleRow } from "@/lib/rule-row"
+import type { RuleRow } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 import { Legend } from "./legend"
 import { Setup } from "./setup"
@@ -101,7 +101,7 @@ const COMPARE: Record<SortKey, (a: Line, b: Line) => number> = {
   status: (a, b) => a.row.label.localeCompare(b.row.label),
   address: (a, b) => a.row.address.localeCompare(b.row.address, "en", { numeric: true }),
   rule: (a, b) => a.row.mitigation.action_type.localeCompare(b.row.mitigation.action_type),
-  attack: (a, b) => vectorName(a.row.mitigation.vector).localeCompare(vectorName(b.row.mitigation.vector)),
+  attack: (a, b) => a.row.attack.localeCompare(b.row.attack),
   rate: (a, b) => (a.row.state.group === "ended" ? a.row.end - a.row.start - (b.row.end - b.row.start) : rateNow(a.attack) - rateNow(b.attack)),
   end: (a, b) => a.row.end - b.row.end,
 }
@@ -123,10 +123,10 @@ const RuleLine = memo(function RuleLine({ row, attack, reportsAreKnown, color, i
           <button type="button" data-item={row.id} aria-current={isSelected || undefined} className="rounded-sm py-0.5"><Address>{row.address}</Address></button>
           <span className="truncate text-muted-foreground @max-2xl:hidden">{row.service}</span>
         </span>
-        <span className="block truncate pl-4 text-xs text-muted-foreground @2xl:hidden">{row.tone !== "ok" && row.tone !== "muted" ? <StatusWord row={row} /> : mitigation.upstreams ? <Match row={row} /> : vectorName(mitigation.vector)}</span>
+        <span className="block truncate pl-4 text-xs text-muted-foreground @2xl:hidden">{row.tone !== "ok" && row.tone !== "muted" ? <StatusWord row={row} /> : mitigation.upstreams ? <Match row={row} /> : row.attack}</span>
       </td>
       <td className={cn("pr-3", CELL.rule)}><span className="flex items-center gap-2.5 whitespace-nowrap"><RuleAction rule={mitigation} /><span className="text-muted-foreground @max-3xl:hidden"><Match row={row} /></span></span></td>
-      <td className={cn("pr-3 whitespace-nowrap", CELL.attack)}>{vectorName(mitigation.vector)}</td>
+      <td className={cn("pr-3 whitespace-nowrap", CELL.attack)}>{row.attack}</td>
       <td className={CELL.rate}>
         <span className="flex items-center justify-end gap-3 whitespace-nowrap">
           {attack && attack.peak !== null && row.state.group !== "ended" ? <Spark attack={attack} color={color} className="h-6 w-20 @max-5xl:hidden" /> : null}

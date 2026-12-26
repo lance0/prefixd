@@ -62,6 +62,40 @@ with the copy. Fix the new version and resume forward, or follow the
 After success, check the dashboard and reconciliation before removing the
 named old copy. Schedule speaker and Compose file changes separately.
 
+## Database migrations 040 to 046
+
+Upgrading from 0.31.1 applies migrations 040 through 046 in one start, moving the
+database from schema 39 to schema 46. The upgrade is one-way: older binaries refuse
+schema 46, and prefixd refuses to start on PostgreSQL older than 16 before touching
+the database (16 and 18 are tested; see [PostgreSQL 16 minimum](#postgresql-16-minimum)).
+
+Stop every controller sharing the database, take and verify a backup at schema 39,
+and upgrade all controllers together with the dashboard following the
+[v0.31.1 → 0.32.0 path](#v0311--0320). Lock impact across the seven migrations:
+
+- [Migration 040](#unban-hold-and-migration-040): brief `ACCESS EXCLUSIVE` catalog
+  rename on `mitigations`; reads and rewrites no rows.
+- [Migration 041](#separate-detector-incidents-and-migration-041): `ACCESS EXCLUSIVE`
+  on `operations_incidents` (30 days of resolved rows) for column, row, constraint,
+  and index updates.
+- [Migrations 042 and 044](#attacks-sent-by-customers-and-migration-042): `ACCESS
+  EXCLUSIVE` on `events` for full table reads and index builds (0.1 to 10 seconds for
+  042 and under 1 second for 044 on 1 million events in tests).
+- [Migration 043](#address-lookups-and-migration-043): replaces `prefixd_victim_inet`
+  with no table locks and keeps existing indexes.
+- [Migration 045](#transit-providers-and-migration-045): `ACCESS EXCLUSIVE` on
+  `mitigations` and `observed_rules` for constraint checks; rewrites no rows.
+- [Migration 046](#ready-record-and-migration-046): creates `controller_ready` and
+  locks no existing table.
+
+## Dashboard CSV exports
+
+Every dashboard CSV export now quotes every cell and prefixes formula-like values
+with an apostrophe so spreadsheets keep them as text. This covers cells starting with
+`=`, `+`, `-`, `@`, a tab, a line break, or full-width `＝`, `＋`, `－`, or `＠`, as
+well as formulas after a semicolon or line break. Update any script that splits
+downloaded CSV lines on commas instead of using a CSV parser.
+
 ## Ready record and migration 046
 
 Migration 046 adds the table `controller_ready`, with one row for each lease owner:
@@ -81,8 +115,8 @@ Two things change:
   standby and tries again every 5 seconds.
 
 It is one-way and runs in the same upgrade as migrations 040 to 045, so the database
-ends at schema 46. Follow the stop, backup and restore steps of
-[migration 041](#separate-detector-incidents-and-migration-041).
+ends at schema 46. Follow the stop, backup and restore steps in the
+[v0.31.1 → 0.32.0 path](#v0311--0320).
 
 ## Inventory ownership by longest prefix
 
@@ -120,7 +154,8 @@ for single addresses.
 ## Changed answers when creating mitigations by hand
 
 Two answers of `POST /v1/mitigations` change. The first one also applies to
-`POST /v1/vpn/mitigations` and `POST /v1/vpn/source-rules`.
+`POST /v1/vpn/mitigations`, `POST /v1/vpn/source-rules` and
+`POST /v1/mitigations/{id}/upstreams`.
 
 - When the reply to the database COMMIT is lost, the answer is now `503` with code
   `creation_unknown`. It was `500` with code `internal_error`. The mitigation may
@@ -148,9 +183,8 @@ under the usual [lock wait limit](#postgresql-migrations-029-to-039).
 It is one-way and runs in the same upgrade as migrations 040 to 046, so the database
 ends at schema 46. An older binary refuses that schema. Stop all controllers that
 share the database, verify a backup and upgrade them together; follow the stop,
-backup and restore steps of
-[migration 041](#separate-detector-incidents-and-migration-041). To go back,
-restore the backup.
+backup and restore steps in the [v0.31.1 → 0.32.0 path](#v0311--0320). To go
+back, restore the backup.
 
 ## Length limits for customer IDs and the POP
 
@@ -188,8 +222,8 @@ function needs PostgreSQL 16, so prefixd now
 migration.
 
 It runs in the same one-way upgrade as migrations 040 to 046, so the
-database ends at schema 46. Follow the stop, backup and restore steps of
-[migration 041](#separate-detector-incidents-and-migration-041).
+database ends at schema 46. Follow the stop, backup and restore steps in the
+[v0.31.1 → 0.32.0 path](#v0311--0320).
 
 ## Attacks sent by customers and migration 042
 
@@ -219,8 +253,8 @@ the table is not in memory. This replaces your own `autovacuum_vacuum_insert_*` 
 on `events`; a very busy installation can raise the threshold again after the upgrade.
 
 Both apply in the same one-way upgrade as migrations 040 to 046; follow the stop,
-backup and restore steps of
-[migration 041](#separate-detector-incidents-and-migration-041).
+backup and restore steps in the
+[v0.31.1 → 0.32.0 path](#v0311--0320).
 
 - **Replace a copied cleanup job.** The
   [retention SQL](troubleshooting.md#database-growth) now keeps attacks sent by
@@ -313,8 +347,8 @@ Migration 040 renames the column `mitigations.unban_hold_until` to
 [lock wait limit](#postgresql-migrations-029-to-039).
 
 Migration 040 applies in the same one-way upgrade as migrations 041 to 046;
-follow the stop, backup and restore steps of
-[migration 041](#separate-detector-incidents-and-migration-041).
+follow the stop, backup and restore steps in the
+[v0.31.1 → 0.32.0 path](#v0311--0320).
 
 - **Rules from before the upgrade keep the hold they have.** One that was already
   cut stays cut until the next ban of that rule. Deferred unbans, pending
@@ -378,7 +412,8 @@ whichever is longer.
 
 ## GoBGP network service
 
-Only for Compose installs with the `gobgp` profile, after 0.31.1.
+Only for Compose installs with the `gobgp` profile, after 0.31.1. Follow the
+GoBGP list in [v0.31.1 → 0.32.0](#v0311--0320); GoBGP has no blackholes.
 
 **If an override file sets or resets `ports` for `gobgp`, move that to
 `gobgp-net` before `up -d`. A leftover `ports: !reset []` publishes port 179 on
@@ -389,65 +424,60 @@ and the controller share. Before, GoBGP held it, and any restart or crash of
 GoBGP left the controller without PostgreSQL, GoBGP or clients until someone
 recreated it.
 
-1. With the old Compose files still in place, run `prefixdctl update verify` if
-   you use it, and [`prefixd --check`](../reference/configuration.md#validation)
-   with the new image. Keep a copy of `docker-compose.yml` and your override
-   files for the way back.
-2. Put the new `docker-compose.yml` in place. In your override files, move
-   `ports` and `networks` from `gobgp` to `gobgp-net`, and repeat a `logging`
-   override for `gobgp-net`.
-3. Show what the next `up -d` publishes:
+After staging and moving `ports`, `networks` and any `logging` override to
+`gobgp-net`, check both:
 
-   ```bash
-   docker compose --profile gobgp config gobgp-net | grep -E 'host_ip|target|published'
-   ```
+```bash
+docker compose --profile gobgp config -q &&
+docker compose --profile gobgp config gobgp-net | grep -E 'host_ip|target|published'
+```
 
-   No output means no published port. `target` is the port in the container: only
-   179 belongs here. Without a `host_ip` line it is open on every host address,
-   and without a `published` line it gets a random host port. This is the only
-   check that shows a leftover `ports: !reset []`: Compose merges it away, and
-   `prefixdctl update verify` refuses override files without reading them.
-4. Schedule the change when no attack is running, and start the new layout:
+No output from the second command means no published port. `target` is the port
+in the container: only 179 belongs here. Without a `host_ip` line it is open on
+every host address, and without a `published` line it gets a random host port.
+This is the only check that shows a leftover `ports: !reset []`: Compose merges
+it away, and `prefixdctl update verify` refuses override files without reading
+them.
 
-   ```bash
-   docker compose --profile gobgp stop prefixd-gobgp &&
-   docker compose --profile gobgp up -d --no-build
-   ```
-
-   Do not skip the `stop`. Otherwise the controller loses its network before it
-   can close its PostgreSQL sessions, and the new one can wait in standby until
-   PostgreSQL drops the old lock. If the controller image is newer too, the start
-   also migrates the database: take the backup from
-   [migration 041](#separate-detector-incidents-and-migration-041) between the
-   two commands.
-
-   GoBGP is recreated once. BGP sessions drop, and routers lose the rules until
-   the sessions return and the controller has announced its active rules again.
-   Rule IDs and deadlines stay the same. Expect one repair for each active rule,
-   then none.
-
-If `networks` or a port mapping stays on `gobgp`, or if you start only the
-controller with `--no-deps`, `up -d` stops with an error. GoBGP and its rules stay
-up, but the controller is already stopped: correct the override and run `up -d`
-again, because no rule expires on time without it. After the change, `docker
+The step 4 command must not use `--no-deps`: `prefixd-gobgp` needs the new
+`gobgp-net` service, and `--no-deps` fails with `cannot share network namespace
+with service gobgp-net: container missing`. Start it after stopping the
+controller so the controller can close its PostgreSQL sessions; the new `up -d`
+creates `gobgp-net`, recreates `gobgp`, `dashboard`, `init` and `prefixd-gobgp`,
+and `--wait` waits for readiness. GoBGP is recreated once: BGP sessions drop, and
+routers lose the rules for about 5 seconds plus their reconnect time until the
+controller announces its active rules again. Rule IDs and deadlines stay the
+same, with one repair for each active rule, then none. After the change, `docker
 network connect` commands need `prefixd-gobgp-net`. Everything else keeps its
 name.
 
-To go back to the old layout only, restore the old `docker-compose.yml` and
-override files, and set `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` in `.env`
-to the new images: the old file starts 0.31.1 without them, and that controller
-refuses a database at schema 46. To go back to the old release as well, also
-restore the database backup from schema 39 as described under
-[migration 041](#separate-detector-incidents-and-migration-041) before the
-controller starts.
-Then run this, without `--no-deps`. BGP sessions drop once more:
+To go back to 0.31.1 without dropping BGP sessions, keep the new
+`docker-compose.yml` and `gobgp-net` and follow step 7 of
+[v0.31.1 → 0.32.0](#v0311--0320) (the recommended way back): in
+`docker-compose.restore.yml` pin `init` and `prefixd-gobgp` to
+`ghcr.io/lance0/prefixd:0.31.1`, `dashboard` to
+`ghcr.io/lance0/prefixd-dashboard:0.31.1`, and set `DATABASE_URL` on
+`prefixd-gobgp`; start with `--no-deps`.
+
+To keep 0.32.0 on the old Compose layout, restore the old `docker-compose.yml`
+and override files, keep the 0.32.0 `PREFIXD_IMAGE` and
+`PREFIXD_DASHBOARD_IMAGE` in `.env`, then run this. BGP sessions drop and return
+as GoBGP starts; expect one repair per active rule:
 
 ```bash
 docker compose --profile gobgp stop prefixd-gobgp &&
-docker compose --profile gobgp up -d --no-build --remove-orphans
+docker compose --profile gobgp up -d --no-build --remove-orphans --wait --wait-timeout 120
 ```
 
-`--remove-orphans` removes `gobgp-net`, which still holds port 179.
+`--remove-orphans` removes `gobgp-net`, which still holds port 179. To return to
+0.31.1 on the old layout too, first restore the schema 39 backup and saved
+configs per step 7, restore the old `docker-compose.yml`, override files and
+`.env.pre-0.32.0`, add `docker-compose.restore.yml` with `init` and
+`prefixd-gobgp` pinned to `ghcr.io/lance0/prefixd:0.31.1`, `dashboard` to
+`ghcr.io/lance0/prefixd-dashboard:0.31.1`, and `DATABASE_URL` on
+`prefixd-gobgp`; then run the same `stop` and `up ... --remove-orphans --wait
+--wait-timeout 120` without `--no-deps`. BGP sessions drop once more; expect one
+repair per active rule.
 
 ## Alertmanager attack labels
 
@@ -501,6 +531,23 @@ notification arrives. A resolve with missing labels and no
 stored firing fails validation without a retry; see the
 [API reference](../reference/api.md#alertmanager-webhook).
 
+## FastNetMon SYN and ACK floods in the notify script
+
+After the controller upgrade, replace the notify script on every FastNetMon
+Community host:
+
+```bash
+sudo install -m 0755 scripts/prefixd-fastnetmon.sh /usr/local/bin/prefixd-fastnetmon.sh
+```
+
+The script now separates SYN and ACK floods like the native JSON endpoint, which does
+not change. An incoming TCP attack is `syn_flood` only when SYN packets are more than
+60% of the TCP packets and more than UDP and ICMP. Otherwise it is `ack_flood`. Before,
+any counted SYN packet made it `syn_flood`.
+
+Check that you have an `ack_flood` playbook before you install the script. Without one,
+these attacks get no rule. An installed old script keeps sending the old vectors.
+
 ## FastNetMon vector selection after 0.31
 
 Upgrade the controller, then replace the notify script on every FastNetMon
@@ -537,7 +584,9 @@ gives the exact rule.
 ## Upgrade checklist
 
 These steps are for an upgrade from 0.30.0. From 0.31.0 follow
-[v0.31.0 → 0.31.1](#v0310--0311); rustbgpd and PostgreSQL stay as they are.
+[v0.31.0 → 0.31.1](#v0310--0311); rustbgpd and PostgreSQL stay as they are. From
+0.31.1 follow [v0.31.1 → 0.32.0](#v0311--0320); it applies migrations 040 to
+046, replaces the dashboard and moves rustbgpd to 0.90.3.
 
 ### Every install
 
@@ -568,7 +617,7 @@ These steps are for an upgrade from 0.30.0. From 0.31.0 follow
 | ICMP playbooks or scripts with ports | Remove `require_top_ports: true` from `icmp_flood` playbooks and `dst_ports` from manual ICMP rules. [ICMP rules and destination ports](#icmp-rules-and-destination-ports) | Before |
 | scripts that run `prefixdctl operators create` | Use 8 to 256 bytes. [Password length](#password-length-in-prefixdctl) | Before |
 | monitoring and alert rules | Update alert rules and log filters for health reasons, lease `estimate_lapsed`/`unknown`, `router_sessions`, timeout causes, read-abort counts and export alerts. [Update monitoring](#update-monitoring), [Update lease state monitors](#update-lease-state-monitors), [Export evidence after 0.31](#export-evidence-after-031) | After |
-| Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.90.2. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
+| Compose | Verify the release, stage files and images, replace controller separately keeping speaker, replace dashboard; schedule full maintenance for logging and rustbgpd 0.90.3. [Docker Compose Upgrade](#docker-compose-upgrade), [Full profile maintenance](#full-profile-maintenance) | During, after |
 | GoBGP | Use profile `gobgp`, service `prefixd-gobgp` and `configs/prefixd-gobgp.yaml`; move `ports` and `networks` overrides to `gobgp-net`, repeat `logging` there, skip lease checks and verify routes. [GoBGP network service](#gobgp-network-service), [Other Compose profiles](#other-compose-profiles), [Check speaker support and blackhole playbooks](#check-speaker-support-and-blackhole-playbooks) | During, after |
 | several controllers on one database | Stop every controller, including standbys, before migration; sync `safelist.prefixes` in standby files; upgrade all controllers together. [Safelist on takeover](#safelist-on-takeover), [PostgreSQL migrations 029 to 039](#postgresql-migrations-029-to-039) | Before, during |
 | safelist entries from an earlier release | Find stored rows PostgreSQL cannot cast to `inet` and delete them by exact text before upgrading; check `safelist.prefixes` for IPv6 lengths with a leading zero. [Safelist IPv6 prefix lengths](#safelist-ipv6-prefix-lengths) | Before |
@@ -1619,7 +1668,9 @@ withdrawn rules or lose pending deletions.
 ## Docker Compose Upgrade
 
 These steps are for an upgrade from 0.30.0. From 0.31.0 follow
-[v0.31.0 → 0.31.1](#v0310--0311); rustbgpd and PostgreSQL stay as they are.
+[v0.31.0 → 0.31.1](#v0310--0311); rustbgpd and PostgreSQL stay as they are. From
+0.31.1 follow [v0.31.1 → 0.32.0](#v0311--0320); it applies migrations 040 to
+046, replaces the dashboard and moves rustbgpd to 0.90.3.
 
 **From 0.30.0, replace the controller and dashboard separately.** A plain
 `docker compose up -d` also replaces PostgreSQL and the speaker because
@@ -1627,8 +1678,9 @@ These steps are for an upgrade from 0.30.0. From 0.31.0 follow
 sessions. Leave the [full restart](#full-profile-maintenance) for a quiet window.
 
 These steps assume the shipped rustbgpd profile, one active controller,
-local HTTP, the bootstrap operator token and named volumes. Keep rustbgpd
-0.88.0 running and [move it to 0.90.2](#move-rustbgpd-to-0902) afterward. Keep
+local HTTP, the bootstrap operator token and named volumes. Keep the speaker
+your release pins running (rustbgpd 0.88.0 for 0.30.0, 0.90.0 for 0.31.1) and
+[move it to 0.90.3](#move-rustbgpd-to-0903) afterward. Keep
 the same Compose project, POP, mode, speaker target, `.env`, mounts and overrides. Save the old image references and back up the
 configuration **including the named volume**. Never use `down -v` to upgrade.
 For [GoBGP or a legacy Compose stack](#other-compose-profiles), read the
@@ -1779,8 +1831,8 @@ dc exec -T postgres psql -X -U prefixd -d "$probe" \
 dc exec -T postgres dropdb -U prefixd "$probe"
 ```
 
-Expect schema **28** from 0.30.0 or **39** from 0.31.0, and the original row
-count (including history). Keep the
+Expect schema **28** from 0.30.0 or **39** from 0.31.0 or 0.31.1, and the
+original row count (including history). Keep the
 dump off the database volume. If verification fails, do not migrate. While
 the database is still unchanged, restart the original container with
 `dc start prefixd-rustbgpd` and check coverage before retrying.
@@ -1811,18 +1863,23 @@ Wait for a successful pass. Expect zero failed passes and zero repairs.
 Check session uptime, withdrawals and the same rules at each receiver again.
 Neither local acceptance nor a received route proves enforcement.
 
+For an upgrade from 0.31.1, follow the [v0.31.1 → 0.32.0 path](#v0311--0320):
+it applies migrations 040 to 046 once, ends at schema 46/46 and uses the same
+checks.
+
 If anything differs, keep inputs off. Check `dc logs prefixd-rustbgpd`,
 [ownership and pending work](#pending-withdrawals-and-rollback) and the
-receiver before proceeding. Only when you came from 0.30.0: a failed start may
-already have migrated the database. **After migration, roll back only by
-restoring the final backup to a fresh database.** The old binary refuses
-schema 39. A restore can
+receiver before proceeding. When you came from 0.30.0 or 0.31.1: a failed start
+may already have migrated the database. **After migration, roll back only by
+restoring the final backup to a fresh database.** The old binary refuses schema
+39 (from 0.30.0) or 46 (from 0.31.1). A restore can
 reactivate rules withdrawn after the dump and lose newer pauses and token
 revocations. [Isolate detectors and reconcile against the speaker before
 reconnecting](#schema-029-is-one-way).
 
-Only when you came from 0.30.0: to restore that backup with Compose, keep the
-order in
+For a 0.31.1 → 0.32.0 backup, use the restore commands and lost-state list in the
+[v0.31.1 → 0.32.0 path](#v0311--0320); this block is for 0.30.0. To restore a
+0.30.0 backup with Compose, keep the order in
 [Schema 029 is one-way](#schema-029-is-one-way). After its steps 1 and 2, restore
 the dump into a fresh database on the running server. Include any override files
 the deployment uses before `docker-compose.restore.yml` in `COMPOSE_FILE`
@@ -1907,7 +1964,7 @@ for `standby` without `--wait`.
 If you have not applied the 0.31.0 Compose file in full, **the next plain
 `up` still recreates the speaker and database** when you
 adopt the new Compose logging settings, even after a successful staged
-upgrade. It also [moves the speaker to rustbgpd 0.90.2](#move-rustbgpd-to-0902);
+upgrade. It also [moves the speaker to rustbgpd 0.90.3](#move-rustbgpd-to-0903);
 read that section first. Schedule it when no attack is running. BGP sessions
 drop and the shipped peers lose the rules until sessions return and the speaker advertises
 them again. Reconnect backoff can outlast container readiness. Save logs
@@ -2633,17 +2690,18 @@ use `for: 1m`; no new paging alert is added here. See
 
 <a id="move-rustbgpd-to-0900"></a>
 <a id="move-rustbgpd-to-0901"></a>
+<a id="move-rustbgpd-to-0902"></a>
 
-### Move rustbgpd to 0.90.2
+### Move rustbgpd to 0.90.3
 
 For remote HTTPS connections, check the [proxy ping limits](../reference/speaker-backends.md#remote-mtls)
 before upgrading prefixd, even if the speaker version stays the same. Allow
 idle HTTP/2 pings at the interval for the configured lease. A proxy that
 closes connections for `too_many_pings` can interrupt lease renewal.
 
-Compose now ships rustbgpd 0.90.2. **The minimum stays 0.88.0**, and prefixd
-still accepts 0.90.0 and 0.90.1. No prefixd release shipped 0.89.1 or 0.90.1;
-the qualified releases are 0.88.0 and 0.90.2.
+Compose now ships rustbgpd 0.90.3. **The minimum stays 0.88.0**, and prefixd
+still accepts 0.90.0, 0.90.1 and 0.90.2. No prefixd release shipped 0.89.1,
+0.90.1 or 0.90.2; the qualified releases are 0.88.0 and 0.90.3.
 
 **Who needs it:** deployments with `graceful_restart` on for any neighbor.
 rustbgpd turns it on unless the neighbor sets `graceful_restart = false`, as
@@ -2651,7 +2709,7 @@ the shipped example does. After a planned restart, rustbgpd 0.88.0 can leave a
 removed FlowSpec rule or blackhole at a router until the wait after the restart
 ends: up to `gr_restart_time` (120 seconds by default), or until the
 `gr_eor_grace_time` window ends. This happens if the router was slow to read or
-reconnecting when prefixd withdrew the rule or its lease expired. 0.90.2
+reconnecting when prefixd withdrew the rule or its lease expired. 0.90.3
 withdraws deleted or expired injected FlowSpec rules and blackholes during a
 planned restart hold, including when the router was slow to read or had
 reconnected, and tries to send outstanding FlowSpec withdrawals at shutdown. It
@@ -2664,10 +2722,12 @@ tables could keep a withdrawn route; the withdrawal of a blackhole that was
 deleted, or whose lease expired, could fail to reach a router until the wait
 ended if a policy reload ran first; and with `[flowspec] validation = "rfc9117"`
 a restart helper could drop FlowSpec rules before they were sent again.
-0.90.2 fixes two more: after an export policy change during the wait, a deleted
+0.90.2 fixed two more: after an export policy change during the wait, a deleted
 blackhole could stay at a router until the wait ended if rustbgpd had no space
 left to record what it had sent there, or if a learned route had taken the
-blackhole's place.
+blackhole's place. 0.90.3 fixes another: a Graceful Restart router could keep a
+deleted blackhole or FlowSpec rule until End-of-RIB if its session ended before
+it had read an End-of-RIB that rustbgpd had already queued for it.
 Check the router's stale routes after
 a withdrawal and after a restart. With Graceful Restart off everywhere, move when
 it suits you.
@@ -2693,7 +2753,7 @@ crash report with `A Tokio 1.x context was found, but it is being shutdown`;
 nothing is lost, and it can be deleted, but until then `rbgp doctor` reports a
 recent crash.
 
-**Later restarts on 0.90.2:** before a planned stop, run `rbgp
+**Later restarts on 0.90.3:** before a planned stop, run `rbgp
 prepare-restart` (with Compose, `dc exec -T rustbgpd rbgp --addr
 unix:///run/rustbgpd/grpc.sock prepare-restart`). It lists which neighbors keep
 their routes, for how long, and why the others do not, and says when the daemon
@@ -2701,8 +2761,9 @@ must be back. It closes static neighbors with plain Graceful Restart without a
 NOTIFICATION so they keep the routes until it is back. It lasts five minutes
 unless run again, and `rbgp prepare-restart --cancel` ends it. It does not help
 on the way from 0.88.0 or 0.90.0, because the old version does the stop; from
-0.90.1 it does. A listed neighbor can still drop FlowSpec rules: FRR 10.7.1 did so at the stop in
-a test, with and without the command, and had them again once the session was back.
+0.90.1 or 0.90.2 it does. A listed neighbor can still drop FlowSpec rules: FRR
+10.7.1 did so at the stop in a test, with and without the command, and had them
+again once the session was back.
 
 **Graceful Restart rank:** since 0.90.1, ordinary Graceful Restart no longer
 lowers a route's best-path rank. A route from a neighbor that never returns can
@@ -2758,7 +2819,7 @@ loopback-only, so no change is needed.
   restart the current version once with the policy and dataset files unchanged;
   that restores the earlier config. On versions before 0.90.0, an abort can fail
   and leave the trial config running.
-- Upgrade prefixd first and check it. 0.90.2 is tested with this release, not
+- Upgrade prefixd first and check it. 0.90.3 is tested with this release, not
   with 0.30.0.
 - Choose a quiet window. A speaker restart drops the BGP sessions and every
   injected rule. The running controller adds its own rules again: with injection
@@ -2768,6 +2829,8 @@ loopback-only, so no change is needed.
 - Withdraw active [scrubber diversions](#scrubber-diversion-and-downgrade). A
   speaker restart ends them.
 - Read the
+  [0.90.3 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.90.3),
+  the
   [0.90.2 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.90.2),
   the
   [0.90.1 upgrade notes](https://github.com/lance0/rustbgpd/releases/tag/v0.90.1),
@@ -2780,11 +2843,11 @@ loopback-only, so no change is needed.
   edit with an import policy change and a change of an inbound prefix limit,
   `max_prefix_action`, `discard_path_attributes`,
   `accept_origin_validation_state` or `next_hop_ownership`; reload the
-  authentication edit separately. If the speaker is also an EVPN VTEP, 0.90.2 no
-  longer installs Type 5 routes with an ESI: set `overlay_index_mode =
-  "interface_less"` on the senders first. In the speaker's own config, `"esi"`
-  makes the `--check --strict` below fail; change it there too. Three 0.89.0 changes can affect a
-  prefixd speaker:
+  authentication edit separately. If the speaker is also an EVPN VTEP, 0.90.2
+  and later no longer install Type 5 routes with an ESI: set
+  `overlay_index_mode = "interface_less"` on the senders first. In the speaker's
+  own config, `"esi"` makes the `--check --strict` below fail; change it there
+  too. Three 0.89.0 changes can affect a prefixd speaker:
   - `metric = 0` in `[[fib_tables]]` is refused.
   - On IPv4 sessions with Extended Next Hop, blackholes now carry the speaker's
     IPv4 address as next hop, not `local_ipv6_nexthop`. Check any router policy
@@ -2803,7 +2866,7 @@ loopback-only, so no change is needed.
    dc config --images | grep rustbgpd:
    ```
 
-   Expect `rustbgpd:0.90.2` with its digest.
+   Expect `rustbgpd:0.90.3` with its digest.
 2. Pull the image and check your configuration:
 
    ```bash
@@ -2829,12 +2892,12 @@ loopback-only, so no change is needed.
    dc exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock health
    ```
 
-   Expect `Version: 0.90.2`.
+   Expect `Version: 0.90.3`.
 4. After one reconciliation interval, compare `ctl speaker list-routes` and the
    rules on each router with what you had before. That list covers FlowSpec only;
    check blackholes on the routers separately.
 
-**Bare metal:** run `rustbgpd --check` from 0.90.2 as the daemon's user, install
+**Bare metal:** run `rustbgpd --check` from 0.90.3 as the daemon's user, install
 the new version, restart `rustbgpd`, and after one reconciliation interval
 compare `prefixdctl speaker list-routes` and the rules on each router with what
 you had before. The check now also fails on an unsafe gRPC socket directory.
@@ -2844,7 +2907,7 @@ you had before. The check now also fails on an unsafe gRPC socket directory.
 `ghcr.io/lance0/rustbgpd:0.90.0@sha256:59982e146b0df660442ba9402ab3276355321cba4e27d357d74ca8448c82f741`,
 repeat steps 2 to 4 of Compose above, and expect `Version: 0.90.0`. The 0.90.0 limits above apply again.
 
-**Going back to 0.88.0:** go back from 0.90.2 to 0.88.0 in this order. Step 1, step 4 and
+**Going back to 0.88.0:** go back from 0.90.3 to 0.88.0 in this order. Step 1, step 4 and
 the locator check in step 3 concern confirmed config transactions. Skip them if
 none was ever applied, but still stop the speaker in step 3. The shipped Compose
 mounts the config read-only, so rustbgpd cannot save one there. Runtime files
@@ -2857,11 +2920,11 @@ live in the `rustbgpd-runtime` volume, mounted at `/run/rustbgpd`.
    `max_prefixes_linkstate` and `max_prefixes_linkstate_vpn` if you added them.
    0.88.0 refuses all three keys. If you remove them with a confirmed
    transaction, confirm that one too: an abort puts the keys back. A config
-   saved by 0.90.2 has `retain_pre_policy` only if you set it, but
+   saved by 0.90.3 has `retain_pre_policy` only if you set it, but
    `rbgp config effective` always prints it.
 3. Stop the daemon; with Compose, stop only that service with
    `dc stop rustbgpd`. If `<config file>.commit-confirm-locator.json` still
-   exists next to the config file, do not delete it. Start 0.90.2 again
+   exists next to the config file, do not delete it. Start 0.90.3 again
    (`dc start rustbgpd` with Compose) so that it finishes the undo, then repeat
    these steps. If it refuses to start because a policy or dataset file changed
    or is gone, put the earlier file back first.
@@ -2905,7 +2968,7 @@ blackhole while the speaker was away and dropped FlowSpec rules at once. It
 removed the blackhole at End-of-RIB, until prefixd added it again. With
 `soft-reconfiguration inbound` on the session, FRR
 ignores the withdrawal of a stale unicast route after a restart and keeps the
-route until End-of-RIB. rustbgpd's tests saw this with FRR 10.7.1. 0.90.2 does
+route until End-of-RIB. rustbgpd's tests saw this with FRR 10.7.1. 0.90.3 does
 not change it. Leave that setting off if a removed blackhole must leave the
 router promptly across a speaker restart. FlowSpec rules are not affected.
 
@@ -3405,18 +3468,43 @@ rules could lapse while the controller is down.
 
 ## Verify before upgrading
 
-`update verify` first shipped in 0.31.0. Use a trusted host `prefixdctl`
-from `prefixd-linux-*.tar.gz` for your architecture, checked as described in
-[Verify a signed release](#verify-a-signed-release). Current builds use cosign
-3.1.6 on `PATH` or, when absent, its pinned Docker image. A different version
-on `PATH` stops the check. Older builds through 0.31.1 require host cosign.
+### First download of prefixdctl
+
+The first download still trusts this guide and the
+[download script](../../scripts/first-download.sh) it links to. Save that
+script from the same trusted checkout, not from the unverified release.
+On Linux x86_64 or arm64, use a directory only you can write to whose path
+has no colon or newline. Install `curl`, `jq`, GNU coreutils and `tar` with
+gzip. The script uses cosign 3.1.6 on `PATH` or, if absent, its pinned image
+through local Docker. A different cosign version stops the check. It needs
+direct HTTPS access to GitHub, GHCR and Sigstore; proxy variables are ignored.
+The Docker verifier uses the default local socket; for rootless Docker,
+another context or SELinux enforcing mode, install cosign 3.1.6 on the host.
+See [Verify an upgrade](../reference/cli.md#verify-an-upgrade).
+
+```sh
+sh /path/to/first-download.sh v0.31.1
+```
+
+Replace `v0.31.1` with the exact target tag. The script checks the release
+signature, workflow, version and architecture-specific archive digest before
+extracting `./prefixdctl`. It never runs the download or replaces an existing
+`prefixdctl`. Use a new directory or move the previous binary aside first.
+
+### Check the upgrade
+
+`update verify` first shipped in 0.31.0. Builds through 0.31.1 require host
+cosign even if the download used Docker. Current builds also support the
+pinned image. For the full release check, see
+[Verify a signed release](#verify-a-signed-release).
 
 From your Compose checkout, run the check before editing `.env`, pulling
-images, staging replacement Compose files or stopping services. For example,
-to check the first signed release:
+images, staging replacement Compose files or stopping services. Run the newly
+downloaded file by its full path, because a bare `prefixdctl` may be an older
+copy on `PATH`. For example, to check the first signed release:
 
 ```bash
-prefixdctl --token-file .prefixd/cli.token update verify \
+/path/to/prefixdctl --token-file .prefixd/cli.token update verify \
   --to v0.30.0 --from-version 0.29.1
 ```
 
@@ -4463,8 +4551,8 @@ rustbgpd 0.87.0 is older than the minimum 0.88.0; upgrade the speaker first
 ```
 
 Upgrade rustbgpd before prefixd, following the ordered speaker steps in
-[v0.29.1 → 0.30.0](#v0291--0300). Compose ships 0.90.2; see
-[Move rustbgpd to 0.90.2](#move-rustbgpd-to-0902). A rustbgpd restart drops its
+[v0.29.1 → 0.30.0](#v0291--0300). Compose ships 0.90.3; see
+[Move rustbgpd to 0.90.3](#move-rustbgpd-to-0903). A rustbgpd restart drops its
 injected rules; the running controller re-adds desired rules on its next reconciliation poll.
 Don't roll rustbgpd back below 0.88.0 under a newer prefixd: the next start
 refuses. GoBGP is unaffected.
@@ -5573,13 +5661,177 @@ prefixdctl migrations
 
 ### v0.31.1 → 0.32.0
 
-Follow the [upgrade checklist](#upgrade-checklist) before stopping services.
-Back up schema 39 and upgrade all controllers sharing the database together.
-[Migrations 040 to 046](#separate-detector-incidents-and-migration-041)
-are one-way. For rustbgpd, keep the existing speaker running during the
-controller and dashboard replacement. Schedule the [speaker update](#move-rustbgpd-to-0902)
-separately. For GoBGP, [move the network settings](#gobgp-network-service)
-before replacing the Compose file.
+**Read first.** These changes need action:
+- [PostgreSQL 16 minimum](#postgresql-16-minimum): use PostgreSQL 16 or 18; older servers refuse to start.
+- [Length limits for customer IDs and the POP](#length-limits-for-customer-ids-and-the-pop): shorten long customer IDs; `--check` refuses them and long POPs.
+- [Inventory ownership by longest prefix](#inventory-ownership-by-longest-prefix): compare overlapping customer networks by hand; `--check` refuses a network or asset listed for two customers.
+- [Changed answers when creating mitigations by hand](#changed-answers-when-creating-mitigations-by-hand): handle `503 creation_unknown` by checking for the mitigation, and remove unknown fields from blackhole requests.
+- [Unban hold and migration 040](#unban-hold-and-migration-040): with a hold set, do not store `unban_hold_until` as a fixed deadline; update SQL that reads the old column.
+- [Attacks sent by customers and migration 042](#attacks-sent-by-customers-and-migration-042): replace copied cleanup SQL (sent attacks kept 90 days) and review `event.outgoing_only` filters and custom vacuum settings.
+- [Separate detector incidents and migration 041](#separate-detector-incidents-and-migration-041): update health and webhook clients, and match both incident log messages.
+- [Dashboard CSV exports](#dashboard-csv-exports): update any script that splits dashboard CSV exports on commas instead of using a CSV parser.
+- [Transit providers and migration 045](#transit-providers-and-migration-045): only with provider blackholes, add `blackhole.upstreams` and check it.
+- [FastNetMon SYN and ACK floods in the notify script](#fastnetmon-syn-and-ack-floods-in-the-notify-script): only with `prefixd-fastnetmon.sh`, replace installed copies after the upgrade and check the `ack_flood` playbook.
+- [Move rustbgpd to 0.90.3](#move-rustbgpd-to-0903): read before the separate speaker update.
+
+Run the commands below in the deployment directory with Bash. `new` is the new release checkout; set `api` to your trusted local origin if not using `http://localhost`. Continue only after each command succeeds.
+
+```bash
+profile=rustbgpd
+dc() { docker compose --profile "$profile" "$@"; }
+ctl() { dc exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin "prefixd-$profile" prefixdctl "$@" < .prefixd/cli.token; }
+rules() { dc exec -T postgres psql -X -U prefixd -d prefixd -v ON_ERROR_STOP=1 -c "SELECT mitigation_id, victim_ip, action_type, customer_id, expires_at, expires_at - now() AS time_left FROM mitigations WHERE status IN ('active','escalated') ORDER BY expires_at"; }
+lease() { printf 'Authorization: Bearer %s\n' "$(<.prefixd/cli.token)" | curl -fsS -H @- "${api:-http://localhost}/v1/health/detail" | jq -e '.speaker.lease'; }
+```
+
+**GoBGP instead.** GoBGP has FlowSpec only, no blackholes. Set `profile=gobgp`, use `configs/prefixd-gobgp.yaml` in place of `prefixd.yaml`, skip `lease` and step 6, and make these changes in this order:
+
+- **Step 1:** before staging, also `cp -a docker-compose*.yml configs.pre-0.32.0/` to keep the old Compose and override files.
+- **Step 2:** after copying the new files, move `ports` and `networks` overrides from `gobgp` to `gobgp-net`, repeat any `logging` override on `gobgp-net`, and check `dc config -q` and `dc config gobgp-net | grep -E 'host_ip|target|published'` before step 3. A leftover `networks` fails step 3; a leftover `ports` fails step 4.
+- **Step 4:** run `dc up -d --no-build --wait --wait-timeout 120` instead of the `--no-deps` command. It must create `gobgp-net` and recreates `gobgp`, `dashboard` and the controller; `--no-deps` fails with `cannot share network namespace with service gobgp-net: container missing`. BGP sessions and rules are gone for about 5 seconds plus the routers' reconnect time. `gobgp` starts with an empty RIB, so expect one repair per active FlowSpec rule on the first pass and zero afterward; export-evidence reasons (`*_export_unexported`) do not apply.
+- **Step 5:** skip the dashboard (already recreated); run only `dc up -d --no-deps --no-build --force-recreate prometheus`.
+- **Step 7:** keep the new Compose file and `gobgp-net` (recommended: no BGP session or rule loss). In the step 7 `docker-compose.restore.yml`, replace `prefixd-rustbgpd` with `prefixd-gobgp`, put `DATABASE_URL` on `prefixd-gobgp`, pin `init` and `prefixd-gobgp` to `ghcr.io/lance0/prefixd:0.31.1`, and keep `dashboard` at `ghcr.io/lance0/prefixd-dashboard:0.31.1`; start `prefixd-gobgp` and `dashboard` with `--no-deps`. To revert the old Compose layout too, see [GoBGP network service](#gobgp-network-service).
+
+1. **Save the old state and run the new checks.** Keep the old controller running. With standbys, finish steps 1 and 2 on every standby host too before step 3, which stops them all. A standby answers `ctl status` (`Status: standby`), `ctl speaker list-routes` and `lease`; run `rules` on the database host. Verify the release and export the new image references to `PREFIXD_IMAGE` and `PREFIXD_DASHBOARD_IMAGE` ([Verify before upgrading](#verify-before-upgrading), [Verify a signed release](#verify-a-signed-release), [Stage the images](#stage-the-images)). Save the configuration:
+
+```bash
+cp -a configs configs.pre-0.32.0 && cp -p .env .env.pre-0.32.0 &&
+chmod go-rwx configs.pre-0.32.0 .env.pre-0.32.0 && mkdir -p configs.pre-0.32.0/volume
+files=$(dc exec -T "prefixd-$profile" ls /etc/prefixd) &&
+for f in playbooks.yaml inventory.yaml correlation.yaml alerting.yaml; do
+  grep -qx "$f" <<< "$files" || continue
+  dc exec -T "prefixd-$profile" cat "/etc/prefixd/$f" > "configs.pre-0.32.0/volume/$f" || { echo "STOP: $f was not saved"; break; }
+done
+dc run --rm --no-deps -T "prefixd-$profile" --check --config /etc/prefixd
+ctl status && ctl speaker list-routes && rules && lease
+```
+
+Stop if a file was not saved: step 7 deletes files that have no saved copy. Require `configuration OK` from `--check`; fix each refusal named and repeat. The `icmp_flood_discard` warning is expected. The speaker is still running; record the rules and lease. With rustbgpd, leased rules stay while the lease lasts and unleased rules can outlive their TTL while no controller runs.
+
+2. **Stage the four Compose files and `.env`.** Copy the four files from `$new` without replacing `configs/`, set the new images in `.env`, keep `COMPOSE_PROFILES`, `POSTGRES_PASSWORD` and `PREFIXD_POSTGRES_MAJOR`, and remove `PREFIXD_RUSTBGPD_IMAGE`:
+
+```bash
+cp "$new/docker-compose.yml" "$new/docker-compose.postgres.yml" . &&
+cp "$new/scripts/postgres-guard.sh" scripts/ &&
+cp "$new/grafana/prometheus-alerts.yml" grafana/
+sed -i '/^PREFIXD_RUSTBGPD_IMAGE=/d; /^PREFIXD_IMAGE=/d; /^PREFIXD_DASHBOARD_IMAGE=/d' .env
+printf '\nPREFIXD_IMAGE=%s\nPREFIXD_DASHBOARD_IMAGE=%s\n' "$PREFIXD_IMAGE" "$PREFIXD_DASHBOARD_IMAGE" >> .env
+```
+
+For rustbgpd, do not run a plain `docker compose up -d`: it can recreate the speaker (and on older stacks PostgreSQL). The commands below use `--no-deps`.
+
+3. **Rehearse, stop all controllers and back up schema 39.** Repeat the stop on every host that runs a controller for this database, standby included. **No old controller may run when the new one starts.** An old standby takes over within seconds; the new controller then migrates the database under it and stays in standby, while the old one renews the lease but can no longer list, expire or withdraw rules. Before stopping, while the old controller runs, rehearse the backup and its restore test once with the new Compose files and time it; the 15 s example (stop, backup, test, start) is from a database with 5 events:
+
+```bash
+rehearsal=$(mktemp -d "$HOME/prefixd-rehearsal.XXXXXXXX") && echo "$rehearsal" &&
+probe="verify_${rehearsal##*.}" &&
+start=$(date +%s) &&
+dc exec -T postgres pg_dump -U prefixd prefixd > "$rehearsal/final.sql" &&
+test -s "$rehearsal/final.sql" &&
+dc exec -T postgres createdb -U prefixd "$probe" &&
+dc exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U prefixd -d "$probe" < "$rehearsal/final.sql" &&
+dc exec -T postgres psql -X -U prefixd -d "$probe" \
+  -c 'SELECT max(version) AS schema, (SELECT count(*) FROM mitigations) AS rows FROM schema_migrations' &&
+dc exec -T postgres dropdb -U prefixd "$probe" &&
+echo "rehearsal took $(( $(date +%s) - start ))s" && rm -r "$rehearsal"
+```
+
+Expect schema **39** and the original mitigation row count. The rehearsal dump is not the backup; a larger `events` table makes migrations 042 and 044 read under `ACCESS EXCLUSIVE` and lengthens the start. Directly before stopping, run `ctl status && rules && lease`: require `Pending withdrawals: 0`, `remaining_seconds` near `lease_seconds`, no overdue renewal, and the shortest `time_left` above the measured time plus `shutdown.drain_timeout_seconds` (5 s shipped; 30 s if unset) plus up to 30 s for in-flight requests. **The rehearsal does not measure the migrations or the start.** Unless you timed both on a restored copy and the total fits the lease with room to spare, upgrade only when no attack is running and no active rule is needed. Then stop and take the final dump; the rehearsal proved restore and timing, so a quick structural check is enough:
+
+```bash
+dc stop "prefixd-$profile"
+umask 077
+backup=$(mktemp -d "$HOME/prefixd-backup.XXXXXXXX") && echo "$backup" &&
+start=$(date +%s) &&
+dc exec -T postgres pg_dump -U prefixd prefixd > "$backup/final.sql" &&
+test -s "$backup/final.sql" &&
+dc exec -T postgres psql -X -U prefixd -d prefixd -At -c 'SELECT max(version) FROM schema_migrations' &&
+grep -q '^COPY public.schema_migrations ' "$backup/final.sql" &&
+grep -q $'^39\t' "$backup/final.sql" &&
+grep -q '^-- PostgreSQL database dump complete' "$backup/final.sql" &&
+echo "final dump took $(( $(date +%s) - start ))s"
+```
+
+Expect **39**. Keep the dump off the database volume. If the final check fails, do not migrate; restart the old controller with `dc start "prefixd-$profile"`.
+
+4. **Start the new controller and expect schema 46.** It applies migrations 040 to 046 once, in one start. A failed start can already have migrated the database; see the way back below.
+
+```bash
+dc up -d --no-deps --no-build --wait --wait-timeout 120 "prefixd-$profile"
+dc exec -T postgres psql -X -U prefixd -d prefixd -At -c 'SELECT max(version) FROM schema_migrations'
+ctl status && ctl speaker list-routes && rules && lease
+```
+
+Expect schema **46/46**, the same eligible mitigation IDs, deadlines and speaker routes, and pending withdrawals from the backup finished on the first pass. With rustbgpd, expect a live lease with no overdue renewal; while no router peer is Established, active rules make health `degraded`: expect `flowspec_export_unexported` or `blackhole_export_unexported` and `router_session_down` (and `upstream_blackhole_not_sent` for provider blackholes). Wait for one successful reconciliation pass; expect zero failed passes and zero repairs. In the rustbgpd test, leased FlowSpec routes and an unleased blackhole route stayed on the speaker through the controller stop and start (0 s gap in every answered sample), with the same lease generation. An older binary refuses schema 46 with `database schema is newer than this binary: it records migration 46, this binary knows up to 39`. On each standby host, with its files staged in steps 1 and 2, start the upgraded standby after the active controller is ready, without `--wait` (`dc up -d --no-deps --no-build "prefixd-$profile"`; on GoBGP `dc up -d --no-build`, which creates `gobgp-net`) and check `standby` in `/v1/health/detail` and schema **46/46** in `ctl status`. Compose shows a standby as `unhealthy`, because `/v1/ready` answers `503` there.
+
+5. **Replace the dashboard and Prometheus.** Reload open dashboard tabs afterward. The staged alert rules load when Prometheus is recreated.
+
+```bash
+dc up -d --no-deps --no-build dashboard
+dc up -d --no-deps --no-build --force-recreate prometheus
+```
+
+6. **Move rustbgpd to 0.90.3 at a quiet time, not during an attack.** A speaker restart drops BGP sessions and every injected route. The controller adds rules to the speaker's local table in about a second (0.9 to 1.8 s observed without router peers); receiving routers remain without the rules until their BGP sessions return and converge. Rules added by another tool do not come back; withdraw scrubber diversions first. The shipped Compose file defaults to 0.90.3 once staged; check `.env` has no `PREFIXD_RUSTBGPD_IMAGE`.
+
+```bash
+dc config --images | grep rustbgpd:
+dc pull rustbgpd
+dc run --rm --no-deps -T rustbgpd rustbgpd --check --strict /etc/rustbgpd/config.toml
+dc up -d --no-deps --no-build --wait rustbgpd
+dc exec -T rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock health
+ctl status && ctl speaker list-routes && rules && lease
+```
+
+Expect `rustbgpd:0.90.3` in the image list, `config OK` from the strict check and `Version: 0.90.3` from health. After one reconciliation interval, compare `ctl speaker list-routes` and the rules on each receiving router with before; the local list covers FlowSpec only, so check blackholes separately. Send a test alert for every destination and check login, tokens, health and the audit log.
+
+7. **Go back with the schema 39 backup.** The migrations are one-way. First stop every detector's delivery and its queued retries outside prefixd, or block it at the proxy or firewall, and stop changes by operators; keep this until the old version has reconciled. Otherwise a rule made after the next query stays on the speaker without a record. With the new controller still running, withdraw every live rule created after the backup, then let pending withdrawals finish:
+
+```bash
+dc exec -T postgres psql -X -U prefixd -d prefixd -c \
+  "SELECT mitigation_id, victim_ip, created_at FROM mitigations WHERE status IN ('active','escalated') AND created_at > (SELECT applied_at FROM schema_migrations WHERE version = 46);" \
+  -c "SELECT id, victim, status FROM scrubber_diversions WHERE status IN ('pending','active','withdrawing') AND created_at > (SELECT applied_at FROM schema_migrations WHERE version = 46);"
+```
+
+Withdraw each rule the query lists (dashboard, `ctl mitigations withdraw <id> --reason "before restore"`, or API). An Admin must also withdraw each diversion listed, under **Scrubbers** in the dashboard or with an Admin token; wait until each one is `withdrawn`, which can take two minutes. Continue only when both queries return no rows. Stop every controller on every host with `dc stop "prefixd-$profile"` and check that none answers `/v1/ready`: one left running would act on the speaker beside the restored one. Restore the dump into a fresh database on the running server and check schema 39:
+
+```bash
+dc exec -T postgres createdb -U prefixd prefixd_restored &&
+dc exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U prefixd -d prefixd_restored < "$backup/final.sql" &&
+dc exec -T postgres psql -X -U prefixd -d prefixd_restored -At -c 'SELECT max(version) FROM schema_migrations'
+```
+
+Expect **39**. Put back `configs.pre-0.32.0/prefixd.yaml` as `configs/prefixd.yaml` (GoBGP: `prefixd-gobgp.yaml`). With `docker-compose.inventory.yml`, also put back `configs.pre-0.32.0/inventory.yaml` as `configs/inventory.yaml`. Then restore `/etc/prefixd` while the controller is stopped:
+
+```bash
+dc run --rm --no-deps -T --entrypoint sh -v "$PWD/configs.pre-0.32.0/volume:/saved:ro" init -ec '
+  for f in playbooks.yaml inventory.yaml correlation.yaml alerting.yaml; do
+    if [ -f "/saved/$f" ]; then install -o 999 -g 999 -m 600 "/saved/$f" "/etc/prefixd/$f"; else rm -f "/etc/prefixd/$f"; fi
+  done'
+```
+
+Write the saved 0.31.1 references into `docker-compose.restore.yml`:
+
+```yaml
+services:
+  init:
+    image: ghcr.io/lance0/prefixd:0.31.1
+  prefixd-rustbgpd:
+    image: ghcr.io/lance0/prefixd:0.31.1
+    environment:
+      DATABASE_URL: postgres://prefixd:${POSTGRES_PASSWORD}@postgres:5432/prefixd_restored
+  dashboard:
+    image: ghcr.io/lance0/prefixd-dashboard:0.31.1
+```
+
+Include any override files before `docker-compose.restore.yml` in `COMPOSE_FILE` (omit `docker-compose.override.yml` when the deployment has none), then start the old controller and dashboard without touching the migrated database or the speaker. With standbys, restore the configuration and write the same `docker-compose.restore.yml` on every host, start the active controller first, then each standby without `--wait`:
+
+```bash
+export COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.restore.yml
+dc up -d --no-deps --no-build --wait --wait-timeout 120 "prefixd-$profile" &&
+dc up -d --no-deps --no-build dashboard
+```
+
+Expect schema **39/39**, tokens, login, alert configuration and dashboard working, the backup's rules and deadlines, and a pending withdrawal in the backup completed by the old controller; with rustbgpd, expect the old controller adopting the lease. Restoring loses every rule, event and audit entry made after the backup, an active pause set after it (automation is active again), and tokens created or revoked after it (a revoked token works again). Rules withdrawn after the backup can return. If 0.31.1 refuses to start because rustbgpd still holds a leased rule created after the backup, follow [Schema 029 is one-way](#schema-029-is-one-way) step 6. Never edit `schema_migrations` to start an older binary; if restored and live speaker routes cannot be reconciled, stay on 0.32.0 and fix it there.
 
 ### v0.31.0 → 0.31.1
 

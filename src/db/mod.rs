@@ -57,10 +57,33 @@ pub(crate) fn test_postgres_tag() -> String {
         .unwrap_or_else(|| "16-alpine".to_string())
 }
 
+/// Bound abandoned backends on every physical connection, including lazy
+/// pools and replacements. Keep stricter server or connection-string limits.
+/// pg_settings reports the probe timers in seconds and both timeouts in ms.
+pub fn pool_options() -> PgPoolOptions {
+    PgPoolOptions::new().after_connect(|connection, _| {
+        Box::pin(async move {
+            sqlx::query(
+                "SELECT set_config(name, LEAST(NULLIF(setting::int, 0), ceiling)::text, false)
+                 FROM pg_settings JOIN (VALUES
+                     ('tcp_keepalives_idle', 10),
+                     ('tcp_keepalives_interval', 5),
+                     ('tcp_keepalives_count', 3),
+                     ('tcp_user_timeout', 25000),
+                     ('idle_in_transaction_session_timeout', 25000)
+                 ) AS limits(name, ceiling) USING (name)",
+            )
+            .execute(connection)
+            .await?;
+            Ok(())
+        })
+    })
+}
+
 pub async fn init_postgres_pool(connection_string: &str) -> Result<PgPool> {
     let options = PgConnectOptions::from_str(connection_string)?;
 
-    let pool = PgPoolOptions::new()
+    let pool = pool_options()
         .max_connections(10)
         .connect_with(options)
         .await?;
@@ -73,7 +96,7 @@ pub async fn init_postgres_pool(connection_string: &str) -> Result<PgPool> {
 /// Two connections for observed rules (ADR 044) and attack rates, so that work
 /// never takes one from a real ban. Opened when first needed.
 pub fn observation_pool(connection_string: &str) -> Result<PgPool> {
-    Ok(PgPoolOptions::new()
+    Ok(pool_options()
         .max_connections(2)
         .acquire_timeout(std::time::Duration::from_secs(5))
         .connect_lazy_with(

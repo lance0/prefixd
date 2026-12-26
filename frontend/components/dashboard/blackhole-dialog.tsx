@@ -203,6 +203,7 @@ export function BlackholeDialog({ open, onOpenChange }: BlackholeDialogProps) {
                   : <>Your own routers are asked to drop all traffic to {address}, until <EndTime seconds={seconds} /> ({timeWords(seconds)}).</>}
               </p>
               <p>Good traffic is lost too.{isSent ? " Your own routers get the route as well." : ""}</p>
+              {settings?.warning ? <p>{settings.warning}</p> : null}
               <p className="text-muted-foreground">{isSent ? "prefixd sends the route to your edge routers. It cannot see whether a provider drops anything." : "prefixd cannot see whether a router drops anything."}</p>
             </Consequence>}
             {again.hasFailed && !isUnknown ? <SettingsNotRead /> : null}

@@ -33,7 +33,8 @@ the two-integer quota lock.
 
 The controller opens a dedicated PostgreSQL connection outside the sqlx pool,
 names it `prefixd-controller-fence` in `pg_stat_activity`, sets server-side TCP
-keepalives (`tcp_keepalives_idle = 10`, interval `5`, count `3`), and calls
+keepalives (`tcp_keepalives_idle = 10`, interval `5`, count `3`) and a
+25-second `tcp_user_timeout` for unacknowledged replies, and calls
 `pg_try_advisory_lock(key)` once. A failed connection or lock attempt fails
 startup; another session holding the lock starts this controller in standby.
 One-shot maintenance operations use the same fence through

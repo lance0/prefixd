@@ -412,7 +412,7 @@ class RtbhLab(Lab):
     TITLE = "Upstream blackhole recipe interop (FRR)"
     SCOPE = (
         "FRR 10.7.1 edge and border recipe for marked upstream blackholes, "
-        "driven by routes injected directly at rustbgpd 0.90.2 (no prefixd "
+        "driven by routes injected directly at rustbgpd 0.90.3 (no prefixd "
         "code; prefixd cannot send marked routes yet). Control-plane, zebra "
         "RIB and container kernel FIB evidence; no packet forwarding, provider "
         "acceptance or controller expiry."

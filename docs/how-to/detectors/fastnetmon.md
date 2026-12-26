@@ -76,10 +76,8 @@ SYN no greater than TCP, since SYN packets are TCP packets. Anything else is
 refused with `400` rather than read as zero. If FastNetMon ever reports SYN
 above TCP, for example because it averages the two counters separately, that
 ban is refused rather than classified; check the controller log for
-`exceeds incoming_tcp_pps`. The host rule then applies:
-`syn_flood` when SYN is more than 60% of TCP and above UDP and ICMP; otherwise
-the protocol with the most packets per second, ties going to UDP, then ICMP,
-then TCP (`ack_flood`); all zero is `unknown`. FastNetMon's published example
+`exceeds incoming_tcp_pps`. The [host vector rule](#vector-detection) then
+applies. FastNetMon's published example
 (UDP 5,948, TCP 5,075 of which SYN 1,525, ICMP 1) is `udp_flood`. When that
 protocol [does not carry most of the traffic](#when-the-vector-is-unknown), the
 vector is `unknown`, for which no prefix police rule exists: a GRE flood on a
@@ -1098,18 +1096,29 @@ report it again under a fresh event ID.
 
 ## Vector Detection
 
-On ban, the script first reads FastNetMon's own `Attack protocol:` line, which
-names whichever of TCP, UDP and ICMP has the most packets toward the victim:
+For incoming attacks, the native JSON endpoint and the notify script compare
+packets per second. On outgoing reports the script keeps the protocol and
+token classification; incoming replies do not change it.
+A `syn_flood` needs **more than 60%** of TCP packets to be SYN, and the SYN
+rate must exceed both UDP and ICMP. Otherwise the leading protocol wins:
+UDP, ICMP or TCP (`ack_flood`). Exactly 60% is not enough. The native
+endpoint breaks ties in that order and reports `unknown` for all-zero rates.
+The [traffic share checks](#when-the-vector-is-unknown) apply afterward.
+
+On ban, the script reads FastNetMon's `Attack protocol:` line for the leading
+protocol toward the victim:
 
 | `Attack protocol:` | prefixd Vector |
 |--------------------|----------------|
 | `udp`              | `udp_flood` (or `udp_amplification`, below) |
 | `icmp`             | `icmp_flood`   |
-| `tcp`              | `syn_flood` with a `syn` token, else `ack_flood` with an `ack` token, else `unknown` |
+| `tcp`              | `syn_flood` or `ack_flood` by the packet counters above |
 
 Background SYN counters or TCP ACK samples in the dump therefore cannot turn a
-UDP flood into a TCP rule. Only when the line is missing or says `unknown` does
-the script infer the vector from tokens in the attack details:
+UDP flood into a TCP rule. If the TCP or SYN packet counter is missing, the
+script falls back to `syn` and `ack` tokens for TCP, or `unknown` if neither
+appears. If the protocol line is missing or says `unknown`, the script infers
+the protocol from these tokens and still checks the counters for TCP:
 
 | Detail token                       | prefixd Vector |
 |------------------------------------|----------------|
