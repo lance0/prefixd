@@ -1094,14 +1094,17 @@ single-rule output and exit codes: exit 0 on `200`, exit 1 on `202` pending or
 `404`, and exit 6 on `400`/`422`.
 
 Two or more IDs, or `--all-active`, call `POST /v1/mitigations/withdraw` in
-chunks of at most 100 IDs. `--all-active` reads every page of active and
-escalated mitigations, lists what it will withdraw and asks for confirmation;
-without a terminal it refuses with exit 2 unless `--yes` is given. If reading
-the list fails, nothing is withdrawn. After `--all-active`, if `/v1/automation`
-reports `active`, stderr prints a one-line reminder that new detector reports
-can add rules again; a failed check says nothing and never blocks withdrawal.
-Each rule is printed with its outcome and reason; `-f json` prints the
-aggregated summary and per-rule `results`. Exit codes:
+chunks of at most 20 IDs. Duplicate IDs (including case variants) are sent
+once. In table format each batch's results print as soon as that batch returns;
+`-f json` prints one aggregated document at the end. `--all-active` reads every
+page of active and escalated mitigations, lists what it will withdraw and asks
+for confirmation; without a terminal it refuses with exit 2 unless `--yes` is
+given, and with `-f json` without `--yes` it prints `{"targets": [...]}` and
+exits 2 without prompting (even on a terminal). If reading the list fails,
+nothing is withdrawn. After `--all-active`, if `/v1/automation` reports
+`active`, stderr prints a one-line reminder that new detector reports can add
+rules again; a failed check says nothing and never blocks withdrawal. Exit
+codes:
 
 - `0`: every requested mitigation was withdrawn.
 - `9`: partial success (at least one withdrawn, others pending, refused or not
@@ -1112,7 +1115,8 @@ aggregated summary and per-rule `results`. Exit codes:
 - `3`: controller unreachable or response cut off in transport.
 - `4`: `401` or `403` (wrong role; Operator or Admin required).
 - `6`: `400`/`422` or every requested mitigation was refused (`not_saved`).
-- `2`: invalid arguments or `--all-active` without a terminal and without `--yes`.
+- `2`: invalid arguments, or `--all-active` without `--yes` in `-f json` or
+  without a terminal.
 
 See the [withdrawal API](api.md#withdraw-mitigation) and
 [bulk withdrawal API](api.md#bulk-withdraw-mitigations).
@@ -1147,13 +1151,14 @@ prefixdctl automation resume --yes --reason "detector fixed"
   transport error, 4 on `401`/`403` (Admin required) and 6 on `400`/`422`.
 - `automation resume [--reason TEXT] [--yes]` always reads and displays
   `GET /v1/automation/review` before resuming; it never skips the review.
-  Without `--yes` it prompts on a terminal and exits 2 without a terminal.
-  Immediately before `POST /v1/automation/resume`, it reads the review again and
-  checks that it is still the same pause (state and revision): if someone else
-  already resumed, it prints that automation is active and exits 0 without
-  posting; if another pause replaced it, it refuses with exit 1. If the counts
-  grew during the same pause, it prints the updated counts in one line and
-  continues.
+  Without `--yes` it prompts on a terminal in table format and exits 2 without
+  a terminal; with `-f json` and no `--yes` it prints the review JSON and exits
+  2 without prompting (even on a terminal). Immediately before
+  `POST /v1/automation/resume`, it reads the review again and checks that it is
+  still the same pause (state and revision): if someone else already resumed,
+  it prints that automation is active and exits 0 without posting; if another
+  pause replaced it, it refuses with exit 1. If the counts grew during the same
+  pause, it prints the updated counts in one line and continues.
 
 All three subcommands support `-f json` and redact configured credentials from
 both stdout and stderr.

@@ -448,6 +448,17 @@ async fn cli_automation_resume_reviews_allows_growing_counts_and_checks_same_pau
     assert_eq!(post_calls.load(Ordering::SeqCst), 0);
     assert_eq!(review_calls.load(Ordering::SeqCst), 1);
 
+    // Without --yes with -f json: prints review JSON on stdout, exits 2, never calls POST
+    review_calls.store(0, Ordering::SeqCst);
+    let (code, stdout, stderr) = run(&api, "json", &["automation", "resume"]).await;
+    assert_eq!(code, Some(2), "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["review"]["paused_events_total"], 2);
+    assert_eq!(v["review"]["revision"], 3);
+    assert!(stderr.contains("--yes"), "{stderr}");
+    assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(review_calls.load(Ordering::SeqCst), 1);
+
     // Held events grow on the SAME pause (rev 3): prints updated numbers in one line and resumes
     change_on_second.store(1, Ordering::SeqCst);
     for format in ["table", "json"] {
@@ -905,7 +916,7 @@ async fn cli_mitigations_withdraw_bulk_covers_all_outcomes_and_one_failure_among
 }
 
 #[tokio::test]
-async fn cli_mitigations_withdraw_splits_101_ids_into_100_and_1() {
+async fn cli_mitigations_withdraw_splits_101_ids_into_20_id_batches() {
     let chunk_sizes = Arc::new(tokio::sync::Mutex::new(Vec::<usize>::new()));
     let sizes = Arc::clone(&chunk_sizes);
     let app = Router::new().route(
@@ -961,7 +972,7 @@ async fn cli_mitigations_withdraw_splits_101_ids_into_100_and_1() {
     let v: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(v["withdrawn"], 101);
     assert_eq!(v["results"].as_array().unwrap().len(), 101);
-    assert_eq!(*chunk_sizes.lock().await, vec![100, 1]);
+    assert_eq!(*chunk_sizes.lock().await, vec![20, 20, 20, 20, 20, 1]);
 
     // Now fail the 101st item -> exit 9 (PartialSuccess) and name the 101st ID
     chunk_sizes.lock().await.clear();
@@ -970,7 +981,7 @@ async fn cli_mitigations_withdraw_splits_101_ids_into_100_and_1() {
     fail_args.extend(["--reason", "fail-101st"]);
     let (code, stdout, stderr) = run(&api, "table", &fail_args).await;
     assert_eq!(code, Some(9), "{stderr}");
-    assert_eq!(*chunk_sizes.lock().await, vec![100, 1]);
+    assert_eq!(*chunk_sizes.lock().await, vec![20, 20, 20, 20, 20, 1]);
     assert!(
         stdout.contains(
             "Failed 00000000-0000-4000-8000-000000000101 [mitigation_not_active]: Already expired."
@@ -980,6 +991,224 @@ async fn cli_mitigations_withdraw_splits_101_ids_into_100_and_1() {
 
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_mitigations_withdraw_streams_table_results_per_batch() {
+    use tokio::io::AsyncBufReadExt as _;
+
+    let batch_number = Arc::new(AtomicUsize::new(0));
+    let release_second = Arc::new(tokio::sync::Notify::new());
+    let b_num = Arc::clone(&batch_number);
+    let release = Arc::clone(&release_second);
+
+    let app = Router::new().route(
+        "/v1/mitigations/withdraw",
+        post(move |Json(body): Json<Value>| {
+            let b_num = Arc::clone(&b_num);
+            let release = Arc::clone(&release);
+            async move {
+                let n = b_num.fetch_add(1, Ordering::SeqCst);
+                if n == 1 {
+                    release.notified().await;
+                }
+                let ids: Vec<String> =
+                    serde_json::from_value(body["mitigation_ids"].clone()).unwrap();
+                let results: Vec<Value> = ids
+                    .iter()
+                    .map(|id| json!({ "mitigation_id": id, "status": "withdrawn" }))
+                    .collect();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "withdrawn": ids.len(),
+                        "pending": 0,
+                        "failed": 0,
+                        "unknown": 0,
+                        "results": results
+                    })),
+                )
+            }
+        }),
+    );
+    let (api, server) = serve(app).await;
+
+    let owned_ids: Vec<String> = (1..=21)
+        .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
+        .collect();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"));
+    cmd.args([
+        "--api",
+        &api,
+        "--token",
+        "cli-test-token",
+        "--format",
+        "table",
+        "mitigations",
+        "withdraw",
+    ])
+    .args(&owned_ids)
+    .args(["--reason", "stream"])
+    .env_remove("PREFIXD_TOKEN")
+    .env_remove("PREFIXD_TOKEN_FILE")
+    .env_remove("PREFIXD_SESSION_COOKIE")
+    .env_remove("PREFIXD_API_TOKEN")
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = cmd.spawn().unwrap();
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+
+    // All 20 lines of batch 1 must arrive BEFORE batch 2 is allowed to answer.
+    for i in 1..=20 {
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("batch 1 output did not stream before batch 2 finished")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            line,
+            format!("Withdrawn mitigation 00000000-0000-4000-8000-{i:012}")
+        );
+    }
+
+    release_second.notify_one();
+
+    let last_item = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        last_item,
+        "Withdrawn mitigation 00000000-0000-4000-8000-000000000021"
+    );
+    let summary = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        summary,
+        "Summary: 21 withdrawn, 0 pending, 0 failed, 0 unknown"
+    );
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_mitigations_withdraw_deduplicates_ids_case_insensitively() {
+    let seen_batches = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<String>>::new()));
+    let batches = Arc::clone(&seen_batches);
+    let app = Router::new().route(
+        "/v1/mitigations/withdraw",
+        post(move |Json(body): Json<Value>| {
+            let batches = Arc::clone(&batches);
+            async move {
+                let ids: Vec<String> =
+                    serde_json::from_value(body["mitigation_ids"].clone()).unwrap();
+                batches.lock().await.push(ids.clone());
+                let results: Vec<Value> = ids
+                    .iter()
+                    .map(|id| json!({ "mitigation_id": id, "status": "withdrawn" }))
+                    .collect();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "withdrawn": ids.len(),
+                        "pending": 0,
+                        "failed": 0,
+                        "unknown": 0,
+                        "results": results
+                    })),
+                )
+            }
+        }),
+    );
+    let (api, server) = serve(app).await;
+
+    let id1_upper = ID1.to_ascii_uppercase();
+    let id2_upper = ID2.to_ascii_uppercase();
+
+    // Mixed duplicates and case variants -> sent once each in first-seen order
+    let (code, stdout, stderr) = run(
+        &api,
+        "json",
+        &[
+            "mitigations",
+            "withdraw",
+            ID1,
+            &id1_upper,
+            ID2,
+            &id2_upper,
+            ID1,
+            "--reason",
+            "dedup",
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(0), "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["withdrawn"], 2);
+    assert_eq!(v["results"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        *seen_batches.lock().await,
+        vec![vec![ID1.to_owned(), ID2.to_owned()]]
+    );
+
+    // Same ID twice in different letter case -> sent once
+    seen_batches.lock().await.clear();
+    let (code, stdout, stderr) = run(
+        &api,
+        "table",
+        &[
+            "mitigations",
+            "withdraw",
+            ID1,
+            &id1_upper,
+            "--reason",
+            "dedup-one",
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("Summary: 1 withdrawn, 0 pending, 0 failed, 0 unknown"),
+        "{stdout}"
+    );
+    assert_eq!(*seen_batches.lock().await, vec![vec![ID1.to_owned()]]);
+
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_automation_help_keeps_reason_descriptions() {
+    for sub in ["pause", "resume"] {
+        let output = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+                .args(["automation", sub, "--help"])
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.contains("audit log") && stdout.contains("1,024 UTF-8 bytes"),
+            "{sub} --help missing --reason description:\n{stdout}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1092,6 +1321,22 @@ async fn cli_mitigations_withdraw_all_active_lists_requires_yes_and_warns_when_a
     .await;
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stdout.contains(ID1) && stdout.contains(ID2), "{stdout}");
+    assert!(stderr.contains("--yes"), "{stderr}");
+    assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+
+    // Without --yes with -f json -> prints {"targets": [...]}, exits 2, sends zero POSTs
+    let (code, stdout, stderr) = run(
+        &api,
+        "json",
+        &["mitigations", "withdraw", "--all-active", "--reason", "all"],
+    )
+    .await;
+    assert_eq!(code, Some(2), "{stderr}");
+    let v: Value = serde_json::from_str(&stdout).unwrap();
+    let targets = v["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0]["mitigation_id"], ID1);
+    assert_eq!(targets[1]["mitigation_id"], ID2);
     assert!(stderr.contains("--yes"), "{stderr}");
     assert_eq!(post_calls.load(Ordering::SeqCst), 0);
 

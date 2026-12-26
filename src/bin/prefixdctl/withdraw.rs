@@ -8,13 +8,14 @@ use super::{
 use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::time::Duration;
 
-const MAX_BULK_WITHDRAW: usize = 100;
+const MAX_BULK_WITHDRAW: usize = 20;
 const ACTIVE_PAGE_LIMIT: u32 = 1000;
 const PAGE_TIMEOUT: Duration = Duration::from_secs(120);
-const AUTO_TIMEOUT: Duration = Duration::from_secs(3);
-const CHECK_MSG: &str =
+const AUTOMATION_TIMEOUT: Duration = Duration::from_secs(3);
+const UNKNOWN_CHECK_HINT: &str =
     "Check pending withdrawals and audit before retrying; do not recreate the rule.";
 
 #[derive(Default)]
@@ -27,94 +28,129 @@ struct BulkSummary {
     results: Vec<Value>,
 }
 
-fn local_item(id: &str, status: &str, code: Option<&str>, error: &str) -> Value {
-    let mut item = json!({ "mitigation_id": id, "status": status, "error": error });
-    if let Some(c) = code {
-        item["code"] = json!(c);
+fn local_item(mitigation_id: &str, status: &str, code: Option<&str>, error: &str) -> Value {
+    let mut item = json!({
+        "mitigation_id": mitigation_id,
+        "status": status,
+        "error": error,
+    });
+    if let Some(code_text) = code {
+        item["code"] = json!(code_text);
     }
     item
 }
 
-fn list_err(cat: ExitCategory, cause: impl std::fmt::Display) -> CliError {
-    let m = format!("active mitigations list could not be read ({cause}); nothing was withdrawn");
-    CliError::new(cat, m)
+fn list_error(category: ExitCategory, cause: impl std::fmt::Display) -> CliError {
+    CliError::new(
+        category,
+        format!("active mitigations list could not be read ({cause}); nothing was withdrawn"),
+    )
 }
 
-fn format_bulk_error(st: StatusCode, body: &Value, cred: Option<&str>) -> (CliError, bool) {
-    let fail = HttpFailure::new(st, body);
-    if st == StatusCode::FORBIDDEN && fail.auth_refusal() {
-        let err = automation::role_err(st, body, cred, "withdraw mitigations", "Operator or Admin");
+fn format_bulk_error(
+    status: StatusCode,
+    body: &Value,
+    credential: Option<&str>,
+) -> (CliError, bool) {
+    let failure = HttpFailure::new(status, body);
+    if status == StatusCode::FORBIDDEN && failure.auth_refusal() {
+        let err = automation::role_error(
+            status,
+            body,
+            credential,
+            "withdraw mitigations",
+            "Operator or Admin",
+        );
         return (err, true);
     }
     let detail = body["error"].as_str().map(human_text);
-    if fail.auth_refusal() || matches!(st.as_u16(), 400 | 404 | 422) {
-        return (format_http_error(fail, detail, cred), true);
+    if failure.auth_refusal() || matches!(status.as_u16(), 400 | 404 | 422) {
+        return (format_http_error(failure, detail, credential), true);
     }
-    let not_saved = body["withdrawal"] == "not_saved" && fail.confirms_refusal();
-    let d = detail.as_deref().unwrap_or_default();
-    let msg = if not_saved {
-        format!("withdrawal not saved: {d} This attempt saved nothing and sent no delete.")
+    let not_saved = body["withdrawal"] == "not_saved" && failure.confirms_refusal();
+    let detail_text = detail.as_deref().unwrap_or_default();
+    let message = if not_saved {
+        format!(
+            "withdrawal not saved: {detail_text} This attempt saved nothing and sent no delete."
+        )
     } else {
-        format!("withdrawal outcome unknown: {d} {CHECK_MSG}")
+        format!("withdrawal outcome unknown: {detail_text} {UNKNOWN_CHECK_HINT}")
     };
-    (format_http_error(fail, Some(msg), cred), not_saved)
+    (
+        format_http_error(failure, Some(message), credential),
+        not_saved,
+    )
 }
 
 async fn fetch_all_active(client: &Client) -> Result<Vec<MitigationResponse>, CliError> {
     let base = format!("/v1/mitigations?status=active,escalated&limit={ACTIVE_PAGE_LIMIT}");
-    let (mut cursor, mut seen, mut all) = (None::<String>, HashSet::new(), Vec::new());
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = HashSet::new();
+    let mut all_active = Vec::new();
     loop {
         let path = match cursor.as_deref() {
-            Some(c) => format!("{base}&cursor={}", urlencoding::encode(c)),
+            Some(token) => format!("{base}&cursor={}", urlencoding::encode(token)),
             None => base.clone(),
         };
-        let req = client
+        let response = client
             .request(reqwest::Method::GET, &path)
-            .timeout(PAGE_TIMEOUT);
-        let resp = req.send().await.map_err(|e| {
-            let m = if e.is_timeout() {
-                format!("timed out after {}s", PAGE_TIMEOUT.as_secs())
-            } else {
-                client.request_failed(e).to_string()
-            };
-            list_err(ExitCategory::Connection, m)
-        })?;
-        let st = resp.status();
-        if !st.is_success() {
-            let b = resp.json::<Value>().await.unwrap_or_default();
-            let detail = b["error"].as_str().map(human_text);
-            if matches!(st.as_u16(), 400 | 401 | 403 | 404 | 422) {
-                let fail = HttpFailure::new(st, &b);
-                return Err(format_http_error(fail, detail, client.credential()));
-            }
-            let cause = format!("{st}: {}", detail.as_deref().unwrap_or("server error"));
-            return Err(list_err(ExitCategory::Failure, cause));
-        }
-        let bytes = response_body(resp)
+            .timeout(PAGE_TIMEOUT)
+            .send()
             .await
-            .map_err(|e| list_err(e.category, e))?;
-        let page = history::parse_mitigations(&bytes)
-            .map_err(|e| list_err(ExitCategory::Failure, format!("parse error: {e}")))?;
-        let next = page.next().map_err(|e| list_err(e.category, e))?;
-        let next = next.map(str::to_owned);
-        if next.as_ref().is_some_and(|c| !seen.insert(c.clone())) {
-            return Err(list_err(ExitCategory::Failure, "repeated cursor"));
+            .map_err(|err| {
+                let message = if err.is_timeout() {
+                    format!("timed out after {}s", PAGE_TIMEOUT.as_secs())
+                } else {
+                    client.request_failed(err).to_string()
+                };
+                list_error(ExitCategory::Connection, message)
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.json::<Value>().await.unwrap_or_default();
+            let detail = body["error"].as_str().map(human_text);
+            if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
+                return Err(format_http_error(
+                    HttpFailure::new(status, &body),
+                    detail,
+                    client.credential(),
+                ));
+            }
+            let cause = format!("{status}: {}", detail.as_deref().unwrap_or("server error"));
+            return Err(list_error(ExitCategory::Failure, cause));
         }
-        all.extend(page.rows);
-        let Some(c) = next else { break };
-        cursor = Some(c);
+        let bytes = response_body(response)
+            .await
+            .map_err(|err| list_error(err.category, err))?;
+        let page = history::parse_mitigations(&bytes)
+            .map_err(|err| list_error(ExitCategory::Failure, format!("parse error: {err}")))?;
+        let next = page
+            .next()
+            .map_err(|err| list_error(err.category, err))?
+            .map(str::to_owned);
+        if next
+            .as_ref()
+            .is_some_and(|token| !seen_cursors.insert(token.clone()))
+        {
+            return Err(list_error(ExitCategory::Failure, "repeated cursor"));
+        }
+        all_active.extend(page.rows);
+        let Some(next_cursor) = next else {
+            break;
+        };
+        cursor = Some(next_cursor);
     }
-    Ok(all)
+    Ok(all_active)
 }
 
 async fn warn_if_automation_active(client: &Client) {
-    let req = client
+    let request = client
         .request(reqwest::Method::GET, "/v1/automation")
-        .timeout(AUTO_TIMEOUT);
-    if let Ok(resp) = req.send().await
-        && resp.status().is_success()
-        && let Ok(b) = resp.json::<Value>().await
-        && b["state"] == "active"
+        .timeout(AUTOMATION_TIMEOUT);
+    if let Ok(response) = request.send().await
+        && response.status().is_success()
+        && let Ok(body) = response.json::<Value>().await
+        && body["state"] == "active"
     {
         let _ = diagnostic(
             "note: automatic mitigations are still active; new detector reports can add rules again (pause with `prefixdctl automation pause --reason ...`)",
@@ -126,60 +162,108 @@ pub(super) async fn cmd_withdraw_all_active(
     client: &Client,
     reason: String,
     yes: bool,
-    fmt: OutputFormat,
+    format: OutputFormat,
 ) -> Result<(), CliError> {
     let active = fetch_all_active(client).await?;
     if active.is_empty() {
-        if matches!(fmt, OutputFormat::Json) {
-            print_bulk_summary(&BulkSummary::default(), fmt);
+        if matches!(format, OutputFormat::Json) {
+            print_bulk_json(&BulkSummary::default());
         } else {
             println_redacted("No active mitigations to withdraw.");
         }
         warn_if_automation_active(client).await;
         return Ok(());
     }
-    let n = active.len();
-    if matches!(fmt, OutputFormat::Table) {
-        let hdr = format!(
-            "Active mitigations to withdraw ({n}):\n{:<36}  {:<10}  {:<15}  {:<10}  {:<9}  {:<19}  MATCH\n{}",
-            "ID",
-            "STATUS",
-            "VICTIM_IP",
-            "VECTOR",
-            "ACTION",
-            "EXPIRES",
-            "-".repeat(120)
-        );
-        println_redacted(&hdr);
-        for row in &active {
-            println_redacted(&mitigation_row(row));
+    let count = active.len();
+    match format {
+        OutputFormat::Table => {
+            println_redacted(&format!(
+                "Active mitigations to withdraw ({count}):\n{:<36}  {:<10}  {:<15}  {:<10}  {:<9}  {:<19}  MATCH\n{}",
+                "ID",
+                "STATUS",
+                "VICTIM_IP",
+                "VECTOR",
+                "ACTION",
+                "EXPIRES",
+                "-".repeat(120)
+            ));
+            for row in &active {
+                println_redacted(&mitigation_row(row));
+            }
+        }
+        OutputFormat::Json => {
+            if !yes {
+                automation::print_json(&json!({ "targets": active }));
+            }
         }
     }
     automation::require_confirm(
         yes,
-        &format!("refusing to withdraw {n} active mitigation(s) without a terminal; pass --yes"),
-        &format!("Withdraw {n} active mitigation(s)? [y/N]: "),
+        format,
+        &format!(
+            "refusing to withdraw {count} active mitigation(s) with --format json; pass --yes"
+        ),
+        &format!(
+            "refusing to withdraw {count} active mitigation(s) without a terminal; pass --yes"
+        ),
+        &format!("Withdraw {count} active mitigation(s)? [y/N]: "),
         "withdrawal canceled; no mitigations withdrawn",
     )?;
-    let ids = active.into_iter().map(|m| m.mitigation_id).collect();
-    let res = cmd_withdraw_bulk(client, ids, reason, fmt).await;
+    let ids = active
+        .into_iter()
+        .map(|mitigation| mitigation.mitigation_id)
+        .collect();
+    let result = cmd_withdraw_bulk(client, ids, reason, format).await;
     warn_if_automation_active(client).await;
-    res
+    result
 }
 
-fn fail_chunks(s: &mut BulkSummary, rest: &[&[String]], st: &str, code: Option<&str>, msg: &str) {
-    let chunk = rest[0];
-    *(if st == "not_saved" {
-        &mut s.failed
+fn deduplicate_ids(ids: Vec<String>) -> Result<Vec<String>, CliError> {
+    let mut seen = HashSet::with_capacity(ids.len());
+    let mut unique = Vec::with_capacity(ids.len());
+    for id in ids {
+        let parsed = uuid::Uuid::parse_str(&id).map_err(|_| {
+            CliError::new(
+                ExitCategory::Usage,
+                format!(
+                    "invalid mitigation ID '{}': expected a UUID",
+                    human_text(&id)
+                ),
+            )
+        })?;
+        if seen.insert(parsed) {
+            unique.push(id);
+        }
+    }
+    Ok(unique)
+}
+
+fn fail_chunks(
+    summary: &mut BulkSummary,
+    remaining_chunks: &[&[String]],
+    status: &str,
+    code: Option<&str>,
+    message: &str,
+) {
+    let failed_chunk = remaining_chunks[0];
+    if status == "not_saved" {
+        summary.failed += failed_chunk.len() as u32;
     } else {
-        &mut s.unknown
-    }) += chunk.len() as u32;
-    s.results
-        .extend(chunk.iter().map(|id| local_item(id, st, code, msg)));
-    let skip = "skipped after earlier chunk error";
-    for id in rest[1..].iter().flat_map(|c| c.iter()) {
-        s.not_sent += 1;
-        s.results.push(local_item(id, "not_sent", None, skip));
+        summary.unknown += failed_chunk.len() as u32;
+    }
+    summary.results.extend(
+        failed_chunk
+            .iter()
+            .map(|id| local_item(id, status, code, message)),
+    );
+    for id in remaining_chunks[1..].iter().flat_map(|chunk| chunk.iter()) {
+        summary.not_sent += 1;
+        summary.results.push(local_item(
+            id,
+            "not_sent",
+            None,
+            "skipped after earlier chunk error",
+        ));
     }
 }
 
@@ -188,101 +272,177 @@ async fn send_chunk(
     chunk: &[String],
     reason: &str,
 ) -> Result<Vec<Value>, (CliError, bool, Option<String>)> {
-    let unk = |cat, ctx| {
-        let err = CliError::new(cat, format!("withdrawal outcome unknown{ctx}. {CHECK_MSG}"));
+    let unknown_error = |category, context| {
+        let err = CliError::new(
+            category,
+            format!("withdrawal outcome unknown{context}. {UNKNOWN_CHECK_HINT}"),
+        );
         (err, false, None)
     };
     let body = json!({ "mitigation_ids": chunk, "reason": reason });
-    let resp = client
+    let response = client
         .post_response("/v1/mitigations/withdraw", &body)
-        .await;
-    let resp = resp.map_err(|e| unk(e.category, format!(": {e}")))?;
-    let st = resp.status();
-    if !st.is_success() {
-        let b = resp.json::<Value>().await.unwrap_or_default();
-        let (err, not_saved) = format_bulk_error(st, &b, client.credential());
-        return Err((err, not_saved, b["code"].as_str().map(str::to_owned)));
-    }
-    let fail = |ctx| unk(ExitCategory::Failure, format!(" ({st}): {ctx}"));
-    let bytes = response_body(resp)
         .await
-        .map_err(|e| unk(e.category, format!(" ({st}): {e}")))?;
-    let val: Value =
-        serde_json::from_slice(&bytes).map_err(|e| fail(format!("parse error: {e}")))?;
-    val["results"]
-        .as_array()
-        .cloned()
-        .ok_or_else(|| fail("missing results array".into()))
+        .map_err(|err| unknown_error(err.category, format!(": {err}")))?;
+    let status = response.status();
+    if !status.is_success() {
+        let error_body = response.json::<Value>().await.unwrap_or_default();
+        let (err, not_saved) = format_bulk_error(status, &error_body, client.credential());
+        return Err((
+            err,
+            not_saved,
+            error_body["code"].as_str().map(str::to_owned),
+        ));
+    }
+    let bytes = response_body(response)
+        .await
+        .map_err(|err| unknown_error(err.category, format!(" ({status}): {err}")))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
+        unknown_error(
+            ExitCategory::Failure,
+            format!(" ({status}): parse error: {err}"),
+        )
+    })?;
+    value["results"].as_array().cloned().ok_or_else(|| {
+        unknown_error(
+            ExitCategory::Failure,
+            format!(" ({status}): missing results array"),
+        )
+    })
 }
 
-fn record_items(s: &mut BulkSummary, chunk: &[String], results: Vec<Value>) {
+fn record_items(summary: &mut BulkSummary, chunk: &[String], results: Vec<Value>) {
     let mut pool: Vec<Option<Value>> = results.into_iter().map(Some).collect();
     for id in chunk {
         let found = pool.iter_mut().find_map(|slot| {
-            let m = slot.as_ref().and_then(|v| v["mitigation_id"].as_str())?;
-            same_mitigation_id(m, id).then(|| slot.take().unwrap())
+            let item_id = slot
+                .as_ref()
+                .and_then(|value| value["mitigation_id"].as_str())?;
+            same_mitigation_id(item_id, id).then(|| slot.take().unwrap())
         });
         let Some(mut item) = found else {
-            s.unknown += 1;
-            let m = "controller omitted this mitigation from the bulk response";
-            s.results.push(local_item(id, "unknown", None, m));
+            summary.unknown += 1;
+            summary.results.push(local_item(
+                id,
+                "unknown",
+                None,
+                "controller omitted this mitigation from the bulk response",
+            ));
             continue;
         };
         item["mitigation_id"] = json!(id);
-        let fill = |v: &mut Value, d: &str| {
-            if v["error"].as_str().is_none() {
-                v["error"] = json!(d);
+        let fill_default_error = |value: &mut Value, fallback: &str| {
+            if value["error"].as_str().is_none() {
+                value["error"] = json!(fallback);
             }
         };
         match item["status"].as_str().unwrap_or("") {
-            "withdrawn" => s.withdrawn += 1,
-            "pending" => s.pending += 1,
+            "withdrawn" => summary.withdrawn += 1,
+            "pending" => summary.pending += 1,
             "not_saved" => {
-                s.failed += 1;
-                fill(&mut item, "not saved");
+                summary.failed += 1;
+                fill_default_error(&mut item, "not saved");
             }
             "unknown" => {
-                s.unknown += 1;
-                fill(&mut item, "withdrawal outcome unknown");
+                summary.unknown += 1;
+                fill_default_error(&mut item, "withdrawal outcome unknown");
             }
             other => {
-                s.unknown += 1;
-                let msg = format!("unexpected status '{}'", human_text(other));
-                item = local_item(id, "unknown", item["code"].as_str(), &msg);
+                summary.unknown += 1;
+                let message = format!("unexpected status '{}'", human_text(other));
+                item = local_item(id, "unknown", item["code"].as_str(), &message);
             }
         }
-        s.results.push(item);
+        summary.results.push(item);
     }
+}
+
+fn print_table_items(items: &[Value]) {
+    for item in items {
+        let mitigation_id = human_text(item["mitigation_id"].as_str().unwrap_or("?"));
+        let error = human_text(item["error"].as_str().unwrap_or(""));
+        let line = match item["status"].as_str().unwrap_or("") {
+            "withdrawn" => format!("Withdrawn mitigation {mitigation_id}"),
+            "pending" => {
+                let operation_id = human_text(item["operation_id"].as_str().unwrap_or("unknown"));
+                let mitigation_status =
+                    human_text(item["mitigation_status"].as_str().unwrap_or("active"));
+                format!(
+                    "Pending withdrawal for {mitigation_id} (operation_id {operation_id}, last known status: {mitigation_status}): saved; retrying"
+                )
+            }
+            "not_saved" => {
+                let code = item["code"]
+                    .as_str()
+                    .map_or_else(String::new, |text| format!(" [{}]", human_text(text)));
+                format!("Failed {mitigation_id}{code}: {error}")
+            }
+            "unknown" => format!("Unknown outcome for {mitigation_id}: {error}"),
+            _ => format!("Not sent {mitigation_id}: {error}"),
+        };
+        println_redacted(&line);
+    }
+    let _ = std::io::stdout().flush();
+}
+
+fn print_bulk_json(summary: &BulkSummary) {
+    let mut output = json!({
+        "withdrawn": summary.withdrawn,
+        "pending": summary.pending,
+        "failed": summary.failed,
+        "unknown": summary.unknown,
+        "results": summary.results,
+    });
+    if summary.not_sent > 0 {
+        output["not_sent"] = json!(summary.not_sent);
+    }
+    automation::print_json(&output);
+}
+
+fn print_table_footer(summary: &BulkSummary) {
+    let not_sent = if summary.not_sent > 0 {
+        format!(", {} not sent", summary.not_sent)
+    } else {
+        String::new()
+    };
+    println_redacted(&format!(
+        "Summary: {} withdrawn, {} pending, {} failed, {} unknown{not_sent}",
+        summary.withdrawn, summary.pending, summary.failed, summary.unknown
+    ));
 }
 
 pub(super) async fn cmd_withdraw_bulk(
     client: &Client,
     ids: Vec<String>,
     reason: String,
-    fmt: OutputFormat,
+    format: OutputFormat,
 ) -> Result<(), CliError> {
-    if let Some(bad) = ids.iter().find(|id| uuid::Uuid::parse_str(id).is_err()) {
-        let m = format!(
-            "invalid mitigation ID '{}': expected a UUID",
-            human_text(bad)
-        );
-        return Err(CliError::new(ExitCategory::Usage, m));
-    }
-    let (mut s, mut fatal) = (BulkSummary::default(), None);
-    let chunks: Vec<&[String]> = ids.chunks(MAX_BULK_WITHDRAW).collect();
-    for (idx, chunk) in chunks.iter().enumerate() {
+    let unique_ids = deduplicate_ids(ids)?;
+    let mut summary = BulkSummary::default();
+    let mut fatal: Option<CliError> = None;
+    let chunks: Vec<&[String]> = unique_ids.chunks(MAX_BULK_WITHDRAW).collect();
+    for (index, chunk) in chunks.iter().enumerate() {
+        let batch_start = summary.results.len();
         match send_chunk(client, chunk, &reason).await {
-            Ok(results) => record_items(&mut s, chunk, results),
+            Ok(results) => {
+                record_items(&mut summary, chunk, results);
+                if matches!(format, OutputFormat::Table) {
+                    print_table_items(&summary.results[batch_start..]);
+                }
+            }
             Err((err, not_saved, code)) => {
-                let st = if not_saved { "not_saved" } else { "unknown" };
+                let status = if not_saved { "not_saved" } else { "unknown" };
                 fail_chunks(
-                    &mut s,
-                    &chunks[idx..],
-                    st,
+                    &mut summary,
+                    &chunks[index..],
+                    status,
                     code.as_deref(),
                     &err.to_string(),
                 );
-                if err.category == ExitCategory::Connection || (idx == 0 && not_saved) {
+                if matches!(format, OutputFormat::Table) {
+                    print_table_items(&summary.results[batch_start..]);
+                }
+                if err.category == ExitCategory::Connection || (index == 0 && not_saved) {
                     fatal = Some(err);
                 }
                 break;
@@ -290,86 +450,52 @@ pub(super) async fn cmd_withdraw_bulk(
         }
     }
 
-    print_bulk_summary(&s, fmt);
+    match format {
+        OutputFormat::Json => print_bulk_json(&summary),
+        OutputFormat::Table => print_table_footer(&summary),
+    }
     if let Some(err) = fatal {
         return Err(err);
     }
-    let (u, w, p, f, total) = (
-        s.unknown,
-        s.withdrawn,
-        s.pending,
-        s.failed,
-        ids.len() as u32,
-    );
-    if u > 0 {
-        let m = format!(
-            "withdrawal outcome unknown for {u} mitigation(s) ({w} withdrawn, {p} pending, {f} failed); check pending withdrawals and audit"
-        );
-        Err(CliError::failure(m))
-    } else if w == total {
-        Ok(())
-    } else if w > 0 {
-        let parts = [(p, "pending"), (f, "failed"), (s.not_sent, "not sent")];
-        let rest: Vec<_> = parts
-            .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, l)| format!("{n} {l}"))
-            .collect();
-        let m = format!(
-            "withdrew {w} of {total} mitigation(s) ({})",
-            rest.join(", ")
-        );
-        Err(CliError::new(ExitCategory::PartialSuccess, m))
-    } else if p > 0 {
-        let m = format!("withdrawal pending for {p} mitigation(s); saved and retrying");
-        Err(CliError::failure(m))
-    } else {
-        let m = format!("all {f} mitigation withdrawal(s) were refused");
-        Err(CliError::new(ExitCategory::BadRequest, m))
-    }
-}
 
-fn print_bulk_summary(s: &BulkSummary, fmt: OutputFormat) {
-    if matches!(fmt, OutputFormat::Json) {
-        let mut out = json!({
-            "withdrawn": s.withdrawn, "pending": s.pending,
-            "failed": s.failed, "unknown": s.unknown, "results": s.results,
-        });
-        if s.not_sent > 0 {
-            out["not_sent"] = json!(s.not_sent);
-        }
-        automation::pjson(&out);
-        return;
-    }
-    for item in &s.results {
-        let id = human_text(item["mitigation_id"].as_str().unwrap_or("?"));
-        let err = human_text(item["error"].as_str().unwrap_or(""));
-        let line = match item["status"].as_str().unwrap_or("") {
-            "withdrawn" => format!("Withdrawn mitigation {id}"),
-            "pending" => {
-                let op = human_text(item["operation_id"].as_str().unwrap_or("unknown"));
-                let ms = human_text(item["mitigation_status"].as_str().unwrap_or("active"));
-                format!(
-                    "Pending withdrawal for {id} (operation_id {op}, last known status: {ms}): saved; retrying"
-                )
-            }
-            "not_saved" => {
-                let c = item["code"]
-                    .as_str()
-                    .map_or_else(String::new, |c| format!(" [{}]", human_text(c)));
-                format!("Failed {id}{c}: {err}")
-            }
-            "unknown" => format!("Unknown outcome for {id}: {err}"),
-            _ => format!("Not sent {id}: {err}"),
-        };
-        println_redacted(&line);
-    }
-    let extra = if s.not_sent > 0 {
-        format!(", {} not sent", s.not_sent)
+    let total = unique_ids.len() as u32;
+    if summary.unknown > 0 {
+        Err(CliError::failure(format!(
+            "withdrawal outcome unknown for {} mitigation(s) ({} withdrawn, {} pending, {} failed); check pending withdrawals and audit",
+            summary.unknown, summary.withdrawn, summary.pending, summary.failed
+        )))
+    } else if summary.withdrawn == total {
+        Ok(())
+    } else if summary.withdrawn > 0 {
+        let remaining: Vec<String> = [
+            (summary.pending, "pending"),
+            (summary.failed, "failed"),
+            (summary.not_sent, "not sent"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, label)| format!("{count} {label}"))
+        .collect();
+        Err(CliError::new(
+            ExitCategory::PartialSuccess,
+            format!(
+                "withdrew {} of {total} mitigation(s) ({})",
+                summary.withdrawn,
+                remaining.join(", ")
+            ),
+        ))
+    } else if summary.pending > 0 {
+        Err(CliError::failure(format!(
+            "withdrawal pending for {} mitigation(s); saved and retrying",
+            summary.pending
+        )))
     } else {
-        String::new()
-    };
-    let (w, p, f, u) = (s.withdrawn, s.pending, s.failed, s.unknown);
-    let sum = format!("Summary: {w} withdrawn, {p} pending, {f} failed, {u} unknown{extra}");
-    println_redacted(&sum);
+        Err(CliError::new(
+            ExitCategory::BadRequest,
+            format!(
+                "all {} mitigation withdrawal(s) were refused",
+                summary.failed
+            ),
+        ))
+    }
 }

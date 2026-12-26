@@ -9,261 +9,383 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use std::io::IsTerminal as _;
 
-const HINT: &str = "Read `prefixdctl automation status` before retrying.";
+const STATUS_CHECK_HINT: &str = "Read `prefixdctl automation status` before retrying.";
 
 #[derive(Subcommand)]
 pub(super) enum AutomationCommands {
     /// Show whether automatic mitigations are active or paused at this POP
     Status,
+
     /// Pause automatic mitigations at this POP (requires Admin role)
     Pause {
+        /// Nonblank explanation stored in the audit log, at most 1,024 UTF-8 bytes
         #[arg(short, long, value_parser = parse_reason)]
         reason: String,
     },
+
     /// Review what a pause held back, then resume automatic mitigations (requires Admin role)
     Resume {
+        /// Optional nonblank explanation stored in the audit log, at most 1,024 UTF-8 bytes
         #[arg(short, long, value_parser = parse_reason)]
         reason: Option<String>,
+
         /// Confirm resume after review without a terminal prompt
         #[arg(long)]
         yes: bool,
     },
 }
 
-pub(super) fn pjson(v: &Value) {
-    println_redacted(&serde_json::to_string_pretty(v).unwrap());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReviewCounts {
+    paused_events: u64,
+    unprotected_attacks: u64,
+    active_mitigations: u64,
+    expiring_soon: usize,
+    deferred_unbans: usize,
 }
 
-fn fld(v: &Value, k: &str) -> String {
-    human_text(v[k].as_str().unwrap_or("-"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfirmAction {
+    Proceed,
+    Prompt,
+    RefuseJson,
+    RefuseNonTty,
 }
 
-fn arr<'a>(v: &'a Value, k: &str) -> &'a [Value] {
-    v[k].as_array().map_or(&[], Vec::as_slice)
-}
-
-fn rev(v: &Value) -> String {
-    v["revision"]
-        .as_i64()
-        .map_or_else(String::new, |r| format!(" (revision {r})"))
-}
-
-pub(super) fn role_err(
-    st: StatusCode,
-    body: &Value,
-    cred: Option<&str>,
-    act: &str,
-    role: &str,
-) -> CliError {
-    let fail = HttpFailure::new(st, body);
-    let detail = body["error"].as_str().map(human_text);
-    let msg = if st == StatusCode::FORBIDDEN && fail.auth_refusal() {
-        let low = role.to_ascii_lowercase();
-        let has = |d: &str| {
-            low.split(" or ")
-                .any(|r| d.to_ascii_lowercase().contains(r))
-        };
-        Some(match detail {
-            Some(d) if has(&d) => d,
-            Some(d) => format!("{d} ({role} role is required to {act})"),
-            None => format!("permission denied: {role} role is required to {act}"),
-        })
+pub(super) fn confirmation_action(
+    yes: bool,
+    format: OutputFormat,
+    stdin_is_terminal: bool,
+) -> ConfirmAction {
+    if yes {
+        ConfirmAction::Proceed
+    } else if matches!(format, OutputFormat::Json) {
+        ConfirmAction::RefuseJson
+    } else if stdin_is_terminal {
+        ConfirmAction::Prompt
     } else {
-        detail
-    };
-    format_http_error(fail, msg, cred)
+        ConfirmAction::RefuseNonTty
+    }
 }
 
 pub(super) fn require_confirm(
     yes: bool,
-    no_tty: &str,
+    format: OutputFormat,
+    json_reason: &str,
+    non_tty_reason: &str,
     prompt: &str,
     canceled: &str,
 ) -> Result<(), CliError> {
-    if yes {
-        return Ok(());
+    match confirmation_action(yes, format, std::io::stdin().is_terminal()) {
+        ConfirmAction::Proceed => Ok(()),
+        ConfirmAction::RefuseJson => Err(CliError::new(ExitCategory::Usage, json_reason)),
+        ConfirmAction::RefuseNonTty => Err(CliError::new(ExitCategory::Usage, non_tty_reason)),
+        ConfirmAction::Prompt => {
+            if confirm_prompt(prompt)? {
+                Ok(())
+            } else {
+                Err(CliError::failure(canceled))
+            }
+        }
     }
-    if !std::io::stdin().is_terminal() {
-        return Err(CliError::new(ExitCategory::Usage, no_tty));
-    }
-    if !confirm_prompt(prompt)? {
-        return Err(CliError::failure(canceled));
-    }
-    Ok(())
 }
 
-fn print_meta(v: &Value, drain: bool) {
-    let w = if drain { 13 } else { 12 };
-    let rows = [
+pub(super) fn print_json(value: &Value) {
+    println_redacted(&serde_json::to_string_pretty(value).unwrap());
+}
+
+fn text_field(value: &Value, key: &str) -> String {
+    human_text(value[key].as_str().unwrap_or("-"))
+}
+
+fn array_field<'a>(value: &'a Value, key: &str) -> &'a [Value] {
+    value[key].as_array().map_or(&[], Vec::as_slice)
+}
+
+fn revision_suffix(value: &Value) -> String {
+    value["revision"]
+        .as_i64()
+        .map_or_else(String::new, |revision| format!(" (revision {revision})"))
+}
+
+pub(super) fn role_error(
+    status: StatusCode,
+    body: &Value,
+    credential: Option<&str>,
+    action: &str,
+    role: &str,
+) -> CliError {
+    let failure = HttpFailure::new(status, body);
+    let detail = body["error"].as_str().map(human_text);
+    let message = if status == StatusCode::FORBIDDEN && failure.auth_refusal() {
+        let lower_role = role.to_ascii_lowercase();
+        let mentions_role = |text: &str| {
+            let lower_text = text.to_ascii_lowercase();
+            lower_role
+                .split(" or ")
+                .any(|name| lower_text.contains(name))
+        };
+        Some(match detail {
+            Some(text) if mentions_role(&text) => text,
+            Some(text) => format!("{text} ({role} role is required to {action})"),
+            None => format!("permission denied: {role} role is required to {action}"),
+        })
+    } else {
+        detail
+    };
+    format_http_error(failure, message, credential)
+}
+
+fn print_metadata(value: &Value, include_drain: bool) {
+    let width = if include_drain { 13 } else { 12 };
+    for (key, label) in [
         ("paused_at", "Paused at:"),
         ("paused_by", "Paused by:"),
         ("reason", "Reason:"),
-    ];
-    for (k, l) in rows {
-        if let Some(s) = v[k].as_str() {
-            println_redacted(&format!("{l:<w$}{}", human_text(s)));
+    ] {
+        if let Some(text) = value[key].as_str() {
+            println_redacted(&format!("{label:<width$}{}", human_text(text)));
         }
     }
-    if drain && let Some(s) = v["local_drain"].as_str() {
-        println_redacted(&format!("{:<w$}{}", "Local drain:", human_text(s)));
+    if include_drain && let Some(drain) = value["local_drain"].as_str() {
+        println_redacted(&format!("{:<width$}{}", "Local drain:", human_text(drain)));
     }
 }
 
-fn counts(v: &Value) -> (u64, u64, u64, usize, usize) {
-    (
-        v["paused_events_total"].as_u64().unwrap_or(0),
-        v["unprotected_attacks_total"].as_u64().unwrap_or(0),
-        v["active_mitigations"].as_u64().unwrap_or(0),
-        arr(v, "expiring_soon").len(),
-        arr(v, "deferred_unbans").len(),
-    )
+fn review_counts(value: &Value) -> ReviewCounts {
+    ReviewCounts {
+        paused_events: value["paused_events_total"].as_u64().unwrap_or(0),
+        unprotected_attacks: value["unprotected_attacks_total"].as_u64().unwrap_or(0),
+        active_mitigations: value["active_mitigations"].as_u64().unwrap_or(0),
+        expiring_soon: array_field(value, "expiring_soon").len(),
+        deferred_unbans: array_field(value, "deferred_unbans").len(),
+    }
 }
 
-fn print_review(v: &Value) {
-    println_redacted(&format!("Automation: {}{}", fld(v, "state"), rev(v)));
-    print_meta(v, false);
-    let (held, lost_n, active, exp, def) = counts(v);
-    let events = arr(v, "paused_events");
-    println_redacted(&format!("Held events:         {held}"));
-    for e in events.iter().take(10) {
-        let (id, ip) = (fld(e, "event_id"), fld(e, "victim_ip"));
-        let (vec, src) = (fld(e, "vector"), fld(e, "source"));
-        println_redacted(&format!("  event {id}  {ip}  {vec}  ({src})"));
+fn print_review(value: &Value) {
+    println_redacted(&format!(
+        "Automation: {}{}",
+        text_field(value, "state"),
+        revision_suffix(value)
+    ));
+    print_metadata(value, false);
+    let counts = review_counts(value);
+    let events = array_field(value, "paused_events");
+    println_redacted(&format!("Held events:         {}", counts.paused_events));
+    for event in events.iter().take(10) {
+        let event_id = text_field(event, "event_id");
+        let victim_ip = text_field(event, "victim_ip");
+        let vector = text_field(event, "vector");
+        let source = text_field(event, "source");
+        println_redacted(&format!(
+            "  event {event_id}  {victim_ip}  {vector}  ({source})"
+        ));
     }
-    if held > events.len().min(10) as u64 {
-        let more = held - events.len().min(10) as u64;
-        println_redacted(&format!("  ... and {more} more held event(s)"));
+    let shown_events = events.len().min(10) as u64;
+    if counts.paused_events > shown_events {
+        let remaining = counts.paused_events - shown_events;
+        println_redacted(&format!("  ... and {remaining} more held event(s)"));
     }
     println_redacted(&format!(
-        "Active mitigations:  {active}\nExpiring within 15m: {exp}"
+        "Active mitigations:  {}\nExpiring within 15m: {}",
+        counts.active_mitigations, counts.expiring_soon
     ));
-    for r in arr(v, "expiring_soon").iter().take(10) {
-        let (id, ip) = (fld(r, "mitigation_id"), fld(r, "victim_ip"));
-        println_redacted(&format!("  {id}  {ip}  expires {}", fld(r, "expires_at")));
+    for rule in array_field(value, "expiring_soon").iter().take(10) {
+        let mitigation_id = text_field(rule, "mitigation_id");
+        let victim_ip = text_field(rule, "victim_ip");
+        let expires_at = text_field(rule, "expires_at");
+        println_redacted(&format!(
+            "  {mitigation_id}  {victim_ip}  expires {expires_at}"
+        ));
     }
     println_redacted(&format!(
-        "Deferred unbans:     {def}\nUnprotected attacks: {lost_n}"
+        "Deferred unbans:     {}\nUnprotected attacks: {}",
+        counts.deferred_unbans, counts.unprotected_attacks
     ));
-    for a in arr(v, "unprotected_attacks").iter().take(10) {
-        let (ip, vec, act) = (fld(a, "victim_ip"), fld(a, "vector"), fld(a, "action_type"));
-        let (end, id) = (fld(a, "rule_ended_at"), fld(a, "mitigation_id"));
-        println_redacted(&format!("  {ip}  {vec}  {act}  (ended {end}, rule {id})"));
+    for attack in array_field(value, "unprotected_attacks").iter().take(10) {
+        let victim_ip = text_field(attack, "victim_ip");
+        let vector = text_field(attack, "vector");
+        let action_type = text_field(attack, "action_type");
+        let ended_at = text_field(attack, "rule_ended_at");
+        let mitigation_id = text_field(attack, "mitigation_id");
+        println_redacted(&format!(
+            "  {victim_ip}  {vector}  {action_type}  (ended {ended_at}, rule {mitigation_id})"
+        ));
     }
-    if let Some(n) = v["notice"].as_str().filter(|s| !s.is_empty()) {
-        println_redacted(&format!("Notice: {}", human_text(n)));
+    if let Some(notice) = value["notice"].as_str().filter(|text| !text.is_empty()) {
+        println_redacted(&format!("Notice: {}", human_text(notice)));
     }
 }
 
 async fn get_json(
     client: &Client,
     path: &str,
-    act: &str,
-    fmt: Option<OutputFormat>,
+    action: &str,
+    format: Option<OutputFormat>,
 ) -> Result<Value, CliError> {
-    let req = client.request(reqwest::Method::GET, path);
-    let resp = req.send().await.map_err(|e| client.request_failed(e))?;
-    let st = resp.status();
-    if !st.is_success() {
-        let b = resp.json::<Value>().await.unwrap_or_default();
-        if st == StatusCode::SERVICE_UNAVAILABLE && b["state"] == "unknown" {
-            if matches!(fmt, Some(OutputFormat::Json)) {
-                pjson(&b);
+    let response = client
+        .request(reqwest::Method::GET, path)
+        .send()
+        .await
+        .map_err(|err| client.request_failed(err))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.json::<Value>().await.unwrap_or_default();
+        if status == StatusCode::SERVICE_UNAVAILABLE && body["state"] == "unknown" {
+            if matches!(format, Some(OutputFormat::Json)) {
+                print_json(&body);
             }
-            let code = human_text(b["code"].as_str().unwrap_or("automation_state_unavailable"));
-            let m = format!("503 Service Unavailable: automation state is unknown ({code})");
-            return Err(CliError::failure(m));
+            let code = human_text(
+                body["code"]
+                    .as_str()
+                    .unwrap_or("automation_state_unavailable"),
+            );
+            return Err(CliError::failure(format!(
+                "503 Service Unavailable: automation state is unknown ({code})"
+            )));
         }
-        return Err(role_err(st, &b, client.credential(), act, "Viewer"));
+        return Err(role_error(
+            status,
+            &body,
+            client.credential(),
+            action,
+            "Viewer",
+        ));
     }
-    let bytes = response_body(resp).await?;
-    serde_json::from_slice(&bytes).map_err(|e| CliError::failure(format!("parse error: {e}")))
+    let bytes = response_body(response).await?;
+    serde_json::from_slice(&bytes).map_err(|err| CliError::failure(format!("parse error: {err}")))
 }
 
 async fn fetch_review(client: &Client) -> Result<Value, CliError> {
-    let v = get_json(client, "/v1/automation/review", "read review", None).await?;
-    let ok = v["state"].is_string()
-        && v["paused_events_total"].is_u64()
-        && v["unprotected_attacks_total"].is_u64();
-    ok.then_some(v)
-        .ok_or_else(|| CliError::failure("unexpected automation review response"))
+    let value = get_json(client, "/v1/automation/review", "read review", None).await?;
+    let valid = value["state"].is_string()
+        && value["paused_events_total"].is_u64()
+        && value["unprotected_attacks_total"].is_u64();
+    if valid {
+        Ok(value)
+    } else {
+        Err(CliError::failure("unexpected automation review response"))
+    }
 }
 
 async fn send_mutation(
     client: &Client,
     path: &str,
     body: &Value,
-    act: &str,
-    want: &str,
+    action: &str,
+    expected_state: &str,
 ) -> Result<Value, CliError> {
-    let unk = |cat, ctx| {
+    let unknown_error = |category, context| {
         CliError::new(
-            cat,
-            format!("automation {act} outcome unknown{ctx}. {HINT}"),
+            category,
+            format!("automation {action} outcome unknown{context}. {STATUS_CHECK_HINT}"),
         )
     };
-    let resp = client.post_response(path, body).await.map_err(|e| {
-        if e.category == ExitCategory::Connection {
-            unk(e.category, format!(": {e}"))
+    let response = client.post_response(path, body).await.map_err(|err| {
+        if err.category == ExitCategory::Connection {
+            unknown_error(err.category, format!(": {err}"))
         } else {
-            e
+            err
         }
     })?;
-    let st = resp.status();
-    if !st.is_success() {
-        let b = resp.json::<Value>().await.unwrap_or_default();
-        if matches!(st.as_u16(), 400 | 401 | 403 | 404 | 422) {
-            let a = format!("{act} automation");
-            return Err(role_err(st, &b, client.credential(), &a, "Admin"));
+    let status = response.status();
+    if !status.is_success() {
+        let error_body = response.json::<Value>().await.unwrap_or_default();
+        if matches!(status.as_u16(), 400 | 401 | 403 | 404 | 422) {
+            return Err(role_error(
+                status,
+                &error_body,
+                client.credential(),
+                &format!("{action} automation"),
+                "Admin",
+            ));
         }
-        let d = b["error"].as_str().map(human_text);
-        let d = d.as_deref().unwrap_or("the change was not confirmed");
-        return Err(CliError::failure(format!("{st}: {d}. {HINT}")));
+        let detail = error_body["error"].as_str().map(human_text);
+        let detail = detail.as_deref().unwrap_or("the change was not confirmed");
+        return Err(CliError::failure(format!(
+            "{status}: {detail}. {STATUS_CHECK_HINT}"
+        )));
     }
-    let bytes = response_body(resp)
+    let bytes = response_body(response)
         .await
-        .map_err(|e| unk(e.category, format!(" ({st}): {e}")))?;
-    let raw: Value = serde_json::from_slice(&bytes)
-        .map_err(|e| unk(ExitCategory::Failure, format!(" ({st}): parse error: {e}")))?;
-    if raw["state"] == want && raw["durable"] == true && raw["changed"].is_boolean() {
-        return Ok(raw);
+        .map_err(|err| unknown_error(err.category, format!(" ({status}): {err}")))?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|err| {
+        unknown_error(
+            ExitCategory::Failure,
+            format!(" ({status}): parse error: {err}"),
+        )
+    })?;
+    if value["state"] == expected_state && value["durable"] == true && value["changed"].is_boolean()
+    {
+        return Ok(value);
     }
-    let m = format!("automation {act} was not confirmed ({st}). {HINT}");
-    Err(CliError::failure(m))
+    Err(CliError::failure(format!(
+        "automation {action} was not confirmed ({status}). {STATUS_CHECK_HINT}"
+    )))
 }
 
-async fn cmd_pause(client: &Client, reason: String, fmt: OutputFormat) -> Result<(), CliError> {
-    let body = json!({ "reason": reason });
-    let raw = send_mutation(client, "/v1/automation/pause", &body, "pause", "paused").await?;
-    if matches!(fmt, OutputFormat::Json) {
-        pjson(&raw);
-    } else {
-        let r = rev(&raw);
-        let msg = if raw["changed"] == true {
-            format!("Automation paused{r}.")
-        } else {
-            format!("Automation was already paused{r}; your reason was not saved.")
-        };
-        println_redacted(&msg);
-        print_meta(&raw, true);
+async fn cmd_status(client: &Client, format: OutputFormat) -> Result<(), CliError> {
+    let value = get_json(
+        client,
+        "/v1/automation",
+        "read automation status",
+        Some(format),
+    )
+    .await?;
+    let state = value["state"].as_str().unwrap_or("unknown");
+    if !matches!(state, "active" | "paused") {
+        return Err(CliError::failure(format!(
+            "automation state is unknown ({})",
+            human_text(state)
+        )));
     }
-    if raw["local_drain"] != "finished" {
-        let m =
-            "automation is paused durably, but local drain is unknown; check active mitigations";
-        return Err(CliError::new(ExitCategory::PartialSuccess, m));
+    if matches!(format, OutputFormat::Json) {
+        print_json(&value);
+    } else {
+        println_redacted(&format!(
+            "Automation: {}{}",
+            text_field(&value, "state"),
+            revision_suffix(&value)
+        ));
+        print_metadata(&value, false);
     }
     Ok(())
 }
 
-fn emit_active(review: &Value, updated: Option<&Value>, is_json: bool) {
-    if is_json {
-        let mut body = json!({ "review": review, "changed": false });
-        if let Some(u) = updated {
-            body["updated_review"] = u.clone();
-        }
-        pjson(&body);
+async fn cmd_pause(client: &Client, reason: String, format: OutputFormat) -> Result<(), CliError> {
+    let body = json!({ "reason": reason });
+    let value = send_mutation(client, "/v1/automation/pause", &body, "pause", "paused").await?;
+    if matches!(format, OutputFormat::Json) {
+        print_json(&value);
     } else {
-        let r = rev(updated.unwrap_or(review));
-        println_redacted(&format!("Automation is already active{r}."));
+        let revision = revision_suffix(&value);
+        let headline = if value["changed"] == true {
+            format!("Automation paused{revision}.")
+        } else {
+            format!("Automation was already paused{revision}; your reason was not saved.")
+        };
+        println_redacted(&headline);
+        print_metadata(&value, true);
+    }
+    if value["local_drain"] != "finished" {
+        return Err(CliError::new(
+            ExitCategory::PartialSuccess,
+            "automation is paused durably, but local drain is unknown; check active mitigations",
+        ));
+    }
+    Ok(())
+}
+
+fn emit_already_active(review: &Value, updated_review: Option<&Value>, format: OutputFormat) {
+    if matches!(format, OutputFormat::Json) {
+        let mut body = json!({ "review": review, "changed": false });
+        if let Some(updated) = updated_review {
+            body["updated_review"] = updated.clone();
+        }
+        print_json(&body);
+    } else {
+        let revision = revision_suffix(updated_review.unwrap_or(review));
+        println_redacted(&format!("Automation is already active{revision}."));
     }
 }
 
@@ -271,28 +393,31 @@ async fn cmd_resume(
     client: &Client,
     reason: Option<String>,
     yes: bool,
-    fmt: OutputFormat,
+    format: OutputFormat,
 ) -> Result<(), CliError> {
-    let is_json = matches!(fmt, OutputFormat::Json);
+    let is_json = matches!(format, OutputFormat::Json);
     let review = fetch_review(client).await?;
     if review["state"] == "active" {
-        emit_active(&review, None, is_json);
+        emit_already_active(&review, None, format);
         return Ok(());
     }
     if review["state"] != "paused" || review["revision"].as_i64().is_none() {
-        let m = format!(
+        return Err(CliError::failure(format!(
             "automation state is unknown ({}); refusing to resume",
-            fld(&review, "state")
-        );
-        return Err(CliError::failure(m));
+            text_field(&review, "state")
+        )));
     }
-    if !is_json {
+    if is_json {
+        if !yes {
+            print_json(&json!({ "review": review }));
+        }
+    } else {
         print_review(&review);
-    } else if !yes && !std::io::stdin().is_terminal() {
-        pjson(&json!({ "review": review }));
     }
     require_confirm(
         yes,
+        format,
+        "confirmation required with --format json; pass --yes",
         "confirmation required without a terminal; pass --yes",
         "Resume automatic mitigations? [y/N]: ",
         "resume canceled; automation stays paused",
@@ -301,27 +426,29 @@ async fn cmd_resume(
     // Re-read review right before POST: check it is still the same pause (state and revision).
     let fresh = fetch_review(client).await?;
     if fresh["state"] == "active" {
-        emit_active(&review, Some(&fresh), is_json);
+        emit_already_active(&review, Some(&fresh), format);
         return Ok(());
     }
     if fresh["state"] != "paused" || fresh["revision"] != review["revision"] {
         if is_json {
-            pjson(&json!({ "review": review, "updated_review": fresh }));
+            print_json(&json!({ "review": review, "updated_review": fresh }));
         }
-        let (st, r1, r2) = (
-            fld(&fresh, "state"),
-            &review["revision"],
-            &fresh["revision"],
-        );
-        let m = format!(
-            "automation pause changed before resume (state={st}, revision {r1} -> {r2}); review again"
-        );
-        return Err(CliError::failure(m));
+        return Err(CliError::failure(format!(
+            "automation pause changed before resume (state={}, revision {} -> {}); review again",
+            text_field(&fresh, "state"),
+            review["revision"],
+            fresh["revision"]
+        )));
     }
-    let (h, u, a, e, d) = counts(&fresh);
-    if (h, u, a, e, d) != counts(&review) {
+    let updated = review_counts(&fresh);
+    if updated != review_counts(&review) {
         let line = format!(
-            "Updated since review: {h} held events, {u} unprotected attacks, {a} active ({e} expiring soon, {d} deferred unbans)."
+            "Updated since review: {} held events, {} unprotected attacks, {} active ({} expiring soon, {} deferred unbans).",
+            updated.paused_events,
+            updated.unprotected_attacks,
+            updated.active_mitigations,
+            updated.expiring_soon,
+            updated.deferred_unbans,
         );
         if is_json {
             let _ = diagnostic(&line);
@@ -330,45 +457,70 @@ async fn cmd_resume(
         }
     }
 
-    let body = reason.map_or_else(|| json!({}), |r| json!({ "reason": r }));
-    let res = send_mutation(client, "/v1/automation/resume", &body, "resume", "active").await?;
+    let body = reason.map_or_else(|| json!({}), |text| json!({ "reason": text }));
+    let result = send_mutation(client, "/v1/automation/resume", &body, "resume", "active").await?;
     if is_json {
-        pjson(&json!({ "review": fresh, "result": res }));
+        print_json(&json!({ "review": fresh, "result": result }));
     } else {
-        let v = if res["changed"] == true {
+        let verb = if result["changed"] == true {
             "resumed"
         } else {
             "was already active"
         };
-        println_redacted(&format!("Automation {v}{}.", rev(&res)));
+        println_redacted(&format!("Automation {verb}{}.", revision_suffix(&result)));
     }
     Ok(())
 }
 
 pub(super) async fn run(
     client: &Client,
-    cmd: AutomationCommands,
-    fmt: OutputFormat,
+    command: AutomationCommands,
+    format: OutputFormat,
 ) -> Result<(), CliError> {
-    match cmd {
-        AutomationCommands::Status => {
-            let raw = get_json(client, "/v1/automation", "read status", Some(fmt)).await?;
-            let st = raw["state"].as_str().unwrap_or("unknown");
-            if !matches!(st, "active" | "paused") {
-                let s = human_text(st);
-                return Err(CliError::failure(format!(
-                    "automation state is unknown ({s})"
-                )));
-            }
-            if matches!(fmt, OutputFormat::Json) {
-                pjson(&raw);
-            } else {
-                println_redacted(&format!("Automation: {}{}", fld(&raw, "state"), rev(&raw)));
-                print_meta(&raw, false);
-            }
-            Ok(())
-        }
-        AutomationCommands::Pause { reason } => cmd_pause(client, reason, fmt).await,
-        AutomationCommands::Resume { reason, yes } => cmd_resume(client, reason, yes, fmt).await,
+    match command {
+        AutomationCommands::Status => cmd_status(client, format).await,
+        AutomationCommands::Pause { reason } => cmd_pause(client, reason, format).await,
+        AutomationCommands::Resume { reason, yes } => cmd_resume(client, reason, yes, format).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_output_never_prompts_even_on_a_terminal() {
+        assert_eq!(
+            confirmation_action(false, OutputFormat::Json, true),
+            ConfirmAction::RefuseJson
+        );
+        assert_eq!(
+            confirmation_action(false, OutputFormat::Json, false),
+            ConfirmAction::RefuseJson
+        );
+        assert_eq!(
+            confirmation_action(true, OutputFormat::Json, true),
+            ConfirmAction::Proceed
+        );
+        assert_eq!(
+            confirmation_action(true, OutputFormat::Json, false),
+            ConfirmAction::Proceed
+        );
+        assert_eq!(
+            confirmation_action(false, OutputFormat::Table, true),
+            ConfirmAction::Prompt
+        );
+        assert_eq!(
+            confirmation_action(false, OutputFormat::Table, false),
+            ConfirmAction::RefuseNonTty
+        );
+        assert_eq!(
+            confirmation_action(true, OutputFormat::Table, true),
+            ConfirmAction::Proceed
+        );
+        assert_eq!(
+            confirmation_action(true, OutputFormat::Table, false),
+            ConfirmAction::Proceed
+        );
     }
 }
