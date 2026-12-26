@@ -155,7 +155,8 @@ the copy is complete, and the old version's check passes.** The confirmation say
 **Proof of ready.** The controller opens its port and loads its certificate, then writes its
 version and the time into one row for its lease owner, and only then starts its background
 tasks and answers requests. Only lease renewal runs earlier. A standby writes the row when
-it takes the fence. If the write fails, the controller exits. The row counts if it differs
+it takes the fence. If the write fails, a starting controller exits and a standby stays in
+standby and tries again. The row counts if it differs
 from the one in the copy. If the table is missing at the old schema, the new version was
 never ready. If it is missing at a newer schema or cannot be read, the command does not go
 back. Before this row, a controller writes only what the old version also writes from the
