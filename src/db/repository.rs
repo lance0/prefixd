@@ -4900,13 +4900,13 @@ impl RepositoryTrait for Repository {
         let mut row = Mitigation::from_row(row)?;
         // Use the same clock as creation, the speaker add and expiry. Sample after the lock.
         let now = change.clock.now();
-        // Each statement sees withdrawals and safelist entries committed during a wait.
+        // Each call sees withdrawals, safelist entries and an end that passed during a wait.
         let check = async |tx: &mut PgConnection| -> Result<()> {
             let (pending, safelisted): (bool, bool) = sqlx::query_as(
                 "SELECT EXISTS (SELECT FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL),
                     EXISTS (SELECT FROM safelist WHERE $2::inet && prefix::inet)",
             ).bind(id).bind(&expected.victim_ip).fetch_one(tx).await?;
-            if pending || now >= expected.expires_at {
+            if pending || change.clock.now() >= expected.expires_at {
                 return Err(upstream_conflict());
             }
             if safelisted {
@@ -4953,7 +4953,7 @@ impl RepositoryTrait for Repository {
             Vec::new()
         };
         check(&mut tx).await?;
-        if now >= saved.expires_at {
+        if change.clock.now() >= saved.expires_at {
             return Err(upstream_conflict());
         }
         guard.enter_commit(active, change.deadline)?;

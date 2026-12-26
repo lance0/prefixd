@@ -534,6 +534,30 @@ async fn simulations_unleased_and_expired_rows_cannot_change(db: Db) {
     }
 }
 
+/// The end passes while the audit row waits, after the eligibility checks.
+async fn an_end_that_passes_while_saving_is_not_extended(db: Db) {
+    let Db::Postgres(pool) = &db else {
+        return; // The in-memory store saves without waiting.
+    };
+    let w = leased(&db, |_| {});
+    let row = local(&w).await;
+    let (adds, audited) = (w.speaker.all_adds(), audits(&w).await.len());
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE audit_log IN SHARE MODE")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let future = change(&w, &row, body(&row, &["transit-a"], Some(600)), 409);
+    while_waiting(pool, "%INSERT INTO audit_log%", future, async {
+        w.clock.set(row.expires_at);
+        tx.commit().await.unwrap();
+    })
+    .await;
+    assert_eq!(only(&w).await, row);
+    assert_eq!(w.speaker.all_adds(), adds);
+    assert_eq!(audits(&w).await.len(), audited);
+}
+
 async fn one_warning_per_end_not_per_version(db: Db) {
     let w = leased(&db, |_| {});
     let row = local(&w).await;
@@ -562,5 +586,6 @@ super::crossings::stores!(
     detectors_wait_for_the_first_provider,
     guardrails_cover_existing_and_new_providers,
     simulations_unleased_and_expired_rows_cannot_change,
+    an_end_that_passes_while_saving_is_not_extended,
     one_warning_per_end_not_per_version
 );
