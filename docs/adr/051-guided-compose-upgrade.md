@@ -66,8 +66,10 @@ new file and a rename. Everything else must fit the new images as it is:
   file, another database address or a published PostgreSQL port is refused.
 - **Images.** Environment, volumes, entrypoint, command and user must be equal in the old
   and new image, for controller and dashboard. A difference is refused.
-- **Configuration.** The new and the old `--check` pass on the files. Their digests are
-  kept; a change before the end stops the upgrade or the way back.
+- **Configuration.** The new and the old `--check` pass on the files. The new one runs in the
+  new controller image, without a network and with the environment and the mounts, read-only,
+  of the running controller. No copy of the files is made. Their digests are kept; a change
+  before the end stops the upgrade or the way back.
 - **Owner.** The lease owner that the running controller reports must equal the one from the
   files and the database.
 - **Database.** Settings, rights, comment, connection limit or another owner on the database
@@ -79,7 +81,9 @@ new file and a rename. Everything else must fit the new images as it is:
   the dump comes on top.
 - **Routes.** Refused are a pending withdrawal, an enforced scrubber diversion that has not
   ended (it cannot be held), an unknown lease with leased rules, and a speaker below the
-  minimum. These run again after the confirmation and after the stop.
+  minimum. Leased rules whose last own end is less than 65 seconds away are refused too: the
+  old version renews only up to that end, so they could end during its stop, before the hold
+  begins. These run again after the confirmation; all but the last also after the stop.
 
 **Rehearsal.** A dump goes to a private folder and is restored into a scratch database. The
 command copies that database the way it will later copy the real one, and the new version
@@ -119,8 +123,9 @@ latest time. Rules without a lease stay until a controller withdraws them.
 
 - **The speaker says what is true.** The command prints only an end time that it has just
   read from the speaker. A missing answer is an error, not "no rules".
-- The command never shortens a lease, never renews for less than 5 seconds (the rustbgpd
-  minimum) and never while a withdrawal is pending.
+- The command never shortens a lease, never renews for less than 5 or more than 3,600
+  seconds (the rustbgpd limits) and never while a withdrawal is pending. If the latest time
+  is further away, a later renewal covers the rest.
 - **A controller that is not ready yet never shortens the lease it adopts.** It renews only
   when less than its own `lease_seconds` is left. So a new version that dies or hangs does
   not cut the hold. When it is ready, it renews to its own `lease_seconds`. From then on,
@@ -131,9 +136,14 @@ latest time. Rules without a lease stay until a controller withdraws them.
 
 **One helper, one fence.** A helper container from the new image is created before the stop
 and waits for the controller fence. It gets it when the old process is gone, renews at once,
-and makes the copy in the same session. Until it leaves, it reads the lease every 2 seconds
-and renews if it got shorter, because a last renewal of the old process can arrive late. It
-leaves when `.env` is written and the new version may start, or when the command dies.
+and makes the copy in the same session. When `.env` is written and the new version may
+start, or when the command dies, it closes that session and with it the fence.
+
+It keeps watching the lease: every 2 seconds it reads it and renews if it got shorter,
+because a last renewal of the old process can arrive late, also during the migration or the
+way back. This ends when a version is ready, or at the latest time. Before that no
+controller answers requests, so no new withdrawal can appear. If a version becomes ready
+between two reads, the helper can lengthen its lease once more, never past the latest time.
 
 ### 4. The database copy
 
@@ -157,9 +167,10 @@ version and the time into one row for its lease owner, and only then starts its 
 tasks and answers requests. Only lease renewal runs earlier. A standby writes the row when
 it takes the fence. If the write fails, a starting controller exits and a standby stays in
 standby and tries again. The row counts if it differs
-from the one in the copy. If the table is missing at the old schema, the new version was
-never ready. If it is missing at a newer schema or cannot be read, the command does not go
-back. Before this row, a controller writes only what the old version also writes from the
+from the one in the copy. Migrations commit one by one, so a failed one can leave a schema
+between both versions. If the table is missing and the migration that creates it is not
+recorded, the new version was never ready. If that migration is recorded and the table is
+missing, or either cannot be read, the command does not go back. Before this row, a controller writes only what the old version also writes from the
 same files at its next start: configured safelist entries, the end of open attacks they
 cover, the speaker target, and missing origin labels with their audit entry. This is the
 only loss, and the reason why no list of "work" is needed.
@@ -192,7 +203,8 @@ as a dead disk, also leads to the swap, and then the old version fails too.
 ### 6. Confirmation, state and reruns
 
 The operator types the version again. Automation passes `--confirm 0.32.0`; it is refused if
-rules are active or a `before` point exists. `--plan` stops before the downloads.
+rules are active or a `before` point exists. `--plan` downloads only the new controller
+image, for the configuration check, and stops before the rehearsal.
 
 One file, `.prefixd/update.json` (mode 0600, no secrets), holds both versions, the image
 digests, the configuration digests, the backup folder, the latest time and "the copy is
