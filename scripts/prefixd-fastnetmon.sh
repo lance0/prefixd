@@ -384,23 +384,33 @@ total_rates() {
 # - Other TCP: its shares of the packets and of the bits must add up to a
 #   whole, or a flood of large packets hides behind small ACKs.
 # Mbit/s are truncated, so round the three protocols up.
-misses_most_traffic() {
-    awk -v protocol="$1" '
+classify_traffic() {
+    awk -v protocol="$1" -v vector="$VECTOR" -v direction="$DIRECTION" '
         /^attack traffic dump|^flow dump/ { exit }
         /^total incoming pps: [0-9]+ / { total_pps = $4 }
         /^total incoming traffic: [0-9]+ / { total_mbps = $4 }
         /^incoming (tcp|udp|icmp) pps: [0-9]+ / { pps[$2] = $4 }
         /^incoming (tcp|udp|icmp) traffic: [0-9]+ / { mbps[$2] = $4 + 1 }
-        /^incoming syn tcp pps: [0-9]+ / { syn = $5 }
-        END {
-            if (!(protocol in pps) || total_pps + 0 == 0) exit 1
-            if (pps[protocol] * 2 < total_pps) exit 0
-            if (total_mbps + 0 == 0) exit 1
+        /^incoming syn tcp pps: [0-9]+ / { syn = $5; have_syn = 1 }
+        function misses_most_traffic() {
+            if (!(protocol in pps) || total_pps + 0 == 0) return 0
+            if (protocol == "tcp" && syn * 2 >= total_pps) return 0
+            if (pps[protocol] * 2 < total_pps) return 1
+            if (total_mbps + 0 == 0) return 0
             if (protocol == "udp" && "tcp" in mbps && "udp" in mbps && "icmp" in mbps)
-                exit !((total_mbps - mbps["tcp"] - mbps["udp"] - mbps["icmp"]) * 2 > total_mbps)
-            if (protocol == "tcp" && "tcp" in mbps && syn * 2 < total_pps)
-                exit !(pps["tcp"] / total_pps + mbps["tcp"] / total_mbps < 1)
-            exit 1
+                return (total_mbps - mbps["tcp"] - mbps["udp"] - mbps["icmp"]) * 2 > total_mbps
+            if (protocol == "tcp" && "tcp" in mbps)
+                return pps["tcp"] / total_pps + mbps["tcp"] / total_mbps < 1
+            return 0
+        }
+        END {
+            # As in the native endpoint, classify before testing traffic share.
+            # Keep the token fallback for dumps without both packet counters.
+            if (protocol == "tcp" && have_syn && pps["tcp"] > 0) {
+                dominant = syn * 5 > pps["tcp"] * 3 && syn > pps["udp"] && syn > pps["icmp"]
+                vector = dominant ? "syn_flood" : "ack_flood"
+            }
+            print (direction != "outgoing" && misses_most_traffic()) ? "unknown" : vector
         }' <<< "$RAW_LOWER"
 }
 
@@ -457,15 +467,12 @@ if [[ "$API_ACTION" == "ban" ]]; then
 
     # Attack protocol compares only TCP, UDP and ICMP with each other, so check
     # the winner against all incoming traffic.
-    if [[ "$DIRECTION" != outgoing ]]; then
-        case "$VECTOR" in
-            syn_flood|ack_flood) PROTOCOL=tcp ;;
-            *) PROTOCOL=${VECTOR%_flood} ;;
-        esac
-        if misses_most_traffic "$PROTOCOL"; then
-            VECTOR="unknown"
-        fi
-    fi
+    case "$VECTOR" in
+        syn_flood|ack_flood) PROTOCOL=tcp ;;
+        unknown) PROTOCOL=$ATTACK_PROTOCOL ;;
+        *) PROTOCOL=${VECTOR%_flood} ;;
+    esac
+    VECTOR=$(classify_traffic "$PROTOCOL")
 
     # Reflector source ports (ADR 028). FastNetMon writes one line per sampled
     # packet between "Attack traffic dump" and "Flow dump", such as
