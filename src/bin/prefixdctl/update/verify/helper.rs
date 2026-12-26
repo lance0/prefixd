@@ -555,60 +555,62 @@ async fn hold_and_copy(
     lines: &mut Lines,
 ) -> Result<()> {
     let key = prefixd::fence::fence_lock_key(plan.owner);
-    let (mut session, required, pid, backend_start, probe) = before_input(lines, async {
-        // A killed client cannot cancel pg_advisory_lock. Without server-side
-        // disconnect checks the waiter survives until the old controller stops,
-        // blocking admission of the next upgrade while that controller runs.
-        let fence = options.clone().options([
-            ("client_connection_check_interval", "250ms"),
-            ("statement_timeout", "80s"),
-        ]);
-        let mut session = timeout(lease::READ, PgConnection::connect_with(&fence))
-            .await
-            .map_err(|_| DB)?
-            .map_err(copy::connection_error)?;
-        // Authenticate before the host stops the old controller, not between
-        // the first renewal and the first watch sample.
-        let probe = timeout(
-            lease::READ,
-            PgConnection::connect_with(&options.clone().database("postgres")),
-        )
-        .await
-        .map_err(|_| LOST_FENCE)?
-        .map_err(|_| LOST_FENCE)?;
-        emit("waiting")?;
-        timeout(
-            Duration::from_secs(80),
-            sqlx::query("SELECT pg_advisory_lock($1)")
-                .bind(key)
-                .execute(&mut session),
-        )
-        .await
-        .map_err(|_| "controller fence still held")?
-        .map_err(copy::connection_error)?;
-        emit("fenced")?;
-        timeout(lease::READ, async {
-            let required = copy::needed(
-                inspect(&mut session, plan.owner, plan.pop, plan.leased, true).await?,
-            )?;
-            if let Some(k) = keeper {
-                k.first(limit, ping(&mut session)).await?;
-            } else {
-                check_unleased(speaker, plan.owner).await?;
-            }
-            let (pid, backend_start): (i32, i64) = sqlx::query_as(
-                "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint
-                 FROM pg_catalog.pg_stat_activity WHERE pid = pg_backend_pid()",
+    let (mut session, required, pid, backend_start, probe, stop_until) =
+        before_input(lines, async {
+            // A killed client cannot cancel pg_advisory_lock. Without server-side
+            // disconnect checks the waiter survives until the old controller stops,
+            // blocking admission of the next upgrade while that controller runs.
+            let fence = options.clone().options([
+                ("client_connection_check_interval", "250ms"),
+                ("statement_timeout", "80s"),
+            ]);
+            let mut session = timeout(lease::READ, PgConnection::connect_with(&fence))
+                .await
+                .map_err(|_| DB)?
+                .map_err(copy::connection_error)?;
+            // Authenticate before the host stops the old controller, not between
+            // the first renewal and the first watch sample.
+            let probe = timeout(
+                lease::READ,
+                PgConnection::connect_with(&options.clone().database("postgres")),
             )
-            .fetch_one(&mut session)
             .await
+            .map_err(|_| LOST_FENCE)?
             .map_err(|_| LOST_FENCE)?;
-            Ok((session, required, pid, backend_start, probe))
+            let stop_until = Instant::now() + super::runtime::STOP_LIMIT;
+            emit("waiting")?;
+            timeout(
+                Duration::from_secs(80),
+                sqlx::query("SELECT pg_advisory_lock($1)")
+                    .bind(key)
+                    .execute(&mut session),
+            )
+            .await
+            .map_err(|_| "controller fence still held")?
+            .map_err(copy::connection_error)?;
+            emit("fenced")?;
+            timeout(lease::READ, async {
+                let required = copy::needed(
+                    inspect(&mut session, plan.owner, plan.pop, plan.leased, true).await?,
+                )?;
+                if let Some(k) = keeper {
+                    k.first(limit, ping(&mut session)).await?;
+                } else {
+                    check_unleased(speaker, plan.owner).await?;
+                }
+                let (pid, backend_start): (i32, i64) = sqlx::query_as(
+                    "SELECT pid, (extract(epoch FROM backend_start) * 1000000)::bigint
+                 FROM pg_catalog.pg_stat_activity WHERE pid = pg_backend_pid()",
+                )
+                .fetch_one(&mut session)
+                .await
+                .map_err(|_| LOST_FENCE)?;
+                Ok((session, required, pid, backend_start, probe, stop_until))
+            })
+            .await
+            .map_err(|_| "lease unavailable: handover timed out")?
         })
-        .await
-        .map_err(|_| "lease unavailable: handover timed out")?
-    })
-    .await?;
+        .await?;
     let fence = Fence {
         key,
         pid,
@@ -630,7 +632,15 @@ async fn hold_and_copy(
     // Suspend dispatch during unlock. Keep in-flight read/repair history
     // across the handoff, rather than starting a second independent watcher.
     let (release, watching) = {
-        let exchange = copy_and_wait(&mut session, &fence.options, plan, required, limit, lines);
+        let exchange = copy_and_wait(
+            &mut session,
+            &fence.options,
+            plan,
+            required,
+            limit,
+            lines,
+            stop_until,
+        );
         tokio::pin!(exchange);
         tokio::select! {
             biased;
@@ -718,11 +728,12 @@ fn copy_sql(target: &str, source: &str) -> String {
     )
 }
 
-async fn space(lines: &mut mpsc::Receiver<String>, required: u64) -> Result<u64> {
+async fn space(lines: &mut Lines, required: u64, not_before: Instant) -> Result<u64> {
     emit(format_args!("space {required}"))?;
-    let line = timeout(lease::READ, lines.recv())
+    let until = not_before.max(Instant::now()) + lease::READ;
+    let line = tokio::time::timeout_at(until, lines.recv())
         .await
-        .map_err(|_| INPUT)?
+        .map_err(|_| "database space reply timed out")?
         .ok_or(INPUT)?;
     line.strip_prefix("space ")
         .ok_or(INPUT)?
@@ -754,8 +765,10 @@ async fn copy_and_wait(
     required: u64,
     limit: Deadline,
     lines: &mut Lines,
+    stop_until: Instant,
 ) -> Result<bool> {
-    let free = wait_with_ping(session, space(lines, required)).await??;
+    // The fence can pass before `compose stop` returns to the host.
+    let free = wait_with_ping(session, space(lines, required, stop_until)).await??;
     before_input(lines, async {
         let (attempt, copy_time) = timeout(lease::READ, async {
             // A writer outside the controller fence could have disconnected
@@ -794,6 +807,26 @@ async fn copy_and_wait(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn space_reply_accounts_for_the_outstanding_stop_only_once() {
+        let (tx, mut lines) = mpsc::channel(1);
+        let stop_until = Instant::now() + Duration::from_secs(8);
+        let reply = async {
+            tokio::time::sleep_until(stop_until).await;
+            tx.send("space 4200".into()).await.unwrap();
+        };
+        let (free, ()) = tokio::join!(space(&mut lines, 1000, stop_until), reply);
+        assert_eq!(free, Ok(4200));
+        assert_eq!(
+            space(&mut lines, 1000, stop_until).await,
+            Err("database space reply timed out")
+        );
+        assert_eq!(stop_until.elapsed(), lease::READ);
+        drop(tx);
+        assert_eq!(space(&mut lines, 1000, stop_until).await, Err(INPUT));
+        assert_eq!(stop_until.elapsed(), lease::READ);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn copied_release_is_bounded_with_leases_too() {

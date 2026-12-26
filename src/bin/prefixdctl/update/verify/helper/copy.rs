@@ -197,7 +197,7 @@ impl Attempt {
             _ => reason,
         };
         if matches!(reason, DISK | RECOVERING) {
-            match super::space(lines, self.needed).await {
+            match super::space(lines, self.needed, tokio::time::Instant::now()).await {
                 Ok(free) => eprintln!("{}", space_advice(free, self.needed)),
                 Err(_) => eprintln!(
                     "before copy: {} bytes free, {} bytes needed; check free space before retrying",

@@ -143,6 +143,12 @@ Slow Docker calls, a database restart or a slow return can exhaust the hold befo
 a controller is ready. Without leased rules there is no latest time. Rules without
 a lease stay until a controller withdraws them.
 
+The database fence can pass to the helper before Compose returns from stopping
+the controller. The first free-space request allows the unspent part of that
+same stop timeout before its five-second reply window. The helper keeps checking
+the fence and lease during that wait. Neither the copy nor the hold gets a new
+deadline, and a closed input cancels the wait.
+
 - **The speaker says what is true.** The command prints only an end time that it has just
   read from the speaker. A missing answer is an error, not "no rules".
 - With leased rules, `lease_seconds` must be 20 through 3,360. Adding the 240-second

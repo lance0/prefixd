@@ -2,7 +2,6 @@
 
 import re
 import shutil
-import socket
 import sys
 from functools import partial
 
@@ -45,17 +44,20 @@ def copy_fault(h, ctx, major, *, fault):
 
 def direct_resume(h, ctx, major, *, row, command):
     with h.Stack(ctx, major, f"direct-{command}") as stack:
+        # A one-off `compose run` survives down. Use a regular service and
+        # let Docker allocate a private port, then reuse it during recovery.
+        override = stack.logs / "private-ingress.yaml"
+        override.write_text('services:\n  nginx:\n    ports: !override ["127.0.0.1::80"]\n')
+        stack.compose(
+            "-f", "docker-compose.yml", "-f", str(override), "up", "-d", "--no-deps", "nginx"
+        )
+        port = stack.service_container("nginx")["NetworkSettings"]["Ports"]["80/tcp"][0]["HostPort"]
+        stack.ingress = f"http://127.0.0.1:{port}"
         seed = stack.seed()
         before = h.base_before(stack, seed)
         h.kill_at_row(stack, row)
         h.require(stack.compose_down().returncode == 0, "compose down failed")
         h.require(not stack.containers(), "down did not remove the project containers")
-        # Only change the published port. The real `up nginx` must come from
-        # prefixdctl, not the fixture. Never bind the host's public port 80.
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        override = stack.logs / "private-ingress.yaml"
         override.write_text(f'services:\n  nginx:\n    ports: !override ["127.0.0.1:{port}:80"]\n')
         wrapper = stack.logs / "docker"
         wrapper.write_text(f"""#!{sys.executable}
@@ -68,7 +70,7 @@ if "compose" in args and "up" in args and "nginx" in args:
 os.execv(real, [real, *args])
 """)
         wrapper.chmod(0o700)
-        api = f"http://127.0.0.1:{port}"
+        api = stack.ingress
         run = h.ApplyRun(
             stack, [], command=command, barrier="support", api_override=api, path_prefix=stack.logs
         )

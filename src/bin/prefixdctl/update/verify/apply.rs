@@ -548,8 +548,8 @@ impl Attempt {
             let HoldEvent::Space { required } = event else {
                 return Err(UNKNOWN);
             };
-            // The helper waits five seconds for a space reply. A slow Docker
-            // exec before dispatch must not turn into an ambiguous copy.
+            // Leave a second of the helper's reply window after Compose stop.
+            // A slow Docker exec must not turn into an ambiguous copy.
             let free = timeout(Duration::from_secs(4), bridge::container_free(pg, dir))
                 .await
                 .map_err(|_| "Docker timed out measuring database space.")?

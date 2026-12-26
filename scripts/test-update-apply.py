@@ -802,7 +802,7 @@ class Stack:
         # A new container can have a different address during a single
         # invocation. Use the shipped proxy as the stable operator endpoint.
         if self.case == "happy" or self.case.startswith(
-            ("kill-", "up-", "env-", "reboot-", "direct-")
+            ("kill-", "up-", "env-", "reboot-", "copy-")
         ):
             self.compose("run", "-d", "--no-deps", "nginx", timeout=60)
             if self.case == "happy":
@@ -2588,7 +2588,12 @@ args = sys.argv[1:]
 joined = " ".join(args)
 delay = 0.0
 if "compose" in args and "stop" in args:
-    delay += 10.0
+    # Delay both dispatch and the reply. The helper already has the fence
+    # during the second delay, but the host cannot run df yet.
+    time.sleep(10)
+    status = subprocess.call([REAL] + args)
+    time.sleep(8)
+    sys.exit(status)
 if args[:1] == ["inspect"] or " inspect " in f" {{joined}} ":
     delay += 0.4
 if delay:

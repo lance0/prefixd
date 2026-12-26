@@ -53,7 +53,7 @@ def _helper_dies_before_finish(h, ctx, major):
         ctx.lab.wait_reached("starting", timeout=180)
         listing = h.docker(
             "ps",
-            "-aq",
+            "-a",
             "--no-trunc",
             "--filter",
             f"label=prefixd.upgrade.project={stack.project_name}",
