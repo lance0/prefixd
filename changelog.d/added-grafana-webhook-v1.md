@@ -1,6 +1,10 @@
 ### Added
 
-- `POST /v1/signals/alertmanager` now accepts Grafana Alerting's version `"1"`
-  webhook contact point in addition to Alertmanager v4 (`"4"`). See the
-  [Grafana Alerting webhook guide](../docs/how-to/detectors/grafana.md) and
-  [API reference](../docs/reference/api.md#alertmanager-webhook).
+- **Direct Grafana Alerting webhook support.** `POST /v1/signals/alertmanager`
+  now accepts Grafana Alerting version `"1"` webhooks alongside Alertmanager v4
+  (`"4"`). Resolved v1 alerts close earlier open firings of the same fingerprint
+  at or before `endsAt` (bounded by `startsAt` and now); Grafana
+  `DatasourceNoData`/`DatasourceError` alerts and outage or rule-edit state
+  reasons are ignored with HTTP `200` and `validation_failed`
+  ([guide](../docs/how-to/detectors/grafana.md),
+  [API](../docs/reference/api.md#alertmanager-webhook)).

@@ -1,5 +1,39 @@
 # Upgrade Guide
 
+## Database migrations 040 to 046
+
+Upgrading from 0.31.1 applies migrations 040 through 046 in one start, moving the
+database from schema 39 to schema 46. The upgrade is one-way: older binaries refuse
+schema 46, and prefixd refuses to start on PostgreSQL older than 16 before touching
+the database (16 and 18 are tested; see [PostgreSQL 16 minimum](#postgresql-16-minimum)).
+
+Stop every controller sharing the database, take and verify a backup at schema 39,
+and upgrade all controllers together with the dashboard following the
+[v0.31.1 → 0.32.0 path](#v0311--0320). Lock impact across the seven migrations:
+
+- [Migration 040](#unban-hold-and-migration-040): brief `ACCESS EXCLUSIVE` catalog
+  rename on `mitigations`; reads and rewrites no rows.
+- [Migration 041](#separate-detector-incidents-and-migration-041): `ACCESS EXCLUSIVE`
+  on `operations_incidents` (30 days of resolved rows) for column, row, constraint,
+  and index updates.
+- [Migrations 042 and 044](#attacks-sent-by-customers-and-migration-042): `ACCESS
+  EXCLUSIVE` on `events` for full table reads and index builds (0.1 to 10 seconds for
+  042 and under 1 second for 044 on 1 million events in tests).
+- [Migration 043](#address-lookups-and-migration-043): replaces `prefixd_victim_inet`
+  with no table locks and keeps existing indexes.
+- [Migration 045](#transit-providers-and-migration-045): `ACCESS EXCLUSIVE` on
+  `mitigations` and `observed_rules` for constraint checks; rewrites no rows.
+- [Migration 046](#ready-record-and-migration-046): creates `controller_ready` and
+  locks no existing table.
+
+## Dashboard CSV exports
+
+Every dashboard CSV export now quotes every cell and prefixes formula-like values
+with an apostrophe so spreadsheets keep them as text. This covers cells starting with
+`=`, `+`, `-`, `@`, a tab, a line break, or full-width `＝`, `＋`, `－`, or `＠`, as
+well as formulas after a semicolon or line break. Update any script that splits
+downloaded CSV lines on commas instead of using a CSV parser.
+
 ## Ready record and migration 046
 
 Migration 046 adds the table `controller_ready`, with one row for each lease owner:
@@ -58,7 +92,8 @@ for single addresses.
 ## Changed answers when creating mitigations by hand
 
 Two answers of `POST /v1/mitigations` change. The first one also applies to
-`POST /v1/vpn/mitigations` and `POST /v1/vpn/source-rules`.
+`POST /v1/vpn/mitigations`, `POST /v1/vpn/source-rules` and
+`POST /v1/mitigations/{id}/upstreams`.
 
 - When the reply to the database COMMIT is lost, the answer is now `503` with code
   `creation_unknown`. It was `500` with code `internal_error`. The mitigation may
@@ -5566,6 +5601,7 @@ prefixdctl migrations
 - [Unban hold and migration 040](#unban-hold-and-migration-040): with a hold set, do not store `unban_hold_until` as a fixed deadline; update SQL that reads the old column.
 - [Attacks sent by customers and migration 042](#attacks-sent-by-customers-and-migration-042): replace copied cleanup SQL (sent attacks kept 90 days) and review `event.outgoing_only` filters and custom vacuum settings.
 - [Separate detector incidents and migration 041](#separate-detector-incidents-and-migration-041): update health and webhook clients, and match both incident log messages.
+- [Dashboard CSV exports](#dashboard-csv-exports): update any script that splits dashboard CSV exports on commas instead of using a CSV parser.
 - [Transit providers and migration 045](#transit-providers-and-migration-045): only with provider blackholes, add `blackhole.upstreams` and check it.
 - [FastNetMon SYN and ACK floods in the notify script](#fastnetmon-syn-and-ack-floods-in-the-notify-script): only with `prefixd-fastnetmon.sh`, replace installed copies after the upgrade and check the `ack_flood` playbook.
 - [Move rustbgpd to 0.90.2](#move-rustbgpd-to-0902): read before the separate speaker update.

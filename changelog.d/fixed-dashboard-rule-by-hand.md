@@ -1,6 +1,5 @@
 ### Fixed
 
-- Overview and Live show the rule of an attack when that rule was added by
-  hand. An attack that extended a manual blackhole read "Its rule has ended"
-  and was counted twice, once as an attack without a rule, although the rule
-  was still active.
+- Overview and Live now show manual rules covering an active attack instead of
+  reading "Its rule has ended" and double-counting an attack that extended a
+  manual blackhole as unprotected.
