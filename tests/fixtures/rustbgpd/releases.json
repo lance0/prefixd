@@ -3,8 +3,8 @@
     "image": "ghcr.io/lance0/rustbgpd:0.88.0@sha256:2b89d0e71678d4d951f3aeca89b5de1ade7b6eba7b631a6d257dcf8121376231",
     "source_commit": "f9bff90b9d94d5badf54d93fa3fd668514d0f7f9"
   },
-  "0.90.2": {
-    "image": "ghcr.io/lance0/rustbgpd:0.90.2@sha256:e0eb1e0639eea17dd4e17e3350a724b078d41a12d4c3bab6412f12e00d3f17f1",
-    "source_commit": "597c72b6b07248cc542c76ccf0d48bcccd462808"
+  "0.90.3": {
+    "image": "ghcr.io/lance0/rustbgpd:0.90.3@sha256:afb60700cb4b387ea9207658570bc4879743f8376d6d88813420a138cc37147a",
+    "source_commit": "20000ef62d0575487de2eb27a99e4c2b64141e26"
   }
 }

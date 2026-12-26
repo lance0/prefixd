@@ -241,7 +241,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: ["0.88.0", "0.90.2"]
+        version: ["0.88.0", "0.90.3"]
     env:
       PREFIXD_RUSTBGPD_TEST_VERSION: ${{ matrix.version }}
     steps:

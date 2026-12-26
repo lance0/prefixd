@@ -6,7 +6,7 @@ rustbgpd 0.88.0 supports both VPN families. Only configured or retained scopes
 enable VPN inventory reads: 13 for `ipv4` and 14 for `ipv6`. GoBGP refuses
 VPN requests before an RPC.
 
-The Compose stack ships rustbgpd 0.90.2, and the rustbgpd neighbor must also
+The Compose stack ships rustbgpd 0.90.3, and the rustbgpd neighbor must also
 list `l3vpn_ipv4_flowspec` and/or `l3vpn_ipv6_flowspec`; the shipped
 `configs/rustbgpd.toml` only enables the global families. A v0.24.0 controller
 has no VPN code and silently ignores `bgp.vpn_scopes`, so verify the controller
