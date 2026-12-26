@@ -71,6 +71,18 @@ describe("what is going on now", () => {
     expect(result.current.waiting.map(({ attack }) => attack.problem)).toEqual(["Waiting for a second detector."])
   })
 
+  it("keeps waiting a group with a rule at only one of its locations", async () => {
+    groups = [group("198.51.100.40", { primary_dimensions: { pops: ["ams1", "iad1"] } })]
+    mitigations = [...mitigations, rule("at-iad", "198.51.100.40", { pop: "iad1" })]
+    events = [
+      { ...report("198.51.100.40", "awaiting_corroboration"), event_id: "event-ams", pop: "ams1" },
+      { ...report("198.51.100.40", "mitigated"), event_id: "event-iad", ingested_at: at(-1) },
+    ]
+    const { result } = show()
+    await waitFor(() => expect(result.current.waiting.map(({ attack }) => attack.problem)).toEqual(["Waiting for a second detector at ams1."]))
+    expect(addressesInNeed(result.current)).toEqual({ addresses: ["198.51.100.40", "203.0.113.2"], isComplete: true })
+  })
+
   it("reads the latest reports only when an attack may have no rule", async () => {
     const { result } = show()
     await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["203.0.113.2"], isComplete: true }))
@@ -225,6 +237,16 @@ describe("what is going on now", () => {
     const { result } = show()
     await waitFor(() => expect(addressesInNeed(result.current)).toEqual({ addresses: ["198.51.100.40", "203.0.113.2"], isComplete: false }))
     expect(result.current.waiting).toHaveLength(2)
+  })
+
+  it.each([["iad1", false], ["ams1", true]])("confirms a location without a rule only by its own report: %s", async (pop, isConfirmed) => {
+    groups = [group("198.51.100.40", { primary_dimensions: { pops: ["ams1", "iad1"] } })]
+    mitigations = [...mitigations, rule("at-iad", "198.51.100.40", { pop: "iad1" })]
+    controller.route("GET", "/v1/events", ({ query }) => (query.has("outcome") || query.has("attack")
+      ? json({ events: [], count: 0, next_cursor: null, has_more: false })
+      : json({ events: [{ ...report("198.51.100.40", "awaiting_corroboration"), pop }], count: 1, next_cursor: null, has_more: true })))
+    const { result } = show()
+    await waitFor(() => expect(result.current).toMatchObject({ attacks: isConfirmed ? "known" : "unknown", waiting: [{ attack: { places: [{ pop: "ams1" }] }, isConfirmed }] }))
   })
 
   it("counts an address once in every spelling, and each rule that matches only a source", async () => {
