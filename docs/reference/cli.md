@@ -919,8 +919,8 @@ prefixdctl mitigations get <id>
 
 The next hop and communities are the route prefixd saved at admission, not
 evidence that a router enforces it. `-f json` output includes the same
-`blackhole` object as the API. The CLI cannot create a blackhole: creation
-requires the Admin role, and an operator token acts as Operator.
+`blackhole` object as the API. The CLI does not create blackholes. Use
+`POST /v1/mitigations` with an Admin token or session.
 
 ### Preview or Create Manual FlowSpec
 
@@ -979,15 +979,17 @@ prefixdctl -f json mitigations upstreams <id> --upstream transit-b \
   --expected-updated-at 2026-12-25T12:00:00.123456Z --reason "Transit link full"
 ```
 
-`--upstream` adds configured transit providers and may be repeated; it never
-replaces or removes the existing selection. Omit it to change only the end.
-`--ttl-seconds` is required to set the end of a local row or add its first
-provider, and optional when adding providers to a row that already has an end.
-When given, it sets the remaining lifetime subject to
-`min(blackhole.max_ttl_seconds, 3600)`; it is not required for a provider-only
-add. `--expected-updated-at` is required and must be the exact `updated_at` from
-`mitigations get`, including fractional
-seconds; do not build it from a rounded local time or browser date.
+Supply `--upstream`, `--ttl-seconds` or both. Repeat `--upstream` to add more
+providers. It never removes a provider. Omit it to change only the end.
+
+**Adding the first provider can shorten a long local blackhole.** It requires
+`--ttl-seconds`, which replaces the old end with the requested time from now,
+at most `min(blackhole.max_ttl_seconds, 3600)` seconds. No other change can
+shorten the rule. If the rule already has providers, adding another without
+`--ttl-seconds` leaves the end unchanged.
+
+Copy `--expected-updated-at` exactly from `updated_at` in `mitigations get`,
+including fractional seconds. Do not use a rounded local time or browser date.
 `--reason` is required and must contain text within 1,024 UTF-8 bytes.
 `--confirm-untested-provider` names an untested provider for the victim's
 address family and may be repeated; the controller requires exactly the
@@ -998,16 +1000,22 @@ Table output prints the mitigation ID, status, victim, action, `Updated:`,
 response body with `upstreams`, `updated_at` and any `announcement_outcome`.
 A `200` means the change was saved, or that an existing provider and unchanged
 end made a no-op. A `202` means the change was saved but the speaker add is not
-confirmed; the command still exits 0 and prints a warning on stderr containing
-`saved, add not confirmed`. Reconciliation retries the add. Neither answer
-proves router delivery.
+confirmed. The command exits 0 and warns on stderr. Prefixd retries the add
+automatically while the rule is live. If it was withdrawn or expired, the
+warning says so and prefixd does not add it again. Neither answer proves
+router delivery.
 
-Only a live enforced upstream blackhole can change. A stale
-`--expected-updated-at`, dry-run row, pending withdrawal, changed provider
-configuration, ownership or prefix loss returns `409`; an earlier end or an
-unacceptable TTL returns `422`; an unknown provider, duplicate name, bad reason
-or wrong confirmation list returns `400`. To remove a provider, withdraw the
-whole rule. Admin is required; an Operator token gets `403`.
+Only an Admin can change a live, enforced, leased blackhole, local or with
+providers. An Operator token gets `403`. To remove a provider, withdraw the
+whole rule.
+
+- `409` (exit 1): stale version, dry-run row, pending withdrawal, changed
+  customer, route or lease ownership conflict, or a selected provider removed
+  from configuration or given a different marker.
+- `422` (exit 6): victim no longer in inventory, provider prefix mismatch,
+  safelist overlap, invalid TTL or an earlier end outside the exception above.
+- `400` (exit 6): unknown provider, duplicate name, bad reason or wrong
+  confirmation list.
 
 ### Withdraw Mitigation
 

@@ -40,7 +40,7 @@ fn mitigation(updated_at: &str, outcome: Option<&str>) -> Value {
         "reason": "Transit link full",
         "created_at": "2026-12-25T11:50:00Z",
         "updated_at": updated_at,
-        "expires_at": "2026-12-25T12:15:00Z",
+        "expires_at": "2099-12-25T12:15:00Z",
         "scope_hash": "exact-saved-rule"
     });
     if let Some(outcome) = outcome {
@@ -142,7 +142,9 @@ async fn cli_upstreams_sends_request_and_warns_only_when_add_is_unconfirmed() {
             assert_eq!(code, Some(0), "{status} {format}: {stderr}");
             if warning {
                 assert!(
-                    stderr.contains("warning: saved, add not confirmed"),
+                    stderr.contains("saved")
+                        && stderr.contains("automatically")
+                        && !stderr.contains("before retrying"),
                     "{format}: {stderr}"
                 );
             } else {
@@ -161,7 +163,7 @@ async fn cli_upstreams_sends_request_and_warns_only_when_add_is_unconfirmed() {
                     "{stdout}"
                 );
                 assert!(
-                    stdout.contains("Expires:        2026-12-25T12:15:00Z"),
+                    stdout.contains("Expires:        2099-12-25T12:15:00Z"),
                     "{stdout}"
                 );
                 assert!(
@@ -173,13 +175,15 @@ async fn cli_upstreams_sends_request_and_warns_only_when_add_is_unconfirmed() {
                     "{stdout}"
                 );
                 assert!(!stdout.contains("unconfirmed"), "{stdout}");
+                assert!(!stdout.contains("Export:"), "{stdout}");
+                assert!(!stdout.contains("Withdrawal:"), "{stdout}");
             }
             server.abort();
             let _ = server.await;
         }
     }
 
-    // End-only change sends both arrays, and no ttl_seconds when not requested.
+    // End-only changes send both arrays empty.
     let (sent, mut requests) = tokio::sync::mpsc::unbounded_channel();
     let app = Router::new().route(
         &format!("/v1/mitigations/{ID}/upstreams"),
@@ -201,6 +205,8 @@ async fn cli_upstreams_sends_request_and_warns_only_when_add_is_unconfirmed() {
             "mitigations",
             "upstreams",
             ID,
+            "--ttl-seconds",
+            "900",
             "--expected-updated-at",
             EXPECTED,
             "--reason",
@@ -213,6 +219,7 @@ async fn cli_upstreams_sends_request_and_warns_only_when_add_is_unconfirmed() {
         body,
         json!({
             "upstreams": [],
+            "ttl_seconds": 900,
             "expected_updated_at": EXPECTED,
             "reason": "End later",
             "confirm_untested_providers": []
@@ -225,6 +232,76 @@ async fn cli_upstreams_sends_request_and_warns_only_when_add_is_unconfirmed() {
     assert!(json.get("announcement_outcome").is_none());
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn cli_upstreams_requires_a_change() {
+    let (code, _, stderr) = run(
+        "http://127.0.0.1:1",
+        "table",
+        &[
+            "mitigations",
+            "upstreams",
+            ID,
+            "--expected-updated-at",
+            EXPECTED,
+            "--reason",
+            "test",
+        ],
+    )
+    .await;
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("--upstream") && stderr.contains("--ttl-seconds"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cli_upstreams_warns_when_the_rule_ended_before_add() {
+    for reason in ["withdrawn", "expired"] {
+        let mut response = mitigation(UPDATED, Some("unconfirmed"));
+        if reason == "withdrawn" {
+            response["status"] = json!("withdrawn");
+        } else {
+            response["expires_at"] = json!("2000-01-01T00:00:00Z");
+        }
+        let app = Router::new().route(
+            &format!("/v1/mitigations/{ID}/upstreams"),
+            post(move || async move { (StatusCode::ACCEPTED, Json(response)) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (code, stdout, stderr) = run(
+            &api,
+            "json",
+            &[
+                "mitigations",
+                "upstreams",
+                ID,
+                "--upstream",
+                "transit-b",
+                "--expected-updated-at",
+                EXPECTED,
+                "--reason",
+                "Transit link full",
+            ],
+        )
+        .await;
+        server.abort();
+        assert_eq!(code, Some(0), "{stderr}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&stdout).unwrap()["mitigation_id"],
+            ID
+        );
+        assert!(
+            stderr.contains(reason)
+                && !stderr.contains("retry")
+                && !stderr.contains("automatically"),
+            "{stderr}"
+        );
+    }
 }
 
 #[tokio::test]

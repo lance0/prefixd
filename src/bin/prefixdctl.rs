@@ -415,13 +415,14 @@ enum MitigationCommands {
 }
 
 #[derive(clap::Args)]
+#[command(group = clap::ArgGroup::new("change").required(true).multiple(true))]
 struct UpstreamChangeArgs {
     /// Add a configured transit provider; repeat to add more than one
-    #[arg(long = "upstream", value_name = "NAME")]
+    #[arg(long = "upstream", value_name = "NAME", group = "change")]
     upstreams: Vec<String>,
 
     /// Requested remaining lifetime in seconds, subject to current policy
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    #[arg(long, group = "change", value_parser = clap::value_parser!(u32).range(1..))]
     ttl_seconds: Option<u32>,
 
     /// Detail updated_at last read with mitigations get
@@ -2879,14 +2880,16 @@ async fn cmd_manual_mitigation(
 }
 
 /// Human detail for one mitigation, shared by `get` and the live change answer.
-fn print_mitigation_detail(m: &MitigationResponse) {
+fn print_mitigation_detail(m: &MitigationResponse, detail: bool) {
     println!("Mitigation ID:  {}", m.mitigation_id);
     match live_intent_note(&m.status, m.origin_mode.as_deref()) {
         Some(note) => println!("Status:         {} ({note})", m.status),
         None => println!("Status:         {}", m.status),
     }
-    for line in m.export_evidence_lines() {
-        println!("{line}");
+    if detail || m.export_evidence.is_some() {
+        for line in m.export_evidence_lines() {
+            println!("{line}");
+        }
     }
     println!("Victim IP:      {}", m.destination_label());
     println!("Vector:         {}", m.vector);
@@ -2932,8 +2935,8 @@ fn print_mitigation_detail(m: &MitigationResponse) {
     }
     println!("Expires:        {}", m.expires_at);
     match &m.withdrawal_pending {
-        None => println!("Withdrawal:     state unknown"),
-        Some(None) => {}
+        None if detail => println!("Withdrawal:     state unknown"),
+        None | Some(None) => {}
         Some(Some(pending)) => {
             println!("Withdrawal:     pending since {}", pending.requested_at);
             match (&pending.actor, &pending.reason) {
@@ -2981,15 +2984,26 @@ async fn cmd_change_upstreams(
     }
     let value: serde_json::Value = response_json(resp).await?;
     if status == StatusCode::ACCEPTED || value["announcement_outcome"] == "unconfirmed" {
-        let _ =
-            diagnostic("warning: saved, add not confirmed; check the mitigation before retrying");
+        let warning = if value["status"] == "withdrawn" {
+            "warning: change saved, but the blackhole was withdrawn; prefixd will not add it again"
+        } else if value["status"] == "expired"
+            || value["expires_at"]
+                .as_str()
+                .and_then(|end| end.parse::<jiff::Timestamp>().ok())
+                .is_some_and(|end| end <= jiff::Timestamp::now())
+        {
+            "warning: change saved, but the blackhole expired; prefixd will not add it again"
+        } else {
+            "warning: change saved, add not confirmed; prefixd automatically retries the add while the rule remains live"
+        };
+        let _ = diagnostic(warning);
     }
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&value).unwrap()),
         OutputFormat::Table => {
             let m = serde_json::from_value(value)
                 .map_err(|error| CliError::failure(format!("parse error: {error}")))?;
-            print_mitigation_detail(&m);
+            print_mitigation_detail(&m, false);
         }
     }
     Ok(())
@@ -3048,7 +3062,7 @@ async fn cmd_mitigations(
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&m).unwrap());
                 }
-                OutputFormat::Table => print_mitigation_detail(&m),
+                OutputFormat::Table => print_mitigation_detail(&m, true),
             }
         }
 

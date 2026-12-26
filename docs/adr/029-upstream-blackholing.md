@@ -3,8 +3,8 @@
 ## Status
 
 Accepted 2026-10-24, with the decisions recorded below. Proposed
-2026-10-20. Of the 2026-12-25 amendment, everything except changing a live blackhole and
-the dashboard form is implemented. Extends [ADR 027](027-blackhole-mitigations.md).
+2026-10-20. Of the 2026-12-25 amendment, everything except the dashboard form
+is implemented. Extends [ADR 027](027-blackhole-mitigations.md).
 The existing unleased local blackhole opt-in remains as documented there.
 This design requires owner-scoped leased injection for every enforced
 upstream blackhole, including manual actions, before it can ship.

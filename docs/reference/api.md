@@ -2988,20 +2988,25 @@ lists the sorted untested names for this victim's family.
 - **Unchanged request.** Existing provider names with no new end return `200`
   with no write, audit, WebSocket message or speaker call.
 - **Durability.** The new intent is saved before the speaker call. A confirmed
-  local add returns `200` with the full [mitigation](#get-mitigation) body,
-  including `upstreams` lines and the new `updated_at`. If the save succeeded but
-  the add was not confirmed, the answer is `202` with the same body and
-  `"announcement_outcome": "unconfirmed"`; reconciliation repairs the route on a
-  later pass. Neither answer proves delivery. A real change broadcasts
-  `mitigation_updated` with the redacted mitigation; markers and provider
-  community lists never appear.
+  local add returns `200` with the new `updated_at` and, for a rule with
+  providers, `upstreams` lines. If the save succeeded but the add was not
+  confirmed, the answer is `202` with `"announcement_outcome": "unconfirmed"`.
+  Prefixd retries automatically while the rule is live. Check `status` and
+  `expires_at`: a safelist withdrawal or expiry before the add also returns
+  `202`, but prefixd does not add an ended rule again. Neither answer proves
+  delivery.
+- **WebSocket.** The active controller sends `mitigation_updated` for a live
+  change or `mitigation_withdrawn` for a completed safelist withdrawal. Expiry
+  sends its own event when it completes. The request's `announcement_outcome`,
+  markers and provider community lists are not part of these messages.
 - **Version and retry.** `updated_at` strictly increases on a real change. If
   the reply to the database COMMIT is lost, the answer is `503`
   `creation_unknown` and the change may exist. Read the mitigation and its audit
   before retrying. A retry with the old `expected_updated_at` returns `409`, so
   a repeated change cannot apply twice.
 
-**Response:** The full mitigation object, same as [Get Mitigation](#get-mitigation).
+**Response:** A mitigation object. Use [Get Mitigation](#get-mitigation)
+for export evidence and pending withdrawal details.
 
 | Status | Meaning |
 |--------|---------|
@@ -3011,8 +3016,8 @@ lists the sorted untested names for this victim's family.
 | 401 | Authentication required |
 | 403 | Caller is not an Admin, including Operator, Viewer and ingest tokens; Operator may [withdraw](#withdraw-mitigation) instead |
 | 404 | No such mitigation |
-| 409 | Stale `expected_updated_at`, wrong POP, not a live enforced leased blackhole, dry-run row, pending withdrawal, ownership or binding loss, or a stored provider left configuration or changed marker |
-| 422 | Missing first TTL or zero TTL (`ttl_required`), over-cap TTL (`ttl_out_of_bounds`), earlier end, safelist, victim ownership, provider prefix or inventory refusal |
+| 409 | Stale `expected_updated_at`, wrong POP, not a live enforced leased blackhole, pending withdrawal, changed customer, route or lease ownership conflict, speaker binding conflict, or a selected provider removed or given a different marker |
+| 422 | Missing first TTL or zero TTL (`ttl_required`), over-cap TTL (`ttl_out_of_bounds`), disallowed earlier end, safelist overlap, victim not owned in inventory or provider prefix mismatch |
 | 503 | Standby, lost fence, storage unavailable or unknown COMMIT (`creation_unknown`). Read the mitigation and audit before retrying |
 
 ### Get Mitigation
@@ -7659,7 +7664,7 @@ generic code for its status: `validation_failed` (any other `4xx`),
 | `automation_state_unavailable` | 503 | Automation state could not be read or confirmed |
 | `withdrawal_incomplete` | 503 | Detector unban completion unconfirmed. [Retry with the original ID](#retrying-after-a-connection-error); without one, check current intent before retrying |
 | `withdrawal_unknown` | 503 | Initial withdrawal COMMIT reply was lost |
-| `creation_unknown` | 503 | COMMIT reply of a manual creation was lost. The mitigation may exist; look for it before you retry |
+| `creation_unknown` | 503 | The database did not confirm a manual creation or a live blackhole change. It may have committed. Read the mitigation and audit before retrying |
 | `duplicate_event` | 409 | Duplicate ban event; includes `event_outcome` |
 | `conflict` | 409 | Fallback for a status-only 409; no route emits it today. Also the code of an internal operations-incident race that no route returns |
 | `conflict_active_mitigation` | 409 | Active owner or mitigation already exists |
