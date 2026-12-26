@@ -1076,6 +1076,9 @@ whole rule.
 
 ### Withdraw Mitigation
 
+To undo rules, stop automation or remove prefixd during an incident, see
+[The way back](../how-to/way-back.md).
+
 ```bash
 # Single mitigation; blackholes and FlowSpec rules alike, by ID
 prefixdctl mitigations withdraw <id> --reason "false positive"

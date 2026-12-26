@@ -14,10 +14,16 @@ Pick the line that matches what is wrong now.
 CLI examples assume `PREFIXD_API` and `PREFIXD_TOKEN_FILE` are set.
 With Compose, run `docker compose exec -T -e PREFIXD_TOKEN_FILE=/dev/stdin prefixd-rustbgpd prefixdctl ... < .prefixd/cli.token` (`prefixd-gobgp` for GoBGP).
 
+The quickstart's `cli.token` is an Operator token. Steps marked **Admin** need an Admin token. Make one while everything works, and use it as `.prefixd/admin.token`:
+
+```bash
+(set -C; umask 077; docker compose exec -T prefixd-rustbgpd prefixdctl tokens create --name way-back --scope admin > .prefixd/admin.token)
+```
+
 ## 1. Undo one rule and keep it from coming back
 
 **FlowSpec, local blackhole or provider blackhole** (**Operator** or **Admin**):
-- Dashboard: open **Rules**, select the rule, click **Withdraw**, enter a reason and click **Withdraw rule**.
+- Dashboard: open the rule from **Rules**, click **Withdraw**, enter a reason and click **Withdraw rule**.
 - Withdrawing a provider blackhole removes all of its providers.
 - CLI:
   ```bash
@@ -57,7 +63,7 @@ Role: **Admin**.
 - **Still running:** detector unbans, TTL expiry, reconciliation, lease renewal, safelist and manual actions.
 - Pause survives restarts and failovers; held events never replay on resume.
 - Never switch a live enforced stack to `mode: dry-run` as a pause.
-- Check or resume later with `prefixdctl automation status` or `prefixdctl automation resume --reason "detector fixed"`.
+- Check or resume later with `prefixdctl automation status` or `prefixdctl automation resume --reason "detector fixed"` (add `--yes` without a terminal).
 - See [Automation Pause](../reference/api.md#automation-pause) and [Automatic Mitigations Are Paused](troubleshooting.md#automatic-mitigations-are-paused).
 
 ## 3. Withdraw everything
@@ -98,7 +104,7 @@ Unleased rules stay. If the rules must go now, continue below.
 | --- | --- | --- |
 | FlowSpec | rustbgpd as shipped (`leased_flowspec: true`) | Ends within one lease (60 s default) |
 | FlowSpec | GoBGP, or rustbgpd without `leased_flowspec: true` | Stays |
-| Local blackhole | rustbgpd as shipped (`blackhole.leased: false`) | Stays |
+| Local blackhole | rustbgpd with blackholes enabled and `blackhole.leased: false` (the default) | Stays |
 | Local blackhole | rustbgpd with `blackhole.leased: true` | Ends within one lease (60 s default) |
 | Provider blackhole | rustbgpd | Ends within one lease (60 s default) |
 | Scrubber diversion | rustbgpd | Ends within 30 s |
@@ -146,9 +152,11 @@ To delete a single leftover rule at the speaker instead, see
 ## 5. Check that the router is clean
 
 Speaker read-back checks local state only; check the router too.
-- **rustbgpd FlowSpec:** `rbgp --addr unix:///run/rustbgpd/grpc.sock flowspec -a ipv4_flowspec` (repeat for `ipv6_flowspec` and VPN families).
-- **rustbgpd blackholes:** `rbgp --addr unix:///run/rustbgpd/grpc.sock rib received 0.0.0.0 -a ipv4_unicast` (and `ipv6_unicast`).
-- **GoBGP:** `gobgp global rib -a ipv4-flowspec` and `gobgp global rib -a ipv6-flowspec`.
+Without Compose, leave out `docker compose exec rustbgpd` or `docker compose exec gobgp`.
+
+- **rustbgpd FlowSpec:** `docker compose exec rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock flowspec -a ipv4_flowspec` (repeat for `ipv6_flowspec` and VPN families).
+- **rustbgpd blackholes:** `docker compose exec rustbgpd rbgp --addr unix:///run/rustbgpd/grpc.sock rib received 0.0.0.0 -a ipv4_unicast` (and `ipv6_unicast`).
+- **GoBGP:** `docker compose exec gobgp gobgp global rib -a ipv4-flowspec` (repeat for `ipv6-flowspec`).
 
 **Junos** (run on vJunos-router 25.4R1.12; [FlowSpec](../reference/qualification/junos-end-to-end-2026-12-20.md), [filter evidence](../reference/qualification/junos-router-evidence-2026-12-22.md), [blackhole](../reference/qualification/upstream-blackhole-junos-2026-12-25.md)):
 ```junos
@@ -170,7 +178,7 @@ show bgp ipv4 unicast 203.0.113.10/32 json
 show ip route 203.0.113.10 json
 show bgp ipv4 unicast neighbors 198.51.100.6 advertised-routes 203.0.113.10/32 json
 ```
-Repeat the unicast commands for `ipv6` and `show ipv6 route`.
+Repeat the unicast commands for `ipv6` and `show ipv6 route`; replace `198.51.100.6` with your provider peer.
 
 - **Cisco IOS XR** (not run by this project): `show flowspec ipv4 detail` and `show bgp vpnv4 flowspec`.
 - For VRF rules on IOS XR (not run by this project): `show flowspec vrf <name> ipv4 detail`.
@@ -186,7 +194,7 @@ Keep this order; do not start by stopping prefixd.
 3. Withdraw every active rule and diversion (step 3) until nothing stays active or pending.
 4. Confirm the speaker and every router are clean (step 5).
 5. Back up PostgreSQL if audit logs or incident history must stay ([Back up a recoverable set](failover-and-backup.md#back-up-a-recoverable-set)).
-6. Copy `configs/` or archive the `prefixd-config` volume.
+6. Keep the configuration if you may need it: the `prefixd-config` volume holds inventory, playbooks and other settings saved in the dashboard; `configs/` holds the main file and the speaker's.
 7. Roll back provider-blackhole router policies in reverse order ([Junos](../reference/vendors.md#juniper-junos--guarded-upstream-blackhole-recipe), [FRR](../reference/vendors.md#frr--guarded-upstream-blackhole-recipe)).
 8. Remove the speaker BGP session and FlowSpec import policies ([Take it out again](juniper.md#take-it-out-again)).
 9. Run `docker compose down` to keep volumes, or `docker compose down -v` after backup to delete them.
