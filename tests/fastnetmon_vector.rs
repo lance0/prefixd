@@ -824,6 +824,44 @@ fn answers_of_a_flooded_dns_server_are_not_amplification() {
 }
 
 #[test]
+fn tcp_tokens_survive_a_missing_tcp_rate() {
+    for (vector, syn) in [("syn_flood", 40_000), ("ack_flood", 0)] {
+        let details = format!(
+            "IP: 203.0.113.10\nAttack type: {vector}\nAttack direction: incoming\n\
+             Attack protocol: tcp\nTotal incoming pps: 100000 packets per second\n\
+             Incoming syn tcp pps: {syn} packets per second\n"
+        );
+        assert_eq!(detected_vector(&details), vector);
+    }
+}
+
+#[test]
+fn tcp_tokens_survive_incoming_replies_to_an_outgoing_flood() {
+    let details = "IP: 203.0.113.10
+Attack type: syn_flood
+Attack direction: outgoing
+Attack protocol: tcp
+Total incoming traffic: 1 mbps
+Total outgoing traffic: 460 mbps
+Total incoming pps: 500 packets per second
+Total outgoing pps: 200000 packets per second
+Incoming tcp traffic: 1 mbps
+Outgoing tcp traffic: 460 mbps
+Incoming tcp pps: 500 packets per second
+Outgoing tcp pps: 200000 packets per second
+Incoming syn tcp traffic: 0 mbps
+Outgoing syn tcp traffic: 460 mbps
+Incoming syn tcp pps: 0 packets per second
+Outgoing syn tcp pps: 200000 packets per second
+Incoming udp pps: 0 packets per second
+Outgoing udp pps: 0 packets per second
+Incoming icmp pps: 0 packets per second
+Outgoing icmp pps: 0 packets per second\n";
+    let payload = ban_payload_for("203.0.113.10", "outgoing", details, &[]);
+    assert_eq!(payload["vector"], "syn_flood");
+}
+
+#[test]
 fn outgoing_attacks_keep_their_classification() {
     for (victim, suffix) in SOURCE_BUILT {
         let details = community_fixture(&format!("community-dns-server-flood{suffix}.txt"));

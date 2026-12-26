@@ -1096,7 +1096,9 @@ report it again under a fresh event ID.
 
 ## Vector Detection
 
-The native JSON endpoint and the notify script compare packets per second.
+For incoming attacks, the native JSON endpoint and the notify script compare
+packets per second. On outgoing reports the script keeps the protocol and
+token classification; incoming replies do not change it.
 A `syn_flood` needs **more than 60%** of TCP packets to be SYN, and the SYN
 rate must exceed both UDP and ICMP. Otherwise the leading protocol wins:
 UDP, ICMP or TCP (`ack_flood`). Exactly 60% is not enough. The native

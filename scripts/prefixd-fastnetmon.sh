@@ -385,7 +385,7 @@ total_rates() {
 #   whole, or a flood of large packets hides behind small ACKs.
 # Mbit/s are truncated, so round the three protocols up.
 classify_traffic() {
-    awk -v protocol="$1" -v vector="$VECTOR" -v direction="$DIRECTION" '
+    awk -v protocol="$1" -v vector="$VECTOR" '
         /^attack traffic dump|^flow dump/ { exit }
         /^total incoming pps: [0-9]+ / { total_pps = $4 }
         /^total incoming traffic: [0-9]+ / { total_mbps = $4 }
@@ -406,11 +406,13 @@ classify_traffic() {
         END {
             # As in the native endpoint, classify before testing traffic share.
             # Keep the token fallback for dumps without both packet counters.
-            if (protocol == "tcp" && have_syn && pps["tcp"] > 0) {
-                dominant = syn * 5 > pps["tcp"] * 3 && syn > pps["udp"] && syn > pps["icmp"]
+            if (protocol == "tcp" && have_syn && ("tcp" in pps) && pps["tcp"] > 0) {
+                udp = ("udp" in pps) ? pps["udp"] : 0
+                icmp = ("icmp" in pps) ? pps["icmp"] : 0
+                dominant = syn * 5 > pps["tcp"] * 3 && syn > udp && syn > icmp
                 vector = dominant ? "syn_flood" : "ack_flood"
             }
-            print (direction != "outgoing" && misses_most_traffic()) ? "unknown" : vector
+            print misses_most_traffic() ? "unknown" : vector
         }' <<< "$RAW_LOWER"
 }
 
@@ -467,12 +469,14 @@ if [[ "$API_ACTION" == "ban" ]]; then
 
     # Attack protocol compares only TCP, UDP and ICMP with each other, so check
     # the winner against all incoming traffic.
-    case "$VECTOR" in
-        syn_flood|ack_flood) PROTOCOL=tcp ;;
-        unknown) PROTOCOL=$ATTACK_PROTOCOL ;;
-        *) PROTOCOL=${VECTOR%_flood} ;;
-    esac
-    VECTOR=$(classify_traffic "$PROTOCOL")
+    if [[ "$DIRECTION" != outgoing ]]; then
+        case "$VECTOR" in
+            syn_flood|ack_flood) PROTOCOL=tcp ;;
+            unknown) PROTOCOL=$ATTACK_PROTOCOL ;;
+            *) PROTOCOL=${VECTOR%_flood} ;;
+        esac
+        VECTOR=$(classify_traffic "$PROTOCOL")
+    fi
 
     # Reflector source ports (ADR 028). FastNetMon writes one line per sampled
     # packet between "Attack traffic dump" and "Flow dump", such as
