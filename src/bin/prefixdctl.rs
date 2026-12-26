@@ -3127,8 +3127,8 @@ fn upstream_lines(upstreams: &[serde_json::Value]) -> Vec<String> {
         .collect();
     if upstreams.iter().any(|line| line["state"].is_string()) {
         lines.push(
-            "Where a provider drops this traffic, the address is offline for its users too. Less traffic in your \
-             detector does not prove that the attack has ended."
+            "This address can be offline for its users too. Less traffic in your detector does not \
+             prove that the attack has ended."
                 .into(),
         );
     }
@@ -4769,7 +4769,7 @@ mod tests {
                 c: unknown. Not checked yet.
                 d: not selected. The attack can still fill this link.
                 e: later\\u{1b}
-                Where a provider drops this traffic, the address is offline for its users too. Less traffic in your detector does not prove that the attack has ended."
+                This address can be offline for its users too. Less traffic in your detector does not prove that the attack has ended."
         );
         // A simulation or an ended rule says nothing about delivery.
         assert_eq!(

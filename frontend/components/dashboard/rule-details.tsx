@@ -38,7 +38,7 @@ import { mitigationTargetHref } from "@/lib/destination"
 import { formatBps, formatPps } from "@/lib/format"
 import { playbookHref } from "@/lib/playbook-words"
 import { atLifetimeLimit, endingOf } from "@/lib/rule-ending"
-import { canEnd, noRuleWords, RULE_DUE, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
+import { canEnd, isNewer, noRuleWords, RULE_DUE, RULE_UNKNOWN, ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
 import { heldNote, forRecord } from "@/lib/rule-state"
 import { ruleWords } from "@/lib/rule-words"
 import { cn } from "@/lib/utils"
@@ -59,12 +59,13 @@ function useRowOf(): (mitigation: Mitigation, isOld: boolean) => RuleRow {
 /** The rule as every view shows it, from its record and what is known about the speaker now. */
 export const useRuleRow = (mitigation: Mitigation, isOld: boolean): RuleRow => useRowOf()(mitigation, isOld)
 
-/** The rule's own record, which is newer than the list. Until it is read, the row is that of the list. */
+/** The rule's own record, or the row of the list while that is the newer one or the only one. */
 function useOwnRow<Listed extends RuleRow | null | undefined>(listed: Listed) {
   const { data, error, isOld, mutate } = useMitigation(listed?.id ?? null)
   const rowOf = useRowOf()
+  const record = listed && data && !isNewer(listed.mitigation, data) ? data : null
 
-  return { row: listed && data ? rowOf(data, isOld) : listed, isOld: data ? isOld : listed?.state.id === "stale", error, mutate }
+  return { row: record ? rowOf(record, isOld) : listed, isOld: record ? isOld : listed?.state.id === "stale", error, mutate }
 }
 
 /** The state in words. "Active" says what is known, and what routers leave out. */

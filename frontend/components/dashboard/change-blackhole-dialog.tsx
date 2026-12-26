@@ -159,11 +159,12 @@ export function ChangeBlackholeDialog({ mitigation, onChanged }: { mitigation: M
     } catch (error_) {
       const error = error_ instanceof Error ? error_ : new Error("The blackhole could not be changed")
 
-      if (error instanceof ApiError && error.status === 409) {
-        await showConflict(error)
-        await onChanged()
-      } else if (!apiErrorRefused(error)) {
+      // Only a refusal of the controller proves that nothing was saved. A proxy can answer 409 too.
+      if (!apiErrorRefused(error)) {
         setIsUnknown(true)
+        await onChanged()
+      } else if (error instanceof ApiError && error.status === 409) {
+        await showConflict(error)
         await onChanged()
       } else {
         setError(apiErrorMessage(error))

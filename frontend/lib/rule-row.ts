@@ -59,6 +59,9 @@ export interface RuleRow {
   end: number
 }
 
+/** A list and the record of a rule are read at different times, so either can be the older one. */
+export const isNewer = (one: Pick<Mitigation, "updated_at">, other: Pick<Mitigation, "updated_at">) => Date.parse(one.updated_at) > Date.parse(other.updated_at)
+
 export const ENDED: RuleState = { id: "ended", group: "ended", line: "none", problem: null, detail: null }
 
 const built = new WeakMap<Mitigation, { state: RuleState; names: Names; row: RuleRow }>()

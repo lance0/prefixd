@@ -2,10 +2,10 @@ import { Heading } from "@/components/dashboard/details"
 import { StatusDot } from "@/components/dashboard/rule-parts"
 import { useMitigation } from "@/hooks/use-api"
 import type { UpstreamLine, UpstreamState } from "@/lib/api"
-import { matchWords, type RuleRow, type Tone } from "@/lib/rule-row"
+import { isNewer, matchWords, type RuleRow, type Tone } from "@/lib/rule-row"
 
 // What prefixd knows about the route to transit providers (ADR 029). It ends at the own edge
-// router: no word and no color here says that a provider drops anything.
+// router: no word and no color here claims a drop at a provider.
 
 type LineState = UpstreamState | "checking" | "not_sent"
 
@@ -23,13 +23,15 @@ const WORST: LineState[] = ["unknown", "waiting_for_session", "checking", "sent_
 
 /**
  * The providers of a rule, with their states from its own record: a list has only the names
- * (ADR 029). What an old or failed read says is not about now, and in dry run nothing is sent.
+ * (ADR 029). A record from before the row does not know which providers were added since, and what
+ * an old or failed read says is not about now. In dry run nothing is sent.
  */
 function useProviders({ mitigation, state: { group } }: RuleRow) {
   const isLive = group !== "ended" && group !== "withdrawing"
   const isDryRun = mitigation.origin_mode === "dry-run"
   const { data, isOld } = useMitigation(isLive && !isDryRun ? mitigation.mitigation_id : null)
-  const lines = ((isLive ? data : undefined) ?? mitigation).upstreams ?? []
+  const record = isLive && data && !isNewer(mitigation, data) ? data : null
+  const lines = (record ?? mitigation).upstreams ?? []
 
   const stateOf = ({ selected, state }: UpstreamLine): LineState => {
     if (!selected) return "not_selected"
@@ -38,7 +40,7 @@ function useProviders({ mitigation, state: { group } }: RuleRow) {
 
     if (isOld) return "unknown"
 
-    return data ? state ?? "unknown" : "checking"
+    return record ? state ?? "unknown" : "checking"
   }
 
   return { lines, stateOf, isLive, isDryRun, isOld }
@@ -69,7 +71,7 @@ function Lines({ row, level }: { row: RuleRow; level?: "h2" }) {
       </ul>
       <p className="mt-1.5 text-xs text-pretty text-muted-foreground">
         {isDryRun ? "Added in dry run: nothing was sent to a provider, and this takes no address offline."
-          : isLive ? "Where a provider drops this traffic, the address is offline for its users too. Less traffic in your detector does not prove that the attack has ended."
+          : isLive ? "This address can be offline for its users too. Less traffic in your detector does not prove that the attack has ended."
           : "prefixd confirms a withdrawal only at its own speaker. An edge router or a provider can still have the route, so test the address itself."}
       </p>
     </section>

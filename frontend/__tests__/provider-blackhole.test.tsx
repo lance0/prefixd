@@ -387,6 +387,9 @@ describe("a change of a live blackhole", () => {
   it.each<[string, () => Response]>([
     ["creation_unknown", () => json({ code: "creation_unknown", error: "commit reply lost" }, 503)],
     ["an HTML 503", () => new Response("<html></html>", { status: 503, headers: { "content-type": "text/html" } })],
+    ["an HTML 409", () => new Response("<html></html>", { status: 409, headers: { "content-type": "text/html" } })],
+    ["a 409 with an unreadable body", () => new Response("{", { status: 409, headers: { "content-type": "application/json" } })],
+    ["a 409 with an unknown code", () => json({ code: "edge_conflict", error: "conflict" }, 409)],
   ])("does not offer to send again after %s", async (_, answer) => {
     controller.route("POST", CHANGE, answer)
     await openChange()
@@ -626,7 +629,7 @@ describe("the state of the transit providers", () => {
     await waitFor(() => expect(section).toHaveTextContent("Could not be read now"))
     expect(within(section).getAllByRole("listitem").map((line) => line.textContent)).toEqual(["transit-a Unknown", "transit-b Unknown", "transit-c Unknown", "transit-d Not selectedThe attack can still fill this link."])
     expect(section.querySelector("[data-tone='ok']")).toBeNull()
-    expect(section).toHaveTextContent("Where a provider drops this traffic, the address is offline for its users too. Less traffic in your detector does not prove that the attack has ended.")
+    expect(section).toHaveTextContent("This address can be offline for its users too. Less traffic in your detector does not prove that the attack has ended.")
   })
 
   it("is unknown when the controller sends none", async () => {
@@ -651,6 +654,44 @@ describe("the state of the transit providers", () => {
     renderApp(<RulesView />, { url: `/mitigations?id=${ID}` })
     expect(await screen.findByRole("region", { name: "Transit providers" })).toHaveTextContent("transit-a Checking")
     expect(screen.getAllByText(/^transit-a:/)[0]).toHaveTextContent("transit-a: checking")
+  })
+
+  it("follows the newer of the list and the record", async () => {
+    const newer = "2026-12-26T00:00:09.000002Z"
+    const one: UpstreamLine[] = [{ name: "transit-a", selected: true, state: "sent_to_edge_router" }, { name: "transit-b", selected: false, state: "not_selected" }]
+    const both: UpstreamLine[] = [{ name: "transit-a", selected: true }, { name: "transit-b", selected: true }]
+    const linesOf = () => within(screen.getByRole("region", { name: "Transit providers" })).getAllByRole("listitem").map((line) => line.textContent)
+
+    // Another Admin added transit-b, and only the list has it yet.
+    hold(rule({ upstreams: one }), rule({ updated_at: newer, upstreams: both }))
+    signIn(controller, "credentials", operatorResponse("admin"))
+    const { mutate } = renderApp(<RulesView />, { url: `/mitigations?id=${ID}` })
+    await screen.findByRole("region", { name: "Transit providers" })
+    await settle()
+    expect(controller.calls("GET", DETAIL)).not.toHaveLength(0)
+    expect(linesOf()).toEqual(["transit-a Checking", "transit-b Checking"])
+    expect(screen.getAllByText(/^2 providers:/)[0]).toHaveTextContent("2 providers: checking")
+    click("button", "Change")
+    const dialog = await screen.findByRole("dialog", { name: "Change the blackhole" })
+    expect(within(dialog).getByRole("checkbox", { name: /^transit-b/ })).toHaveAccessibleName("transit-b is on the rule")
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+
+    const readAgain = async (answer: () => Response) => {
+      controller.route("GET", DETAIL, answer)
+      await act(async () => { await mutate()(["mitigation", ID]).catch(() => {}) })
+      await settle()
+    }
+
+    await readAgain(() => failure(500))
+    expect(linesOf()).toEqual(["transit-a Unknown", "transit-b Unknown"])
+    await readAgain(() => json(rule({ updated_at: newer, upstreams: both.map((line) => ({ ...line, state: "sent_to_edge_router" })) })))
+    expect(linesOf()).toEqual(["transit-a Sent to edge router", "transit-b Sent to edge router"])
+    // Now the record is the newer one.
+    await readAgain(() => json(rule({ updated_at: "2026-12-26T00:00:20.000003Z", upstreams: [...both, { name: "transit-c", selected: true }].map((line) => ({ ...line, state: "waiting_for_session" })) })))
+    expect(linesOf()).toEqual(["transit-a Waiting for session", "transit-b Waiting for session", "transit-c Waiting for session"])
+    expect(screen.getAllByText(/^3 providers:/)[0]).toHaveTextContent("3 providers: waiting")
+    click("button", "Change")
+    expect(within(await screen.findByRole("dialog", { name: "Change the blackhole" })).getByRole("checkbox", { name: /^transit-c/ })).toHaveAccessibleName("transit-c is on the rule")
   })
 
   it("stands shortly in the list, the worst one first", async () => {
