@@ -3360,10 +3360,11 @@ rules could lapse while the controller is down.
 
 ## Verify before upgrading
 
-`update verify` first ships in 0.31.0. Use the host
-`prefixdctl` from that release's `prefixd-linux-*.tar.gz` for your
-architecture, checked as described in [Verify a signed release](#verify-a-signed-release).
-Install cosign 3.1.6 separately.
+`update verify` first shipped in 0.31.0. Use a trusted host `prefixdctl`
+from `prefixd-linux-*.tar.gz` for your architecture, checked as described in
+[Verify a signed release](#verify-a-signed-release). Current builds use cosign
+3.1.6 on `PATH` or, when absent, its pinned Docker image. A different version
+on `PATH` stops the check. Older builds through 0.31.1 require host cosign.
 
 From your Compose checkout, run the check before editing `.env`, pulling
 images, staging replacement Compose files or stopping services. For example,
@@ -3398,7 +3399,8 @@ supported platforms, the tarball and SBOM digests, the rustbgpd minimum and
 each qualified upgrade path.
 
 Run the check from a trusted checkout (not a script downloaded alongside the
-candidate release). Required host tools: **Python 3.11 or newer**,
+candidate release). Unlike `prefixdctl update verify`, the release script
+calls host cosign directly. It requires **Python 3.11 or newer**,
 **`gh`** (GitHub CLI), **`cosign` 3.1.6** (see the official
 [Sigstore cosign installation guide](https://docs.sigstore.dev/cosign/system_config/installation/)),
 and **Docker Buildx** (plus `jq` if you extract the verified image digests from
