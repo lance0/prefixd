@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run in a trusted, writable Linux directory: sh first-download.sh v0.31.1
+# Run in a trusted, writable Linux directory: sh first-download.sh v0.32.0
 set -eu
 umask 077
 fail() { echo "not verified: $*" >&2; exit 1; }
@@ -16,7 +16,7 @@ for tool in jq curl sha256sum tar mktemp chmod ln env uname timeout id; do
     command -v "$tool" >/dev/null || fail "missing $tool"
 done
 jq -en --arg t "$1" '$t | test("^v[0-9]+\\.[0-9]+\\.[0-9]+\\z")' >/dev/null ||
-    fail 'expected a release tag such as v0.31.1'
+    fail 'expected a release tag such as v0.32.0'
 [ ! -e prefixdctl ] && [ ! -L prefixdctl ] || fail 'move the existing prefixdctl first'
 # Stage beside the destination so the final hard link cannot replace a file.
 dir=$(mktemp -d "$here/.prefixd.XXXXXXXX")

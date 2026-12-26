@@ -1437,7 +1437,7 @@ Adapters not listed fall back to `default_weight`.
 
 ```yaml
 shutdown:
-  # Seconds to wait after signalling reconciliation to stop
+  # Seconds to wait after signaling reconciliation to stop
   drain_timeout_seconds: 30
 ```
 
