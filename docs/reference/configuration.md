@@ -1633,9 +1633,10 @@ name the provider, never its marker.
 
 A provider prefix can be an aggregate whose parts belong to several customers. If it
 overlaps no inventory prefix and no asset address, startup, reload and
-`prefixd --check` warn with the provider and the prefix. They also warn about a
-nonempty list with `http.auth.mode: none`, where anyone who can reach the API can
-blackhole a customer address at a provider. They refuse neither, so a
+`prefixd --check` warn with the provider and the prefix. Startup and
+`prefixd --check`, but not a reload, also warn about a nonempty list with
+`http.auth.mode: none`, where anyone who can reach the API can blackhole a customer
+address at a provider. They refuse neither, so a
 provider prefix left behind by a removed customer never blocks a reload or the next
 start.
 

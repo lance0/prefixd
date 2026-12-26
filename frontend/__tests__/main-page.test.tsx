@@ -607,6 +607,48 @@ describe.each(views)("an address that sends an attack, on the %s", (view) => {
   })
 })
 
+describe.each(views)("a rule added by hand, which names no kind of attack, on the %s", (view) => {
+  const byHand = () => rule("one", "203.0.113.1", { vector: "unknown", action_type: "blackhole", protocol: null, dst_ports: [], triggering_event_id: undefined, last_event_id: undefined })
+  const linked = { outcome_mitigation_ids: ["one"], ingested_at: at(-60) }
+
+  it.each<[string, Partial<Event>, Partial<Mitigation>]>([
+    ["covers", { outcome: "covered" }, {}],
+    ["was extended for", { outcome: "extended" }, { last_event_id: "event-203.0.113.1" }],
+  ])("is the rule of the attack that it %s", async (_, change, more) => {
+    live = [{ ...byHand(), ...more }]
+    // Another kind of attack on the same address, and a detector that is refused while the rule is there.
+    events = [
+      report("203.0.113.1", { event_id: "refused", source: "other", outcome: "paused", ingested_at: at(-50) }),
+      report("203.0.113.1", { ...linked, ...change }), report("203.0.113.1", { ...linked, ...change, event_id: "syn", vector: "syn_flood", bps: 1e9 }),
+    ]
+    await open(view)
+    const count = await screen.findByText("Attacks", { selector: "dt" })
+    await waitFor(() => expect(count.nextElementSibling).toHaveTextContent(view === "overview" ? /^2All have a rule$/ : /^2$/))
+    expect(document.body).not.toHaveTextContent(/Its rule has ended|has no rule|No rule|without/)
+
+    if (view === "live") {
+      const cards = within(screen.getByRole("region", { name: "Attacks" })).getAllByRole("listitem")
+      expect(cards).toHaveLength(2)
+
+      for (const card of cards) expect(card).toHaveTextContent(/15 min$/)
+    }
+
+    fireEvent.click(await item("203.0.113.1"))
+    const panel = await details()
+    expect(panel).toHaveTextContent("Drop everything")
+    expect(panel).toHaveTextContent("Reported byedge-sflow, other")
+    // The rates of the largest of its attacks.
+    expect(panel).toHaveTextContent(/5(\.0)? ?Gbps/)
+  })
+
+  it("is not the rule of an attack that it does not cover", async () => {
+    live = [byHand()]
+    events = [report("203.0.113.1", { ...linked, outcome: "covered", outcome_mitigation_ids: ["gone"] })]
+    await open(view)
+    await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("An attack is reported on 1 address. It has no rule."))
+  })
+})
+
 describe.each(views)("a report that is newer than the rules, on the %s", (view) => {
   const title = () => screen.getByRole("heading", { level: 1 })
 

@@ -117,8 +117,8 @@ proves that a router is applying the rule. Event responses distinguish local
 outcomes the same way: `accepted` or `extended` names created or extended
 intent, while `awaiting_corroboration` names only a recorded event with no rule.
 An `extended` ban with a `reason` renewed an earlier rule while its own playbook
-waits. A `covered` ban changed nothing, because a manual blackhole at transit
-providers drops all traffic to the victim already.
+waits. A `covered` ban changed nothing, because a live blackhole at transit
+providers covers the address already. prefixd does not confirm the drop.
 
 ### Withdrawal and expiry
 
