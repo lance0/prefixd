@@ -195,8 +195,8 @@ struct Held {
     state: LeaseState,
     live: Option<LiveSample>,
     /// Until the first ready record, protect the adopted end (ADR 051).
-    /// Unlike the health estimate, charge transit from receipt, not dispatch:
-    /// remaining_ms rounds up, so this is the later edge of the observation.
+    /// Counted from the start of the read, its early edge: after a slow answer
+    /// a renewal may cut that delay, but the lease cannot run out unnoticed.
     adopted_until: Option<Instant>,
     /// Restart/refusal drops write authority immediately, not the identity to verify.
     lost: Option<LeaseGeneration>,
@@ -552,7 +552,7 @@ impl LeaseKeeper {
                 held.state = LeaseState::Live;
                 let remaining = Duration::from_millis(u64::from(sample.remaining_ms));
                 held.live = Some(LiveSample::new(started, remaining));
-                held.adopted_until = self.fence.as_ref().map(|_| Instant::now() + remaining);
+                held.adopted_until = self.fence.as_ref().map(|_| started + remaining);
                 held.reset_confirmation();
                 drop(held);
                 self.confirmation_changed.notify_one();

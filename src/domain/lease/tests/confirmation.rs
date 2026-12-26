@@ -228,8 +228,8 @@ async fn before_ready_failed_reads_neither_cut_nor_outlast_the_adopted_end() {
         keeper.recover(&speaker).await.unwrap();
         keeper.seed_from_active_rows(&[leased_rule(600)]);
         let end = speaker.inner.deadline.lock().unwrap().unwrap();
-        // At the second failure, the upper edge has exactly one lease left.
-        for (step, due) in [(60, false), (60, false), (20, true)] {
+        // At the second failure exactly one lease is left.
+        for (step, due) in [(60, false), (59, false), (20, true)] {
             advance(Duration::from_secs(step)).await;
             let failed = ReadGate::new(Err(PrefixdError::LeaseReadTimeout));
             failed.release.notify_one();
@@ -248,6 +248,45 @@ async fn before_ready_failed_reads_neither_cut_nor_outlast_the_adopted_end() {
             }
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn before_ready_a_slow_read_does_not_let_the_lease_run_out() {
+    let speaker = LostRenewal {
+        read_delay: Duration::from_secs(10),
+        ..LostRenewal::new()
+    };
+    let keeper =
+        LeaseKeeper::new(OWNER.into(), 10).with_fence(Arc::new(ControllerFence::new(true)));
+    keeper.recover(&speaker).await.unwrap();
+    keeper.seed_from_active_rows(&[leased_rule(600)]);
+    let end = speaker.inner.deadline.lock().unwrap().unwrap();
+    while Instant::now() < end + LEASE {
+        keeper.renew_once(&speaker.inner).await;
+        advance(keeper.renew_interval()).await;
+        let until = speaker.inner.deadline.lock().unwrap().unwrap();
+        assert!(until > Instant::now(), "the lease ran out");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn before_ready_a_lease_shortened_by_another_process_is_renewed_at_once() {
+    let speaker = LostRenewal::new().inner;
+    let keeper =
+        LeaseKeeper::new(OWNER.into(), 60).with_fence(Arc::new(ControllerFence::new(false)));
+    keeper.recover(&speaker).await.unwrap();
+    keeper.seed_from_active_rows(&[leased_rule(600)]);
+    advance(LEASE).await;
+    keeper.confirm_lapse(&speaker).await;
+    let mut wake = std::pin::pin!(keeper.renew_requested.notified());
+    assert!(
+        futures_util::poll!(&mut wake).is_pending(),
+        "still long enough"
+    );
+    advance(LEASE).await;
+    assert!(speaker.renew_lease(OWNER, PAIR, 5).await.unwrap());
+    keeper.confirm_lapse(&speaker).await;
+    assert!(futures_util::poll!(&mut wake).is_ready());
 }
 
 #[tokio::test(start_paused = true)]

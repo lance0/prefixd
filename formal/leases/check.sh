@@ -66,6 +66,7 @@ run upgrade shorten Preserved
 run upgrade keep Normal
 run upgrade empty Preserved
 run upgrade plenty Continuous
+run upgrade 'ready wake' Normal
 
 # Unmutated design: require both ADR 036 limits and positive histories.
 run late none LateLimit
