@@ -103,7 +103,9 @@ While prefixd is stopped, the command renews the lease so that active leased rul
 also past their own end. Nobody can withdraw a rule in that time. **All renewals together
 end at one latest time: four minutes plus `blackhole.lease_seconds` after the stop begins,
 so five minutes with the shipped 60 seconds.** It is fixed once, stored, and kept by every
-rerun. The plan names it before the confirmation.
+rerun. The plan names it before the confirmation. Only the command keeps this limit: if it
+is killed while the new version fails again and again, the last sentence of
+[After an interruption](#after-an-interruption) applies, and the confirmation says so.
 
 | Step | Allowed |
 |---|---|
@@ -123,6 +125,10 @@ latest time. Rules without a lease stay until a controller withdraws them.
 
 - **The speaker says what is true.** The command prints only an end time that it has just
   read from the speaker. A missing answer is an error, not "no rules".
+- With leased rules, `lease_seconds` must be at least 10. The old version renews every third
+  of it, so at least two thirds are left when it exits, and the handover may take 5 seconds.
+- A held rule past its own end is removed as soon as a controller works again, also by an old
+  version that starts on the way back and then fails. That is its normal end, not a loss.
 - The command never shortens a lease, never renews for less than 5 or more than 3,600
   seconds (the rustbgpd limits) and never while a withdrawal is pending. If the latest time
   is further away, a later renewal covers the rest.
@@ -170,15 +176,18 @@ standby and tries again. The row counts if it differs
 from the one in the copy. Migrations commit one by one, so a failed one can leave a schema
 between both versions. If the table is missing and the migration that creates it is not
 recorded, the new version was never ready. If that migration is recorded and the table is
-missing, or either cannot be read, the command does not go back. Before this row, a controller writes only what the old version also writes from the
-same files at its next start: configured safelist entries, the end of open attacks they
-cover, the speaker target, and missing origin labels with their audit entry. This is the
-only loss, and the reason why no list of "work" is needed.
+missing, or either cannot be read, the command does not go back. Before this row, a
+controller writes only what the old version also writes from the same files at its next
+start: configured safelist entries, the end of open attacks they cover, the speaker target,
+and missing origin labels with their audit entry. This is the only loss, and the reason why
+no list of "work" is needed.
 
 **Failed** means: the container exited twice, there is no progress for 30 seconds, or it is
 not ready 30 seconds + 3`M` after its start. A higher schema version or a working migration
 session is progress; a restart is not. Without leased rules it is 60 seconds and ten minutes
-+ 3`M`. The old version is judged the same way, without a migration.
++ 3`M`. The old version is judged the same way, without a migration. It may be older than the
+ready row, so for it "ready" means that `/v1/ready` answers 200 from a container with the old
+image digest. The row only decides whether the command may go back.
 
 1. Pin the old images, then stop the new controller with 10 seconds of grace: it has no work
    of its own yet. End the database sessions it left; PostgreSQL rolls the migration back.
@@ -253,7 +262,8 @@ Upgrade prefixd 0.31.1 to 0.32.0
 
 prefixd will be stopped for about a minute. BGP sessions and active rules stay.
   - New attacks get no rule until prefixd is back.
-  - A rule can stay past its end, at most until 5 minutes after the stop.
+  - A rule can stay past its end, at most until 5 minutes after the stop. If this command
+    is killed and 0.32.0 keeps failing, it can stay longer: run the command again.
   - If 0.32.0 does not start, prefixd goes back to 0.31.1 by itself.
 
 Before you continue: scripts that read operations.incident need a change.  <guide link>
