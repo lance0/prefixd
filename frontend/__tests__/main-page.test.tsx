@@ -612,7 +612,7 @@ describe.each(views)("a rule added by hand, which names no kind of attack, on th
   const linked = { outcome_mitigation_ids: ["one"], ingested_at: at(-60) }
 
   it.each<[string, Partial<Event>, Partial<Mitigation>]>([
-    ["covers", { outcome: "covered" }, {}],
+    ["covers", { outcome: "covered" }, { upstreams: [{ name: "transit-a", selected: true }] }],
     ["was extended for", { outcome: "extended" }, { last_event_id: "event-203.0.113.1" }],
   ])("is the rule of the attack that it %s", async (_, change, more) => {
     live = [{ ...byHand(), ...more }]
@@ -637,6 +637,9 @@ describe.each(views)("a rule added by hand, which names no kind of attack, on th
     const panel = await details()
     expect(panel).toHaveTextContent("Drop everything")
     expect(panel).toHaveTextContent("Reported byedge-sflow, other")
+    // A ban extends a local blackhole, but not one at transit providers.
+    if (more.upstreams) expect(panel).not.toHaveTextContent("if reports stop")
+    else expect(panel).toHaveTextContent(/At \S+( [AP]M)? if reports stop/)
     // The rates of the largest of its attacks.
     expect(panel).toHaveTextContent(/5(\.0)? ?Gbps/)
   })
@@ -664,6 +667,8 @@ describe.each(views)("a rule added by hand, which names no kind of attack, on th
     const panel = await details()
     expect(panel).toHaveTextContent("Drop everything")
     expect(panel).toHaveTextContent("Reported byedge-sflow")
+    // A refused report does not extend it.
+    expect(panel).not.toHaveTextContent("if reports stop")
   })
 
   it("is not the rule of an attack that it does not cover", async () => {
@@ -672,6 +677,21 @@ describe.each(views)("a rule added by hand, which names no kind of attack, on th
     await open(view)
     await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("An attack is reported on 1 address. It has no rule."))
   })
+})
+
+it.each(views.flatMap((view) => ([
+  ["names its kind of attack", { vector: "udp_flood" }],
+  ["was made for an unknown attack", { vector: "unknown", policy_decision: { status: "unreadable" } }],
+  ["was made for an unknown attack by an older controller", { vector: "unknown", reason: "unknown attack detected by edge-sflow (playbook: any)" }],
+] as [string, Partial<Mitigation>][]).map(([name, change]) => [view, name, change] as const)))("on the %s, a detector's rule that %s still counts for it when only another attack is reported", async (view, _, change) => {
+  live = [rule("one", "203.0.113.1", change)]
+  events = [
+    report("203.0.113.1", { event_id: "syn", vector: "syn_flood", outcome: "extended", outcome_mitigation_ids: ["one"], ingested_at: at(-60) }),
+    report("203.0.113.1", { event_id: "one", vector: change.vector, outcome_mitigation_ids: ["one"], ingested_at: at(-1200) }),
+  ]
+  await open(view)
+  const count = await screen.findByText("Attacks", { selector: "dt" })
+  await waitFor(() => expect(count.nextElementSibling).toHaveTextContent(view === "overview" ? /^2All have a rule$/ : /^2$/))
 })
 
 describe.each(views)("a report that is newer than the rules, on the %s", (view) => {
