@@ -36,6 +36,13 @@ async fn every_pool_session_is_bounded_without_relaxing_stricter_limits() {
     .unwrap();
     let mut connection = strict.acquire().await.unwrap();
     assert_eq!(limits(&mut connection).await, [9000, 2, 4, 2, 8000]);
+    // An unacknowledged reply must not keep the controller lock of a lost host.
+    let options = url.parse().unwrap();
+    let mut fence = prefixd::fence::try_acquire(&options, 1)
+        .await
+        .unwrap()
+        .expect("free lock");
+    assert_eq!(limits(&mut fence).await, [0, 3, 10, 5, 25000]);
 }
 
 async fn pid(connection: &mut PgConnection) -> i32 {
