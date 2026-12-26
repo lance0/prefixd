@@ -8976,6 +8976,29 @@ async fn checked_timestamp_scoped_reconciliation_returns_errors_and_recovers() {
 }
 
 #[tokio::test]
+async fn migrations_without_a_schema_fails_in_both_formats() {
+    let ctx = TestContext::new().await;
+    sqlx::query("DROP TABLE schema_migrations")
+        .execute(&ctx.pool)
+        .await
+        .unwrap();
+    for format in ["table", "json"] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixdctl"))
+            .args(["-f", format, "migrations"])
+            .env(
+                "DATABASE_URL",
+                &ctx.state.settings.storage.connection_string,
+            )
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{format}: {output:?}");
+        assert!(output.stdout.is_empty(), "{format}: {output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("schema_migrations"));
+    }
+}
+
+#[tokio::test]
 async fn checked_timestamp_cli_rows_fail_with_database_errors_after_valid_controls() {
     let ctx = TestContext::new().await;
     sqlx::query("INSERT INTO operators (username,password_hash,role) VALUES ('timestamp-cli','unused','admin')")

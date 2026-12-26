@@ -4167,8 +4167,7 @@ async fn cmd_migrations(format: OutputFormat) -> Result<(), CliError> {
     .map_err(|e| format!("database error: {}", database_error_text(&e)))?;
 
     if !has_table {
-        println!("No schema_migrations table found. Run prefixd to initialize.");
-        return Ok(());
+        return Err("No schema_migrations table found. Run prefixd to initialize.".into());
     }
 
     let rows: Vec<MigrationRow> =
