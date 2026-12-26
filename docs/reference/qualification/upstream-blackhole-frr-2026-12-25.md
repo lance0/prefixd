@@ -200,6 +200,7 @@ received-routes checks in this run close both gaps.
 - Provider acceptance, provider discard, provider FIB installation, route-server
   membership and stale-route retention after session loss were not tested.
   Graceful Restart and LLGR were not configured or measured.
+  The later [controller run](upstream-blackhole-controller-frr-2026-12-25.md#session-loss-and-withdrawal) measured stale-route retention after silent session loss with Graceful Restart on and off.
 - Only FRR 10.7.1 is tested. The Junos recipe is a separate part of the
   delivery.
 - The lab permits unmarked control routes originated at the edge for positive
