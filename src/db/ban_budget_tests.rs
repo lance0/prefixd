@@ -558,7 +558,10 @@ async fn ban_quota_and_correlation_calls_charge_the_lifecycle_budget() {
                     .count_active_detector_prefix_by_customer("owner")
                     .await
                     .map(drop),
-                "update_signal_group" => repo.update_signal_group(&group, None).await,
+                "update_signal_group" => {
+                    repo.update_signal_group(&group, crate::db::GroupRefresh::Members(0), None)
+                        .await
+                }
                 "get_signal_group" => repo.get_signal_group(group.group_id).await.map(drop),
                 "add_event_to_group" => repo
                     .add_event_to_group(group.group_id, Uuid::new_v4(), 1.0, None)
@@ -671,7 +674,13 @@ async fn ban_correlation_timeouts_keep_corroboration_and_attach_atomically() {
     let (held, pid) = hold(&ban.pool, "SELECT pg_advisory_xact_lock(743, 4)").await;
     let (logs, _capture) = capture_timeouts();
     let mut call = std::pin::pin!(post(&ban.app, "/v1/events", body));
-    until_blocked(&ban, &mut call, pid, "%UPDATE signal_groups%").await;
+    until_blocked(
+        &ban,
+        &mut call,
+        pid,
+        "%UPDATE signal_groups SET status = 'resolved'%",
+    )
+    .await;
     let polled = advance(&mut call, SPENDABLE).await;
     assert_timeout_and_warning(
         &logs,
@@ -728,6 +737,7 @@ fn lose_and_regain_fence(ban: &Ban) {
 
 /// A lock on every group row that updates wait for and foreign keys do not.
 const GROUP_ROWS: &str = "SELECT group_id FROM signal_groups FOR NO KEY UPDATE";
+const GROUP_REFRESH_LOCK: &str = "%FROM signal_groups WHERE group_id%FOR NO KEY UPDATE%";
 
 /// Each correlation write checks the turn's fence right before its COMMIT, also
 /// when it waited for a row lock while the fence was lost and taken again.
@@ -767,7 +777,7 @@ async fn ban_that_loses_the_fence_in_correlation_stores_no_correlation_state() {
         if row_lock {
             let (row, pid) = hold(&ban.pool, GROUP_ROWS).await;
             std::mem::replace(&mut held, row).rollback().await.unwrap();
-            until_blocked(&ban, &mut call, pid, "%UPDATE signal_groups%").await;
+            until_blocked(&ban, &mut call, pid, GROUP_REFRESH_LOCK).await;
         }
         lose_and_regain_fence(&ban);
         held.rollback().await.unwrap();
@@ -793,7 +803,13 @@ async fn ban_that_loses_the_fence_in_correlation_stores_no_correlation_state() {
     until_blocked(&ban, &mut call, pid, "%1886545528%").await;
     let (row, pid) = hold(&ban.pool, GROUP_ROWS).await;
     admission.rollback().await.unwrap();
-    until_blocked(&ban, &mut call, pid, "%UPDATE signal_groups%").await;
+    until_blocked(
+        &ban,
+        &mut call,
+        pid,
+        "%UPDATE signal_groups SET status = 'resolved'%",
+    )
+    .await;
     lose_and_regain_fence(&ban);
     row.rollback().await.unwrap();
     let (status, answer) = finish(&mut call).await;
