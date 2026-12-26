@@ -1,6 +1,6 @@
 "use client"
 
-import { useRef, useState, type FormEvent } from "react"
+import { useEffectEvent, useLayoutEffect, useRef, useState, type FormEvent } from "react"
 import { useRouter } from "next/navigation"
 import { ChevronRight, RefreshCw } from "lucide-react"
 import { toast } from "@/components/ui/toast"
@@ -319,6 +319,13 @@ function defaultTtl(settings: { [key: string]: JsonValue } | undefined, life: nu
   return Math.min(DEFAULT_TTL_SECONDS, typeof limit === "number" ? limit : Infinity, life)
 }
 
+/** Whether the settings say enough to tell if a rule can be extended by hand. `null` is no limit; a missing one is unknown. */
+function knowsExtension(settings: { [key: string]: JsonValue } | undefined): boolean {
+  return (settings?.mode === "enforced" || settings?.mode === "dry-run") &&
+    isRecord(settings.timers) && typeof settings.timers.max_ttl_seconds === "number" &&
+    isRecord(settings.guardrails) && (settings.guardrails.max_lifetime_seconds === null || typeof settings.guardrails.max_lifetime_seconds === "number")
+}
+
 /** The host vectors whose playbooks a single FlowSpec rule can carry, with the protocol each implies. */
 export const MITIGATE_NOW_VECTORS = [
   { value: "udp_flood", label: "UDP flood", protocol: "udp" },
@@ -480,7 +487,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   const router = useRouter()
   const returnFocus = useRef<HTMLElement | null>(null)
   const navigating = useRef(false)
-  const { data: settings } = useConfigSettings()
+  const { data: settings, error: settingsError } = useConfigSettings()
   const { data: playbooks, error: playbooksError } = useConfigPlaybooks(fromPlaybook && open)
   const [entered, setForm] = useState<RuleForm>(EMPTY_FORM)
   const [vector, setVector] = useState("")
@@ -537,7 +544,9 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
   }
 
   const ttl = Number(form.ttl)
-  const canExtend = form.action !== "mark" && ttl < life && settings?.settings.mode !== "dry-run"
+
+  const extension = settingsError || !knowsExtension(settings?.settings) ? ""
+    : form.action !== "mark" && ttl < life && settings?.settings.mode === "enforced" ? ", but you can extend it by hand on its page" : ", and it cannot be extended by hand"
 
   const rule = (form.sourceOnly || destination?.networkAligned) && matchValid && form.action !== "" ? {
     vpn_scope: selectedSnapshot,
@@ -564,6 +573,11 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
     setPendingPreview(undefined)
     setIsChecking(false)
   }
+
+  // An untouched TTL follows the settings, and a check of the earlier one says nothing about it. Before the paint, so
+  // that neither its answer nor "Create anyway" can come in between.
+  const onTtlChange = useEffectEvent(invalidateAdmission)
+  useLayoutEffect(() => onTtlChange(), [form.ttl])
 
   const update = <K extends keyof RuleForm>(field: K, value: RuleForm[K]) => {
     invalidateAdmission()
@@ -1136,8 +1150,7 @@ export function FlowSpecRuleDialog({ open, onOpenChange, canSourceOnly = true, f
                 </div>
                 {ttl > 0 && Number.isInteger(ttl) ? (
                   <p id="fs-ttl-end" className="text-xs text-pretty">
-                    Ends at <RuleEnd ttl={ttl} />, after {durationWords(ttl * 1000)}, while the controller runs. Nothing extends it while the detector stays quiet
-                    {canExtend ? ", but you can extend it by hand on its page." : ", and it cannot be extended by hand."}
+                    Ends at <RuleEnd ttl={ttl} />, after {durationWords(ttl * 1000)}, while the controller runs. Nothing extends it while the detector stays quiet{extension}.
                   </p>
                 ) : <p id="fs-ttl-end" className="text-xs text-muted-foreground">Set a valid TTL.</p>}
                 <p className="text-xs text-muted-foreground">
