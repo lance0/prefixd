@@ -191,6 +191,7 @@ tokens, `mtls` and `none` are refused. `POST /v1/auth/login`,
 | `/v1/vpn/source-rules` | POST | Admin |
 | `/v1/signals/corroborator/cache` | GET | Admin |
 | `/v1/mitigations`, `/v1/vpn/mitigations` | POST | Operator; `action: "blackhole"` needs Admin |
+| `/v1/mitigations/{id}/upstreams` | POST | Admin |
 | `/v1/mitigations/preview`, `/v1/mitigations/{id}/extend`, `/v1/mitigations/{id}/withdraw`, `/v1/mitigations/withdraw`, `/v1/mitigations/acknowledge`, `/v1/vpn/mitigations/preview`, `/v1/vpn/source-rules/preview`, `/v1/events/preview` | POST | Operator |
 | `/v1/audit` | GET | Operator |
 | `/v1/events`, `/v1/events/{id}`, `/v1/events/rates`, `/v1/mitigations`, `/v1/mitigations/{id}`, `/v1/automation`, `/v1/automation/review`, `/v1/safelist`, `/v1/config/settings`, `/v1/config/inventory`, `/v1/config/playbooks`, `/v1/config/alerting`, `/v1/config/correlation`, `/v1/playbooks/observations`, `/v1/playbooks/observations/rules`, `/v1/stats`, `/v1/stats/timeseries`, `/v1/ip/{ip}/history`, `/v1/pops`, `/v1/reports/incident`, `/v1/reports/outgoing`, `/v1/signal-groups`, `/v1/signal-groups/{id}`, `/v1/signals/corroborator/activity`, `/v1/speaker/routes`, `/v1/scrubbers`, `/v1/diversions`, `/v1/diversions/{id}`, `/v1/health/detail`, `/v1/health/peers`, `/v1/doctor` | GET | Viewer |
@@ -1682,7 +1683,7 @@ that the scheduler uses:
 
 | Reason | What blocks renewal |
 |--------|---------------------|
-| `blackhole` | Blackhole rules are not renewed and cannot be extended. Create a new rule after the rule stops if protection is still needed. |
+| `blackhole` | Blackhole rules are not renewed by a playbook or extended through the FlowSpec extension endpoint. A live enforced blackhole can get a later end through [Change Upstream Blackhole](#change-upstream-blackhole); otherwise create a new rule after it stops if protection is still needed. |
 | `withdrawal_waiting` | An unban is waiting for its hold deadline, or a withdrawal is pending. A rule with a pending delete no longer counts as live. A true operator extension clears a deferred unban and keeps the rule installed; a pending withdrawal refuses extension. |
 | `paused` | Extend the live rule by ID if needed. Resuming automation helps only if another renewal is possible, not after the final grant. |
 | `safelisted` | A safelist entry covers the victim; remove it if protection is needed. Extension is refused while it applies. The entry also ended the attack, so renewal does not resume: extend the live rule by ID after the removal. |
@@ -1704,8 +1705,10 @@ the attack age does not cap an operator extension. A rule at
 `guardrails.max_lifetime_seconds` cannot be extended even when
 `renewal_blocked_reason` is absent on its final step: an extension that would
 move the deadline returns `422 lifetime_cap_exceeded`, and a new rule can be
-created after the rule stops. A blackhole cannot be extended either; create a
-new rule after it stops. A dry-run simulation cannot be extended and provides
+created after the rule stops. The FlowSpec extension endpoint refuses blackholes
+too; a live enforced blackhole can get a later end through [Change Upstream
+Blackhole](#change-upstream-blackhole), and otherwise needs a new rule after it
+stops. A dry-run simulation cannot be extended and provides
 no protection; use enforced mode if protection is needed. A true extension
 clears a deferred unban hold; a pending withdrawal refuses extension. Dry-run
 rules give the same answer as enforced rules; the event's outcome already marks
@@ -2746,8 +2749,8 @@ configuration. It asks your edge router to pass the route to them, so that they 
 all traffic to the victim: the address is then offline for everyone behind these
 providers. prefixd does not confirm the drop. Everything about a manual blackhole above applies, and also:
 
-- **At most one hour.** `ttl_seconds` can be at most 3600, or
-  `blackhole.max_ttl_seconds` if that is lower. Otherwise `422`
+- **At most one hour.** On creation and change, `ttl_seconds` can be at most 3600,
+  or `blackhole.max_ttl_seconds` if that is lower. Otherwise `422`
   `ttl_out_of_bounds`.
 - **Every provider must accept the address.** The victim must be owned in
   inventory and inside `prefixes` of each selected provider. Otherwise `422`,
@@ -2771,10 +2774,10 @@ providers. prefixd does not confirm the drop. Everything about a manual blackhol
 }
 ```
 
-The answer, the [mitigation detail](#get-mitigation) and the created message of the
-WebSocket have a line for every configured provider, as long as the rule is live and
-belongs to this controller's POP. Other answers list only the selected ones, and the
-field is absent for a local blackhole:
+The answer, the [mitigation detail](#get-mitigation) and the created or updated
+message of the WebSocket have a line for every configured provider, as long as the
+rule is live and belongs to this controller's POP. Other answers list only the
+selected ones, and the field is absent for a local blackhole:
 
 ```json
 {
@@ -2811,7 +2814,11 @@ can look connected for one [hold time](../how-to/transit-blackhole.md#after-it-e
 `selected` is the saved request. Compare the names with your request. The markers of the
 providers are internal: no answer shows them, also not `blackhole.large_communities`.
 
-Only an operator's withdrawal, the safelist or its end stops such a blackhole. A
+An Admin can add providers or set a later end on a live rule with
+[Change Upstream Blackhole](#change-upstream-blackhole); the same provider,
+confirmation and TTL rules apply. A provider cannot be removed one at a time.
+
+Only a withdrawal, the safelist or the end stops such a blackhole. A
 detector ban on it is [`covered`](#event-outcomes) and changes neither its end nor
 anything else. This applies to a ban whose playbook asks for a blackhole of this address.
 A playbook step that drops or limits a port still makes its own FlowSpec rule next to the
@@ -2913,6 +2920,94 @@ against the same budget. Each read uses a read-only transaction with a server
 statement deadline that preserves any shorter server limit. If time runs out
 before commit, the transaction rolls back. The controller waits for the commit
 reply outside this budget. A lost reply does not prove that the update failed.
+
+### Change Upstream Blackhole
+
+```http
+POST /v1/mitigations/{id}/upstreams
+Authorization: Bearer <token>
+Content-Type: application/json
+```
+
+An Admin adds providers to a live [blackhole at transit
+providers](#blackhole-at-transit-providers), sets a later end, or both, without
+withdrawing the rule. The rule keeps its ID, key, injection owner, frozen next
+hop, standard communities and creator admission audit. The speaker replaces the
+route under the same key and owner; nothing is deleted first. Providers cannot be
+removed one at a time: withdraw the whole rule to remove one. A paused
+[automation](#automation-pause) does not stop this Admin action.
+
+**Request:**
+
+```json
+{
+  "upstreams": ["transit-b"],
+  "ttl_seconds": 900,
+  "expected_updated_at": "2026-12-25T12:00:00.123456Z",
+  "reason": "Transit link full",
+  "confirm_untested_providers": []
+}
+```
+
+**Fields:**
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `upstreams` | array | yes | Provider names to add, never a replacement. `[]` changes only the end. A name already on the rule is a no-op; an unknown or duplicate name returns `400`. Names come from [transit providers](configuration.md#transit-providers) |
+| `ttl_seconds` | integer | conditional | New remaining lifetime from the update time, not seconds added. Required to add the first provider to a local rule, where it replaces the end even when earlier. Otherwise optional, and the new end must be later than the current `expires_at`; an equal end is unchanged and an earlier end returns `422`. Zero or above `min(blackhole.max_ttl_seconds, 3600)` returns `422`. Ignores `guardrails.max_lifetime_seconds` and open attack age |
+| `expected_updated_at` | RFC 3339 timestamp | yes | Exact `updated_at` from the current mitigation detail. Compared at microsecond precision; a stale value returns `409`. Copy it from the detail response instead of a rounded browser `Date` |
+| `reason` | string | yes | Nonblank reason for the audit entry, up to 1,024 UTF-8 bytes without NUL. Invalid text returns `400` |
+| `confirm_untested_providers` | array | no | Defaults to `[]`. Exactly the names being added that have no `tested_ipv4` or `tested_ipv6` date for the victim's address family, in any order. Names already on the rule are not confirmed again |
+
+Unknown fields return `400`. A missing or different untested-provider confirmation
+returns `400` `untested_provider_confirmation_required`; `details.providers`
+lists the sorted untested names for this victim's family.
+
+**Behavior:**
+
+- **Checks.** Under the lifecycle lock, the controller rechecks the safelist,
+  victim ownership and inventory, and every selected and added provider's
+  `prefixes` for the whole rule. Safelist, lost ownership, lost prefix or failed
+  inventory checks return `422` and change nothing. A provider already on the
+  rule that is gone from configuration or whose stored marker differs returns
+  `409` with the instruction to withdraw the rule, also for an end-only change.
+  A down edge-router session does not refuse the change.
+- **No new admission.** The change consumes no blackhole quota or creation-rate
+  slot, admits no new rule and derives no new next hop from current
+  configuration. Markers are appended only for added providers.
+- **Waiting unban.** A real change clears `deferred_by` and writes an
+  `unban_deferral_cleared` audit entry with the change audit. The audit records
+  the Admin, reason, old and new provider names and ends; it names no marker.
+  Adding a provider alone leaves the end unchanged.
+- **Unchanged request.** Existing provider names with no new end return `200`
+  with no write, audit, WebSocket message or speaker call.
+- **Durability.** The new intent is saved before the speaker call. A confirmed
+  local add returns `200` with the full [mitigation](#get-mitigation) body,
+  including `upstreams` lines and the new `updated_at`. If the save succeeded but
+  the add was not confirmed, the answer is `202` with the same body and
+  `"announcement_outcome": "unconfirmed"`; reconciliation repairs the route on a
+  later pass. Neither answer proves delivery. A real change broadcasts
+  `mitigation_updated` with the redacted mitigation; markers and provider
+  community lists never appear.
+- **Version and retry.** `updated_at` strictly increases on a real change. If
+  the reply to the database COMMIT is lost, the answer is `503`
+  `creation_unknown` and the change may exist. Read the mitigation and its audit
+  before retrying. A retry with the old `expected_updated_at` returns `409`, so
+  a repeated change cannot apply twice.
+
+**Response:** The full mitigation object, same as [Get Mitigation](#get-mitigation).
+
+| Status | Meaning |
+|--------|---------|
+| 200 | Change saved and add accepted locally, or request unchanged; full mitigation body |
+| 202 | Change saved, speaker add not confirmed (`announcement_outcome: "unconfirmed"`); same body |
+| 400 | Malformed or invalid request body, unknown field, unknown or duplicate provider, invalid reason, or wrong `confirm_untested_providers` (`untested_provider_confirmation_required`, `details.providers`) |
+| 401 | Authentication required |
+| 403 | Caller is not an Admin, including Operator, Viewer and ingest tokens; Operator may [withdraw](#withdraw-mitigation) instead |
+| 404 | No such mitigation |
+| 409 | Stale `expected_updated_at`, wrong POP, not a live enforced leased blackhole, dry-run row, pending withdrawal, ownership or binding loss, or a stored provider left configuration or changed marker |
+| 422 | Missing first TTL or zero TTL (`ttl_required`), over-cap TTL (`ttl_out_of_bounds`), earlier end, safelist, victim ownership, provider prefix or inventory refusal |
+| 503 | Standby, lost fence, storage unavailable or unknown COMMIT (`creation_unknown`). Read the mitigation and audit before retrying |
 
 ### Get Mitigation
 

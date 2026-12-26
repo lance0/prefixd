@@ -13,8 +13,8 @@ prefixd -> speaker -> your edge router -> transit provider
 |--- prefixd can check this ---|-- you must check this --|
 ```
 
-Only an Admin can create such a blackhole, by hand, for at most one hour. Detectors
-never do.
+Only an Admin can create or change such a blackhole, by hand, for at most one hour.
+Detectors never do.
 
 ## Set it up
 
@@ -85,11 +85,62 @@ Do this before you need it, once for each provider and address family.
    traffic there shows that it works.
 4. Before the end prefixd sends the alert
    [`attack.ending`](alerting.md#blackholes-at-transit-providers). If the attack goes
-   on, create a new blackhole after the old one ended. A running one cannot be
-   extended.
+   on, [add a provider or set a later end](#change-a-running-blackhole) on the running
+   rule; otherwise create a new blackhole after the old one ended.
 
 > This address is offline for its users too. Less traffic in your detector does not prove
 > that the attack has ended: the traffic can be gone before your detector sees it.
+
+## Change a running blackhole
+
+A live rule can be changed without a withdrawal: add one or more providers, set a later
+end, or both. The rule keeps its ID, key, owner, next hop and standard communities. The
+speaker replaces the route in place.
+
+Read the rule for its current `updated_at`, then send the change:
+
+```bash
+UPDATED_AT=$(prefixdctl -f json mitigations get "$ID" | jq -er .updated_at)
+prefixdctl mitigations upstreams "$ID" \
+  --upstream transit-b --ttl-seconds 900 \
+  --expected-updated-at "$UPDATED_AT" \
+  --reason "Transit link full"
+```
+
+- **Only additions.** `--upstream` adds a provider and never replaces the set. A
+  provider already on the rule is a no-op. To remove one provider, withdraw the whole
+  rule; all its markers go away.
+- **New end.** `--ttl-seconds` sets the remaining time from now, not added time, at
+  most `min(blackhole.max_ttl_seconds, 3600)` (one hour by default). On a rule that
+  already has providers, the new end cannot be earlier than the current one (`422`).
+  Adding a provider alone leaves the end as it is. On a local rule, adding the first
+  provider requires `--ttl-seconds` and can replace the end with an earlier one.
+  `guardrails.max_lifetime_seconds` and the attack age do not limit this change.
+- **Exact version.** `--expected-updated-at` must be the `updated_at` from the detail
+  response, copied exactly. A stale value returns `409`. After a lost reply or `503`,
+  read the rule again before retrying; do not reuse the old value.
+- **Untested provider.** Adding a provider without a test date for the victim's address
+  family needs `--confirm-untested-provider NAME` for each new name. Only names being
+  added are confirmed. The API answer lists missing names in `details.providers`.
+- **Checks.** The safelist, inventory ownership and every selected provider's
+  `prefixes` are checked again for the whole rule. A safelist entry, lost ownership,
+  prefix or inventory loss refuses the change with `422`. A provider already on the
+  rule that left the configuration or changed its marker returns `409`; withdraw the
+  whole rule. A down edge-router session does not refuse the change. The change uses
+  no blackhole quota or creation-rate slot, and pausing automation does not stop it.
+- **Waiting unban.** A real change clears a waiting detector unban deferral and writes
+  `unban_deferral_cleared` to the audit log.
+- **Answers.** `200` means the change was saved and the speaker accepted the route, or
+  nothing changed. `202` with `announcement_outcome: "unconfirmed"` means the change
+  was saved but the speaker add is not confirmed. Check the rule again after reconciliation.
+  Neither answer proves delivery.
+- **Alert.** Ten minutes before the rule ends, `attack.ending` warns once for each
+  unchanged end. A new end gets its own warning; adding only a provider does not
+  repeat it.
+
+After a real change the provider lines show `unknown` until the next check reads the
+new route; the text says it is not checked yet. An added provider gets its line in the
+change answer as `unknown` and gets its state after that check.
 
 ## What each line means
 
@@ -109,7 +160,7 @@ lower value of both sides counts. The same is true for a withdrawal: see
 
 | Text after `unknown` | What to do |
 | --- | --- |
-| Not checked yet | Nothing. Normal after you create a rule; read again after the next check |
+| Not checked yet | Nothing. Normal after you create or change a rule; read again after the next check |
 | The last check could not read the speaker | See the controller log and whether rustbgpd runs |
 | The speaker did not have the route | Read again after the next check: prefixd adds the route again. If it stays, see the controller log |
 | The speaker had a different route | Find out what else writes routes to this speaker |
