@@ -206,6 +206,7 @@ class ManifestFixture(unittest.TestCase):
             )
             git("update-ref", f"refs/tags/v{tag}", tree)
         (self.source / "Cargo.toml").write_text('[package]\nversion = "1.2.0"\n')
+        (self.source / "CHANGELOG.md").write_text("## [Unreleased]\n\n## [1.2.0]\n\n## [1.1.0]\n")
 
         guide = self.source / "docs/how-to/upgrading.md"
         guide.parent.mkdir(parents=True)
@@ -288,11 +289,17 @@ class ManifestFixture(unittest.TestCase):
                         {
                             "from": "1.1.0",
                             "guide": "docs/how-to/upgrading.md#v110--120",
+                            "compose": "images_only",
+                            "points": [],
+                            "not_shown": {},
                             "migration": {"kind": "none", "schema_before": 2},
                         },
                         {
                             "from": "1.0.0",
                             "guide": "docs/how-to/upgrading.md#v100--120",
+                            "compose": "files",
+                            "points": [],
+                            "not_shown": {},
                             "migration": {"kind": "one_way", "schema_before": 1},
                         },
                     ]
@@ -744,6 +751,98 @@ class SpeakerPinTests(unittest.TestCase):
 
 
 class CheckPolicyTests(ManifestFixture):
+    def test_upgrade_note_coverage(self):
+        fragments = self.source / "changelog.d"
+        fragments.mkdir()
+        fragment = fragments / "upgrade.md"
+        guide = self.source / "docs/how-to/upgrading.md"
+        with guide.open("a") as file:
+            file.write("\n### First\n\n### Second\n\n### Skipped\n")
+        fragment.write_text(
+            "### Upgrade notes\n\n- See [alerts](../docs/how-to/alerting.md#first), "
+            "not `[example](docs/how-to/upgrading.md#first)`.\n"
+        )
+        self.assert_refused(self.check("1.1.0"), "Link this Upgrade notes bullet")
+        fragment.write_text(
+            "### Upgrade notes\n\n- [First change](../docs/how-to/upgrading.md#first); "
+            "see also [skipped release](../docs/how-to/upgrading.md#skipped).\n"
+            "- [Second change](../docs/how-to/upgrading.md#second).\n"
+        )
+        self.assert_refused(self.check("1.1.0"), "uncovered upgrade note")
+        covered = fragment.read_text()
+        fragment.write_text(covered + "- [Third change](../docs/how-to/upgrading.md#second).\n")
+        self.assert_refused(self.check("1.1.0"), "Two Upgrade notes link first to #second")
+        fragment.write_text(covered)
+        policy = self.policy()
+        hops = policy["releases"]["1.2.0"]["upgrades"]
+        for hop in hops:
+            hop["points"] = [
+                {
+                    "when": "before",
+                    "text": "Read the first change.",
+                    "guide": "docs/how-to/upgrading.md#first",
+                },
+                {"when": "after", "text": "Review the upgrade.", "guide": hop["guide"]},
+            ]
+            hop["not_shown"] = {"second": "Only affects standalone installs."}
+        result = self.check("1.1.0", policy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = hops[0]["guide"]
+        hops[0]["guide"] = "docs/how-to/upgrading.md#first"
+        self.assert_refused(self.check("1.1.0", policy), "does not name v")
+        hops[0]["guide"] = path
+        first = hops[0]["points"][0]
+        first["note"] = "old-hash"
+        self.assert_refused(self.check("1.1.0", policy), "unknown field note")
+        del first["note"]
+        fragment.unlink()
+        log = self.source / "CHANGELOG.md"
+        log.write_text(
+            "## [Unreleased]\n\n## [1.2.0]\n\n### Upgrade notes\n\n"
+            "- [Reworded\n  notice](docs/how-to/upgrading.md#first).\n"
+            "- [Another edit](docs/how-to/upgrading.md#second).\n"
+            "## [1.1.0]\n\n### Upgrade notes\n\n- [Skipped](docs/how-to/upgrading.md#skipped).\n"
+        )
+        self.assert_refused(self.qualify(policy), "uncovered upgrade note")
+        hops[1]["not_shown"]["skipped"] = "   "
+        self.assert_refused(self.qualify(policy), "reason")
+        hops[1]["not_shown"]["skipped"] = "No change to bundled deployments."
+        result = self.generate(policy=policy)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for hop in json.loads(self.manifest.read_text())["upgrades"]:
+            self.assertEqual(set(hop), {"from", "guide", "migration"})
+        hops[0]["not_shown"]["skipped"] = "Not on this path."
+        self.assert_refused(self.qualify(policy), "no upgrade note")
+        del hops[0]["not_shown"]["skipped"]
+        hops[0]["not_shown"]["first"] = "Duplicate disposition."
+        self.assert_refused(self.qualify(policy), "more than once")
+
+    def test_upgrade_notes_cannot_hide_outside_bullets_or_under_a_similar_heading(self):
+        log = self.source / "CHANGELOG.md"
+        for heading in (
+            "### Upgrade Notes",
+            "### Upgrade note",
+            "#### Upgrade notes",
+            "### Upgarde notes",
+        ):
+            with self.subTest(heading=heading):
+                log.write_text(f"## [Unreleased]\n\n{heading}\n\n- Hidden.\n")
+                self.assert_refused(self.check("1.1.0"), "exact heading")
+        for line in ("Hidden.", "* Hidden.", "+ Hidden.", "1. Hidden.", "  No previous bullet."):
+            with self.subTest(line=line):
+                log.write_text(
+                    f"## [Unreleased]\n\n## [1.2.0]\n\n### Upgrade notes\n\n{line}\n\n## [1.1.0]\n"
+                )
+                self.assert_refused(self.qualify(), "start a bullet")
+        log.write_text("## [Unreleased]\n\n### Upgrade notes\n\n- A note.\nStray paragraph.\n")
+        self.assert_refused(self.check("1.1.0"), "start a bullet")
+
+    def test_invalid_plan_policy(self):
+        for key, value in (("compose", "maybe"), ("points", {}), ("not_shown", [])):
+            policy = self.policy()
+            policy["releases"]["1.2.0"]["upgrades"][0][key] = value
+            self.assert_refused(self.qualify(policy), key)
+
     def check(self, version, policy=None):
         (self.source / "Cargo.toml").write_text(f'[package]\nversion = "{version}"\n')
         return self.check_source("check-policy", "--base", "refs/tags/v1.1.0", policy=policy)

@@ -398,6 +398,12 @@ does not count as covered.
 - Add a [changelog fragment](changelog.d/README.md) for every change operators
   can notice; don't edit `[Unreleased]` in CHANGELOG.md
 
+Link each Upgrade notes bullet to `../docs/how-to/upgrading.md#section` and
+use its first upgrade guide anchor in `points` or give a reason in `not_shown`
+for each path in `release/upgrades.json`. When opening a path, add the guide
+heading `### vX.Y.Z → next` (replace `next` with the target version), set
+`migration.kind` and set `compose` to `images_only` or `files`.
+
 ### Architecture Decision Records
 
 We document significant design decisions in [docs/adr/](docs/adr/). When making a change that affects the system's architecture (new dependency, new pattern, structural change), add an ADR following the existing format. See [ADR README](docs/adr/README.md) for the index and existing format.

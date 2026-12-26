@@ -122,9 +122,12 @@ With prefixd in `mode: dry-run`:
    `prefixdctl mitigations list --status active`.
 2. Drop the metric back below the threshold so the query still returns a normal
    value for `203.0.113.10`.
-3. Confirm the mitigation moves to `withdrawn`. If it stays active, check that
-   the query returned a value rather than an empty result and that **Disable
-   resolved message** is off.
+3. Confirm the mitigation moves to `withdrawn`. If a matching playbook or
+   `timers.unban_hold_seconds` sets a hold, a resolve answers `unban_deferred`
+   and the rule stays until `unban_hold_until`; use a playbook without a hold
+   for this test, or wait for the hold to end. Otherwise, if the rule stays
+   active, check that the query returned a value rather than an empty result
+   and that **Disable resolved message** is off.
 
 ## Limits and behavior
 
