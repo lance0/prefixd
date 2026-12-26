@@ -70,6 +70,7 @@ enum Cause {
     RouteMissing,
     RouteDifferent,
     NotAPeer(IpAddr),
+    SeveralPeers(IpAddr),
     NotSent(IpAddr),
 }
 
@@ -94,6 +95,14 @@ fn configured<'a>(
 fn is_router(address: &str, router: IpAddr) -> bool {
     let address = address.split('%').next().unwrap_or_default();
     address.parse() == Ok(router)
+}
+
+/// Whether more than one peer has the address of `router`. A link-local address
+/// can be used once on each interface, and the configuration names none.
+fn has_several_peers<'a>(router: IpAddr, addresses: impl Iterator<Item = &'a String>) -> bool {
+    let mut found = addresses.filter(|address| is_router(address, router));
+    let first = found.next();
+    found.any(|address| Some(address) != first)
 }
 
 /// `evidence` is what the current owner's last pass kept for the row. Unknown
@@ -129,14 +138,19 @@ fn path(
         (LocalRoute::Same, _) => return Path::Unknown(Cause::NotChecked),
     }
     let mut waiting = false;
+    let down_peers = || evidence.not_established_peers.iter().flatten();
     for &router in &upstream.edge_routers {
+        let addresses = (evidence.peers.iter().map(|peer| &peer.peer_address))
+            .chain(down_peers().map(|peer| &peer.peer_address));
+        if has_several_peers(router, addresses) {
+            return Path::Unknown(Cause::SeveralPeers(router));
+        }
         let sent = evidence
             .peers
             .iter()
             .find(|peer| is_router(&peer.peer_address, router))
             .map(|peer| peer.disposition == ExportDisposition::Committed);
-        let down = (evidence.not_established_peers.iter().flatten())
-            .any(|peer| is_router(&peer.peer_address, router));
+        let down = down_peers().any(|peer| is_router(&peer.peer_address, router));
         match sent {
             Some(true) => {}
             Some(false) => return Path::Unknown(Cause::NotSent(router)),
@@ -201,6 +215,10 @@ pub(crate) fn upstream_line(
         Cause::NotAPeer(router) => {
             format!("Edge router {router} is not a peer of the speaker. Check edge_routers.")
         }
+        Cause::SeveralPeers(router) => format!(
+            "The speaker has more than one peer with the address {router}, on different \
+             interfaces. prefixd cannot tell which one is the edge router."
+        ),
         Cause::NotSent(router) => format!(
             "Edge router {router} is connected, but the speaker did not send it the route. \
              See the export evidence."
@@ -303,15 +321,15 @@ fn unreached(
             found.push(entry(None));
             continue;
         };
-        found.extend(
-            (upstream.edge_routers.iter())
-                .filter(|router| {
-                    !sessions
-                        .iter()
-                        .any(|peer| is_router(&peer.address, **router) && peer.is_up())
-                })
-                .map(|router| entry(Some(*router))),
-        );
+        for &router in &upstream.edge_routers {
+            let up = (sessions.iter()).any(|peer| is_router(&peer.address, router) && peer.is_up());
+            if !up {
+                found.push(entry(Some(router)));
+            } else if has_several_peers(router, sessions.iter().map(|peer| &peer.address)) {
+                // One of them is connected, but it may not be the edge router.
+                found.push(entry(None));
+            }
+        }
     }
     found
 }
@@ -319,6 +337,7 @@ fn unreached(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bgp::SessionState;
 
     const AT: &str = "2026-12-25T10:00:00Z";
 
@@ -392,6 +411,58 @@ mod tests {
         }
         let alone = evidence(&[("198.51.100.9", NotEstablished)]);
         assert_eq!(seen(&alone), unknown(Cause::NotAPeer(second)));
+    }
+
+    /// A link-local address can be used once on each interface.
+    #[test]
+    fn a_link_local_router_with_several_peers_is_unknown() {
+        use ExportDisposition::*;
+        let router: IpAddr = "fe80::9".parse().unwrap();
+        let several = Path::Unknown(Cause::SeveralPeers(router));
+        let first = ("198.51.100.9", Committed);
+        for (one, two) in [
+            (Committed, NotEstablished),
+            (NotEstablished, Committed),
+            (Committed, Committed),
+            (NotEstablished, NotEstablished),
+            (Withheld, Committed),
+        ] {
+            let read = evidence(&[first, ("fe80::9%eth0", one), ("fe80::9%eth1", two)]);
+            assert_eq!(seen(&read), several, "{one:?} {two:?}");
+            assert!(not_sent(&read, &config()));
+        }
+        // Another address on the second interface is another router.
+        for (one, expected) in [(Committed, Path::Sent), (NotEstablished, Path::Waiting)] {
+            let read = evidence(&[first, ("fe80::9%eth0", one), ("fe80::8%eth1", Committed)]);
+            assert_eq!(seen(&read), expected);
+        }
+
+        let peer = |address: &str, up| PeerStatus {
+            address: address.into(),
+            state: if up {
+                SessionState::Established
+            } else {
+                SessionState::Active
+            },
+            ..Default::default()
+        };
+        let not_checked = vec![None];
+        let down = vec![Some(router)];
+        for (one, two, expected) in [
+            (Some(true), Some(false), &not_checked),
+            (Some(false), Some(true), &not_checked),
+            (Some(true), Some(true), &not_checked),
+            (Some(false), Some(false), &down),
+            (Some(true), None, &vec![]),
+            (Some(false), None, &down),
+        ] {
+            let mut sessions = vec![peer("198.51.100.9", true)];
+            sessions.extend(one.map(|up| peer("fe80::9%eth0", up)));
+            sessions.extend(two.map(|up| peer("fe80::9%eth1", up)));
+            let found = unreached(&intent(), &config(), Some(&sessions));
+            let found: Vec<_> = found.into_iter().map(|entry| entry.router).collect();
+            assert_eq!(&found, expected, "{one:?} {two:?}");
+        }
     }
 
     #[test]

@@ -150,8 +150,9 @@ pub struct UpstreamProvider {
 #[serde(deny_unknown_fields)]
 pub struct UnreachedRouter {
     pub provider: String,
-    /// It had no session at that time. Absent: the sessions could not be read,
-    /// or the provider was no longer in the configuration.
+    /// It had no session at that time. Absent: the sessions could not be read or
+    /// did not tell which peer it is, the provider was no longer in the
+    /// configuration, or the rule ended in dry-run mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router: Option<IpAddr>,
 }

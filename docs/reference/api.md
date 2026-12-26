@@ -2796,7 +2796,7 @@ absent for a local blackhole:
 | --- | --- |
 | `sent_to_edge_router` | In the last reconciliation pass the speaker held exactly the saved route, and every edge router of the provider was Established and committed |
 | `waiting_for_session` | The speaker held the route and at least one edge router of the provider was not Established. Nothing else was wrong |
-| `unknown` | Everything else. `warning` gives the reason: not checked since the last change of the rule, a controller in standby, a failed check, a missing or different route, an edge router that was not sent the route or is no peer, or a changed provider |
+| `unknown` | Everything else. `warning` gives the reason: not checked since the last change of the rule, a controller in standby, a failed check, a missing or different route, an edge router that was not sent the route, is no peer or shares its link-local address with another peer, or a changed provider |
 | `not_selected` | The request left this provider out |
 
 `unknown` wins over `waiting_for_session`, which wins over `sent_to_edge_router`. A new
