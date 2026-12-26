@@ -42,9 +42,9 @@ pub(crate) struct Args {
     /// Independent JSON object mapping release tags to full source commit IDs
     #[arg(long, requires = "bundle_dir")]
     tags: Option<PathBuf>,
-    /// Online only: the private home `cosign initialize` populated.
+    /// Shared by the target and source. Offline selection waits for local evidence.
     #[arg(skip)]
-    trust_home: Option<PathBuf>,
+    trust: std::sync::Arc<tokio::sync::OnceCell<signature::Trust>>,
 }
 
 #[derive(Serialize)]
@@ -121,6 +121,7 @@ impl Failure {
 // Never relay child output or stderr: even a diagnostic can include credentials.
 #[derive(Debug, PartialEq, Eq)]
 enum CommandError {
+    Missing,
     Unavailable,
     Output,
     TimedOut,
@@ -128,27 +129,65 @@ enum CommandError {
     Crashed,
 }
 
-async fn capture(mut cmd: Command) -> Result<Vec<u8>, CommandError> {
+const COMMAND_LIMIT: Duration = Duration::from_secs(20);
+
+async fn capture(cmd: Command) -> Result<Vec<u8>, CommandError> {
+    capture_with(cmd, COMMAND_LIMIT, None).await
+}
+
+async fn capture_with(
+    mut cmd: Command,
+    limit: Duration,
+    diagnostics: Option<&mut Vec<u8>>,
+) -> Result<Vec<u8>, CommandError> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if diagnostics.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| CommandError::Unavailable)?;
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => CommandError::Missing,
+            _ => CommandError::Unavailable,
+        })?;
     let mut pipe = child
         .stdout
         .take()
         .expect("piped stdout")
         .take(LIMIT as u64 + 1);
-    timeout(Duration::from_secs(20), async {
+    timeout(limit, async {
         let mut bytes = Vec::new();
-        pipe.read_to_end(&mut bytes)
-            .await
-            .map_err(|_| CommandError::Output)?;
-        if bytes.len() > LIMIT {
-            return Err(CommandError::Output);
-        }
+        let read_stdout = async {
+            pipe.read_to_end(&mut bytes)
+                .await
+                .map_err(|_| CommandError::Output)?;
+            if bytes.len() > LIMIT {
+                return Err(CommandError::Output);
+            }
+            Ok(())
+        };
+        let read_stderr = async {
+            if let Some(buffer) = diagnostics {
+                const MAX: usize = 64 * 1024;
+                child
+                    .stderr
+                    .take()
+                    .expect("piped stderr")
+                    .take(MAX as u64 + 1)
+                    .read_to_end(buffer)
+                    .await
+                    .map_err(|_| CommandError::Output)?;
+                if buffer.len() > MAX {
+                    return Err(CommandError::Output);
+                }
+            }
+            Ok(())
+        };
+        tokio::try_join!(read_stdout, read_stderr)?;
         match child.wait().await.ok().and_then(|status| status.code()) {
             Some(0) => Ok(bytes),
             Some(code) => Err(CommandError::Exited(code)),
@@ -214,8 +253,7 @@ struct Evidence {
     bundle: Vec<u8>,
     root: Option<Vec<u8>>,
     commit: Option<String>,
-    // Online: verify with this home's initialized trusted root.
-    home: Option<PathBuf>,
+    trust: std::sync::Arc<tokio::sync::OnceCell<signature::Trust>>,
 }
 
 impl Evidence {
@@ -238,13 +276,10 @@ impl Evidence {
                 bundle,
                 root: Some(root),
                 commit,
-                home: None,
+                trust: args.trust.clone(),
             });
         }
-        let home = args
-            .trust_home
-            .clone()
-            .ok_or(Operational("Sigstore trust was not initialized"))?;
+        args.trust.get_or_try_init(signature::initialize).await?;
         let http = release_http()?;
         let base = format!("https://github.com/{REPO}/releases/download/{tag}");
         let (manifest, bundle) = tokio::try_join!(
@@ -266,7 +301,7 @@ impl Evidence {
             bundle,
             root: None,
             commit,
-            home: Some(home),
+            trust: args.trust.clone(),
         })
     }
 }
@@ -328,18 +363,11 @@ fn versions(args: &Args) -> Result<(), Failure> {
 }
 
 async fn check(
-    args: &mut Args,
+    args: &Args,
     report: &mut Report,
     controller: &crate::Client,
 ) -> Result<(), Failure> {
     versions(args)?;
-    // Lives until the last verification, including the source release.
-    let mut trust = None;
-    if args.bundle_dir.is_none() {
-        let dir = trust.insert(signature::initialize().await?);
-        args.trust_home = Some(signature::home(dir.path()));
-    }
-    let args = &*args;
     let manifest = authenticate(args, &args.to, report).await?;
     report.hop = "unlisted";
     let upgrade = hop(&manifest, &args.from_version)?;
@@ -351,13 +379,9 @@ async fn check(
     Ok(())
 }
 
-pub(crate) async fn run(
-    mut args: Args,
-    format: OutputFormat,
-    controller: &crate::Client,
-) -> ExitCode {
+pub(crate) async fn run(args: Args, format: OutputFormat, controller: &crate::Client) -> ExitCode {
     let mut report = Report::new();
-    let (code, status, reason) = match check(&mut args, &mut report, controller).await {
+    let (code, status, reason) = match check(&args, &mut report, controller).await {
         Ok(()) => (
             7,
             "manual only",
