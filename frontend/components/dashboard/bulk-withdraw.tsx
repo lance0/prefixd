@@ -5,7 +5,7 @@ import { X } from "lucide-react"
 import { elementOf, mainContent } from "@/components/dashboard/details"
 import type { Picking } from "@/components/dashboard/list"
 import { RuleAction } from "@/components/dashboard/rule-parts"
-import { WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-dialog"
+import { AddedAgain, WithdrawConfirmDialog } from "@/components/dashboard/withdraw-confirm-dialog"
 import { WithdrawalPendingPill } from "@/components/dashboard/withdrawal-pending"
 import { useTimeFormat } from "@/components/time-zone-provider"
 import { Button } from "@/components/ui/button"
@@ -593,10 +593,13 @@ export function useBulkWithdraw(rows: Mitigation[] | undefined, of: string): { p
         title={bulkTargets.length === 1 ? "Withdraw the selected rule?" : `Withdraw ${bulkTargets.length} rules?`}
         keepLabel={bulkOutcomes.size > 0 ? "Close" : "Keep rules"}
         description={
-          <p>
-            prefixd stops asking routers to apply {bulkActionableCount === 1 ? "one rule" : `${bulkActionableCount} rules`}.
-            Rules may still be active on the router until each deletion is confirmed. Router convergence and traffic filtering are not verified here.
-          </p>
+          <>
+            <p>
+              prefixd stops asking routers to apply {bulkActionableCount === 1 ? "one rule" : `${bulkActionableCount} rules`}.
+              Rules may still be active on the router until each deletion is confirmed. Router convergence and traffic filtering are not verified here.
+            </p>
+            <AddedAgain rules={bulkTargets} />
+          </>
         }
         reasonPlaceholder="For example: false positives, the attack is over"
         submitLabel={bulkSubmitLabel}

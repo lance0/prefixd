@@ -992,6 +992,9 @@ exit code follows the preview response's HTTP status (see
 exits 1. Creation after a passed preview still repeats all admission checks on
 the server.
 
+`--ttl-seconds` is required and has no default. The dashboard form starts at 30
+minutes instead.
+
 ### Extend Mitigation Lifetime
 
 ```bash

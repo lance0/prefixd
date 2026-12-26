@@ -34,6 +34,7 @@ async function openForm(onOpenChange = vi.fn()) {
   await settle()
   fill(/^Destination IP or CIDR/, request.victim_ip)
   fill(/^Destination ports/, "443")
+  fill(/^TTL/, String(request.ttl_seconds))
   fill(/^Reason/, request.reason)
 
   return view

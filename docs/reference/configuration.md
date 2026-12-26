@@ -2285,9 +2285,11 @@ refuses the save and the dashboard shows its message. The sample preview lists
 observing playbooks separately and marks a trial `too_large` only when its
 rules exceed the 256-rule preview limit; other refusals show their reason.
 **Add rule** skips observing playbooks and says when only an observing
-playbook matches; it does not prefill from one. When a match changes and no
-enforced playbook supplies an action, the action must be chosen. A refresh
-leaves the fields in place and blocks checks and creation until the vector is
+playbook matches; it does not prefill from one. It never takes the TTL of a
+playbook, which is meant for a rule that a detector keeps extending: the form
+starts at 30 minutes, or at the site's limit if that is lower. When a match
+changes and no enforced playbook supplies an action, the action must be chosen.
+A refresh leaves the fields in place and blocks checks and creation until the vector is
 chosen again if prefilled values came from a playbook that no longer matches;
 changing the destination or ports clears unedited prefilled fields. A confirmed
 save failure stays visible in the workspace, and another attempt checks the
