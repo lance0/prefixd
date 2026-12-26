@@ -390,6 +390,13 @@ describe("the size of the menu", () => {
     fireEvent.click(within(drawer).getByRole("link", { name: "Playbooks" }))
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument())
   })
+
+  it("changes width without a transition, so labels are never shown clipped", async () => {
+    await open("/events")
+    const sidebar = screen.getByRole("complementary", { name: "Menu" })
+    expect(sidebar.className).toContain("transition-[border-color]")
+    expect(sidebar.className).not.toContain("transition-[width")
+  })
 })
 
 describe("Overview or Live", () => {

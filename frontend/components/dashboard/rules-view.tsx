@@ -25,7 +25,7 @@ import { usePermissions } from "@/hooks/use-permissions"
 import { useUrlFilters } from "@/hooks/use-url-filters"
 import { openAddRule } from "@/lib/add-rule"
 import { apiErrorMessage, formatRoutingScope, getAllMitigations, getMitigations, isNotFound, readBlackholeSettings, type Mitigation } from "@/lib/api"
-import { ruleRow, vectorName, type RuleRow } from "@/lib/rule-row"
+import { ruleRow, type RuleRow } from "@/lib/rule-row"
 import { forRecord } from "@/lib/rule-state"
 
 const FILTERS = ["q", "status", "customer", "pop"] as const
@@ -91,7 +91,7 @@ function End({ row }: { row: RuleRow }) {
 const COLUMNS: Column<RuleRow>[] = [
   { label: "Status", className: "w-36", cell: (row) => <State row={row} /> },
   {
-    label: "Address", isMain: true, cell: (row) => <Address>{row.address}</Address>, says: ({ mitigation }) => vectorName(mitigation.vector),
+    label: "Address", isMain: true, cell: (row) => <Address>{row.address}</Address>, says: (row) => row.attack,
     after: ({ mitigation, service }) => (
       <>
         <span className="truncate text-muted-foreground @max-4xl:hidden">{mitigation.vpn_scope?.name ?? service}</span>
@@ -101,12 +101,14 @@ const COLUMNS: Column<RuleRow>[] = [
     below: (row) => <span className="flex flex-wrap items-center gap-x-2 gap-y-1"><State row={row} /><RuleAction rule={row.mitigation} />{row.state.group === "ended" ? null : <RuleEnd row={row} />}{row.mitigation.upstreams ? <span className="basis-full text-muted-foreground"><Match row={row} /></span> : null}</span>,
   },
   { label: "Rule", className: "w-72 @max-4xl:w-40", cell: (row) => <span className="flex items-center gap-2.5 whitespace-nowrap"><RuleAction rule={row.mitigation} /><span title={row.mitigation.upstreams ? undefined : describeMatch(row.mitigation)} className="truncate text-muted-foreground @max-4xl:hidden"><Match row={row} /></span></span> },
-  { label: "Attack", className: "w-40 max-w-40 @max-3xl:hidden", cell: ({ mitigation }) => <Name>{vectorName(mitigation.vector)}</Name> },
+  { label: "Attack", className: "w-40 max-w-40 @max-3xl:hidden", cell: (row) => <Name>{row.attack}</Name> },
   { label: "Time left", className: "w-36", cell: (row) => <End row={row} /> },
 ]
 
+const BLACKHOLE_SETUP_GUIDE = "https://github.com/lance0/prefixd/blob/main/docs/reference/configuration.md#blackhole"
+
 /** The forms that start empty. "Add rule" at the top of every page starts from a playbook. */
-function AddByHand({ canBlackhole }: { canBlackhole: boolean }) {
+function AddByHand({ canBlackhole, blackholeOff }: { canBlackhole: boolean; blackholeOff: boolean }) {
   return (
     <DropdownMenu>
       <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}>Add by hand<ChevronDown aria-hidden="true" /></DropdownMenuTrigger>
@@ -117,6 +119,10 @@ function AddByHand({ canBlackhole }: { canBlackhole: boolean }) {
         {canBlackhole ? (
           <DropdownMenuItem className="items-start py-1.5" onClick={() => openAddRule("blackhole")}>
             <span>Blackhole an address<span className="block text-xs text-muted-foreground">Drops everything that is sent to it</span></span>
+          </DropdownMenuItem>
+        ) : blackholeOff ? (
+          <DropdownMenuItem disabled className="items-start py-1.5" aria-description="Blackhole creation is off in prefixd.yaml.">
+            <span>Blackhole an address<span className="block text-xs text-muted-foreground">Off in prefixd.yaml. <a href={BLACKHOLE_SETUP_GUIDE} target="_blank" rel="noopener noreferrer" className="pointer-events-auto underline underline-offset-2 hover:text-foreground" onClick={(event) => event.stopPropagation()}>How to turn it on<span className="sr-only"> (opens in a new tab)</span></a></span></span>
           </DropdownMenuItem>
         ) : null}
       </DropdownMenuContent>
@@ -132,7 +138,9 @@ function Rules() {
   const router = useRouter()
   const { canWithdraw, isAdmin, role } = usePermissions()
   const { data: config } = useConfigSettings()
-  const canBlackhole = isAdmin && readBlackholeSettings(config?.settings)?.enabled !== false
+  const blackhole = isAdmin ? readBlackholeSettings(config?.settings) : null
+  const canBlackhole = isAdmin && blackhole?.enabled !== false
+  const blackholeOff = isAdmin && blackhole?.enabled === false
   const { context } = useNowView()
   const names = useNames()
   const { attackOf } = useAttackRates(HOUR)
@@ -174,7 +182,7 @@ function Rules() {
       <PageHeader
         title="Rules"
         note={<>What prefixd limits, drops or marks, the {isByEnd ? "next to end" : "newest"} first. Routers do not report whether they apply a rule.{role === "viewer" ? " Only an operator or admin can add or change rules." : null}</>}
-        actions={<>{canWithdraw ? <AddByHand canBlackhole={canBlackhole} /> : null}<ExportButton name="mitigations" headers={CSV} read={async () => (await getAllMitigations(queryOf(values))).map(csvRow)} isEmpty={!list.rows?.length || list.isOld || list.error !== undefined} /></>}
+        actions={<>{canWithdraw ? <AddByHand canBlackhole={canBlackhole} blackholeOff={blackholeOff} /> : null}<ExportButton name="mitigations" headers={CSV} read={async () => (await getAllMitigations(queryOf(values))).map(csvRow)} isEmpty={!list.rows?.length || list.isOld || list.error !== undefined} /></>}
       />
       <Filters onClear={isFiltered ? clear : null}>
         <TextFilter key={cleared} label="Search rules" placeholder="Address, customer or ID" value={values.q} onChange={(q, isStep) => change({ q }, isStep)} />

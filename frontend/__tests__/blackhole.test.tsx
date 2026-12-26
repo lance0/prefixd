@@ -104,6 +104,42 @@ describe("blackhole creation", () => {
     expect(screen.queryByRole("menuitem", { name: /^Blackhole an address/ }) !== null).toBe(visible)
   })
 
+  it("shows an Admin a disabled entry that says blackholes are off, links to turning them on, and can be reached with the keyboard", async () => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { pop: "test-pop", mode: "enforced", blackhole: { enabled: false, leased: false, max_ttl_seconds: 3600, upstreams: [] } }, loaded_at: createdAt }))
+    signIn(controller, "credentials", operatorResponse("admin"))
+    await act(async () => {
+      renderApp(<RulesView />, { url: "/mitigations" })
+    })
+    await settle()
+    await screen.findByText("203.0.113.10")
+    const menu = await screen.findByRole("button", { name: "Add by hand" })
+    fireEvent.click(menu)
+    const item = await screen.findByRole("menuitem", { name: /^Blackhole an address/ })
+    expect(item).toHaveAttribute("aria-disabled", "true")
+    expect(item).toHaveAccessibleDescription("Blackhole creation is off in prefixd.yaml.")
+    expect(item).toHaveTextContent("Off in prefixd.yaml")
+    const link = within(item).getByRole("link", { name: /How to turn it on/ })
+    expect(link).toHaveAttribute("href", "https://github.com/lance0/prefixd/blob/main/docs/reference/configuration.md#blackhole")
+    // The disabled item stays in the menu's keyboard order.
+    fireEvent.keyDown(menu, { key: "ArrowDown" })
+    fireEvent.keyDown(document.activeElement ?? menu, { key: "ArrowDown" })
+    expect(item).toHaveFocus()
+  })
+
+  it("keeps the blackhole entry active for an Admin when the settings do not say it is off", async () => {
+    controller.route("GET", "/v1/config/settings", () => json({ settings: { pop: "test-pop", mode: "enforced" }, loaded_at: createdAt }))
+    signIn(controller, "credentials", operatorResponse("admin"))
+    await act(async () => {
+      renderApp(<RulesView />, { url: "/mitigations" })
+    })
+    await settle()
+    await screen.findByText("203.0.113.10")
+    fireEvent.click(await screen.findByRole("button", { name: "Add by hand" }))
+    const item = await screen.findByRole("menuitem", { name: /^Blackhole an address/ })
+    expect(item).not.toHaveAttribute("aria-disabled")
+    expect(item).toHaveTextContent("Drops everything that is sent to it")
+  })
+
   function fill(label: RegExp, value: string) {
     fireEvent.change(screen.getByLabelText(label), { target: { value } })
   }

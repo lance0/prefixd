@@ -203,6 +203,34 @@ the account is deleted. In `none` mode that page is read-only.
 In `mtls` mode the dashboard is unavailable. Use `prefixdctl operators` to
 manage accounts in either mode.
 
+### Forgotten password
+
+An Admin signed in to the dashboard can set another account's password under
+**Settings → Access**: select the account, then **Change password**. That ends
+every session of the account. When the only Admin has forgotten the password
+and nobody can sign in, create a temporary Admin with `prefixdctl` and its
+hidden password prompt. Do not pass `--password`: it would stay in shell
+history and process arguments. On the Compose stack run:
+
+```bash
+docker compose exec prefixd-rustbgpd prefixdctl operators create --username recovery --role admin
+```
+
+Enter a password at each prompt. Sign in as `recovery`, open **Settings →
+Access**, select the old account, and choose **Change password** to set its new
+password. Sign out, sign in as the old account, then select `recovery` under
+**Settings → Access** and delete it.
+
+On a bare-metal installation, run the same command as the service user with
+`DATABASE_URL` set from `/etc/default/prefixd`:
+
+```bash
+sudo -u rustbgpd sh -c 'set -a; . /etc/default/prefixd; exec /usr/local/bin/prefixdctl operators create --username recovery --role admin'
+```
+
+With directory sign-in (OIDC), the directory owns the password; reset it
+there. `prefixdctl operators` manages local accounts only.
+
 ### Create API Tokens
 
 Detectors and automation authenticate with named API tokens, created the same
