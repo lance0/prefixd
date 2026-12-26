@@ -5,14 +5,16 @@ use std::{
     collections::HashMap,
     fmt,
     net::IpAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use ipnet::IpNet;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
-use super::{ActionType, FlowSpecAction, MatchCriteria};
+use super::{ActionType, ExportedPeer, FlowSpecAction, MatchCriteria, Mitigation};
 
 /// Largest report the reader writes and the controller reads.
 pub const MAX_REPORT_BYTES: usize = 1024 * 1024;
@@ -284,7 +286,9 @@ enum Standing {
 /// The latest report of each router. Whoever reads the files passes both clocks.
 #[derive(Default)]
 pub struct RouterReports {
-    held: HashMap<String, Held>,
+    held: HashMap<String, Arc<Held>>,
+    /// At least one file could not be used, so a router may be missing here.
+    unusable: bool,
     loaded: bool,
 }
 
@@ -299,34 +303,35 @@ pub struct ExportedRule<'a> {
     /// rate or action is a new row.
     pub created_at: Timestamp,
     /// When this controller first saw the rule committed to this peer.
-    pub first_exported_at: Option<Timestamp>,
+    pub first_exported_at: Timestamp,
     pub peer: IpAddr,
-    pub session_age_seconds: Option<f64>,
+    pub session_started_at: Option<Timestamp>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RouterVerdict {
     /// The router reports a matching entry. That does not prove dropped traffic.
-    Matching {
-        router: RouterName,
-        version: JunosVersion,
-    },
-    Adding(RouterName),
-    Refused(RouterName),
+    Matching,
+    Adding,
+    Refused,
     /// Absent from one complete read.
-    NotSeen(RouterName),
+    NotSeen,
     Unknown(UnknownReason),
     NotChecked(NotCheckedReason),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NotCheckedReason {
     NoReport,
     RuleKind,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UnknownReason {
+    /// A report file could not be used, and it may be the one of this peer.
+    UnusableReport,
     TwoReports,
     /// No read counts for this rule yet.
     WaitingForRead,
@@ -334,29 +339,79 @@ pub enum UnknownReason {
     Clock,
     Expired,
     SessionAge,
-    Read(ReadError),
     /// An entry that could be this rule, or cover it, could not be read.
     UnreadEntry,
-    Entry(UnclearReason),
     OtherRate,
+    #[serde(untagged)]
+    Read(ReadError),
+    #[serde(untagged)]
+    Entry(UnclearReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RouterState {
+    Matching,
+    Adding,
+    Refused,
+    NotSeen,
+    Unknown,
+    NotChecked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum RouterReason {
+    Unknown(UnknownReason),
+    NotChecked(NotCheckedReason),
+}
+
+/// What the latest report of one router says about a rule. It is about a matching
+/// entry on the router, not about traffic.
+#[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
+pub struct RouterEvidence {
+    /// The peer that the rule is exported to.
+    #[schema(example = "192.0.2.10")]
+    pub peer_address: String,
+    pub state: RouterState,
+    /// Why the state is `unknown` or `not_checked`; `null` for the others.
+    #[schema(value_type = Option<String>, example = "expired")]
+    pub reason: Option<RouterReason>,
+    /// Name from the settings of the reader; `null` without one report for this peer.
+    #[schema(value_type = Option<String>, example = "edge-1")]
+    pub router: Option<RouterName>,
+    /// Junos version that the router reports.
+    #[schema(value_type = Option<String>, example = "25.4R1.12")]
+    pub version: Option<JunosVersion>,
+    /// Whether the answers of this version were compared with received packets.
+    pub version_tested: Option<bool>,
+    /// When the read ended.
+    pub read_at: Option<Timestamp>,
 }
 
 impl RouterReports {
-    /// Replace the held reports by the files found in one pass, by router name.
-    /// A file that cannot be used is absent.
-    pub fn load(&mut self, files: Vec<(String, Vec<u8>)>, wall: Timestamp, mono: Instant) {
-        let mut next = HashMap::with_capacity(files.len());
+    /// The reports after one pass over the files, by router name. `None` is a file
+    /// that could not be read.
+    pub fn next(
+        &self,
+        files: Vec<(String, Option<Vec<u8>>)>,
+        wall: Timestamp,
+        mono: Instant,
+    ) -> Self {
+        let mut held = HashMap::with_capacity(files.len());
+        let mut unusable = false;
         for (name, bytes) in files {
-            if let Some(same) = self.held.remove(&name).filter(|old| old.bytes == bytes) {
-                next.insert(name, same);
+            if let Some(same) =
+                (self.held.get(&name)).filter(|old| Some(&old.bytes) == bytes.as_ref())
+            {
+                held.insert(name, same.clone());
                 continue;
             }
-            let Ok(report) = RouterReport::parse(&bytes) else {
+            let report = (bytes.as_deref()).and_then(|bytes| RouterReport::parse(bytes).ok());
+            let (Some(bytes), Some(report)) = (bytes, report.filter(|r| r.router.0 == name)) else {
+                unusable = true;
                 continue;
             };
-            if report.router.0 != name {
-                continue;
-            }
             let standing = if report.finished_at > wall {
                 Standing::Future
             } else if !self.loaded {
@@ -364,18 +419,75 @@ impl RouterReports {
             } else {
                 Standing::Usable
             };
-            next.insert(
-                name,
-                Held {
-                    bytes,
-                    first_seen: mono,
-                    report,
-                    standing,
-                },
-            );
+            let new = Held {
+                bytes,
+                first_seen: mono,
+                report,
+                standing,
+            };
+            held.insert(name, Arc::new(new));
         }
-        self.held = next;
-        self.loaded = true;
+        Self {
+            held,
+            unusable,
+            loaded: true,
+        }
+    }
+
+    pub fn has_unusable_file(&self) -> bool {
+        self.unusable
+    }
+
+    /// The only report for this peer.
+    fn of_peer(&self, peer: IpAddr) -> Result<&Held, RouterVerdict> {
+        let mut reports = self.held.values().filter(|h| h.report.local == peer);
+        match (reports.next(), reports.next()) {
+            (Some(held), None) => Ok(held),
+            (Some(_), Some(_)) => Err(RouterVerdict::Unknown(UnknownReason::TwoReports)),
+            (None, _) if self.unusable => {
+                Err(RouterVerdict::Unknown(UnknownReason::UnusableReport))
+            }
+            (None, _) => Err(RouterVerdict::NotChecked(NotCheckedReason::NoReport)),
+        }
+    }
+
+    pub fn evidence(
+        &self,
+        rule: &Mitigation,
+        peer: &ExportedPeer,
+        wall: Timestamp,
+        mono: Instant,
+    ) -> RouterEvidence {
+        let exported = ExportedRule {
+            criteria: &rule.match_criteria,
+            action_type: rule.action_type,
+            rate_bps: rule.action_params.rate_bps,
+            created_at: rule.created_at,
+            first_exported_at: peer.first_seen_at,
+            peer: peer.address,
+            session_started_at: peer.session_started_at,
+        };
+        let (state, reason) = match self.verdict(&exported, wall, mono) {
+            RouterVerdict::Matching => (RouterState::Matching, None),
+            RouterVerdict::Adding => (RouterState::Adding, None),
+            RouterVerdict::Refused => (RouterState::Refused, None),
+            RouterVerdict::NotSeen => (RouterState::NotSeen, None),
+            RouterVerdict::Unknown(why) => (RouterState::Unknown, Some(RouterReason::Unknown(why))),
+            RouterVerdict::NotChecked(why) => {
+                (RouterState::NotChecked, Some(RouterReason::NotChecked(why)))
+            }
+        };
+        let report = self.of_peer(peer.address).ok().map(|held| &held.report);
+        let version = report.and_then(|report| report.version.clone());
+        RouterEvidence {
+            peer_address: peer.address.to_string(),
+            state,
+            reason,
+            router: report.map(|report| report.router.clone()),
+            version_tested: version.as_ref().map(JunosVersion::is_tested),
+            version,
+            read_at: report.map(|report| report.finished_at),
+        }
     }
 
     pub fn verdict(
@@ -388,13 +500,10 @@ impl RouterReports {
         let Some((host, wanted, rate)) = expected(rule) else {
             return NotChecked(NotCheckedReason::RuleKind);
         };
-        let mut reports = self.held.values().filter(|h| h.report.local == rule.peer);
-        let Some(held) = reports.next() else {
-            return NotChecked(NotCheckedReason::NoReport);
+        let held = match self.of_peer(rule.peer) {
+            Ok(held) => held,
+            Err(verdict) => return verdict,
         };
-        if reports.next().is_some() {
-            return Unknown(UnknownReason::TwoReports);
-        }
         let report = &held.report;
         match held.standing {
             Standing::Usable => {}
@@ -412,15 +521,11 @@ impl RouterReports {
         {
             return Unknown(UnknownReason::Expired);
         }
-        let (families, version) = match (&report.error, &report.families, &report.version) {
-            (None, Some(families), Some(version)) => (families, version),
-            (error, ..) => return Unknown(UnknownReason::Read(error.unwrap_or(ReadError::Reply))),
+        let families = match (&report.error, &report.families) {
+            (None, Some(families)) => families,
+            (error, _) => return Unknown(UnknownReason::Read(error.unwrap_or(ReadError::Reply))),
         };
-        let Some(session_start) = rule
-            .session_age_seconds
-            .and_then(|age| SignedDuration::try_from_secs_f64(age).ok())
-            .and_then(|age| wall.checked_sub(age).ok())
-        else {
+        let Some(session_start) = rule.session_started_at else {
             return Unknown(UnknownReason::SessionAge);
         };
         // The second test holds when the wall clock was set back in between.
@@ -451,15 +556,13 @@ impl RouterReports {
             .iter()
             .filter(|row| row.dst == IpNet::from(host) && row.matches.as_ref() == Some(&wanted));
         let Some(row) = same.next() else {
-            let ready = rule
-                .first_exported_at
-                .map(|at| at.max(rule.created_at).max(session_start))
-                .and_then(|at| at.checked_add(SETTLE).ok());
-            return match ready {
-                Some(ready) if report.started_at >= ready => {
-                    RouterVerdict::NotSeen(report.router.clone())
-                }
-                _ => Unknown(UnknownReason::WaitingForRead),
+            let latest = (rule.first_exported_at)
+                .max(rule.created_at)
+                .max(session_start);
+            return if report.started_at.duration_since(latest) >= SETTLE {
+                RouterVerdict::NotSeen
+            } else {
+                Unknown(UnknownReason::WaitingForRead)
             };
         };
         if same.next().is_some() {
@@ -470,12 +573,9 @@ impl RouterReports {
                 row.reason.unwrap_or(UnclearReason::Route),
             )),
             _ if row.rate != Some(rate) => Unknown(UnknownReason::OtherRate),
-            RowState::Adding => RouterVerdict::Adding(report.router.clone()),
-            RowState::Refused => RouterVerdict::Refused(report.router.clone()),
-            RowState::Installed => RouterVerdict::Matching {
-                router: report.router.clone(),
-                version: version.clone(),
-            },
+            RowState::Adding => RouterVerdict::Adding,
+            RowState::Refused => RouterVerdict::Refused,
+            RowState::Installed => RouterVerdict::Matching,
         }
     }
 }

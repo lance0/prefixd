@@ -5,9 +5,10 @@
 //! does not prove the peer received, accepted, installed or enforces it.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::RwLock;
 
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -186,6 +187,20 @@ pub struct BlackholeExportEvidence {
     #[serde(skip)]
     #[schema(ignore)]
     pub(crate) row: Option<super::ObservedRow>,
+    /// The peers in `peers` with a committed export; never serialized.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub(crate) exported: Vec<ExportedPeer>,
+}
+
+/// One peer that a rule is exported to, for the reports of the router reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportedPeer {
+    pub address: IpAddr,
+    /// When a pass of this controller first found the export, and every pass since.
+    pub first_seen_at: Timestamp,
+    /// `None` when the speaker does not report it.
+    pub session_started_at: Option<Timestamp>,
 }
 
 fn evidence_peers_stale(
@@ -241,7 +256,34 @@ impl BlackholeExportEvidence {
             error: None,
             read_cause: ExportReadCause::Failed,
             row: None,
+            exported: vec![],
         }
+    }
+
+    /// Note the committed peers once the read has ended. `sessions` are from before
+    /// `at`, so a session start can only come out too late.
+    pub(crate) fn note_exports(
+        &mut self,
+        sessions: Option<&[PeerStatus]>,
+        at: Timestamp,
+        read_at: Timestamp,
+    ) {
+        let started = |address: &str| {
+            let sessions = sessions.unwrap_or_default();
+            let session = sessions.iter().find(|session| session.address == address)?;
+            let age = SignedDuration::try_from_secs_f64(session.session_age_seconds?).ok()?;
+            at.checked_sub(age).ok()
+        };
+        self.exported = (self.peers.iter())
+            .filter(|peer| peer.disposition == ExportDisposition::Committed)
+            .filter_map(|peer| {
+                Some(ExportedPeer {
+                    address: peer.peer_address.parse().ok()?,
+                    first_seen_at: read_at,
+                    session_started_at: started(&peer.peer_address),
+                })
+            })
+            .collect();
     }
 
     /// Mark an error observation as cut off by the pass budget rather than a
@@ -462,6 +504,14 @@ impl ExportEvidenceStore {
                 } else if evidence.observed_at.is_some() {
                     last_success = Some(observed_at);
                     last_success_epoch = Some(epoch);
+                    // Another controller can have changed the rule between two epochs.
+                    let before = (snapshot.routes.get(&id)).filter(|old| old.epoch == epoch);
+                    let before = before.map_or(&[][..], |old| &old.evidence.exported);
+                    for peer in &mut evidence.exported {
+                        if let Some(old) = before.iter().find(|old| old.address == peer.address) {
+                            peer.first_seen_at = old.first_seen_at;
+                        }
+                    }
                 }
                 (
                     id,
@@ -687,6 +737,58 @@ mod tests {
             state: SessionState::Established,
             session_age_seconds: age,
             ..PeerStatus::default()
+        }
+    }
+
+    #[test]
+    fn first_export_lasts_until_the_peer_or_the_ownership_is_lost() {
+        let store = ExportEvidenceStore::default();
+        let id = Uuid::new_v4();
+        let at = |seconds| Timestamp::from_second(1_000_000 + seconds).unwrap();
+        let sessions = [established_session("192.0.2.1", Some(40.0))];
+        let pass = |seconds, epoch, read: crate::error::Result<Option<Vec<PeerExport>>>| {
+            let mut evidence =
+                BlackholeExportEvidence::from_read(&read, Some(&sessions), at(seconds));
+            evidence.note_exports(Some(&sessions), at(seconds), at(seconds + 5));
+            store.replace(
+                at(seconds),
+                epoch,
+                HashMap::from([(id, ("192.0.2.10/32".to_string(), evidence))]),
+            );
+            store.get(id, Some(epoch)).unwrap().exported
+        };
+        let sent = |disposition| Ok(Some(vec![peer("192.0.2.1", disposition, "")]));
+        let exported = |first: i64, session: i64| {
+            [ExportedPeer {
+                address: "192.0.2.1".parse().unwrap(),
+                first_seen_at: at(first),
+                session_started_at: Some(at(session)),
+            }]
+        };
+        use ExportDisposition::{Committed, Withheld};
+        // The time after the read, not the one from before it.
+        assert_eq!(pass(0, 1, sent(Committed)), exported(5, -40));
+        assert_eq!(pass(30, 1, sent(Committed)), exported(5, -10));
+        let failed = Err(crate::error::PrefixdError::Internal("unavailable".into()));
+        assert_eq!(pass(60, 1, failed), exported(5, -10));
+        assert_eq!(pass(90, 1, sent(Committed)), exported(5, 50));
+        assert_eq!(pass(120, 1, sent(Withheld)), []);
+        assert_eq!(pass(150, 1, sent(Committed)), exported(155, 110));
+        assert_eq!(pass(180, 2, sent(Committed)), exported(185, 140));
+    }
+
+    #[test]
+    fn an_unusable_session_age_is_unknown() {
+        for age in [None, Some(f64::NAN), Some(f64::INFINITY)] {
+            let sessions = [established_session("192.0.2.1", age)];
+            let peers =
+                ["192.0.2.1", "fe80::1%eth0"].map(|a| peer(a, ExportDisposition::Committed, ""));
+            let now = Timestamp::now();
+            let mut evidence =
+                BlackholeExportEvidence::from_read(&Ok(Some(peers.into())), None, now);
+            evidence.note_exports(Some(&sessions), now, now);
+            assert_eq!(evidence.exported.len(), 1);
+            assert_eq!(evidence.exported[0].session_started_at, None);
         }
     }
 

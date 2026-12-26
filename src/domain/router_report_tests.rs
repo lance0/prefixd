@@ -40,9 +40,8 @@ struct Page {
 
 impl Page {
     fn new(wall: Timestamp) -> Self {
-        let mut reports = RouterReports::default();
-        reports.load(vec![], wall, Instant::now());
         let mono = Instant::now();
+        let reports = RouterReports::default().next(vec![], wall, mono);
         Self {
             reports,
             wall,
@@ -62,10 +61,14 @@ impl Page {
     }
 
     fn load(&mut self, files: &[(&str, &Value)]) {
-        let file =
-            |(name, report): &(&str, &Value)| ((*name).to_owned(), report.to_string().into_bytes());
-        let files = files.iter().map(file).collect();
-        self.reports.load(files, self.wall, self.mono);
+        let file = |(name, report): &(&str, &Value)| {
+            ((*name).to_owned(), Some(report.to_string().into_bytes()))
+        };
+        self.next(files.iter().map(file).collect());
+    }
+
+    fn next(&mut self, files: Vec<(String, Option<Vec<u8>>)>) {
+        self.reports = self.reports.next(files, self.wall, self.mono);
     }
 
     fn ask(&self, rule: &Rule) -> RouterVerdict {
@@ -76,7 +79,7 @@ impl Page {
             created_at: rule.created,
             first_exported_at: rule.exported,
             peer: "198.51.100.9".parse().unwrap(),
-            session_age_seconds: rule.session_age,
+            session_started_at: rule.session,
         };
         self.reports.verdict(&rule, self.wall, self.mono)
     }
@@ -88,8 +91,8 @@ struct Rule {
     action: ActionType,
     bps: Option<u64>,
     created: Timestamp,
-    exported: Option<Timestamp>,
-    session_age: Option<f64>,
+    exported: Timestamp,
+    session: Option<Timestamp>,
 }
 
 fn rule(changes: Value) -> Rule {
@@ -104,8 +107,8 @@ fn rule(changes: Value) -> Rule {
         action: ActionType::Discard,
         bps: None,
         created: at("05:00"),
-        exported: Some(at("05:01")),
-        session_age: Some(3600.0),
+        exported: at("05:01"),
+        session: Some(at("01:00")),
     }
 }
 
@@ -114,14 +117,7 @@ fn plain() -> Rule {
 }
 
 fn matching() -> RouterVerdict {
-    RouterVerdict::Matching {
-        router: name(),
-        version: JunosVersion::try_from("25.4R1.12".to_owned()).unwrap(),
-    }
-}
-
-fn name() -> RouterName {
-    RouterName::try_from("edge-1".to_owned()).unwrap()
+    RouterVerdict::Matching
 }
 
 use RouterVerdict::{NotChecked, NotSeen, Unknown};
@@ -132,8 +128,8 @@ fn an_entry_speaks_for_its_rule() {
     let ask = |row: Value| Page::of(&report(json!([row]))).ask(&plain());
     let state = |state| row("203.0.113.31/32", Some(17), Some(9001), 0, state);
     assert_eq!(ask(state("installed")), matching());
-    assert_eq!(ask(state("adding")), RouterVerdict::Adding(name()));
-    assert_eq!(ask(state("refused")), RouterVerdict::Refused(name()));
+    assert_eq!(ask(state("adding")), RouterVerdict::Adding);
+    assert_eq!(ask(state("refused")), RouterVerdict::Refused);
     let mut unclear = state("unclear");
     assert_eq!(ask(unclear.clone()), Unknown(Entry(UnclearReason::Route)));
     unclear["reason"] = json!("second_path");
@@ -146,7 +142,7 @@ fn an_entry_speaks_for_its_rule() {
     }
     assert_eq!(
         ask(row("203.0.113.31/32", Some(17), Some(9002), 0, "installed")),
-        NotSeen(name())
+        NotSeen
     );
     let twice = Page::of(&report(json!([hit(), hit()]))).ask(&plain());
     assert_eq!(twice, Unknown(Entry(UnclearReason::SecondPath)));
@@ -158,7 +154,7 @@ fn an_overlap_matters_only_when_it_cannot_be_read() {
     let page = Page::of(&report(json!([hit(), wide("installed"), wide("adding")])));
     assert_eq!(page.ask(&plain()), matching());
     let page = Page::of(&report(json!([wide("installed")])));
-    assert_eq!(page.ask(&plain()), NotSeen(name()));
+    assert_eq!(page.ask(&plain()), NotSeen);
 
     let unread = |dst: &str| json!({"dst": dst, "match": null, "rate": null, "state": "unclear", "reason": "match"});
     for (dst, hides) in [
@@ -207,7 +203,7 @@ fn only_the_report_of_this_session_counts() {
     assert_eq!(page.ask(&plain()), Unknown(TwoReports));
     // The name inside a report is the name of its file.
     page.load(&[("edge-3", &second)]);
-    assert_eq!(page.ask(&plain()), NotChecked(NotCheckedReason::NoReport));
+    assert_eq!(page.ask(&plain()), Unknown(UnusableReport));
 }
 
 #[test]
@@ -219,21 +215,22 @@ fn a_read_counts_only_from_after_the_rule_and_the_session() {
     };
     assert_eq!(page.ask(&created("09:59")), matching());
     assert_eq!(page.ask(&created("10:00")), Unknown(WaitingForRead));
-    let session = |age| Rule {
-        session_age: age,
+    let session = |start| Rule {
+        session: start,
         ..plain()
     };
-    assert_eq!(page.ask(&session(Some(6.0))), matching());
-    assert_eq!(page.ask(&session(Some(5.0))), Unknown(WaitingForRead));
-    for unusable in [None, Some(f64::NAN), Some(f64::INFINITY)] {
-        assert_eq!(page.ask(&session(unusable)), Unknown(SessionAge));
-    }
+    assert_eq!(page.ask(&session(Some(at("09:59")))), matching());
+    assert_eq!(
+        page.ask(&session(Some(at("10:00")))),
+        Unknown(WaitingForRead)
+    );
+    assert_eq!(page.ask(&session(None)), Unknown(SessionAge));
 }
 
 #[test]
 fn absence_needs_time_for_the_router() {
     let page = Page::of(&report(json!([])));
-    assert_eq!(page.ask(&plain()), NotSeen(name()));
+    assert_eq!(page.ask(&plain()), NotSeen);
     let base = plain();
     for (early, enough) in [
         (
@@ -248,35 +245,27 @@ fn absence_needs_time_for_the_router() {
         ),
         (
             Rule {
-                exported: Some(at("09:46")),
+                exported: at("09:46"),
                 ..base.clone()
             },
             Rule {
-                exported: Some(at("09:45")),
-                ..base.clone()
-            },
-        ),
-        // The session is as old as at 10:05 minus its age.
-        (
-            Rule {
-                session_age: Some(19.0),
-                ..base.clone()
-            },
-            Rule {
-                session_age: Some(20.0),
+                exported: at("09:45"),
                 ..base.clone()
             },
         ),
         (
             Rule {
-                exported: None,
+                session: Some(at("09:46")),
                 ..base.clone()
             },
-            base.clone(),
+            Rule {
+                session: Some(at("09:45")),
+                ..base.clone()
+            },
         ),
     ] {
         assert_eq!(page.ask(&early), Unknown(WaitingForRead));
-        assert_eq!(page.ask(&enough), NotSeen(name()));
+        assert_eq!(page.ask(&enough), NotSeen);
     }
 }
 
@@ -321,10 +310,7 @@ fn a_report_expires_by_either_clock() {
             wall: fresh.wall + Duration::from_secs(wall),
             mono: fresh.mono + Duration::from_secs(mono),
         };
-        page.ask(&Rule {
-            session_age: Some(3600.0),
-            ..plain()
-        })
+        page.ask(&plain())
     };
     assert_eq!(ask(91, 91), matching());
     assert_eq!(ask(92, 0), Unknown(Expired));
@@ -346,7 +332,7 @@ fn a_clock_set_back_does_not_make_a_rule_older_than_the_read() {
     page.wall = at("09:15");
     let new = Rule {
         created: at("09:15"),
-        exported: Some(at("09:15")),
+        exported: at("09:15"),
         ..plain()
     };
     page.pass(50);
@@ -464,4 +450,80 @@ fn only_the_measured_version_has_no_label() {
     let tested = |v: &str| JunosVersion::try_from(v.to_owned()).unwrap().is_tested();
     assert!(tested("25.4R1.12"));
     assert!(!tested("25.4R1.1"));
+}
+
+#[test]
+fn an_unusable_file_is_not_a_missing_reader() {
+    let mut page = Page::new(at("10:05"));
+    let good = report(json!([hit()])).to_string().into_bytes();
+    let mut second = report(json!([hit()]));
+    second["router"] = json!("edge-2");
+    second["local"] = json!("198.51.100.8");
+    let second = second.to_string().into_bytes();
+    let half = second[..90].to_vec();
+    let file = |name: &str, content: Option<&Vec<u8>>| (name.to_owned(), content.cloned());
+    // Two routers, one good report and one that is cut off or cannot be opened.
+    for broken in [Some(&half), None] {
+        page.next(vec![file("edge-1", Some(&good)), file("edge-2", broken)]);
+        assert!(page.reports.has_unusable_file());
+        assert_eq!(page.ask(&plain()), matching());
+        page.next(vec![file("edge-1", broken), file("edge-2", Some(&second))]);
+        assert_eq!(page.ask(&plain()), Unknown(UnusableReport));
+    }
+    page.next(vec![]);
+    assert!(!page.reports.has_unusable_file());
+    assert_eq!(page.ask(&plain()), NotChecked(NotCheckedReason::NoReport));
+}
+
+#[test]
+fn every_reason_has_its_own_code() {
+    use ReadError::*;
+    use UnclearReason::*;
+    let reads = [
+        Key,
+        Connect,
+        Rights,
+        Version,
+        SessionDown,
+        NotCovered,
+        Timeout,
+        Size,
+        Reply,
+        Changed,
+        NotNegotiated,
+        Loading,
+        CountsDiffer,
+        TableMissing,
+    ];
+    let entries = [
+        Match,
+        SecondPath,
+        OtherPeer,
+        Action,
+        NoFilterEntry,
+        FilterDiffers,
+        Route,
+    ];
+    let own = [
+        UnusableReport,
+        TwoReports,
+        WaitingForRead,
+        Clock,
+        Expired,
+        SessionAge,
+        UnreadEntry,
+        OtherRate,
+    ];
+    let unchecked = [NotCheckedReason::NoReport, NotCheckedReason::RuleKind];
+    let codes: std::collections::BTreeSet<_> = (own.into_iter())
+        .chain(reads.map(Read))
+        .chain(entries.map(Entry))
+        .map(RouterReason::Unknown)
+        .chain(unchecked.map(RouterReason::NotChecked))
+        .map(|reason| serde_json::from_value::<String>(json!(reason)).unwrap())
+        .collect();
+    assert_eq!(
+        codes.len(),
+        own.len() + reads.len() + entries.len() + unchecked.len()
+    );
 }

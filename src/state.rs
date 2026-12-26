@@ -144,6 +144,8 @@ pub struct AppState {
     pub export_evidence: crate::domain::ExportEvidenceStore,
     /// FlowSpec uses the same epoch-fenced snapshot contract as blackholes.
     pub flowspec_export_evidence: crate::domain::ExportEvidenceStore,
+    /// The latest reports of the router reader. Only the rule page looks at them.
+    pub(crate) router_reports: std::sync::RwLock<crate::domain::router_report::RouterReports>,
     pub(crate) observations: crate::scheduler::operations::Observations,
     pub scrubber: crate::scrubber::ScrubberController,
     /// Set only when directory sign-in is configured.
@@ -418,6 +420,7 @@ impl AppState {
             lease: None,
             export_evidence: Default::default(),
             flowspec_export_evidence: Default::default(),
+            router_reports: Default::default(),
             observations: Default::default(),
             scrubber,
             issuer,
