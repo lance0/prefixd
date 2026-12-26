@@ -3187,6 +3187,7 @@ impl RepositoryTrait for Repository {
         paused: bool,
         actor: &str,
         reason: Option<&str>,
+        expected_revision: Option<i64>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<(AutomationControl, bool)> {
         let (tx, before, after) = self
@@ -3202,6 +3203,7 @@ impl RepositoryTrait for Repository {
                         pop,
                     )
                     .await?;
+                    before.check_expected_revision(expected_revision)?;
                     if before.paused == paused {
                         return Ok((tx, before, None));
                     }

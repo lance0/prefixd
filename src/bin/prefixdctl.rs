@@ -93,6 +93,10 @@ enum Commands {
     #[command(subcommand)]
     Mitigations(MitigationCommands),
 
+    /// Pause or resume automatic mitigations at this POP
+    #[command(subcommand)]
+    Automation(AutomationCommands),
+
     /// List detector events, or test a sample against playbooks
     #[command(subcommand)]
     Events(history::EventCommands),
@@ -209,6 +213,28 @@ enum UpdateCommands {
         /// Include storage and lease measurements
         #[arg(short, long)]
         verbose: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AutomationCommands {
+    /// Pause automatic mitigations at this POP
+    Pause {
+        /// Why; nonblank, at most 1,024 UTF-8 bytes; stored in the audit log
+        #[arg(long, value_parser = parse_reason)]
+        reason: String,
+        /// Refuse with 409 when the state no longer has this revision
+        #[arg(long, value_name = "REVISION")]
+        expected_revision: Option<i64>,
+    },
+    /// Resume automatic mitigations at this POP
+    Resume {
+        /// Why, if given; nonblank and at most 1,024 UTF-8 bytes; stored in the audit log
+        #[arg(long, value_parser = parse_reason)]
+        reason: Option<String>,
+        /// Refuse with 409 when the state no longer has this revision
+        #[arg(long, value_name = "REVISION")]
+        expected_revision: Option<i64>,
     },
 }
 
@@ -2094,6 +2120,7 @@ async fn main() -> ExitCode {
             Commands::Version => cmd_version(format),
             Commands::Update(UpdateCommands::Check) => update::check(&cli.api, format).await,
             Commands::Mitigations(cmd) => cmd_mitigations(&client(cli.api)?, cmd, format).await,
+            Commands::Automation(cmd) => cmd_automation(&client(cli.api)?, cmd, format).await,
             Commands::Events(cmd) => history::cmd_events(&client(cli.api)?, cmd, format).await,
             Commands::Audit(cmd) => history::cmd_audit(&client(cli.api)?, cmd, format).await,
             Commands::SignalGroups(cmd) => {
@@ -2179,6 +2206,77 @@ async fn main() -> ExitCode {
             e.exit_code()
         }
     }
+}
+
+async fn cmd_automation(
+    client: &Client,
+    command: AutomationCommands,
+    format: OutputFormat,
+) -> Result<(), CliError> {
+    let (path, reason, expected_revision) = match command {
+        AutomationCommands::Pause {
+            reason,
+            expected_revision,
+        } => ("/v1/automation/pause", Some(reason), expected_revision),
+        AutomationCommands::Resume {
+            reason,
+            expected_revision,
+        } => ("/v1/automation/resume", reason, expected_revision),
+    };
+    let mut body = serde_json::Map::new();
+    if let Some(reason) = reason {
+        body.insert("reason".into(), serde_json::json!(reason));
+    }
+    if let Some(expected_revision) = expected_revision {
+        body.insert(
+            "expected_revision".into(),
+            serde_json::json!(expected_revision),
+        );
+    }
+    let value: serde_json::Value = client.post(path, &serde_json::Value::Object(body)).await?;
+    match format {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&value).unwrap());
+        }
+        OutputFormat::Table => {
+            println!(
+                "State: {}",
+                human_text(value["state"].as_str().unwrap_or("unknown"))
+            );
+            if let Some(revision) = value["revision"].as_i64() {
+                println!("Revision: {revision}");
+            }
+            println!(
+                "Changed: {}",
+                if value["changed"] == true {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+            println!(
+                "Durable: {}",
+                if value["durable"] == true {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+            if let Some(drain) = value["local_drain"].as_str() {
+                println!("Local drain: {}", human_text(drain));
+            }
+            for (label, key) in [
+                ("Paused since", "paused_at"),
+                ("Paused by", "paused_by"),
+                ("Reason", "reason"),
+            ] {
+                if let Some(text) = value[key].as_str() {
+                    println!("{label}: {}", human_text(text));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn cmd_scrubbers(client: &Client, command: ScrubberCommands) -> Result<(), CliError> {
@@ -7798,5 +7896,160 @@ mod tests {
             let message = cli_error(result, exit);
             assert!(!message.contains("raw-server-detail") && !message.contains("not saved"));
         }
+    }
+
+    #[test]
+    fn automation_commands_parse_reason_and_optional_revision() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(std::iter::once("prefixdctl").chain(args.iter().copied()))
+        };
+        let cli = parse(&[
+            "automation",
+            "pause",
+            "--reason",
+            "bad detector",
+            "--expected-revision",
+            "7",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Automation(AutomationCommands::Pause {
+                reason,
+                expected_revision: Some(7),
+            }) if reason == "bad detector"
+        ));
+        let cli = parse(&["automation", "resume"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Automation(AutomationCommands::Resume {
+                reason: None,
+                expected_revision: None,
+            })
+        ));
+        let cli = parse(&[
+            "automation",
+            "resume",
+            "--reason",
+            "fixed",
+            "--expected-revision",
+            "2",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Automation(AutomationCommands::Resume {
+                reason: Some(reason),
+                expected_revision: Some(2),
+            }) if reason == "fixed"
+        ));
+        for invalid in [
+            &["automation", "pause"][..],
+            &["automation", "pause", "--reason", " "],
+            &["automation", "resume", "--reason", " "],
+            &[
+                "automation",
+                "pause",
+                "--reason",
+                "bad",
+                "--expected-revision",
+                "x",
+            ],
+            &["automation", "pause", "--reason", "bad", "--unknown"],
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn automation_cli_sends_expected_revision_only_when_given_and_surfaces_conflict() {
+        use std::sync::{Arc, Mutex};
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let requests = received.clone();
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, axum::Json(body): axum::Json<serde_json::Value>| {
+                let requests = requests.clone();
+                async move {
+                    requests
+                        .lock()
+                        .unwrap()
+                        .push((uri.path().to_string(), body.clone()));
+                    if body["reason"] == "stale" {
+                        return (
+                            axum::http::StatusCode::CONFLICT,
+                            axum::Json(serde_json::json!({
+                                "code": "conflict_automation_revision",
+                                "error": "conflict: automation revision is 3, not the expected 2; read GET /v1/automation and repeat"
+                            })),
+                        );
+                    }
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "state": "paused", "revision": 5, "changed": true, "durable": true,
+                            "local_drain": "finished", "paused_by": "token:admin", "reason": "bad detector"
+                        })),
+                    )
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client =
+            Client::new(format!("http://{}", listener.local_addr().unwrap()), None).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        cmd_automation(
+            &client,
+            AutomationCommands::Pause {
+                reason: "bad detector".into(),
+                expected_revision: Some(4),
+            },
+            OutputFormat::Json,
+        )
+        .await
+        .unwrap();
+        cmd_automation(
+            &client,
+            AutomationCommands::Resume {
+                reason: None,
+                expected_revision: None,
+            },
+            OutputFormat::Json,
+        )
+        .await
+        .unwrap();
+        let err = cmd_automation(
+            &client,
+            AutomationCommands::Resume {
+                reason: Some("stale".into()),
+                expected_revision: Some(2),
+            },
+            OutputFormat::Table,
+        )
+        .await
+        .unwrap_err();
+        server.abort();
+        let _ = server.await;
+        assert_eq!(err.code(), 1);
+        let message = err.to_string();
+        assert!(message.contains("409 Conflict"), "{message}");
+        assert!(
+            message.contains("automation revision is 3, not the expected 2"),
+            "{message}"
+        );
+        assert!(!message.contains("unknown error"), "{message}");
+        assert_eq!(
+            *received.lock().unwrap(),
+            [
+                (
+                    "/v1/automation/pause".to_string(),
+                    serde_json::json!({"reason": "bad detector", "expected_revision": 4})
+                ),
+                ("/v1/automation/resume".to_string(), serde_json::json!({})),
+                (
+                    "/v1/automation/resume".to_string(),
+                    serde_json::json!({"reason": "stale", "expected_revision": 2})
+                ),
+            ]
+        );
     }
 }

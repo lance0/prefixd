@@ -2420,12 +2420,18 @@ impl RepositoryTrait for MockRepository {
         paused: bool,
         actor: &str,
         reason: Option<&str>,
+        expected_revision: Option<i64>,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<(AutomationControl, bool)> {
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
-        let before = self.automation_row(pop);
+        let mut automation = self.automation.lock().unwrap();
+        let before = automation
+            .get(pop)
+            .cloned()
+            .unwrap_or_else(|| AutomationControl::never_paused(pop));
+        before.check_expected_revision(expected_revision)?;
         if before.paused == paused {
             return Ok((before, false));
         }
@@ -2437,10 +2443,8 @@ impl RepositoryTrait for MockRepository {
             paused_by: paused.then(|| actor.into()),
             reason: reason.filter(|_| paused).map(Into::into),
         };
-        self.automation
-            .lock()
-            .unwrap()
-            .insert(pop.into(), after.clone());
+        automation.insert(pop.into(), after.clone());
+        drop(automation);
         self.audit
             .lock()
             .unwrap()

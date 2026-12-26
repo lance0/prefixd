@@ -11,7 +11,7 @@ const PAUSE_LOCK: &str = "%FROM automation_controls%FOR UPDATE%";
 
 async fn set(ban: &Ban, paused: bool) -> AutomationControl {
     Repository::new(ban.pool.clone())
-        .set_automation(POP, paused, "fixture-admin", Some(REASON), None)
+        .set_automation(POP, paused, "fixture-admin", Some(REASON), None, None)
         .await
         .unwrap()
         .0
@@ -50,6 +50,29 @@ async fn hold_control(ban: &Ban, change: &'static str) -> (Held, i32) {
         .await
         .unwrap();
     hold(&ban.pool, change).await
+}
+
+async fn wait_control_waiters(pool: &PgPool, count: i64) {
+    let waiting = async {
+        loop {
+            let waiters: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity
+                 WHERE wait_event_type = 'Lock' AND query LIKE $1
+                   AND pid <> pg_backend_pid() AND datname = current_database()",
+            )
+            .bind(PAUSE_LOCK)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiters >= count {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap_or_else(|_| panic!("fewer than {count} admins waited for the control row"));
 }
 
 const PAUSE_SQL: &str = "UPDATE automation_controls SET paused = true, revision = revision + 1,
@@ -368,8 +391,14 @@ async fn pause_waits_for_an_admission_and_deadlocks_with_nothing() {
         let mut call = std::pin::pin!(post(&ban.app, "/v1/events", udp_event(case, host)));
         until_blocked(&ban, &mut call, pid, waits).await;
         let other = Repository::new(ban.pool.clone());
-        let mut pause =
-            std::pin::pin!(other.set_automation(POP, true, "fixture-admin", Some(REASON), None));
+        let mut pause = std::pin::pin!(other.set_automation(
+            POP,
+            true,
+            "fixture-admin",
+            Some(REASON),
+            None,
+            None
+        ));
         tokio::select! {
             result = &mut pause => panic!("{case}: the pause passed an admission: {result:?}"),
             _ = lock_waiter(&ban.pool, PAUSE_LOCK) => {}
@@ -898,6 +927,172 @@ async fn pause_api_commits_row_and_audit_then_waits_for_the_local_ban() {
     assert_eq!(answer["local_drain"], "unknown", "{answer}");
 }
 
+/// An outdated expected revision writes nothing anywhere, and a stale change
+/// ordered after another admin sees that admin's row and audit entry untouched.
+#[tokio::test]
+async fn expected_revision_refuses_a_stale_change_without_writing_or_auditing() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let ban = fixture(ban_settings()).await;
+    let repo = || Repository::new(ban.pool.clone());
+    let pause_audits = || async {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM audit_log WHERE action IN ('pause_automation', 'resume_automation')",
+        )
+        .fetch_one(&ban.pool)
+        .await
+        .unwrap();
+        count
+    };
+    let conflict = |error: PrefixdError| {
+        assert_eq!(
+            error.code(),
+            crate::error::ApiErrorCode::ConflictAutomationRevision,
+            "{error}"
+        );
+        assert_eq!(error.status_code(), StatusCode::CONFLICT, "{error}");
+    };
+
+    let stale = repo()
+        .set_automation(POP, true, "alice", Some("stale"), Some(99), None)
+        .await
+        .unwrap_err();
+    conflict(stale);
+    assert_eq!(
+        repo().automation_control(POP).await.unwrap(),
+        AutomationControl::never_paused(POP)
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM automation_controls")
+            .fetch_one(&ban.pool)
+            .await
+            .unwrap(),
+        0,
+        "a refused change created a control row"
+    );
+    assert_eq!(pause_audits().await, 0);
+
+    // Alice waits first for the row lock, then Bob queues behind her. PostgreSQL
+    // grants them in that order, so Bob reads Alice's committed revision.
+    let (held, _) = hold_control(&ban, "SELECT 1 FROM automation_controls FOR UPDATE").await;
+    let alice = {
+        let repo = repo();
+        tokio::spawn(async move {
+            repo.set_automation(POP, true, "alice", Some("first pause"), Some(0), None)
+                .await
+        })
+    };
+    wait_control_waiters(&ban.pool, 1).await;
+    let bob = {
+        let repo = repo();
+        tokio::spawn(async move {
+            repo.set_automation(POP, true, "bob", Some("second pause"), Some(0), None)
+                .await
+        })
+    };
+    wait_control_waiters(&ban.pool, 2).await;
+    held.commit().await.unwrap();
+    let (alice, changed) = alice.await.unwrap().unwrap();
+    assert!(changed);
+    assert_eq!(alice.revision, 1);
+    conflict(bob.await.unwrap().unwrap_err());
+    let stored = repo().automation_control(POP).await.unwrap();
+    assert_eq!(stored.revision, 1);
+    assert_eq!(stored.paused_by.as_deref(), Some("alice"));
+    assert_eq!(stored.reason.as_deref(), Some("first pause"));
+    assert_eq!(pause_audits().await, 1);
+
+    // A stale resume waits on the row, sees revision 1, and writes nothing.
+    conflict(
+        repo()
+            .set_automation(POP, false, "bob", Some("late resume"), Some(0), None)
+            .await
+            .unwrap_err(),
+    );
+    assert!(repo().automation_control(POP).await.unwrap().paused);
+    assert_eq!(pause_audits().await, 1);
+
+    // Two admins resume from the same reviewed revision; only Carol writes.
+    let (held, _) = hold_control(&ban, "SELECT 1 FROM automation_controls FOR UPDATE").await;
+    let carol = {
+        let repo = repo();
+        tokio::spawn(async move {
+            repo.set_automation(POP, false, "carol", Some("first resume"), Some(1), None)
+                .await
+        })
+    };
+    wait_control_waiters(&ban.pool, 1).await;
+    let dave = {
+        let repo = repo();
+        tokio::spawn(async move {
+            repo.set_automation(POP, false, "dave", Some("second resume"), Some(1), None)
+                .await
+        })
+    };
+    wait_control_waiters(&ban.pool, 2).await;
+    held.commit().await.unwrap();
+    let (resumed, changed) = carol.await.unwrap().unwrap();
+    assert!(changed);
+    assert_eq!((resumed.paused, resumed.revision), (false, 2));
+    conflict(dave.await.unwrap().unwrap_err());
+    let stored = repo().automation_control(POP).await.unwrap();
+    assert_eq!((stored.paused, stored.revision), (false, 2));
+    assert_eq!(pause_audits().await, 2);
+    let actors: Vec<(String, String)> = sqlx::query_as(
+        "SELECT action, actor_id FROM audit_log WHERE action IN ('pause_automation', 'resume_automation') ORDER BY action",
+    )
+    .fetch_all(&ban.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        actors,
+        [
+            ("pause_automation".into(), "alice".into()),
+            ("resume_automation".into(), "carol".into())
+        ]
+    );
+
+    // A revision can also be stale while the POP is already active.
+    conflict(
+        repo()
+            .set_automation(POP, true, "bob", Some("stale pause"), Some(1), None)
+            .await
+            .unwrap_err(),
+    );
+    assert!(!repo().automation_control(POP).await.unwrap().paused);
+    assert_eq!(pause_audits().await, 2);
+
+    // Omitted expected_revision keeps the previous behavior, including repeats.
+    let (paused, changed) = repo()
+        .set_automation(POP, true, "eve", Some("no revision"), None, None)
+        .await
+        .unwrap();
+    assert!(changed);
+    assert_eq!(paused.revision, 3);
+    let (again, changed) = repo()
+        .set_automation(POP, true, "mallory", Some("another reason"), None, None)
+        .await
+        .unwrap();
+    assert!(!changed);
+    assert_eq!(again, paused);
+    assert_eq!(pause_audits().await, 3);
+
+    // The HTTP refusal carries the code and still writes nothing.
+    let (status, answer) = post(
+        &ban.app,
+        "/v1/automation/pause",
+        json!({"reason": "late pause", "expected_revision": 0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["code"], "conflict_automation_revision", "{answer}");
+    assert_eq!(
+        repo().automation_control(POP).await.unwrap(),
+        paused,
+        "the refused API change altered the row"
+    );
+    assert_eq!(pause_audits().await, 3);
+}
+
 /// The reply of the pause's COMMIT is lost: the answer claims nothing, the pause
 /// holds, and the repeat confirms it.
 #[tokio::test]
@@ -1361,7 +1556,7 @@ async fn pause_before_a_ban_corroborates_its_group_keeps_the_group_open() {
 async fn pause_of_another_pop_holds_only_shared_groups() {
     let (_container, pool) = postgres().await;
     let repo = Repository::new(pool);
-    repo.set_automation("other-pop", true, "fixture-admin", Some(REASON), None)
+    repo.set_automation("other-pop", true, "fixture-admin", Some(REASON), None, None)
         .await
         .unwrap();
     repo.admit_mitigation(

@@ -196,7 +196,7 @@ async fn untouched(state: &Arc<AppState>) {
     );
     state
         .repo
-        .set_automation(pop, true, "admin", Some("maintenance"), None)
+        .set_automation(pop, true, "admin", Some("maintenance"), None, None)
         .await
         .unwrap();
     assert_eq!(post(state, mixed("paused")).await["status"], "paused");
@@ -206,7 +206,7 @@ async fn untouched(state: &Arc<AppState>) {
     );
     state
         .repo
-        .set_automation(pop, false, "admin", Some("resume"), None)
+        .set_automation(pop, false, "admin", Some("resume"), None, None)
         .await
         .unwrap();
 
@@ -536,7 +536,7 @@ async fn records_customer_and_sent_rates(state: &Arc<AppState>) {
     let pause = async |paused| {
         let change = state
             .repo
-            .set_automation(pop, paused, "admin", Some("test"), None);
+            .set_automation(pop, paused, "admin", Some("test"), None, None);
         change.await.unwrap();
     };
     pause(true).await;
@@ -585,9 +585,10 @@ async fn resend_keeps_the_first_customer(state: &Arc<AppState>) {
         refused_customer(state, "unfinished").await,
         "cust_integration"
     );
-    let pause = state
-        .repo
-        .set_automation(&state.settings.pop, true, "admin", Some("test"), None);
+    let pause =
+        state
+            .repo
+            .set_automation(&state.settings.pop, true, "admin", Some("test"), None, None);
     pause.await.unwrap();
     assert_eq!(post(state, held).await["status"], "paused");
     for id in ["sent", "unfinished", "held"] {

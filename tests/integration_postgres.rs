@@ -2955,7 +2955,7 @@ async fn signal_group_pass_survives_stale_refresh_pause_and_competing_policies()
             revision: None,
         };
         let both = [east, west];
-        repo.set_automation("west", true, "admin", Some("pause"), None)
+        repo.set_automation("west", true, "admin", Some("pause"), None, None)
             .await
             .unwrap();
         assert!(
@@ -2984,7 +2984,7 @@ async fn signal_group_pass_survives_stale_refresh_pause_and_competing_policies()
                 .is_err()
         );
         assert_eq!(read().await.pass_stamp, first.pass_stamp);
-        repo.set_automation("west", false, "admin", Some("resume"), None)
+        repo.set_automation("west", false, "admin", Some("resume"), None, None)
             .await
             .unwrap();
         repo.corroborate_signal_group(&first, &[2; 32], &both, true, None)

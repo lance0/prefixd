@@ -312,7 +312,9 @@ queue prints `0 (oldest: none)`.
 `Automatic mitigations` is `active`, `paused since <time>` with the actor and
 reason if your role can read them, or `unknown` when the state could not be
 read. It is absent with a controller that predates the pause. Pause and resume
-through the [API](api.md#automation-pause).
+with `prefixdctl automation pause` or `automation resume`, or through the
+[API](api.md#automation-pause). Both accept `--expected-revision` with the
+`revision` from status or `GET /v1/automation`.
 
 `Schema` compares the highest migration recorded in PostgreSQL with the
 version the running controller expects, not the CLI's version. If the
@@ -1868,6 +1870,24 @@ text, tokens, hashes, session data or raw database errors are printed.
   refuses observed clock skew of an hour or more or a host clock at or before
   the latest forced deadline. Discard queued detector deliveries from before the
   rollback instead of replaying them.
+
+### Pause or resume automatic mitigations
+
+`prefixdctl automation pause` requires `--reason`; `prefixdctl automation
+resume` accepts an optional `--reason`. Both accept `--expected-revision N` and
+omit the field when it is not given.
+
+```bash
+prefixdctl automation pause --reason "detector counts mirrored traffic twice" --expected-revision 0
+prefixdctl automation resume --reason "detector fixed" --expected-revision 1
+```
+
+A stale `--expected-revision` answers `409` with code
+`conflict_automation_revision` and writes nothing, including no audit entry.
+Read the current state and revision with `prefixdctl status` or `GET
+/v1/automation`, then repeat with the new revision. The default table output
+shows the state, revision, whether the row changed, durability and the pause's
+time, actor and reason; `--format json` prints the controller answer.
 
 ### Send a Corroborating Signal
 

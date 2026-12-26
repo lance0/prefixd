@@ -1873,7 +1873,7 @@ async fn automation_migration_upgrades_a_busy_028_and_a_replay_keeps_the_pause()
         .expect("upgrade from 029 after admissions finish");
     let repo = prefixd::db::Repository::new(pool);
     let (paused, changed) = repo
-        .set_automation("pop-a", true, "noc", Some("bad detector"), None)
+        .set_automation("pop-a", true, "noc", Some("bad detector"), None, None)
         .await
         .unwrap();
     assert!(changed && paused.paused);
