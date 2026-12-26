@@ -572,9 +572,18 @@ pub struct UpstreamResponse {
     pub warning: Option<String>,
 }
 
+fn blackhole_scope_warning(settings: &crate::config::Settings) -> Option<&'static str> {
+    (!settings.bgp.default_scope.is_global()).then_some(
+        "This blackhole goes into the global routing table and may not stop traffic in a VRF unless the router imports the route into that VRF.",
+    )
+}
+
 /// Next hop and communities frozen into a blackhole at admission (ADR 027).
 #[derive(Clone, Debug, Serialize, ToSchema)]
 pub struct BlackholeRouteResponse {
+    /// Manual creation only, when automatic FlowSpec uses a VPN scope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
     /// Discard next hop, in the victim's address family.
     #[schema(example = "192.0.2.66")]
     pub next_hop: String,
@@ -591,6 +600,7 @@ impl BlackholeRouteResponse {
         upstreams: Option<&crate::domain::UpstreamIntent>,
     ) -> Self {
         Self {
+            warning: None,
             next_hop: rule.next_hop.to_string(),
             communities: rule
                 .communities
@@ -5768,6 +5778,9 @@ async fn create_blackhole(
     let mut response = MitigationResponse::from(&mitigation);
     response.show_upstreams(&mitigation, state).await;
     publish_mitigation_created(state, &mitigation, &actor, response.clone(), turn).await;
+    if let Some(route) = &mut response.blackhole {
+        route.warning = blackhole_scope_warning(&state.settings);
+    }
     tracing::info!(mitigation_id = %mitigation.mitigation_id, victim_ip = %mitigation.victim_ip,
         providers = ?req.upstreams, unconfirmed = admission.unconfirmed, "created manual blackhole");
     let status = if admission.unconfirmed {
@@ -7135,6 +7148,67 @@ mod tests {
             )
             .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+
+        #[tokio::test]
+        async fn manual_blackhole_warns_only_with_a_vpn_default() {
+            let _metrics = METRICS_TEST_LOCK.lock().await;
+            for vpn in [false, true] {
+                let mut state = state(
+                    OperationMode::Enforced,
+                    Arc::new(MockRepository::new()),
+                    Arc::new(FaultyBlackholes::default()),
+                    AuthMode::None,
+                );
+                let settings = &mut Arc::get_mut(&mut state).unwrap().settings;
+                if vpn {
+                    settings.bgp.default_scope = "TRANSIT".into();
+                    settings.bgp.vpn_scopes = crate::config::parse_yaml(
+                        "TRANSIT: {family: ipv4, rd: '64500:40', route_targets: ['64500:777']}",
+                    )
+                    .unwrap();
+                }
+                settings.blackhole.leased = true;
+                settings.blackhole.upstreams = crate::config::parse_yaml(
+                    "[{name: transit-a, marker: '64500:900:1', prefixes: [203.0.113.0/24],\
+                      edge_routers: [198.51.100.9], tested_ipv4: 2026-12-01}]",
+                )
+                .unwrap();
+                let app = crate::api::create_test_router(
+                    state
+                        .with_lease(Arc::new(crate::domain::LeaseKeeper::new("test".into(), 60)))
+                        .unwrap(),
+                );
+                let answer = app
+                    .clone()
+                    .oneshot(
+                        Request::get("/v1/config/settings")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(answer.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(answer.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                let config: Value = serde_json::from_slice(&bytes).unwrap();
+                let warning = config["settings"]["blackhole"].get("warning");
+                for (host, provider) in [("203.0.113.10", false), ("203.0.113.11", true)] {
+                    let mut body = create(host, Some(host));
+                    if provider {
+                        body["upstreams"] = json!(["transit-a"]);
+                    }
+                    let (status, row) = send(&app, "/v1/mitigations", None, body).await;
+                    assert_eq!(status, StatusCode::CREATED, "{row}");
+                    assert_eq!(row["blackhole"].get("warning"), warning);
+                }
+                assert_eq!(warning.is_some(), vpn);
+                if let Some(text) = warning {
+                    let text = text.as_str().unwrap();
+                    assert!(text.contains("global") && text.contains("VRF"), "{text}");
+                }
+            }
         }
 
         /// A provider blackhole is an Admin's in every auth mode, and only its
