@@ -33,6 +33,9 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// The holder checks its fence session this often, each check bounded by the same time.
 pub const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
+/// The whole ready record, with a COMMIT that waits for a slow disk.
+const READY_RECORD_LIMIT: Duration = Duration::from_secs(15);
+
 /// Server-side keepalives bound how long PostgreSQL keeps a crashed host's
 /// session, and so its lock: about 10 s idle plus three 5 s probes.
 const FENCE_SESSION_SETUP: &str = "SELECT set_config('tcp_keepalives_idle', '10', false), \
@@ -380,6 +383,10 @@ async fn import_safelist(
 /// Record that this controller became ready, on the advisory-lock session for
 /// the same reason as [`import_safelist`]. The row proves that a version got as
 /// far as serving, so nothing may act as the active controller before it.
+///
+/// The statement has its own, shorter limit, so a locked table fails before
+/// COMMIT is sent. If a COMMIT outlasts even the whole limit, the row can exist
+/// although this fails: that claims too much rather than too little.
 async fn record_ready(connection: &mut PgConnection, owner: &str) -> Result<()> {
     let record = async {
         let mut tx = connection.begin().await?;
@@ -397,7 +404,7 @@ async fn record_ready(connection: &mut PgConnection, owner: &str) -> Result<()> 
         .await?;
         tx.commit().await
     };
-    tokio::time::timeout(POLL_INTERVAL, record)
+    tokio::time::timeout(READY_RECORD_LIMIT, record)
         .await
         .map_err(|_| PrefixdError::Config("controller ready record failed: timed out".into()))?
         .map_err(|error| session_error(error, "controller ready record failed"))
@@ -421,8 +428,9 @@ impl StartingController {
     /// Call with the port open and the certificate loaded, before any request is
     /// answered and any task starts that writes to the database or changes
     /// routes. Lease renewal may already run: it does neither. The holder of the
-    /// fence records that it is ready; a failure ends the start. A standby
-    /// records it at its takeover. Returns the task that keeps or takes the fence.
+    /// fence records that it is ready; a failure ends the start. A standby goes
+    /// on without a record and writes it at its takeover. Returns the task that
+    /// keeps or takes the fence.
     pub async fn ready(mut self) -> Result<tokio::task::JoinHandle<()>> {
         if let Some(connection) = self.held.as_mut() {
             record_ready(connection, &self.owner).await?;

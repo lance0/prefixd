@@ -3552,9 +3552,60 @@ async fn live_rustbgpd_blackhole_read_opts_in_to_release_pages_and_fails_an_abor
     fixture.container.rm().await.unwrap();
 }
 
+/// A proxy before the speaker that can hold `RenewLease` calls.
+struct RenewalGate {
+    endpoint: String,
+    open: tokio::sync::watch::Sender<bool>,
+    seen: tokio::sync::watch::Sender<u32>,
+}
+
+impl RenewalGate {
+    async fn start(speaker: &str) -> Self {
+        use tower::ServiceExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (open, seen) = (
+            tokio::sync::watch::Sender::new(true),
+            tokio::sync::watch::Sender::new(0),
+        );
+        let channel = tonic::transport::Endpoint::from_shared(speaker.to_owned())
+            .unwrap()
+            .connect_lazy();
+        let (gate, calls) = (open.clone(), seen.clone());
+        let proxy = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let (channel, mut gate) = (channel.clone(), gate.subscribe());
+            let renewal = request.uri().path().ends_with("/RenewLease");
+            if renewal {
+                calls.send_modify(|calls| *calls += 1);
+            }
+            async move {
+                if renewal {
+                    gate.wait_for(|open| *open).await.unwrap();
+                }
+                let answer = channel.oneshot(request.map(tonic::body::Body::new)).await;
+                answer.unwrap().map(axum::body::Body::new)
+            }
+        });
+        tokio::spawn(prefixd::api::bounded_server(listener).serve(proxy.into_make_service()));
+        Self {
+            endpoint,
+            open,
+            seen,
+        }
+    }
+
+    /// Hold every later renewal; the receiver changes when one arrives.
+    fn close(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.open.send_replace(false);
+        self.seen.subscribe()
+    }
+}
+
 /// A controller whose port is taken fails, starts again and fails again. Each
 /// start still renews the lease, so the rule stays past the lease's own length
-/// and keeps its generation, and no start records that it is ready.
+/// and keeps its generation, and no start records that it is ready. A failing
+/// start waits for that renewal; a renewal without an answer holds up no start.
 #[tokio::test]
 #[ignore = "requires Docker on Linux; run scripts/test-rustbgpd.sh"]
 async fn live_rustbgpd_repeated_failed_starts_keep_the_leased_rules() {
@@ -3569,7 +3620,9 @@ async fn live_rustbgpd_repeated_failed_starts_keep_the_leased_rules() {
         .local_addr()
         .unwrap()
         .port();
+    let gate = RenewalGate::start(&fixture.endpoint).await;
     let mut settings = fixture_settings(&fixture, "ready-live");
+    settings.bgp.rustbgpd.as_mut().unwrap().endpoint = gate.endpoint.clone();
     settings.http.listen = format!("127.0.0.1:{port}");
     settings.bgp.rustbgpd.as_mut().unwrap().leased_flowspec = true;
     settings.blackhole.lease_seconds = 8;
@@ -3679,9 +3732,40 @@ async fn live_rustbgpd_repeated_failed_starts_keep_the_leased_rules() {
         .unwrap();
     assert_eq!(records, 0);
 
+    // Hold the first renewal on its way to the speaker: the start waits for it.
+    let mut renewal = gate.close();
+    let mut failing = start();
+    tokio::select! {
+        seen = renewal.changed() => seen.unwrap(),
+        status = failing.wait() => panic!("exited before its first renewal: {status:?}"),
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), failing.wait())
+            .await
+            .is_err(),
+        "exited during its first renewal"
+    );
+    let before = lease().await.1;
+    gate.open.send_replace(true);
+    let status = tokio::time::timeout(Duration::from_secs(6), failing.wait())
+        .await
+        .expect("a taken port ends the start")
+        .unwrap();
+    assert!(!status.success());
+    assert!(lease().await.1 > before, "exited without the renewal");
+
+    // A renewal that gets no answer does not hold up a start.
     drop(taken);
+    let mut renewal = gate.close();
     let mut last = start();
+    tokio::time::timeout(Duration::from_secs(20), renewal.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let held = tokio::time::Instant::now();
     ready().await;
+    assert!(held.elapsed() < Duration::from_secs(5), "{held:?}");
+    gate.open.send_replace(true);
     assert_eq!(lease().await.0, generation);
     last.kill().await.unwrap();
 }

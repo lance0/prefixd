@@ -985,26 +985,23 @@ async fn shutdown_signal_drains_readiness_while_the_fence_is_held() {
     }
 }
 
-/// Every row of every table.
+/// Every row of every table, read in one statement.
 async fn contents(ctx: &TestContext) -> BTreeMap<String, serde_json::Value> {
-    let tables: Vec<String> = sqlx::query_scalar(
-        "SELECT format('%I.%I', schemaname, tablename) FROM pg_tables
-         WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
+    let every_table: String = sqlx::query_scalar(
+        "SELECT string_agg(format('SELECT %L, coalesce(jsonb_agg(to_jsonb(t)
+                 ORDER BY to_jsonb(t)::text), ''[]'') FROM %I.%I t',
+             schemaname || '.' || tablename, schemaname, tablename), ' UNION ALL ')
+         FROM pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
     )
-    .fetch_all(&ctx.pool)
+    .fetch_one(&ctx.pool)
     .await
     .unwrap();
-    let mut contents = BTreeMap::new();
-    for table in tables {
-        let rows = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), '[]') FROM {table} t"
-        )))
-        .fetch_one(&ctx.pool)
+    sqlx::query_as::<_, (String, serde_json::Value)>(sqlx::AssertSqlSafe(every_table))
+        .fetch_all(&ctx.pool)
         .await
-        .unwrap();
-        contents.insert(table, rows);
-    }
-    contents
+        .unwrap()
+        .into_iter()
+        .collect()
 }
 
 fn changed(
@@ -1034,6 +1031,18 @@ async fn ready_record(ctx: &TestContext, owner: &str) -> Option<(String, bool)> 
 
 fn this_version() -> Option<(String, bool)> {
     Some((env!("CARGO_PKG_VERSION").into(), true))
+}
+
+/// The record that an older version left.
+async fn old_record(ctx: &TestContext, owner: &str) {
+    sqlx::query(
+        "INSERT INTO controller_ready VALUES ($1, '0.0.0', now() - interval '1 hour')
+         ON CONFLICT (owner) DO UPDATE SET version = '0.0.0', ready_at = EXCLUDED.ready_at",
+    )
+    .bind(owner)
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
 }
 
 /// Keep the ready record from being written until the transaction ends.
@@ -1156,6 +1165,7 @@ async fn a_start_records_ready_before_it_answers_or_works() {
         let mut expected = vec!["public.attack_ends", "public.safelist"];
         if unlabeled {
             seed_unlabeled_rule(&ctx).await;
+            old_record(&ctx, &binding(&ctx).await.owner()).await;
             expected.extend(["public.audit_log", "public.mitigations"]);
         } else {
             expected.extend(["public.speaker_pop_bindings", "public.speaker_targets"]);
@@ -1221,7 +1231,8 @@ async fn a_start_records_ready_before_it_answers_or_works() {
 }
 
 /// A start that cannot answer, or cannot record that it is ready, ends with a
-/// clear error. It leaves no record and did no background work.
+/// clear error. It keeps the record of an older version exactly, leaves none of
+/// its own and did no background work.
 #[tokio::test]
 async fn a_start_that_never_became_ready_leaves_no_record() {
     #[derive(Debug, PartialEq)]
@@ -1243,6 +1254,8 @@ async fn a_start_that_never_became_ready_leaves_no_record() {
         let ctx = TestContext::new().await;
         seed_work(&ctx).await;
         let owner = binding(&ctx).await.owner();
+        old_record(&ctx, &owner).await;
+        let records = contents(&ctx).await["public.controller_ready"].clone();
         let directory = tempfile::tempdir().unwrap();
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = taken.local_addr().unwrap();
@@ -1301,7 +1314,8 @@ async fn a_start_that_never_became_ready_leaves_no_record() {
         assert!(!output.status.success(), "{fault:?}: {text}");
         assert!(text.contains(error), "{fault:?}: {text}");
         assert!(!text.contains("seed-password"), "{fault:?}: {text}");
-        assert_eq!(ready_record(&ctx, &owner).await, None, "{fault:?}");
+        let after = contents(&ctx).await["public.controller_ready"].clone();
+        assert_eq!(after, records, "{fault:?}");
         assert_eq!(expired_sessions(&ctx).await, 1, "{fault:?}");
     }
 }
@@ -1315,12 +1329,10 @@ async fn a_standby_records_ready_before_it_takes_over() {
     let poll = Duration::from_millis(500);
     let mut active = start(&ctx, true, poll, SLOW).await;
     assert_eq!(ready_record(&ctx, &owner).await, this_version());
-    sqlx::query("DELETE FROM controller_ready")
-        .execute(&ctx.pool)
-        .await
-        .unwrap();
+    let older = Some(("0.0.0".to_owned(), false));
+    old_record(&ctx, &owner).await;
     let standby = start(&ctx, true, poll, Duration::from_millis(100)).await;
-    assert_eq!(ready_record(&ctx, &owner).await, None, "still a standby");
+    assert_eq!(ready_record(&ctx, &owner).await, older, "still a standby");
 
     let blocker = block_ready_record(&ctx).await;
     active.task.take().unwrap().abort();
@@ -1333,6 +1345,7 @@ async fn a_standby_records_ready_before_it_takes_over() {
     assert_eq!(ready_record(&ctx, &owner).await, this_version());
 
     // Lose the fence. The next takeover cannot write its record.
+    old_record(&ctx, &owner).await;
     refuse_ready_record(&ctx).await;
     let pid = fence_holder(&ctx, &owner).await.unwrap();
     sqlx::query("SELECT pg_terminate_backend($1)")
@@ -1355,9 +1368,102 @@ async fn a_standby_records_ready_before_it_takes_over() {
         .expect("the standby tries again");
     assert!(!standby.fence.is_active(), "active without a record");
     assert_eq!(standby.mutations(), 0);
+    assert_eq!(ready_record(&ctx, &owner).await, older);
     sqlx::query("DROP TRIGGER refuse_ready ON controller_ready")
         .execute(&ctx.pool)
         .await
         .unwrap();
     standby.wait_until(true, Duration::from_secs(10)).await;
+    assert_eq!(ready_record(&ctx, &owner).await, this_version());
+}
+
+/// A locked table ends a start, and keeps a standby in standby, after the
+/// statement's 4 seconds.
+#[tokio::test]
+async fn a_locked_ready_record_has_a_time_limit() {
+    let starting = async {
+        let ctx = TestContext::new().await;
+        let owner = binding(&ctx).await.owner();
+        old_record(&ctx, &owner).await;
+        let _blocker = block_ready_record(&ctx).await;
+        let Err(error) = ready(&ctx, &owner).await else {
+            panic!("became ready behind a lock");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("controller ready record failed: statement canceled or timed out"),
+            "{error}"
+        );
+        assert_eq!(ready_record(&ctx, &owner).await.unwrap().0, "0.0.0");
+    };
+    let takeover = async {
+        let ctx = TestContext::new().await;
+        let owner = binding(&ctx).await.owner();
+        let poll = Duration::from_millis(200);
+        let mut active = start(&ctx, true, poll, SLOW).await;
+        let standby = start(&ctx, true, poll, SLOW).await;
+        let blocker = block_ready_record(&ctx).await;
+        active.task.take().unwrap().abort();
+        fence_session_is_blocked(&ctx).await;
+        let first = fence_holder(&ctx, &owner).await.unwrap();
+        // Another session holds the lock: the first attempt ended and let go.
+        let retried = async {
+            while fence_holder(&ctx, &owner)
+                .await
+                .is_none_or(|holder| holder == first)
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(12), retried)
+            .await
+            .expect("the takeover attempt ends");
+        assert!(!standby.fence.is_active());
+        blocker.rollback().await.unwrap();
+        standby.wait_until(true, Duration::from_secs(10)).await;
+    };
+    tokio::join!(starting, takeover);
+}
+
+/// Start a controller up to its ready record, as `main` does.
+async fn ready(ctx: &TestContext, owner: &str) -> Result<tokio::task::JoinHandle<()>> {
+    let options =
+        PgConnectOptions::from_str(&ctx.state.settings.storage.connection_string).unwrap();
+    let (_, starting) = start_controller(
+        options,
+        owner,
+        &[],
+        ctx.repo.clone(),
+        Arc::new(test_inventory()),
+        SLOW,
+        SLOW,
+    )
+    .await?;
+    starting.ready().await
+}
+
+/// A slow statement leaves a slow COMMIT its time: the record is not reported
+/// as failed while the server still commits it.
+#[tokio::test]
+async fn a_slow_commit_of_the_ready_record_is_awaited() {
+    let ctx = TestContext::new().await;
+    let owner = binding(&ctx).await.owner();
+    // Each part stays under the statement's limit; together they take 6 s.
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             PERFORM pg_sleep(3);
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER slow_statement BEFORE INSERT ON controller_ready
+             FOR EACH ROW EXECUTE FUNCTION slow();
+         CREATE CONSTRAINT TRIGGER slow_commit AFTER INSERT ON controller_ready
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION slow()",
+    )
+    .execute(&ctx.pool)
+    .await
+    .unwrap();
+    let task = ready(&ctx, &owner).await.expect("the slow record");
+    assert_eq!(ready_record(&ctx, &owner).await, this_version());
+    task.abort();
 }

@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
@@ -295,6 +296,11 @@ async fn main() -> anyhow::Result<()> {
     // The snapshot only seeds renewal; do not hold every active row for the
     // life of the process.
     drop(lease_rows);
+    if lease_task.is_some()
+        && let Some(keeper) = &lease
+    {
+        keeper.first_renewal(Duration::from_secs(2)).await;
+    }
     let blackhole_lease = announcer.capabilities().blackhole_lease;
     prefixd::observability::metrics::update_speaker_metrics(announcer.as_ref());
     let detector_unleased =
@@ -338,7 +344,8 @@ async fn main() -> anyhow::Result<()> {
     // that this controller is ready, in this order: a start that could never
     // answer leaves no record. Everything that writes to the database or changes
     // routes starts after it. Connections wait in the listener's queue until the
-    // server accepts them.
+    // server accepts them. A standby goes on without a record: until its takeover
+    // it only answers reads and sign-ins and removes expired sign-ins.
     let listen = cli
         .listen
         .unwrap_or_else(|| config.settings.http.listen.clone());
@@ -560,7 +567,6 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::time::Duration;
 
     const ALL_TASK_NAMES: [&str; 6] = [
         "open attack pass",

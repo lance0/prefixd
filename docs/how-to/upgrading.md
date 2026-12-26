@@ -9,7 +9,8 @@ table and waits for no lock.
 A controller now opens its port and loads its certificate, then writes this row, and
 only then changes rules and answers requests. Lease renewal still starts before the
 port opens, so leased rules stay while a start fails and is repeated. A standby writes
-the row when it takes the fence. Two things change:
+the row when it takes the fence; until then it answers reads and sign-ins without one.
+Two things change:
 
 - A start that fails on a busy port no longer changes rules before it exits. The
   message is `cannot open the HTTP listener on <address>`.
