@@ -10,6 +10,7 @@
 # only) qualifies the ADR 029 FRR upstream-blackhole router recipe with no
 # prefixd code; it needs no prefixd:interop image.
 # rtbh-prefixd runs the same recipe from the API (PREFIXD_IMAGE overrides the tag).
+# RTBH_NO_GR=1 disables Graceful Restart on the rtbh-prefixd speaker neighbor.
 # RTBH_SKIP_TIMINGS=1 omits outage and lease measurements. RTBH_LEASE_CONTROL=1
 # runs only the lease negative control: renewals continue, so it must fail.
 #
@@ -150,6 +151,9 @@ else
     # repository file.
     if [ "$scenario" = rtbh-prefixd ]; then
         install -m 0644 lab/interop/configs/rtbh/rustbgpd.toml "$run/rustbgpd.toml"
+        if [ "${RTBH_NO_GR:-0}" = 1 ]; then
+            sed -i '/^\[\[neighbors\]\]$/a graceful_restart = false' "$run/rustbgpd.toml"
+        fi
     else
         install -m 0644 lab/interop/configs/rustbgpd.toml "$run/rustbgpd.toml"
     fi
@@ -215,6 +219,7 @@ else
     case "$scenario" in
         rtbh-prefixd)
             extra+=(--controller "$(node controller)" --admin-password-file "$run/admin.password")
+            if [ "${RTBH_NO_GR:-0}" = 1 ]; then extra+=(--no-gr); fi
             if [ "${RTBH_SKIP_TIMINGS:-0}" = 1 ]; then extra+=(--skip-timings); fi
             if [ "${RTBH_LEASE_CONTROL:-0}" = 1 ]; then extra+=(--lease-control); fi
             ;;

@@ -7,6 +7,7 @@ from rtbh_prefixd_frr import (
     BOTH,
     A,
     B,
+    check_edge_loss,
     check_event,
     check_intent,
     check_lapse,
@@ -16,6 +17,7 @@ from rtbh_prefixd_frr import (
     dropped_packets,
     local_present,
     negotiated_hold,
+    negotiated_restart,
     record_state,
     session_down,
 )
@@ -82,6 +84,29 @@ class UpstreamTests(unittest.TestCase):
             negotiated_hold(peer | {"bgpState": "Idle"})
         with self.assertRaises(AssertionError):
             negotiated_hold(peer | {"bgpTimerHoldTimeMsecs": 0})
+
+    def test_silent_edge_loss_uses_received_restart_timer(self):
+        for no_gr, mode, seconds in ((True, "Disable", 0), (False, "Restart", 47)):
+            peer = {
+                "gracefulRestartInfo": {
+                    "remoteGrMode": mode,
+                    "timers": {"configuredRestartTimer": 120, "receivedRestartTimer": seconds},
+                }
+            }
+            restart = negotiated_restart(peer, no_gr)
+            self.assertEqual(restart, seconds)
+            check_edge_loss(30 + seconds + 1, 30, restart)
+            with self.assertRaisesRegex(AssertionError, "edge first absent"):
+                check_edge_loss(30 + seconds + 4, 30, restart)
+            with self.assertRaises(AssertionError):
+                negotiated_restart(peer, not no_gr)
+
+    def test_restart_retention_fails_without_gr(self):
+        check_edge_loss(134.726, 30, 120)
+        with self.assertRaises(AssertionError):
+            check_edge_loss(134.726, 30, 0)
+        with self.assertRaises(AssertionError):
+            check_edge_loss(None, 30, 120)
 
     def test_session_notice_uses_first_change_not_last_retry(self):
         timeline = []

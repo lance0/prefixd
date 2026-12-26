@@ -29,6 +29,8 @@ PROVIDERS = {
     ),
 }
 REPAIRS = 'prefixd_reconciliation_repairs_total{status="success"}'
+# A sample includes the 0.5 s poll interval and sequential reads on four nodes.
+SAMPLE_MARGIN_S = 3
 
 
 def request(prefix, providers, ttl=600):
@@ -111,6 +113,23 @@ def negotiated_hold(neighbor):
     hold_ms = neighbor["bgpTimerHoldTimeMsecs"]
     assert hold_ms > 0, neighbor
     return hold_ms / 1000
+
+
+def negotiated_restart(neighbor, no_gr):
+    info = neighbor["gracefulRestartInfo"]
+    expected = "Disable" if no_gr else "Restart"
+    assert info["remoteGrMode"] == expected, (expected, info)
+    restart = info["timers"]["receivedRestartTimer"]
+    assert restart == 0 if no_gr else restart > 0, info
+    return restart
+
+
+def check_edge_loss(elapsed, hold, restart):
+    limit = hold + restart + SAMPLE_MARGIN_S
+    assert elapsed is not None and elapsed <= limit, (
+        f"edge first absent at {elapsed}s, expected within {hold}s hold + "
+        f"{restart}s restart + {SAMPLE_MARGIN_S}s sampling margin"
+    )
 
 
 def record_state(timeline, state, elapsed):
@@ -401,16 +420,22 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
 
         step = self.steps[-1]
         step.update(negotiated_hold_s=hold, session_changes=timelines, prefix=prefix)
+        # Keep observing both providers even if the edge misses its bound.
+        limit = hold + 180
+        if remote == "speaker":
+            restart = negotiated_restart(neighbor, self.args.no_gr)
+            step.update(negotiated_restart_s=restart, sampling_margin_s=SAMPLE_MARGIN_S)
+            limit = hold + restart + 60
         with self.cut_bgp(dev, step) as start:
             self.end(mid)
             step["withdrawal_complete_s"] = round(time.monotonic() - start, 3)
             assert not self.local(prefix), prefix
-            # Allow for stale paths retained after the hold timer fires.
-            limit = hold + 180
             step["observation_limit_s"] = limit
             times = self.loss_times(prefix, ("edge", *BOTH), start, limit, sessions_dropped)
             step["first_absent_after_cut_s"] = times
         assert all(len(events) > 1 for events in timelines.values()), timelines
+        if remote == "speaker":
+            check_edge_loss(times["edge"], hold, restart)
         assert None not in times.values(), times
         step["first_non_established_s"] = {
             node: events[1]["seconds"] for node, events in timelines.items()
@@ -516,6 +541,7 @@ class PrefixdLab(router.RtbhLab, BlackholeLab):
 if __name__ == "__main__":
     parser = router.parser_for_lab()
     parser.description = __doc__
+    parser.add_argument("--no-gr", action="store_true")
     timing = parser.add_mutually_exclusive_group()
     timing.add_argument("--skip-timings", action="store_true")
     timing.add_argument("--lease-control", action="store_true")
