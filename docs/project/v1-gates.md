@@ -165,7 +165,7 @@ label every other combination individually.
 
 - The [Interop workflow](../../.github/workflows/interop.yml) runs FlowSpec,
   blackhole and amplification scenarios against FRR 10.7.1 with the current
-  rustbgpd pin (0.90.1) and GoBGP on every change to runtime paths and nightly.
+  rustbgpd pin (0.90.2) and GoBGP on every change to runtime paths and nightly.
   Its receipts check FRR's received rules, and for blackholes its zebra and
   kernel discard state.
   [Run 43631309138](https://github.com/lance0/prefixd/actions/runs/43631309138)
