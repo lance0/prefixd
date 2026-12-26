@@ -170,14 +170,8 @@ async fn protection_warnings_follow_persisted_rows_and_distinguish_unknown() {
 #[tokio::test]
 async fn startup_serves_with_a_ttl_conflict_and_status_names_it() {
     let ctx = common::TestContext::new().await;
-    // The probe socket closes at the end of the statement.
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
     let mut settings = ctx.state.settings.clone();
-    settings.http.listen = format!("127.0.0.1:{port}");
+    common::controller::ephemeral(&mut settings);
     settings.http.auth.mode = AuthMode::None;
     settings.safelist.prefixes.push("203.0.113.0/24".into());
     let mut books = common::test_playbooks();
@@ -193,31 +187,26 @@ async fn startup_serves_with_a_ttl_conflict_and_status_names_it() {
     ] {
         common::write_yaml(directory.path(), name, &yaml);
     }
-    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"))
-        .arg("--config")
-        .arg(directory.path())
-        .env("DATABASE_URL", &settings.storage.connection_string)
-        .stdout(std::fs::File::create(directory.path().join("startup.log")).unwrap())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let base = format!("http://127.0.0.1:{port}");
+    let mut controller = common::controller::Controller::spawn(
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_prefixd"))
+            .arg("--config")
+            .arg(directory.path())
+            .env("DATABASE_URL", &settings.storage.connection_string),
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let address = controller.address(deadline).await;
+    let base = format!("http://{address}");
     let ready = async {
         while !reqwest::get(format!("{base}/v1/ready"))
             .await
             .is_ok_and(|answer| answer.status().is_success())
         {
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("startup refused the configuration: {status}");
-            }
             // Another process: nothing here can signal that it is ready.
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     };
-    tokio::time::timeout(std::time::Duration::from_secs(60), ready)
-        .await
-        .expect("the controller became ready");
-    let logs = std::fs::read_to_string(directory.path().join("startup.log")).unwrap();
+    controller.until(deadline, "ready", ready).await;
+    let logs = controller.output();
     assert!(logs.contains("safelist covers all addresses of 1 customer"));
     let detail = reqwest::get(format!("{base}/v1/health/detail"))
         .await
@@ -258,5 +247,5 @@ async fn startup_serves_with_a_ttl_conflict_and_status_names_it() {
     ] {
         assert!(warnings[0].contains(part), "{text}");
     }
-    child.kill().await.unwrap();
+    controller.stop().await;
 }
