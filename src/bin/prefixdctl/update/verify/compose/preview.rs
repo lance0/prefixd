@@ -600,8 +600,11 @@ fn examine_running(config: &Value, data: &[u8], preview: bool) -> Examined {
             observed_mounts(&line.mounts),
         ) {
             (Ok(expected), Ok(observed)) if expected == observed => {}
-            (Ok(_), Ok(_)) | (Err(RUNNING), _) | (_, Err(RUNNING)) => {
-                drift.push(drift_reason(service, DriftField::Mounts))
+            (Ok(_), Ok(_)) => drift.push(drift_reason(service, DriftField::Mounts)),
+            // A mount hides prefixd itself: run no check with these mounts.
+            (Err(RUNNING), _) | (_, Err(RUNNING)) => {
+                drift.push(drift_reason(service, DriftField::Mounts));
+                examined.identity_unsafe = true;
             }
             (Err(_), _) | (_, Err(_)) => unknown.push(MOUNT_UNKNOWN),
         }
@@ -1326,6 +1329,20 @@ mod tests {
         assert!(plan.refusals.contains(&POSTGRES_MOUNTS));
         assert!(plan.refusals.contains(&SOCKET));
         assert!(plan.refusals.contains(&CONTROLLER_MULTI_NETWORK));
+
+        let hidden = running_data(&config, |service, mounts, _| {
+            if service == "prefixd-rustbgpd" {
+                mounts.push(serde_json::json!({
+                    "Type": "bind", "Source": "/tmp/other", "Destination": "/usr/local/bin", "RW": true
+                }));
+            }
+        });
+        let mut plan = Plan::default();
+        assert!(review_running(&config, hidden.as_bytes(), 8, "linux/amd64", &mut plan).is_none());
+        assert!(
+            plan.refusals
+                .contains(&drift_reason("prefixd-rustbgpd", DriftField::Mounts))
+        );
 
         let user = running_data(&config, |_, _, _| {});
         let mut lines: Vec<Value> = user

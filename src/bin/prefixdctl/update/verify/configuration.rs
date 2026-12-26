@@ -44,7 +44,8 @@ const EXTRA_LEASE_INTENT: &str = "The controller reports leased intent but the d
 
 // Docker can also exit 1 before it starts the process. Reserve 42 for a
 // rejection from prefixd itself; a failed pull or launch is missing evidence.
-const CHECK: &str = "/usr/local/bin/prefixd --check --config /etc/prefixd; case $? in 0) exit 0;; 1) exit 42;; *) exit 125;; esac";
+// The time limit runs inside: killing the client does not stop a container.
+const CHECK: &str = "timeout -k 5 60 /usr/local/bin/prefixd --check --config /etc/prefixd; case $? in 0) exit 0;; 1) exit 42;; *) exit 125;; esac";
 
 enum ReadFile {
     Present(Vec<u8>),
@@ -122,6 +123,10 @@ fn check_command(deployment: &Deployment, image: &Image) -> Option<Command> {
     ]);
     for variable in deployment.controller_env.as_ref()? {
         let (name, value) = variable.split_once('=')?;
+        // The host client needs its own PATH, and the new image has one.
+        if name == "PATH" {
+            continue;
+        }
         // These values also reach the host Docker client. Never let a container
         // redirect the client, change its loader or select a host executable.
         if name.is_empty()
@@ -133,8 +138,6 @@ fn check_command(deployment: &Deployment, image: &Image) -> Option<Command> {
                 name,
                 "HOME" | "BASH_ENV" | "ENV" | "GODEBUG" | "GOTRACEBACK"
             )
-            || (name == "PATH"
-                && value != "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
         {
             return None;
         }
@@ -340,6 +343,7 @@ mod tests {
             controller_ip: String::new(),
             controller_user: "999:999".into(),
             controller_env: Some(vec![
+                "PATH=/container/only".into(),
                 format!("PREFIXD_OIDC_SECRET={secret}"),
                 format!("DATABASE_URL=postgres://prefixd:{secret}@postgres/prefixd"),
             ]),
@@ -357,6 +361,12 @@ mod tests {
             cmd.get_envs()
                 .any(|(key, val)| key == "PREFIXD_OIDC_SECRET" && val == Some(secret.as_ref()))
         );
+        assert!(!args.contains(&"PATH"));
+        assert!(
+            !cmd.get_envs()
+                .any(|(_, value)| value == Some("/container/only".as_ref()))
+        );
+        assert!(args.last().unwrap().starts_with("timeout "));
         assert!(args.windows(2).any(|a| a == ["--network", "none"]));
         assert!(args.windows(2).any(|a| a == ["--user", "999:999"]));
         assert!(args.windows(2).any(|a| a
