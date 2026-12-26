@@ -8,6 +8,8 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::process::ExitCode;
 
+#[path = "prefixdctl/automation.rs"]
+mod automation;
 #[path = "prefixdctl/doctor.rs"]
 mod doctor;
 #[path = "prefixdctl/event_preview.rs"]
@@ -22,6 +24,8 @@ mod rollback;
 mod router_rules;
 #[path = "prefixdctl/update.rs"]
 mod update;
+#[path = "prefixdctl/withdraw.rs"]
+mod withdraw;
 
 #[derive(Subcommand)]
 enum RollbackCommand {
@@ -73,6 +77,9 @@ enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Inspect, pause or resume automatic mitigations at this POP
+    #[command(subcommand)]
+    Automation(automation::AutomationCommands),
     /// Inspect or explicitly re-arm configured scrubber profiles
     #[command(subcommand)]
     Scrubbers(ScrubberCommands),
@@ -410,10 +417,23 @@ enum MitigationCommands {
         change: UpstreamChangeArgs,
     },
 
-    /// Withdraw a mitigation
+    /// Withdraw one or more mitigations
     Withdraw {
-        /// Mitigation ID
-        id: String,
+        /// Mitigation IDs (one uses the single route; two or more use the bulk route)
+        #[arg(
+            value_name = "ID",
+            required_unless_present = "all_active",
+            conflicts_with = "all_active"
+        )]
+        ids: Vec<String>,
+
+        /// Withdraw every active mitigation (lists targets and asks for confirmation)
+        #[arg(long)]
+        all_active: bool,
+
+        /// Confirm --all-active without a terminal prompt
+        #[arg(long, requires = "all_active")]
+        yes: bool,
 
         /// Nonblank reason for withdrawal, at most 1,024 UTF-8 bytes
         #[arg(short, long, value_parser = parse_reason)]
@@ -1566,6 +1586,7 @@ impl HttpFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExitCategory {
     Failure,
+    Usage,
     Connection,
     Auth,
     NotFound,
@@ -1581,6 +1602,7 @@ impl ExitCategory {
     fn code(self) -> u8 {
         match self {
             Self::Failure => 1,
+            Self::Usage => 2,
             Self::Connection => 3,
             Self::Auth => 4,
             Self::NotFound => 5,
@@ -1942,6 +1964,36 @@ fn diagnostic(text: &str) -> std::io::Result<()> {
     stderr.flush()
 }
 
+/// Print a line to stdout with configured credentials redacted.
+fn println_redacted(text: &str) {
+    let text = redact(text, SECRETS.get().map_or(&[], Vec::as_slice));
+    println!("{text}");
+}
+
+/// Ask a yes/no confirmation on stderr and read one line from `reader`.
+fn confirm_prompt_from(
+    prompt: &str,
+    mut reader: impl std::io::BufRead,
+    mut writer: impl std::io::Write,
+) -> Result<bool, CliError> {
+    write!(writer, "{prompt}").map_err(|e| CliError::failure(format!("prompt failed: {e}")))?;
+    writer
+        .flush()
+        .map_err(|e| CliError::failure(format!("prompt failed: {e}")))?;
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| CliError::failure(format!("could not read confirmation: {e}")))?;
+    let answer = line.trim().to_ascii_lowercase();
+    Ok(matches!(answer.as_str(), "y" | "yes"))
+}
+
+fn confirm_prompt(prompt: &str) -> Result<bool, CliError> {
+    let stdin = std::io::stdin();
+    let stderr = std::io::stderr();
+    confirm_prompt_from(prompt, stdin.lock(), stderr.lock())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let mut cli = Cli::try_parse().unwrap_or_else(|error| {
@@ -2087,6 +2139,9 @@ async fn main() -> ExitCode {
             }
             Commands::Update(UpdateCommands::Verify(args)) => {
                 return Ok(update::verify::run(args, format, &client(cli.api)?).await);
+            }
+            Commands::Automation(command) => {
+                automation::run(&client(cli.api)?, command, format).await
             }
             Commands::Scrubbers(command) => cmd_scrubbers(&client(cli.api)?, command).await,
             Commands::Diversions(command) => cmd_diversions(&client(cli.api)?, command).await,
@@ -3134,8 +3189,20 @@ async fn cmd_mitigations(
             cmd_change_upstreams(client, id, change, format).await?;
         }
 
-        MitigationCommands::Withdraw { id, reason, .. } => {
-            cmd_withdraw_mitigation(client, &id, reason, format).await?;
+        MitigationCommands::Withdraw {
+            ids,
+            all_active,
+            yes,
+            reason,
+            ..
+        } => {
+            if all_active {
+                withdraw::cmd_withdraw_all_active(client, reason, yes, format).await?;
+            } else if ids.len() == 1 {
+                cmd_withdraw_mitigation(client, &ids[0], reason, format).await?;
+            } else {
+                withdraw::cmd_withdraw_bulk(client, ids, reason, format).await?;
+            }
         }
     }
 
@@ -7797,6 +7864,25 @@ mod tests {
             server.abort();
             let message = cli_error(result, exit);
             assert!(!message.contains("raw-server-detail") && !message.contains("not saved"));
+        }
+    }
+
+    #[test]
+    fn confirm_prompt_accepts_only_yes() {
+        for (input, expected) in [
+            ("y\n", true),
+            ("YES\n", true),
+            ("  Yes  \n", true),
+            ("n\n", false),
+            ("no\n", false),
+            ("\n", false),
+            ("", false),
+        ] {
+            let mut out = Vec::new();
+            let accepted =
+                confirm_prompt_from("Proceed? [y/N]: ", input.as_bytes(), &mut out).unwrap();
+            assert_eq!(accepted, expected, "input={input:?}");
+            assert_eq!(String::from_utf8(out).unwrap(), "Proceed? [y/N]: ");
         }
     }
 }

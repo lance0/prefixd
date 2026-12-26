@@ -193,11 +193,11 @@ operator token as Operator; a Viewer needs a session. The bootstrap
 
 | Command | Minimum access |
 |---------|----------------|
-| `status`, `peers`, `doctor`, `inventory coverage`, `speaker list-routes`, `mitigations list`, `mitigations get`, `events list`, `events show`, `signal-groups list`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`, `diversions get`, `update verify` | Viewer |
+| `status`, `peers`, `doctor`, `inventory coverage`, `speaker list-routes`, `mitigations list`, `mitigations get`, `events list`, `events show`, `signal-groups list`, `signal-groups show`, `safelist list`, `scrubbers list`, `diversions list`, `diversions get`, `automation status`, `update verify` | Viewer |
 | `mitigations preview`, `mitigations extend`, `mitigations withdraw`, `events preview`, `audit list` | Operator |
 | `mitigations create` | Operator for a global or VPN destination rule; Admin for `--source-only` |
 | `mitigations upstreams` | Admin |
-| `safelist add`, `safelist remove`, `reload`, `scrubbers arm`, `diversions preview`, `diversions create`, `diversions withdraw` | Admin |
+| `safelist add`, `safelist remove`, `reload`, `scrubbers arm`, `diversions preview`, `diversions create`, `diversions withdraw`, `automation pause`, `automation resume` | Admin |
 | `send-corroborator` | Ingest token bound to `--source`, or Admin; an Operator or Viewer token gets `403` |
 | `operators create`, `operators list`, `tokens create`, `tokens list`, `tokens revoke`, `tokens verify`, `migrations`, `rollback` | Local PostgreSQL access; no API token or HTTP role |
 | `version` | Local; no API call |
@@ -1069,13 +1069,17 @@ whole rule.
 ### Withdraw Mitigation
 
 ```bash
-# Withdraw with reason; blackholes and FlowSpec rules alike, by ID
+# Single mitigation; blackholes and FlowSpec rules alike, by ID
 prefixdctl mitigations withdraw <id> --reason "false positive"
 
-# Example output:
-# Withdrawn mitigation 7f72a903-63d1-4a4a-a5db-0517e0a7df1d
+# Multiple mitigations over the bulk route (split into chunks of 100)
+prefixdctl mitigations withdraw <id1> <id2> --reason "false positive wave"
 
-# JSON on stdout, including the operation ID if pending
+# Every active mitigation: lists targets, asks for confirmation (--yes without a terminal)
+prefixdctl mitigations withdraw --all-active --reason "withdraw all"
+prefixdctl mitigations withdraw --all-active --yes --reason "withdraw all"
+
+# JSON on stdout
 prefixdctl mitigations withdraw <id> --reason "false positive" -f json
 ```
 
@@ -1084,23 +1088,69 @@ The CLI refuses a blank reason before sending the request. The authenticated
 API identity supplies the actor. `--operator` is optional, accepted for older
 scripts and ignored; the CLI does not send it.
 
-The command exits 0 only when the controller answers `200`, meaning deletion
-completion was committed. A `202` means the withdrawal was saved but completion
-is unconfirmed: the command prints to stderr that it is pending, names the
-`operation_id` and says that prefixd retries until completion, then exits 1. With
-`-f json`, a validated `200` or `202` answer is printed as JSON on stdout,
-including `operation_id` for a `202`, and the exit code stays the same; the
-table form prints `Withdrawn mitigation <id>` on stdout or the pending notice on
-stderr. Failures keep their diagnostic on stderr and print nothing on stdout. A
-`503` with `withdrawal: "unknown"` exits 1 with text saying the outcome is
-unknown; check the mitigation and audit before retrying. Other errors follow
-the [Exit Codes](#exit-codes) mapping for their response status (for example
-`400` and `422` use 6, `401` and `403` use 4, and `404` uses 5). Only a
-`not_saved` answer with a compatible refusal code says this attempt saved
-nothing and sent no delete. A missing or contradictory code leaves the outcome
-unknown. A transport failure or unreadable required body stays exit 3. See the
-[withdrawal API](api.md#withdraw-mitigation) for the four outcomes and the
-original immutable actor and reason.
+A single ID calls `POST /v1/mitigations/{id}/withdraw` and keeps the existing
+single-rule output and exit codes: exit 0 on `200`, exit 1 on `202` pending or
+`503` unknown, exit 3 on transport failure, exit 4 on `401`/`403`, exit 5 on
+`404`, and exit 6 on `400`/`422`.
+
+Two or more IDs, or `--all-active`, call `POST /v1/mitigations/withdraw` in
+chunks of at most 100 IDs. `--all-active` reads every page of active and
+escalated mitigations, lists what it will withdraw and asks for confirmation;
+without a terminal it refuses with exit 2 unless `--yes` is given. Each rule is
+printed with its outcome and reason; `-f json` prints the aggregated summary
+and per-rule `results`. Exit codes:
+
+- `0`: every requested mitigation was withdrawn.
+- `9`: partial success (at least one withdrawn, others pending, refused or not
+  sent, and no unknown outcome).
+- `1`: at least one mitigation had an unknown outcome (lost commit reply,
+  omitted item, malformed response or `500`/`503`), or all were pending. A lost
+  answer is never reported as success.
+- `3`: controller unreachable or response cut off in transport.
+- `4`: `401` or `403` (wrong role; Operator or Admin required).
+- `6`: `400`/`422` or every requested mitigation was refused (`not_saved`).
+- `2`: invalid arguments or `--all-active` without a terminal and without `--yes`.
+
+See the [withdrawal API](api.md#withdraw-mitigation) and
+[bulk withdrawal API](api.md#bulk-withdraw-mitigations).
+
+---
+
+## Automation
+
+Pause and resume automatic detector mitigations at this controller's POP over
+`/v1/automation`, `/v1/automation/pause`, `/v1/automation/review` and
+`/v1/automation/resume` ([Automation Pause](api.md#automation-pause)).
+
+```bash
+# Show whether automation is active or paused (Viewer role or higher)
+prefixdctl automation status
+
+# Pause automatic mitigations at this POP (Admin role)
+prefixdctl automation pause --reason "bad detector reports"
+
+# Review held events and resume (Admin role; --yes required without a terminal)
+prefixdctl automation resume --reason "detector fixed"
+prefixdctl automation resume --yes --reason "detector fixed"
+```
+
+- `automation status` prints the POP state, revision and (for Operator and
+  above) who paused and why. It exits 0 when active or paused, 1 when the state
+  is `unknown` (`503`), 3 on transport error and 4 on `401`/`403`.
+- `automation pause --reason TEXT` commits a durable pause. An already-paused
+  POP exits 0 and reports that the original actor and reason stayed. If
+  `local_drain` is `unknown`, it prints the saved pause on stdout, warns on
+  stderr and exits 9. It exits 1 when the change is not confirmed (`503`), 3 on
+  transport error, 4 on `401`/`403` (Admin required) and 6 on `400`/`422`.
+- `automation resume [--reason TEXT] [--yes]` always reads and displays
+  `GET /v1/automation/review` before resuming; it never skips the review.
+  Without `--yes` it prompts on a terminal and exits 2 without a terminal.
+  Immediately before `POST /v1/automation/resume`, it reads the review again and
+  refuses with exit 1 if the state, revision, held-event count, unprotected
+  attacks, expiring rules or deferred unbans changed while reviewing.
+
+All three subcommands support `-f json` and redact configured credentials from
+both stdout and stderr.
 
 ---
 
@@ -1944,7 +1994,7 @@ prefixdctl -f json mitigations list
 | 6 | The controller answered `400 Bad Request` or `422 Unprocessable Entity` |
 | 7 | `update verify` refused the release or the upgrade is manual only |
 | 8 | `update verify` could not complete independent verification |
-| 9 | `safelist add` saved the entry, but the response carried `withdrawal_error`; stderr has the warning and stdout has any withdrawn mitigation IDs |
+| 9 | Partial success: `safelist add` saved with `withdrawal_error`, `automation pause` saved with `local_drain: unknown`, or bulk `mitigations withdraw` withdrew some rules while others were pending or refused (with no unknown outcomes) |
 | 10 | `doctor`: at least one check failed |
 | 11 | `doctor`: no check failed, but at least one was unobserved |
 | 12 | `reload`, `safelist add` or an import reload received `409 protection_loss_unconfirmed`; stderr names the impact and confirming command. Import restores the previous file first. |
