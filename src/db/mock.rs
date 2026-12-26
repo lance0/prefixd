@@ -1249,9 +1249,36 @@ fn insert_api_token(
 }
 
 impl MockRepository {
+    fn group_members(&self, group_id: Uuid) -> Vec<SignalGroupEvent> {
+        let links = self.signal_group_events.lock().unwrap();
+        let events = self.events.lock().unwrap();
+
+        links
+            .iter()
+            .filter(|(gid, _, _, _, _, _, _)| *gid == group_id)
+            .map(
+                |(gid, eid, weight, is_corroborating, dsource, dconf, dts)| {
+                    let event = events
+                        .iter()
+                        .find(|e| e.event_id == *eid && !*is_corroborating);
+                    SignalGroupEvent {
+                        group_id: *gid,
+                        event_id: *eid,
+                        source_weight: *weight,
+                        is_corroborating: *is_corroborating,
+                        source: event.map(|e| e.source.clone()).or_else(|| dsource.clone()),
+                        confidence: event.and_then(|e| e.confidence).or(*dconf),
+                        ingested_at: event.map(|e| e.ingested_at).or(*dts),
+                    }
+                },
+            )
+            .collect()
+    }
+
     fn merge_group(
         &self,
         group: &SignalGroup,
+        refresh: super::GroupRefresh,
         fingerprint: Option<&[u8; 32]>,
         gates: Option<&[AutomationGate<'_>]>,
     ) -> Result<()> {
@@ -1259,7 +1286,9 @@ impl MockRepository {
         let Some(existing) = groups.iter_mut().find(|g| g.group_id == group.group_id) else {
             return Ok(());
         };
-        if group.status == SignalGroupStatus::Resolved {
+        if matches!(refresh, super::GroupRefresh::Members(_))
+            && group.status == SignalGroupStatus::Resolved
+        {
             existing.status = SignalGroupStatus::Resolved;
         } else if existing.status == SignalGroupStatus::Open {
             if let Some(gates) = gates
@@ -1271,6 +1300,15 @@ impl MockRepository {
             {
                 return Err(PrefixdError::AutomationChanged);
             }
+            let members = self.group_members(group.group_id);
+            let (confidence, count) = refresh.aggregate(&members);
+            let Some(count) = count else {
+                if !members.is_empty() && (existing.derived_confidence - confidence).abs() >= 0.0005
+                {
+                    existing.derived_confidence = confidence;
+                }
+                return Ok(());
+            };
             if !existing.corroboration_met && existing.playbook_name.is_none() {
                 existing.playbook_name.clone_from(&group.playbook_name);
             }
@@ -1281,8 +1319,8 @@ impl MockRepository {
                 existing.corroboration_met = true;
                 existing.pass_stamp = Some(SignalGroup::stamp(key));
             }
-            existing.source_count = group.source_count;
-            existing.derived_confidence = group.derived_confidence;
+            existing.source_count = count;
+            existing.derived_confidence = confidence;
             existing.status = group.status;
             let union = |stored: &mut Vec<String>, incoming: &[String]| {
                 stored.extend_from_slice(incoming);
@@ -5068,6 +5106,7 @@ impl RepositoryTrait for MockRepository {
     async fn update_signal_group(
         &self,
         group: &SignalGroup,
+        refresh: crate::db::GroupRefresh,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()> {
         #[cfg(test)]
@@ -5075,12 +5114,13 @@ impl RepositoryTrait for MockRepository {
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
-        self.merge_group(group, None, None)
+        self.merge_group(group, refresh, None, None)
     }
 
     async fn corroborate_signal_group(
         &self,
         group: &SignalGroup,
+        half_life: u32,
         fingerprint: &[u8; 32],
         gates: &[AutomationGate<'_>],
         whole_group: bool,
@@ -5092,7 +5132,12 @@ impl RepositoryTrait for MockRepository {
         if let Some((fence, epoch)) = fence {
             fence.ensure_epoch(epoch)?;
         }
-        self.merge_group(group, Some(fingerprint), whole_group.then_some(gates))
+        self.merge_group(
+            group,
+            super::GroupRefresh::Members(half_life),
+            Some(fingerprint),
+            whole_group.then_some(gates),
+        )
     }
 
     async fn get_signal_group(&self, group_id: Uuid) -> Result<Option<SignalGroup>> {
@@ -5137,27 +5182,7 @@ impl RepositoryTrait for MockRepository {
     }
 
     async fn list_signal_group_events(&self, group_id: Uuid) -> Result<Vec<SignalGroupEvent>> {
-        let links = self.signal_group_events.lock().unwrap();
-        let events = self.events.lock().unwrap();
-
-        Ok(links
-            .iter()
-            .filter(|(gid, _, _, _, _, _, _)| *gid == group_id)
-            .map(
-                |(gid, eid, weight, is_corroborating, dsource, dconf, dts)| {
-                    let event = events.iter().find(|e| e.event_id == *eid);
-                    SignalGroupEvent {
-                        group_id: *gid,
-                        event_id: *eid,
-                        source_weight: *weight,
-                        is_corroborating: *is_corroborating,
-                        source: event.map(|e| e.source.clone()).or_else(|| dsource.clone()),
-                        confidence: event.and_then(|e| e.confidence).or(*dconf),
-                        ingested_at: event.map(|e| e.ingested_at).or(*dts),
-                    }
-                },
-            )
-            .collect())
+        Ok(self.group_members(group_id))
     }
 
     async fn list_signal_groups(
@@ -5553,7 +5578,9 @@ mod unban_plan_tests {
         let id = group.group_id;
         for error in [
             repo.insert_signal_group(&other, stale).await.err(),
-            repo.update_signal_group(&resolved, stale).await.err(),
+            repo.update_signal_group(&resolved, crate::db::GroupRefresh::Members(0), stale)
+                .await
+                .err(),
             repo.add_event_to_group(id, Uuid::new_v4(), 1.0, stale)
                 .await
                 .err(),
@@ -5573,10 +5600,12 @@ mod unban_plan_tests {
         let repo = MockRepository::new();
         let group = crate::correlation::CorrelationEngine::create_group("203.0.113.1", "v", 300);
         repo.insert_signal_group(&group, None).await.unwrap();
-        repo.corroborate_signal_group(&group, &[1; 32], &[], false, None)
+        repo.corroborate_signal_group(&group, 0, &[1; 32], &[], false, None)
             .await
             .unwrap();
-        repo.update_signal_group(&group, None).await.unwrap();
+        repo.update_signal_group(&group, crate::db::GroupRefresh::Members(0), None)
+            .await
+            .unwrap();
         let stored = repo
             .get_signal_group(group.group_id)
             .await
@@ -5608,8 +5637,12 @@ mod unban_plan_tests {
             .service_ids
             .push("late-service".into());
         joined.primary_dimensions.interfaces.push("eth1".into());
-        repo.update_signal_group(&joined, None).await.unwrap();
-        repo.update_signal_group(&stale, None).await.unwrap();
+        repo.update_signal_group(&joined, crate::db::GroupRefresh::Members(0), None)
+            .await
+            .unwrap();
+        repo.update_signal_group(&stale, crate::db::GroupRefresh::Members(0), None)
+            .await
+            .unwrap();
         let stored = repo
             .get_signal_group(group.group_id)
             .await
