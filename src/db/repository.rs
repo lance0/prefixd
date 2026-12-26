@@ -3528,38 +3528,6 @@ impl RepositoryTrait for Repository {
         .await
     }
 
-    async fn covered_bans(&self, pop: &str, now: Timestamp) -> Result<Vec<Uuid>> {
-        self.read_phase("covered_bans", async |db| {
-            let mut connection = db.bounded_read_connection().await?;
-            Ok(sqlx::query_scalar(concat!(
-                "SELECT DISTINCT ON (e.source, e.vector, prefixd_victim_inet(e.victim_ip)) e.event_id
-                 FROM mitigations m
-                 JOIN events e ON e.action = 'ban' AND cardinality(e.outcome_mitigation_ids) > 0
-                   AND e.outcome_mitigation_ids @> ARRAY[m.mitigation_id]
-                 WHERE m.pop = $1 AND m.upstreams IS NOT NULL AND e.outcome = 'covered' AND ",
-                live_rule_sql!("$2"),
-                // `AttackVector::unban_selects`, and the unban with the ID of the ban.
-                "  AND NOT EXISTS (SELECT 1 FROM events u
-                     WHERE u.action = 'unban' AND u.unban_pop = m.pop AND u.source = e.source
-                       AND prefixd_victim_inet(u.victim_ip) = prefixd_victim_inet(e.victim_ip)
-                       AND u.ingested_at >= e.ingested_at
-                       AND (u.vector IN ('unknown', e.vector)
-                         OR (u.vector IN ('udp_flood', 'udp_amplification')
-                             AND e.vector IN ('udp_flood', 'udp_amplification'))
-                         OR (u.external_event_id = e.external_event_id
-                             AND e.external_event_id <> ''))
-                       AND NOT (u.raw_details #>> '{_prefixd,direction}' IS NOT DISTINCT FROM 'outgoing'
-                         AND e.raw_details #>> '{_prefixd,direction}' IS NOT DISTINCT FROM 'incoming'))
-                 ORDER BY e.source, e.vector, prefixd_victim_inet(e.victim_ip), e.ingested_at DESC"
-            ))
-            .bind(pop)
-            .bind(now.to_sqlx())
-            .fetch_all(&mut *connection)
-            .await?)
-        })
-        .await
-    }
-
     async fn end_attacks(
         &self,
         ends: &[crate::domain::AttackEnding],

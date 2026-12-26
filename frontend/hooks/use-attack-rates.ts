@@ -104,40 +104,35 @@ export interface AttackRatesView extends AttackRates {
   /** `stale`: the last answers failed, so the span ends at the last good one. */
   status: "loading" | "failed" | "stale" | "current"
   page: ReportPage | undefined
-  /** All of `HeldAttacks`, or the last ones that could be read. */
+  /** As `HeldAttacks` has them, or the last ones that could be read. */
   held: Event[]
 }
 
 export interface HeldAttacks {
-  /** The reports that opened those without a certain rule, newest first. */
+  /** The reports that opened them, newest first. */
   reports: Event[]
-  /** Those, and the ones that a blackhole at transit providers covers. */
-  all: Event[]
   /** False when there are more than one answer holds. */
   isAll: boolean
   /** Monotonic browser clock. */
   receivedAt: number
 }
 
-let lastHeld: { text: string; reports: Event[]; all: Event[] } = { text: "[]", reports: [], all: [] }
+let lastHeld: { text: string; reports: Event[] } = { text: "[]", reports: [] }
 
 async function loadHeld(): Promise<HeldAttacks> {
-  const { events, has_more } = await getEvents({ attack: "none,unknown,covered", limit: PAGE })
-  const text = JSON.stringify(events)
+  const { events, has_more } = await getEvents({ attack: "none,unknown", limit: PAGE })
+  const reports = events.filter(({ attack }) => attack?.coverage === "none" || attack?.coverage === "unknown")
+  const text = JSON.stringify(reports)
 
-  // The same lists while nothing changed, so that nothing is added up again.
-  if (text !== lastHeld.text) {
-    const isUncertain = ({ attack }: Event) => attack?.coverage === "none" || attack?.coverage === "unknown"
-    lastHeld = { text, reports: events.filter(isUncertain), all: events.filter((event) => isUncertain(event) || event.outcome === "covered") }
-  }
+  // The same list while nothing changed, so that nothing is added up again.
+  if (text !== lastHeld.text) lastHeld = { text, reports }
 
-  return { reports: lastHeld.reports, all: lastHeld.all, isAll: !has_more, receivedAt: performance.now() }
+  return { reports: lastHeld.reports, isAll: !has_more, receivedAt: performance.now() }
 }
 
 /**
- * The attacks that the controller knows at its own location and that no rule names: those that
- * it holds open without a certain rule, and those that a blackhole at transit providers covers.
- * That one was added by hand and names no attack. Most of the time there are none.
+ * The attacks that the controller holds open at its own location without a certain rule. Most
+ * of the time there are none. Those with a rule are known by it.
  */
 export const useHeldAttacks = () => useSWR(["events", "held"], loadHeld, { refreshInterval: REFRESH_INTERVAL, revalidateOnFocus: true })
 
@@ -163,7 +158,7 @@ export const NONE_HELD: Event[] = []
 /** The reported rate of each attack over the last `windowMs`, at most an hour. It moves every 10 seconds. */
 export function useAttackRates(windowMs: number): AttackRatesView {
   const { data: latest, error } = useReports()
-  const held = useDeferredValue(useHeldAttacks().data?.all ?? NONE_HELD)
+  const held = useDeferredValue(useHeldAttacks().data?.reports ?? NONE_HELD)
 
   // Adding up takes a while with many attacks, so it does not hold up what is due at once.
   const data = useDeferredValue(latest)

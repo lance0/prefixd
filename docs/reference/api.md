@@ -1417,7 +1417,7 @@ Authorization: Bearer <token>
 | `source` | string | Exact case-sensitive source, 1–256 UTF-8 bytes without NUL; omit for all sources. `All` and `all` are literal identifiers. |
 | `vector` | string | Exact case-sensitive vector, 1–256 UTF-8 bytes without NUL; omit for all vectors. |
 | `outcome` | string | Comma-separated exact [outcomes](#event-outcomes); every token must be valid and nonempty. `not_recorded` matches events without a recorded outcome. Omit for every outcome. |
-| `attack` | string | Only [open attacks](#open-attacks) of this POP with one of these comma-separated coverages: `all`, `some`, `none`, `unknown`; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule. `covered` adds what a live [blackhole at transit providers](#blackhole-at-transit-providers) of this POP covers: the latest ban of each source, vector and victim that its source has not ended since, however old it is and also without `reports_end`. |
+| `attack` | string | Only [open attacks](#open-attacks) of this POP with one of these comma-separated coverages: `all`, `some`, `none`, `unknown`; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule. |
 | `mitigation_id` | UUID | Only bans whose `outcome_mitigation_ids` contains this rule. Unbans, duplicates and refused bans never match. That includes a refused ban that renewed this rule as the earned smaller one: only its `outcome_reason` names the rule, as `renewed <id> instead`. An unknown UUID returns an empty list. |
 | `limit` | integer | Max results (default 100, max 1000) |
 | `cursor` | string | Opaque `e1` continuation from the previous `next_cursor` (maximum 128 bytes) |

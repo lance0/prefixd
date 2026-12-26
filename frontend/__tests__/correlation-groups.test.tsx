@@ -55,7 +55,7 @@ describe("GroupsTab", () => {
     controller.route("GET", "/v1/events", () => json({ events: [{ ...held, event_id: "a" }, { ...held, event_id: "b" }], count: 2, next_cursor: null, has_more: false }))
     const { unmount, mutate } = renderApp(<GroupsTab />, { url: "/correlation/groups" })
     expect(await screen.findByRole("link", { name: "2 reports of open attacks have no rule of their own." })).toHaveAttribute("href", "/events?attack=none,unknown")
-    expect(controller.calls("GET", "/v1/events")[0].query.get("attack")).toBe("none,unknown,covered")
+    expect(controller.calls("GET", "/v1/events")[0].query.get("attack")).toBe("none,unknown")
     controller.route("GET", "/v1/events", () => json({ events: [{ ...held, event_id: "c", attack: { ...attack, state: "unknown", coverage: "unknown" } }], count: 1, next_cursor: null, has_more: false }))
     await act(async () => { await mutate()(["events", "held"]) })
     expect(await screen.findByRole("link", { name: "1 report of an open attack has no known rule of its own." })).toBeInTheDocument()

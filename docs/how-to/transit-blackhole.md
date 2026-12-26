@@ -134,11 +134,13 @@ An Admin opens **Rules → Add by hand → Blackhole an address**.
 
 **Change** on the page of the rule adds providers or sets a new end. If somebody else
 changed the rule in the meantime, it shows the new state, keeps what you typed and asks
-again. If the controller did not confirm that it saved, the dashboard says so and has no
-button to send again: look at the rules for the address and at **Changes** first.
+again. If your role, the configuration or the end of the rule no longer allows the change,
+it says why. If the controller did not confirm that it saved, the dashboard says so and
+has no button to send again: look at the rules for the address and at **Changes** first.
 
-An attack that such a blackhole covers stays on the Overview as long as the blackhole
-runs, also when its last report is old. It goes when its detector ends it.
+As long as such a blackhole runs, the Overview, the Live view and the wall say that the
+address is offline at transit providers and that the attack can still go on. The attack
+itself can leave the list: your detector may not see it any more.
 
 ## Change a running blackhole
 

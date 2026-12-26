@@ -4787,7 +4787,7 @@ fn check_rule_owner(state: &AppState, owner: &Mitigation) -> crate::error::Resul
         ("source" = Option<String>, Query, description = "Exact case-sensitive source, 1-256 UTF-8 bytes without NUL; omit for every source. All and all are literal identifiers."),
         ("vector" = Option<String>, Query, description = "Exact case-sensitive vector, 1-256 UTF-8 bytes without NUL; omit for every vector."),
         ("outcome" = Option<String>, Query, description = "Comma-separated exact outcomes: mitigated, extended, covered, dry_run, guardrail_rejected, safelisted, no_playbook, not_owned, outgoing_only, attack_already_ended, awaiting_corroboration, conflict, failed, withdrawn, unban_deferred, rule_kept, no_active_mitigation, paused, not_recorded; every token must be valid and nonempty"),
-        ("attack" = Option<String>, Query, description = "Only open attacks at this controller's POP whose rules are in one of these comma-separated states: all, some, none, unknown; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule. `covered` adds the latest ban of each source, vector and victim that a live blackhole at transit providers covers and that its source has not ended, also of a source without reports_end"),
+        ("attack" = Option<String>, Query, description = "Only open attacks at this controller's POP whose rules are in one of these comma-separated states: all, some, none, unknown; every token must be valid and nonempty. `none,unknown` lists the attacks without a certain rule"),
         ("mitigation_id" = Option<Uuid>, Query, description = "Only bans whose outcome_mitigation_ids contains this mitigation UUID; unbans, duplicates and refused bans never match. An unknown rule returns an empty list"),
         ("limit" = Option<u32>, Query, description = "Max results (default 100, max 1000)"),
         ("cursor" = Option<String>, Query, description = "Opaque e1 continuation from next_cursor (max 128 bytes); superseded timestamp-only cursors are rejected"),
@@ -4861,18 +4861,12 @@ pub async fn list_events(
             .into_response());
         }
     };
-    let mut wants_covered = false;
     let coverages = match filters
         .attack
         .as_deref()
         .map(|value| {
             value
                 .split(',')
-                .filter(|value| {
-                    let covered = *value == "covered";
-                    wants_covered |= covered;
-                    !covered
-                })
                 .map(str::parse)
                 .collect::<std::result::Result<Vec<AttackCoverage>, _>>()
         })
@@ -4881,8 +4875,7 @@ pub async fn list_events(
         Ok(coverages) => coverages,
         Err(()) => {
             return Ok(AppError(PrefixdError::InvalidRequest(
-                "invalid attack filter; expected comma-separated all, some, none, unknown, covered"
-                    .into(),
+                "invalid attack filter; expected comma-separated all, some, none, unknown".into(),
             ))
             .into_response());
         }
@@ -4910,20 +4903,11 @@ pub async fn list_events(
     };
 
     // A filtered page shows the attacks as the filter saw them.
-    let mut covered = Vec::new();
-    if wants_covered {
-        covered = (state.repo)
-            .covered_bans(&state.settings.pop, state.clock.now())
-            .await
-            .map_err(internal_error)?;
-    }
     let mut attacks = match &coverages {
         None => None,
         Some(wanted) => {
             let mut open = attack_views(&state, None).await.map_err(internal_error)?;
-            open.retain(|id, view| {
-                view.coverage.is_some_and(|c| wanted.contains(&c)) || covered.contains(id)
-            });
+            open.retain(|_, view| view.coverage.is_some_and(|c| wanted.contains(&c)));
             Some(open)
         }
     };
@@ -4935,7 +4919,7 @@ pub async fn list_events(
             source: filters.source,
             vector: filters.vector,
             outcomes,
-            ids: (attacks.as_ref()).map(|open| open.keys().chain(&covered).copied().collect()),
+            ids: attacks.as_ref().map(|open| open.keys().copied().collect()),
             mitigation_id,
         })
         .await

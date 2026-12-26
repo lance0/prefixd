@@ -155,16 +155,6 @@ describe("what is going on now", () => {
     await waitFor(() => expect([outcomeOf("198.51.100.40"), outcomeOf("198.51.100.41")]).toEqual([undefined, "guardrail_rejected"]))
   })
 
-  it("does not say that an attack has no rule when a blackhole at transit providers covers it", async () => {
-    const covered: Event = { ...report("203.0.113.9", "covered"), ingested_at: at(-1200), outcome_mitigation_ids: ["newer-than-the-list"] }
-    const queries = () => controller.calls("GET", "/v1/events").flatMap(({ query }) => query.get("attack") ?? [])
-    controller.route("GET", "/v1/events", ({ query }) => json({ events: query.has("attack") ? [covered] : [], count: 1, next_cursor: null, has_more: false }))
-    const { result } = show()
-    await waitFor(() => expect(result.current.attacks).toBe("known"))
-    expect(queries()).toContain("none,unknown,covered")
-    expect(result.current.refused).toEqual([])
-  })
-
   it("does not call the list complete when the latest reports or the settings cannot be read again", async () => {
     groups = [group("198.51.100.40")]
     events = [report("198.51.100.40", "awaiting_corroboration")]
