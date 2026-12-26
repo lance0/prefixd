@@ -181,6 +181,15 @@ async fn a_marker_stays_inside(db: Db) {
         if path == format!("{CREATE}/{id}") {
             assert_eq!(names_of(&answer), both, "{answer}");
         }
+        if path == "/v1/config/settings" {
+            assert_eq!(
+                answer["settings"]["blackhole"],
+                json!({"enabled": true, "leased": false, "max_ttl_seconds": 3600, "upstreams": [
+                    {"name": "transit-b", "tested_ipv4": null, "tested_ipv6": "2026-12-01"},
+                    {"name": "transit-a", "tested_ipv4": "2026-12-01", "tested_ipv6": null}
+                ]})
+            );
+        }
         if path.starts_with("/v1/audit?") {
             let entries = answer["entries"].as_array().unwrap();
             let entry = (entries.iter())

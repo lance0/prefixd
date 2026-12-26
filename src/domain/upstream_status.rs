@@ -569,6 +569,7 @@ mod tests {
             include_str!("../api/handlers/health.rs"),
             include_str!("../bin/prefixdctl.rs"),
             include_str!("../../docs/how-to/transit-blackhole.md"),
+            include_str!("../../frontend/components/dashboard/provider-status.tsx"),
         ];
         for source in sources {
             let source = source.split("#[cfg(test)]\nmod tests").next().unwrap();

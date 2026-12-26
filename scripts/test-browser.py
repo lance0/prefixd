@@ -315,6 +315,29 @@ prefixd-browser = "operator"
                     "max_ttl_seconds": 1800,
                     "reconciliation_interval_seconds": 30,
                 },
+                # Blackholes need one.
+                "safelist": {"prefixes": ["192.0.2.1/32"]},
+                # No session leads to a provider, so their state stays unknown.
+                "blackhole": {
+                    "enabled": True,
+                    "leased": True,
+                    "next_hop_ipv4": "192.0.2.66",
+                    "upstreams": [
+                        {
+                            "name": "transit-a",
+                            "marker": "64500:900:1",
+                            "prefixes": ["203.0.113.0/24"],
+                            "edge_routers": ["198.51.100.2"],
+                            "tested_ipv4": "2026-12-01",
+                        },
+                        {
+                            "name": "transit-b",
+                            "marker": "64500:900:2",
+                            "prefixes": ["203.0.113.0/24"],
+                            "edge_routers": ["198.51.100.3"],
+                        },
+                    ],
+                },
                 "storage": {"connection_string": database},
                 "observability": {"log_format": "json", "log_level": "info"},
             }
@@ -566,6 +589,19 @@ prefixd-browser = "operator"
                     log = log.replace(secret, "[redacted]")
                 print(log, file=sys.stderr)
                 raise AssertionError("automation could not be paused and resumed in the browser")
+            stage = "blackhole at transit providers"
+            blackhole = stack.process(
+                "blackhole",
+                ["bun", "scripts/smoke-blackhole.ts"],
+                ROOT / "frontend",
+                {**browser_env, "PREFIXD_SMOKE_USERNAME": "browser-layout"},
+            )
+            if blackhole.wait(timeout=120) != 0:
+                log = (stack.logs / "blackhole.log").read_text()
+                for secret in stack.secrets:
+                    log = log.replace(secret, "[redacted]")
+                print(log, file=sys.stderr)
+                raise AssertionError("a blackhole could not be created, read and changed")
         receipt["status"] = "passed"
     except (Exception, KeyboardInterrupt) as error:
         receipt.update(failed_stage=stage, error_type=type(error).__name__)

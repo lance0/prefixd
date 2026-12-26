@@ -5,11 +5,12 @@ import { useRouter } from "next/navigation"
 import { Autocomplete } from "@base-ui/react/autocomplete"
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog"
 import { Address } from "@/components/dashboard/rule-parts"
-import { useEvents, useMitigations } from "@/hooks/use-api"
+import { useConfigSettings, useEvents, useMitigations } from "@/hooks/use-api"
 import { useSingleKeyShortcuts } from "@/hooks/use-keyboard-shortcuts"
 import { usePermissions } from "@/hooks/use-permissions"
 import { confirmLeave } from "@/hooks/use-unsaved-changes"
 import { openAddRule } from "@/lib/add-rule"
+import { readBlackholeSettings } from "@/lib/api"
 import { formatConfidence } from "@/lib/confidence"
 import { ALL_PAGES, LIVE, pagesFor, WALL } from "@/lib/navigation"
 import { outcomeOf } from "@/lib/report"
@@ -67,6 +68,8 @@ const plain = (value: string) => value.replaceAll("_", " ")
 function SearchBody({ close, openResult }: { close: () => void; openResult: () => void }) {
   const router = useRouter()
   const permissions = usePermissions()
+  const { data: config } = useConfigSettings()
+  const canBlackhole = permissions.isAdmin && readBlackholeSettings(config?.settings)?.enabled !== false
   const [singleKeys] = useSingleKeyShortcuts()
   const [typed, setTyped] = useState("")
   const text = typed.trim()
@@ -109,7 +112,7 @@ function SearchBody({ close, openResult }: { close: () => void; openResult: () =
         openAddRule("rule")
       },
     }] : []),
-    ...(permissions.isAdmin ? [{
+    ...(canBlackhole ? [{
       id: "blackhole", label: "Blackhole an address", also: "rtbh null route", content: <Line main="Blackhole an address" />,
       open: () => {
         close()

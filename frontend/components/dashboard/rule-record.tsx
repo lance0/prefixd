@@ -100,7 +100,7 @@ function BlackholeRoute({ mitigation, level }: PartProps) {
       <Heading level={level}>Blackhole route</Heading>
       <Statement
         icon={<StatusIcon tone="bad" className="mt-0.5" />}
-        lead={<>All traffic to <span className="font-mono">{mitigation.victim_ip}</span> is dropped, including legitimate traffic.</>}
+        lead={<>It asks routers to drop all traffic to <span className="font-mono">{mitigation.victim_ip}</span>, also good traffic.</>}
         rest="This is the route that prefixd saved. Whether a router drops the traffic depends on its blackhole policy, and nobody checks that here."
       />
       <dl className="mt-2">

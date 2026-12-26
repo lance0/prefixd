@@ -578,6 +578,31 @@ it("the Live view gives a long address no more than the width of its place, and 
   }
 })
 
+describe.each(views)("a blackhole at transit providers, on the %s", (view) => {
+  const sent = (id: string, address: string, more: Partial<Mitigation> = {}) => rule(id, address, { vector: "unknown", action_type: "blackhole", protocol: null, dst_ports: [], triggering_event_id: undefined, last_event_id: undefined, upstreams: [{ name: "transit-a", selected: true }], ...more })
+  const lead = () => screen.getByRole("heading", { level: 1 }).parentElement
+
+  it.each<[string, Mitigation[], string]>([
+    ["one address", [sent("one", "203.0.113.1")], "203.0.113.1 has a blackhole at transit providers. The attack can still go on."],
+    ["several", [sent("one", "203.0.113.1"), sent("two", "203.0.113.2")], "2 addresses have a blackhole at transit providers. The attacks can still go on."],
+  ])("is never quiet about %s, also without a report", async (_, rules, words) => {
+    live = rules
+    events = []
+    await open(view)
+    await waitFor(() => expect(lead()).toHaveTextContent(/^No attacks reported\..* active\./))
+    expect(lead()).toHaveTextContent(words)
+    expect(screen.queryByRole("region", { name: "Needs you" })).not.toBeInTheDocument()
+  })
+
+  it("says nothing of a local one, or of one that was not sent", async () => {
+    live = [sent("one", "203.0.113.1", { upstreams: undefined }), sent("two", "203.0.113.2", { origin_mode: "dry-run" })]
+    events = []
+    await open(view)
+    await waitFor(() => expect(lead()).toHaveTextContent(/^No attacks reported\./))
+    expect(lead()).not.toHaveTextContent("offline")
+  })
+})
+
 describe.each(views)("an address that sends an attack, on the %s", (view) => {
   const title = () => screen.getByRole("heading", { level: 1 })
 
@@ -631,6 +656,9 @@ describe.each(views)("a rule added by hand, which names no kind of attack, on th
       expect(cards).toHaveLength(2)
 
       for (const card of cards) expect(card).toHaveTextContent(/15 min$/)
+
+      // Where it was sent, as far as anybody knows.
+      if (more.upstreams) for (const card of cards) expect(card).toHaveTextContent("Blackhole, transit-a: unknown")
     }
 
     fireEvent.click(await item("203.0.113.1"))

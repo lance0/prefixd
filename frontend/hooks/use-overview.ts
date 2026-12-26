@@ -8,7 +8,7 @@ import { HOUR, useAttackRates, useTick, type AttackRatesView } from "@/hooks/use
 import { addressesInNeed, type NowView } from "@/hooks/use-now"
 import type { Event, HealthResponse, Mitigation } from "@/lib/api"
 import { assignSlots, attackKey, rateNow, type Attack, type Slot } from "@/lib/attack-rates"
-import { countAttacks, namesNoAttack, needWords, nowTitle, placeOf, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type ReportPage } from "@/lib/attacks"
+import { countAttacks, namesNoAttack, needWords, nowTitle, offlineWords, placeOf, reportedAttacks, reportsCover, RECENT_REPORT_MS, ruleIsDue, ruleOrigin, sendingAttacks, type AttackCounts, type NowRow, type ReportPage } from "@/lib/attacks"
 import { controllerNow } from "@/lib/controller-clock"
 import { highestTotal } from "@/lib/rates-chart"
 import { byUrgency, ENDED, noRuleWords, ruleRow, type Names, type RuleRow } from "@/lib/rule-row"
@@ -34,7 +34,7 @@ export interface OverviewData {
   status: NowView["status"]
   /** One sentence about now. It never says more than is known. */
   title: string
-  /** What the addresses in the title need a person for, or null when the title does not count any. */
+  /** What the addresses in the title need a person for, and which have a blackhole at transit providers. Null when there is neither. */
   titleNote: string | null
   /** The attacks that the title speaks of. */
   counts: AttackCounts
@@ -250,7 +250,7 @@ export function useOverview(): OverviewData {
       ? { state: "current", rows: lines, inNeed: inNeed ? { addresses: inNeed.addresses.length, isAll: inNeed.isComplete } : null, counts, reportsKnown }
       : { state: status })
 
-  const titleNote = inNeed && inNeed.addresses.length > 0
+  const needNote = inNeed && inNeed.addresses.length > 0
     ? needWords({
       rules: needs.flatMap(({ rule }) => (rule ? [rule.state.id] : [])),
       waiting: new Set([...waiting.flatMap(({ group, isConfirmed }) => (isConfirmed ? [attackKey(placeOf(group, reported))] : [])), ...refused.flatMap((last) => (last.outcome ? [attackKey(last)] : []))]).size,
@@ -259,6 +259,8 @@ export function useOverview(): OverviewData {
     })
     // The menu has a "?" then. An old list already says so in the title.
     : inNeed === null && status === "current" ? "Whether an address needs you is unknown." : null
+
+  const titleNote = [needNote, offlineWords(rules.flatMap(({ mitigation, state }) => (state.group === "ended" ? [] : [mitigation])), isOld)].filter(Boolean).join(" ") || null
 
   const needsUnknown = status === "failed" || (view.attacks === "unknown" && status === "current")
   const health = status === "current" && healthIsCurrent ? detail : undefined

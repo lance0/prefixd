@@ -334,7 +334,7 @@ export const refreshConfiguration = (mutate: ScopedMutator) => Promise.all(
 export function useConfigSettings() {
   return useSWR(
     "config-settings",
-    api.getConfigSettings,
+    () => api.getConfigSettings(),
     { refreshInterval: 0, revalidateOnFocus: true }
   )
 }

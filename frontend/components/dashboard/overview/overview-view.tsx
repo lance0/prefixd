@@ -4,6 +4,7 @@ import { memo, useDeferredValue, useState, type ReactNode } from "react"
 import Link from "next/link"
 import { ArrowDown, ArrowUp, ShieldCheck, TriangleAlert } from "lucide-react"
 import { BigRate, canDraw, endedNote, highestWords, NothingDrawn, openWords, RatesChart, routersOf, useCoverage, type Selection } from "@/components/dashboard/overview/parts"
+import { Match } from "@/components/dashboard/provider-status"
 import { Address, RouterNote, RuleAction, RuleEnd, RuleRate, Spark, StatusDot, StatusWord } from "@/components/dashboard/rule-parts"
 import { Button } from "@/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -13,7 +14,7 @@ import { useAttackRates } from "@/hooks/use-attack-rates"
 import type { OverviewData } from "@/hooks/use-overview"
 import { MINUTE, rateNow, slotColor, type Attack } from "@/lib/attack-rates"
 import { seriesOf } from "@/lib/rates-chart"
-import { matchWords, vectorName, type RuleRow } from "@/lib/rule-row"
+import { vectorName, type RuleRow } from "@/lib/rule-row"
 import { cn } from "@/lib/utils"
 import { Legend } from "./legend"
 import { Setup } from "./setup"
@@ -122,9 +123,9 @@ const RuleLine = memo(function RuleLine({ row, attack, reportsAreKnown, color, i
           <button type="button" data-item={row.id} aria-current={isSelected || undefined} className="rounded-sm py-0.5"><Address>{row.address}</Address></button>
           <span className="truncate text-muted-foreground @max-2xl:hidden">{row.service}</span>
         </span>
-        <span className="block truncate pl-4 text-xs text-muted-foreground @2xl:hidden">{row.tone === "ok" || row.tone === "muted" ? vectorName(mitigation.vector) : <StatusWord row={row} />}</span>
+        <span className="block truncate pl-4 text-xs text-muted-foreground @2xl:hidden">{row.tone !== "ok" && row.tone !== "muted" ? <StatusWord row={row} /> : mitigation.upstreams ? <Match row={row} /> : vectorName(mitigation.vector)}</span>
       </td>
-      <td className={cn("pr-3", CELL.rule)}><span className="flex items-center gap-2.5 whitespace-nowrap"><RuleAction rule={mitigation} /><span className="text-muted-foreground @max-3xl:hidden">{matchWords(mitigation)}</span></span></td>
+      <td className={cn("pr-3", CELL.rule)}><span className="flex items-center gap-2.5 whitespace-nowrap"><RuleAction rule={mitigation} /><span className="text-muted-foreground @max-3xl:hidden"><Match row={row} /></span></span></td>
       <td className={cn("pr-3 whitespace-nowrap", CELL.attack)}>{vectorName(mitigation.vector)}</td>
       <td className={CELL.rate}>
         <span className="flex items-center justify-end gap-3 whitespace-nowrap">

@@ -302,6 +302,15 @@ describe("what it shows", () => {
       expect(screen.getByRole("main")).not.toHaveTextContent(/No attacks reported|sent no rate/)
     })
 
+    it("says that a blackhole at transit providers can hide one", async () => {
+      live = [{ ...rule("203.0.113.9"), action_type: "blackhole", vector: "unknown", policy_decision: null, protocol: null, dst_ports: [], upstreams: [{ name: "transit-a", selected: true }] }]
+      open(WALL.href)
+      await settled()
+      expect(title()).toHaveTextContent("No attacks reported.")
+      expect(screen.getByText("203.0.113.9 has a blackhole at transit providers. The attack can still go on.")).toBeInTheDocument()
+      expect(screen.queryByText("All quiet")).not.toBeInTheDocument()
+    })
+
     it("is quiet again when the controller has closed it", async () => {
       hold([hours(2, "guardrail_rejected")])
       open(WALL.href)

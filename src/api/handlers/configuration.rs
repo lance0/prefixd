@@ -349,6 +349,17 @@ pub async fn get_config_settings(
             }),
             "reflector_ports_default": s.amplification.reflector_ports.is_none(),
         },
+        // What the blackhole form needs. No marker, network, router or community.
+        "blackhole": {
+            "enabled": s.blackhole.enabled,
+            "leased": s.blackhole.leased,
+            "max_ttl_seconds": s.blackhole.max_ttl_seconds,
+            "upstreams": s.blackhole.upstreams.iter().map(|upstream| serde_json::json!({
+                "name": upstream.name,
+                "tested_ipv4": upstream.tested_ipv4,
+                "tested_ipv6": upstream.tested_ipv6,
+            })).collect::<Vec<_>>(),
+        },
         "quotas": s.quotas,
         "timers": s.timers,
         "storage": { "connection_string": "[redacted]" },
