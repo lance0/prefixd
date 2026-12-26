@@ -111,9 +111,9 @@
             },
             {
               "when": "after",
-              "note": "5fc145eab8144139",
-              "text": "Move rustbgpd to 0.90.1 when a BGP session restart is safe.",
-              "guide": "docs/how-to/upgrading.md#move-rustbgpd-to-0901"
+              "note": "f39b3821b37f12fa",
+              "text": "Move rustbgpd to 0.90.2 when a BGP session restart is safe.",
+              "guide": "docs/how-to/upgrading.md#move-rustbgpd-to-0902"
             }
           ],
           "not_shown": {
