@@ -769,6 +769,10 @@ class CheckPolicyTests(ManifestFixture):
             "- [Second change](../docs/how-to/upgrading.md#second).\n"
         )
         self.assert_refused(self.check("1.1.0"), "uncovered upgrade note")
+        covered = fragment.read_text()
+        fragment.write_text(covered + "- [Third change](../docs/how-to/upgrading.md#second).\n")
+        self.assert_refused(self.check("1.1.0"), "Two Upgrade notes link first to #second")
+        fragment.write_text(covered)
         policy = self.policy()
         hops = policy["releases"]["1.2.0"]["upgrades"]
         for hop in hops:
