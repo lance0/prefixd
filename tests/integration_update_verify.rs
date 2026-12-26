@@ -162,6 +162,16 @@ esac
         let r = run(&mut offline(Path::new(RELEASE)), path, 8, "PATH");
         assert_eq!(r["signature"], "not verified");
         assert!(!path.join("docker.log").exists());
+
+        // An empty PATH entry is the current folder, not another search.
+        let next = tempfile::tempdir().unwrap();
+        fake(next.path(), "cosign", "v3.1.6", "exit 0");
+        let release = fs::canonicalize(RELEASE).unwrap();
+        let search = format!(":{}", next.path().display());
+        let mut cmd = offline(&release);
+        let r = run(cmd.current_dir(path), Path::new(&search), 8, "PATH");
+        assert_eq!(r["signature"], "not verified");
+        assert!(!next.path().join("cosign.log").exists());
     }
 
     #[test]
