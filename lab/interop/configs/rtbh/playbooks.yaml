@@ -1,0 +1,5 @@
+# The ban must target the same host blackhole, not a distinct FlowSpec match.
+playbooks:
+  - name: host_blackhole
+    match: {vector: udp_flood}
+    steps: [{action: blackhole, ttl_seconds: 900}]

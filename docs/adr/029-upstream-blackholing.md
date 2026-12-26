@@ -534,17 +534,18 @@ each selected provider on a live enforced row:
 
 Unknown beats down beats sent. A row that no pass has read is `unknown` with the text that it
 is not checked yet and when the next check starts; each other cause has its own text. A
-route that a pass repaired counts from the next pass. A configured provider not selected says `not selected. The
+standby or dry-run controller promises neither a check nor a repair. A route that a pass repaired counts from the next pass. A configured provider not selected says `not selected. The
 attack can still fill this link.` None proves router install, provider acceptance or discard;
 export policy stripping the marker is undetected. This replaces the §4 attribute check.
 
 If a listed router was not Established at withdrawal or expiry, store and show per pair:
 `withdrawn here. {router} was not connected and may still send this route to {provider}. Check
-the router.` The sessions are read after the delete and before the end is saved, for at most 3
-seconds and once per request or pass; a failed read is not repeated for that batch and never
-stops a withdrawal. If the read failed or the provider left the configuration, `router` is
-absent and the text is `withdrawn here. prefixd could not check the edge routers for
-{provider}. Check the router.`
+the router.` The sessions are read after the delete and before the end is saved, once per
+request or pass and for at most 3 seconds; an interactive request gets what its delete left of
+the 3 seconds. A failed read is not repeated for that batch and never stops a withdrawal. If the
+read failed, the provider left the configuration or an enforced rule ended in dry-run mode,
+`router` is absent and the text is `The rule ended. prefixd could not check the edge routers for
+{provider}. Check the router.` In dry-run mode nothing is withdrawn at the speaker or read.
 
 An empty list is no proof that the route is gone: after a silent loss the session reads Established for up to one hold
 time. Measured: with Graceful Restart the edge and the providers keep the route for the rest of

@@ -1957,6 +1957,7 @@ impl ReconciliationLoop {
             return Ok(());
         }
         let lease = self.lease();
+        let our_owner = lease.map_or("", crate::domain::LeaseKeeper::owner);
         // A failed or partial read is an error: no repair and no unknown-route verdicts.
         let inventory = speaker.list_blackholes().await?;
         turn.ensure()?;
@@ -1972,7 +1973,7 @@ impl ReconciliationLoop {
             } else if inventory
                 .routes
                 .iter()
-                .chain(&inventory.expired)
+                .chain((inventory.expired.iter()).filter(|route| route.owner() != our_owner))
                 .any(at_prefix)
                 || (inventory.unrecognized.iter()).any(|other| other.prefix == row.prefix)
             {
@@ -1984,7 +1985,6 @@ impl ReconciliationLoop {
                 row.local = local;
             }
         }
-        let our_owner = lease.map_or("", crate::domain::LeaseKeeper::owner);
         // Our row with no time left is lost intent: re-add everything leased.
         if !our_owner.is_empty()
             && inventory

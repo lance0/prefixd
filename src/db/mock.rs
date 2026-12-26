@@ -3457,7 +3457,9 @@ impl RepositoryTrait for MockRepository {
         } else {
             mitigation.withdraw(Some(pending.reason.clone()));
         }
-        if let Some(upstreams) = &mut mitigation.upstreams {
+        if let Some(upstreams) = &mut mitigation.upstreams
+            && !unreached.is_empty()
+        {
             upstreams.withdrawn_not_established = unreached.to_vec();
         }
         audit.push(pending.audit_entry(mitigation));
