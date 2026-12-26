@@ -522,6 +522,13 @@ fn every_reason_has_its_own_code() {
         .chain(unchecked.map(RouterReason::NotChecked))
         .map(|reason| serde_json::from_value::<String>(json!(reason)).unwrap())
         .collect();
+    let words = include_str!("../../frontend/lib/router-words.ts");
+    for code in codes.iter().filter(|code| *code != "no_report") {
+        assert!(
+            words.contains(&format!("\n  {code}: ")),
+            "{code} has no words"
+        );
+    }
     assert_eq!(
         codes.len(),
         own.len() + reads.len() + entries.len() + unchecked.len()
