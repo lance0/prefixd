@@ -553,6 +553,28 @@ still names both versions and the release notes link.
 the same number as a release. `ahead` means the controller reports a higher
 version than the release. Do not downgrade based on this check.
 
+### Preview a Compose upgrade
+
+```bash
+prefixdctl --token-file .prefixd/cli.token update apply 0.32.0 --plan
+```
+
+Run the target release's `prefixdctl` from the deployment directory with
+Viewer access, local Docker access and cosign 3.1.6 on `PATH`. This preview
+does not create a verifier container or pull images. It checks both signed
+releases, the compiled upgrade policy, Compose services, image settings,
+configuration, database, disk space and active rules. It reads the running
+lease owner from authenticated `GET /v1/health/detail`, so the controller
+can record normal token or session use. The database checks are read-only.
+
+`-v` shows space and lease measurements. Space estimates reserve one database
+size each for WAL and the dump pending a rehearsal. `-f json` separates
+`refusals`, `unverified` checks and `errors`. Exit 0 means ready for a
+rehearsal, 7 a known refusal, 8 missing evidence without a known refusal,
+and 1 a local error. The preview lists manual steps but does not rehearse,
+back up, stop or change the deployment. Without `--plan`, the command
+reports that applying upgrades is unavailable.
+
 ### Verify an upgrade
 
 Run a trusted host copy of `prefixdctl` from the deployment checkout.

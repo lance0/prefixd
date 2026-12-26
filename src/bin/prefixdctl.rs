@@ -199,6 +199,17 @@ enum UpdateCommands {
     Check,
     /// Verify a signed release and its direct upgrade path without installing
     Verify(update::verify::Args),
+    /// Preview a Compose upgrade (applying changes is not available)
+    Apply {
+        /// Stable release version, without a leading v
+        target: String,
+        /// Check the deployment without applying the upgrade
+        #[arg(long)]
+        plan: bool,
+        /// Include storage and lease measurements
+        #[arg(short, long)]
+        verbose: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1905,8 +1916,18 @@ async fn main() -> ExitCode {
             )
             .exit();
         }
+        if error.use_stderr() && std::env::args_os().skip(1).any(|a| a == "apply") {
+            clap::Error::raw(clap::error::ErrorKind::InvalidValue,
+                "Usage: prefixdctl [OPTIONS] update apply X.Y.Z --plan [-v]\n").exit();
+        }
         error.exit()
     });
+    if matches!(
+        cli.command,
+        Commands::Update(UpdateCommands::Apply { plan: false, .. })
+    ) {
+        return update::verify::plan::unavailable(cli.format.unwrap_or_default());
+    }
     // A blank or whitespace-only token or cookie, such as `PREFIXD_TOKEN=`, is
     // unset: it is no credential to send and conflicts with no other source.
     cli.token = cli.token.filter(|token| !token.trim().is_empty());
@@ -1967,6 +1988,9 @@ async fn main() -> ExitCode {
         Some(_) if no_token => None,
         Some(path) => match read_token_file(path) {
             Ok(token) => Some(token),
+            Err(_) if matches!(cli.command, Commands::Update(UpdateCommands::Apply { .. })) => {
+                return update::verify::plan::credential_error(cli.format.unwrap_or_default());
+            }
             Err(error) => {
                 eprintln!("error: {error}");
                 return ExitCode::from(2);
@@ -1992,6 +2016,7 @@ async fn main() -> ExitCode {
     let verifying = matches!(
         command,
         Commands::Update(UpdateCommands::Verify(_))
+            | Commands::Update(UpdateCommands::Apply { .. })
             | Commands::Inventory(inventory::Command::Import(_))
     );
     let client = |api| {
@@ -2011,6 +2036,17 @@ async fn main() -> ExitCode {
 
     let result = async {
         match command {
+            Commands::Update(UpdateCommands::Apply {
+                target, verbose, ..
+            }) => {
+                return Ok(update::verify::plan::run(
+                    target,
+                    verbose,
+                    format,
+                    client(cli.api).ok(),
+                )
+                .await);
+            }
             Commands::Update(UpdateCommands::Verify(args)) => {
                 return Ok(update::verify::run(args, format, &client(cli.api)?).await);
             }

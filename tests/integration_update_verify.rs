@@ -7,6 +7,64 @@ const MANIFEST: &str = "prefixd-release-manifest.json";
 const BUNDLE: &str = "prefixd-release-manifest.sigstore.json";
 const SECRET: &str = "secret-that-must-never-appear";
 
+#[test]
+fn applying_is_inert_and_preview_never_starts_a_verifier_container() {
+    let dir = tempfile::tempdir().unwrap();
+    for (target, preview, code) in [("0.32.0", false, 7), (SECRET, true, 1), ("0.32.0", true, 7)] {
+        for options in [
+            vec![],
+            vec!["-v"],
+            vec!["-f", "json"],
+            vec!["-v", "-f", "json"],
+        ] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_prefixdctl"));
+            cmd.current_dir(dir.path())
+                .env("PATH", dir.path())
+                .env_remove("PREFIXD_SESSION_COOKIE")
+                .env_remove("PREFIXD_TOKEN_FILE")
+                .env("PREFIXD_TOKEN", SECRET)
+                .env(
+                    "DATABASE_URL",
+                    format!("postgres://user:{SECRET}@localhost/db"),
+                )
+                .args(["--api", "http://127.0.0.1:0", "update", "apply", target])
+                .args(&options);
+            if preview {
+                cmd.arg("--plan");
+            } else {
+                cmd.env("PREFIXD_TOKEN_FILE", dir.path().join(SECRET));
+            }
+            let out = cmd.output().unwrap();
+            assert_eq!(out.status.code(), Some(code));
+            for bytes in [&out.stdout, &out.stderr] {
+                assert!(!String::from_utf8_lossy(bytes).contains(SECRET));
+            }
+            if options.contains(&"json") {
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                if !preview {
+                    assert!(
+                        report["refusals"][0]
+                            .as_str()
+                            .unwrap()
+                            .contains("not available")
+                    );
+                } else if target != SECRET {
+                    assert!(
+                        report["unverified"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|r| r.as_str().unwrap().contains("cosign"))
+                    );
+                } else {
+                    assert_eq!(report["status"], "error");
+                }
+            }
+        }
+    }
+    assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
 fn verify(from: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_prefixdctl"));
     cmd.env_remove("PREFIXD_TOKEN_FILE")

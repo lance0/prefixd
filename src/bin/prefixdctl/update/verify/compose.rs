@@ -4,8 +4,18 @@ use serde_json::Value;
 use std::{env, path::Path};
 use tokio::process::Command;
 
+#[path = "compose/preview.rs"]
+mod preview;
+
 const BASE: &str = "docker-compose.yml";
 const INVENTORY: &str = "docker-compose.inventory.yml";
+const SHIPPED_OVERLAYS: &[&str] = &[
+    INVENTORY,
+    "docker-compose.router.yml",
+    "docker-compose.https.yml",
+    "docker-compose.lab.yml",
+    "docker-compose.fastnetmon.yml",
+];
 const LAYOUT: &str = "drift: unsupported Compose layout or override";
 const PROFILE: &str = "drift: expected exactly one rustbgpd or gobgp profile in .env";
 const RUNNING: &str = "drift: running project, profile, image, user, mounts, mount mode or network mode differs from Compose";
@@ -32,9 +42,12 @@ pub(super) struct Deployment {
     pub(super) platform: String,
     pub(super) controller: String,
     pub(super) dashboard: String,
+    pub(super) postgres_id: String,
+    pub(super) controller_id: String,
+    pub(super) controller_ip: String,
 }
 
-fn docker() -> Command {
+pub(super) fn docker() -> Command {
     let mut cmd = Command::new("docker");
     cmd.env_clear().args(["--context", "default"]);
     for key in ["PATH", "HOME"] {
@@ -60,14 +73,20 @@ pub(super) async fn platform() -> Result<&'static str, &'static str> {
 
 struct Project<'a> {
     profile: &'a str,
-    inventory: bool,
+    overlays: Vec<&'a str>,
+}
+
+enum ProjectError {
+    Format,
+    Profile,
+    Files,
 }
 
 // Accept the bootstrap's single-line .env form only. Leave interpolation and
 // credentials to Compose; do not extract a password or parse a database URL.
 // Compose itself resolves the project name (.env, the file's `name` or the
 // normalized directory name); read it back from the rendered config.
-fn project(text: &str) -> Result<Project<'_>, &'static str> {
+fn parse_project(text: &str) -> Result<Project<'_>, ProjectError> {
     let mut profile = None;
     let mut files = None;
     let mut name = None;
@@ -80,14 +99,14 @@ fn project(text: &str) -> Result<Project<'_>, &'static str> {
             .strip_prefix("export ")
             .unwrap_or(line)
             .split_once('=')
-            .ok_or(LAYOUT)?;
+            .ok_or(ProjectError::Format)?;
         let raw = value.trim();
         let value = match raw.chars().next() {
             Some(q @ ('\'' | '"')) => {
-                let (value, rest) = raw[1..].split_once(q).ok_or(LAYOUT)?;
+                let (value, rest) = raw[1..].split_once(q).ok_or(ProjectError::Format)?;
                 let rest = rest.trim_start();
                 if !rest.is_empty() && !rest.starts_with('#') {
-                    return Err(LAYOUT);
+                    return Err(ProjectError::Format);
                 }
                 value
             }
@@ -97,22 +116,48 @@ fn project(text: &str) -> Result<Project<'_>, &'static str> {
             "COMPOSE_PROFILES" => &mut profile,
             "COMPOSE_FILE" => &mut files,
             "COMPOSE_PROJECT_NAME" => &mut name,
-            key if key.starts_with("COMPOSE_") || key.starts_with("DOCKER_") => return Err(LAYOUT),
+            key if key.starts_with("COMPOSE_") || key.starts_with("DOCKER_") => {
+                return Err(ProjectError::Format);
+            }
             _ => continue,
         };
         if slot.replace(value).is_some() {
-            return Err(LAYOUT);
+            return Err(ProjectError::Format);
         }
     }
     let profile = profile
         .filter(|v| matches!(*v, "rustbgpd" | "gobgp"))
-        .ok_or(PROFILE)?;
-    let inventory = match files.unwrap_or(BASE) {
-        BASE => false,
-        "docker-compose.yml:docker-compose.inventory.yml" => true,
-        _ => return Err(LAYOUT),
-    };
-    Ok(Project { profile, inventory })
+        .ok_or(ProjectError::Profile)?;
+    let mut overlays = Vec::new();
+    match files.unwrap_or(BASE) {
+        BASE => {}
+        list => {
+            let mut parts = list.split(':');
+            if parts.next() != Some(BASE) {
+                return Err(ProjectError::Files);
+            }
+            for part in parts {
+                if !SHIPPED_OVERLAYS.contains(&part) || overlays.contains(&part) {
+                    return Err(ProjectError::Files);
+                }
+                overlays.push(part);
+            }
+        }
+    }
+    Ok(Project { profile, overlays })
+}
+
+// Update verify keeps its original selection restriction; the plan checks
+// accept every shipped overlay after snapshot verification.
+fn project(text: &str) -> Result<Project<'_>, &'static str> {
+    let project = parse_project(text).map_err(|error| match error {
+        ProjectError::Profile => PROFILE,
+        ProjectError::Format | ProjectError::Files => LAYOUT,
+    })?;
+    if !(project.overlays.is_empty() || project.overlays == [INVENTORY]) {
+        return Err(LAYOUT);
+    }
+    Ok(project)
 }
 
 fn project_name(config: &Value) -> Result<&str, &'static str> {
@@ -140,8 +185,8 @@ async fn render(cwd: &Path, project: &Project<'_>) -> Result<Value, &'static str
         "-f",
         BASE,
     ]);
-    if project.inventory {
-        cmd.args(["-f", INVENTORY]);
+    for overlay in &project.overlays {
+        cmd.args(["-f", overlay]);
     }
     cmd.args(["config", "--format", "json"]);
     let output = capture(cmd)
@@ -318,6 +363,7 @@ fn expected_network(
     config: &Value,
     wanted: &Value,
     containers: &std::collections::BTreeMap<String, String>,
+    allow_named: bool,
 ) -> Result<String, &'static str> {
     match &wanted["network_mode"] {
         Value::String(mode) if !mode.is_empty() => {
@@ -330,18 +376,24 @@ fn expected_network(
             }
         }
         Value::Null => {
-            if let Some(networks) = wanted["networks"].as_object() {
-                if !networks.is_empty()
-                    && (networks.len() != 1 || !networks.contains_key("default"))
-                {
-                    return Err(UNKNOWN);
+            let key = if let Some(networks) = wanted["networks"].as_object() {
+                match networks.len() {
+                    0 => "default",
+                    1 => {
+                        let key = networks.keys().next().map(String::as_str).unwrap_or("");
+                        if key != "default" && !allow_named {
+                            return Err(UNKNOWN);
+                        }
+                        key
+                    }
+                    _ => return Err(UNKNOWN),
                 }
             } else if !wanted["networks"].is_null() {
                 return Err(UNKNOWN);
-            }
-            let name = config["networks"]["default"]["name"]
-                .as_str()
-                .ok_or(UNKNOWN)?;
+            } else {
+                "default"
+            };
+            let name = config["networks"][key]["name"].as_str().ok_or(UNKNOWN)?;
             if name.is_empty() {
                 return Err(UNKNOWN);
             }
@@ -474,146 +526,15 @@ fn validate(config: &Value, p: &Project<'_>, from: &str) -> Result<(), &'static 
     Ok(())
 }
 
-async fn running(config: &Value, p: &Project<'_>) -> Result<(String, String), &'static str> {
-    let mut ps = docker();
-    ps.args([
-        "ps",
-        "--no-trunc",
-        "--filter",
-        &format!("label=com.docker.compose.project={}", project_name(config)?),
-        "--format",
-        "{{.ID}}",
-    ]);
-    let ids = capture(ps).await.map_err(|_| UNKNOWN)?;
-    let ids = std::str::from_utf8(&ids).map_err(|_| UNKNOWN)?;
-    if ids.is_empty() {
-        return Err("unknown: no running Compose project found");
-    }
-    let mut inspect = docker();
-    inspect.args(["inspect","--type","container","--format",r#"[{{json (index .Config.Labels "com.docker.compose.service")}},{{json .Config.Image}},{{json .Id}},{{json .Image}},{{json .State.Running}},{{json .Config.User}},{{json .HostConfig.NetworkMode}},{{json .Mounts}}]"#]);
-    for id in ids.lines() {
-        if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(UNKNOWN);
-        }
-        inspect.arg(id);
-    }
-    let data = capture(inspect).await.map_err(|_| UNKNOWN)?;
-    observed(config, p, &data, ids.lines().count())
-}
+#[cfg(test)]
+use preview::observed;
 
-// A container keeps the user it started with; a restored checkout does not
-// change it. Compare every service user the config sets explicitly.
-fn observed(
-    config: &Value,
-    p: &Project<'_>,
-    data: &[u8],
-    expected: usize,
-) -> Result<(String, String), &'static str> {
-    struct Running {
-        network_mode: Option<String>,
-        mounts: Value,
-    }
-    let mut images = std::collections::BTreeMap::new();
-    let mut containers = std::collections::BTreeMap::new();
-    let mut running = std::collections::BTreeMap::new();
-    let mut count = 0;
-    // A container line this reader cannot parse is unknown, not a missing
-    // service. Read every other line first so it cannot hide their drift.
-    let mut unreadable = 0;
-    for line in data.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
-        let Ok((service, image, container, id, is_running, user, network_mode, mounts)) =
-            serde_json::from_slice::<(
-                String,
-                String,
-                String,
-                String,
-                bool,
-                String,
-                Option<String>,
-                Value,
-            )>(line)
-        else {
-            unreadable += 1;
-            continue;
-        };
-        let Some(wanted) = config["services"].get(&service) else {
-            return Err(RUNNING);
-        };
-        if !is_running
-            || container.len() != 64
-            || !container.bytes().all(|b| b.is_ascii_hexdigit())
-            || !valid_digest(&id)
-            || wanted["image"] != image
-            || wanted["user"].as_str().is_some_and(|u| u != user)
-            || images.insert(service.clone(), id).is_some()
-        {
-            return Err(RUNNING);
-        }
-        containers.insert(service.clone(), container);
-        running.insert(
-            service,
-            Running {
-                network_mode,
-                mounts,
-            },
-        );
-        count += 1;
-    }
-    if count + unreadable != expected {
-        return Err(RUNNING);
-    }
-    // Check every readable service before reporting: drift anywhere wins over
-    // a shape this reader cannot interpret, so unknown cannot hide drift.
-    let mut unknown = (unreadable > 0).then_some(UNKNOWN);
-    let network_owner = config["services"]
-        .get("gobgp-net")
-        .map_or(p.profile, |_| "gobgp-net");
-    if unknown.is_none()
-        && [p.profile, network_owner, "postgres"]
-            .iter()
-            .any(|service| !images.contains_key(*service))
-    {
-        return Err(RUNNING);
-    }
-    for (service, observed) in &running {
-        let wanted = &config["services"][service];
-        // Read both sides: an unsupported rendered mount must not skip the
-        // running-side shadow scan.
-        let mounts = match (
-            expected_mounts(config, wanted),
-            observed_mounts(&observed.mounts),
-        ) {
-            (Ok(expected), Ok(observed)) if expected == observed => Ok(()),
-            (Ok(_), Ok(_)) => Err(RUNNING),
-            (Err(RUNNING), _) | (_, Err(RUNNING)) => Err(RUNNING),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        };
-        let network = observed
-            .network_mode
-            .as_deref()
-            .ok_or(UNKNOWN)
-            .and_then(|mode| {
-                (expected_network(config, wanted, &containers)? == mode)
-                    .then_some(())
-                    .ok_or(RUNNING)
-            });
-        for result in [mounts, network] {
-            match result {
-                Err(RUNNING) => return Err(RUNNING),
-                Err(error) => unknown = unknown.or(Some(error)),
-                Ok(()) => {}
-            }
-        }
-    }
-    if let Some(error) = unknown {
-        return Err(error);
-    }
-    Ok((
-        images
-            .remove(&format!("prefixd-{}", p.profile))
-            .ok_or(RUNNING)?,
-        images.remove("dashboard").ok_or(RUNNING)?,
-    ))
+pub(super) async fn preview(
+    from: &str,
+    platform: &str,
+    plan: &mut super::plan::Plan,
+) -> Option<Deployment> {
+    preview::run(from, platform, plan).await
 }
 
 pub(super) async fn inspect(from: &str, platform: &str) -> Result<Deployment, &'static str> {
@@ -639,12 +560,15 @@ pub(super) async fn inspect(from: &str, platform: &str) -> Result<Deployment, &'
     let p = project(std::str::from_utf8(&bytes).map_err(|_| LAYOUT)?)?;
     let config = render(&cwd, &p).await?;
     validate(&config, &p, from)?;
-    let (controller, dashboard) = running(&config, &p).await?;
+    let (controller, dashboard) = preview::inspect_running(&config, &p).await?;
     Ok(Deployment {
         profile: p.profile.to_owned(),
         platform: platform.to_owned(),
         controller,
         dashboard,
+        postgres_id: String::new(),
+        controller_id: String::new(),
+        controller_ip: String::new(),
     })
 }
 
@@ -804,7 +728,7 @@ mod tests {
     fn running_container_user_must_match_the_config() {
         let p = Project {
             profile: "rustbgpd",
-            inventory: false,
+            overlays: Vec::new(),
         };
         let config = test_config();
         let lines = |controller_user: &str| {
@@ -826,7 +750,7 @@ mod tests {
     fn running_mounts_network_and_binary_shadowing_are_compared() {
         let p = Project {
             profile: "rustbgpd",
-            inventory: false,
+            overlays: Vec::new(),
         };
         let config = test_config();
         let baseline = || running_lines(&config, "rustbgpd", "999:999", |_, _, _| {});
@@ -918,7 +842,7 @@ mod tests {
     fn an_unknown_mount_does_not_hide_drift_in_another_service() {
         let p = Project {
             profile: "rustbgpd",
-            inventory: false,
+            overlays: Vec::new(),
         };
         let config = test_config();
         // `dashboard` sorts before `prefixd-rustbgpd`, so its unknown mount is
@@ -948,7 +872,7 @@ mod tests {
     fn an_unreadable_container_does_not_hide_drift_on_a_later_line() {
         let p = Project {
             profile: "rustbgpd",
-            inventory: false,
+            overlays: Vec::new(),
         };
         let config = test_config();
         let with = |wrong_volume: bool| {
@@ -985,7 +909,7 @@ mod tests {
     fn an_unsupported_rendered_mount_does_not_hide_running_shadowing() {
         let p = Project {
             profile: "rustbgpd",
-            inventory: false,
+            overlays: Vec::new(),
         };
         let mut config = test_config();
         config["services"]["prefixd-rustbgpd"]["volumes"]
@@ -1042,7 +966,7 @@ mod tests {
     fn gobgp_service_network_mode_matches_its_container_id() {
         let p = Project {
             profile: "gobgp",
-            inventory: false,
+            overlays: Vec::new(),
         };
         let mut config = test_config();
         config["services"]["prefixd-gobgp"] = config["services"]["prefixd-rustbgpd"].clone();
@@ -1077,7 +1001,7 @@ mod tests {
     fn gobgp_and_its_controller_must_share_the_running_gobgp_net() {
         let p = Project {
             profile: "gobgp",
-            inventory: false,
+            overlays: Vec::new(),
         };
         let mut config = test_config();
         let services = &mut config["services"];

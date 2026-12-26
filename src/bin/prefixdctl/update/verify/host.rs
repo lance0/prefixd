@@ -9,6 +9,7 @@ use std::{cmp::Ordering, time::Duration};
 
 #[derive(Deserialize)]
 struct Detail {
+    status: Option<String>,
     version: String,
     speaker: Speaker,
     gobgp: Component,
@@ -22,9 +23,20 @@ struct Component {
 }
 #[derive(Deserialize)]
 struct Speaker {
+    lease: Option<Lease>,
     backend: String,
     daemon: Daemon,
 }
+#[derive(Deserialize)]
+struct Lease {
+    owner: String,
+    lease_seconds: u32,
+    state: String,
+    remaining_seconds: Option<u64>,
+    renewal_overdue: bool,
+    has_leased_intent: Option<bool>,
+}
+
 #[derive(Deserialize)]
 struct Daemon {
     status: String,
@@ -59,6 +71,56 @@ async fn detail(client: &Client, offline: bool) -> Result<Detail, &'static str> 
         });
     }
     serde_json::from_slice(&body).map_err(|_| UNKNOWN)
+}
+
+pub(super) async fn preview(client: &Client, plan: &mut super::plan::Plan) {
+    let Ok(detail) = detail(client, false).await else {
+        plan.unknown(
+            "Health detail is unavailable; check the controller address and Viewer credentials.",
+        );
+        return;
+    };
+    if detail.status.as_deref() != Some("healthy") {
+        plan.refuse("The controller is not healthy and active; restore health before upgrading.");
+    }
+    if version(&detail.version).is_some() {
+        plan.from = Some(detail.version);
+    } else {
+        plan.unknown("The controller version is unknown; check the running release.");
+    }
+    if let Some(schema) = detail.schema
+        && schema.applied == Some(schema.expected)
+    {
+        plan.running_schema = u32::try_from(schema.expected).ok();
+    }
+    if plan.running_schema.is_none() {
+        plan.refuse(
+            "The controller cannot confirm its expected schema; check migrations before upgrading.",
+        );
+    }
+    let daemon = detail.speaker.daemon;
+    if detail.speaker.backend != "rustbgpd" {
+        plan.refuse("The controller is not using rustbgpd; follow the manual upgrade guide.");
+    } else if daemon.status != "observed" || daemon.ready != Some(true) {
+        plan.unknown("Speaker readiness is not confirmed; check rustbgpd health.");
+    }
+    plan.speaker_version = daemon
+        .version
+        .as_deref()
+        .and_then(|s| version(s.strip_prefix('v').unwrap_or(s)));
+    if plan.speaker_version.is_none() {
+        plan.unknown(
+            "The speaker version is unavailable; check the controller connection to rustbgpd.",
+        );
+    }
+    if let Some(lease) = detail.speaker.lease {
+        plan.running_owner = Some(lease.owner);
+        plan.lease_seconds = Some(lease.lease_seconds.into());
+        plan.remaining_seconds = lease.remaining_seconds;
+        plan.lease_state = Some(lease.state);
+        plan.has_leased_intent = lease.has_leased_intent;
+        plan.renewal_overdue = Some(lease.renewal_overdue);
+    }
 }
 
 fn speaker(detail: &Detail, profile: Option<&str>, minimum: &str) -> String {
@@ -349,12 +411,14 @@ mod tests {
     #[test]
     fn version_checks_require_matching_backend_observation_and_readiness() {
         let mut detail = Detail {
+            status: None,
             schema: None,
             version: "0.29.1".into(),
             gobgp: Component {
                 status: "connected".into(),
             },
             speaker: Speaker {
+                lease: None,
                 backend: "rustbgpd".into(),
                 daemon: Daemon {
                     status: "observed".into(),
