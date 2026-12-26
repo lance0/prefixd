@@ -620,6 +620,20 @@ impl AppState {
         self.shutting_down.load(Ordering::SeqCst)
     }
 
+    /// What the loaded router reports say about a rule at these peers. Reads no file.
+    pub(crate) fn router_evidence(
+        &self,
+        rule: &crate::domain::Mitigation,
+        peers: &[crate::domain::ExportedPeer],
+    ) -> Vec<crate::domain::router_report::RouterEvidence> {
+        let (wall, mono) = (self.clock.now(), Instant::now());
+        let reports = self.router_reports.read();
+        let reports = reports.unwrap_or_else(std::sync::PoisonError::into_inner);
+        (peers.iter())
+            .map(|peer| reports.evidence(rule, peer, wall, mono))
+            .collect()
+    }
+
     pub fn is_dry_run(&self) -> bool {
         matches!(self.settings.mode, crate::config::OperationMode::DryRun)
     }
