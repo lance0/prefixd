@@ -58,7 +58,7 @@ afterEach(() => {
 })
 
 describe("blackhole detail", () => {
-  it("shows the saved route and that all traffic is dropped, not a FlowSpec rule", async () => {
+  it("shows the saved route and what it asks for, not a FlowSpec rule", async () => {
     signIn(controller, "credentials", operatorResponse("operator"))
     await act(async () => {
       renderApp(
@@ -69,7 +69,7 @@ describe("blackhole detail", () => {
       )
     })
     const card = await screen.findByRole("region", { name: "Blackhole route" })
-    expect(card).toHaveTextContent("All traffic to 203.0.113.10 is dropped, including legitimate traffic.")
+    expect(card).toHaveTextContent("It asks routers to drop all traffic to 203.0.113.10, also good traffic.")
     expect(card).toHaveTextContent("nobody checks that here")
     expect(within(card).getByText("192.0.2.66")).toBeInTheDocument()
     expect(within(card).getByText("64512:7 65535:666 64512:1:2")).toBeInTheDocument()
@@ -107,14 +107,28 @@ describe("blackhole creation", () => {
     fireEvent.change(screen.getByLabelText(label), { target: { value } })
   }
 
+  /** The first step, for 10 minutes. */
+  function describeIt(reason = "attack") {
+    fill(/^Address/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("radio", { name: "10 minutes" }))
+    fill(/^Reason/, reason)
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }))
+  }
+
+  /** Both steps. */
+  function send(reason?: string) {
+    describeIt(reason)
+    fill(/to confirm/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: "Blackhole it" }))
+  }
+
   it("keeps submission disabled until the typed confirmation matches exactly", async () => {
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
-    const submit = screen.getByRole("button", { name: /Blackhole/ })
-    fill(/^Victim IP/, "203.0.113.10")
-    fill(/^Reason/, "attack")
+    describeIt()
+    const submit = screen.getByRole("button", { name: "Blackhole it" })
     expect(submit).toBeDisabled()
     fill(/to confirm/, "203.0.113.1")
-    expect(screen.getByText("Does not match the victim IP.")).toBeInTheDocument()
+    expect(screen.getByText("This is not 203.0.113.10.")).toBeInTheDocument()
     expect(screen.getByLabelText(/to confirm/)).toHaveAttribute("aria-invalid", "true")
     expect(submit).toBeDisabled()
     // Submitting the form (Enter) with a mismatch sends nothing.
@@ -123,9 +137,8 @@ describe("blackhole creation", () => {
     expect(submit).toBeDisabled()
     expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(0)
     fill(/to confirm/, "203.0.113.10")
-    expect(screen.queryByText("Does not match the victim IP.")).not.toBeInTheDocument()
+    expect(screen.queryByText("This is not 203.0.113.10.")).not.toBeInTheDocument()
     expect(submit).toBeEnabled()
-    expect(submit).toHaveTextContent("Blackhole 203.0.113.10")
   })
 
   it("completes from the keyboard and posts the confirmation to the controller", async () => {
@@ -138,13 +151,22 @@ describe("blackhole creation", () => {
     await addByHand(/^Blackhole an address/)
     const dialog = await screen.findByRole("dialog", { name: "Blackhole an address" })
     // Focus moves into the dialog, and every control is reachable in reading order.
-    await waitFor(() => expect(within(dialog).getByLabelText(/^Victim IP/)).toHaveFocus())
-    const order = Array.from(dialog.querySelectorAll<HTMLElement>("input, button")).filter((element) => element.tabIndex >= 0)
-    expect(order.map((element) => element.getAttribute("id") ?? element.textContent?.trim())).toEqual([
-      "bh-ip", "bh-ttl", "bh-reason", "bh-confirm", "Cancel", "Blackhole address", "Close",
-    ])
-    fill(/^Victim IP/, "203.0.113.10")
+    await waitFor(() => expect(within(dialog).getByLabelText(/^Address/)).toHaveFocus())
+    const order = () => Array.from(dialog.querySelectorAll<HTMLElement>("input:not([aria-hidden]), button")).filter((element) => element.tabIndex >= 0).map((element) => element.getAttribute("id")?.replace(/^_r_.*/, "") || element.closest("label")?.textContent || element.textContent?.trim())
+    expect(order()).toEqual(["bh-ip", "10 minutes", "30 minutes", "1 hour", "Other", "bh-reason", "Cancel", "Continue", "Close"])
+    // Without providers in the settings nothing speaks of them.
+    expect(dialog).not.toHaveTextContent(/provider/i)
+    fill(/^Address/, "203.0.113.10")
     fill(/^Reason/, "volumetric attack")
+    // Nothing chooses the end for the operator, and without it there is no next step.
+    expect(within(dialog).queryAllByRole("radio", { checked: true })).toHaveLength(0)
+    fireEvent.submit(within(dialog).getByLabelText(/^Address/).closest("form")!)
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("Choose when it ends.")
+    fireEvent.click(within(dialog).getByRole("radio", { name: "10 minutes" }))
+    fireEvent.submit(within(dialog).getByLabelText(/^Address/).closest("form")!)
+    // What it does is read first.
+    await waitFor(() => expect(document.activeElement).toHaveTextContent(/^Your own routers are asked to drop all traffic to 203\.0\.113\.10, until .+ \(10 minutes\)\.Good traffic is lost too\./))
+    expect(order()).toEqual(["bh-confirm", "Back", "Blackhole it", "Close"])
     fill(/to confirm/, "203.0.113.10")
     // Enter in the confirmation field submits the form.
     fireEvent.submit(within(dialog).getByLabelText(/to confirm/).closest("form")!)
@@ -163,10 +185,7 @@ describe("blackhole creation", () => {
     controller.route("POST", "/v1/mitigations", () => failure(403, "forbidden"))
     const close = vi.fn()
     renderApp(<BlackholeDialog open onOpenChange={close} />, { withoutAuth: true })
-    fill(/^Victim IP/, "203.0.113.10")
-    fill(/^Reason/, "attack")
-    fill(/to confirm/, "203.0.113.10")
-    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    send()
     expect(await screen.findByRole("alert")).toHaveTextContent("API error 403")
     expect(close).not.toHaveBeenCalled()
   })
@@ -184,10 +203,7 @@ describe("blackhole creation", () => {
 
     controller.route("POST", "/v1/mitigations", () => json(body, status))
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
-    fill(/^Victim IP/, "203.0.113.10")
-    fill(/^Reason/, "attack")
-    fill(/to confirm/, "203.0.113.10")
-    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    send()
     const alert = await screen.findByRole("alert")
     expect(alert).toHaveTextContent(expected)
     expect(alert).not.toHaveTextContent("API error")
@@ -200,10 +216,7 @@ describe("blackhole creation", () => {
       echo: "submitted value 203.0.113.10",
     }, 422))
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
-    fill(/^Victim IP/, "203.0.113.10")
-    fill(/^Reason/, "attack")
-    fill(/to confirm/, "203.0.113.10")
-    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    send()
     const alert = await screen.findByRole("alert")
     expect(alert).toHaveTextContent("quota exceeded: active (8/8)")
     expect(alert).not.toHaveTextContent("submitted value")
@@ -213,44 +226,43 @@ describe("blackhole creation", () => {
 
     controller.route("POST", "/v1/mitigations", () => json({ code: "rate_limited", error: "quota exceeded: active (8/8)" }, 422))
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
-    fill(/^Victim IP/, "203.0.113.10")
-    fill(/^Reason/, "attack")
-    fill(/to confirm/, "203.0.113.10")
-    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    send()
     expect(await screen.findByRole("alert")).toHaveTextContent("Too many requests")
   })
 
   it("reports mutation_outcome_unknown as unknown and other 500s as refusals", async () => {
     controller.route("POST", "/v1/mitigations", () => json({ code: "mutation_outcome_unknown", error: "commit reply lost" }, 500))
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
-    fill(/^Victim IP/, "203.0.113.10")
-    fill(/^Reason/, "attack")
-    fill(/to confirm/, "203.0.113.10")
-    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
-    expect(await screen.findByRole("alert")).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    send()
+    expect(await screen.findByRole("alert")).toHaveTextContent("Nobody knows whether this was saved.")
 
     cleanup()
 
     for (const body of [{ error: "commit reply lost" }, { code: "internal_error", error: "commit reply lost" }]) {
       controller.route("POST", "/v1/mitigations", () => json(body, 500))
       renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
-      fill(/^Victim IP/, "203.0.113.10")
-      fill(/^Reason/, "attack")
-      fill(/to confirm/, "203.0.113.10")
-      fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+      send()
       const alert = await screen.findByRole("alert")
-      expect(alert).not.toHaveTextContent("The outcome is unknown")
+      expect(alert).not.toHaveTextContent("Nobody knows")
       expect(alert).toHaveTextContent("commit reply lost")
       cleanup()
     }
   })
 
-  it("asks for the address again after Cancel", () => {
+  it("asks for everything again after Back and Cancel", () => {
     const { rerender } = renderApp(<BlackholeDialog open onOpenChange={() => {}} />, { withoutAuth: true })
-    fireEvent.change(screen.getByLabelText(/to confirm/), { target: { value: "203.0.113.10/32" } })
+    describeIt()
+    fill(/to confirm/, "203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: "Back" }))
+    // Going back keeps the first step, not the confirmation.
+    expect(screen.getByLabelText(/^Address/)).toHaveValue("203.0.113.10")
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }))
+    expect(screen.getByLabelText(/to confirm/)).toHaveValue("")
+    fireEvent.click(screen.getByRole("button", { name: "Back" }))
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
     rerender(<BlackholeDialog open onOpenChange={() => {}} />)
-    expect(screen.getByLabelText(/to confirm/)).toHaveValue("")
+    expect(screen.getByLabelText(/^Address/)).toHaveValue("")
+    expect(screen.queryAllByRole("radio", { checked: true })).toHaveLength(0)
   })
 
   it("closes on Escape without sending", async () => {
@@ -266,36 +278,27 @@ describe("blackhole creation", () => {
       code: "upstream_unreachable", error: "Failed to connect to backend",
     }, 502))
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
-    fill(/^Victim IP/, "203.0.113.10")
-    fill(/^Reason/, "volumetric attack")
-    fill(/to confirm/, "203.0.113.10")
-    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    send("volumetric attack")
     const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).toHaveTextContent("Nobody knows whether this was saved.")
     expect(alert).not.toHaveTextContent("Failed to connect")
   })
 
   it.each([502, 504])("reports HTTP %i on create as unknown", async (status) => {
     controller.route("POST", "/v1/mitigations", () => new Response("gateway error", { status }))
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
-    fill(/^Victim IP/, "203.0.113.10")
-    fill(/^Reason/, "volumetric attack")
-    fill(/to confirm/, "203.0.113.10")
-    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    send("volumetric attack")
     const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).toHaveTextContent("Nobody knows whether this was saved.")
     expect(alert).not.toHaveTextContent(/API error/)
   })
 
   it.each([["empty", ""], ["empty object", "{}"]])("reports an incomplete %s create response as unknown", async (_label, body) => {
     controller.route("POST", "/v1/mitigations", () => new Response(body, { status: 200 }))
     renderApp(<BlackholeDialog open onOpenChange={vi.fn()} />, { withoutAuth: true })
-    fill(/^Victim IP/, "203.0.113.10")
-    fill(/^Reason/, "volumetric attack")
-    fill(/to confirm/, "203.0.113.10")
-    fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+    send("volumetric attack")
     const alert = await screen.findByRole("alert")
-    expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+    expect(alert).toHaveTextContent("Nobody knows whether this was saved.")
     expect(alert).not.toHaveTextContent(/API error|Cannot read/)
   })
 
@@ -308,20 +311,18 @@ describe("blackhole creation", () => {
 
     try {
       renderApp(<BlackholeDialog open onOpenChange={close} />, { withoutAuth: true })
-      fill(/^Victim IP/, "203.0.113.10")
-      fill(/^Reason/, "volumetric attack")
-      fill(/to confirm/, "203.0.113.10")
-      fireEvent.click(screen.getByRole("button", { name: /Blackhole/ }))
+      send("volumetric attack")
       await act(async () => {})
       expect(controller.calls("POST", "/v1/mitigations")).toHaveLength(1)
-      expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled()
+      expect(screen.getByRole("button", { name: "Back" })).toBeDisabled()
 
       await act(() => vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS))
       const alert = screen.getByRole("alert")
-      expect(alert).toHaveTextContent("The outcome is unknown; refresh before retrying.")
+      expect(alert).toHaveTextContent("Nobody knows whether this was saved.")
       expect(alert).not.toHaveTextContent(/Failed to create|failed/i)
-      expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled()
-      fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+      // Nothing here can send it a second time.
+      expect(screen.queryByRole("button", { name: "Blackhole it" })).not.toBeInTheDocument()
+      fireEvent.click(screen.getAllByRole("button", { name: "Close" })[0])
       expect(close).toHaveBeenCalledWith(false)
     } finally {
       timeout.mockRestore()

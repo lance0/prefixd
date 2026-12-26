@@ -631,6 +631,9 @@ describe.each(views)("a rule added by hand, which names no kind of attack, on th
       expect(cards).toHaveLength(2)
 
       for (const card of cards) expect(card).toHaveTextContent(/15 min$/)
+
+      // Where it was sent, as far as anybody knows.
+      if (more.upstreams) for (const card of cards) expect(card).toHaveTextContent("Blackhole, transit-a: unknown")
     }
 
     fireEvent.click(await item("203.0.113.1"))

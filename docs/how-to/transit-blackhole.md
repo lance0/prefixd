@@ -86,6 +86,9 @@ Do this before you need it, once for each provider and address family.
 
 ## During an attack
 
+You can do all of this [in the dashboard](#in-the-dashboard) or with the API and
+`prefixdctl`:
+
 1. Find the links that are full. Choose the providers behind them.
 2. Create the blackhole. Put the real address into both address fields, and use the
    shortest time that helps:
@@ -118,7 +121,28 @@ Do this before you need it, once for each provider and address family.
 > This address is offline for its users too. Less traffic in your detector does not prove
 > that the attack has ended: the traffic can be gone before your detector sees it.
 
+### In the dashboard
+
+An Admin opens **Rules → Add by hand → Blackhole an address**.
+
+1. Type the address, tick the providers, and choose when it ends. Nothing is chosen in
+   advance. With no provider ticked, only your own routers get the route.
+2. The next step says what is lost and until when. Type the address again. A provider
+   without a test for this address family has a red warning and needs its own tick.
+3. The page of the rule has the line of each provider, with the
+   [same words as below](#what-each-line-means). The lists show the worst line in short.
+
+**Change** on the page of the rule adds providers or sets a new end. If somebody else
+changed the rule in the meantime, it shows the new state, keeps what you typed and asks
+again. If the controller did not confirm that it saved, the dashboard says so and has no
+button to send again: look at the rules for the address and at **Changes** first.
+
+An attack that such a blackhole covers stays on the Overview as long as the blackhole
+runs, also when its last report is old. It goes when its detector ends it.
+
 ## Change a running blackhole
+
+In the dashboard, use [**Change**](#in-the-dashboard) on the page of the rule.
 
 A live rule can be changed without a withdrawal: add one or more providers, set a later
 end, or both. The rule keeps its ID, key, owner, next hop and standard communities. The

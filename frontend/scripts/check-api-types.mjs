@@ -16,7 +16,7 @@ const aliases = {
   OperatorResponse: "LoginResponse", Stats: "GlobalStats", ScrubberDiversion: "Diversion",
   ScrubberState: "ProfileState", ScrubberReturnLeg: "ReturnLeg", DiversionMatch: "FlowSpecNlri",
   DiversionRule: "GuardedRule", DiversionRequest: "CreateDiversion", WithdrawalPending: "WithdrawalPendingResponse",
-  BlackholeRoute: "BlackholeRouteResponse", Mitigation: "MitigationResponse", Event: "ListedEvent",
+  BlackholeRoute: "BlackholeRouteResponse", UpstreamLine: "UpstreamResponse", Mitigation: "MitigationResponse", Event: "ListedEvent",
   Attack: "AttackView_AttackRule", MitigationsResponse: "MitigationsListResponse", EventsResponse: "EventsListResponse",
   ObservedTotals: "TotalsResponse", ObservedVersion: "PlaybookTotals", AuditEntry: "AuditListEntry",
   AuditResponse: "AuditListResponse", ConfigPlaybook: "Playbook", ConfigCustomer: "Customer",
@@ -37,7 +37,7 @@ const noSchema = {
     "ReloadConfigOptions", "ReloadStatus", "AddSafelistOptions", "BulkWithdrawEvent", "EventQuery",
     "AuditQuery", "UpdatePlaybooksOptions", "Operator", "ConnectionState",
   ],
-  "parsed from untyped settings": ["VpnScopePolicies", "VpnScopePolicy"],
+  "parsed from untyped settings": ["VpnScopePolicies", "VpnScopePolicy", "BlackholeSettings", "TransitProvider"],
   "nested in a mapped type or schema": ["AuditDetails"],
   "API schema is untyped": ["IpHistoryEvent"],
 };

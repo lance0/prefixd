@@ -7,9 +7,11 @@ import { useSWRConfig } from "swr"
 import { CalendarClock, CalendarPlus, ChevronDown, Crosshair, FileText, History, NotebookText, Radar, RefreshCw, Server, Zap } from "lucide-react"
 import { elementOf, Fact, Heading, MoreLink, PanelFrame, Statement, type PanelProps } from "@/components/dashboard/details"
 import { DivertedIndicator } from "@/components/dashboard/diverted-indicator"
+import { ChangeBlackholeDialog } from "@/components/dashboard/change-blackhole-dialog"
 import { ExtendLifetimeDialog } from "@/components/dashboard/extend-lifetime-dialog"
 import { IncidentReportDialog } from "@/components/dashboard/incident-report-dialog"
 import { useNowView } from "@/components/dashboard/now-provider"
+import { ProviderStatus } from "@/components/dashboard/provider-status"
 import { Ago, RuleEnd, StatusIcon, StopTime } from "@/components/dashboard/rule-parts"
 import { RuleProof, RuleRecord } from "@/components/dashboard/rule-record"
 import { OriginTag } from "@/components/dashboard/status-pill"
@@ -172,7 +174,8 @@ export function RuleActions({ row, onChanged, hasKeys = false }: { row: RuleRow;
           Withdraw{hasKeys && singleKeys ? <Kbd aria-hidden="true" className="max-lg:hidden">W</Kbd> : null}
         </Button>
       ) : null}
-      <ExtendLifetimeDialog mitigation={mitigation} now={now} onUpdated={onChanged} />
+      {/* The controller never extends a blackhole the way it extends a FlowSpec rule. */}
+      {mitigation.action_type === "blackhole" ? <ChangeBlackholeDialog mitigation={mitigation} onChanged={onChanged} /> : <ExtendLifetimeDialog mitigation={mitigation} now={now} onUpdated={onChanged} />}
       {mitigation.dst_prefix ? <Button variant="outline" size="sm" onClick={makeReport}><FileText aria-hidden="true" />Report</Button> : null}
       <IncidentReportDialog
         markdown={report?.markdown ?? null}
@@ -235,7 +238,7 @@ export function RuleSummary({ row, attack, isPage = false }: { row: RuleRow; att
   if (isPage) {
     return (
       <div className="grid gap-x-10 gap-y-6 rounded-xl bg-card p-5 ring-1 ring-foreground/10 lg:grid-cols-2">
-        <div className="space-y-4"><StateText row={row} /><RuleFacts row={row} attack={attack} /></div>
+        <div className="space-y-4"><StateText row={row} /><ProviderStatus row={row} level="h2" /><RuleFacts row={row} attack={attack} /></div>
         {reports ? <div className="space-y-6">{reports}</div> : null}
       </div>
     )
@@ -245,6 +248,7 @@ export function RuleSummary({ row, attack, isPage = false }: { row: RuleRow; att
     <>
       <StateText row={row} />
       <div className="flex flex-wrap gap-2 empty:hidden"><RuleTags mitigation={row.mitigation} /></div>
+      <ProviderStatus row={row} />
       <RuleFacts row={row} attack={attack} />
       {reports}
     </>

@@ -424,6 +424,37 @@ export function readVpnScopes(settings: { [key: string]: JsonValue } | undefined
   return policies
 }
 
+export interface TransitProvider {
+  name: string
+  /** The day of the last test, or null without one. */
+  tested_ipv4: string | null
+  tested_ipv6: string | null
+}
+
+export interface BlackholeSettings {
+  enabled: boolean
+  leased: boolean
+  max_ttl_seconds: number
+  upstreams: TransitProvider[]
+}
+
+/** Null while they are not known. */
+export function readBlackholeSettings(settings: { [key: string]: JsonValue } | undefined): BlackholeSettings | null {
+  const value = settings?.blackhole
+
+  if (!isRecord(value) || !isWholeNumber(value.max_ttl_seconds)) return null
+  const day = (date: JsonValue | undefined) => (isText(date) && date !== "" ? date : null)
+
+  return {
+    enabled: value.enabled === true,
+    leased: value.leased === true,
+    max_ttl_seconds: value.max_ttl_seconds,
+    upstreams: (Array.isArray(value.upstreams) ? value.upstreams : []).flatMap((one) => (isRecord(one) && isText(one.name)
+      ? [{ name: one.name, tested_ipv4: day(one.tested_ipv4), tested_ipv6: day(one.tested_ipv6) }]
+      : [])),
+  }
+}
+
 export interface ScrubberState {
   readiness?: "ready" | "not_ready" | "unknown"
   armed: boolean
@@ -778,9 +809,21 @@ export interface Mitigation {
   /** Present only for a blackhole, which drops all traffic to the victim. */
   blackhole?: BlackholeRoute | null
   /** The transit providers of a blackhole; absent for a local one. No ban extends such a blackhole. */
-  upstreams?: { name: string; selected: boolean }[]
+  upstreams?: UpstreamLine[]
   /** Detail endpoint only, on active mitigations excluding those recorded as dry-run. */
   export_evidence?: BlackholeExportEvidence | null
+}
+
+/** What prefixd knows about a route to one transit provider. None of them says that the provider drops anything. */
+export type UpstreamState = "sent_to_edge_router" | "waiting_for_session" | "unknown" | "not_selected"
+
+export interface UpstreamLine {
+  name: string
+  selected: boolean
+  /** Only in the record of one live rule, not in a list. */
+  state?: UpstreamState
+  /** Why, or what to check. */
+  warning?: string
 }
 
 /** Three-state withdrawal ledger report: absent means the controller did not check. */
@@ -1806,6 +1849,10 @@ export interface CreateBlackholeRequest {
   reason: string
   ttl_seconds: number
   action: "blackhole"
+  /** Names of transit providers; without them the blackhole is local (ADR 029). */
+  upstreams?: string[]
+  /** Exactly those of them without a test for the address family. */
+  confirm_untested_providers?: string[]
 }
 
 /** Admin-only manual blackhole (ADR 027). Operator sessions and operator tokens get 403. */
@@ -1813,6 +1860,27 @@ export async function createBlackhole(request: Omit<CreateBlackholeRequest, "act
   const response = await fetchApi<Mitigation>("/v1/mitigations", {
     method: "POST",
     body: JSON.stringify({ ...request, action: "blackhole" } satisfies CreateBlackholeRequest),
+  })
+
+  return requireMutationField(response, "mitigation_id")
+}
+
+export interface ChangeUpstreamsRequest {
+  /** Names to add. A provider cannot be taken away. */
+  upstreams: string[]
+  /** From now. Required for the first provider, and else only for a later end. */
+  ttl_seconds?: number
+  /** `updated_at` of the record that the operator decided on; another one is refused with 409. */
+  expected_updated_at: string
+  reason: string
+  confirm_untested_providers?: string[]
+}
+
+/** Admin-only: adds transit providers to a live blackhole or gives it a new end (ADR 029). */
+export async function changeUpstreams(id: string, request: ChangeUpstreamsRequest): Promise<Mitigation> {
+  const response = await fetchApi<Mitigation>(`/v1/mitigations/${encodeURIComponent(id)}/upstreams`, {
+    method: "POST",
+    body: JSON.stringify(request),
   })
 
   return requireMutationField(response, "mitigation_id")
