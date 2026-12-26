@@ -5589,9 +5589,16 @@ async fn create_blackhole(
         Ok(ip) => ip,
         Err(error) => return AppError(error).into_response(),
     };
-    let invalid = if req.confirm_victim_ip.as_deref() != Some(req.victim_ip.as_str()) {
-        Some("confirm_victim_ip must exactly equal victim_ip")
-    } else if !matches!(req.protocol.as_deref(), None | Some("" | "any"))
+    if req.confirm_victim_ip.as_deref() != Some(req.victim_ip.as_str()) {
+        return AppError(PrefixdError::InvalidRequest(
+            "confirm_victim_ip must exactly equal victim_ip".into(),
+        ))
+        .into_response();
+    }
+    if let Err(error) = upstreams::require_reason(&req.reason) {
+        return AppError(error).into_response();
+    }
+    if !matches!(req.protocol.as_deref(), None | Some("" | "any"))
         || !req.dst_ports.is_empty()
         || req.src_prefix.is_some()
         || !req.src_ports.is_empty()
@@ -5602,16 +5609,11 @@ async fn create_blackhole(
         || req.dscp.is_some()
         || req.expires_at_cap.is_some()
     {
-        Some(
-            "a blackhole takes no protocol, dst_ports, src_prefix, src_ports, fragment, packet_length, tcp_flags, rate_bps, dscp or expires_at_cap",
-        )
-    } else {
-        None
-    };
-    if let Some(message) = invalid {
-        return AppError(PrefixdError::InvalidRequest(message.into())).into_response();
+        return AppError(PrefixdError::InvalidRequest(
+            "a blackhole takes no protocol, dst_ports, src_prefix, src_ports, fragment, packet_length, tcp_flags, rate_bps, dscp or expires_at_cap".into(),
+        )).into_response();
     }
-    if let Err(error) = upstreams::validate_actor_reason(&operator_id, &req.reason) {
+    if let Err(error) = upstreams::validate_lengths(&operator_id, &req.reason) {
         return AppError(error).into_response();
     }
     if let Some(field) = req.unknown.keys().next() {
@@ -6976,6 +6978,24 @@ mod tests {
             let before = audit_len(&repo).await;
             let victim = "203.0.113.10";
             let bearer = ("authorization", authorization.as_str());
+            let mut invalid = create(victim, Some(victim));
+            invalid["reason"] = json!(" \t");
+            invalid["protocol"] = json!("udp");
+            let (status, answer) = send(
+                &app,
+                "/v1/mitigations",
+                Some(("cookie", admin.as_str())),
+                invalid,
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(
+                answer["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("a blackhole requires a reason"),
+                "{answer}"
+            );
             for (auth, body, expected) in [
                 (bearer, create(victim, Some(victim)), StatusCode::FORBIDDEN),
                 (

@@ -23,9 +23,16 @@ async fn saved_add_failure_is_unknown_until_repaired(db: Db) {
         detail().await["upstreams"][0]["state"],
         "sent_to_edge_router"
     );
+    let mut feed = w.state.ws_broadcast.subscribe();
     w.speaker.fail_adds.store(true, SeqCst);
     let answer = change(&w, &first, body(&first, &["transit-b"], None), 202).await;
     assert_eq!(answer["announcement_outcome"], "unconfirmed");
+    let event = serde_json::to_value(feed.try_recv().unwrap()).unwrap();
+    assert_eq!(event["type"], "mitigation_updated");
+    assert!(
+        event["mitigation"].get("announcement_outcome").is_none(),
+        "{event}"
+    );
     assert_eq!(answer["upstreams"][1]["name"], "transit-b");
     assert_eq!(answer["upstreams"][1]["state"], "unknown");
     assert_eq!(answer["upstreams"][0]["state"], "unknown");
@@ -109,6 +116,100 @@ super::crossings::stores!(
     saved_add_failure_is_unknown_until_repaired,
     old_add_can_land_after_change_or_withdrawal
 );
+
+async fn during_commit(action: &str) {
+    use super::renewal_races::{AT_COMMIT, block};
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_database, pool) = crate::db::turn_tests::postgres().await;
+    let db = Db::Postgres(pool.clone());
+    let w = leased(&db, |_| {});
+    let row = local(&w).await;
+    let calls = w.speaker.all_adds();
+    let mut feed = w.state.ws_broadcast.subscribe();
+    let barrier = block(&pool, AT_COMMIT).await;
+    let request = change(&w, &row, body(&row, &["transit-a"], Some(60)), 202);
+    let answer = while_waiting(&pool, "COMMIT%", request, async {
+        match action {
+            "safelist" => db.exempt(HOST, true).await,
+            "expiry" => w.clock.set(row.expires_at),
+            "fence" => {
+                w.state.fence.set(false);
+                w.state.fence.set(true);
+            }
+            _ => unreachable!(),
+        }
+        barrier.rollback().await.unwrap();
+    })
+    .await;
+    assert_eq!(answer["announcement_outcome"], "unconfirmed");
+    assert_eq!(w.speaker.all_adds(), calls);
+    if action == "safelist" {
+        assert_eq!(answer["status"], "withdrawn");
+        let event = serde_json::to_value(feed.try_recv().unwrap()).unwrap();
+        assert_eq!(event["type"], "mitigation_withdrawn", "{event}");
+        assert_eq!(event["mitigation_id"], row.mitigation_id.to_string());
+        assert!(w.speaker.routes().await.is_empty());
+    }
+    if action == "expiry" {
+        assert!(
+            answer["expires_at"]
+                .as_str()
+                .unwrap()
+                .parse::<Timestamp>()
+                .unwrap()
+                <= w.clock.now()
+        );
+    }
+    assert!(matches!(
+        feed.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn safelisted_change_publishes_withdrawal() {
+    during_commit("safelist").await;
+}
+
+#[tokio::test]
+async fn expired_change_does_not_publish_a_live_update() {
+    during_commit("expiry").await;
+}
+
+#[tokio::test]
+async fn stale_turn_does_not_publish_a_change() {
+    during_commit("fence").await;
+}
+
+#[tokio::test]
+async fn change_logs_the_database_cause_without_returning_it() {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_database, pool) = crate::db::turn_tests::postgres().await;
+    let w = leased(&Db::Postgres(pool.clone()), |_| {});
+    let row = local(&w).await;
+    Db::sql(
+        &pool,
+        "ALTER TABLE mitigations ADD CONSTRAINT reject_change CHECK (upstreams IS NULL) NOT VALID",
+    )
+    .await;
+    let logs = crate::test_support::CapturedLogs::default();
+    let _guard = crate::test_support::capture(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let answer = change(&w, &row, body(&row, &["transit-a"], Some(60)), 503).await;
+    assert_eq!(answer["code"], "storage_unavailable");
+    assert!(!answer.to_string().contains("reject_change"));
+    assert_eq!(only(&w).await, row);
+    let logs = logs.text();
+    assert!(
+        logs.contains("change_upstreams") && logs.contains("23514"),
+        "{logs}"
+    );
+    assert!(!logs.contains("4142001"));
+}
 
 #[tokio::test]
 async fn lost_database_commit_is_not_a_saved_change() {

@@ -58,6 +58,46 @@ async fn audits(w: &World) -> Vec<crate::observability::AuditEntry> {
         .unwrap()
 }
 
+async fn change_with_clock_skew(skew: i64, ttl: u32) {
+    let _metrics = METRICS_TEST_LOCK.lock().await;
+    let (_database, pool) = crate::db::turn_tests::postgres().await;
+    let db_now: jiff_sqlx::Timestamp = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let w = leased(&Db::Postgres(pool), |_| {});
+    w.clock
+        .set(db_now.to_jiff() + SignedDuration::from_secs(skew));
+    let row = local(&w).await;
+    w.advance(1);
+    let now = w.clock.now();
+    let answer = change(&w, &row, body(&row, &["transit-a"], Some(ttl)), 200).await;
+    let saved = only(&w).await;
+    assert_eq!(
+        saved.expires_at,
+        now + SignedDuration::from_secs(ttl.into())
+    );
+    assert_eq!(saved.updated_at, now);
+    assert_eq!(answer["expires_at"], crate::time::rfc3339(saved.expires_at));
+    assert_eq!(
+        w.speaker.routes().await,
+        [crate::domain::blackhole_rule(&saved)
+            .unwrap()
+            .route()
+            .unwrap()]
+    );
+}
+
+#[tokio::test]
+async fn change_with_controller_ahead_preserves_a_short_ttl() {
+    change_with_clock_skew(120, 60).await;
+}
+
+#[tokio::test]
+async fn change_with_controller_behind_respects_the_hour_cap() {
+    change_with_clock_skew(-120, 3600).await;
+}
+
 async fn first_provider_replaces_the_route_and_end(db: Db) {
     let w = leased_for(&db, &HOLE.replace("900", "5400"), |_| {});
     let original = local(&w).await;
@@ -108,11 +148,10 @@ async fn first_provider_replaces_the_route_and_end(db: Db) {
     assert_eq!(row.reason, original.reason);
     assert!(row.updated_at > original.updated_at);
     assert!(row.expires_at < original.expires_at);
-    let base = match db {
-        Db::Mock(_) => w.clock.now(),
-        Db::Postgres(_) => row.updated_at,
-    };
-    assert_eq!(row.expires_at, base + SignedDuration::from_secs(60));
+    assert_eq!(
+        row.expires_at,
+        w.clock.now() + SignedDuration::from_secs(60)
+    );
     assert_eq!(answer["updated_at"], crate::time::rfc3339(row.updated_at));
     let routes = w.speaker.routes().await;
     assert_eq!(routes.len(), 1);
@@ -189,9 +228,7 @@ async fn only_the_first_provider_can_shorten_an_end(db: Db) {
     for name in ["transit-a", "transit-b"] {
         change(&w, &both, body(&both, &[name], None), 200).await;
     }
-    if matches!(db, Db::Mock(_)) {
-        change(&w, &both, body(&both, &[], Some(600)), 200).await;
-    }
+    change(&w, &both, body(&both, &[], Some(600)), 200).await;
     assert_eq!(only(&w).await, both);
     assert_eq!(audits(&w).await.len(), before);
     assert_eq!(w.speaker.all_adds(), calls);
@@ -253,9 +290,7 @@ async fn real_changes_clear_the_deferral_even_at_the_same_end(db: Db) {
         assert_eq!(only(&w).await, row);
         change(&w, &row, body(&row, &[name], ttl), 200).await;
         let after = only(&w).await;
-        if ttl.is_none() || matches!(db, Db::Mock(_)) {
-            assert_eq!(after.expires_at, row.expires_at);
-        }
+        assert_eq!(after.expires_at, row.expires_at);
         assert_eq!(
             after.unban_hold_requested_until,
             row.unban_hold_requested_until

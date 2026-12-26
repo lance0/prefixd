@@ -263,7 +263,11 @@ async fn a_down_router_makes_the_rule_wait(db: Db) {
         crate::observability::metrics::gather_controller_metrics(&w.state, epoch)
     });
     let own: Vec<_> = (metrics.lines())
-        .filter(|line| line.contains("upstream") || line.contains("provider"))
+        // HTTP metrics name the change route. Still check the family and every other label.
+        .filter(|line| {
+            line.split(r#"route="/v1/mitigations/{id}/upstreams""#)
+                .any(|part| part.contains("upstream") || part.contains("provider"))
+        })
         .collect();
     assert!(own.is_empty(), "{own:?}");
     let alerts = std::mem::take(&mut *w.state.alerting.read().await.lock_notified());

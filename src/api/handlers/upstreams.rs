@@ -9,12 +9,16 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub(super) fn validate_actor_reason(actor: &str, reason: &str) -> crate::error::Result<()> {
+pub(super) fn require_reason(reason: &str) -> crate::error::Result<()> {
     if reason.trim().is_empty() {
         return Err(PrefixdError::InvalidRequest(
             "a blackhole requires a reason".into(),
         ));
     }
+    Ok(())
+}
+
+pub(super) fn validate_lengths(actor: &str, reason: &str) -> crate::error::Result<()> {
     validate_string_len(reason, "reason", MAX_STRING_LEN)?;
     validate_string_len(actor, "operator_id", MAX_USERNAME_LEN)
 }
@@ -53,7 +57,9 @@ pub async fn change_upstreams(
             });
         }
     };
-    if let Err(error) = validate_actor_reason(&actor, &request.reason) {
+    if let Err(error) =
+        require_reason(&request.reason).and_then(|()| validate_lengths(&actor, &request.reason))
+    {
         return Ok(AppError(error).into_response());
     }
     let result = crate::api::detached(&state, move |state| async move {
@@ -63,26 +69,37 @@ pub async fn change_upstreams(
         let (row, outcome) = crate::domain::change_blackhole(&state, id, request, &actor, &turn)
             .await
             .map_err(|error| match turn.refuse(error) {
-                PrefixdError::Database(_)
-                | PrefixdError::ReadStatementLimit(_)
-                | PrefixdError::DatabaseBudgetExceeded => PrefixdError::StorageUnavailable,
+                error @ (PrefixdError::Database(_) | PrefixdError::ReadStatementLimit(_)) => {
+                    super::log_database_error(&error, "change_upstreams");
+                    PrefixdError::StorageUnavailable
+                }
+                PrefixdError::DatabaseBudgetExceeded => {
+                    tracing::error!(mitigation_id = %id, "upstream change database budget exceeded");
+                    PrefixdError::StorageUnavailable
+                }
                 error => error,
             })?;
         let mut response = MitigationResponse::from(&row);
         response.show_upstreams(&row, &state).await;
+        // Only publish durable state. Expiry publishes its own event after withdrawal.
+        if !matches!(outcome, ChangeOutcome::Unchanged) && turn.ensure().is_ok() {
+            use crate::ws::WsMessage;
+            if row.status == crate::domain::MitigationStatus::Withdrawn {
+                let _ = state.ws_broadcast.send(WsMessage::MitigationWithdrawn {
+                    mitigation_id: id.to_string(),
+                });
+            } else if row.expires_at > state.clock.now() {
+                let _ = state.ws_broadcast.send(WsMessage::MitigationUpdated {
+                    mitigation: response.clone(),
+                });
+            }
+        }
         let status = if matches!(outcome, ChangeOutcome::Unconfirmed) {
             response.announcement_outcome = Some(super::AnnouncementOutcome::Unconfirmed);
             StatusCode::ACCEPTED
         } else {
             StatusCode::OK
         };
-        if !matches!(outcome, ChangeOutcome::Unchanged) {
-            let _ = state
-                .ws_broadcast
-                .send(crate::ws::WsMessage::MitigationUpdated {
-                    mitigation: response.clone(),
-                });
-        }
         Ok::<_, AppError>((status, Json(response)))
     })
     .await;

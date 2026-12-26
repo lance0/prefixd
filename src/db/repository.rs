@@ -4898,22 +4898,23 @@ impl RepositoryTrait for Repository {
         .await?
         .ok_or_else(upstream_conflict)?;
         let mut row = Mitigation::from_row(row)?;
-        // Fresh statement after the row lock: a withdrawal can have committed during the wait.
-        let check = async |tx: &mut PgConnection| -> Result<Timestamp> {
-            let (now, pending, safelisted): (jiff_sqlx::Timestamp, bool, bool) = sqlx::query_as(
-                "SELECT clock_timestamp(),
-                    EXISTS (SELECT FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL),
+        // Use the same clock as creation, the speaker add and expiry. Sample after the lock.
+        let now = change.clock.now();
+        // Each statement sees withdrawals and safelist entries committed during a wait.
+        let check = async |tx: &mut PgConnection| -> Result<()> {
+            let (pending, safelisted): (bool, bool) = sqlx::query_as(
+                "SELECT EXISTS (SELECT FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL),
                     EXISTS (SELECT FROM safelist WHERE $2::inet && prefix::inet)",
             ).bind(id).bind(&expected.victim_ip).fetch_one(tx).await?;
-            if pending || now.to_jiff() >= expected.expires_at {
+            if pending || now >= expected.expires_at {
                 return Err(upstream_conflict());
             }
             if safelisted {
                 return Err(crate::domain::extension_safelisted(&expected.victim_ip));
             }
-            Ok(now.to_jiff())
+            Ok(())
         };
-        let now = check(&mut tx).await?;
+        check(&mut tx).await?;
         if !change.apply(&mut row, now)? {
             guard.ensure_held()?;
             return Ok(None);
@@ -4926,7 +4927,7 @@ impl RepositoryTrait for Repository {
                    deferred_unban_actor = NULL, deferred_unban_reason = NULL, deferred_unban_at = NULL
                WHERE mitigation_id = $1 AND updated_at = $2 AND expires_at = $3
                  AND pop = $8 AND status IN ('active','escalated') AND origin_mode = 'enforced'
-                 AND action_type = 'blackhole' AND withdrawn_at IS NULL AND expires_at > clock_timestamp()
+                 AND action_type = 'blackhole' AND withdrawn_at IS NULL AND expires_at > $10
                  AND NOT EXISTS (SELECT FROM withdrawal_requests WHERE mitigation_id = $1 AND completed_at IS NULL)
                  AND NOT EXISTS (SELECT FROM safelist WHERE $9::inet && prefix::inet)
                RETURNING *"#,
@@ -4934,7 +4935,7 @@ impl RepositoryTrait for Repository {
             .bind(row.updated_at.to_sqlx()).bind(row.expires_at.to_sqlx())
             .bind(serde_json::to_string(&row.action_params)?)
             .bind(row.upstreams.as_ref().map(sqlx::types::Json))
-            .bind(&expected.pop).bind(&expected.victim_ip)
+            .bind(&expected.pop).bind(&expected.victim_ip).bind(now.to_sqlx())
             .fetch_optional(&mut *tx).await?.ok_or_else(upstream_conflict)?;
         let saved = Mitigation::from_row(saved)?;
         for entry in change.audits(&saved) {
@@ -4951,7 +4952,8 @@ impl RepositoryTrait for Repository {
         } else {
             Vec::new()
         };
-        if check(&mut tx).await? >= saved.expires_at {
+        check(&mut tx).await?;
+        if now >= saved.expires_at {
             return Err(upstream_conflict());
         }
         guard.enter_commit(active, change.deadline)?;
