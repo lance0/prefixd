@@ -159,7 +159,12 @@ async fn fetch_all_active(client: &Client, pop: &str) -> Result<Vec<MitigationRe
             return Err(list_error(ExitCategory::Failure, "repeated cursor"));
         }
         // A location can be called `all`, and `pop=all` makes the server list every POP.
-        all_active.extend(page.rows.into_iter().filter(|row| row.pop == pop));
+        // A rule without a POP stays: hiding an active rule is worse than a refusal.
+        all_active.extend(
+            page.rows
+                .into_iter()
+                .filter(|row| row.pop.as_deref().is_none_or(|row_pop| row_pop == pop)),
+        );
         let Some(next_cursor) = next else {
             break;
         };

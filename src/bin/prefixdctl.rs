@@ -883,9 +883,9 @@ struct MitigationResponse {
     mitigation_id: String,
     status: String,
     customer_id: Option<String>,
-    /// POP where mitigation is active; omitted from JSON to preserve the existing subset.
+    /// Read for `--all-active`; left out of the JSON output, as before.
     #[serde(default, skip_serializing)]
-    pop: String,
+    pop: Option<String>,
     victim_ip: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dst_prefix: Option<String>,

@@ -2879,7 +2879,6 @@ async fn cli_mitigations_withdraw_all_active_filters_rows_when_pop_is_all() {
                         "mitigations": [
                             {
                                 "mitigation_id": ID3,
-                                "pop": "all",
                                 "status": "escalated",
                                 "victim_ip": "203.0.113.30",
                                 "dst_prefix": "203.0.113.30/32",
