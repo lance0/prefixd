@@ -720,6 +720,13 @@ pub trait RepositoryTrait: Send + Sync {
         actor: &crate::observability::CreationActor,
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<()>;
+    /// Compare and save live leased intent and its operator audits in one transaction.
+    /// None means the selection and end were unchanged.
+    async fn change_upstreams(
+        &self,
+        change: &crate::domain::UpstreamChange<'_>,
+        guard: &crate::domain::UnbanCommitGuard<'_>,
+    ) -> Result<Option<Mitigation>>;
     async fn update_mitigation(&self, m: &Mitigation) -> Result<()>;
     /// Extend unchanged detector intent and associate it with the event
     /// atomically. Recheck the expected row and pending withdrawal after taking
@@ -855,6 +862,17 @@ pub trait RepositoryTrait: Send + Sync {
             "bounded due-expiry reads are unsupported by this repository".into(),
         ))
     }
+    /// Blackholes with transit providers in `pop` that end by `until`, without
+    /// those that have a pending withdrawal.
+    async fn ending_upstream_blackholes(
+        &self,
+        _pop: &str,
+        _until: Timestamp,
+    ) -> Result<Vec<Mitigation>> {
+        Err(crate::error::PrefixdError::Internal(
+            "ends of blackholes with providers are unsupported by this repository".into(),
+        ))
+    }
     /// Complete owner inventory, including pending rows, without a timestamp cursor.
     async fn active_mitigations_for_pop(&self, pop: &str) -> Result<Vec<Mitigation>>;
     /// Strict complete owner inventory; `None` requests all POPs for standalone reconciliation.
@@ -947,10 +965,12 @@ pub trait RepositoryTrait: Send + Sync {
     ) -> Result<WithdrawalBacklog>;
     /// Atomically complete this exact operation and its unchanged mitigation
     /// revision. `fence` is checked last, as in `begin_withdrawal`: a lost one
-    /// leaves the request pending and the row active.
+    /// leaves the request pending and the row active. `unreached` is stored
+    /// with the providers of a blackhole.
     async fn finish_withdrawal(
         &self,
         request: &WithdrawalRequest,
+        unreached: &[crate::domain::UnreachedRouter],
         fence: Option<crate::fence::HeldEpoch<'_>>,
     ) -> Result<Option<Mitigation>>;
 
